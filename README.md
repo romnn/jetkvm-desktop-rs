@@ -57,7 +57,7 @@ Prebuilt archives for Linux, macOS and Windows are attached to every
 
 It needs:
 
-- **Linux** with an NVIDIA GPU, which decodes the video.
+- **Linux** with glibc 2.30 or newer and an NVIDIA GPU, which decodes the video through NVDEC.
   A build from source also decodes through VAAPI on Intel and AMD GPUs.
   macOS and Windows run, but do not decode video yet.
 - **A device without a password.**

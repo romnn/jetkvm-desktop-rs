@@ -4,9 +4,10 @@ dist: goreleaser-dist
 
 before:
     hooks:
-        # The Linux binaries link a static FFmpeg built for each target.
-        - sh scripts/build-ffmpeg.sh x86_64-unknown-linux-gnu target/ffmpeg/x86_64-unknown-linux-gnu
-        - sh scripts/build-ffmpeg.sh aarch64-unknown-linux-gnu target/ffmpeg/aarch64-unknown-linux-gnu
+        # The Linux binaries link a static FFmpeg, built for each target into a directory of this
+        # run's own.
+        - sh scripts/build-ffmpeg.sh x86_64-unknown-linux-gnu.2.30 target/ffmpeg/{{ .Now.Unix }}/x86_64-unknown-linux-gnu.2.30
+        - sh scripts/build-ffmpeg.sh aarch64-unknown-linux-gnu.2.30 target/ffmpeg/{{ .Now.Unix }}/aarch64-unknown-linux-gnu.2.30
 
 builds:
     - id: &bin jetkvm-desktop
@@ -17,23 +18,29 @@ builds:
       targets:
           # glibc, not static musl: the window system, the GPU driver and the video decoders
           # are loaded from the system at runtime, which a static musl binary cannot do.
-          - x86_64-unknown-linux-gnu
-          - aarch64-unknown-linux-gnu
+          # The suffix fixes the oldest glibc the binaries run on.
+          - x86_64-unknown-linux-gnu.2.30
+          - aarch64-unknown-linux-gnu.2.30
           - x86_64-apple-darwin
           - aarch64-apple-darwin
           - x86_64-pc-windows-gnu
           - aarch64-pc-windows-gnullvm
       env:
           # Read on Linux only; FFmpeg is a Linux dependency.
-          - FFMPEG_DIR={{ .Env.PWD }}/target/ffmpeg/{{ .Target }}
-      flags: ["--release", "--package=jetkvm-desktop", "--features=jetkvm-video/static-ffmpeg"]
+          - FFMPEG_DIR={{ .Env.PWD }}/target/ffmpeg/{{ .Now.Unix }}/{{ .Target }}
+      flags:
+          - --release
+          - --locked
+          - --package=jetkvm-desktop
+          # Links the FFmpeg in FFMPEG_DIR statically; inert where FFmpeg is no dependency.
+          - --features=jetkvm-video/static-ffmpeg
 
 archives:
     - id: *bin
       ids: [*bin]
       formats: ["tar.gz"]
       name_template: "{{ .Binary }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
-      files: [LICENSE]
+      files: [LICENSE, licenses/*]
       format_overrides:
           - goos: windows
             formats: ["zip"]
@@ -76,3 +83,6 @@ homebrew_casks:
 
 release:
     draft: false
+    extra_files:
+        # The FFmpeg source the Linux binaries were built from, as its licence asks.
+        - glob: target/ffmpeg/{{ .Now.Unix }}/ffmpeg-*.tar.xz

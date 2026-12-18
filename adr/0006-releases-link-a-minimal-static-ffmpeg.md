@@ -15,29 +15,30 @@ A release that links the system's FFmpeg runs only on the distribution it was bu
 
 ## Decision
 
-Linux releases are `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` binaries that zig links against an old glibc, so one binary runs on every current distribution: it needs glibc 2.30 and nothing else from the system to start.
+Linux releases are `x86_64-unknown-linux-gnu.2.30` and `aarch64-unknown-linux-gnu.2.30` binaries: zig links them against glibc 2.30, so one binary runs on every glibc-based distribution since 2019, and needs nothing else from the system to start.
 
-They link FFmpeg statically, built from pinned, checksummed sources by `scripts/build-ffmpeg.sh` for each target before goreleaser builds:
+They link FFmpeg statically, built by `scripts/build-ffmpeg.sh` from pinned, checksummed sources for each target, into a directory of each release run's own:
 
-- FFmpeg itself, configured as LGPL, with only `libavcodec` and `libavutil`, the H.264 and H.265 decoders and parsers.
-- NVDEC and Vulkan video decoding, which need only NVIDIA's codec headers and the Vulkan headers at build time.
-  FFmpeg loads the CUDA and Vulkan drivers when it runs, so the binary links no FFmpeg, CUDA or Vulkan library.
+- FFmpeg itself, configured as LGPL, with only `libavcodec`, `libavutil`, and the H.264 and H.265 decoders.
+- NVDEC, which needs only NVIDIA's codec headers at build time: FFmpeg loads the CUDA driver when it runs, so the binary links no FFmpeg or CUDA library.
 - No VAAPI: FFmpeg links libva rather than loading it, and libva cannot be linked statically here.
 
-The `static-ffmpeg` feature of `jetkvm-video` switches `ffmpeg-sys-next` to that prefix, which `FFMPEG_DIR` names per target.
-Development builds and CI keep linking the system's FFmpeg, so building from source needs only the distribution's development packages.
+`FFMPEG_DIR` names the prefix for `ffmpeg-sys-next`, and the `static-ffmpeg` feature of `jetkvm-video` makes it link that prefix statically.
+Development builds and CI link the system's FFmpeg without the feature, so building from source needs only the distribution's development packages.
 
-macOS and Windows link no FFmpeg; their decoders use the system's own APIs (ADR 3).
+macOS and Windows link no FFmpeg (ADR 3).
+
+Every archive carries the LGPL text and a notice, and every release attaches the FFmpeg source it was built from.
 
 ## Consequences
 
-- A release decodes on NVIDIA GPUs through NVDEC.
-  It decodes on Intel and AMD GPUs once the decoder uses FFmpeg's Vulkan video decoding, which their Mesa drivers provide; until then only a build from source decodes there, through VAAPI.
-- The LGPL allows static linking because the complete source of the client and the script that builds FFmpeg are public, so anyone can relink it with another FFmpeg.
-- FFmpeg 9.1 does not build against Vulkan headers newer than v1.4.369, which dropped an extension it names; the pins move together.
+- A release decodes video on NVIDIA GPUs through NVDEC.
+  A build from source also decodes through VAAPI on Intel and AMD GPUs; releases gain those GPUs when the decoder adopts a path that FFmpeg can load at runtime, such as Vulkan video decoding.
+- The LGPL allows the static link: the notice names the attached FFmpeg source and the build script, and the client's source is public, so anyone can relink it against another FFmpeg.
+- Each release run builds FFmpeg anew, a few minutes per Linux target, so changed build flags can never ship stale libraries.
 - The pinned sources are bumped by hand, like any dependency, once a release has cleared the dependency cooldown.
 
 ## References
 
-- `scripts/build-ffmpeg.sh`, `.goreleaser.yaml`, `crates/jetkvm-video/Cargo.toml`
+- `scripts/build-ffmpeg.sh`, `.goreleaser.yaml`, `crates/jetkvm-video/Cargo.toml`, `licenses/NOTICE.md`
 - [ADR 3](0003-hardware-decoding-per-platform.md) for the decoders per platform

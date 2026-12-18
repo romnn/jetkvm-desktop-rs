@@ -212,8 +212,8 @@ tasks:
             - task: goreleaser
               vars:
                   GORELEASER_ARGS: "build --snapshot --clean"
-                  # The snapshot only proves that every target compiles and links.
-                  # LTO with one codegen unit dominates its build time, and `task release` keeps it.
+                  # The snapshot only proves that every target compiles and links, so it builds
+                  # without the optimizations `task release` keeps.
                   DOCKER_ENV: >-
                       -e CARGO_PROFILE_RELEASE_OPT_LEVEL=0 -e CARGO_PROFILE_RELEASE_LTO=off -e
                       CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256
