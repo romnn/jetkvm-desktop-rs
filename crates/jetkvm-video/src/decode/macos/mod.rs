@@ -1,0 +1,811 @@
+//! Hardware decoding on macOS through VideoToolbox.
+//!
+//! Each Annex B access unit is rewritten into the length-prefixed form VideoToolbox takes
+//! and decoded synchronously into an IOSurface-backed NV12 pixel buffer.
+//! The decoder keeps the stream's parameter sets in fixed slots by ID and builds the format
+//! description from the chain that each picture's first slice selects.
+//! [`Storage`] keeps the newest buffer locked for reading, so the renderer uploads its planes
+//! straight from the memory the decoder wrote, which Apple silicon shares with the GPU.
+
+mod annex_b;
+mod store;
+
+use std::ffi::{c_int, c_void};
+use std::ptr::{self, NonNull};
+
+use objc2_core_foundation::{
+    CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGFloat, CGRect, Type,
+};
+use objc2_core_media::{
+    CMBlockBuffer, CMFormatDescription, CMSampleBuffer, CMTime,
+    CMVideoFormatDescriptionCreateFromH264ParameterSets,
+    CMVideoFormatDescriptionCreateFromHEVCParameterSets, kCMBlockBufferAssureMemoryNowFlag,
+    kCMFormatDescriptionExtension_FullRangeVideo, kCMFormatDescriptionExtension_YCbCrMatrix,
+    kCMFormatDescriptionYCbCrMatrix_ITU_R_601_4,
+};
+use objc2_core_video::{
+    CVImageBuffer, CVImageBufferGetCleanRect, CVPixelBuffer, CVPixelBufferGetBaseAddressOfPlane,
+    CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane,
+    CVPixelBufferGetPixelFormatType, CVPixelBufferGetPlaneCount, CVPixelBufferLockBaseAddress,
+    CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey,
+    kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+};
+use objc2_video_toolbox::{
+    VTDecodeFrameFlags, VTDecodeInfoFlags, VTDecompressionOutputCallbackRecord,
+    VTDecompressionSession, kVTCouldNotFindVideoDecoderErr,
+    kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder,
+};
+
+use self::annex_b::{FirstSlice, Nal};
+use self::store::{Chain, OutOfRange, Store};
+use crate::frame::{
+    AccessUnit, Codec, ColorMatrix, ColorSpace, DecodedFrame, FrameSize, Nv12, Plane,
+};
+
+/// The status of success, which `OSStatus` calls `noErr` and `CVReturn` `kCVReturnSuccess`.
+const NO_ERROR: i32 = 0;
+
+/// The size of the big-endian length before each NAL unit in a sample, the size of a `u32`.
+const NAL_LENGTH_SIZE: c_int = 4;
+
+/// A decoding failure.
+#[derive(Debug, thiserror::Error)]
+pub enum DecodeError {
+    /// No hardware decoder takes this codec.
+    #[error("no hardware decoder for {codec:?} in VideoToolbox")]
+    NoHardware {
+        /// The codec.
+        codec: Codec,
+    },
+    /// A picture uses a parameter set the stream has not carried.
+    #[error("a picture refers to a parameter set the stream has not carried")]
+    MissingParameterSets,
+    /// A header ends early, or names an ID outside its range.
+    #[error("malformed NAL unit header")]
+    MalformedStream,
+    /// The stream changed its format at a picture that depends on earlier ones, in a way
+    /// the running session cannot follow.
+    #[error("format change at a picture that is not a keyframe")]
+    IncompatibleFormatChange,
+    /// A NAL unit does not fit the four-byte length that precedes it in a sample.
+    #[error("NAL unit of {length} bytes too large")]
+    UnitTooLarge {
+        /// The unit's length in bytes.
+        length: usize,
+    },
+    /// A call into VideoToolbox, `CoreMedia` or CoreVideo failed.
+    #[error("{step} failed with status {status}")]
+    Status {
+        /// The call.
+        step: &'static str,
+        /// The `OSStatus` or `CVReturn` it returned.
+        status: i32,
+    },
+    /// A call reported success but returned no object.
+    #[error("{step} returned nothing")]
+    Missing {
+        /// The call.
+        step: &'static str,
+    },
+    /// The decoder returned a pixel format the renderer does not draw.
+    #[error("unsupported decoded pixel format {format:#010x}")]
+    PixelFormat {
+        /// The CoreVideo pixel format code.
+        format: u32,
+    },
+    /// The decoded picture's visible rectangle does not lie within its planes.
+    #[error("decoded picture's visible rectangle {rect:?} does not fit its planes")]
+    PlaneLayout {
+        /// The clean rectangle CoreVideo reports, with its origin at the lower left.
+        rect: CGRect,
+    },
+}
+
+pub(crate) struct Decoder {
+    /// The parameter sets of the stream, for its codec.
+    store: Option<Store>,
+    /// The session decoding the stream, or `None` until a random-access picture starts
+    /// one.
+    session: Option<Session>,
+    /// The newest decoded picture that has not been taken.
+    newest: Option<Picture>,
+}
+
+impl Decoder {
+    /// Returns a decoder that opens a session at the first random-access picture.
+    pub(crate) fn new() -> Self {
+        Self {
+            store: None,
+            session: None,
+            newest: None,
+        }
+    }
+
+    pub(crate) fn decode(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
+        let decoded = self.decode_unit(unit);
+        if decoded.is_err() {
+            // Decoding restarts at the next random-access picture, and a picture decoded
+            // before the failure is not shown after it.
+            self.session = None;
+            self.newest = None;
+        }
+        decoded
+    }
+
+    fn decode_unit(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
+        if self
+            .store
+            .as_ref()
+            .is_some_and(|store| store.codec() != unit.codec)
+        {
+            self.store = None;
+            self.session = None;
+        }
+        let store = self.store.get_or_insert_with(|| Store::new(unit.codec));
+
+        // Parameter sets go into the store, everything else into the sample.
+        let mut sample = Vec::new();
+        let mut first_slice: Option<FirstSlice> = None;
+        for bytes in annex_b::nal_units(unit.data) {
+            match annex_b::parse(unit.codec, bytes).ok_or(DecodeError::MalformedStream)? {
+                Nal::ParameterSet(set) => store.insert(set, bytes)?,
+                Nal::FirstSlice(slice) => {
+                    first_slice.get_or_insert(slice);
+                    sample.push(bytes);
+                }
+                Nal::Other => sample.push(bytes),
+            }
+        }
+        let Some(slice) = first_slice else {
+            return Ok(());
+        };
+
+        // The slice selects the active chain of parameter sets.
+        let chain = store.chain(slice.picture_parameter_set)?;
+
+        // A running session decodes the picture while its format matches the chain or
+        // VideoToolbox accepts the change; only a keyframe may replace it.
+        let mut replacement = None;
+        if let Some(session) = &mut self.session {
+            let chain = chain.ok_or(DecodeError::MissingParameterSets)?;
+            if !session.format.matches(&chain) {
+                let format = Format::new(&chain)?;
+                if session.accepts(&format) {
+                    session.format = format;
+                } else if slice.random_access {
+                    replacement = Some(format);
+                } else {
+                    return Err(DecodeError::IncompatibleFormatChange);
+                }
+            }
+        }
+        if replacement.is_some() {
+            // The old session goes first, so two never hold the hardware at once.
+            self.session = None;
+        }
+
+        let session = if let Some(session) = &mut self.session {
+            session
+        } else {
+            // The only place a session starts: a random-access picture whose parameter
+            // sets have all arrived.
+            // Dependent pictures before it are discarded, and a keyframe missing a set
+            // fails, so that the caller asks for another.
+            if !slice.random_access {
+                return Ok(());
+            }
+            let chain = chain.ok_or(DecodeError::MissingParameterSets)?;
+            let format = match replacement {
+                Some(format) => format,
+                None => Format::new(&chain)?,
+            };
+            self.session.insert(Session::open(unit.codec, format)?)
+        };
+        if let Some(buffer) = session.decode(&sample)? {
+            self.newest = Some(Picture {
+                buffer,
+                color_space: session.format.color_space,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn take_picture(&mut self) -> Result<Option<DecodedFrame>, DecodeError> {
+        let Some(picture) = self.newest.take() else {
+            return Ok(None);
+        };
+        Ok(Some(DecodedFrame {
+            storage: Storage::new(picture)?,
+        }))
+    }
+}
+
+impl From<OutOfRange> for DecodeError {
+    fn from(OutOfRange: OutOfRange) -> Self {
+        Self::MalformedStream
+    }
+}
+
+/// A decoded picture and the colours of the format description it was decoded with.
+struct Picture {
+    buffer: CFRetained<CVPixelBuffer>,
+    color_space: ColorSpace,
+}
+
+/// A format description and the chain of parameter sets it was built from.
+struct Format {
+    chain: Vec<Vec<u8>>,
+    description: CFRetained<CMFormatDescription>,
+    /// The colours the parameter sets describe.
+    color_space: ColorSpace,
+}
+
+impl Format {
+    fn new(chain: &Chain<'_>) -> Result<Self, DecodeError> {
+        let description = format_description(chain)?;
+        Ok(Self {
+            chain: chain.sets().map(<[u8]>::to_vec).collect(),
+            color_space: color_space(&description),
+            description,
+        })
+    }
+
+    /// Whether this format was built from exactly the sets of `chain`.
+    fn matches(&self, chain: &Chain<'_>) -> bool {
+        self.chain.iter().map(Vec::as_slice).eq(chain.sets())
+    }
+
+    /// The NV12 format of the stream's own range, so that VideoToolbox converts nothing.
+    fn pixel_format(&self) -> u32 {
+        nv12_format(self.color_space.full_range)
+    }
+}
+
+/// A decompression session and the format description it currently decodes.
+struct Session {
+    format: Format,
+    decompression: CFRetained<VTDecompressionSession>,
+}
+
+impl Session {
+    fn open(codec: Codec, format: Format) -> Result<Self, DecodeError> {
+        // SAFETY: the keys are VideoToolbox's and CoreVideo's constant strings.
+        let (hardware_key, formats_key, io_surface_key) = unsafe {
+            (
+                kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder,
+                kCVPixelBufferPixelFormatTypeKey,
+                kCVPixelBufferIOSurfacePropertiesKey,
+            )
+        };
+        let yes: &CFType = CFBoolean::new(true);
+        // Without a software fallback, a machine that lacks the hardware gets a clear error.
+        let specification = CFDictionary::<CFString, CFType>::from_slices(&[hardware_key], &[yes]);
+        let pixel_format = CFNumber::new_i32(format.pixel_format().cast_signed());
+        // An empty IOSurface dictionary asks for IOSurface-backed buffers with default options.
+        let io_surface = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
+        let attributes = CFDictionary::<CFString, CFType>::from_slices(
+            &[formats_key, io_surface_key],
+            &[pixel_format.as_ref(), io_surface.as_ref()],
+        );
+
+        let record = VTDecompressionOutputCallbackRecord {
+            decompressionOutputCallback: Some(on_decoded),
+            decompressionOutputRefCon: ptr::null_mut(),
+        };
+        let mut session = ptr::null_mut();
+        // SAFETY: the dictionaries hold the key and value types VideoToolbox documents, the
+        // session copies the callback record, and `session` receives a new reference.
+        let status = unsafe {
+            VTDecompressionSession::create(
+                None,
+                &format.description,
+                Some(specification.as_opaque()),
+                Some(attributes.as_opaque()),
+                &raw const record,
+                NonNull::from(&mut session),
+            )
+        };
+        if status == kVTCouldNotFindVideoDecoderErr {
+            return Err(DecodeError::NoHardware { codec });
+        }
+        check("VTDecompressionSessionCreate", status)?;
+        // SAFETY: a Create function returns its object with a reference the caller owns.
+        let decompression = unsafe { created("VTDecompressionSessionCreate", session)? };
+        tracing::info!(?codec, "hardware decoder open");
+        Ok(Self {
+            format,
+            decompression,
+        })
+    }
+
+    /// Whether this session can decode with `format` instead of its own: VideoToolbox
+    /// accepts the new description, and the pixel format stays.
+    fn accepts(&self, format: &Format) -> bool {
+        format.pixel_format() == self.format.pixel_format()
+            // SAFETY: the session and the description are valid.
+            && unsafe {
+                self.decompression
+                    .can_accept_format_description(&format.description)
+            }
+    }
+
+    /// Decodes the NAL units of one picture and returns the picture, if the decoder
+    /// completed one.
+    fn decode(&self, units: &[&[u8]]) -> Result<Option<CFRetained<CVPixelBuffer>>, DecodeError> {
+        let sample_buffer = self.sample_buffer(units)?;
+        let mut output = Output {
+            status: NO_ERROR,
+            picture: None,
+        };
+        // SAFETY: without the asynchronous or temporal processing flags, VideoToolbox calls
+        // `on_decoded` for this frame before `decode_frame` returns, so `output` outlives
+        // every use of the pointer, and nothing else touches it meanwhile.
+        let status = unsafe {
+            self.decompression.decode_frame(
+                &sample_buffer,
+                VTDecodeFrameFlags::empty(),
+                (&raw mut output).cast(),
+                ptr::null_mut(),
+            )
+        };
+        check("VTDecompressionSessionDecodeFrame", status)?;
+        check("decoding a frame", output.status)?;
+        Ok(output.picture)
+    }
+
+    /// Writes `units`, each behind its big-endian length, into a sample buffer of one
+    /// frame with the current format description.
+    fn sample_buffer(&self, units: &[&[u8]]) -> Result<CFRetained<CMSampleBuffer>, DecodeError> {
+        let length: usize = units.iter().map(|unit| size_of::<u32>() + unit.len()).sum();
+        let mut block = ptr::null_mut();
+        // SAFETY: with no memory block and the default allocator, CoreMedia allocates
+        // `length` bytes, at once because of the flag; `block` receives a new reference.
+        check("CMBlockBufferCreateWithMemoryBlock", unsafe {
+            CMBlockBuffer::create_with_memory_block(
+                None,
+                ptr::null_mut(),
+                length,
+                None,
+                ptr::null(),
+                0,
+                length,
+                kCMBlockBufferAssureMemoryNowFlag,
+                NonNull::from(&mut block),
+            )
+        })?;
+        // SAFETY: a Create function returns its object with a reference the caller owns.
+        let block = unsafe { created("CMBlockBufferCreateWithMemoryBlock", block)? };
+        let mut offset = 0;
+        for unit in units {
+            let prefix = u32::try_from(unit.len())
+                .map_err(|_| DecodeError::UnitTooLarge { length: unit.len() })?
+                .to_be_bytes();
+            for piece in [&prefix[..], unit] {
+                // SAFETY: `piece` is readable for its length, and the block holds `length`
+                // bytes, the sum of every prefix and unit, so the piece fits at `offset`.
+                check("CMBlockBufferReplaceDataBytes", unsafe {
+                    CMBlockBuffer::replace_data_bytes(
+                        NonNull::from(piece).cast(),
+                        &block,
+                        offset,
+                        piece.len(),
+                    )
+                })?;
+                offset += piece.len();
+            }
+        }
+
+        let sizes = [length];
+        let mut sample_buffer = ptr::null_mut();
+        // SAFETY: one sample without timing, whose size the one-entry array gives; the
+        // sample buffer retains the block and the format description, and `sample_buffer`
+        // receives a new reference.
+        check("CMSampleBufferCreateReady", unsafe {
+            CMSampleBuffer::create_ready(
+                None,
+                Some(&block),
+                Some(&self.format.description),
+                1,
+                0,
+                ptr::null(),
+                1,
+                sizes.as_ptr(),
+                NonNull::from(&mut sample_buffer),
+            )
+        })?;
+        // SAFETY: a Create function returns its object with a reference the caller owns.
+        unsafe { created("CMSampleBufferCreateReady", sample_buffer) }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // SAFETY: the session is valid; Apple asks for invalidation before the last release,
+        // so the teardown happens now rather than whenever the last reference goes.
+        unsafe { self.decompression.invalidate() };
+    }
+}
+
+/// Creates the format description of `chain`, with its sets in the order `CoreMedia` takes.
+fn format_description(chain: &Chain<'_>) -> Result<CFRetained<CMFormatDescription>, DecodeError> {
+    let mut format = ptr::null();
+    let status = match *chain {
+        Chain::H264 { sequence, picture } => {
+            let sets = [sequence, picture];
+            let pointers = sets.map(|set| NonNull::from(set).cast::<u8>());
+            let sizes = sets.map(<[u8]>::len);
+            // SAFETY: both arrays hold one entry per set, each pointer is readable for its
+            // size, and `format` receives a new reference.
+            unsafe {
+                CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                    None,
+                    sets.len(),
+                    NonNull::from(&pointers).cast(),
+                    NonNull::from(&sizes).cast(),
+                    NAL_LENGTH_SIZE,
+                    NonNull::from(&mut format),
+                )
+            }
+        }
+        Chain::H265 {
+            video,
+            sequence,
+            picture,
+        } => {
+            let sets = [video, sequence, picture];
+            let pointers = sets.map(|set| NonNull::from(set).cast::<u8>());
+            let sizes = sets.map(<[u8]>::len);
+            // SAFETY: as above.
+            unsafe {
+                CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                    None,
+                    sets.len(),
+                    NonNull::from(&pointers).cast(),
+                    NonNull::from(&sizes).cast(),
+                    NAL_LENGTH_SIZE,
+                    None,
+                    NonNull::from(&mut format),
+                )
+            }
+        }
+    };
+    check("CMVideoFormatDescriptionCreateFromParameterSets", status)?;
+    // SAFETY: a Create function returns its object with a reference the caller owns.
+    unsafe {
+        created(
+            "CMVideoFormatDescriptionCreateFromParameterSets",
+            format.cast_mut(),
+        )
+    }
+}
+
+/// What the output callback reports for one frame.
+struct Output {
+    status: i32,
+    picture: Option<CFRetained<CVPixelBuffer>>,
+}
+
+/// Receives a decoded frame into the [`Output`] that `frame` points to.
+unsafe extern "C-unwind" fn on_decoded(
+    _session: *mut c_void,
+    frame: *mut c_void,
+    status: i32,
+    _flags: VTDecodeInfoFlags,
+    image: *mut CVImageBuffer,
+    _presentation_time: CMTime,
+    _presentation_duration: CMTime,
+) {
+    // SAFETY: `frame` is the `Output` that `Session::decode` passed for this frame, which
+    // stays alive and untouched until the decode call that runs this callback returns.
+    let Some(output) = (unsafe { frame.cast::<Output>().as_mut() }) else {
+        return;
+    };
+    if status != NO_ERROR {
+        output.status = status;
+    }
+    // A dropped frame comes without an image, which leaves the previous picture newest.
+    if let Some(image) = NonNull::new(image) {
+        // SAFETY: the image is a valid pixel buffer during the callback, and retaining it
+        // keeps it alive after.
+        output.picture = Some(unsafe { CFRetained::retain(image) });
+    }
+}
+
+/// A decoded NV12 picture whose planes stay readable for as long as it lives.
+pub(crate) struct Storage {
+    #[expect(
+        dead_code,
+        reason = "the lock keeps the planes that `luma` and `chroma` point into readable"
+    )]
+    buffer: LockedBuffer,
+    size: FrameSize,
+    color_space: ColorSpace,
+    luma: PlaneLayout,
+    chroma: PlaneLayout,
+}
+
+// SAFETY: CoreVideo buffers are reference counted atomically and not tied to a thread; the
+// storage only reads the locked planes and unlocks them once, from whichever thread drops it.
+unsafe impl Send for Storage {}
+
+impl Storage {
+    fn new(picture: Picture) -> Result<Self, DecodeError> {
+        let Picture {
+            buffer,
+            color_space,
+        } = picture;
+        let format = CVPixelBufferGetPixelFormatType(&buffer);
+        if format != nv12_format(color_space.full_range) {
+            return Err(DecodeError::PixelFormat { format });
+        }
+        let rect = CVImageBufferGetCleanRect(&buffer);
+        let layout_error = DecodeError::PlaneLayout { rect };
+        let Some(visible) = Visible::of(rect, CVPixelBufferGetHeight(&buffer)) else {
+            return Err(layout_error);
+        };
+        if CVPixelBufferGetPlaneCount(&buffer) != 2 {
+            return Err(layout_error);
+        }
+
+        let buffer = LockedBuffer::lock(buffer)?;
+        let Visible {
+            left,
+            top,
+            width,
+            height,
+        } = visible;
+        // The chroma plane holds two bytes per two-by-two block of pixels, so a visible
+        // rectangle at an even origin starts `left` bytes into chroma row `top / 2`.
+        let (Some(luma), Some(chroma)) = (
+            PlaneLayout::of(
+                &buffer.0,
+                0,
+                PlaneRegion {
+                    left_bytes: left,
+                    top_row: top,
+                    row_bytes: width,
+                    rows: height,
+                },
+            ),
+            PlaneLayout::of(
+                &buffer.0,
+                1,
+                PlaneRegion {
+                    left_bytes: left,
+                    top_row: top / 2,
+                    row_bytes: width.div_ceil(2) * 2,
+                    rows: height.div_ceil(2),
+                },
+            ),
+        ) else {
+            return Err(layout_error);
+        };
+        Ok(Self {
+            buffer,
+            size: FrameSize { width, height },
+            color_space,
+            luma,
+            chroma,
+        })
+    }
+
+    pub(crate) fn size(&self) -> FrameSize {
+        self.size
+    }
+
+    pub(crate) fn color_space(&self) -> ColorSpace {
+        self.color_space
+    }
+
+    pub(crate) fn nv12(&self) -> Nv12<'_> {
+        Nv12 {
+            luma: self.luma.plane(),
+            chroma: self.chroma.plane(),
+        }
+    }
+}
+
+/// The visible part of a buffer, in pixels from its top-left corner.
+#[derive(Clone, Copy)]
+struct Visible {
+    left: u32,
+    top: u32,
+    width: u32,
+    height: u32,
+}
+
+impl Visible {
+    /// Converts the clean rectangle `rect` of a buffer `buffer_height` rows tall, or returns
+    /// `None` when it is empty, outside the buffer, or at an odd origin that 4:2:0 chroma
+    /// cannot start at.
+    fn of(rect: CGRect, buffer_height: usize) -> Option<Self> {
+        let left = whole_pixels(rect.origin.x)?;
+        let bottom = whole_pixels(rect.origin.y)?;
+        let width = whole_pixels(rect.size.width)?;
+        let height = whole_pixels(rect.size.height)?;
+        // CoreVideo puts the origin at the lower-left corner, so the top edge lies `height`
+        // rows above the bottom edge.
+        let buffer_height = u32::try_from(buffer_height).ok()?;
+        let top = buffer_height.checked_sub(bottom.checked_add(height)?)?;
+        let usable = width > 0 && height > 0 && left.is_multiple_of(2) && top.is_multiple_of(2);
+        usable.then_some(Self {
+            left,
+            top,
+            width,
+            height,
+        })
+    }
+}
+
+/// Rounds a coordinate to whole pixels, or returns `None` when it is negative or too large.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the value is rounded and checked to lie within the range of a u32 first"
+)]
+fn whole_pixels(value: CGFloat) -> Option<u32> {
+    let rounded = value.round();
+    (0.0..=CGFloat::from(u32::MAX))
+        .contains(&rounded)
+        .then_some(rounded as u32)
+}
+
+/// The rows of a plane that hold the visible rectangle.
+#[derive(Clone, Copy)]
+struct PlaneRegion {
+    /// How many bytes into each row the visible part starts.
+    left_bytes: u32,
+    top_row: u32,
+    /// How many bytes of each row are visible.
+    row_bytes: u32,
+    rows: u32,
+}
+
+/// Where the visible part of one plane of a locked buffer lies in memory.
+#[derive(Clone, Copy)]
+struct PlaneLayout {
+    /// The first visible byte.
+    start: NonNull<u8>,
+    /// The length from the first visible byte to the last, across the row stride.
+    length: usize,
+    bytes_per_row: u32,
+    rows: u32,
+}
+
+impl PlaneLayout {
+    /// Returns where `region` of plane `index` of a locked buffer lies, or `None` when the
+    /// plane does not hold it.
+    fn of(buffer: &CVPixelBuffer, index: usize, region: PlaneRegion) -> Option<Self> {
+        let PlaneRegion {
+            left_bytes,
+            top_row,
+            row_bytes,
+            rows,
+        } = region;
+        let base = NonNull::new(CVPixelBufferGetBaseAddressOfPlane(buffer, index).cast::<u8>())?;
+        let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, index);
+        let plane_rows = CVPixelBufferGetHeightOfPlane(buffer, index);
+        let (left, top, row_bytes, rows_usize) = (
+            left_bytes as usize,
+            top_row as usize,
+            row_bytes as usize,
+            rows as usize,
+        );
+        let fits = rows > 0 && left + row_bytes <= stride && top + rows_usize <= plane_rows;
+        if !fits {
+            return None;
+        }
+        // SAFETY: the plane holds `plane_rows` rows of `stride` bytes, and the offset lies
+        // within its row `top`, as checked above.
+        let start = unsafe { base.add(top * stride + left) };
+        Some(Self {
+            start,
+            length: stride * (rows_usize - 1) + row_bytes,
+            bytes_per_row: u32::try_from(stride).ok()?,
+            rows,
+        })
+    }
+
+    fn plane(&self) -> Plane<'_> {
+        let PlaneLayout {
+            start,
+            length,
+            bytes_per_row,
+            rows,
+        } = *self;
+        // SAFETY: `PlaneLayout::of` checked that the `length` bytes from `start` lie within
+        // the plane, and the `Storage` holding this layout keeps the buffer locked.
+        let bytes = unsafe { std::slice::from_raw_parts(start.as_ptr(), length) };
+        Plane {
+            bytes,
+            bytes_per_row,
+            rows,
+        }
+    }
+}
+
+/// A pixel buffer whose base address is locked for reading until it drops.
+struct LockedBuffer(CFRetained<CVPixelBuffer>);
+
+impl LockedBuffer {
+    fn lock(buffer: CFRetained<CVPixelBuffer>) -> Result<Self, DecodeError> {
+        // SAFETY: the buffer is valid; `drop` undoes the lock with the same flag.
+        check("CVPixelBufferLockBaseAddress", unsafe {
+            CVPixelBufferLockBaseAddress(&buffer, CVPixelBufferLockFlags::ReadOnly)
+        })?;
+        Ok(Self(buffer))
+    }
+}
+
+impl Drop for LockedBuffer {
+    fn drop(&mut self) {
+        // SAFETY: `lock` locked the buffer read-only, and this unlocks it once, with the
+        // same flag as Apple requires.
+        let status =
+            unsafe { CVPixelBufferUnlockBaseAddress(&self.0, CVPixelBufferLockFlags::ReadOnly) };
+        if status != NO_ERROR {
+            tracing::warn!(status, "unlocking a decoded picture failed");
+        }
+    }
+}
+
+/// Returns the colours that the parameter sets behind `format` describe.
+///
+/// A stream that names no matrix is treated as BT.709, the matrix of high-definition video,
+/// and one that does not claim the full range as limited range.
+fn color_space(format: &CMFormatDescription) -> ColorSpace {
+    // SAFETY: the keys and the value are CoreMedia's constant strings, and the extensions
+    // come from a valid format description.
+    let (bt601, matrix, full_range) = unsafe {
+        (
+            kCMFormatDescriptionYCbCrMatrix_ITU_R_601_4,
+            format.extension(kCMFormatDescriptionExtension_YCbCrMatrix),
+            format.extension(kCMFormatDescriptionExtension_FullRangeVideo),
+        )
+    };
+    let bt601: &CFType = bt601;
+    let matrix = match matrix {
+        Some(matrix) if *matrix == *bt601 => ColorMatrix::Bt601,
+        _ => ColorMatrix::Bt709,
+    };
+    let full_range = full_range.is_some_and(|full_range| {
+        full_range
+            .downcast_ref::<CFBoolean>()
+            .is_some_and(CFBoolean::as_bool)
+    });
+    ColorSpace { matrix, full_range }
+}
+
+/// Returns the CoreVideo code of NV12 in the full or the limited range.
+fn nv12_format(full_range: bool) -> u32 {
+    if full_range {
+        kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+    } else {
+        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+    }
+}
+
+fn check(step: &'static str, status: i32) -> Result<(), DecodeError> {
+    if status == NO_ERROR {
+        Ok(())
+    } else {
+        Err(DecodeError::Status { step, status })
+    }
+}
+
+/// Takes over the reference to an object that a CoreFoundation-style Create function
+/// returned through `object`.
+///
+/// # Safety
+///
+/// `object` must be null or carry a reference the caller owns.
+unsafe fn created<T: Type>(
+    step: &'static str,
+    object: *mut T,
+) -> Result<CFRetained<T>, DecodeError> {
+    NonNull::new(object)
+        // SAFETY: the caller owns the reference, which moves into the `CFRetained`.
+        .map(|object| unsafe { CFRetained::from_raw(object) })
+        .ok_or(DecodeError::Missing { step })
+}

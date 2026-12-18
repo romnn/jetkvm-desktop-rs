@@ -10,6 +10,23 @@ cfg_select! {
         pub(crate) mod linux;
         pub(crate) use linux as platform;
     }
+    target_os = "macos" => {
+        #[expect(
+            unsafe_code,
+            reason = "VideoToolbox, CoreMedia and CoreVideo are C frameworks reached through \
+                      raw FFI"
+        )]
+        pub(crate) mod macos;
+        pub(crate) use macos as platform;
+    }
+    windows => {
+        #[expect(
+            unsafe_code,
+            reason = "Media Foundation and Direct3D 11 are COM interfaces reached through raw FFI"
+        )]
+        pub(crate) mod windows;
+        pub(crate) use windows as platform;
+    }
     _ => {
         pub(crate) mod unsupported;
         pub(crate) use unsupported as platform;

@@ -27,6 +27,16 @@ only = ["jetkvm-video"]
 reason = "FFmpeg's unsafe interface stays inside the video crate's decoder module"
 
 [[tool.cargo.restrict]]
+crate = "objc2*"
+only = ["jetkvm-video"]
+reason = "Apple's decoder frameworks stay inside the video crate's decoder module"
+
+[[tool.cargo.restrict]]
+crate = "windows"
+only = ["jetkvm-video"]
+reason = "Media Foundation and Direct3D stay inside the video crate's decoder module"
+
+[[tool.cargo.restrict]]
 crate = "str0m"
 only = ["jetkvm-client"]
 reason = "only the client speaks WebRTC"
