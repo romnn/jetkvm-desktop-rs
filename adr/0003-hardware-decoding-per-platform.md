@@ -12,15 +12,15 @@ Each platform has one best decoder, and each delivers its frames in a different 
 
 - **macOS:** VideoToolbox, called directly through the `objc2-video-toolbox` bindings, with the length-prefixed units and parameter sets it takes rewritten from the Annex B stream.
   Its output buffers are NV12 backed by IOSurfaces.
-  The first version locks a buffer's planes for reading and uploads them like host planes; on Apple silicon that memory is shared with the GPU, so nothing is read back.
+  The first version locks a buffer's planes for reading and uploads the clean aperture's rows with their real stride, like host planes; on Apple silicon that memory is shared with the GPU, so nothing is read back.
   Importing the IOSurfaces into Metal without the upload (`CVMetalTextureCache`, wrapped by wgpu's `texture_from_raw`) is a later step with its own ADR.
 - **Linux:** FFmpeg's hardware decoders through `rsmpeg`, linked dynamically: NVDEC through the `cuda` device on NVIDIA, VAAPI on Intel and AMD, one implementation for both.
   The first version reads each decoded NV12 frame back to host memory, releases the hardware surface at once, and uploads the planes with their real strides.
   Zero-copy on Linux is a later step with its own ADR.
-- **Windows:** Microsoft's H.264 and HEVC decoder transforms from Media Foundation, found with `MFTEnumEx` among the synchronous video decoders and required to be Direct3D 11 aware.
+- **Windows:** Microsoft's H.264 and HEVC decoder transforms from Media Foundation, found with `MFTEnumEx` among the synchronous video decoders by their CLSIDs and required to be Direct3D 11 aware.
   Handed a device manager for a Direct3D 11 device of their own, they decode through DXVA on any GPU vendor, into textures on that device, and the decoder drives them with the plain synchronous loop of `ProcessInput` and `ProcessOutput`.
   Vendors' asynchronous hardware transforms are not used, because NVIDIA ships none.
-  The first version copies each shown picture through a staging texture into host NV12 planes.
+  The first version copies the visible rectangle of each shown picture through a staging texture into tight host NV12 planes.
   Sharing the textures with wgpu is a later step with its own ADR.
 - There is no software decoder.
   A machine without a supported hardware decoder gets an error that names what is missing.
@@ -34,7 +34,8 @@ The renderer keeps whatever backs a frame alive until the GPU has finished the s
 
 ### Parameter sets and resets have one owner
 
-The decoder keeps the active parameter sets (VPS, SPS, PPS), takes in-band updates, and rebuilds its session when they change.
+The decoder keeps the active parameter sets (VPS, SPS, PPS), each by the ID it declares, takes in-band updates of any of them, and rebuilds its session when the stored sets change.
+On Windows, Microsoft's decoder keeps them itself.
 After a reset it accepts nothing until a random-access frame whose parameter sets it has.
 
 ### Unsafe code stays in the FFI modules
@@ -51,6 +52,8 @@ Only the modules that wrap FFmpeg, VideoToolbox, CoreVideo, Media Foundation or 
 - Ubuntu's FFmpeg is a GPL build (`avcodec_license()`), which is fine for development.
   Releases link an LGPL build of their own instead ([ADR 6](0006-releases-link-a-minimal-static-ffmpeg.md)).
 - Intel and AMD support is claimed only once it has been tested on such a machine.
+- 10-bit streams (H.265 Main10, decoded as P010) are not supported; the decoders and the renderer take 8-bit NV12 only.
+- BT.2020 colour is drawn with the BT.709 matrix, since the conversion shader knows only BT.601 and BT.709.
 
 ## References
 

@@ -1,7 +1,7 @@
 //! Encoded input and decoded output of the decoder.
 
 use crate::decode::platform;
-use crate::nal::{NalKind, NalUnits};
+use crate::nal::NalUnits;
 
 /// A video codec the decoder takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,13 +26,6 @@ impl<'a> AccessUnit<'a> {
     #[must_use]
     pub fn nal_units(&self) -> NalUnits<'a> {
         NalUnits::new(self.codec, self.data)
-    }
-
-    /// Whether decoding can start at this unit, because it holds a random-access picture.
-    #[must_use]
-    pub fn is_keyframe(&self) -> bool {
-        self.nal_units()
-            .any(|unit| unit.kind == NalKind::RandomAccess)
     }
 }
 

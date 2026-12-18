@@ -20,17 +20,19 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 use windows::Win32::Media::MediaFoundation::{
-    IMFActivate, IMFAttributes, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaType, IMFSample,
-    IMFTransform, MF_E_NO_MORE_TYPES, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
-    MF_LOW_LATENCY, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
-    MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE, MF_VERSION,
+    CLSID_MSH264DecoderMFT, CLSID_MSH265DecoderMFT, IMFActivate, IMFAttributes, IMFDXGIBuffer,
+    IMFDXGIDeviceManager, IMFMediaType, IMFSample, IMFTransform, MF_E_NO_MORE_TYPES,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_FRAME_SIZE,
+    MF_MT_GEOMETRIC_APERTURE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE,
+    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE, MF_VERSION,
     MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFMediaType_Video, MFNominalRange_0_255, MFSTARTUP_LITE, MFSampleExtension_CleanPoint,
-    MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFMediaType_Video, MFNominalRange_0_255, MFSTARTUP_LITE, MFShutdown, MFStartup,
+    MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoArea,
-    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoTransferMatrix_BT601,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFT_TRANSFORM_CLSID_Attribute,
+    MFTEnumEx, MFVideoArea, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+    MFVideoTransferMatrix_BT601,
 };
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -44,9 +46,9 @@ use crate::frame::{
 /// A decoding failure.
 #[derive(Debug, thiserror::Error)]
 pub enum DecodeError {
-    /// No Media Foundation decoder that decodes on Direct3D 11 takes this codec, such as
-    /// HEVC without Microsoft's HEVC Video Extensions.
-    #[error("no Direct3D 11 decoder for {codec:?} in Media Foundation")]
+    /// Microsoft's decoder for this codec is not installed, such as HEVC without the HEVC
+    /// Video Extensions.
+    #[error("the Media Foundation decoder from Microsoft for {codec:?} is not installed")]
     NoHardware {
         /// The codec.
         codec: Codec,
@@ -78,8 +80,12 @@ pub enum DecodeError {
         /// The unit's length in bytes.
         length: usize,
     },
-    /// The decoded texture does not hold the picture its media type describes.
-    #[error("decoded texture of {width}x{height} does not hold the picture")]
+    /// The output type's aperture is not a rectangle of whole pixels at an even origin
+    /// within the frame.
+    #[error("unusable picture aperture in the decoder's output type")]
+    Aperture,
+    /// The decoded texture does not hold the visible rectangle its output type describes.
+    #[error("decoded texture of {width}x{height} does not hold the visible picture")]
     TextureLayout {
         /// Texture width in pixels.
         width: u32,
@@ -154,8 +160,6 @@ struct Session {
     staging: Option<Staging>,
     transform: Transform,
     direct3d: Device,
-    /// How many units were fed, which also serves as their sample time.
-    inputs: i64,
     #[expect(
         dead_code,
         reason = "COM and Media Foundation must stay started until the session's objects are \
@@ -164,7 +168,7 @@ struct Session {
     runtime: Runtime,
 }
 
-/// A decoded picture and the format the decoder output it in.
+/// A decoded picture and the format of the output type it was decoded into.
 struct Picture {
     sample: IMFSample,
     format: OutputFormat,
@@ -202,18 +206,16 @@ impl Session {
             staging: None,
             transform,
             direct3d,
-            inputs: 0,
             runtime,
         })
     }
 
     fn decode(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
-        let sample = input_sample(unit, self.inputs)?;
+        let sample = input_sample(unit)?;
         // SAFETY: decoders have one input stream, number zero, and the drain after every
         // unit leaves the decoder ready for input.
-        unsafe { self.transform.transform.ProcessInput(0, &sample, 0) }
+        unsafe { self.transform.decoder.ProcessInput(0, &sample, 0) }
             .at("IMFTransform::ProcessInput")?;
-        self.inputs += 1;
         self.drain()
     }
 
@@ -229,21 +231,7 @@ impl Session {
     /// Takes every picture the decoder has completed, keeping the newest, until it needs
     /// more input.
     fn drain(&mut self) -> Result<(), DecodeError> {
-        let decoder = &self.transform.transform;
         loop {
-            // SAFETY: decoders have one output stream, number zero.
-            let stream = unsafe { decoder.GetOutputStreamInfo(0) }
-                .at("IMFTransform::GetOutputStreamInfo")?;
-            // A decoder that decodes through DXVA hands out its own samples in Direct3D
-            // textures; one that fell back to software would want samples from us.
-            let provides =
-                MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0;
-            if stream.dwFlags & provides.cast_unsigned() == 0 {
-                return Err(DecodeError::Unsupported {
-                    lack: "decodes in software rather than on the GPU",
-                });
-            }
-
             let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
                 dwStreamID: 0,
                 pSample: ManuallyDrop::new(None),
@@ -251,8 +239,13 @@ impl Session {
                 pEvents: ManuallyDrop::new(None),
             }];
             let mut status = 0;
-            // SAFETY: the decoder provides its own samples, so the buffer starts empty.
-            let result = unsafe { decoder.ProcessOutput(0, &mut buffers, &raw mut status) };
+            // SAFETY: the negotiation checked that the decoder provides its own samples, so
+            // the buffer starts empty.
+            let result = unsafe {
+                self.transform
+                    .decoder
+                    .ProcessOutput(0, &mut buffers, &raw mut status)
+            };
             let [buffer] = buffers;
             // The caller owns whatever sample and events the decoder filled in, success or not.
             let sample = ManuallyDrop::into_inner(buffer.pSample);
@@ -260,20 +253,17 @@ impl Session {
             match result {
                 Ok(()) => {
                     if let Some(sample) = sample {
-                        // SAFETY: the decoder has an output type, the one it decoded into.
-                        let output_type = unsafe { decoder.GetOutputCurrentType(0) }
-                            .at("IMFTransform::GetOutputCurrentType")?;
-                        self.newest = Some(Picture {
-                            sample,
-                            format: OutputFormat::of(&output_type)?,
-                        });
+                        let format = self.transform.format.ok_or(DecodeError::Unsupported {
+                            lack: "output a picture before naming its size",
+                        })?;
+                        self.newest = Some(Picture { sample, format });
                     }
                 }
                 Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
                 // The stream's size or format changed, and the decoder offers new output
                 // types; the picture comes from the next call.
                 Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                    set_nv12_output(decoder)?;
+                    self.transform.negotiate_nv12()?;
                 }
                 Err(source) => {
                     return Err(DecodeError::Call {
@@ -285,7 +275,8 @@ impl Session {
         }
     }
 
-    /// Copies `picture` from its decoder texture into host memory.
+    /// Copies the visible rectangle of `picture` from its decoder texture into tight host
+    /// planes.
     fn copy_to_host(&mut self, picture: &Picture) -> Result<Storage, DecodeError> {
         // SAFETY: the sample is valid; a decoder sample holds one buffer.
         let buffer =
@@ -309,9 +300,19 @@ impl Session {
                 lack: "decodes into a texture that is not NV12",
             });
         }
+        let OutputFormat {
+            visible,
+            color_space,
+        } = picture.format;
+        let layout_error = DecodeError::TextureLayout {
+            width: source.Width,
+            height: source.Height,
+        };
+        if !visible.fits(source.Width, source.Height) {
+            return Err(layout_error);
+        }
 
         let staging = self.staging(source.Width, source.Height)?;
-        let rows = source.Height + source.Height.div_ceil(2);
         // SAFETY: both textures are NV12 on this device, and the staging texture has the
         // size of one subresource of the source, which the copy fills.
         unsafe {
@@ -339,26 +340,30 @@ impl Session {
                 .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&raw mut mapped))
         }
         .at("ID3D11DeviceContext::Map")?;
-        let length = mapped.RowPitch as usize * rows as usize;
-        let bytes = if mapped.pData.is_null() {
-            Vec::new()
+        let planes = if mapped.pData.is_null() {
+            None
         } else {
+            let pitch = mapped.RowPitch as usize;
+            let texture_rows = source.Height + source.Height.div_ceil(2);
             // SAFETY: a mapped NV12 texture holds its luma rows and then its chroma rows,
             // each `RowPitch` bytes long, until `Unmap`.
-            unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), length) }.to_vec()
+            let mapped_bytes = unsafe {
+                std::slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch * texture_rows as usize)
+            };
+            visible.copy_planes(mapped_bytes, pitch, source.Height)
         };
         // SAFETY: the staging texture was mapped above.
         unsafe { self.direct3d.context.Unmap(&staging, 0) };
-
-        Storage::new(
-            bytes,
-            TextureLayout {
-                bytes_per_row: mapped.RowPitch,
-                width: source.Width,
-                height: source.Height,
+        let HostPlanes { luma, chroma } = planes.ok_or(layout_error)?;
+        Ok(Storage {
+            luma,
+            chroma,
+            size: FrameSize {
+                width: visible.width,
+                height: visible.height,
             },
-            picture.format,
-        )
+            color_space,
+        })
     }
 
     /// Returns the staging texture for decoder textures of `width` by `height`, creating it
@@ -448,11 +453,11 @@ impl Device {
     }
 }
 
-/// Opens the first decoder transform for `codec` that decodes on the device of `manager`.
+/// Opens Microsoft's decoder transform for `codec` on the device of `manager`.
 fn find_transform(codec: Codec, manager: &IMFDXGIDeviceManager) -> Result<Transform, DecodeError> {
-    let subtype = match codec {
-        Codec::H264 => MFVideoFormat_H264,
-        Codec::H265 => MFVideoFormat_HEVC,
+    let (subtype, clsid) = match codec {
+        Codec::H264 => (MFVideoFormat_H264, CLSID_MSH264DecoderMFT),
+        Codec::H265 => (MFVideoFormat_HEVC, CLSID_MSH265DecoderMFT),
     };
     let input = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
@@ -475,13 +480,13 @@ fn find_transform(codec: Codec, manager: &IMFDXGIDeviceManager) -> Result<Transf
     .at("MFTEnumEx")?;
     // SAFETY: MFTEnumEx returned the array and its length, and nothing else owns it.
     let activates = unsafe { take_activates(array, count) };
-    for activate in activates {
-        match Transform::open(activate, subtype, manager) {
-            Ok(transform) => return Ok(transform),
-            Err(err) => tracing::debug!(%err, "decoder transform unusable"),
-        }
-    }
-    Err(DecodeError::NoHardware { codec })
+    let microsoft = activates.into_iter().find(|activate| {
+        // SAFETY: the activation object is valid and the key lives through the call.
+        unsafe { activate.GetGUID(&MFT_TRANSFORM_CLSID_Attribute) }
+            .is_ok_and(|transform_clsid| transform_clsid == clsid)
+    });
+    let activate = microsoft.ok_or(DecodeError::NoHardware { codec })?;
+    Transform::open(activate, subtype, manager)
 }
 
 /// Moves the activation objects out of an array that `MFTEnumEx` returned, and frees it.
@@ -505,7 +510,10 @@ unsafe fn take_activates(array: *mut Option<IMFActivate>, count: u32) -> Vec<IMF
 /// A decoder transform, which shuts down through its activation object when dropped.
 struct Transform {
     activate: IMFActivate,
-    transform: IMFTransform,
+    decoder: IMFTransform,
+    /// The format of the negotiated output type, or `None` while the decoder has not named
+    /// the picture size, before the first stream change.
+    format: Option<OutputFormat>,
 }
 
 impl Transform {
@@ -517,13 +525,14 @@ impl Transform {
         manager: &IMFDXGIDeviceManager,
     ) -> Result<Self, DecodeError> {
         // SAFETY: the activation object is valid; `Transform` shuts the object down on drop.
-        let transform = unsafe { activate.ActivateObject::<IMFTransform>() }
+        let decoder = unsafe { activate.ActivateObject::<IMFTransform>() }
             .at("IMFActivate::ActivateObject")?;
-        let transform = Self {
+        let mut transform = Self {
             activate,
-            transform,
+            decoder,
+            format: None,
         };
-        let decoder = &transform.transform;
+        let decoder = &transform.decoder;
 
         // SAFETY: the transform is valid.
         let attributes = unsafe { decoder.GetAttributes() }.at("IMFTransform::GetAttributes")?;
@@ -547,10 +556,13 @@ impl Transform {
         unsafe { input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video) }.at("MF_MT_MAJOR_TYPE")?;
         // SAFETY: as above.
         unsafe { input.SetGUID(&MF_MT_SUBTYPE, &raw const subtype) }.at("MF_MT_SUBTYPE")?;
+        // A GPU that cannot decode the stream through DXVA fails here, with
+        // `MF_E_UNSUPPORTED_D3D_TYPE`.
         // SAFETY: decoders have one input stream, number zero.
         unsafe { decoder.SetInputType(0, &input, 0) }.at("IMFTransform::SetInputType")?;
-        set_nv12_output(decoder)?;
+        transform.negotiate_nv12()?;
 
+        let decoder = &transform.decoder;
         // Streaming starts here, so the decoder allocates its resources now rather than on
         // the first unit.
         // SAFETY: the transform is configured, and these messages carry no parameter.
@@ -560,6 +572,28 @@ impl Transform {
         unsafe { decoder.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0) }
             .at("MFT_MESSAGE_NOTIFY_START_OF_STREAM")?;
         Ok(transform)
+    }
+
+    /// Sets the first NV12 output type the decoder offers, and reads the allocation model
+    /// and the picture format it implies.
+    fn negotiate_nv12(&mut self) -> Result<(), DecodeError> {
+        let output = nv12_output_type(&self.decoder)?;
+        // SAFETY: the type is one the decoder offered for its only output stream.
+        unsafe { self.decoder.SetOutputType(0, &output, 0) }.at("IMFTransform::SetOutputType")?;
+        // SAFETY: decoders have one output stream, number zero.
+        let stream = unsafe { self.decoder.GetOutputStreamInfo(0) }
+            .at("IMFTransform::GetOutputStreamInfo")?;
+        // A decoder that decodes through DXVA hands out its own samples in Direct3D
+        // textures; one in software would want samples from us.
+        let provides =
+            MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0;
+        if stream.dwFlags & provides.cast_unsigned() == 0 {
+            return Err(DecodeError::Unsupported {
+                lack: "decodes in software rather than on the GPU",
+            });
+        }
+        self.format = OutputFormat::of(&output)?;
+        Ok(())
     }
 }
 
@@ -578,8 +612,8 @@ fn flag(attributes: &IMFAttributes, key: &GUID) -> bool {
     unsafe { attributes.GetUINT32(key) }.is_ok_and(|value| value != 0)
 }
 
-/// Sets the first NV12 output type the decoder offers.
-fn set_nv12_output(decoder: &IMFTransform) -> Result<(), DecodeError> {
+/// Returns the first NV12 output type the decoder offers.
+fn nv12_output_type(decoder: &IMFTransform) -> Result<IMFMediaType, DecodeError> {
     for index in 0..u32::MAX {
         // SAFETY: decoders have one output stream, number zero.
         let offered = match unsafe { decoder.GetOutputAvailableType(0, index) } {
@@ -595,9 +629,7 @@ fn set_nv12_output(decoder: &IMFTransform) -> Result<(), DecodeError> {
         // SAFETY: the media type is valid.
         let subtype = unsafe { offered.GetGUID(&MF_MT_SUBTYPE) };
         if subtype.is_ok_and(|subtype| subtype == MFVideoFormat_NV12) {
-            // SAFETY: the type is one the decoder offered for this stream.
-            return unsafe { decoder.SetOutputType(0, &offered, 0) }
-                .at("IMFTransform::SetOutputType");
+            return Ok(offered);
         }
     }
     Err(DecodeError::Unsupported {
@@ -605,8 +637,8 @@ fn set_nv12_output(decoder: &IMFTransform) -> Result<(), DecodeError> {
     })
 }
 
-/// Copies `unit` into a Media Foundation sample with sample time `time`.
-fn input_sample(unit: AccessUnit<'_>, time: i64) -> Result<IMFSample, DecodeError> {
+/// Copies `unit` into a Media Foundation sample.
+fn input_sample(unit: AccessUnit<'_>) -> Result<IMFSample, DecodeError> {
     let length = u32::try_from(unit.data.len()).map_err(|_| DecodeError::UnitTooLarge {
         length: unit.data.len(),
     })?;
@@ -629,37 +661,48 @@ fn input_sample(unit: AccessUnit<'_>, time: i64) -> Result<IMFSample, DecodeErro
     // SAFETY: the buffer holds `length` valid bytes.
     unsafe { buffer.SetCurrentLength(length) }.at("IMFMediaBuffer::SetCurrentLength")?;
 
-    // SAFETY: creates an empty sample that we own, and the calls below fill it.
+    // SAFETY: creates an empty sample that we own.
     let sample = unsafe { MFCreateSample() }.at("MFCreateSample")?;
     // SAFETY: the sample and buffer are valid, and the sample retains the buffer.
     unsafe { sample.AddBuffer(&buffer) }.at("IMFSample::AddBuffer")?;
-    // SAFETY: the sample is valid.
-    unsafe { sample.SetSampleTime(time) }.at("IMFSample::SetSampleTime")?;
-    if unit.is_keyframe() {
-        // SAFETY: the sample is valid.
-        unsafe { sample.SetUINT32(&MFSampleExtension_CleanPoint, 1) }
-            .at("MFSampleExtension_CleanPoint")?;
-    }
     Ok(sample)
 }
 
-/// The size and colours of the pictures an output type describes.
+/// The visible picture and colours of an output type.
 #[derive(Clone, Copy)]
 struct OutputFormat {
-    size: FrameSize,
+    visible: Visible,
     color_space: ColorSpace,
 }
 
 impl OutputFormat {
-    fn of(media_type: &IMFMediaType) -> Result<Self, DecodeError> {
+    /// Reads the format of `media_type`, or `None` when it does not name a picture size yet.
+    fn of(media_type: &IMFMediaType) -> Result<Option<Self>, DecodeError> {
         // SAFETY: the media type is valid.
-        let packed = unsafe { media_type.GetUINT64(&MF_MT_FRAME_SIZE) }.at("MF_MT_FRAME_SIZE")?;
-        // The width is in the upper 32 bits, the height in the lower.
-        let [w0, w1, w2, w3, h0, h1, h2, h3] = packed.to_be_bytes();
-        let frame = FrameSize {
-            width: u32::from_be_bytes([w0, w1, w2, w3]),
-            height: u32::from_be_bytes([h0, h1, h2, h3]),
+        let Ok(packed) = (unsafe { media_type.GetUINT64(&MF_MT_FRAME_SIZE) }) else {
+            return Ok(None);
         };
+        let frame = frame_size(packed);
+        if frame.width == 0 || frame.height == 0 {
+            return Ok(None);
+        }
+        // The display aperture names the picture to show, such as 1920x1080 in a 1920x1088
+        // frame; without one, the geometric aperture does, and without that, the frame.
+        let aperture = aperture(media_type, &MF_MT_MINIMUM_DISPLAY_APERTURE)
+            .or_else(|| aperture(media_type, &MF_MT_GEOMETRIC_APERTURE));
+        let visible = match aperture {
+            Some(area) => Visible::of(area).ok_or(DecodeError::Aperture)?,
+            None => Visible {
+                left: 0,
+                top: 0,
+                width: frame.width,
+                height: frame.height,
+            },
+        };
+        if !visible.fits(frame.width, frame.height) {
+            return Err(DecodeError::Aperture);
+        }
+
         // SAFETY: the media type is valid.
         let matrix = match unsafe { media_type.GetUINT32(&MF_MT_YUV_MATRIX) } {
             Ok(matrix) if matrix == MFVideoTransferMatrix_BT601.0.cast_unsigned() => {
@@ -670,18 +713,28 @@ impl OutputFormat {
         // SAFETY: the media type is valid.
         let full_range = unsafe { media_type.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) }
             .is_ok_and(|range| range == MFNominalRange_0_255.0.cast_unsigned());
-        Ok(Self {
-            size: display_aperture(media_type).unwrap_or(frame),
+        Ok(Some(Self {
+            visible,
             color_space: ColorSpace { matrix, full_range },
-        })
+        }))
     }
 }
 
-/// Returns the size of the picture to show, which decoders give when it is smaller than
-/// the frame, such as 1920x1080 in a 1920x1088 frame.
-///
-/// The aperture's offset is ignored, because encoders crop only at the right and bottom.
-fn display_aperture(media_type: &IMFMediaType) -> Option<FrameSize> {
+/// Unpacks `MF_MT_FRAME_SIZE`, which holds the width in its upper 32 bits and the height in
+/// its lower 32.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "each half of the attribute is one 32-bit dimension"
+)]
+fn frame_size(packed: u64) -> FrameSize {
+    FrameSize {
+        width: (packed >> 32) as u32,
+        height: packed as u32,
+    }
+}
+
+/// Reads the aperture `key` of `media_type`, or `None` when the type has none.
+fn aperture(media_type: &IMFMediaType, key: &GUID) -> Option<MFVideoArea> {
     let mut area = MFVideoArea::default();
     let mut blob_size = 0;
     // SAFETY: `area` is plain integers, so any bytes form a valid value, and the slice
@@ -690,21 +743,116 @@ fn display_aperture(media_type: &IMFMediaType) -> Option<FrameSize> {
         std::slice::from_raw_parts_mut((&raw mut area).cast::<u8>(), size_of::<MFVideoArea>())
     };
     // SAFETY: the media type is valid and the buffer is writable for its length.
-    unsafe {
-        media_type.GetBlob(
-            &MF_MT_MINIMUM_DISPLAY_APERTURE,
-            bytes,
-            Some(&raw mut blob_size),
-        )
+    unsafe { media_type.GetBlob(key, bytes, Some(&raw mut blob_size)) }.ok()?;
+    (blob_size as usize == size_of::<MFVideoArea>()).then_some(area)
+}
+
+/// The rectangle of a decoded frame to show, in pixels from its top-left corner.
+#[derive(Clone, Copy)]
+struct Visible {
+    left: u32,
+    top: u32,
+    width: u32,
+    height: u32,
+}
+
+impl Visible {
+    /// Converts an aperture, or returns `None` when it has a fractional, negative or odd
+    /// origin, which 4:2:0 chroma cannot start at, or no area.
+    fn of(area: MFVideoArea) -> Option<Self> {
+        let MFVideoArea {
+            OffsetX: left,
+            OffsetY: top,
+            Area: size,
+        } = area;
+        if left.fract != 0 || top.fract != 0 {
+            return None;
+        }
+        let visible = Self {
+            left: u32::try_from(left.value).ok()?,
+            top: u32::try_from(top.value).ok()?,
+            width: u32::try_from(size.cx).ok()?,
+            height: u32::try_from(size.cy).ok()?,
+        };
+        let usable = visible.width > 0
+            && visible.height > 0
+            && visible.left.is_multiple_of(2)
+            && visible.top.is_multiple_of(2);
+        usable.then_some(visible)
     }
-    .ok()?;
-    if blob_size as usize != size_of::<MFVideoArea>() {
-        return None;
+
+    /// Whether the rectangle lies within a frame of `width` by `height`.
+    fn fits(self, width: u32, height: u32) -> bool {
+        self.left
+            .checked_add(self.width)
+            .is_some_and(|right| right <= width)
+            && self
+                .top
+                .checked_add(self.height)
+                .is_some_and(|bottom| bottom <= height)
     }
-    Some(FrameSize {
-        width: u32::try_from(area.Area.cx).ok()?,
-        height: u32::try_from(area.Area.cy).ok()?,
-    })
+
+    /// Copies the visible luma and chroma rows out of a mapped NV12 texture of
+    /// `texture_height` rows, each `pitch` bytes long, or returns `None` when a row lies
+    /// outside `mapped`.
+    fn copy_planes(self, mapped: &[u8], pitch: usize, texture_height: u32) -> Option<HostPlanes> {
+        let luma = copy_rows(
+            mapped,
+            pitch,
+            RowRange {
+                first: self.top as usize,
+                count: self.height as usize,
+                start: self.left as usize,
+                length: self.width as usize,
+            },
+        )?;
+        // The chroma rows follow the luma rows of the whole texture, each holding two
+        // bytes per two pixels, so the visible part starts `left` bytes in.
+        let chroma = copy_rows(
+            mapped,
+            pitch,
+            RowRange {
+                first: (texture_height + self.top / 2) as usize,
+                count: self.height.div_ceil(2) as usize,
+                start: self.left as usize,
+                length: self.width.div_ceil(2) as usize * 2,
+            },
+        )?;
+        Some(HostPlanes { luma, chroma })
+    }
+}
+
+/// Rows to copy from a mapped texture.
+#[derive(Clone, Copy)]
+struct RowRange {
+    first: usize,
+    count: usize,
+    /// The first byte of each row to copy.
+    start: usize,
+    /// How many bytes of each row to copy.
+    length: usize,
+}
+
+/// Copies `rows` out of `mapped`, whose rows are `pitch` bytes apart, into a tight plane.
+fn copy_rows(mapped: &[u8], pitch: usize, rows: RowRange) -> Option<Vec<u8>> {
+    let RowRange {
+        first,
+        count,
+        start,
+        length,
+    } = rows;
+    let mut plane = Vec::with_capacity(count * length);
+    for row in first..first + count {
+        let offset = row * pitch + start;
+        plane.extend_from_slice(mapped.get(offset..offset + length)?);
+    }
+    Some(plane)
+}
+
+/// The visible NV12 planes of a picture, each row exactly as long as its visible part.
+struct HostPlanes {
+    luma: Vec<u8>,
+    chroma: Vec<u8>,
 }
 
 /// COM and Media Foundation started on this thread until it drops.
@@ -747,53 +895,15 @@ impl Drop for Runtime {
     }
 }
 
-/// The memory layout of a mapped NV12 texture.
-#[derive(Clone, Copy)]
-struct TextureLayout {
-    bytes_per_row: u32,
-    width: u32,
-    height: u32,
-}
-
-/// A decoded NV12 picture in host memory.
+/// A decoded NV12 picture in host memory, in tight planes of its visible rectangle.
 pub(crate) struct Storage {
-    bytes: Vec<u8>,
-    bytes_per_row: u32,
-    /// Where the chroma plane starts, after the luma rows of the whole texture.
-    chroma_offset: usize,
+    luma: Vec<u8>,
+    chroma: Vec<u8>,
     size: FrameSize,
     color_space: ColorSpace,
 }
 
 impl Storage {
-    fn new(
-        bytes: Vec<u8>,
-        texture: TextureLayout,
-        format: OutputFormat,
-    ) -> Result<Self, DecodeError> {
-        let TextureLayout {
-            bytes_per_row,
-            width,
-            height,
-        } = texture;
-        let OutputFormat { size, color_space } = format;
-        let chroma_offset = bytes_per_row as usize * height as usize;
-        let fits = size.width <= width
-            && size.height <= height
-            && width <= bytes_per_row
-            && bytes.len() >= chroma_offset + bytes_per_row as usize * height.div_ceil(2) as usize;
-        if !fits {
-            return Err(DecodeError::TextureLayout { width, height });
-        }
-        Ok(Self {
-            bytes,
-            bytes_per_row,
-            chroma_offset,
-            size,
-            color_space,
-        })
-    }
-
     pub(crate) fn size(&self) -> FrameSize {
         self.size
     }
@@ -803,26 +913,17 @@ impl Storage {
     }
 
     pub(crate) fn nv12(&self) -> Nv12<'_> {
-        let FrameSize { height, .. } = self.size;
-        let chroma_rows = height.div_ceil(2);
-        let luma_length = self.bytes_per_row as usize * height as usize;
-        let chroma_length = self.bytes_per_row as usize * chroma_rows as usize;
-        // `Storage::new` checked that both planes lie within the bytes.
-        let luma = self.bytes.get(..luma_length).unwrap_or_default();
-        let chroma = self
-            .bytes
-            .get(self.chroma_offset..self.chroma_offset + chroma_length)
-            .unwrap_or_default();
+        let FrameSize { width, height } = self.size;
         Nv12 {
             luma: Plane {
-                bytes: luma,
-                bytes_per_row: self.bytes_per_row,
+                bytes: &self.luma,
+                bytes_per_row: width,
                 rows: height,
             },
             chroma: Plane {
-                bytes: chroma,
-                bytes_per_row: self.bytes_per_row,
-                rows: chroma_rows,
+                bytes: &self.chroma,
+                bytes_per_row: width.div_ceil(2) * 2,
+                rows: height.div_ceil(2),
             },
         }
     }

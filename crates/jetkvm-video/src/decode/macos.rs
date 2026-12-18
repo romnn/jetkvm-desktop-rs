@@ -5,11 +5,12 @@
 //! [`Storage`] keeps the newest buffer locked for reading, so the renderer uploads its planes
 //! straight from the memory the decoder wrote, which Apple silicon shares with the GPU.
 
+use std::collections::BTreeMap;
 use std::ffi::{c_int, c_void};
 use std::ptr::{self, NonNull};
 
 use objc2_core_foundation::{
-    CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, Type,
+    CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGFloat, CGRect, Type,
 };
 use objc2_core_media::{
     CMBlockBuffer, CMFormatDescription, CMSampleBuffer, CMTime,
@@ -19,11 +20,10 @@ use objc2_core_media::{
     kCMFormatDescriptionYCbCrMatrix_ITU_R_601_4,
 };
 use objc2_core_video::{
-    CVImageBuffer, CVPixelBuffer, CVPixelBufferGetBaseAddressOfPlane,
+    CVImageBuffer, CVImageBufferGetCleanRect, CVPixelBuffer, CVPixelBufferGetBaseAddressOfPlane,
     CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane,
-    CVPixelBufferGetPixelFormatType, CVPixelBufferGetPlaneCount, CVPixelBufferGetWidth,
-    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
-    kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey,
+    CVPixelBufferGetPixelFormatType, CVPixelBufferGetPlaneCount, CVPixelBufferLockBaseAddress,
+    CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey,
     kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
 };
@@ -36,7 +36,7 @@ use objc2_video_toolbox::{
 use crate::frame::{
     AccessUnit, Codec, ColorMatrix, ColorSpace, DecodedFrame, FrameSize, Nv12, Plane,
 };
-use crate::nal::NalKind;
+use crate::nal::{NalKind, ParameterSetKind};
 
 /// The status of success, which `OSStatus` calls `noErr` and `CVReturn` `kCVReturnSuccess`.
 const NO_ERROR: i32 = 0;
@@ -53,9 +53,12 @@ pub enum DecodeError {
         /// The codec.
         codec: Codec,
     },
-    /// The stream has not carried the parameter sets to decode with since the last reset.
+    /// The stream has not yet carried every kind of parameter set the codec needs.
     #[error("waiting for a keyframe with its parameter sets")]
     MissingParameterSets,
+    /// A parameter set ends before the ID it declares.
+    #[error("parameter set without an ID")]
+    MalformedParameterSet,
     /// A NAL unit does not fit the four-byte length that precedes it in a sample.
     #[error("NAL unit of {length} bytes too large")]
     UnitTooLarge {
@@ -82,30 +85,30 @@ pub enum DecodeError {
         /// The CoreVideo pixel format code.
         format: u32,
     },
-    /// The decoded planes are smaller than the picture they hold.
-    #[error("decoded picture of {width}x{height} has too small planes")]
+    /// The decoded picture's visible rectangle does not lie within its planes.
+    #[error("decoded picture's visible rectangle {rect:?} does not fit its planes")]
     PlaneLayout {
-        /// Width in pixels.
-        width: usize,
-        /// Height in pixels.
-        height: usize,
+        /// The clean rectangle CoreVideo reports, with its origin at the lower left.
+        rect: CGRect,
     },
 }
 
 pub(crate) struct Decoder {
+    /// The codec of the stream that the parameter sets belong to.
+    codec: Option<Codec>,
+    parameter_sets: ParameterSets,
     session: Option<Session>,
-    /// The newest decoded picture that has not been taken.
-    newest: Option<Picture>,
     /// The length-prefixed NAL units of the access unit being decoded.
     sample: Vec<u8>,
 }
 
 impl Decoder {
-    /// Returns a decoder that opens a session on the first parameter sets.
+    /// Returns a decoder that opens a session once it has the parameter sets.
     pub(crate) fn new() -> Self {
         Self {
+            codec: None,
+            parameter_sets: ParameterSets::default(),
             session: None,
-            newest: None,
             sample: Vec::new(),
         }
     }
@@ -113,94 +116,142 @@ impl Decoder {
     pub(crate) fn decode(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
         let decoded = self.decode_unit(unit);
         if decoded.is_err() {
-            // The next session opens from the parameter sets before the next keyframe,
-            // from which the caller feeds the decoder after an error.
+            // The session goes with any picture it has not handed out; the next one opens
+            // on the next unit, which the caller feeds from a keyframe on.
             self.session = None;
         }
         decoded
     }
 
     fn decode_unit(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
-        // Parameter sets go into the format description, everything else into the sample.
-        let mut parameter_sets = Vec::new();
-        self.sample.clear();
-        for nal in unit.nal_units() {
-            if nal.kind == NalKind::ParameterSet {
-                parameter_sets.push(nal.bytes);
-                continue;
-            }
-            let length = u32::try_from(nal.bytes.len()).map_err(|_| DecodeError::UnitTooLarge {
-                length: nal.bytes.len(),
-            })?;
-            self.sample.extend_from_slice(&length.to_be_bytes());
-            self.sample.extend_from_slice(nal.bytes);
-        }
-
-        // Invalidate a session that does not fit first, so two never hold the hardware at once.
-        if self
-            .session
-            .as_ref()
-            .is_some_and(|session| !session.accepts(unit.codec, &parameter_sets))
-        {
+        if self.codec != Some(unit.codec) {
+            self.codec = Some(unit.codec);
+            self.parameter_sets = ParameterSets::default();
             self.session = None;
         }
-        let session = match &mut self.session {
-            Some(session) => session,
-            None if parameter_sets.is_empty() => return Err(DecodeError::MissingParameterSets),
-            None => self
-                .session
-                .insert(Session::open(unit.codec, &parameter_sets)?),
-        };
+
+        // Parameter sets go into the stored sets, everything else into the sample.
+        let mut changed = false;
+        self.sample.clear();
+        for nal in unit.nal_units() {
+            match nal.kind {
+                NalKind::ParameterSet { kind, id } => {
+                    let id = id.ok_or(DecodeError::MalformedParameterSet)?;
+                    changed |= self.parameter_sets.store(kind, id, nal.bytes);
+                }
+                NalKind::Other => {
+                    let length =
+                        u32::try_from(nal.bytes.len()).map_err(|_| DecodeError::UnitTooLarge {
+                            length: nal.bytes.len(),
+                        })?;
+                    self.sample.extend_from_slice(&length.to_be_bytes());
+                    self.sample.extend_from_slice(nal.bytes);
+                }
+            }
+        }
+
+        // New sets need a new format description and so a new session; the old one goes
+        // first, so two never hold the hardware at once.
+        if changed {
+            self.session = None;
+        }
         if self.sample.is_empty() {
             return Ok(());
         }
-        if let Some(buffer) = session.decode(&self.sample)? {
-            self.newest = Some(Picture {
-                buffer,
-                color_space: session.color_space,
-            });
-        }
-        Ok(())
+        let session = match &mut self.session {
+            Some(session) => session,
+            None => self
+                .session
+                .insert(Session::open(unit.codec, &self.parameter_sets)?),
+        };
+        session.decode(&self.sample)
     }
 
     pub(crate) fn take_picture(&mut self) -> Result<Option<DecodedFrame>, DecodeError> {
-        let Some(picture) = self.newest.take() else {
+        let Some(session) = self.session.as_mut() else {
+            return Ok(None);
+        };
+        let Some(buffer) = session.newest.take() else {
             return Ok(None);
         };
         Ok(Some(DecodedFrame {
-            storage: Storage::new(picture)?,
+            storage: Storage::new(buffer, session.color_space)?,
         }))
     }
 }
 
-/// A decoded picture and how its samples map to colours.
-struct Picture {
-    buffer: CFRetained<CVPixelBuffer>,
-    color_space: ColorSpace,
+/// The parameter sets the stream has carried, by kind and by the ID each declares.
+///
+/// A set replaces the stored one of its kind with the same ID, as in the decoding process
+/// of both codecs, so a unit may update any subset of them.
+#[derive(Default)]
+struct ParameterSets {
+    video: BTreeMap<u32, Vec<u8>>,
+    sequence: BTreeMap<u32, Vec<u8>>,
+    picture: BTreeMap<u32, Vec<u8>>,
 }
 
-/// A decompression session for one set of parameter sets.
+impl ParameterSets {
+    /// Stores `bytes` as the set of `kind` with `id`, and returns whether that changed the
+    /// stored sets.
+    fn store(&mut self, kind: ParameterSetKind, id: u32, bytes: &[u8]) -> bool {
+        let sets = match kind {
+            ParameterSetKind::Video => &mut self.video,
+            ParameterSetKind::Sequence => &mut self.sequence,
+            ParameterSetKind::Picture => &mut self.picture,
+        };
+        if sets
+            .get(&id)
+            .is_some_and(|stored| stored.as_slice() == bytes)
+        {
+            return false;
+        }
+        sets.insert(id, bytes.to_vec());
+        true
+    }
+
+    /// Returns every stored set in the order `CoreMedia` takes them, VPS, SPS and then PPS,
+    /// or `None` while a kind that `codec` needs is missing.
+    fn ordered(&self, codec: Codec) -> Option<Vec<&[u8]>> {
+        let needs_video = codec == Codec::H265;
+        let complete = !self.sequence.is_empty()
+            && !self.picture.is_empty()
+            && (!needs_video || !self.video.is_empty());
+        complete.then(|| {
+            self.video
+                .values()
+                .chain(self.sequence.values())
+                .chain(self.picture.values())
+                .map(Vec::as_slice)
+                .collect()
+        })
+    }
+}
+
+/// A decompression session for one version of the stored parameter sets.
 struct Session {
-    codec: Codec,
-    parameter_sets: Vec<Vec<u8>>,
     format: CFRetained<CMFormatDescription>,
     /// The colours the parameter sets describe, which every picture of the session shares.
     color_space: ColorSpace,
     decompression: CFRetained<VTDecompressionSession>,
+    /// The newest decoded picture that has not been taken.
+    newest: Option<CFRetained<CVPixelBuffer>>,
 }
 
 impl Session {
-    fn open(codec: Codec, parameter_sets: &[&[u8]]) -> Result<Self, DecodeError> {
-        let format = format_description(codec, parameter_sets)?;
+    fn open(codec: Codec, parameter_sets: &ParameterSets) -> Result<Self, DecodeError> {
+        let parameter_sets = parameter_sets
+            .ordered(codec)
+            .ok_or(DecodeError::MissingParameterSets)?;
+        let format = format_description(codec, &parameter_sets)?;
         let color_space = color_space(&format);
 
         // SAFETY: the keys are VideoToolbox's and CoreVideo's constant strings.
-        let (hardware_key, formats_key, io_surface_key, metal_key) = unsafe {
+        let (hardware_key, formats_key, io_surface_key) = unsafe {
             (
                 kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder,
                 kCVPixelBufferPixelFormatTypeKey,
                 kCVPixelBufferIOSurfacePropertiesKey,
-                kCVPixelBufferMetalCompatibilityKey,
             )
         };
         let yes: &CFType = CFBoolean::new(true);
@@ -211,8 +262,8 @@ impl Session {
         // An empty IOSurface dictionary asks for IOSurface-backed buffers with default options.
         let io_surface = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
         let attributes = CFDictionary::<CFString, CFType>::from_slices(
-            &[formats_key, io_surface_key, metal_key],
-            &[pixel_format.as_ref(), io_surface.as_ref(), yes],
+            &[formats_key, io_surface_key],
+            &[pixel_format.as_ref(), io_surface.as_ref()],
         );
 
         let record = VTDecompressionOutputCallbackRecord {
@@ -240,29 +291,16 @@ impl Session {
         let session = unsafe { created("VTDecompressionSessionCreate", session)? };
         tracing::info!(?codec, "hardware decoder open");
         Ok(Self {
-            codec,
-            parameter_sets: parameter_sets.iter().map(|set| set.to_vec()).collect(),
             format,
             color_space,
             decompression: session,
+            newest: None,
         })
     }
 
-    /// Whether this session decodes `codec` with `parameter_sets`, where an access unit
-    /// without parameter sets keeps the current ones.
-    fn accepts(&self, codec: Codec, parameter_sets: &[&[u8]]) -> bool {
-        self.codec == codec
-            && (parameter_sets.is_empty()
-                || self
-                    .parameter_sets
-                    .iter()
-                    .map(Vec::as_slice)
-                    .eq(parameter_sets.iter().copied()))
-    }
-
-    /// Decodes one sample of length-prefixed NAL units and returns its picture, if the
-    /// decoder completed one.
-    fn decode(&self, sample: &[u8]) -> Result<Option<CFRetained<CVPixelBuffer>>, DecodeError> {
+    /// Decodes one sample of length-prefixed NAL units, keeping its picture as the newest
+    /// if the decoder completed one.
+    fn decode(&mut self, sample: &[u8]) -> Result<(), DecodeError> {
         let sample_buffer = self.sample_buffer(sample)?;
         let mut output = Output {
             status: NO_ERROR,
@@ -281,7 +319,10 @@ impl Session {
         };
         check("VTDecompressionSessionDecodeFrame", status)?;
         check("decoding a frame", output.status)?;
-        Ok(output.picture)
+        if let Some(picture) = output.picture {
+            self.newest = Some(picture);
+        }
+        Ok(())
     }
 
     /// Copies `sample`, which must not be empty, into a sample buffer of one frame.
@@ -436,21 +477,17 @@ pub(crate) struct Storage {
 unsafe impl Send for Storage {}
 
 impl Storage {
-    fn new(picture: Picture) -> Result<Self, DecodeError> {
-        let Picture {
-            buffer,
-            color_space,
-        } = picture;
+    fn new(
+        buffer: CFRetained<CVPixelBuffer>,
+        color_space: ColorSpace,
+    ) -> Result<Self, DecodeError> {
         let format = CVPixelBufferGetPixelFormatType(&buffer);
         if format != nv12_format(color_space.full_range) {
             return Err(DecodeError::PixelFormat { format });
         }
-        let (width, height) = (
-            CVPixelBufferGetWidth(&buffer),
-            CVPixelBufferGetHeight(&buffer),
-        );
-        let layout_error = DecodeError::PlaneLayout { width, height };
-        let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height)) else {
+        let rect = CVImageBufferGetCleanRect(&buffer);
+        let layout_error = DecodeError::PlaneLayout { rect };
+        let Some(visible) = Visible::of(rect, CVPixelBufferGetHeight(&buffer)) else {
             return Err(layout_error);
         };
         if CVPixelBufferGetPlaneCount(&buffer) != 2 {
@@ -458,10 +495,35 @@ impl Storage {
         }
 
         let buffer = LockedBuffer::lock(buffer)?;
-        // The chroma plane holds two bytes per two-by-two block of pixels.
+        let Visible {
+            left,
+            top,
+            width,
+            height,
+        } = visible;
+        // The chroma plane holds two bytes per two-by-two block of pixels, so a visible
+        // rectangle at an even origin starts `left` bytes into chroma row `top / 2`.
         let (Some(luma), Some(chroma)) = (
-            PlaneLayout::of(&buffer.0, 0, height, width),
-            PlaneLayout::of(&buffer.0, 1, height.div_ceil(2), width.div_ceil(2) * 2),
+            PlaneLayout::of(
+                &buffer.0,
+                0,
+                PlaneRegion {
+                    left_bytes: left,
+                    top_row: top,
+                    row_bytes: width,
+                    rows: height,
+                },
+            ),
+            PlaneLayout::of(
+                &buffer.0,
+                1,
+                PlaneRegion {
+                    left_bytes: left,
+                    top_row: top / 2,
+                    row_bytes: width.div_ceil(2) * 2,
+                    rows: height.div_ceil(2),
+                },
+            ),
         ) else {
             return Err(layout_error);
         };
@@ -490,41 +552,117 @@ impl Storage {
     }
 }
 
-/// Where one plane of a locked buffer lies in memory.
+/// The visible part of a buffer, in pixels from its top-left corner.
+#[derive(Clone, Copy)]
+struct Visible {
+    left: u32,
+    top: u32,
+    width: u32,
+    height: u32,
+}
+
+impl Visible {
+    /// Converts the clean rectangle `rect` of a buffer `buffer_height` rows tall, or returns
+    /// `None` when it is empty, outside the buffer, or at an odd origin that 4:2:0 chroma
+    /// cannot start at.
+    fn of(rect: CGRect, buffer_height: usize) -> Option<Self> {
+        let left = whole_pixels(rect.origin.x)?;
+        let bottom = whole_pixels(rect.origin.y)?;
+        let width = whole_pixels(rect.size.width)?;
+        let height = whole_pixels(rect.size.height)?;
+        // CoreVideo puts the origin at the lower-left corner, so the top edge lies `height`
+        // rows above the bottom edge.
+        let buffer_height = u32::try_from(buffer_height).ok()?;
+        let top = buffer_height.checked_sub(bottom.checked_add(height)?)?;
+        let usable = width > 0 && height > 0 && left.is_multiple_of(2) && top.is_multiple_of(2);
+        usable.then_some(Self {
+            left,
+            top,
+            width,
+            height,
+        })
+    }
+}
+
+/// Rounds a coordinate to whole pixels, or returns `None` when it is negative or too large.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the value is rounded and checked to lie within the range of a u32 first"
+)]
+fn whole_pixels(value: CGFloat) -> Option<u32> {
+    let rounded = value.round();
+    (0.0..=CGFloat::from(u32::MAX))
+        .contains(&rounded)
+        .then_some(rounded as u32)
+}
+
+/// The rows of a plane that hold the visible rectangle.
+#[derive(Clone, Copy)]
+struct PlaneRegion {
+    /// How many bytes into each row the visible part starts.
+    left_bytes: u32,
+    top_row: u32,
+    /// How many bytes of each row are visible.
+    row_bytes: u32,
+    rows: u32,
+}
+
+/// Where the visible part of one plane of a locked buffer lies in memory.
 #[derive(Clone, Copy)]
 struct PlaneLayout {
-    base: NonNull<u8>,
+    /// The first visible byte.
+    start: NonNull<u8>,
+    /// The length from the first visible byte to the last, across the row stride.
+    length: usize,
     bytes_per_row: u32,
     rows: u32,
 }
 
 impl PlaneLayout {
-    /// Returns the layout of plane `index` of a locked buffer, or `None` when it is not
-    /// large enough for `rows` rows of `row_bytes` bytes.
-    fn of(buffer: &CVPixelBuffer, index: usize, rows: u32, row_bytes: u32) -> Option<Self> {
+    /// Returns where `region` of plane `index` of a locked buffer lies, or `None` when the
+    /// plane does not hold it.
+    fn of(buffer: &CVPixelBuffer, index: usize, region: PlaneRegion) -> Option<Self> {
+        let PlaneRegion {
+            left_bytes,
+            top_row,
+            row_bytes,
+            rows,
+        } = region;
         let base = NonNull::new(CVPixelBufferGetBaseAddressOfPlane(buffer, index).cast::<u8>())?;
-        let bytes_per_row =
-            u32::try_from(CVPixelBufferGetBytesPerRowOfPlane(buffer, index)).ok()?;
-        let fits = bytes_per_row >= row_bytes
-            && CVPixelBufferGetHeightOfPlane(buffer, index) >= rows as usize;
-        fits.then_some(Self {
-            base,
-            bytes_per_row,
+        let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, index);
+        let plane_rows = CVPixelBufferGetHeightOfPlane(buffer, index);
+        let (left, top, row_bytes, rows_usize) = (
+            left_bytes as usize,
+            top_row as usize,
+            row_bytes as usize,
+            rows as usize,
+        );
+        let fits = rows > 0 && left + row_bytes <= stride && top + rows_usize <= plane_rows;
+        if !fits {
+            return None;
+        }
+        // SAFETY: the plane holds `plane_rows` rows of `stride` bytes, and the offset lies
+        // within its row `top`, as checked above.
+        let start = unsafe { base.add(top * stride + left) };
+        Some(Self {
+            start,
+            length: stride * (rows_usize - 1) + row_bytes,
+            bytes_per_row: u32::try_from(stride).ok()?,
             rows,
         })
     }
 
     fn plane(&self) -> Plane<'_> {
         let PlaneLayout {
-            base,
+            start,
+            length,
             bytes_per_row,
             rows,
         } = *self;
-        // SAFETY: `PlaneLayout::of` checked that the plane holds `rows` rows of
-        // `bytes_per_row` bytes, and the `Storage` holding this layout keeps them locked.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(base.as_ptr(), bytes_per_row as usize * rows as usize)
-        };
+        // SAFETY: `PlaneLayout::of` checked that the `length` bytes from `start` lie within
+        // the plane, and the `Storage` holding this layout keeps the buffer locked.
+        let bytes = unsafe { std::slice::from_raw_parts(start.as_ptr(), length) };
         Plane {
             bytes,
             bytes_per_row,

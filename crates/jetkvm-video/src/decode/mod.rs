@@ -13,7 +13,8 @@ cfg_select! {
     target_os = "macos" => {
         #[expect(
             unsafe_code,
-            reason = "VideoToolbox, CoreMedia and CoreVideo are C frameworks reached through raw FFI"
+            reason = "VideoToolbox, CoreMedia and CoreVideo are C frameworks reached through \
+                      raw FFI"
         )]
         pub(crate) mod macos;
         pub(crate) use macos as platform;

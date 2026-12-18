@@ -8,36 +8,18 @@ use winit::keyboard::KeyCode;
 
 /// Whether the host's Command key stands for the target's Control key, and Control for
 /// its Super key, so that shortcuts such as Cmd+C work as a Mac user expects.
+///
+/// winit reports Command as Super.
 const COMMAND_IS_CONTROL: bool = cfg!(target_os = "macos");
 
 /// Returns the HID usage (page 7) of `key`, or `None` for keys a USB keyboard lacks.
 ///
 /// On a macOS host, Command and Control trade places.
-pub fn usage(key: KeyCode) -> Option<KeyUsage> {
-    if COMMAND_IS_CONTROL {
-        usb_usage(swap_command_and_control(key))
-    } else {
-        usb_usage(key)
-    }
-}
-
-/// Swaps Command, which winit reports as Super, with Control.
-fn swap_command_and_control(key: KeyCode) -> KeyCode {
-    match key {
-        KeyCode::SuperLeft => KeyCode::ControlLeft,
-        KeyCode::SuperRight => KeyCode::ControlRight,
-        KeyCode::ControlLeft => KeyCode::SuperLeft,
-        KeyCode::ControlRight => KeyCode::SuperRight,
-        other => other,
-    }
-}
-
-/// Returns the HID usage of the key at `key`'s position on a USB keyboard.
 #[expect(
     clippy::too_many_lines,
     reason = "one flat table is the clearest form of the mapping"
 )]
-fn usb_usage(key: KeyCode) -> Option<KeyUsage> {
+pub fn usage(key: KeyCode) -> Option<KeyUsage> {
     let usage = match key {
         KeyCode::KeyA => 0x04,
         KeyCode::KeyB => 0x05,
@@ -161,13 +143,17 @@ fn usb_usage(key: KeyCode) -> Option<KeyUsage> {
         KeyCode::NonConvert => 0x8B,
         KeyCode::Lang1 => 0x90,
         KeyCode::Lang2 => 0x91,
+        KeyCode::ControlLeft if COMMAND_IS_CONTROL => 0xE3,
         KeyCode::ControlLeft => 0xE0,
         KeyCode::ShiftLeft => 0xE1,
         KeyCode::AltLeft => 0xE2,
+        KeyCode::SuperLeft if COMMAND_IS_CONTROL => 0xE0,
         KeyCode::SuperLeft => 0xE3,
+        KeyCode::ControlRight if COMMAND_IS_CONTROL => 0xE7,
         KeyCode::ControlRight => 0xE4,
         KeyCode::ShiftRight => 0xE5,
         KeyCode::AltRight => 0xE6,
+        KeyCode::SuperRight if COMMAND_IS_CONTROL => 0xE4,
         KeyCode::SuperRight => 0xE7,
         _ => return None,
     };
@@ -186,42 +172,33 @@ mod tests {
         assert_that!(usage(KeyCode::Digit0), some(eq(KeyUsage(0x27))));
         assert_that!(usage(KeyCode::F12), some(eq(KeyUsage(0x45))));
         assert_that!(usage(KeyCode::ArrowUp), some(eq(KeyUsage(0x52))));
-        assert_that!(usb_usage(KeyCode::SuperRight), some(eq(KeyUsage(0xE7))));
+        assert_that!(usage(KeyCode::ShiftRight), some(eq(KeyUsage(0xE5))));
         assert_that!(usage(KeyCode::Fn), none());
     }
 
-    /// Command and Control trade places in both directions, and other keys stay put.
+    /// On a macOS host, Command reaches the target as Control and Control as Super, so
+    /// Cmd+C copies; elsewhere each key keeps its own usage.
     #[test]
-    fn swaps_command_and_control() {
-        assert_that!(
-            swap_command_and_control(KeyCode::SuperLeft),
-            eq(KeyCode::ControlLeft)
-        );
-        assert_that!(
-            swap_command_and_control(KeyCode::SuperRight),
-            eq(KeyCode::ControlRight)
-        );
-        assert_that!(
-            swap_command_and_control(KeyCode::ControlLeft),
-            eq(KeyCode::SuperLeft)
-        );
-        assert_that!(
-            swap_command_and_control(KeyCode::ControlRight),
-            eq(KeyCode::SuperRight)
-        );
-        assert_that!(swap_command_and_control(KeyCode::KeyC), eq(KeyCode::KeyC));
-    }
-
-    /// Cmd+C reaches the target as Ctrl+C on a macOS host, and as Super+C elsewhere.
-    #[test]
-    fn command_follows_the_host_convention() {
-        let (command, control) = if cfg!(target_os = "macos") {
-            (0xE0, 0xE3)
-        } else {
-            (0xE3, 0xE0)
+    fn command_and_control_follow_the_host() {
+        // The HID usages of the left and right Control and Super (GUI) keys.
+        const CONTROL_LEFT: KeyUsage = KeyUsage(0xE0);
+        const SUPER_LEFT: KeyUsage = KeyUsage(0xE3);
+        const CONTROL_RIGHT: KeyUsage = KeyUsage(0xE4);
+        const SUPER_RIGHT: KeyUsage = KeyUsage(0xE7);
+        let host = |on_mac, elsewhere| {
+            some(eq(if cfg!(target_os = "macos") {
+                on_mac
+            } else {
+                elsewhere
+            }))
         };
-        assert_that!(usage(KeyCode::SuperLeft), some(eq(KeyUsage(command))));
-        assert_that!(usage(KeyCode::ControlLeft), some(eq(KeyUsage(control))));
-        assert_that!(usage(KeyCode::KeyC), some(eq(KeyUsage(0x06))));
+
+        assert_that!(usage(KeyCode::SuperLeft), host(CONTROL_LEFT, SUPER_LEFT));
+        assert_that!(usage(KeyCode::ControlLeft), host(SUPER_LEFT, CONTROL_LEFT));
+        assert_that!(usage(KeyCode::SuperRight), host(CONTROL_RIGHT, SUPER_RIGHT));
+        assert_that!(
+            usage(KeyCode::ControlRight),
+            host(SUPER_RIGHT, CONTROL_RIGHT)
+        );
     }
 }
