@@ -14,7 +14,8 @@ Each platform has one best decoder, and each delivers its frames in a different 
   Its output buffers are NV12 backed by IOSurfaces.
   The first version locks a buffer's planes for reading and uploads the clean aperture's rows with their real stride, like host planes; on Apple silicon that memory is shared with the GPU, so nothing is read back.
   Importing the IOSurfaces into Metal without the upload (`CVMetalTextureCache`, wrapped by wgpu's `texture_from_raw`) is a later step with its own ADR.
-- **Linux:** FFmpeg's hardware decoders through `rsmpeg`, linked dynamically: NVDEC through the `cuda` device on NVIDIA, VAAPI on Intel and AMD, one implementation for both.
+- **Linux:** FFmpeg's hardware decoders through the `ffmpeg-sys-next` bindings: NVDEC through the `cuda` device on NVIDIA, VAAPI on Intel and AMD, one implementation for both.
+  Releases link FFmpeg statically ([ADR 6](0006-releases-link-everything-they-can-statically.md)).
   The first version reads each decoded NV12 frame back to host memory, releases the hardware surface at once, and uploads the planes with their real strides.
   Zero-copy on Linux is a later step with its own ADR.
 - **Windows:** Microsoft's H.264 and HEVC decoder transforms from Media Foundation, found with `MFTEnumEx` among the synchronous video decoders by their CLSIDs and required to be Direct3D 11 aware.
@@ -55,7 +56,7 @@ Only the modules that wrap FFmpeg, VideoToolbox, CoreVideo, Media Foundation or 
 - HEVC on Windows needs Microsoft's HEVC Video Extensions from the Microsoft Store.
   Without them, or on a GPU that cannot decode the stream through DXVA, decoding fails with an error that names the codec; there is no fallback.
 - Ubuntu's FFmpeg is a GPL build (`avcodec_license()`), which is fine for development.
-  Releases link an LGPL build of their own instead ([ADR 6](0006-releases-link-a-minimal-static-ffmpeg.md)).
+  Releases link an LGPL build of their own instead ([ADR 6](0006-releases-link-everything-they-can-statically.md)).
 - Intel and AMD support is claimed only once it has been tested on such a machine.
 - 10-bit streams (H.265 Main10, decoded as P010) are not supported; the decoders and the renderer take 8-bit NV12 only.
 - BT.2020 colour is drawn with the BT.709 matrix, since the conversion shader knows only BT.601 and BT.709.
