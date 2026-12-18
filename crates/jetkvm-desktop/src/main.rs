@@ -73,12 +73,6 @@ fn main() -> eyre::Result<()> {
         .thread_name("network")
         .enable_all()
         .build()?;
-    runtime.spawn(connection::run(
-        address.clone(),
-        Arc::clone(&slot),
-        event_loop.create_proxy(),
-        Arc::clone(&resume),
-    ));
 
     let mut app = App::new(
         runtime.handle().clone(),

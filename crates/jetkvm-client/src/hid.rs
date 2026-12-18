@@ -74,8 +74,12 @@ impl AbsoluteCoordinate {
     /// Returns the coordinate at `fraction` of the axis, clamping to the screen.
     ///
     /// `0.0` is the left or top edge and `1.0` the right or bottom edge.
+    /// Non-finite values map to `0`.
     #[must_use]
     pub fn from_fraction(fraction: f64) -> Self {
+        if !fraction.is_finite() {
+            return Self(0);
+        }
         let clamped = fraction.clamp(0.0, 1.0);
         // The clamp keeps the product within 0..=32767, so the cast cannot truncate.
         #[expect(
@@ -362,7 +366,7 @@ mod tests {
         );
     }
 
-    /// Fractions outside the screen clamp to its edges.
+    /// Fractions outside the screen clamp to its edges, and non-finite inputs map to zero.
     #[test]
     fn absolute_coordinates_clamp_to_the_screen() {
         assert_that!(AbsoluteCoordinate::from_fraction(-0.5).value(), eq(0));
@@ -370,6 +374,15 @@ mod tests {
         assert_that!(
             AbsoluteCoordinate::from_fraction(7.0).value(),
             eq(ABSOLUTE_MAX)
+        );
+        assert_that!(AbsoluteCoordinate::from_fraction(f64::NAN).value(), eq(0));
+        assert_that!(
+            AbsoluteCoordinate::from_fraction(f64::INFINITY).value(),
+            eq(0)
+        );
+        assert_that!(
+            AbsoluteCoordinate::from_fraction(f64::NEG_INFINITY).value(),
+            eq(0)
         );
     }
 

@@ -33,25 +33,46 @@ cfg_select! {
     }
 }
 
-pub use platform::DecodeError;
+pub use platform::{DecodeError, VideoContext, request_device};
+
+/// A `wgpu` device, queue, and platform video context created together so the decoder and
+/// renderer can share the GPU without copying frames through host memory.
+pub struct GraphicsDevice {
+    /// The `wgpu` device for rendering.
+    pub device: wgpu::Device,
+    /// The `wgpu` queue for rendering.
+    pub queue: wgpu::Queue,
+    /// Shared GPU context passed to [`Decoder::with_context`].
+    pub video: VideoContext,
+}
 
 /// A hardware video decoder.
 ///
 /// It decodes every access unit in order, because later units reference earlier ones, but
-/// hands out only the newest picture, and only when asked: copying a picture out of the
-/// decoder costs more than decoding it, so pictures that would be replaced before they
-/// are shown are never copied.
+/// hands out only the newest picture, and only when asked: transferring a picture out of
+/// the decoder costs work, so pictures that would be replaced before they are shown are
+/// skipped.
 /// After an error, feed it only from the next keyframe on.
 pub struct Decoder {
     inner: platform::Decoder,
 }
 
 impl Decoder {
-    /// Creates a decoder; the hardware is opened on the first access unit.
+    /// Creates a decoder without a shared GPU context; hardware is opened on the first
+    /// access unit.
     #[must_use]
     pub fn new() -> Self {
         Self {
             inner: platform::Decoder::new(),
+        }
+    }
+
+    /// Creates a decoder bound to `context` so decoded pictures stay in GPU memory when the
+    /// platform supports it.
+    #[must_use]
+    pub fn with_context(context: VideoContext) -> Self {
+        Self {
+            inner: platform::Decoder::with_context(context),
         }
     }
 

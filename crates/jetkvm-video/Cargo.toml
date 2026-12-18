@@ -28,8 +28,10 @@ exclude_features = ["static-ffmpeg"]
 workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+ash = "0.38.0"
 ffmpeg-sys-next = { version = "9.1.1", default-features = false, features = ["avcodec"] }
 libc = "0.2"
+parking_lot = "0.13.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = [

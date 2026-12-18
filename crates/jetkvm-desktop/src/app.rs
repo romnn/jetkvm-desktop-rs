@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use jetkvm_client::hid::{AbsoluteCoordinate, ClientMessage, Modifiers, MouseButtons};
 use jetkvm_client::session::{Session, SessionEvent};
 use jetkvm_client::state::VideoState;
-use jetkvm_video::{VideoRenderer, Viewport};
+use jetkvm_video::{GraphicsDevice, VideoContext, VideoRenderer, Viewport};
 use tokio::sync::Notify;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
@@ -48,6 +48,7 @@ pub struct App {
     next_transfer: u64,
     transfer_turns: Arc<tokio::sync::Semaphore>,
     terminal: Option<TerminalPanel>,
+    occluded: bool,
 }
 
 /// What exists only while the window does.
@@ -82,9 +83,9 @@ struct Stats {
 }
 
 impl Stats {
-    fn record(&mut self, ready: &ReadyFrame, drawn_at: Instant) {
-        self.latency = drawn_at.duration_since(ready.received_at);
-        self.decode_latency = ready.decoded_at.duration_since(ready.received_at);
+    fn record(&mut self, received_at: Instant, decoded_at: Instant, drawn_at: Instant) {
+        self.latency = drawn_at.duration_since(received_at);
+        self.decode_latency = decoded_at.duration_since(received_at);
         let start = *self.window_start.get_or_insert(drawn_at);
         self.frames_in_window += 1;
         let elapsed = drawn_at.duration_since(start);
@@ -129,6 +130,7 @@ impl App {
             next_transfer: 0,
             transfer_turns: Arc::new(tokio::sync::Semaphore::new(1)),
             terminal: None,
+            occluded: false,
         }
     }
 
@@ -247,11 +249,16 @@ impl App {
                         .and_then(|viewport| viewport.fraction_at(position.x, position.y))
                         .is_some()
                 });
-        // A press in the bars around the picture does nothing; a release always counts.
+        // A press in the bars around the picture does nothing; a release always counts
+        // when that button was actually pressed on the target.
         if pressed && !inside {
             return;
         }
-        self.pointer.buttons = self.pointer.buttons.with(bit, pressed);
+        let next = self.pointer.buttons.with(bit, pressed);
+        if !pressed && next == self.pointer.buttons {
+            return;
+        }
+        self.pointer.buttons = next;
         self.send_pointer(true);
     }
 
@@ -271,27 +278,41 @@ impl App {
     }
 
     fn redraw(&mut self) {
+        if self.occluded {
+            return;
+        }
         let Some(view) = self.view.as_mut() else {
             return;
         };
+        // Acknowledge the frame-ready wake-up before acquiring the surface so a skipped
+        // acquire cannot leave `FrameSlot` permanently muted.
+        self.slot.clear_notified();
         // Acquire the surface before taking the frame, so waiting for the surface cannot
         // age a frame already chosen.
-        let Some(surface_texture) = view.acquire() else {
+        let Some((surface_texture, suboptimal)) = view.acquire() else {
             return;
         };
-        let ready = self.slot.take();
-        if let Some(ready) = &ready {
-            view.video.upload(&view.device, &view.queue, &ready.frame);
-        }
+        let timing = self.slot.take().map(|ready| {
+            let ReadyFrame {
+                frame,
+                received_at,
+                decoded_at,
+            } = ready;
+            view.video.upload(&view.device, &view.queue, frame);
+            (received_at, decoded_at)
+        });
         let raw_input = view.egui_input.take_egui_input(&view.window);
         let egui = view.egui.clone();
         let mut action = None;
         let output = egui.run_pass(raw_input, |context| action = self.panels(context));
         if let Some(view) = self.view.as_mut() {
             view.draw(surface_texture, output);
+            if suboptimal {
+                view.reconfigure();
+            }
         }
-        if let Some(ready) = &ready {
-            self.stats.record(ready, Instant::now());
+        if let Some((received_at, decoded_at)) = timing {
+            self.stats.record(received_at, decoded_at, Instant::now());
         }
         match action {
             Some(PanelAction::Reconnect) => self.resume.notify_one(),
@@ -335,7 +356,7 @@ impl View {
     fn create(
         event_loop: &ActiveEventLoop,
         runtime: &tokio::runtime::Handle,
-    ) -> color_eyre::eyre::Result<Self> {
+    ) -> color_eyre::eyre::Result<(Self, VideoContext)> {
         let window =
             Arc::new(event_loop.create_window(Window::default_attributes().with_title("JetKVM"))?);
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
@@ -346,11 +367,11 @@ impl View {
             compatible_surface: Some(&surface),
             apply_limit_buckets: false,
         }))?;
-        let (device, queue) =
-            runtime.block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                label: Some("jetkvm"),
-                ..wgpu::DeviceDescriptor::default()
-            }))?;
+        let GraphicsDevice {
+            device,
+            queue,
+            video: video_context,
+        } = runtime.block_on(jetkvm_video::request_device(&adapter))?;
         let capabilities = surface.get_capabilities(&adapter);
         // Decoded video is gamma-encoded already, so the surface must not encode it again.
         let format = capabilities
@@ -400,26 +421,35 @@ impl View {
         );
         let egui_renderer =
             egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
-        Ok(Self {
-            window,
-            surface,
-            device,
-            queue,
-            config,
-            video,
-            egui,
-            egui_input,
-            egui_renderer,
-        })
+        Ok((
+            Self {
+                window,
+                surface,
+                device,
+                queue,
+                config,
+                video,
+                egui,
+                egui_input,
+                egui_renderer,
+            },
+            video_context,
+        ))
     }
 
-    /// Returns the next surface texture, or `None` when this redraw has to be skipped.
-    fn acquire(&mut self) -> Option<wgpu::SurfaceTexture> {
+    /// Returns the next surface texture and whether the surface was suboptimal, or `None`
+    /// when this redraw has to be skipped.
+    fn acquire(&mut self) -> Option<(wgpu::SurfaceTexture, bool)> {
         match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(texture)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => Some(texture),
+            wgpu::CurrentSurfaceTexture::Success(texture) => Some((texture, false)),
+            wgpu::CurrentSurfaceTexture::Suboptimal(texture) => Some((texture, true)),
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.device, &self.config);
+                self.reconfigure();
+                self.window.request_redraw();
+                None
+            }
+            wgpu::CurrentSurfaceTexture::Timeout => {
+                tracing::debug!("surface texture acquire timed out");
                 self.window.request_redraw();
                 None
             }
@@ -428,6 +458,10 @@ impl View {
                 None
             }
         }
+    }
+
+    fn reconfigure(&self) {
+        self.surface.configure(&self.device, &self.config);
     }
 
     /// Draws the uploaded video with the panels over it and presents the result.
@@ -516,9 +550,10 @@ impl View {
     }
 
     fn resize(&mut self, width: u32, height: u32) {
-        self.config.width = width.max(1);
-        self.config.height = height.max(1);
-        self.surface.configure(&self.device, &self.config);
+        let max_dim = self.device.limits().max_texture_dimension_2d.max(1);
+        self.config.width = width.clamp(1, max_dim);
+        self.config.height = height.clamp(1, max_dim);
+        self.reconfigure();
     }
 }
 
@@ -663,7 +698,17 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
         match View::create(event_loop, &self.runtime) {
-            Ok(view) => self.view = Some(view),
+            Ok((view, video_context)) => {
+                view.window.request_redraw();
+                self.view = Some(view);
+                self.runtime.spawn(crate::connection::run(
+                    self.address.clone(),
+                    video_context,
+                    Arc::clone(&self.slot),
+                    self.proxy.clone(),
+                    Arc::clone(&self.resume),
+                ));
+            }
             Err(err) => {
                 tracing::error!(%err, "failed to create the window");
                 event_loop.exit();
@@ -682,6 +727,8 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Session(session) => {
                 self.session = Some(session);
                 self.input_ready = false;
+                self.pointer.buttons = MouseButtons::default();
+                self.scroll.reset();
             }
             UserEvent::SessionEvent(event) => match event {
                 SessionEvent::InputReady => self.input_ready = true,
@@ -694,6 +741,8 @@ impl ApplicationHandler<UserEvent> for App {
                 SessionEvent::Closed(_) => {
                     self.session = None;
                     self.input_ready = false;
+                    self.pointer.buttons = MouseButtons::default();
+                    self.scroll.reset();
                 }
                 _ => {}
             },
@@ -739,10 +788,17 @@ impl ApplicationHandler<UserEvent> for App {
         let scale_factor = view.window.scale_factor();
         match event {
             WindowEvent::CloseRequested => {
+                self.release_all();
                 if let Some(session) = &self.session {
                     session.close();
                 }
                 event_loop.exit();
+            }
+            WindowEvent::Occluded(occluded) => {
+                self.occluded = occluded;
+                if !occluded {
+                    view.window.request_redraw();
+                }
             }
             WindowEvent::Resized(size) => {
                 view.resize(size.width, size.height);

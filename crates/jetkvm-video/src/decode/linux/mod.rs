@@ -1,19 +1,26 @@
-//! Hardware decoding on Linux through FFmpeg: NVDEC by way of CUDA, or VAAPI.
+//! Hardware decoding on Linux through FFmpeg: Vulkan Video sharing one `VkDevice` with
+//! `wgpu` for zero-copy VRAM output, falling back to NVDEC through CUDA or VAAPI with
+//! host readback.
 //!
-//! Every access unit is decoded on the hardware, but only the picture that will be shown is
-//! read back into an FFmpeg host frame, which [`Storage`] then owns.
+//! Every access unit is decoded on the hardware, and only the picture that will be shown
+//! is copied out of the decoder's DPB pool.
+
+pub(crate) mod vulkan;
 
 use std::ffi::c_int;
 use std::ptr::{self, NonNull};
+use std::sync::Arc;
 
 use ffmpeg_sys_next as ffi;
 
 use crate::frame::{
-    AccessUnit, Codec, ColorMatrix, ColorSpace, DecodedFrame, FrameSize, Nv12, Plane,
+    AccessUnit, Codec, ColorSpace, DecodedFrame, FrameContent, FrameSize, Nv12, Plane,
 };
 
-/// The hardware device types to try, best first.
-const DEVICE_TYPES: [ffi::AVHWDeviceType; 2] = [
+pub use vulkan::{VideoContext, request_device};
+
+/// The fallback host-readback hardware device types to try when Vulkan Video is absent.
+const FALLBACK_DEVICE_TYPES: [ffi::AVHWDeviceType; 2] = [
     ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA,
     ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
 ];
@@ -22,7 +29,9 @@ const DEVICE_TYPES: [ffi::AVHWDeviceType; 2] = [
 #[derive(Debug, thiserror::Error)]
 pub enum DecodeError {
     /// No hardware device could decode this codec.
-    #[error("no hardware decoder for {codec:?} (tried NVDEC through CUDA, and VAAPI)")]
+    #[error(
+        "no hardware decoder for {codec:?} (tried Vulkan Video, NVDEC through CUDA, and VAAPI)"
+    )]
     NoHardware {
         /// The codec.
         codec: Codec,
@@ -41,19 +50,34 @@ pub enum DecodeError {
 }
 
 pub(crate) struct Decoder {
+    video_context: VideoContext,
     context: Option<OpenDecoder>,
 }
 
 impl Decoder {
     /// Returns a decoder that opens the hardware on the first access unit.
     pub(crate) fn new() -> Self {
-        Self { context: None }
+        Self {
+            video_context: VideoContext::default(),
+            context: None,
+        }
+    }
+
+    /// Returns a decoder bound to a shared GPU context for zero-copy Vulkan decoding.
+    pub(crate) fn with_context(video_context: VideoContext) -> Self {
+        Self {
+            video_context,
+            context: None,
+        }
     }
 
     pub(crate) fn decode(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
+        if unit.data.is_empty() {
+            return Ok(());
+        }
         let mut context = match self.context.take() {
             Some(context) if context.codec == unit.codec => context,
-            _ => OpenDecoder::open(unit.codec)?,
+            _ => OpenDecoder::open(unit.codec, &self.video_context)?,
         };
         // A failed context is reopened from scratch on the next unit, which the caller
         // feeds from a keyframe on.
@@ -74,6 +98,14 @@ impl Decoder {
     }
 }
 
+/// How an [`OpenDecoder`] transfers completed pictures out of FFmpeg's DPB pool.
+enum OutputPath {
+    /// Zero-copy GPU-to-GPU VRAM transfer on the shared Vulkan device.
+    Vulkan(vulkan::VulkanCopier),
+    /// Host readback through `av_hwframe_transfer_data`.
+    HostReadback,
+}
+
 /// An open FFmpeg decoder bound to one hardware device.
 struct OpenDecoder {
     codec: Codec,
@@ -83,10 +115,11 @@ struct OpenDecoder {
     received: Frame,
     /// The newest completed picture, still on the hardware, or an empty frame.
     newest: Frame,
+    output: OutputPath,
 }
 
 impl OpenDecoder {
-    fn open(codec: Codec) -> Result<Self, DecodeError> {
+    fn open(codec: Codec, video_context: &VideoContext) -> Result<Self, DecodeError> {
         let codec_id = match codec {
             Codec::H264 => ffi::AVCodecID::AV_CODEC_ID_H264,
             Codec::H265 => ffi::AVCodecID::AV_CODEC_ID_HEVC,
@@ -96,7 +129,25 @@ impl OpenDecoder {
         if decoder.is_null() {
             return Err(DecodeError::NoHardware { codec });
         }
-        for device_type in DEVICE_TYPES {
+
+        // Prefer zero-copy Vulkan Video on the shared `wgpu` device whenever available.
+        if let Some(shared) = video_context
+            .shared
+            .as_ref()
+            .filter(|vk| vk.supports(codec))
+        {
+            match Self::open_vulkan(codec, decoder, shared) {
+                Ok(context) => {
+                    tracing::info!(?codec, "hardware decoder open (zero-copy Vulkan Video)");
+                    return Ok(context);
+                }
+                Err(err) => {
+                    tracing::warn!(%err, ?codec, "vulkan video decoder unavailable; falling back");
+                }
+            }
+        }
+
+        for device_type in FALLBACK_DEVICE_TYPES {
             match Self::open_on(codec, decoder, device_type) {
                 Ok(context) => {
                     tracing::info!(?codec, ?device_type, "hardware decoder open");
@@ -106,6 +157,48 @@ impl OpenDecoder {
             }
         }
         Err(DecodeError::NoHardware { codec })
+    }
+
+    fn open_vulkan(
+        codec: Codec,
+        decoder: *const ffi::AVCodec,
+        shared: &Arc<vulkan::SharedVulkan>,
+    ) -> Result<Self, DecodeError> {
+        let hardware_format =
+            hardware_format(decoder, ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN).ok_or_else(
+                || DecodeError::Ffmpeg {
+                    step: "avcodec_get_hw_config",
+                    message: "the decoder has no vulkan hardware configuration".into(),
+                },
+            )?;
+
+        let copier = vulkan::VulkanCopier::new(Arc::clone(shared))?;
+        let context = Self {
+            codec,
+            codec_context: CodecContext::alloc(decoder)?,
+            packet: Packet::alloc()?,
+            received: Frame::alloc()?,
+            newest: Frame::alloc()?,
+            output: OutputPath::Vulkan(copier),
+        };
+        let device = vulkan::create_ffmpeg_device_ctx(shared)?;
+
+        // SAFETY: the context is freshly allocated and exclusively owned. `device` moves
+        // into `hw_device_ctx`, and freeing the context releases it.
+        unsafe {
+            let raw = &mut *context.codec_context.as_ptr();
+            raw.hw_device_ctx = device;
+            raw.opaque = hardware_format as isize as *mut std::ffi::c_void;
+            raw.get_format = Some(select_hardware_format);
+            raw.flags |= ffi::AV_CODEC_FLAG_LOW_DELAY.cast_signed();
+            raw.thread_count = 1;
+            raw.extra_hw_frames = 4;
+        }
+        // SAFETY: the context and decoder are valid, and no options are passed.
+        check("avcodec_open2", unsafe {
+            ffi::avcodec_open2(context.codec_context.as_ptr(), decoder, ptr::null_mut())
+        })?;
+        Ok(context)
     }
 
     fn open_on(
@@ -125,6 +218,7 @@ impl OpenDecoder {
             packet: Packet::alloc()?,
             received: Frame::alloc()?,
             newest: Frame::alloc()?,
+            output: OutputPath::HostReadback,
         };
         let mut device = ptr::null_mut();
         // SAFETY: `device` receives a new reference on success; the other arguments may be null.
@@ -158,26 +252,56 @@ impl OpenDecoder {
     }
 
     fn decode(&mut self, data: &[u8]) -> Result<(), DecodeError> {
+        if data.is_empty() {
+            return Ok(());
+        }
         let size = c_int::try_from(data.len()).map_err(|_| DecodeError::Ffmpeg {
             step: "avcodec_send_packet",
             message: "access unit too large".into(),
         })?;
-        // SAFETY: the packet borrows `data` without owning it: `buf` stays null, so
-        // `avcodec_send_packet` copies the bytes, and the borrow ends with the call.
-        let sent = unsafe {
+        // Allocate a properly padded AVBufferRef packet (`AV_INPUT_BUFFER_PADDING_SIZE`
+        // zeroed trailing bytes) as required by FFmpeg's bitstream parsers.
+        // SAFETY: `self.packet` is exclusively owned and valid; `av_new_packet` allocates
+        // `size + AV_INPUT_BUFFER_PADDING_SIZE` bytes with zeroed padding, and `data` has
+        // exactly `size` readable bytes.
+        let packet_ready = unsafe {
             let packet = self.packet.as_ptr();
-            (*packet).data = data.as_ptr().cast_mut();
-            (*packet).size = size;
-            let sent = ffi::avcodec_send_packet(self.codec_context.as_ptr(), packet);
-            (*packet).data = ptr::null_mut();
-            (*packet).size = 0;
-            sent
+            ffi::av_packet_unref(packet);
+            let code = ffi::av_new_packet(packet, size);
+            if code == 0 {
+                ptr::copy_nonoverlapping(data.as_ptr(), (*packet).data, data.len());
+            }
+            code
         };
-        if sent < 0 && sent != ffi::AVERROR(libc::EAGAIN) {
-            return Err(ffmpeg_error("avcodec_send_packet", sent));
-        }
+        check("av_new_packet", packet_ready)?;
 
-        // Drain every picture the packet completed; only the newest is kept.
+        let result = self.send_and_drain();
+        // SAFETY: `self.packet` is exclusively owned and valid.
+        unsafe { ffi::av_packet_unref(self.packet.as_ptr()) };
+        result
+    }
+
+    /// Sends `self.packet` and drains all completed pictures, retrying once if FFmpeg
+    /// asks to drain output before accepting the packet (`AVERROR(EAGAIN)`).
+    fn send_and_drain(&mut self) -> Result<(), DecodeError> {
+        // SAFETY: the codec context and packet are valid and exclusively owned here.
+        let sent =
+            unsafe { ffi::avcodec_send_packet(self.codec_context.as_ptr(), self.packet.as_ptr()) };
+        if sent == ffi::AVERROR(libc::EAGAIN) {
+            self.drain_frames()?;
+            // SAFETY: after draining output, retry sending the same packet once.
+            let retry = unsafe {
+                ffi::avcodec_send_packet(self.codec_context.as_ptr(), self.packet.as_ptr())
+            };
+            check("avcodec_send_packet", retry)?;
+        } else {
+            check("avcodec_send_packet", sent)?;
+        }
+        self.drain_frames()
+    }
+
+    /// Drains every picture the decoder has completed; only the newest is kept.
+    fn drain_frames(&mut self) -> Result<(), DecodeError> {
         loop {
             // SAFETY: the context and the scratch frame are valid and owned here.
             let received = unsafe {
@@ -198,29 +322,39 @@ impl OpenDecoder {
         }
     }
 
-    /// Copies the newest picture to host memory and releases its hardware surface.
+    /// Transfers the newest picture out of FFmpeg's DPB pool and releases its hardware surface.
     fn take_picture(&mut self) -> Result<Option<DecodedFrame>, DecodeError> {
         if self.newest.is_empty() {
             return Ok(None);
         }
-        let host = Frame::alloc()?;
-        // SAFETY: both frames are valid; the host frame is empty, so FFmpeg allocates it in
-        // the hardware frame's software format.
-        let transferred = check("av_hwframe_transfer_data", unsafe {
-            ffi::av_hwframe_transfer_data(host.as_ptr(), self.newest.as_ptr(), 0)
-        })
-        // SAFETY: as above; this copies the colour metadata.
-        .and_then(|()| {
-            check("av_frame_copy_props", unsafe {
-                ffi::av_frame_copy_props(host.as_ptr(), self.newest.as_ptr())
-            })
-        });
-        // SAFETY: the frame is valid; this returns its surface to the pool.
-        unsafe { ffi::av_frame_unref(self.newest.as_ptr()) };
-        transferred?;
-        Ok(Some(DecodedFrame {
-            storage: Storage::new(host)?,
-        }))
+        let storage = match &mut self.output {
+            OutputPath::Vulkan(copier) => {
+                let result = copier.copy_frame(self.newest.get());
+                // SAFETY: the VRAM copy fence has completed (or errored); return the DPB
+                // surface to FFmpeg's pool immediately.
+                unsafe { ffi::av_frame_unref(self.newest.as_ptr()) };
+                Storage(StorageInner::Vulkan(Box::new(result?)))
+            }
+            OutputPath::HostReadback => {
+                let host = Frame::alloc()?;
+                // SAFETY: both frames are valid; the host frame is empty, so FFmpeg allocates it in
+                // the hardware frame's software format.
+                let transferred = check("av_hwframe_transfer_data", unsafe {
+                    ffi::av_hwframe_transfer_data(host.as_ptr(), self.newest.as_ptr(), 0)
+                })
+                // SAFETY: as above; this copies the colour metadata.
+                .and_then(|()| {
+                    check("av_frame_copy_props", unsafe {
+                        ffi::av_frame_copy_props(host.as_ptr(), self.newest.as_ptr())
+                    })
+                });
+                // SAFETY: the frame is valid; this returns its surface to the pool.
+                unsafe { ffi::av_frame_unref(self.newest.as_ptr()) };
+                transferred?;
+                Storage::new_host(host)?
+            }
+        };
+        Ok(Some(DecodedFrame { storage }))
     }
 }
 
@@ -244,7 +378,10 @@ unsafe extern "C" fn select_hardware_format(
     context: *mut ffi::AVCodecContext,
     formats: *const ffi::AVPixelFormat,
 ) -> ffi::AVPixelFormat {
-    // SAFETY: FFmpeg passes the context it was set on and a list ending in
+    if context.is_null() || formats.is_null() {
+        return ffi::AVPixelFormat::AV_PIX_FMT_NONE;
+    }
+    // SAFETY: FFmpeg passes a non-null context it was set on and a list ending in
     // `AV_PIX_FMT_NONE`; `opaque` holds the format `open_on` stored.
     unsafe {
         let wanted = (*context).opaque as isize;
@@ -353,14 +490,18 @@ impl Drop for CodecContext {
     }
 }
 
-/// A decoded NV12 picture in host memory.
-pub(crate) struct Storage {
-    frame: Frame,
-    size: FrameSize,
+/// A decoded NV12 picture, either in GPU VRAM (Vulkan Video) or in host memory (CUDA/VAAPI).
+pub(crate) struct Storage(StorageInner);
+
+enum StorageInner {
+    /// Zero-copy GPU textures residing in VRAM on the shared Vulkan device.
+    Vulkan(Box<vulkan::GpuFrame>),
+    /// Host memory planes read back from CUDA or VAAPI.
+    Host { frame: Frame, size: FrameSize },
 }
 
 impl Storage {
-    fn new(frame: Frame) -> Result<Self, DecodeError> {
+    fn new_host(frame: Frame) -> Result<Self, DecodeError> {
         let raw = frame.get();
         if raw.format != ffi::AVPixelFormat::AV_PIX_FMT_NV12 as c_int {
             return Err(DecodeError::PixelFormat(raw.format));
@@ -368,60 +509,81 @@ impl Storage {
         let (Ok(width), Ok(height)) = (u32::try_from(raw.width), u32::try_from(raw.height)) else {
             return Err(DecodeError::PixelFormat(raw.format));
         };
-        Ok(Self {
+        if width == 0 || height == 0 {
+            return Err(DecodeError::PixelFormat(raw.format));
+        }
+        let chroma_row_bytes = width.div_ceil(2).saturating_mul(2);
+        let plane_valid = |index: usize, min_row_bytes: u32, rows: u32| -> bool {
+            let Some(&data) = raw.data.get(index) else {
+                return false;
+            };
+            let Some(&stride) = raw.linesize.get(index) else {
+                return false;
+            };
+            let Ok(bytes_per_row) = u32::try_from(stride) else {
+                return false;
+            };
+            !data.is_null()
+                && bytes_per_row >= min_row_bytes
+                && (bytes_per_row as usize)
+                    .checked_mul(rows as usize)
+                    .is_some()
+        };
+        if !plane_valid(0, width, height) || !plane_valid(1, chroma_row_bytes, height.div_ceil(2)) {
+            return Err(DecodeError::PixelFormat(raw.format));
+        }
+        Ok(Self(StorageInner::Host {
             frame,
             size: FrameSize { width, height },
-        })
+        }))
     }
 
     pub(crate) fn size(&self) -> FrameSize {
-        self.size
+        match &self.0 {
+            StorageInner::Vulkan(frame) => frame.size(),
+            StorageInner::Host { size, .. } => *size,
+        }
     }
 
     pub(crate) fn color_space(&self) -> ColorSpace {
-        let raw = self.frame.get();
-        let matrix = match raw.colorspace {
-            ffi::AVColorSpace::AVCOL_SPC_BT470BG | ffi::AVColorSpace::AVCOL_SPC_SMPTE170M => {
-                ColorMatrix::Bt601
-            }
-            _ => ColorMatrix::Bt709,
-        };
-        ColorSpace {
-            matrix,
-            full_range: raw.color_range == ffi::AVColorRange::AVCOL_RANGE_JPEG,
+        match &self.0 {
+            StorageInner::Vulkan(frame) => frame.color_space(),
+            StorageInner::Host { frame, .. } => vulkan::color_space_from(frame.get()),
         }
     }
 
-    pub(crate) fn nv12(&self) -> Nv12<'_> {
-        let FrameSize { height, .. } = self.size;
-        Nv12 {
-            luma: self.plane(0, height),
-            chroma: self.plane(1, height.div_ceil(2)),
-        }
-    }
-
-    fn plane(&self, index: usize, rows: u32) -> Plane<'_> {
-        let raw = self.frame.get();
-        let data = raw.data.get(index).copied().unwrap_or(ptr::null_mut());
-        let stride = raw.linesize.get(index).copied().unwrap_or(0);
-        let bytes_per_row = u32::try_from(stride).unwrap_or(0);
-        let length = bytes_per_row as usize * rows as usize;
-        let bytes = if data.is_null() || length == 0 {
-            &[][..]
-        } else {
-            // SAFETY: FFmpeg allocated `rows` rows of `linesize` bytes for this plane, and
-            // the frame keeps them alive for as long as `self` lives.
-            unsafe { std::slice::from_raw_parts(data, length) }
-        };
-        Plane {
-            bytes,
-            bytes_per_row,
-            rows,
+    pub(crate) fn content(&self) -> Option<FrameContent<'_>> {
+        match &self.0 {
+            StorageInner::Vulkan(frame) => frame.textures().map(FrameContent::GpuTextures),
+            StorageInner::Host { frame, size } => Some(FrameContent::HostNv12(Nv12 {
+                luma: host_plane(frame, 0, size.height),
+                chroma: host_plane(frame, 1, size.height.div_ceil(2)),
+            })),
         }
     }
 }
 
-fn check(step: &'static str, code: c_int) -> Result<(), DecodeError> {
+fn host_plane(frame: &Frame, index: usize, rows: u32) -> Plane<'_> {
+    let raw = frame.get();
+    let data = raw.data.get(index).copied().unwrap_or(ptr::null_mut());
+    let stride = raw.linesize.get(index).copied().unwrap_or(0);
+    let bytes_per_row = u32::try_from(stride).unwrap_or(0);
+    let length = bytes_per_row as usize * rows as usize;
+    let bytes = if data.is_null() || length == 0 {
+        &[][..]
+    } else {
+        // SAFETY: FFmpeg allocated `rows` rows of `linesize` bytes for this plane, and
+        // `frame` keeps them alive for as long as the borrow lasts.
+        unsafe { std::slice::from_raw_parts(data, length) }
+    };
+    Plane {
+        bytes,
+        bytes_per_row,
+        rows,
+    }
+}
+
+pub(super) fn check(step: &'static str, code: c_int) -> Result<(), DecodeError> {
     if code < 0 {
         Err(ffmpeg_error(step, code))
     } else {
@@ -446,5 +608,23 @@ fn alloc_error(step: &'static str) -> DecodeError {
     DecodeError::Ffmpeg {
         step,
         message: "out of memory".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+
+    /// Empty access units are ignored instead of flushing the decoder into EOF.
+    #[test]
+    fn empty_access_unit_is_ignored() -> googletest::Result<()> {
+        let mut decoder = Decoder::new();
+        decoder.decode(AccessUnit {
+            codec: Codec::H265,
+            data: &[],
+        })?;
+        assert_that!(decoder.take_picture()?, none());
+        Ok(())
     }
 }

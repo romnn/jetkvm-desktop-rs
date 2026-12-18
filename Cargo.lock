@@ -1790,6 +1790,7 @@ dependencies = [
 name = "jetkvm-video"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "bytemuck",
  "ffmpeg-sys-next",
  "googletest",
@@ -1798,6 +1799,7 @@ dependencies = [
  "objc2-core-media",
  "objc2-core-video",
  "objc2-video-toolbox",
+ "parking_lot 0.13.0",
  "thiserror 2.0.21",
  "tracing",
  "wgpu",

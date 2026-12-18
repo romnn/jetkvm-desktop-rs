@@ -49,10 +49,10 @@ pub enum ColorMatrix {
 
 /// A decoded picture, owning whatever memory backs it.
 ///
-/// The storage is private to the platform's decoder: host memory on Linux and Windows, a
-/// locked CoreVideo pixel buffer on macOS.
-/// Dropping the frame releases that storage, so the renderer keeps a frame alive until
-/// its GPU work no longer needs it.
+/// The storage is private to the platform's decoder: GPU-resident Vulkan textures or host
+/// memory on Linux, host memory on Windows, and a locked CoreVideo pixel buffer on macOS.
+/// Dropping the frame releases or recycles that storage, so the renderer keeps a frame
+/// alive until its GPU work no longer needs it.
 pub struct DecodedFrame {
     pub(crate) storage: platform::Storage,
 }
@@ -93,4 +93,27 @@ pub(crate) struct Plane<'a> {
     pub(crate) bytes: &'a [u8],
     pub(crate) bytes_per_row: u32,
     pub(crate) rows: u32,
+}
+
+/// GPU-resident luma (`R8Unorm`) and chroma (`Rg8Unorm`) textures ready for sampling.
+pub(crate) struct GpuTextures<'a> {
+    /// Stable identifier for caching the renderer's bind group across reuses of a pooled slot.
+    pub(crate) id: u64,
+    pub(crate) luma: &'a wgpu::Texture,
+    pub(crate) chroma: &'a wgpu::Texture,
+}
+
+/// How a [`DecodedFrame`] presents its pixels to [`crate::VideoRenderer`].
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(
+        dead_code,
+        reason = "constructed by platform decoders; non-Linux decoders are added separately"
+    )
+)]
+pub(crate) enum FrameContent<'a> {
+    /// Host NV12 planes that must be uploaded with `queue.write_texture`.
+    HostNv12(Nv12<'a>),
+    /// GPU textures already in shader-read layout, sampled with zero host copy.
+    GpuTextures(GpuTextures<'a>),
 }

@@ -2,11 +2,12 @@
 //! when another client takes over or the login ends.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use jetkvm_client::session::{
     CloseReason, ConnectError, Session, SessionEvent, SessionOptions, VideoCodecs,
 };
+use jetkvm_video::VideoContext;
 use tokio::sync::Notify;
 use winit::event_loop::EventLoopProxy;
 
@@ -22,6 +23,9 @@ const VIDEO_QUEUE: usize = 30;
 
 const FIRST_RETRY: Duration = Duration::from_millis(500);
 const LAST_RETRY: Duration = Duration::from_secs(10);
+
+/// How long a session must stay connected before a disconnect resets the reconnect backoff.
+const STABLE_SESSION: Duration = Duration::from_secs(5);
 
 /// What the connection is doing, for the status display.
 #[derive(Debug, Clone)]
@@ -41,6 +45,7 @@ pub enum Status {
 /// `resume` wakes a stopped connection when the user asks to reconnect.
 pub async fn run(
     address: String,
+    video_context: VideoContext,
     slot: Arc<FrameSlot>,
     proxy: EventLoopProxy<UserEvent>,
     resume: Arc<Notify>,
@@ -53,12 +58,35 @@ pub async fn run(
         {
             return;
         }
-        let stop_reason = match attempt(&address, &slot, &proxy).await {
-            Attempt::Ended { connected, reason } => {
-                if connected {
+        let stop_reason = match attempt(&address, &video_context, &slot, &proxy).await {
+            Attempt::Ended {
+                stable,
+                stop_reason: Some(reason),
+                ..
+            } => {
+                if stable {
                     retry = FIRST_RETRY;
                 }
-                reason
+                Some(reason)
+            }
+            Attempt::Ended {
+                stable,
+                stop_reason: None,
+                disconnect_reason,
+            } => {
+                if stable {
+                    retry = FIRST_RETRY;
+                }
+                let status = Status::Retrying {
+                    after: retry,
+                    reason: disconnect_reason,
+                };
+                if proxy.send_event(UserEvent::Status(status)).is_err() {
+                    return;
+                }
+                tokio::time::sleep(retry).await;
+                retry = (retry * 2).min(LAST_RETRY);
+                continue;
             }
             Attempt::Failed(err) => match err {
                 ConnectError::PasswordRequired => {
@@ -94,16 +122,18 @@ pub async fn run(
 }
 
 enum Attempt {
-    /// The session ran and ended; `reason` is set when it must not reconnect on its own.
+    /// The session ran and ended; `stop_reason` is set when it must not reconnect on its own.
     Ended {
-        connected: bool,
-        reason: Option<String>,
+        stable: bool,
+        stop_reason: Option<String>,
+        disconnect_reason: String,
     },
     Failed(ConnectError),
 }
 
 async fn attempt(
     address: &str,
+    video_context: &VideoContext,
     slot: &Arc<FrameSlot>,
     proxy: &EventLoopProxy<UserEvent>,
 ) -> Attempt {
@@ -115,57 +145,90 @@ async fn attempt(
             h264: true,
         },
     };
-    let (session, mut events) = match Session::connect(options, video_sender).await {
-        Ok(connected) => connected,
-        Err(err) => return Attempt::Failed(err),
-    };
-    if let Err(err) = spawn_decoder(video, Arc::clone(slot), proxy.clone()) {
-        tracing::error!(%err, "failed to start the decoder thread");
-        session.close();
-    }
-    if proxy
-        .send_event(UserEvent::Session(session.clone()))
-        .is_err()
-    {
-        session.close();
-    }
-
-    let mut connected = false;
-    let mut taken_over = false;
-    while let Some(event) = events.recv().await {
-        match &event {
-            SessionEvent::Connected => {
-                connected = true;
-                if proxy
-                    .send_event(UserEvent::Status(Status::Connected))
-                    .is_err()
-                {
-                    session.close();
-                }
-            }
-            SessionEvent::Rpc { method, .. } if method == "otherSessionConnected" => {
-                taken_over = true;
+    let mut connected_at: Option<Instant> = None;
+    let mut stop_reason = None;
+    let mut disconnect_reason = String::from("session ended");
+    let decoder = {
+        let (session, mut events) = match Session::connect(options, video_sender).await {
+            Ok(connected) => connected,
+            Err(err) => return Attempt::Failed(err),
+        };
+        let decoder = match spawn_decoder(
+            video,
+            video_context.clone(),
+            Arc::clone(slot),
+            proxy.clone(),
+        ) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                tracing::error!(%err, "failed to start the decoder thread");
                 session.close();
+                None
             }
-            SessionEvent::Closed(reason) => {
-                let reason = if taken_over {
-                    Some("another client took over the device".into())
-                } else if *reason == CloseReason::SessionExpired {
-                    Some("the login expired".into())
-                } else {
-                    None
-                };
-                return Attempt::Ended { connected, reason };
-            }
-            _ => {}
-        }
-        if proxy.send_event(UserEvent::SessionEvent(event)).is_err() {
+        };
+        if proxy
+            .send_event(UserEvent::Session(session.clone()))
+            .is_err()
+        {
             session.close();
         }
+
+        let mut taken_over = false;
+        while let Some(event) = events.recv().await {
+            let closed = match &event {
+                SessionEvent::Connected => {
+                    connected_at.get_or_insert_with(Instant::now);
+                    if proxy
+                        .send_event(UserEvent::Status(Status::Connected))
+                        .is_err()
+                    {
+                        session.close();
+                    }
+                    false
+                }
+                SessionEvent::Rpc { method, .. } if method == "otherSessionConnected" => {
+                    taken_over = true;
+                    session.close();
+                    false
+                }
+                SessionEvent::Closed(reason) => {
+                    stop_reason = if taken_over {
+                        Some("another client took over the device".into())
+                    } else if *reason == CloseReason::SessionExpired {
+                        Some("the login expired".into())
+                    } else {
+                        None
+                    };
+                    disconnect_reason = match reason {
+                        CloseReason::Closed => "closed".into(),
+                        CloseReason::Disconnected(detail) => detail.clone(),
+                        CloseReason::SessionExpired => "the login expired".into(),
+                    };
+                    true
+                }
+                _ => false,
+            };
+            if proxy.send_event(UserEvent::SessionEvent(event)).is_err() {
+                session.close();
+            }
+            if closed {
+                break;
+            }
+        }
+        // `session` drops at the end of this scope so the video channel closes before
+        // joining the decoder thread; two decoders therefore never overlap across reconnects.
+        decoder
+    };
+    if let Some(handle) = decoder
+        && let Err(err) = tokio::task::spawn_blocking(move || handle.join()).await
+    {
+        tracing::warn!(%err, "failed to join the decoder thread");
     }
+    let stable = connected_at.is_some_and(|at| at.elapsed() >= STABLE_SESSION);
     Attempt::Ended {
-        connected,
-        reason: None,
+        stable,
+        stop_reason,
+        disconnect_reason,
     }
 }
 

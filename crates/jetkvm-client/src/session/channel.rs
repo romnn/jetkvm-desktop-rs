@@ -93,25 +93,44 @@ impl DataChannel {
         self.incoming.try_recv().ok()
     }
 
-    async fn send(&self, binary: bool, data: Vec<u8>) -> Result<(), ChannelClosed> {
-        // A message larger than the whole budget takes all of it rather than waiting forever.
-        let cost = u32::try_from(data.len().clamp(1, OUTBOX_BYTES)).unwrap_or(u32::MAX);
-        let budget = Arc::clone(&self.budget)
-            .acquire_many_owned(cost)
-            .await
-            .map_err(|_| ChannelClosed)?;
-        let message = Outgoing {
-            binary,
-            data,
-            budget,
-        };
-        self.commands
-            .send(Command::ChannelSend {
-                id: self.id,
-                message,
-            })
-            .map_err(|_| ChannelClosed)
+    /// Returns a future that sends a binary message without borrowing `self`, so callers
+    /// can select it against [`Self::recv`].
+    pub(crate) fn send_binary_detached(
+        &self,
+        data: Vec<u8>,
+    ) -> impl std::future::Future<Output = Result<(), ChannelClosed>> + Send + 'static {
+        let id = self.id;
+        let commands = self.commands.clone();
+        let budget = Arc::clone(&self.budget);
+        async move { send_with(id, &commands, &budget, true, data).await }
     }
+
+    async fn send(&self, binary: bool, data: Vec<u8>) -> Result<(), ChannelClosed> {
+        send_with(self.id, &self.commands, &self.budget, binary, data).await
+    }
+}
+
+async fn send_with(
+    id: ChannelId,
+    commands: &mpsc::UnboundedSender<Command>,
+    budget: &Arc<Semaphore>,
+    binary: bool,
+    data: Vec<u8>,
+) -> Result<(), ChannelClosed> {
+    // A message larger than the whole budget takes all of it rather than waiting forever.
+    let cost = u32::try_from(data.len().clamp(1, OUTBOX_BYTES)).unwrap_or(u32::MAX);
+    let permit = Arc::clone(budget)
+        .acquire_many_owned(cost)
+        .await
+        .map_err(|_| ChannelClosed)?;
+    let message = Outgoing {
+        binary,
+        data,
+        budget: permit,
+    };
+    commands
+        .send(Command::ChannelSend { id, message })
+        .map_err(|_| ChannelClosed)
 }
 
 impl Drop for DataChannel {

@@ -1,16 +1,46 @@
 //! The decoder on platforms without a hardware implementation yet.
 
-use crate::frame::{AccessUnit, ColorSpace, DecodedFrame, FrameSize, Nv12};
+use crate::decode::GraphicsDevice;
+use crate::frame::{AccessUnit, ColorSpace, DecodedFrame, FrameContent, FrameSize};
 
 /// Decoding is not available on this platform.
 #[derive(Debug, thiserror::Error)]
 #[error("hardware decoding is not implemented on this platform")]
 pub struct DecodeError;
 
+/// Placeholder shared GPU context on platforms without a hardware decoder yet.
+#[derive(Debug, Clone, Default)]
+pub struct VideoContext;
+
+/// Opens a standard `wgpu` device on platforms without shared hardware decoding yet.
+///
+/// # Errors
+///
+/// Returns [`wgpu::RequestDeviceError`] when the adapter cannot open a device.
+pub async fn request_device(
+    adapter: &wgpu::Adapter,
+) -> Result<GraphicsDevice, wgpu::RequestDeviceError> {
+    let (device, queue) = adapter
+        .request_device(&wgpu::DeviceDescriptor {
+            label: Some("jetkvm"),
+            ..wgpu::DeviceDescriptor::default()
+        })
+        .await?;
+    Ok(GraphicsDevice {
+        device,
+        queue,
+        video: VideoContext,
+    })
+}
+
 pub(crate) struct Decoder;
 
 impl Decoder {
     pub(crate) fn new() -> Self {
+        Self
+    }
+
+    pub(crate) fn with_context(_context: VideoContext) -> Self {
         Self
     }
 
@@ -45,7 +75,7 @@ impl Storage {
         match *self {}
     }
 
-    pub(crate) fn nv12(&self) -> Nv12<'_> {
+    pub(crate) fn content(&self) -> Option<FrameContent<'_>> {
         match *self {}
     }
 }
