@@ -2,10 +2,13 @@
 //!
 //! Each Annex B access unit is rewritten into the length-prefixed form VideoToolbox takes
 //! and decoded synchronously into an IOSurface-backed NV12 pixel buffer.
+//! The decoder keeps the stream's parameter sets in fixed slots by ID and builds the format
+//! description from the chain that each picture's first slice selects.
 //! [`Storage`] keeps the newest buffer locked for reading, so the renderer uploads its planes
 //! straight from the memory the decoder wrote, which Apple silicon shares with the GPU.
 
-use std::collections::BTreeMap;
+mod annex_b;
+
 use std::ffi::{c_int, c_void};
 use std::ptr::{self, NonNull};
 
@@ -33,10 +36,10 @@ use objc2_video_toolbox::{
     kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder,
 };
 
+use self::annex_b::{FirstSlice, Nal, ParameterSet};
 use crate::frame::{
     AccessUnit, Codec, ColorMatrix, ColorSpace, DecodedFrame, FrameSize, Nv12, Plane,
 };
-use crate::nal::{NalKind, ParameterSetKind};
 
 /// The status of success, which `OSStatus` calls `noErr` and `CVReturn` `kCVReturnSuccess`.
 const NO_ERROR: i32 = 0;
@@ -53,12 +56,12 @@ pub enum DecodeError {
         /// The codec.
         codec: Codec,
     },
-    /// The stream has not yet carried every kind of parameter set the codec needs.
-    #[error("waiting for a keyframe with its parameter sets")]
+    /// A picture uses a parameter set the stream has not carried.
+    #[error("a picture refers to a parameter set the stream has not carried")]
     MissingParameterSets,
-    /// A parameter set ends before the ID it declares.
-    #[error("parameter set without an ID")]
-    MalformedParameterSet,
+    /// A header ends early, or names an ID outside its range.
+    #[error("malformed NAL unit header")]
+    MalformedStream,
     /// A NAL unit does not fit the four-byte length that precedes it in a sample.
     #[error("NAL unit of {length} bytes too large")]
     UnitTooLarge {
@@ -94,158 +97,329 @@ pub enum DecodeError {
 }
 
 pub(crate) struct Decoder {
-    /// The codec of the stream that the parameter sets belong to.
-    codec: Option<Codec>,
-    parameter_sets: ParameterSets,
+    /// The parameter sets of the stream, for its codec.
+    store: Option<Store>,
+    /// The session decoding the stream, or `None` until a random-access picture starts
+    /// one.
     session: Option<Session>,
-    /// The length-prefixed NAL units of the access unit being decoded.
-    sample: Vec<u8>,
+    /// The newest decoded picture that has not been taken.
+    newest: Option<Picture>,
 }
 
 impl Decoder {
-    /// Returns a decoder that opens a session once it has the parameter sets.
+    /// Returns a decoder that opens a session at the first random-access picture.
     pub(crate) fn new() -> Self {
         Self {
-            codec: None,
-            parameter_sets: ParameterSets::default(),
+            store: None,
             session: None,
-            sample: Vec::new(),
+            newest: None,
         }
     }
 
     pub(crate) fn decode(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
         let decoded = self.decode_unit(unit);
         if decoded.is_err() {
-            // The session goes with any picture it has not handed out; the next one opens
-            // on the next unit, which the caller feeds from a keyframe on.
+            // Decoding restarts at the next random-access picture, and a picture decoded
+            // before the failure is not shown after it.
             self.session = None;
+            self.newest = None;
         }
         decoded
     }
 
     fn decode_unit(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
-        if self.codec != Some(unit.codec) {
-            self.codec = Some(unit.codec);
-            self.parameter_sets = ParameterSets::default();
+        if self
+            .store
+            .as_ref()
+            .is_some_and(|store| store.codec() != unit.codec)
+        {
+            self.store = None;
             self.session = None;
         }
+        let store = self.store.get_or_insert_with(|| Store::new(unit.codec));
 
-        // Parameter sets go into the stored sets, everything else into the sample.
-        let mut changed = false;
-        self.sample.clear();
-        for nal in unit.nal_units() {
-            match nal.kind {
-                NalKind::ParameterSet { kind, id } => {
-                    let id = id.ok_or(DecodeError::MalformedParameterSet)?;
-                    changed |= self.parameter_sets.store(kind, id, nal.bytes);
+        // Parameter sets go into the store, everything else into the sample.
+        let mut sample = Vec::new();
+        let mut first_slice: Option<FirstSlice> = None;
+        for bytes in annex_b::nal_units(unit.data) {
+            match annex_b::parse(unit.codec, bytes).ok_or(DecodeError::MalformedStream)? {
+                Nal::ParameterSet(set) => store.insert(set, bytes)?,
+                Nal::FirstSlice(slice) => {
+                    first_slice.get_or_insert(slice);
+                    sample.push(bytes);
                 }
-                NalKind::Other => {
-                    let length =
-                        u32::try_from(nal.bytes.len()).map_err(|_| DecodeError::UnitTooLarge {
-                            length: nal.bytes.len(),
-                        })?;
-                    self.sample.extend_from_slice(&length.to_be_bytes());
-                    self.sample.extend_from_slice(nal.bytes);
-                }
+                Nal::Other => sample.push(bytes),
             }
         }
-
-        // New sets need a new format description and so a new session; the old one goes
-        // first, so two never hold the hardware at once.
-        if changed {
-            self.session = None;
-        }
-        if self.sample.is_empty() {
+        let Some(slice) = first_slice else {
             return Ok(());
-        }
-        let session = match &mut self.session {
-            Some(session) => session,
-            None => self
-                .session
-                .insert(Session::open(unit.codec, &self.parameter_sets)?),
         };
-        session.decode(&self.sample)
+
+        // The slice selects the active chain of parameter sets.
+        let chain = store.chain(slice.picture_parameter_set)?;
+        let chain = match (&self.session, chain) {
+            (Some(_), Some(chain)) => chain,
+            (Some(_), None) => return Err(DecodeError::MissingParameterSets),
+            // Without a session, decoding restarts only at a random-access picture whose
+            // parameter sets have all arrived, and the pictures before it are discarded.
+            (None, Some(chain)) if slice.random_access => chain,
+            (None, _) => return Ok(()),
+        };
+        let session = match self.session.take() {
+            Some(session) if session.format.matches(&chain) => session,
+            Some(session) => session.follow(unit.codec, Format::new(&chain)?)?,
+            None => Session::open(unit.codec, Format::new(&chain)?)?,
+        };
+        let session = self.session.insert(session);
+        if let Some(buffer) = session.decode(&sample)? {
+            self.newest = Some(Picture {
+                buffer,
+                color_space: session.format.color_space,
+            });
+        }
+        Ok(())
     }
 
     pub(crate) fn take_picture(&mut self) -> Result<Option<DecodedFrame>, DecodeError> {
-        let Some(session) = self.session.as_mut() else {
-            return Ok(None);
-        };
-        let Some(buffer) = session.newest.take() else {
+        let Some(picture) = self.newest.take() else {
             return Ok(None);
         };
         Ok(Some(DecodedFrame {
-            storage: Storage::new(buffer, session.color_space)?,
+            storage: Storage::new(picture)?,
         }))
     }
 }
 
-/// The parameter sets the stream has carried, by kind and by the ID each declares.
-///
-/// A set replaces the stored one of its kind with the same ID, as in the decoding process
-/// of both codecs, so a unit may update any subset of them.
-#[derive(Default)]
-struct ParameterSets {
-    video: BTreeMap<u32, Vec<u8>>,
-    sequence: BTreeMap<u32, Vec<u8>>,
-    picture: BTreeMap<u32, Vec<u8>>,
+/// A decoded picture and the colours of the format description it was decoded with.
+struct Picture {
+    buffer: CFRetained<CVPixelBuffer>,
+    color_space: ColorSpace,
 }
 
-impl ParameterSets {
-    /// Stores `bytes` as the set of `kind` with `id`, and returns whether that changed the
-    /// stored sets.
-    fn store(&mut self, kind: ParameterSetKind, id: u32, bytes: &[u8]) -> bool {
-        let sets = match kind {
-            ParameterSetKind::Video => &mut self.video,
-            ParameterSetKind::Sequence => &mut self.sequence,
-            ParameterSetKind::Picture => &mut self.picture,
-        };
-        if sets
-            .get(&id)
-            .is_some_and(|stored| stored.as_slice() == bytes)
-        {
-            return false;
+/// The parameter sets a stream has carried, one raw NAL unit per ID slot.
+///
+/// A set replaces the one in its slot, as in the decoding process of both codecs.
+enum Store {
+    H264 {
+        /// SPS IDs 0 to 31.
+        sequence: Vec<Option<Vec<u8>>>,
+        /// PPS IDs 0 to 255.
+        picture: Vec<Option<Referring>>,
+    },
+    H265 {
+        /// VPS IDs 0 to 15.
+        video: Vec<Option<Vec<u8>>>,
+        /// SPS IDs 0 to 15.
+        sequence: Vec<Option<Referring>>,
+        /// PPS IDs 0 to 63.
+        picture: Vec<Option<Referring>>,
+    },
+}
+
+/// A stored parameter set that refers to another, by that one's ID.
+struct Referring {
+    bytes: Vec<u8>,
+    refers_to: u32,
+}
+
+impl Store {
+    fn new(codec: Codec) -> Self {
+        match codec {
+            Codec::H264 => Self::H264 {
+                sequence: slots(32),
+                picture: slots(256),
+            },
+            Codec::H265 => Self::H265 {
+                video: slots(16),
+                sequence: slots(16),
+                picture: slots(64),
+            },
         }
-        sets.insert(id, bytes.to_vec());
-        true
     }
 
-    /// Returns every stored set in the order `CoreMedia` takes them, VPS, SPS and then PPS,
-    /// or `None` while a kind that `codec` needs is missing.
-    fn ordered(&self, codec: Codec) -> Option<Vec<&[u8]>> {
-        let needs_video = codec == Codec::H265;
-        let complete = !self.sequence.is_empty()
-            && !self.picture.is_empty()
-            && (!needs_video || !self.video.is_empty());
-        complete.then(|| {
-            self.video
-                .values()
-                .chain(self.sequence.values())
-                .chain(self.picture.values())
-                .map(Vec::as_slice)
-                .collect()
+    fn codec(&self) -> Codec {
+        match self {
+            Self::H264 { .. } => Codec::H264,
+            Self::H265 { .. } => Codec::H265,
+        }
+    }
+
+    /// Stores `bytes` as `set`, replacing the set in its slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError::MalformedStream`] when the set's ID or the ID it refers to
+    /// lies outside its range, or the set does not exist in the store's codec.
+    fn insert(&mut self, set: ParameterSet, bytes: &[u8]) -> Result<(), DecodeError> {
+        let bytes = bytes.to_vec();
+        match (self, set) {
+            (Self::H264 { sequence, .. }, ParameterSet::Sequence { id, video: None }) => {
+                put(sequence, id, bytes)
+            }
+            (Self::H265 { video, .. }, ParameterSet::Video { id }) => put(video, id, bytes),
+            (
+                Self::H265 {
+                    video, sequence, ..
+                },
+                ParameterSet::Sequence {
+                    id,
+                    video: Some(refers_to),
+                },
+            ) => {
+                check_slot(video, refers_to)?;
+                put(sequence, id, Referring { bytes, refers_to })
+            }
+            (
+                Self::H264 { sequence, picture },
+                ParameterSet::Picture {
+                    id,
+                    sequence: refers_to,
+                },
+            ) => {
+                check_slot(sequence, refers_to)?;
+                put(picture, id, Referring { bytes, refers_to })
+            }
+            (
+                Self::H265 {
+                    sequence, picture, ..
+                },
+                ParameterSet::Picture {
+                    id,
+                    sequence: refers_to,
+                },
+            ) => {
+                check_slot(sequence, refers_to)?;
+                put(picture, id, Referring { bytes, refers_to })
+            }
+            _ => Err(DecodeError::MalformedStream),
+        }
+    }
+
+    /// Returns the chain of parameter sets that picture parameter set `id` selects, or
+    /// `None` while a set of it has not arrived.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError::MalformedStream`] when `id` lies outside its range.
+    fn chain(&self, id: u32) -> Result<Option<Chain<'_>>, DecodeError> {
+        Ok(match self {
+            Self::H264 { sequence, picture } => slot(picture, id)?.and_then(|picture| {
+                let sequence = slot(sequence, picture.refers_to).ok()??;
+                Some(Chain::H264 {
+                    sequence,
+                    picture: &picture.bytes,
+                })
+            }),
+            Self::H265 {
+                video,
+                sequence,
+                picture,
+            } => slot(picture, id)?.and_then(|picture| {
+                let sequence = slot(sequence, picture.refers_to).ok()??;
+                let video = slot(video, sequence.refers_to).ok()??;
+                Some(Chain::H265 {
+                    video,
+                    sequence: &sequence.bytes,
+                    picture: &picture.bytes,
+                })
+            }),
         })
     }
 }
 
-/// A decompression session for one version of the stored parameter sets.
-struct Session {
-    format: CFRetained<CMFormatDescription>,
-    /// The colours the parameter sets describe, which every picture of the session shares.
+/// Returns `count` empty slots.
+fn slots<T>(count: usize) -> Vec<Option<T>> {
+    std::iter::repeat_with(|| None).take(count).collect()
+}
+
+/// Puts `entry` into slot `id`.
+fn put<T>(slots: &mut [Option<T>], id: u32, entry: T) -> Result<(), DecodeError> {
+    let slot = slots
+        .get_mut(id as usize)
+        .ok_or(DecodeError::MalformedStream)?;
+    *slot = Some(entry);
+    Ok(())
+}
+
+/// Checks that `id` names one of `slots`.
+fn check_slot<T>(slots: &[Option<T>], id: u32) -> Result<(), DecodeError> {
+    slot(slots, id).map(|_| ())
+}
+
+/// Returns what slot `id` holds.
+fn slot<T>(slots: &[Option<T>], id: u32) -> Result<Option<&T>, DecodeError> {
+    slots
+        .get(id as usize)
+        .map(Option::as_ref)
+        .ok_or(DecodeError::MalformedStream)
+}
+
+/// The parameter sets one picture uses, each a raw NAL unit.
+#[derive(Clone, Copy)]
+enum Chain<'a> {
+    H264 {
+        sequence: &'a [u8],
+        picture: &'a [u8],
+    },
+    H265 {
+        video: &'a [u8],
+        sequence: &'a [u8],
+        picture: &'a [u8],
+    },
+}
+
+impl<'a> Chain<'a> {
+    /// Returns the sets in the order `CoreMedia` takes them.
+    fn sets(self) -> impl Iterator<Item = &'a [u8]> {
+        let sets = match self {
+            Self::H264 { sequence, picture } => [None, Some(sequence), Some(picture)],
+            Self::H265 {
+                video,
+                sequence,
+                picture,
+            } => [Some(video), Some(sequence), Some(picture)],
+        };
+        sets.into_iter().flatten()
+    }
+}
+
+/// A format description and the chain of parameter sets it was built from.
+struct Format {
+    chain: Vec<Vec<u8>>,
+    description: CFRetained<CMFormatDescription>,
+    /// The colours the parameter sets describe.
     color_space: ColorSpace,
+}
+
+impl Format {
+    fn new(chain: &Chain<'_>) -> Result<Self, DecodeError> {
+        let description = format_description(chain)?;
+        Ok(Self {
+            chain: chain.sets().map(<[u8]>::to_vec).collect(),
+            color_space: color_space(&description),
+            description,
+        })
+    }
+
+    /// Whether this format was built from exactly the sets of `chain`.
+    fn matches(&self, chain: &Chain<'_>) -> bool {
+        self.chain.iter().map(Vec::as_slice).eq(chain.sets())
+    }
+
+    /// The NV12 format of the stream's own range, so that VideoToolbox converts nothing.
+    fn pixel_format(&self) -> u32 {
+        nv12_format(self.color_space.full_range)
+    }
+}
+
+/// A decompression session and the format description it currently decodes.
+struct Session {
+    format: Format,
     decompression: CFRetained<VTDecompressionSession>,
-    /// The newest decoded picture that has not been taken.
-    newest: Option<CFRetained<CVPixelBuffer>>,
 }
 
 impl Session {
-    fn open(codec: Codec, parameter_sets: &ParameterSets) -> Result<Self, DecodeError> {
-        let parameter_sets = parameter_sets
-            .ordered(codec)
-            .ok_or(DecodeError::MissingParameterSets)?;
-        let format = format_description(codec, &parameter_sets)?;
-        let color_space = color_space(&format);
-
+    fn open(codec: Codec, format: Format) -> Result<Self, DecodeError> {
         // SAFETY: the keys are VideoToolbox's and CoreVideo's constant strings.
         let (hardware_key, formats_key, io_surface_key) = unsafe {
             (
@@ -257,8 +431,7 @@ impl Session {
         let yes: &CFType = CFBoolean::new(true);
         // Without a software fallback, a machine that lacks the hardware gets a clear error.
         let specification = CFDictionary::<CFString, CFType>::from_slices(&[hardware_key], &[yes]);
-        // The NV12 format of the stream's own range, so that VideoToolbox converts nothing.
-        let pixel_format = CFNumber::new_i32(nv12_format(color_space.full_range).cast_signed());
+        let pixel_format = CFNumber::new_i32(format.pixel_format().cast_signed());
         // An empty IOSurface dictionary asks for IOSurface-backed buffers with default options.
         let io_surface = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
         let attributes = CFDictionary::<CFString, CFType>::from_slices(
@@ -276,7 +449,7 @@ impl Session {
         let status = unsafe {
             VTDecompressionSession::create(
                 None,
-                &format,
+                &format.description,
                 Some(specification.as_opaque()),
                 Some(attributes.as_opaque()),
                 &raw const record,
@@ -288,20 +461,38 @@ impl Session {
         }
         check("VTDecompressionSessionCreate", status)?;
         // SAFETY: a Create function returns its object with a reference the caller owns.
-        let session = unsafe { created("VTDecompressionSessionCreate", session)? };
+        let decompression = unsafe { created("VTDecompressionSessionCreate", session)? };
         tracing::info!(?codec, "hardware decoder open");
         Ok(Self {
             format,
-            color_space,
-            decompression: session,
-            newest: None,
+            decompression,
         })
     }
 
-    /// Decodes one sample of length-prefixed NAL units, keeping its picture as the newest
-    /// if the decoder completed one.
-    fn decode(&mut self, sample: &[u8]) -> Result<(), DecodeError> {
-        let sample_buffer = self.sample_buffer(sample)?;
+    /// Moves to `format`, keeping this session when VideoToolbox accepts the new
+    /// description and the pixel format stays, and opening a new one otherwise.
+    fn follow(mut self, codec: Codec, format: Format) -> Result<Self, DecodeError> {
+        let same_pixels = format.pixel_format() == self.format.pixel_format();
+        // SAFETY: the session and the description are valid.
+        if same_pixels
+            && unsafe {
+                self.decompression
+                    .can_accept_format_description(&format.description)
+            }
+        {
+            self.format = format;
+            return Ok(self);
+        }
+        // The old session goes first, so two never hold the hardware at once.
+        // ast-grep-ignore: no-explicit-drop
+        drop(self);
+        Self::open(codec, format)
+    }
+
+    /// Decodes the NAL units of one picture and returns the picture, if the decoder
+    /// completed one.
+    fn decode(&self, units: &[&[u8]]) -> Result<Option<CFRetained<CVPixelBuffer>>, DecodeError> {
+        let sample_buffer = self.sample_buffer(units)?;
         let mut output = Output {
             status: NO_ERROR,
             picture: None,
@@ -319,38 +510,52 @@ impl Session {
         };
         check("VTDecompressionSessionDecodeFrame", status)?;
         check("decoding a frame", output.status)?;
-        if let Some(picture) = output.picture {
-            self.newest = Some(picture);
-        }
-        Ok(())
+        Ok(output.picture)
     }
 
-    /// Copies `sample`, which must not be empty, into a sample buffer of one frame.
-    fn sample_buffer(&self, sample: &[u8]) -> Result<CFRetained<CMSampleBuffer>, DecodeError> {
+    /// Writes `units`, each behind its big-endian length, into a sample buffer of one
+    /// frame with the current format description.
+    fn sample_buffer(&self, units: &[&[u8]]) -> Result<CFRetained<CMSampleBuffer>, DecodeError> {
+        let length: usize = units.iter().map(|unit| size_of::<u32>() + unit.len()).sum();
         let mut block = ptr::null_mut();
         // SAFETY: with no memory block and the default allocator, CoreMedia allocates
-        // `sample.len()` bytes, at once because of the flag; `block` receives a new reference.
+        // `length` bytes, at once because of the flag; `block` receives a new reference.
         check("CMBlockBufferCreateWithMemoryBlock", unsafe {
             CMBlockBuffer::create_with_memory_block(
                 None,
                 ptr::null_mut(),
-                sample.len(),
+                length,
                 None,
                 ptr::null(),
                 0,
-                sample.len(),
+                length,
                 kCMBlockBufferAssureMemoryNowFlag,
                 NonNull::from(&mut block),
             )
         })?;
         // SAFETY: a Create function returns its object with a reference the caller owns.
         let block = unsafe { created("CMBlockBufferCreateWithMemoryBlock", block)? };
-        // SAFETY: `sample` is readable for its length, which the block holds exactly.
-        check("CMBlockBufferReplaceDataBytes", unsafe {
-            CMBlockBuffer::replace_data_bytes(NonNull::from(sample).cast(), &block, 0, sample.len())
-        })?;
+        let mut offset = 0;
+        for unit in units {
+            let prefix = u32::try_from(unit.len())
+                .map_err(|_| DecodeError::UnitTooLarge { length: unit.len() })?
+                .to_be_bytes();
+            for piece in [&prefix[..], unit] {
+                // SAFETY: `piece` is readable for its length, and the block holds `length`
+                // bytes, the sum of every prefix and unit, so the piece fits at `offset`.
+                check("CMBlockBufferReplaceDataBytes", unsafe {
+                    CMBlockBuffer::replace_data_bytes(
+                        NonNull::from(piece).cast(),
+                        &block,
+                        offset,
+                        piece.len(),
+                    )
+                })?;
+                offset += piece.len();
+            }
+        }
 
-        let sizes = [sample.len()];
+        let sizes = [length];
         let mut sample_buffer = ptr::null_mut();
         // SAFETY: one sample without timing, whose size the one-entry array gives; the
         // sample buffer retains the block and the format description, and `sample_buffer`
@@ -359,7 +564,7 @@ impl Session {
             CMSampleBuffer::create_ready(
                 None,
                 Some(&block),
-                Some(&self.format),
+                Some(&self.format.description),
                 1,
                 0,
                 ptr::null(),
@@ -381,40 +586,47 @@ impl Drop for Session {
     }
 }
 
-/// Creates the format description that `parameter_sets`, in stream order, describe.
-fn format_description(
-    codec: Codec,
-    parameter_sets: &[&[u8]],
-) -> Result<CFRetained<CMFormatDescription>, DecodeError> {
-    let pointers: Vec<NonNull<u8>> = parameter_sets
-        .iter()
-        .map(|set| NonNull::from(*set).cast())
-        .collect();
-    let sizes: Vec<usize> = parameter_sets.iter().map(|set| set.len()).collect();
-    let pointers_ptr = NonNull::from(pointers.as_slice()).cast::<NonNull<u8>>();
-    let sizes_ptr = NonNull::from(sizes.as_slice()).cast::<usize>();
+/// Creates the format description of `chain`, with its sets in the order `CoreMedia` takes.
+fn format_description(chain: &Chain<'_>) -> Result<CFRetained<CMFormatDescription>, DecodeError> {
     let mut format = ptr::null();
-    // SAFETY: both arrays hold one entry per parameter set, each pointer is readable for its
-    // size, and `format` receives a new reference.
-    let status = unsafe {
-        match codec {
-            Codec::H264 => CMVideoFormatDescriptionCreateFromH264ParameterSets(
-                None,
-                parameter_sets.len(),
-                pointers_ptr,
-                sizes_ptr,
-                NAL_LENGTH_SIZE,
-                NonNull::from(&mut format),
-            ),
-            Codec::H265 => CMVideoFormatDescriptionCreateFromHEVCParameterSets(
-                None,
-                parameter_sets.len(),
-                pointers_ptr,
-                sizes_ptr,
-                NAL_LENGTH_SIZE,
-                None,
-                NonNull::from(&mut format),
-            ),
+    let status = match *chain {
+        Chain::H264 { sequence, picture } => {
+            let sets = [sequence, picture];
+            let pointers = sets.map(|set| NonNull::from(set).cast::<u8>());
+            let sizes = sets.map(<[u8]>::len);
+            // SAFETY: both arrays hold one entry per set, each pointer is readable for its
+            // size, and `format` receives a new reference.
+            unsafe {
+                CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                    None,
+                    sets.len(),
+                    NonNull::from(&pointers).cast(),
+                    NonNull::from(&sizes).cast(),
+                    NAL_LENGTH_SIZE,
+                    NonNull::from(&mut format),
+                )
+            }
+        }
+        Chain::H265 {
+            video,
+            sequence,
+            picture,
+        } => {
+            let sets = [video, sequence, picture];
+            let pointers = sets.map(|set| NonNull::from(set).cast::<u8>());
+            let sizes = sets.map(<[u8]>::len);
+            // SAFETY: as above.
+            unsafe {
+                CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                    None,
+                    sets.len(),
+                    NonNull::from(&pointers).cast(),
+                    NonNull::from(&sizes).cast(),
+                    NAL_LENGTH_SIZE,
+                    None,
+                    NonNull::from(&mut format),
+                )
+            }
         }
     };
     check("CMVideoFormatDescriptionCreateFromParameterSets", status)?;
@@ -477,10 +689,11 @@ pub(crate) struct Storage {
 unsafe impl Send for Storage {}
 
 impl Storage {
-    fn new(
-        buffer: CFRetained<CVPixelBuffer>,
-        color_space: ColorSpace,
-    ) -> Result<Self, DecodeError> {
+    fn new(picture: Picture) -> Result<Self, DecodeError> {
+        let Picture {
+            buffer,
+            color_space,
+        } = picture;
         let format = CVPixelBufferGetPixelFormatType(&buffer);
         if format != nv12_format(color_space.full_range) {
             return Err(DecodeError::PixelFormat { format });

@@ -9,7 +9,7 @@
 
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
-use std::ptr;
+use std::ptr::{self, NonNull};
 
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
@@ -340,18 +340,15 @@ impl Session {
                 .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&raw mut mapped))
         }
         .at("ID3D11DeviceContext::Map")?;
-        let planes = if mapped.pData.is_null() {
-            None
-        } else {
-            let pitch = mapped.RowPitch as usize;
-            let texture_rows = source.Height + source.Height.div_ceil(2);
-            // SAFETY: a mapped NV12 texture holds its luma rows and then its chroma rows,
-            // each `RowPitch` bytes long, until `Unmap`.
-            let mapped_bytes = unsafe {
-                std::slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch * texture_rows as usize)
+        let planes = NonNull::new(mapped.pData.cast::<u8>()).and_then(|base| {
+            let texture = MappedTexture {
+                base,
+                pitch: mapped.RowPitch as usize,
+                width: source.Width as usize,
+                rows: (source.Height + source.Height.div_ceil(2)) as usize,
             };
-            visible.copy_planes(mapped_bytes, pitch, source.Height)
-        };
+            visible.copy_planes(&texture, source.Height)
+        });
         // SAFETY: the staging texture was mapped above.
         unsafe { self.direct3d.context.Unmap(&staging, 0) };
         let HostPlanes { luma, chroma } = planes.ok_or(layout_error)?;
@@ -792,13 +789,11 @@ impl Visible {
                 .is_some_and(|bottom| bottom <= height)
     }
 
-    /// Copies the visible luma and chroma rows out of a mapped NV12 texture of
-    /// `texture_height` rows, each `pitch` bytes long, or returns `None` when a row lies
-    /// outside `mapped`.
-    fn copy_planes(self, mapped: &[u8], pitch: usize, texture_height: u32) -> Option<HostPlanes> {
+    /// Copies the visible luma and chroma rows out of a mapped NV12 texture whose luma is
+    /// `texture_height` rows tall, or returns `None` when a row lies outside it.
+    fn copy_planes(self, mapped: &MappedTexture, texture_height: u32) -> Option<HostPlanes> {
         let luma = copy_rows(
             mapped,
-            pitch,
             RowRange {
                 first: self.top as usize,
                 count: self.height as usize,
@@ -810,7 +805,6 @@ impl Visible {
         // bytes per two pixels, so the visible part starts `left` bytes in.
         let chroma = copy_rows(
             mapped,
-            pitch,
             RowRange {
                 first: (texture_height + self.top / 2) as usize,
                 count: self.height.div_ceil(2) as usize,
@@ -833,8 +827,8 @@ struct RowRange {
     length: usize,
 }
 
-/// Copies `rows` out of `mapped`, whose rows are `pitch` bytes apart, into a tight plane.
-fn copy_rows(mapped: &[u8], pitch: usize, rows: RowRange) -> Option<Vec<u8>> {
+/// Copies `rows` out of `mapped` into a tight plane.
+fn copy_rows(mapped: &MappedTexture, rows: RowRange) -> Option<Vec<u8>> {
     let RowRange {
         first,
         count,
@@ -843,10 +837,40 @@ fn copy_rows(mapped: &[u8], pitch: usize, rows: RowRange) -> Option<Vec<u8>> {
     } = rows;
     let mut plane = Vec::with_capacity(count * length);
     for row in first..first + count {
-        let offset = row * pitch + start;
-        plane.extend_from_slice(mapped.get(offset..offset + length)?);
+        plane.extend_from_slice(mapped.row(row, start, length)?);
     }
     Some(plane)
+}
+
+/// A staging texture while it is mapped, read one row at a time.
+///
+/// Only the first `width` bytes of each row hold pixels; the rest of the row pitch is
+/// padding that the GPU copy may leave uninitialized, so no slice ever covers it.
+struct MappedTexture {
+    base: NonNull<u8>,
+    /// The distance between rows in bytes.
+    pitch: usize,
+    /// The bytes of pixels in each row.
+    width: usize,
+    /// The luma rows followed by the chroma rows.
+    rows: usize,
+}
+
+impl MappedTexture {
+    /// Returns `length` bytes of row `row` from byte `start`, or `None` when they do not
+    /// lie within the row's pixels.
+    fn row(&self, row: usize, start: usize, length: usize) -> Option<&[u8]> {
+        let fits = row < self.rows && start.checked_add(length)? <= self.width;
+        if !fits {
+            return None;
+        }
+        // SAFETY: the texture stays mapped while `self` is used, before `Unmap`, and each
+        // of its `rows` rows holds `width` bytes of pixels written by the copy, `pitch`
+        // bytes apart; the bytes asked for lie within those pixels.
+        Some(unsafe {
+            std::slice::from_raw_parts(self.base.as_ptr().add(row * self.pitch + start), length)
+        })
+    }
 }
 
 /// The visible NV12 planes of a picture, each row exactly as long as its visible part.

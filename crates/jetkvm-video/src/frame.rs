@@ -1,7 +1,6 @@
 //! Encoded input and decoded output of the decoder.
 
 use crate::decode::platform;
-use crate::nal::NalUnits;
 
 /// A video codec the decoder takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,14 +18,6 @@ pub struct AccessUnit<'a> {
     pub codec: Codec,
     /// The NAL units.
     pub data: &'a [u8],
-}
-
-impl<'a> AccessUnit<'a> {
-    /// Returns the unit's NAL units, without their start codes.
-    #[must_use]
-    pub fn nal_units(&self) -> NalUnits<'a> {
-        NalUnits::new(self.codec, self.data)
-    }
 }
 
 /// The size of a picture, in pixels.

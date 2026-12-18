@@ -34,9 +34,12 @@ The renderer keeps whatever backs a frame alive until the GPU has finished the s
 
 ### Parameter sets and resets have one owner
 
-The decoder keeps the active parameter sets (VPS, SPS, PPS), each by the ID it declares, takes in-band updates of any of them, and rebuilds its session when the stored sets change.
-On Windows, Microsoft's decoder keeps them itself.
-After a reset it accepts nothing until a random-access frame whose parameter sets it has.
+A parameter set arriving says what is available; the first slice of a picture says what is active.
+The decoder keeps every set the stream carries in a fixed slot per ID (H.264 SPS 0–31 and PPS 0–255, H.265 VPS 0–15, SPS 0–15 and PPS 0–63), where a set with the same ID replaces the slot's, and treats an ID outside its range as a malformed stream.
+For each picture it follows the PPS its first slice names to that PPS's SPS, and in H.265 to the SPS's VPS, and decodes with a format description built from exactly that chain.
+A chain whose bytes differ from the current one replaces the description; the session stays when VideoToolbox accepts the new description and the pixel format stays, and is replaced otherwise.
+After a failure the decoder drops its session, keeps the stored sets, and decodes again from the first random-access picture whose chain is complete, discarding the pictures before it.
+On Windows, Microsoft's decoder keeps the parameter sets itself.
 
 ### Unsafe code stays in the FFI modules
 
