@@ -8,6 +8,11 @@
 </p>
 
 <p align="center">
+    <a href="https://github.com/romnn/jetkvm-desktop-rs/actions/workflows/build.yaml"
+        ><img
+            alt="build status"
+            src="https://img.shields.io/github/actions/workflow/status/romnn/jetkvm-desktop-rs/build.yaml?branch=main&label=build"
+    /></a>
     <a href="https://github.com/romnn/jetkvm-desktop-rs/actions/workflows/test.yaml"
         ><img
             alt="test status"
@@ -37,20 +42,29 @@ Not for:
 
 ## Install
 
-From source, which compiles it and takes a few minutes:
+Pick one:
 
 ```bash
+# With Homebrew, on macOS or Linux
+brew install --cask romnn/tap/jetkvm-desktop
+
+# From source, which compiles it and takes a few minutes
 cargo install --locked --git https://github.com/romnn/jetkvm-desktop-rs jetkvm-desktop
 ```
 
+Prebuilt archives for Linux, macOS and Windows are attached to every
+[release](https://github.com/romnn/jetkvm-desktop-rs/releases).
+
 It needs:
 
-- **Linux** with an NVIDIA GPU (NVDEC) or one that decodes through VAAPI.
-  macOS and Windows build, but do not decode video yet.
-- **FFmpeg's decoder library and libclang** to build it, which Ubuntu and Debian install with the
-  command below.
+- **Linux** with glibc 2.30 or newer and an NVIDIA GPU, which decodes the video through NVDEC.
+  A build from source also decodes through VAAPI on Intel and AMD GPUs.
+  macOS and Windows run, but do not decode video yet.
 - **A device without a password.**
   A device that asks for one is not supported yet.
+
+Building from source on Linux also needs FFmpeg's decoder library and libclang, which Ubuntu and
+Debian install with:
 
 ```bash
 sudo apt install libavcodec-dev libavutil-dev pkg-config libclang-dev

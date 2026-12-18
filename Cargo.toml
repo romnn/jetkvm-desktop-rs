@@ -57,3 +57,9 @@ allow_attributes_without_reason = "deny" # every #[allow] must carry reason = ".
 map_unwrap_or = "allow"
 assigning_clones = "allow"
 struct_excessive_bools = "allow"
+
+# The fastest binary at the cost of build time: the whole program is optimized as one unit, across
+# crate boundaries. Panics still unwind, so a panicking task or thread does not take the window down.
+[profile.release]
+lto = "fat"
+codegen-units = 1

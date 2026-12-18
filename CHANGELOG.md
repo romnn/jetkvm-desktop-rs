@@ -6,3 +6,4 @@
   NVDEC or VAAPI on Linux.
 - **Keyboard, mouse and scroll wheel go to the target.**
 - **The clipboard, dropped files and a terminal on targets that run IP-KVM OS Services.**
+- **Prebuilt binaries for Linux, macOS and Windows, and a Homebrew cask.**
