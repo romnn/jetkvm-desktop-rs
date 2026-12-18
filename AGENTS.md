@@ -10,7 +10,7 @@
 ## Decisions
 
 Read the records in [`adr/`](adr/) before changing an area they govern: the crate boundaries, the
-render loop, decoding, the WebRTC session and the frame pipeline.
+render loop, decoding, the WebRTC session, the frame pipeline and the release format.
 A change that alters a recorded decision comes with a new ADR that supersedes it.
 `depfence.toml` enforces the crate boundaries; `task lint` runs it.
 
@@ -24,6 +24,9 @@ Run these before calling a change done:
 - `task typos`
 
 The Linux build needs FFmpeg's development files and libclang; `task deps:linux` installs them.
+`task build:goreleaser` cross-builds every release target in a container, the static FFmpeg of
+[ADR 6](adr/0006-releases-link-a-minimal-static-ffmpeg.md) included; the `build` workflow runs it
+on every pull request.
 
 ## Testing against a device
 

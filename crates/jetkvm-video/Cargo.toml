@@ -14,6 +14,15 @@ bytemuck = { version = "1.25.2", features = ["derive"] }
 thiserror = "2.0.21"
 wgpu = "30"
 
+[features]
+# Links the static FFmpeg that scripts/build-ffmpeg.sh builds into `FFMPEG_DIR`, as the Linux
+# release does; without it the system's FFmpeg libraries are linked.
+static-ffmpeg = ["ffmpeg-sys-next/static"]
+
+[package.metadata.cargo-fc]
+# Only the release build provides the static FFmpeg this feature links.
+exclude_features = ["static-ffmpeg"]
+
 [lints]
 workspace = true
 

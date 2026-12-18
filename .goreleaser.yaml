@@ -1,0 +1,78 @@
+# yaml-language-server: $schema=https://goreleaser.com/static/schema.json
+version: 2
+dist: goreleaser-dist
+
+before:
+    hooks:
+        # The Linux binaries link a static FFmpeg built for each target.
+        - sh scripts/build-ffmpeg.sh x86_64-unknown-linux-gnu target/ffmpeg/x86_64-unknown-linux-gnu
+        - sh scripts/build-ffmpeg.sh aarch64-unknown-linux-gnu target/ffmpeg/aarch64-unknown-linux-gnu
+
+builds:
+    - id: &bin jetkvm-desktop
+      builder: rust
+      binary: *bin
+      tool: cargo
+      command: zigbuild
+      targets:
+          # glibc, not static musl: the window system, the GPU driver and the video decoders
+          # are loaded from the system at runtime, which a static musl binary cannot do.
+          - x86_64-unknown-linux-gnu
+          - aarch64-unknown-linux-gnu
+          - x86_64-apple-darwin
+          - aarch64-apple-darwin
+          - x86_64-pc-windows-gnu
+          - aarch64-pc-windows-gnullvm
+      env:
+          # Read on Linux only; FFmpeg is a Linux dependency.
+          - FFMPEG_DIR={{ .Env.PWD }}/target/ffmpeg/{{ .Target }}
+      flags: ["--release", "--package=jetkvm-desktop", "--features=jetkvm-video/static-ffmpeg"]
+
+archives:
+    - id: *bin
+      ids: [*bin]
+      formats: ["tar.gz"]
+      name_template: "{{ .Binary }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+      files: [LICENSE]
+      format_overrides:
+          - goos: windows
+            formats: ["zip"]
+
+checksum:
+    name_template: "checksums.txt"
+
+changelog:
+    use: github
+    filters:
+        exclude: ["^ci:", "^docs:", "^test:"]
+
+homebrew_casks:
+    - name: *bin
+      ids: [*bin]
+      description: "A native desktop client for JetKVM devices."
+      custom_block: |
+          os macos: "darwin", linux: "linux"
+
+          postflight_steps do
+            on_macos do
+              if_path_exists "/usr/bin/xattr" do
+                run "/usr/bin/xattr",
+                    args:         ["-dr", "com.apple.quarantine", "{{ `{{staged_path}}` }}/jetkvm-desktop"],
+                    must_succeed: false
+              end
+            end
+          end
+      directory: Casks
+      commit_author:
+          name: romnn
+          email: contact@romnn.com
+      repository:
+          owner: romnn
+          name: homebrew-tap
+          branch: main
+          token: "{{ .Env.TAP_GITHUB_TOKEN }}"
+          pull_request:
+              enabled: false
+
+release:
+    draft: false

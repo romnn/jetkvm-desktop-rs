@@ -40,7 +40,7 @@ Only the modules that wrap FFmpeg, VideoToolbox, CoreVideo or the wgpu HAL impor
 
 - macOS ships without FFmpeg.
 - Ubuntu's FFmpeg is a GPL build (`avcodec_license()`), which is fine for development.
-  A distributed Linux build needs an LGPL build of FFmpeg, or the licence question settled first.
+  Releases link an LGPL build of their own instead ([ADR 6](0006-releases-link-a-minimal-static-ffmpeg.md)).
 - Intel and AMD support is claimed only once it has been tested on such a machine.
 
 ## References
