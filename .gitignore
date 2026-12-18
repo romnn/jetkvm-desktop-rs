@@ -1,0 +1,6 @@
+.DS_Store
+/target/
+/.task/
+.cooldown.lock
+.intentionally-empty-file.o
+*_compiler_family.o

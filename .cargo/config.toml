@@ -1,0 +1,14 @@
+[env]
+CARGO_WORKSPACE_DIR = { value = "", relative = true }
+# str0m's crypto, aws-lc, assembles with NASM on x86-64 Windows, which neither GitHub's runners
+# nor most developers have; this uses the objects the crate ships, assembled by its authors.
+AWS_LC_SYS_PREBUILT_NASM = "1"
+
+[alias]
+c = "check --workspace --all-targets"
+t = "nextest run -P default --retries 0 --no-tests warn --all-targets"
+lint = "clippy --all-targets --no-deps"
+fixit = "clippy --fix --allow-dirty --allow-staged --all-targets --no-deps"
+
+[registries.crates-io]
+min-publish-age = "1 week"

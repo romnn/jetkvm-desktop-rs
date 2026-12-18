@@ -1,0 +1,14 @@
+//! A client for JetKVM devices.
+//!
+//! It logs in, negotiates a WebRTC session over the device's signaling WebSocket, and
+//! speaks the device's two control protocols: JSON-RPC on the `rpc` data channel and
+//! binary HID reports on the `hidrpc` channels.
+//! It knows nothing about windows, rendering or decoding: video leaves it as encoded
+//! access units.
+
+pub mod guest;
+pub mod hid;
+pub mod rpc;
+pub mod session;
+pub mod signaling;
+pub mod state;

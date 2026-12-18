@@ -1,0 +1,788 @@
+//! The window: draws the newest frame with small panels over it, and forwards keyboard
+//! and mouse input to the target.
+//!
+//! Keys go to the target unless a panel, such as the terminal, has keyboard focus.
+//! Every key release reaches the target regardless, so a key pressed before the focus
+//! moved is never left held there.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use jetkvm_client::hid::{AbsoluteCoordinate, ClientMessage, Modifiers, MouseButtons};
+use jetkvm_client::session::{Session, SessionEvent};
+use jetkvm_client::state::VideoState;
+use jetkvm_video::{VideoRenderer, Viewport};
+use tokio::sync::Notify;
+use winit::application::ApplicationHandler;
+use winit::dpi::PhysicalPosition;
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
+use winit::keyboard::PhysicalKey;
+use winit::window::{Window, WindowId};
+
+use crate::UserEvent;
+use crate::connection::Status;
+use crate::guest::{ClipboardSync, Transfer};
+use crate::input::ScrollAccumulator;
+use crate::keymap;
+use crate::pipeline::{FrameSlot, ReadyFrame};
+use crate::terminal::TerminalPanel;
+
+/// The application state across the window's lifetime.
+pub struct App {
+    runtime: tokio::runtime::Handle,
+    proxy: EventLoopProxy<UserEvent>,
+    address: String,
+    slot: Arc<FrameSlot>,
+    resume: Arc<Notify>,
+    view: Option<View>,
+    session: Option<Session>,
+    input_ready: bool,
+    status: Status,
+    video_state: VideoState,
+    stats: Stats,
+    pointer: Pointer,
+    scroll: ScrollAccumulator,
+    clipboard: ClipboardSync,
+    transfers: Vec<Transfer>,
+    next_transfer: u64,
+    transfer_turns: Arc<tokio::sync::Semaphore>,
+    terminal: Option<TerminalPanel>,
+}
+
+/// What exists only while the window does.
+struct View {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    video: VideoRenderer,
+    egui: egui::Context,
+    egui_input: egui_winit::State,
+    egui_renderer: egui_wgpu::Renderer,
+}
+
+#[derive(Default)]
+struct Pointer {
+    position: Option<PhysicalPosition<f64>>,
+    buttons: MouseButtons,
+}
+
+/// Frame timing, refreshed about once a second.
+#[derive(Default)]
+struct Stats {
+    window_start: Option<Instant>,
+    frames_in_window: u32,
+    frames_per_second: f64,
+    /// From the first packet's arrival to the frame's submission for display.
+    latency: Duration,
+    /// From the first packet's arrival to the end of decoding.
+    decode_latency: Duration,
+}
+
+impl Stats {
+    fn record(&mut self, ready: &ReadyFrame, drawn_at: Instant) {
+        self.latency = drawn_at.duration_since(ready.received_at);
+        self.decode_latency = ready.decoded_at.duration_since(ready.received_at);
+        let start = *self.window_start.get_or_insert(drawn_at);
+        self.frames_in_window += 1;
+        let elapsed = drawn_at.duration_since(start);
+        if elapsed >= Duration::from_secs(1) {
+            self.frames_per_second = f64::from(self.frames_in_window) / elapsed.as_secs_f64();
+            self.frames_in_window = 0;
+            self.window_start = Some(drawn_at);
+            tracing::debug!(
+                fps = format_args!("{:.1}", self.frames_per_second),
+                decoded_ms = self.decode_latency.as_millis(),
+                on_screen_ms = self.latency.as_millis(),
+                "video"
+            );
+        }
+    }
+}
+
+impl App {
+    pub fn new(
+        runtime: tokio::runtime::Handle,
+        proxy: EventLoopProxy<UserEvent>,
+        address: String,
+        slot: Arc<FrameSlot>,
+        resume: Arc<Notify>,
+    ) -> Self {
+        Self {
+            runtime,
+            proxy,
+            address,
+            slot,
+            resume,
+            view: None,
+            session: None,
+            input_ready: false,
+            status: Status::Connecting,
+            video_state: VideoState::default(),
+            stats: Stats::default(),
+            pointer: Pointer::default(),
+            scroll: ScrollAccumulator::default(),
+            clipboard: ClipboardSync::new(),
+            transfers: Vec::new(),
+            next_transfer: 0,
+            transfer_turns: Arc::new(tokio::sync::Semaphore::new(1)),
+            terminal: None,
+        }
+    }
+
+    fn send(&self, message: ClientMessage) {
+        if let Some(session) = self.session.as_ref().filter(|_| self.input_ready) {
+            session.send_hid(message);
+        }
+    }
+
+    /// Releases every key and button on the target, for example when the window loses focus.
+    fn release_all(&mut self) {
+        self.pointer.buttons = MouseButtons::default();
+        self.scroll.reset();
+        self.send(ClientMessage::KeyboardReport {
+            modifiers: Modifiers::default(),
+            keys: Vec::new(),
+        });
+        self.send_pointer(true);
+    }
+
+    /// Sends the pointer position and buttons.
+    ///
+    /// Outside the picture nothing is sent, unless `always` is set, in which case the
+    /// position is clamped to the picture's edge so that a release is never lost.
+    fn send_pointer(&self, always: bool) {
+        let Some((view, position)) = self.view.as_ref().zip(self.pointer.position) else {
+            return;
+        };
+        let Some(viewport) = view.viewport() else {
+            return;
+        };
+        let fraction = viewport.fraction_at(position.x, position.y);
+        if fraction.is_none() && !always {
+            return;
+        }
+        let (fraction_x, fraction_y) = fraction.unwrap_or_else(|| {
+            (
+                (position.x - f64::from(viewport.x)) / f64::from(viewport.width),
+                (position.y - f64::from(viewport.y)) / f64::from(viewport.height),
+            )
+        });
+        self.send(ClientMessage::Pointer {
+            x: AbsoluteCoordinate::from_fraction(fraction_x),
+            y: AbsoluteCoordinate::from_fraction(fraction_y),
+            buttons: self.pointer.buttons,
+        });
+    }
+
+    /// Shares the clipboard as the window's focus changes: the local clipboard goes to the
+    /// target on focus, and the target's comes back when the focus leaves.
+    fn on_focus(&mut self, focused: bool) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let clipboard = self.video_state.guest_clipboard.unwrap_or_default();
+        if focused && clipboard.write {
+            self.clipboard.push(session, &self.runtime);
+        } else if !focused && clipboard.read {
+            ClipboardSync::pull(session, &self.runtime, &self.proxy);
+        }
+    }
+
+    fn on_dropped_file(&mut self, path: std::path::PathBuf) {
+        let receives = self.video_state.guest_file.is_some_and(|file| file.receive);
+        let Some(session) = self.session.as_ref().filter(|_| receives) else {
+            tracing::info!(path = %path.display(), "the target does not take files now");
+            return;
+        };
+        let id = self.next_transfer;
+        self.next_transfer += 1;
+        let transfer = crate::guest::start_transfer(
+            id,
+            path,
+            &self.transfer_turns,
+            session,
+            &self.runtime,
+            &self.proxy,
+        );
+        self.transfers.push(transfer);
+    }
+
+    fn on_key(&self, event: &KeyEvent) {
+        // The target repeats held keys itself, so local auto-repeat is not forwarded.
+        if event.repeat {
+            return;
+        }
+        let PhysicalKey::Code(code) = event.physical_key else {
+            return;
+        };
+        let Some(key) = keymap::usage(code) else {
+            tracing::debug!(?code, "key has no usb usage");
+            return;
+        };
+        self.send(ClientMessage::Keypress {
+            key,
+            pressed: event.state == ElementState::Pressed,
+        });
+    }
+
+    fn on_mouse_button(&mut self, state: ElementState, button: MouseButton) {
+        let bit = match button {
+            MouseButton::Left => MouseButtons::PRIMARY,
+            MouseButton::Right => MouseButtons::SECONDARY,
+            MouseButton::Middle => MouseButtons::MIDDLE,
+            MouseButton::Back => MouseButtons::BACK,
+            MouseButton::Forward => MouseButtons::FORWARD,
+            MouseButton::Other(_) => return,
+        };
+        let pressed = state == ElementState::Pressed;
+        let inside =
+            self.view
+                .as_ref()
+                .zip(self.pointer.position)
+                .is_some_and(|(view, position)| {
+                    view.viewport()
+                        .and_then(|viewport| viewport.fraction_at(position.x, position.y))
+                        .is_some()
+                });
+        // A press in the bars around the picture does nothing; a release always counts.
+        if pressed && !inside {
+            return;
+        }
+        self.pointer.buttons = self.pointer.buttons.with(bit, pressed);
+        self.send_pointer(true);
+    }
+
+    fn on_wheel(&mut self, delta: MouseScrollDelta, scale_factor: f64) {
+        let notches = match delta {
+            MouseScrollDelta::LineDelta(x, y) => self.scroll.add_lines(f64::from(x), f64::from(y)),
+            MouseScrollDelta::PixelDelta(position) => self
+                .scroll
+                .add_pixels(position.x / scale_factor, position.y / scale_factor),
+        };
+        if notches.vertical != 0 || notches.horizontal != 0 {
+            self.send(ClientMessage::Wheel {
+                vertical: notches.vertical,
+                horizontal: notches.horizontal,
+            });
+        }
+    }
+
+    fn redraw(&mut self) {
+        let Some(view) = self.view.as_mut() else {
+            return;
+        };
+        // Acquire the surface before taking the frame, so waiting for the surface cannot
+        // age a frame already chosen.
+        let Some(surface_texture) = view.acquire() else {
+            return;
+        };
+        let ready = self.slot.take();
+        if let Some(ready) = &ready {
+            view.video.upload(&view.device, &view.queue, &ready.frame);
+        }
+        let raw_input = view.egui_input.take_egui_input(&view.window);
+        let egui = view.egui.clone();
+        let mut action = None;
+        let output = egui.run_pass(raw_input, |context| action = self.panels(context));
+        if let Some(view) = self.view.as_mut() {
+            view.draw(surface_texture, output);
+        }
+        if let Some(ready) = &ready {
+            self.stats.record(ready, Instant::now());
+        }
+        match action {
+            Some(PanelAction::Reconnect) => self.resume.notify_one(),
+            Some(PanelAction::OpenTerminal) => {
+                if let Some(session) = &self.session {
+                    self.terminal = Some(TerminalPanel::open(session, &self.runtime, &self.proxy));
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn panels(&mut self, context: &egui::Context) -> Option<PanelAction> {
+        let action = status_panel(
+            context,
+            &StatusView {
+                address: &self.address,
+                status: &self.status,
+                input_ready: self.input_ready,
+                video_state: &self.video_state,
+                stats: &self.stats,
+                replaced: self.slot.replaced(),
+                terminal_open: self.terminal.is_some(),
+            },
+        );
+        if self
+            .terminal
+            .as_mut()
+            .is_some_and(|terminal| !terminal.show(context))
+        {
+            self.terminal = None;
+        }
+        if files_panel(context, &self.transfers) {
+            self.transfers.retain(|transfer| transfer.outcome.is_none());
+        }
+        action
+    }
+}
+
+impl View {
+    fn create(
+        event_loop: &ActiveEventLoop,
+        runtime: &tokio::runtime::Handle,
+    ) -> color_eyre::eyre::Result<Self> {
+        let window =
+            Arc::new(event_loop.create_window(Window::default_attributes().with_title("JetKVM"))?);
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let surface = instance.create_surface(Arc::clone(&window))?;
+        let adapter = runtime.block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: Some(&surface),
+            apply_limit_buckets: false,
+        }))?;
+        let (device, queue) =
+            runtime.block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("jetkvm"),
+                ..wgpu::DeviceDescriptor::default()
+            }))?;
+        let capabilities = surface.get_capabilities(&adapter);
+        // Decoded video is gamma-encoded already, so the surface must not encode it again.
+        let format = capabilities
+            .formats
+            .iter()
+            .copied()
+            .find(|format| !format.is_srgb())
+            .or_else(|| capabilities.formats.first().copied())
+            .ok_or_else(|| color_eyre::eyre::eyre!("the surface supports no format"))?;
+        let present_mode = if capabilities
+            .present_modes
+            .contains(&wgpu::PresentMode::Mailbox)
+        {
+            wgpu::PresentMode::Mailbox
+        } else {
+            wgpu::PresentMode::Fifo
+        };
+        tracing::info!(?format, ?present_mode, adapter = ?adapter.get_info().name, "surface ready");
+        let size = window.inner_size();
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode,
+            desired_maximum_frame_latency: 1,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: Vec::new(),
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        };
+        surface.configure(&device, &config);
+
+        let video = VideoRenderer::new(&device, format);
+        let egui = egui::Context::default();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "display scale factors are small numbers"
+        )]
+        let pixels_per_point = window.scale_factor() as f32;
+        let egui_input = egui_winit::State::new(
+            egui.clone(),
+            egui::ViewportId::ROOT,
+            &window,
+            Some(pixels_per_point),
+            None,
+            Some(device.limits().max_texture_dimension_2d as usize),
+        );
+        let egui_renderer =
+            egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
+        Ok(Self {
+            window,
+            surface,
+            device,
+            queue,
+            config,
+            video,
+            egui,
+            egui_input,
+            egui_renderer,
+        })
+    }
+
+    /// Returns the next surface texture, or `None` when this redraw has to be skipped.
+    fn acquire(&mut self) -> Option<wgpu::SurfaceTexture> {
+        match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(texture)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => Some(texture),
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.surface.configure(&self.device, &self.config);
+                self.window.request_redraw();
+                None
+            }
+            other => {
+                tracing::debug!(?other, "no surface texture this time");
+                None
+            }
+        }
+    }
+
+    /// Draws the uploaded video with the panels over it and presents the result.
+    fn draw(&mut self, surface_texture: wgpu::SurfaceTexture, output: egui::FullOutput) {
+        self.egui_input
+            .handle_platform_output(&self.window, output.platform_output);
+        let jobs = self.egui.tessellate(output.shapes, output.pixels_per_point);
+        let mut textures_delta = output.textures_delta;
+        for (id, deltas) in &textures_delta.set {
+            for delta in deltas {
+                self.egui_renderer
+                    .update_texture(&self.device, &self.queue, *id, delta);
+            }
+        }
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [self.config.width, self.config.height],
+            pixels_per_point: output.pixels_per_point,
+        };
+
+        let target = surface_texture
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("frame"),
+            });
+        let mut commands = self.egui_renderer.update_buffers(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &jobs,
+            &screen,
+        );
+        {
+            let mut pass = encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("frame"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &target,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                })
+                .forget_lifetime();
+            if let Some(viewport) = self.viewport() {
+                self.video.draw(&mut pass, viewport);
+            }
+            self.egui_renderer.render(&mut pass, &jobs, &screen);
+        }
+        commands.push(encoder.finish());
+        self.queue.submit(commands);
+        self.window.pre_present_notify();
+        self.queue.present(surface_texture);
+        for id in &textures_delta.free {
+            self.egui_renderer.free_texture(id);
+        }
+        // Every change is applied, which egui requires to be acknowledged.
+        textures_delta.clear();
+        let repaint_now = output
+            .viewport_output
+            .values()
+            .any(|viewport| viewport.repaint_delay.is_zero());
+        if repaint_now {
+            self.window.request_redraw();
+        }
+    }
+
+    /// Returns where the picture is drawn, once a picture exists.
+    fn viewport(&self) -> Option<Viewport> {
+        let frame = self.video.frame_size()?;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "surface sizes are far below f32's exact integer range"
+        )]
+        let (width, height) = (self.config.width as f32, self.config.height as f32);
+        Some(Viewport::fit(frame, width, height))
+    }
+
+    fn resize(&mut self, width: u32, height: u32) {
+        self.config.width = width.max(1);
+        self.config.height = height.max(1);
+        self.surface.configure(&self.device, &self.config);
+    }
+}
+
+struct StatusView<'a> {
+    address: &'a str,
+    status: &'a Status,
+    input_ready: bool,
+    video_state: &'a VideoState,
+    stats: &'a Stats,
+    replaced: u64,
+    terminal_open: bool,
+}
+
+/// What the user asked for in the status panel.
+enum PanelAction {
+    Reconnect,
+    OpenTerminal,
+}
+
+fn status_panel(context: &egui::Context, view: &StatusView<'_>) -> Option<PanelAction> {
+    let mut action = None;
+    egui::Window::new("JetKVM")
+        .default_open(false)
+        .resizable(false)
+        .anchor(egui::Align2::LEFT_TOP, [8.0, 8.0])
+        .show(context, |ui| {
+            let status = match view.status {
+                Status::Connecting => "connecting".to_owned(),
+                Status::Connected if view.input_ready => "connected".to_owned(),
+                Status::Connected => "connected, waiting for input".to_owned(),
+                Status::Retrying { after, reason } => format!("retrying in {after:?}: {reason}"),
+                Status::Stopped { reason } => format!("stopped: {reason}"),
+            };
+            ui.label(format!("{} · {status}", view.address));
+            if matches!(view.status, Status::Stopped { .. }) && ui.button("Reconnect").clicked() {
+                action = Some(PanelAction::Reconnect);
+            }
+
+            // Video
+            let state = view.video_state;
+            ui.label(format!(
+                "{} source, {}x{}",
+                state.source, state.width, state.height
+            ));
+            ui.label(format!(
+                "{:.0} fps · decoded after {} ms · on screen after {} ms",
+                view.stats.frames_per_second,
+                view.stats.decode_latency.as_millis(),
+                view.stats.latency.as_millis(),
+            ));
+            ui.label(format!("{} frames replaced before drawing", view.replaced));
+
+            // OS Services
+            ui.separator();
+            ui.label(os_services_summary(state));
+            let terminal = ui.add_enabled(
+                state.guest_terminal && !view.terminal_open,
+                egui::Button::new("Open terminal"),
+            );
+            if terminal.clicked() {
+                action = Some(PanelAction::OpenTerminal);
+            }
+        });
+    action
+}
+
+/// Describes what OS Services on the target offers.
+fn os_services_summary(state: &VideoState) -> String {
+    let Some(services) = state
+        .os_services
+        .as_ref()
+        .filter(|services| services.enabled)
+    else {
+        return "OS Services off".into();
+    };
+    if services.approval_pending {
+        return format!(
+            "OS Services waits for approval on the target, fingerprint {}",
+            services.fingerprint
+        );
+    }
+    if !services.connected {
+        return "OS Services not connected".into();
+    }
+    let version = services
+        .sender
+        .as_ref()
+        .map_or("", |sender| sender.version.as_str());
+    let clipboard = match state.guest_clipboard {
+        Some(clipboard) if clipboard.read && clipboard.write => "shared clipboard",
+        Some(clipboard) if clipboard.write => "clipboard to the target only",
+        Some(clipboard) if clipboard.read => "clipboard from the target only",
+        _ => "no clipboard",
+    };
+    let files = if state.guest_file.is_some_and(|file| file.receive) {
+        "drop files to copy them"
+    } else {
+        "no file drop"
+    };
+    format!("OS Services {version}: {clipboard}, {files}")
+}
+
+/// Shows the dropped files while any exist; returns whether the user cleared the finished ones.
+fn files_panel(context: &egui::Context, transfers: &[Transfer]) -> bool {
+    if transfers.is_empty() {
+        return false;
+    }
+    let mut clear = false;
+    egui::Window::new("Files")
+        .resizable(false)
+        .anchor(egui::Align2::LEFT_BOTTOM, [8.0, -8.0])
+        .show(context, |ui| {
+            for transfer in transfers {
+                match &transfer.outcome {
+                    None => {
+                        #[expect(
+                            clippy::cast_precision_loss,
+                            reason = "a progress bar needs no exact byte counts"
+                        )]
+                        let progress = transfer.sent as f32 / transfer.size.max(1) as f32;
+                        ui.add(egui::ProgressBar::new(progress).text(transfer.name.as_str()));
+                    }
+                    Some(Ok(path)) => {
+                        ui.label(format!("{} saved to {path}", transfer.name));
+                    }
+                    Some(Err(reason)) => {
+                        ui.label(format!("{} failed: {reason}", transfer.name));
+                    }
+                }
+            }
+            let finished = transfers.iter().any(|transfer| transfer.outcome.is_some());
+            if finished && ui.button("Clear").clicked() {
+                clear = true;
+            }
+        });
+    clear
+}
+
+impl ApplicationHandler<UserEvent> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.view.is_some() {
+            return;
+        }
+        match View::create(event_loop, &self.runtime) {
+            Ok(view) => self.view = Some(view),
+            Err(err) => {
+                tracing::error!(%err, "failed to create the window");
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::FrameReady => {}
+            UserEvent::DecodeFailed => {
+                if let Some(session) = &self.session {
+                    session.request_keyframe();
+                }
+            }
+            UserEvent::Session(session) => {
+                self.session = Some(session);
+                self.input_ready = false;
+            }
+            UserEvent::SessionEvent(event) => match event {
+                SessionEvent::InputReady => self.input_ready = true,
+                SessionEvent::Rpc { method, params } if method == "videoInputState" => {
+                    match VideoState::parse(params) {
+                        Ok(state) => self.video_state = state,
+                        Err(err) => tracing::warn!(%err, "unexpected video state"),
+                    }
+                }
+                SessionEvent::Closed(_) => {
+                    self.session = None;
+                    self.input_ready = false;
+                }
+                _ => {}
+            },
+            UserEvent::Status(status) => self.status = status,
+            UserEvent::GuestClipboard(text) => self.clipboard.accept(text),
+            UserEvent::Transfer(update) => {
+                if let Some(transfer) = self
+                    .transfers
+                    .iter_mut()
+                    .find(|transfer| transfer.id == update.id)
+                {
+                    transfer.apply(update);
+                }
+            }
+            UserEvent::Terminal(event) => {
+                if let Some(terminal) = &mut self.terminal {
+                    terminal.on_event(event);
+                }
+            }
+        }
+        if let Some(view) = &self.view {
+            view.window.request_redraw();
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let Some(view) = self.view.as_mut() else {
+            return;
+        };
+        // Keys reach egui only while one of its panels has focus; egui would otherwise take
+        // Tab to move focus into a panel and keep every key after it from the target.
+        let panel_has_keyboard = view.egui.egui_wants_keyboard_input();
+        let to_egui = panel_has_keyboard || !matches!(event, WindowEvent::KeyboardInput { .. });
+        if to_egui
+            && view
+                .egui_input
+                .on_window_event(&view.window, &event)
+                .repaint
+        {
+            view.window.request_redraw();
+        }
+        let over_panel = view.egui.egui_wants_pointer_input();
+        let scale_factor = view.window.scale_factor();
+        match event {
+            WindowEvent::CloseRequested => {
+                if let Some(session) = &self.session {
+                    session.close();
+                }
+                event_loop.exit();
+            }
+            WindowEvent::Resized(size) => {
+                view.resize(size.width, size.height);
+                view.window.request_redraw();
+            }
+            WindowEvent::RedrawRequested => self.redraw(),
+            WindowEvent::Focused(focused) => {
+                if !focused {
+                    self.release_all();
+                }
+                self.on_focus(focused);
+            }
+            WindowEvent::DroppedFile(path) => self.on_dropped_file(path),
+            // Synthetic events stand for keys held while the focus moved, which the target
+            // must not see as presses; `release_all` covers the focus leaving.
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } if !panel_has_keyboard || event.state == ElementState::Released => {
+                self.on_key(&event);
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.pointer.position = Some(position);
+                if !over_panel {
+                    self.send_pointer(false);
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.scroll.reset();
+            }
+            WindowEvent::MouseInput { state, button, .. }
+                if !over_panel || state == ElementState::Released =>
+            {
+                self.on_mouse_button(state, button);
+            }
+            WindowEvent::MouseWheel { delta, .. } if !over_panel => {
+                self.on_wheel(delta, scale_factor);
+            }
+            _ => {}
+        }
+    }
+}
