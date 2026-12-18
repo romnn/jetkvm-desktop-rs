@@ -2,9 +2,12 @@
 # Builds the static FFmpeg that the Linux release links, for one Rust target, into a new prefix
 # that `FFMPEG_DIR` then names.
 #
-# It holds only `libavcodec` and `libavutil` with the H.264 and H.265 decoders and NVDEC.
+# It holds only `libavcodec` and `libavutil` with the H.264 and H.265 decoders, their x86 and ARM
+# SIMD, and NVDEC.
 # NVDEC needs only NVIDIA's codec headers here, since FFmpeg loads the CUDA driver when it runs.
-# The FFmpeg source it was built from is left beside the prefix, for the release to attach.
+# The FFmpeg source it was built from is left in the prefix, for the release to attach.
+#
+# It needs zig, make, curl and nasm, which assembles the x86 SIMD.
 #
 # Usage: build-ffmpeg.sh <rust-target with glibc version> <new prefix>
 # such as: build-ffmpeg.sh x86_64-unknown-linux-gnu.2.30 target/ffmpeg/1/x86_64-unknown-linux-gnu.2.30
@@ -46,6 +49,7 @@ fetch "https://ffmpeg.org/releases/ffmpeg-$ffmpeg_version.tar.xz" \
 fetch "https://github.com/FFmpeg/nv-codec-headers/archive/refs/tags/$nvcodec_version.tar.gz" \
     nvcodec.tar.gz "$nvcodec_sha256"
 
+
 make -C "$work/nv-codec-headers-$nvcodec_version" PREFIX="$work/deps" install
 
 # zig compiles for the same target and glibc as cargo-zigbuild, which links the result.
@@ -58,7 +62,7 @@ PKG_CONFIG_PATH="$work/deps/lib/pkgconfig" ./configure \
     --enable-static --disable-shared --enable-pic \
     --disable-autodetect --disable-everything --disable-programs --disable-doc \
     --disable-avdevice --disable-avformat --disable-avfilter --disable-swscale \
-    --disable-swresample --disable-network --disable-x86asm \
+    --disable-swresample --disable-network \
     --enable-decoder=h264,hevc \
     --enable-ffnvcodec --enable-nvdec --enable-hwaccel=h264_nvdec,hevc_nvdec
 # zig's glibc still exports sysctl, which glibc 2.32 removed with its header, so configure finds
@@ -67,5 +71,5 @@ sed -i 's/^#define HAVE_SYSCTL 1$/#define HAVE_SYSCTL 0/' config.h
 make -j"$(nproc)"
 make install
 
-mv "$work/ffmpeg-$ffmpeg_version.tar.xz" "$(dirname "$prefix")/"
+mv "$work/ffmpeg-$ffmpeg_version.tar.xz" "$prefix/"
 rm -rf "$work"

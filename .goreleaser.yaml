@@ -5,7 +5,8 @@ dist: goreleaser-dist
 before:
     hooks:
         # The Linux binaries link a static FFmpeg, built for each target into a directory of this
-        # run's own.
+        # run's own, after the previous run's is removed.
+        - rm -rf target/ffmpeg
         - sh scripts/build-ffmpeg.sh x86_64-unknown-linux-gnu.2.30 target/ffmpeg/{{ .Now.Unix }}/x86_64-unknown-linux-gnu.2.30
         - sh scripts/build-ffmpeg.sh aarch64-unknown-linux-gnu.2.30 target/ffmpeg/{{ .Now.Unix }}/aarch64-unknown-linux-gnu.2.30
 
@@ -85,4 +86,4 @@ release:
     draft: false
     extra_files:
         # The FFmpeg source the Linux binaries were built from, as its licence asks.
-        - glob: target/ffmpeg/{{ .Now.Unix }}/ffmpeg-*.tar.xz
+        - glob: target/ffmpeg/{{ .Now.Unix }}/x86_64-unknown-linux-gnu.2.30/ffmpeg-*.tar.xz

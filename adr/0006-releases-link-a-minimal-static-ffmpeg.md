@@ -15,11 +15,12 @@ A release that links the system's FFmpeg runs only on the distribution it was bu
 
 ## Decision
 
-Linux releases are `x86_64-unknown-linux-gnu.2.30` and `aarch64-unknown-linux-gnu.2.30` binaries: zig links them against glibc 2.30, so one binary runs on every glibc-based distribution since 2019, and needs nothing else from the system to start.
+Linux releases are `x86_64-unknown-linux-gnu.2.30` and `aarch64-unknown-linux-gnu.2.30` binaries: zig links them against glibc 2.30, so one binary runs on any distribution with glibc 2.30 or newer.
+Beyond glibc it needs only what any graphical program needs: a display server, a Vulkan driver, and for video an NVIDIA driver and GPU that decode the stream's codec.
 
 They link FFmpeg statically, built by `scripts/build-ffmpeg.sh` from pinned, checksummed sources for each target, into a directory of each release run's own:
 
-- FFmpeg itself, configured as LGPL, with only `libavcodec`, `libavutil`, and the H.264 and H.265 decoders.
+- FFmpeg itself, configured as LGPL, with only `libavcodec`, `libavutil`, and the H.264 and H.265 decoders, including their hand-written x86 and ARM SIMD; NASM assembles the x86 part.
 - NVDEC, which needs only NVIDIA's codec headers at build time: FFmpeg loads the CUDA driver when it runs, so the binary links no FFmpeg or CUDA library.
 - No VAAPI: FFmpeg links libva rather than loading it, and libva cannot be linked statically here.
 

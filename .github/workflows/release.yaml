@@ -21,7 +21,8 @@ jobs:
     release:
         runs-on: ubuntu-24.04
         needs: [tests]
-        timeout-minutes: 45
+        # Fat LTO with one codegen unit, for six targets, takes over an hour on a hosted runner.
+        timeout-minutes: 120
         outputs:
             precompiled-binaries: ${{ steps.upload.outputs.artifact-url }}
         steps:
