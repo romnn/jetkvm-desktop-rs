@@ -1,0 +1,45 @@
+# Agent instructions
+
+`jetkvm-desktop` is a native desktop client for JetKVM devices, in three crates:
+
+- `crates/jetkvm-client`: the device protocol, from login and WebRTC to HID input and the OS
+  Services channels.
+- `crates/jetkvm-video`: hardware decoding per platform, and drawing frames with wgpu.
+- `crates/jetkvm-desktop`: the window, input and panels, the only crate that knows winit and egui.
+
+## Decisions
+
+Read the records in [`adr/`](adr/) before changing an area they govern: the crate boundaries, the
+render loop, decoding, the WebRTC session and the frame pipeline.
+A change that alters a recorded decision comes with a new ADR that supersedes it.
+`depfence.toml` enforces the crate boundaries; `task lint` runs it.
+
+## Checks
+
+Run these before calling a change done:
+
+- `task format`
+- `task lint`, and `task lint:fc` for every configured target
+- `task test`
+- `task typos`
+
+The Linux build needs FFmpeg's development files and libclang; `task deps:linux` installs them.
+
+## Testing against a device
+
+- `cargo run --example probe -p jetkvm-client -- <address>` connects, records a few seconds of
+  video and prints the device's video state.
+- `cargo run --example guest -p jetkvm-client -- <address>` exercises OS Services end to end.
+  It replaces the target's clipboard for a moment, runs a command in a terminal, and saves a test
+  file of 8.7 MB in the target's Downloads folder.
+
+Both take over the device from any other client while they run.
+
+## Releases and the changelog
+
+The user-facing surfaces are the `jetkvm-desktop` command line and its `JETKVM_ADDRESS` variable.
+The library crates are internal layers of the binary and make no promise of their own.
+
+A change users notice adds one bullet under `## Unreleased` in `CHANGELOG.md`; a breaking one
+starts with `**Breaking:**`.
+CI, tooling, tests, refactors and dependency bumps get no entry.

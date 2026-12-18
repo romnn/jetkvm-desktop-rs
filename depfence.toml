@@ -1,0 +1,32 @@
+# The crate boundaries of ADR 2: the window toolkit, the UI library and the decoder stay
+# behind their crates, so any of them can be swapped without touching the others.
+
+[[tool.cargo.forbid]]
+root = "jetkvm-client"
+crates = ["winit", "wgpu", "egui", "egui-*", "ffmpeg-*", "objc2*", "arboard", "vt100"]
+reason = "the client speaks the device's protocol and knows no window, renderer, decoder or UI"
+
+[[tool.cargo.forbid]]
+root = "jetkvm-video"
+crates = ["winit", "egui", "egui-*", "jetkvm-client", "str0m"]
+reason = "the video crate decodes and draws frames and knows no window toolkit, UI or connection"
+
+[[tool.cargo.restrict]]
+crate = "winit"
+only = ["jetkvm-desktop"]
+reason = "only the app crate owns the window and its event loop"
+
+[[tool.cargo.restrict]]
+crate = "egui*"
+only = ["jetkvm-desktop"]
+reason = "only the app crate knows the UI library"
+
+[[tool.cargo.restrict]]
+crate = "ffmpeg-*"
+only = ["jetkvm-video"]
+reason = "FFmpeg's unsafe interface stays inside the video crate's decoder module"
+
+[[tool.cargo.restrict]]
+crate = "str0m"
+only = ["jetkvm-client"]
+reason = "only the client speaks WebRTC"
