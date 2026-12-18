@@ -1,6 +1,7 @@
 //! Encoded input and decoded output of the decoder.
 
 use crate::decode::platform;
+use crate::nal::{NalKind, NalUnits};
 
 /// A video codec the decoder takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +19,21 @@ pub struct AccessUnit<'a> {
     pub codec: Codec,
     /// The NAL units.
     pub data: &'a [u8],
+}
+
+impl<'a> AccessUnit<'a> {
+    /// Returns the unit's NAL units, without their start codes.
+    #[must_use]
+    pub fn nal_units(&self) -> NalUnits<'a> {
+        NalUnits::new(self.codec, self.data)
+    }
+
+    /// Whether decoding can start at this unit, because it holds a random-access picture.
+    #[must_use]
+    pub fn is_keyframe(&self) -> bool {
+        self.nal_units()
+            .any(|unit| unit.kind == NalKind::RandomAccess)
+    }
 }
 
 /// The size of a picture, in pixels.
@@ -49,7 +65,8 @@ pub enum ColorMatrix {
 
 /// A decoded picture, owning whatever memory backs it.
 ///
-/// The storage is private to the platform's decoder: host memory on Linux.
+/// The storage is private to the platform's decoder: host memory on Linux and Windows, a
+/// locked CoreVideo pixel buffer on macOS.
 /// Dropping the frame releases that storage, so the renderer keeps a frame alive until
 /// its GPU work no longer needs it.
 pub struct DecodedFrame {

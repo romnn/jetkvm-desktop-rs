@@ -6,6 +6,7 @@
 
 pub mod decode;
 pub mod frame;
+pub mod nal;
 pub mod render;
 
 pub use decode::{DecodeError, Decoder};

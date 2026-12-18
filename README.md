@@ -32,7 +32,8 @@ at up to 60 frames per second.
 
 Good for:
 
-- **Working on a computer behind a JetKVM** from a Linux desktop, at the device's full resolution.
+- **Working on a computer behind a JetKVM** from a Linux, macOS or Windows desktop, at the device's
+  full resolution.
 - **Targets that run [IP-KVM OS Services](https://github.com/jetkvm/os-services)**, whose
   clipboard, files and terminal it reaches from the window.
 
@@ -59,7 +60,9 @@ It needs:
 
 - **Linux** with glibc 2.30 or newer and an NVIDIA GPU, which decodes the video through NVDEC.
   A build from source also decodes through VAAPI on Intel and AMD GPUs.
-  macOS and Windows run, but do not decode video yet.
+- **macOS**, which decodes the video through VideoToolbox.
+- **Windows** with a GPU that decodes through DXVA.
+  H.265 also needs Microsoft's HEVC Video Extensions from the Microsoft Store.
 - **A device without a password.**
   A device that asks for one is not supported yet.
 
@@ -79,6 +82,8 @@ jetkvm-desktop 192.168.1.50
 ```
 
 - **Keyboard and mouse** go to the target while the window has focus.
+  On a Mac, <kbd>Command</kbd> acts as the target's <kbd>Ctrl</kbd>, and <kbd>Control</kbd> as its
+  Windows or Super key.
 - **The panel** in the top-left corner shows the connection, the frame rate and the latency.
   Click its title to open it.
 - **Another browser or client** that connects to the device takes over, and this window stops.
