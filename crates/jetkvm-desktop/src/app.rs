@@ -33,7 +33,7 @@ pub struct App {
     runtime: tokio::runtime::Handle,
     proxy: EventLoopProxy<UserEvent>,
     address: String,
-    slot: Arc<FrameSlot>,
+    slot: Arc<FrameSlot<ReadyFrame>>,
     resume: Arc<Notify>,
     view: Option<View>,
     session: Option<Session>,
@@ -57,6 +57,9 @@ struct View {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    /// The decoder's side of the device, whose queues must be held while `wgpu` waits for
+    /// the whole device.
+    video_context: VideoContext,
     config: wgpu::SurfaceConfiguration,
     video: VideoRenderer,
     egui: egui::Context,
@@ -108,7 +111,7 @@ impl App {
         runtime: tokio::runtime::Handle,
         proxy: EventLoopProxy<UserEvent>,
         address: String,
-        slot: Arc<FrameSlot>,
+        slot: Arc<FrameSlot<ReadyFrame>>,
         resume: Arc<Notify>,
     ) -> Self {
         Self {
@@ -132,6 +135,11 @@ impl App {
             terminal: None,
             occluded: false,
         }
+    }
+
+    /// Takes the session to close it as the app exits.
+    pub fn take_session(&mut self) -> Option<Session> {
+        self.session.take()
     }
 
     fn send(&self, message: ClientMessage) {
@@ -298,7 +306,9 @@ impl App {
                 received_at,
                 decoded_at,
             } = ready;
-            view.video.upload(&view.device, &view.queue, frame);
+            if let Err(err) = view.video.upload(&view.device, &view.queue, frame) {
+                tracing::warn!(%err, "uploading the decoded picture failed");
+            }
             (received_at, decoded_at)
         });
         let raw_input = view.egui_input.take_egui_input(&view.window);
@@ -352,6 +362,14 @@ impl App {
     }
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(view) = self.view.take() {
+            view.close();
+        }
+    }
+}
+
 impl View {
     fn create(
         event_loop: &ActiveEventLoop,
@@ -402,7 +420,7 @@ impl View {
             view_formats: Vec::new(),
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
-        surface.configure(&device, &config);
+        video_context.with_decoder_queues_locked(|| surface.configure(&device, &config));
 
         let video = VideoRenderer::new(&device, format);
         let egui = egui::Context::default();
@@ -427,6 +445,7 @@ impl View {
                 surface,
                 device,
                 queue,
+                video_context: video_context.clone(),
                 config,
                 video,
                 egui,
@@ -461,7 +480,24 @@ impl View {
     }
 
     fn reconfigure(&self) {
-        self.surface.configure(&self.device, &self.config);
+        self.video_context
+            .with_decoder_queues_locked(|| self.surface.configure(&self.device, &self.config));
+    }
+
+    /// Tears the window down, dropping the surface while the decoder's queues are held, as
+    /// `wgpu` waits for the whole device when it releases the swapchain.
+    fn close(self) {
+        let Self {
+            surface,
+            video_context,
+            ..
+        } = self;
+        video_context.with_decoder_queues_locked(|| {
+            // Dropping the surface releases its swapchain, which is the operation the lock
+            // guards.
+            // ast-grep-ignore: no-explicit-drop
+            drop(surface);
+        });
     }
 
     /// Draws the uploaded video with the panels over it and presents the result.
@@ -719,11 +755,6 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::FrameReady => {}
-            UserEvent::DecodeFailed => {
-                if let Some(session) = &self.session {
-                    session.request_keyframe();
-                }
-            }
             UserEvent::Session(session) => {
                 self.session = Some(session);
                 self.input_ready = false;
@@ -787,13 +818,8 @@ impl ApplicationHandler<UserEvent> for App {
         let over_panel = view.egui.egui_wants_pointer_input();
         let scale_factor = view.window.scale_factor();
         match event {
-            WindowEvent::CloseRequested => {
-                self.release_all();
-                if let Some(session) = &self.session {
-                    session.close();
-                }
-                event_loop.exit();
-            }
+            // The session closes as the app exits, releasing what the target holds.
+            WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Occluded(occluded) => {
                 self.occluded = occluded;
                 if !occluded {

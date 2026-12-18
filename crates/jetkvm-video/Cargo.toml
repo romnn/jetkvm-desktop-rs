@@ -16,6 +16,14 @@ tracing = "0.1.44"
 wgpu = "30"
 
 [features]
+default = ["vulkan", "nvdec", "vaapi"]
+# Linux decode backends, tried in this order; a Linux build needs at least one.
+# Vulkan video, with each picture copied on the GPU into the textures the renderer samples.
+vulkan = ["dep:ash", "dep:parking_lot"]
+# NVDEC through CUDA, with each picture read back to host memory.
+nvdec = []
+# VAAPI, with each picture read back to host memory.
+vaapi = []
 # Links the static FFmpeg that scripts/build-ffmpeg.sh builds into `FFMPEG_DIR`, as the Linux
 # release does; without it the system's FFmpeg libraries are linked.
 static-ffmpeg = ["ffmpeg-sys-next/static"]
@@ -24,14 +32,21 @@ static-ffmpeg = ["ffmpeg-sys-next/static"]
 # Only the release build provides the static FFmpeg this feature links.
 exclude_features = ["static-ffmpeg"]
 
+# The backends exist only on Linux, where a build without any of them is refused.
+[package.metadata.cargo-fc.target.'cfg(target_os = "linux")']
+required_feature_groups = [["vulkan", "nvdec", "vaapi"]]
+
+[package.metadata.cargo-fc.target.'cfg(not(target_os = "linux"))']
+exclude_features = { add = ["vulkan", "nvdec", "vaapi"] }
+
 [lints]
 workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ash = "0.38.0"
+ash = { version = "0.38.0", optional = true }
 ffmpeg-sys-next = { version = "9.1.1", default-features = false, features = ["avcodec"] }
 libc = "0.2"
-parking_lot = "0.13.0"
+parking_lot = { version = "0.13.0", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = [

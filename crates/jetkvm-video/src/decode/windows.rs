@@ -5,7 +5,11 @@
 //! They are synchronous: each access unit goes in with `ProcessInput`, and `ProcessOutput`
 //! then hands out every picture it completed.
 //! Only the picture that will be shown is copied, through a staging texture, into host
-//! memory that [`Storage`] owns.
+//! memory that [`HostPicture`] owns.
+//!
+//! The decoder owns its recovery: at the start, after lost access units and after a
+//! failure it skips pictures until the next random-access picture, which it finds in the
+//! Annex B stream itself, while an open decoder still takes in parameter sets.
 
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
@@ -39,9 +43,13 @@ use windows::Win32::System::Com::{
 };
 use windows::core::{GUID, Interface};
 
+use crate::decode::stream::UnitInfo;
 use crate::frame::{
     AccessUnit, Codec, ColorMatrix, ColorSpace, DecodedFrame, FrameSize, Nv12, Plane,
 };
+
+pub(crate) use crate::decode::host_only::{GpuCopier, GpuPicture};
+pub use crate::decode::host_only::{VideoContext, request_device};
 
 /// A decoding failure.
 #[derive(Debug, thiserror::Error)]
@@ -107,12 +115,22 @@ impl<T> AtStep<T> for windows::core::Result<T> {
 
 pub(crate) struct Decoder {
     session: Option<Session>,
+    /// Whether pictures are skipped until the next random-access picture: at the start,
+    /// after lost access units, and after a failure.
+    recovering: bool,
 }
 
 impl Decoder {
-    /// Returns a decoder that opens the hardware on the first access unit.
-    pub(crate) fn new() -> Self {
-        Self { session: None }
+    /// Returns a decoder that opens the hardware at the first random-access picture.
+    pub(crate) fn with_context(_video: &VideoContext) -> Self {
+        Self {
+            session: None,
+            recovering: true,
+        }
+    }
+
+    pub(crate) fn needs_keyframe(&self) -> bool {
+        self.recovering
     }
 
     pub(crate) fn decode(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
@@ -123,16 +141,48 @@ impl Decoder {
             .is_some_and(|session| session.codec != unit.codec)
         {
             self.session = None;
+            self.recovering = true;
         }
+        let UnitInfo {
+            parameter_sets,
+            random_access,
+            ..
+        } = UnitInfo::scan(unit.codec, unit.data);
+
+        // Pictures that depend on missing ones are skipped, but an open decoder still takes
+        // in the parameter sets they carry.
+        self.recovering |= unit.after_loss;
+        if self.recovering && !random_access {
+            if let Some(session) = &mut self.session
+                && !parameter_sets.is_empty()
+            {
+                let parameters = AccessUnit {
+                    codec: unit.codec,
+                    data: &parameter_sets,
+                    after_loss: false,
+                };
+                if let Err(err) = session.decode(parameters) {
+                    tracing::debug!(%err, "parameter sets not taken while recovering");
+                    self.session = None;
+                }
+            }
+            return Ok(());
+        }
+
         let session = match &mut self.session {
             Some(session) => session,
             None => self.session.insert(Session::open(unit.codec)?),
         };
         let decoded = session.decode(unit);
-        if decoded.is_err() {
-            // A failed session is reopened from scratch on the next unit, which the caller
-            // feeds from a keyframe on.
-            self.session = None;
+        match &decoded {
+            Ok(()) if random_access => self.recovering = false,
+            Ok(()) => {}
+            Err(_) => {
+                // A failed session is reopened from scratch at the next random-access
+                // picture.
+                self.session = None;
+                self.recovering = true;
+            }
         }
         decoded
     }
@@ -144,6 +194,7 @@ impl Decoder {
         let picture = session.take_picture();
         if picture.is_err() {
             self.session = None;
+            self.recovering = true;
         }
         picture
     }
@@ -224,7 +275,7 @@ impl Session {
             return Ok(None);
         };
         Ok(Some(DecodedFrame {
-            storage: self.copy_to_host(&picture)?,
+            picture: crate::frame::Picture::Host(self.copy_to_host(&picture)?),
         }))
     }
 
@@ -277,7 +328,7 @@ impl Session {
 
     /// Copies the visible rectangle of `picture` from its decoder texture into tight host
     /// planes.
-    fn copy_to_host(&mut self, picture: &Picture) -> Result<Storage, DecodeError> {
+    fn copy_to_host(&mut self, picture: &Picture) -> Result<HostPicture, DecodeError> {
         // SAFETY: the sample is valid; a decoder sample holds one buffer.
         let buffer =
             unsafe { picture.sample.GetBufferByIndex(0) }.at("IMFSample::GetBufferByIndex")?;
@@ -352,7 +403,7 @@ impl Session {
         // SAFETY: the staging texture was mapped above.
         unsafe { self.direct3d.context.Unmap(&staging, 0) };
         let HostPlanes { luma, chroma } = planes.ok_or(layout_error)?;
-        Ok(Storage {
+        Ok(HostPicture {
             luma,
             chroma,
             size: FrameSize {
@@ -920,14 +971,14 @@ impl Drop for Runtime {
 }
 
 /// A decoded NV12 picture in host memory, in tight planes of its visible rectangle.
-pub(crate) struct Storage {
+pub(crate) struct HostPicture {
     luma: Vec<u8>,
     chroma: Vec<u8>,
     size: FrameSize,
     color_space: ColorSpace,
 }
 
-impl Storage {
+impl HostPicture {
     pub(crate) fn size(&self) -> FrameSize {
         self.size
     }

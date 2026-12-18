@@ -1,0 +1,66 @@
+# 10. Video recovery belongs to the decoder, delivered input to the session
+
+**Status:** proposed · **Date:** 2026-12-18
+
+Supersedes the video recovery and pointer-collapsing parts of
+[ADR 4](0004-str0m-carries-webrtc.md) and the full-queue part of
+[ADR 5](0005-the-newest-frame-wins.md).
+
+## Context
+
+The session dropped video until the next keyframe after a gap or a full decoder queue, while the
+decoder kept a keyframe gate of its own and the window forwarded decode failures to whichever session
+was current.
+Frames the session dropped could carry parameter sets the decoder needed to restart, and the two
+gates disagreed about when decoding could resume.
+
+On input, collapsing queued pointer moves of equal buttons merged a press at one point with a drag
+to another, so the target pressed where the pointer ended up.
+Held keys were tracked when a report was queued rather than when it was sent, so a release could be
+lost on a write error while the session went on.
+
+## Decision
+
+### Video recovery
+
+- The session hands every complete access unit to the decoder.
+  When frames were lost, on the network or because the decoder's queue was full, it marks the next
+  unit it delivers as following a loss.
+  It sends keyframe requests (PLI) when asked, at most every 300 ms.
+- The decoder decides whether it can take a picture: after a loss or a failed decode it skips
+  pictures until the next random-access picture, still taking in parameter sets, and asks its own
+  session for a keyframe meanwhile.
+  Every platform keeps this contract its own way: on Linux FFmpeg still gets the parameter sets;
+  on macOS a loss closes the VideoToolbox session, whose store keeps the sets until a random-access
+  picture opens the next; on Windows the decoder finds random-access pictures in the Annex B stream
+  itself and passes the parameter sets to an open decoder transform.
+- The decoder thread decodes every queued unit, whatever an earlier one did.
+
+### Input
+
+- The session keeps one ordered, bounded HID queue.
+  A pointer move that keeps the buttons as they are replaces such a move at the end of the queue;
+  presses, releases and every other report keep their place.
+  A full queue means the device stopped taking input, and the session ends rather than grow it.
+- What the target holds advances when SCTP takes a report.
+  Closing the session replaces the queue with reports that release every key and button the target
+  holds, and the app waits for that close before it stops.
+- A write error on the HID or RPC channel ends the session.
+
+### Calls and setup
+
+- Each call owns its deadline, its unsent request and its reply; a call that expires before SCTP
+  takes it is never sent, and a request larger than one message is refused when made.
+- Data channels opened during a session leave room in SCTP for HID reports and calls.
+- Each step of setting up a session, up to the HID handshake that makes input ready, gets its own
+  deadline.
+
+## Consequences
+
+- A lost parameter set no longer keeps the decoder from restarting.
+- A click lands where it was made, and closing the window releases what the target holds.
+
+## References
+
+- `crates/jetkvm-client/src/session/`, `crates/jetkvm-video/src/decode/linux/mod.rs`,
+  `crates/jetkvm-desktop/src/pipeline.rs`.

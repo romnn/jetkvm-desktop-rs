@@ -40,8 +40,6 @@ struct Options {
 pub enum UserEvent {
     /// A decoded frame is waiting in the slot.
     FrameReady,
-    /// The decoder lost the stream and needs a keyframe.
-    DecodeFailed,
     /// A new session is connected; input goes to it from now on.
     Session(Session),
     /// The current session reported something.
@@ -82,6 +80,12 @@ fn main() -> eyre::Result<()> {
         resume,
     );
     event_loop.run_app(&mut app)?;
+    // Closing releases every key and button the target holds, which stopping the runtime
+    // first would cut short.
+    if let Some(session) = app.take_session() {
+        session.close();
+        runtime.block_on(session.closed());
+    }
     runtime.shutdown_timeout(Duration::from_millis(200));
     Ok(())
 }

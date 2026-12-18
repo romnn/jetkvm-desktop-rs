@@ -25,7 +25,8 @@ Run these before calling a change done:
 - `task test`
 - `task typos`
 
-The Linux build needs FFmpeg's development files and libclang; `task deps:linux` installs them.
+The Linux build needs FFmpeg 7.1 or newer with its development files, and libclang;
+`task deps:linux` installs them.
 `task build:goreleaser` cross-builds every release target in a container, the static FFmpeg of
 [ADR 6](adr/0006-releases-link-everything-they-can-statically.md) included; the `build` workflow runs it
 on every pull request.
@@ -39,6 +40,10 @@ on every pull request.
   file of 8.7 MB in the target's Downloads folder.
 
 Both take over the device from any other client while they run.
+
+With `RUST_LOG=info,jetkvm_desktop=debug`, the app logs once a second the frames drawn per second,
+the time from a frame's first packet to the decoder handing it out, and the time to its submission
+for display.
 
 ## Releases and the changelog
 

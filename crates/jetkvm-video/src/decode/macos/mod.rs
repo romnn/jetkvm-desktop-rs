@@ -4,8 +4,12 @@
 //! and decoded synchronously into an IOSurface-backed NV12 pixel buffer.
 //! The decoder keeps the stream's parameter sets in fixed slots by ID and builds the format
 //! description from the chain that each picture's first slice selects.
-//! [`Storage`] keeps the newest buffer locked for reading, so the renderer uploads its planes
-//! straight from the memory the decoder wrote, which Apple silicon shares with the GPU.
+//! [`HostPicture`] keeps the newest buffer locked for reading, so the renderer uploads its
+//! planes straight from the memory the decoder wrote, which Apple silicon shares with the GPU.
+//!
+//! The decoder owns its recovery: without a session it discards pictures until the next
+//! random-access picture, while the store keeps taking in parameter sets, and lost access
+//! units close the session.
 
 mod annex_b;
 mod store;
@@ -42,6 +46,9 @@ use self::store::{Chain, OutOfRange, Store};
 use crate::frame::{
     AccessUnit, Codec, ColorMatrix, ColorSpace, DecodedFrame, FrameSize, Nv12, Plane,
 };
+
+pub(crate) use crate::decode::host_only::{GpuCopier, GpuPicture};
+pub use crate::decode::host_only::{VideoContext, request_device};
 
 /// The status of success, which `OSStatus` calls `noErr` and `CVReturn` `kCVReturnSuccess`.
 const NO_ERROR: i32 = 0;
@@ -106,7 +113,7 @@ pub(crate) struct Decoder {
     /// The parameter sets of the stream, for its codec.
     store: Option<Store>,
     /// The session decoding the stream, or `None` until a random-access picture starts
-    /// one.
+    /// one: at the start, after lost access units, and after a failure.
     session: Option<Session>,
     /// The newest decoded picture that has not been taken.
     newest: Option<Picture>,
@@ -114,7 +121,7 @@ pub(crate) struct Decoder {
 
 impl Decoder {
     /// Returns a decoder that opens a session at the first random-access picture.
-    pub(crate) fn new() -> Self {
+    pub(crate) fn with_context(_video: &VideoContext) -> Self {
         Self {
             store: None,
             session: None,
@@ -122,7 +129,16 @@ impl Decoder {
         }
     }
 
+    pub(crate) fn needs_keyframe(&self) -> bool {
+        self.session.is_none()
+    }
+
     pub(crate) fn decode(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
+        if unit.after_loss {
+            // The pictures that follow may depend on lost ones, so decoding restarts at the
+            // next random-access picture.
+            self.session = None;
+        }
         let decoded = self.decode_unit(unit);
         if decoded.is_err() {
             // Decoding restarts at the next random-access picture, and a picture decoded
@@ -216,7 +232,7 @@ impl Decoder {
             return Ok(None);
         };
         Ok(Some(DecodedFrame {
-            storage: Storage::new(picture)?,
+            picture: crate::frame::Picture::Host(HostPicture::new(picture)?),
         }))
     }
 }
@@ -513,7 +529,7 @@ unsafe extern "C-unwind" fn on_decoded(
 }
 
 /// A decoded NV12 picture whose planes stay readable for as long as it lives.
-pub(crate) struct Storage {
+pub(crate) struct HostPicture {
     #[expect(
         dead_code,
         reason = "the lock keeps the planes that `luma` and `chroma` point into readable"
@@ -526,10 +542,10 @@ pub(crate) struct Storage {
 }
 
 // SAFETY: CoreVideo buffers are reference counted atomically and not tied to a thread; the
-// storage only reads the locked planes and unlocks them once, from whichever thread drops it.
-unsafe impl Send for Storage {}
+// picture only reads the locked planes and unlocks them once, from whichever thread drops it.
+unsafe impl Send for HostPicture {}
 
-impl Storage {
+impl HostPicture {
     fn new(picture: Picture) -> Result<Self, DecodeError> {
         let Picture {
             buffer,
@@ -715,7 +731,7 @@ impl PlaneLayout {
             rows,
         } = *self;
         // SAFETY: `PlaneLayout::of` checked that the `length` bytes from `start` lie within
-        // the plane, and the `Storage` holding this layout keeps the buffer locked.
+        // the plane, and the `HostPicture` holding this layout keeps the buffer locked.
         let bytes = unsafe { std::slice::from_raw_parts(start.as_ptr(), length) };
         Plane {
             bytes,

@@ -3,11 +3,12 @@
 //! The renderer knows nothing about windows: the app creates the device and the surface,
 //! uploads each new frame, and records the draw into its own render pass.
 
-use std::collections::HashMap;
-
 use wgpu::util::DeviceExt as _;
 
-use crate::frame::{ColorMatrix, ColorSpace, DecodedFrame, FrameContent, FrameSize, Plane};
+use crate::decode::{DecodeError, platform};
+use crate::frame::{
+    ColorMatrix, ColorSpace, DecodedFrame, FrameSize, Nv12, Picture, Plane, PlaneTextures,
+};
 
 /// A rectangle of the render target, in physical pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -58,9 +59,6 @@ impl Viewport {
     }
 }
 
-/// Maximum cached bind groups for pooled zero-copy GPU frames before pruning stale entries.
-const MAX_GPU_BIND_GROUPS: usize = 16;
-
 /// Draws decoded frames.
 pub struct VideoRenderer {
     pipeline: wgpu::RenderPipeline,
@@ -68,25 +66,27 @@ pub struct VideoRenderer {
     sampler: wgpu::Sampler,
     conversion: wgpu::Buffer,
     color_space: ColorSpace,
-    picture: Option<ActivePicture>,
-    /// Cached bind groups for pooled zero-copy GPU frames, keyed by slot id.
-    gpu_bind_groups: HashMap<u64, wgpu::BindGroup>,
+    /// The textures drawn, once a picture was uploaded.
+    planes: Option<Planes>,
+    /// Copies pictures from the decoder's GPU memory, made for the first such picture.
+    copier: Option<platform::GpuCopier>,
 }
 
-/// The active picture to draw: either host-uploaded textures or an owned GPU-resident frame.
-enum ActivePicture {
-    Host {
-        size: FrameSize,
-        luma: wgpu::Texture,
-        chroma: wgpu::Texture,
-        bind_group: wgpu::BindGroup,
-    },
-    Gpu {
-        size: FrameSize,
-        slot_id: u64,
-        /// Kept alive until replaced and the GPU finishes sampling it.
-        frame: DecodedFrame,
-    },
+/// The textures of the picture drawn, with the bind group that samples them.
+struct Planes {
+    size: FrameSize,
+    source: Source,
+    textures: PlaneTextures,
+    bind_group: wgpu::BindGroup,
+}
+
+/// Where a picture's textures get their pixels from, which decides how they were made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// Uploaded from host memory into textures `wgpu` created.
+    Host,
+    /// Copied on the GPU by the platform's copier into textures it created.
+    Gpu,
 }
 
 #[repr(C)]
@@ -184,29 +184,41 @@ impl VideoRenderer {
             sampler,
             conversion,
             color_space: initial_color_space,
-            picture: None,
-            gpu_bind_groups: HashMap::new(),
+            planes: None,
+            copier: None,
         }
     }
 
     /// Returns the size of the picture drawn, once one has been uploaded.
     #[must_use]
     pub fn frame_size(&self) -> Option<FrameSize> {
-        self.picture.as_ref().map(|picture| match picture {
-            ActivePicture::Host { size, .. } | ActivePicture::Gpu { size, .. } => *size,
-        })
+        self.planes.as_ref().map(|planes| planes.size)
     }
 
     /// Prepares `frame` as the picture to draw.
     ///
-    /// Host-backed frames are copied into GPU textures immediately; GPU-backed frames are
-    /// bound without copying and kept alive until the GPU finishes the submission that
-    /// sampled them.
-    pub fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: DecodedFrame) {
+    /// A picture in host memory is uploaded at once.
+    /// A picture in the decoder's GPU memory is copied on the GPU, on the queue the next
+    /// draw is submitted to, and stays referenced until that copy has run.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError`] when the GPU copy cannot be recorded or submitted; the
+    /// previous picture stays.
+    pub fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: DecodedFrame,
+    ) -> Result<(), DecodeError> {
         let size = frame.size();
-        let max_dim = device.limits().max_texture_dimension_2d;
-        if size.width == 0 || size.height == 0 || size.width > max_dim || size.height > max_dim {
-            return;
+        let max_dimension = device.limits().max_texture_dimension_2d;
+        if size.width == 0
+            || size.height == 0
+            || size.width > max_dimension
+            || size.height > max_dimension
+        {
+            return Ok(());
         }
         let color_space = frame.color_space();
         if color_space != self.color_space {
@@ -214,69 +226,80 @@ impl VideoRenderer {
             queue.write_buffer(&self.conversion, 0, bytemuck::bytes_of(&conversion));
             self.color_space = color_space;
         }
-
-        let Some(content) = frame.storage.content() else {
-            return;
-        };
-        match content {
-            FrameContent::GpuTextures(textures) => {
-                let slot_id = textures.id;
-                let size_changed = self.frame_size().is_some_and(|prev| prev != size);
-                if size_changed || self.gpu_bind_groups.len() >= MAX_GPU_BIND_GROUPS {
-                    self.gpu_bind_groups.clear();
+        match frame.picture {
+            Picture::Host(picture) => {
+                if !self.planes_fit(size, Source::Host) {
+                    let textures = host_textures(device, size);
+                    self.planes = Some(self.planes_for(device, size, Source::Host, textures));
                 }
-                if !self.gpu_bind_groups.contains_key(&slot_id) {
-                    let bind_group = self.create_bind_group(device, textures.luma, textures.chroma);
-                    self.gpu_bind_groups.insert(slot_id, bind_group);
+                if let Some(planes) = &self.planes {
+                    let Nv12 { luma, chroma } = picture.nv12();
+                    write_plane(queue, &planes.textures.luma, &luma, size.width);
+                    write_plane(
+                        queue,
+                        &planes.textures.chroma,
+                        &chroma,
+                        size.width.div_ceil(2),
+                    );
                 }
-                let previous = self.picture.replace(ActivePicture::Gpu {
-                    size,
-                    slot_id,
-                    frame,
-                });
-                // Defer dropping a previously active GPU frame until the submission that
-                // sampled it has finished on the GPU, so the decoder pool never overwrites
-                // an image still in flight.
-                if let Some(ActivePicture::Gpu { frame: old, .. }) = previous {
-                    retire_after_gpu(queue, old);
-                }
+                Ok(())
             }
-            FrameContent::HostNv12(planes) => {
-                let (luma, chroma, bind_group) = match self.picture.take() {
-                    Some(ActivePicture::Host {
-                        size: prev_size,
-                        luma,
-                        chroma,
-                        bind_group,
-                    }) if prev_size == size => (luma, chroma, bind_group),
-                    other => {
-                        if let Some(ActivePicture::Gpu { frame: old, .. }) = other {
-                            retire_after_gpu(queue, old);
-                        }
-                        self.create_host_picture(device, size)
-                    }
+            Picture::Gpu(picture) => {
+                let mut copier = match self.copier.take() {
+                    Some(copier) => copier,
+                    None => platform::GpuCopier::new(&picture)?,
                 };
-                write_plane(queue, &luma, &planes.luma, size.width);
-                write_plane(queue, &chroma, &planes.chroma, size.width.div_ceil(2));
-                self.picture = Some(ActivePicture::Host {
-                    size,
-                    luma,
-                    chroma,
-                    bind_group,
-                });
+                let result = self.copy_on_gpu(device, &mut copier, picture, size);
+                self.copier = Some(copier);
+                result
             }
+        }
+    }
+
+    fn copy_on_gpu(
+        &mut self,
+        device: &wgpu::Device,
+        copier: &mut platform::GpuCopier,
+        picture: platform::GpuPicture,
+        size: FrameSize,
+    ) -> Result<(), DecodeError> {
+        if !self.planes_fit(size, Source::Gpu) {
+            let textures = copier.create_planes(device, size)?;
+            self.planes = Some(self.planes_for(device, size, Source::Gpu, textures));
+        }
+        match &self.planes {
+            Some(planes) => copier.copy(picture, &planes.textures),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether the current textures take a picture of `size` from `source`.
+    fn planes_fit(&self, size: FrameSize, source: Source) -> bool {
+        self.planes
+            .as_ref()
+            .is_some_and(|planes| planes.size == size && planes.source == source)
+    }
+
+    fn planes_for(
+        &self,
+        device: &wgpu::Device,
+        size: FrameSize,
+        source: Source,
+        textures: PlaneTextures,
+    ) -> Planes {
+        let bind_group = self.create_bind_group(device, &textures);
+        Planes {
+            size,
+            source,
+            textures,
+            bind_group,
         }
     }
 
     /// Draws the current picture into `viewport` of the pass's target; draws nothing before
     /// the first upload.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, viewport: Viewport) {
-        let bind_group = match self.picture.as_ref() {
-            Some(ActivePicture::Host { bind_group, .. }) => Some(bind_group),
-            Some(ActivePicture::Gpu { slot_id, .. }) => self.gpu_bind_groups.get(slot_id),
-            None => None,
-        };
-        let Some(bind_group) = bind_group else {
+        let Some(planes) = &self.planes else {
             return;
         };
         if viewport.width < 1.0 || viewport.height < 1.0 {
@@ -291,52 +314,14 @@ impl VideoRenderer {
             1.0,
         );
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, bind_group, &[]);
+        pass.set_bind_group(0, &planes.bind_group, &[]);
         pass.draw(0..3, 0..1);
-    }
-
-    fn create_host_picture(
-        &self,
-        device: &wgpu::Device,
-        size: FrameSize,
-    ) -> (wgpu::Texture, wgpu::Texture, wgpu::BindGroup) {
-        let texture = |label, width, height, format| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            })
-        };
-        let luma = texture(
-            "luma",
-            size.width,
-            size.height,
-            wgpu::TextureFormat::R8Unorm,
-        );
-        let chroma = texture(
-            "chroma",
-            size.width.div_ceil(2),
-            size.height.div_ceil(2),
-            wgpu::TextureFormat::Rg8Unorm,
-        );
-        let bind_group = self.create_bind_group(device, &luma, &chroma);
-        (luma, chroma, bind_group)
     }
 
     fn create_bind_group(
         &self,
         device: &wgpu::Device,
-        luma: &wgpu::Texture,
-        chroma: &wgpu::Texture,
+        textures: &PlaneTextures,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("video"),
@@ -345,13 +330,17 @@ impl VideoRenderer {
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: wgpu::BindingResource::TextureView(
-                        &luma.create_view(&wgpu::TextureViewDescriptor::default()),
+                        &textures
+                            .luma
+                            .create_view(&wgpu::TextureViewDescriptor::default()),
                     ),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::TextureView(
-                        &chroma.create_view(&wgpu::TextureViewDescriptor::default()),
+                        &textures
+                            .chroma
+                            .create_view(&wgpu::TextureViewDescriptor::default()),
                     ),
                 },
                 wgpu::BindGroupEntry {
@@ -367,12 +356,38 @@ impl VideoRenderer {
     }
 }
 
-/// Holds `frame` until the GPU finishes sampling it, then returns its pooled slot.
-fn retire_after_gpu(queue: &wgpu::Queue, frame: DecodedFrame) {
-    let mut pending = Some(frame);
-    queue.on_submitted_work_done(move || {
-        let _ = pending.take();
-    });
+/// Creates textures that host pictures of `size` are uploaded into.
+fn host_textures(device: &wgpu::Device, size: FrameSize) -> PlaneTextures {
+    let texture = |label, width, height, format| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        })
+    };
+    PlaneTextures {
+        luma: texture(
+            "luma",
+            size.width,
+            size.height,
+            wgpu::TextureFormat::R8Unorm,
+        ),
+        chroma: texture(
+            "chroma",
+            size.width.div_ceil(2),
+            size.height.div_ceil(2),
+            wgpu::TextureFormat::Rg8Unorm,
+        ),
+    }
 }
 
 fn write_plane(queue: &wgpu::Queue, texture: &wgpu::Texture, plane: &Plane<'_>, width: u32) {

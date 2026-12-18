@@ -217,23 +217,19 @@ pub async fn drop_file(
         channel: String,
         transfers: Vec<u32>,
     }
-    struct PendingSend {
-        length: u64,
-        future:
-            std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ChannelClosed>> + Send>>,
-    }
     let read_error = |source| FileDropError::Read {
         path: path.to_path_buf(),
         source,
     };
-    let mut file = tokio::fs::File::open(path).await.map_err(read_error)?;
-    let metadata = file.metadata().await.map_err(read_error)?;
+    // Checked before opening, since Windows refuses to open a directory at all.
+    let metadata = tokio::fs::metadata(path).await.map_err(read_error)?;
     if !metadata.is_file() {
         return Err(FileDropError::NotAFile {
             path: path.to_path_buf(),
         });
     }
     let size = metadata.len();
+    let mut file = tokio::fs::File::open(path).await.map_err(read_error)?;
     let name = path
         .file_name()
         .map_or_else(|| "file".into(), |name| name.to_string_lossy().into_owned());
@@ -251,54 +247,16 @@ pub async fn drop_file(
         return Err(FileDropError::Transfers(transfers.len()));
     };
     let mut channel = session.open_channel(&channel).await?;
+    let (sender, receiver) = channel.split();
 
-    // Send within the credit the target grants; credits and the outcome arrive as text.
-    // Select incoming messages while waiting for send budget so an early Done, cancel or
-    // channel close is acted on immediately instead of deadlocking.
+    // Send within the credit the target grants; credits and the outcome arrive as text,
+    // and keep arriving while a chunk waits for send budget.
     let mut credit: u64 = 0;
     let mut sent: u64 = 0;
-    let mut pending_send: Option<PendingSend> = None;
     loop {
-        while let Some(message) = channel.try_recv() {
-            if let Some(outcome) = on_file_message(message, &mut credit)? {
-                return Ok(outcome);
-            }
-        }
-        if pending_send.is_none() && credit > 0 && sent < size {
-            let length = credit.min(size - sent).min(FILE_CHUNK_BYTES as u64);
-            // Each message is the transfer id, little-endian, then the bytes.
-            let mut message = transfer.to_le_bytes().to_vec();
-            message.resize(4 + usize::try_from(length).unwrap_or(FILE_CHUNK_BYTES), 0);
-            let (_, body) = message.split_at_mut(4);
-            file.read_exact(body).await.map_err(read_error)?;
-            pending_send = Some(PendingSend {
-                length,
-                future: Box::pin(channel.send_binary_detached(message)),
-            });
-        }
-        if let Some(pending) = pending_send.as_mut() {
-            let chunk_length = pending.length;
-            tokio::select! {
-                biased;
-                received = channel.recv() => {
-                    let message = received.ok_or(FileDropError::ChannelClosed)?;
-                    if let Some(outcome) = on_file_message(message, &mut credit)? {
-                        return Ok(outcome);
-                    }
-                }
-                result = &mut pending.future => {
-                    pending_send = None;
-                    result.map_err(|ChannelClosed| FileDropError::ChannelClosed)?;
-                    sent += chunk_length;
-                    credit = credit.saturating_sub(chunk_length);
-                    progress(sent);
-                }
-                () = tokio::time::sleep(FILE_IDLE_TIMEOUT) => {
-                    return Err(FileDropError::Timeout);
-                }
-            }
-        } else {
-            let message = tokio::time::timeout(FILE_IDLE_TIMEOUT, channel.recv())
+        // Nothing to send: wait for credit or the outcome
+        while credit == 0 || sent == size {
+            let message = tokio::time::timeout(FILE_IDLE_TIMEOUT, receiver.recv())
                 .await
                 .map_err(|_| FileDropError::Timeout)?
                 .ok_or(FileDropError::ChannelClosed)?;
@@ -306,6 +264,34 @@ pub async fn drop_file(
                 return Ok(outcome);
             }
         }
+
+        // Each message is the transfer id, little-endian, then the bytes.
+        let length = credit.min(size - sent).min(FILE_CHUNK_BYTES as u64);
+        let mut message = transfer.to_le_bytes().to_vec();
+        message.resize(4 + usize::try_from(length).unwrap_or(FILE_CHUNK_BYTES), 0);
+        let (_, body) = message.split_at_mut(4);
+        file.read_exact(body).await.map_err(read_error)?;
+        let chunk = sender.send_binary(message);
+        tokio::pin!(chunk);
+        loop {
+            tokio::select! {
+                biased;
+                message = receiver.recv() => {
+                    let message = message.ok_or(FileDropError::ChannelClosed)?;
+                    if let Some(outcome) = on_file_message(message, &mut credit)? {
+                        return Ok(outcome);
+                    }
+                }
+                result = &mut chunk => {
+                    result.map_err(|ChannelClosed| FileDropError::ChannelClosed)?;
+                    break;
+                }
+                () = tokio::time::sleep(FILE_IDLE_TIMEOUT) => return Err(FileDropError::Timeout),
+            }
+        }
+        sent += length;
+        credit = credit.saturating_sub(length);
+        progress(sent);
     }
 }
 

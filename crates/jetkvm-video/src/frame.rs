@@ -18,6 +18,9 @@ pub struct AccessUnit<'a> {
     pub codec: Codec,
     /// The NAL units.
     pub data: &'a [u8],
+    /// Whether access units were lost before this one, so pictures it depends on may be
+    /// missing.
+    pub after_loss: bool,
 }
 
 /// The size of a picture, in pixels.
@@ -49,25 +52,51 @@ pub enum ColorMatrix {
 
 /// A decoded picture, owning whatever memory backs it.
 ///
-/// The storage is private to the platform's decoder: GPU-resident Vulkan textures or host
-/// memory on Linux, host memory on Windows, and a locked CoreVideo pixel buffer on macOS.
-/// Dropping the frame releases or recycles that storage, so the renderer keeps a frame
-/// alive until its GPU work no longer needs it.
+/// The storage is private to the platform's decoder: a picture still in the decoder's GPU
+/// memory, or NV12 planes in host memory, which on macOS is a locked CoreVideo pixel buffer
+/// the GPU shares.
+/// Dropping the frame releases that storage, so the renderer keeps a frame alive until its
+/// GPU work no longer needs it.
 pub struct DecodedFrame {
-    pub(crate) storage: platform::Storage,
+    pub(crate) picture: Picture,
+}
+
+/// Where a [`DecodedFrame`]'s pixels are.
+pub(crate) enum Picture {
+    /// NV12 planes in host memory, which the renderer uploads.
+    #[allow(
+        dead_code,
+        reason = "only some platforms and backends produce host pictures; elsewhere the \
+                  picture type is uninhabited"
+    )]
+    Host(platform::HostPicture),
+    /// A picture in the decoder's GPU memory, which the platform's
+    /// [`GpuCopier`](platform::GpuCopier) copies into the renderer's textures.
+    #[allow(
+        dead_code,
+        reason = "only some platforms and backends produce GPU pictures; elsewhere the \
+                  picture type is uninhabited"
+    )]
+    Gpu(platform::GpuPicture),
 }
 
 impl DecodedFrame {
     /// Returns the visible size of the picture.
     #[must_use]
     pub fn size(&self) -> FrameSize {
-        self.storage.size()
+        match &self.picture {
+            Picture::Host(picture) => picture.size(),
+            Picture::Gpu(picture) => picture.size(),
+        }
     }
 
     /// Returns how the samples map to colours.
     #[must_use]
     pub fn color_space(&self) -> ColorSpace {
-        self.storage.color_space()
+        match &self.picture {
+            Picture::Host(picture) => picture.color_space(),
+            Picture::Gpu(picture) => picture.color_space(),
+        }
     }
 }
 
@@ -95,25 +124,9 @@ pub(crate) struct Plane<'a> {
     pub(crate) rows: u32,
 }
 
-/// GPU-resident luma (`R8Unorm`) and chroma (`Rg8Unorm`) textures ready for sampling.
-pub(crate) struct GpuTextures<'a> {
-    /// Stable identifier for caching the renderer's bind group across reuses of a pooled slot.
-    pub(crate) id: u64,
-    pub(crate) luma: &'a wgpu::Texture,
-    pub(crate) chroma: &'a wgpu::Texture,
-}
-
-/// How a [`DecodedFrame`] presents its pixels to [`crate::VideoRenderer`].
-#[cfg_attr(
-    not(target_os = "linux"),
-    expect(
-        dead_code,
-        reason = "constructed by platform decoders; non-Linux decoders are added separately"
-    )
-)]
-pub(crate) enum FrameContent<'a> {
-    /// Host NV12 planes that must be uploaded with `queue.write_texture`.
-    HostNv12(Nv12<'a>),
-    /// GPU textures already in shader-read layout, sampled with zero host copy.
-    GpuTextures(GpuTextures<'a>),
+/// The textures the renderer samples: luma as `R8Unorm` and chroma as `Rg8Unorm`.
+#[derive(Clone)]
+pub(crate) struct PlaneTextures {
+    pub(crate) luma: wgpu::Texture,
+    pub(crate) chroma: wgpu::Texture,
 }

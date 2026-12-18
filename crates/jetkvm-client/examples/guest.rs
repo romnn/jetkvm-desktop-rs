@@ -97,6 +97,8 @@ async fn main() -> eyre::Result<()> {
         contents.len()
     );
 
+    // Closing releases what the target holds and ends the peer connection first.
     session.close();
+    session.closed().await;
     Ok(())
 }

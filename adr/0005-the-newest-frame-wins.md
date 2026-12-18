@@ -1,6 +1,6 @@
 # 5. A bounded pipeline in which the newest frame wins
 
-**Status:** proposed · **Date:** 2026-12-18
+**Status:** proposed, partly superseded by [ADR 10](0010-recovery-and-input-have-one-owner-each.md) · **Date:** 2026-12-18
 
 ## Context
 

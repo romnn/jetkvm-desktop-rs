@@ -58,7 +58,8 @@ Prebuilt archives for Linux, macOS and Windows are attached to every
 
 It needs:
 
-- **Linux** with glibc 2.30 or newer and an NVIDIA GPU, which decodes the video through NVDEC.
+- **Linux** with glibc 2.30 or newer and a GPU that decodes the video through Vulkan video, or an
+  NVIDIA GPU, which decodes it through NVDEC.
   A build from source also decodes through VAAPI on Intel and AMD GPUs.
 - **macOS**, which decodes the video through VideoToolbox.
 - **Windows** with a GPU that decodes through DXVA.
@@ -66,8 +67,8 @@ It needs:
 - **A device without a password.**
   A device that asks for one is not supported yet.
 
-Building from source on Linux also needs FFmpeg's decoder library and libclang, which Ubuntu and
-Debian install with:
+Building from source on Linux also needs FFmpeg 7.1 or newer with its decoder library, and libclang,
+which Debian 13 and Ubuntu 25.04 or newer install with:
 
 ```bash
 sudo apt install libavcodec-dev libavutil-dev pkg-config libclang-dev

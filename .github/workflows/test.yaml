@@ -24,7 +24,8 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                os: [ubuntu-24.04, macos-latest, windows-latest]
+                # The Vulkan decoder needs FFmpeg 7.1 or newer, which the latest Ubuntu ships.
+                os: [ubuntu-latest, macos-latest, windows-latest]
         steps:
             - uses: actions/checkout@v7
             # Temporary files go on D:, the runner's work disk, instead of C:'s user temp directory.

@@ -6,7 +6,7 @@ use crate::frame::{AccessUnit, DecodedFrame};
 
 cfg_select! {
     target_os = "linux" => {
-        #[expect(unsafe_code, reason = "FFmpeg is a C library reached through raw FFI")]
+        #[expect(unsafe_code, reason = "FFmpeg and Vulkan are C libraries reached through raw FFI")]
         pub(crate) mod linux;
         pub(crate) use linux as platform;
     }
@@ -33,6 +33,13 @@ cfg_select! {
     }
 }
 
+// Every decoder but Linux's `vulkan` backend hands its pictures over in host memory.
+#[cfg(any(not(target_os = "linux"), not(feature = "vulkan")))]
+mod host_only;
+// The decoders that find random-access pictures in the Annex B stream themselves.
+#[cfg(any(target_os = "linux", windows))]
+mod stream;
+
 pub use platform::{DecodeError, VideoContext, request_device};
 
 /// A `wgpu` device, queue, and platform video context created together so the decoder and
@@ -46,31 +53,37 @@ pub struct GraphicsDevice {
     pub video: VideoContext,
 }
 
+/// Opens an ordinary `wgpu` device, for platforms and GPUs that share nothing with the decoder.
+async fn plain_device(
+    adapter: &wgpu::Adapter,
+) -> Result<(wgpu::Device, wgpu::Queue), wgpu::RequestDeviceError> {
+    adapter
+        .request_device(&wgpu::DeviceDescriptor {
+            label: Some("jetkvm"),
+            ..wgpu::DeviceDescriptor::default()
+        })
+        .await
+}
+
 /// A hardware video decoder.
 ///
 /// It decodes every access unit in order, because later units reference earlier ones, but
 /// hands out only the newest picture, and only when asked: transferring a picture out of
 /// the decoder costs work, so pictures that would be replaced before they are shown are
 /// skipped.
-/// After an error, feed it only from the next keyframe on.
+///
+/// It owns its recovery: after lost access units or a failed decode it skips pictures
+/// until the next random-access picture, while still taking in parameter sets, and
+/// [`Decoder::needs_keyframe`] says when the stream should send one.
 pub struct Decoder {
     inner: platform::Decoder,
 }
 
 impl Decoder {
-    /// Creates a decoder without a shared GPU context; hardware is opened on the first
-    /// access unit.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            inner: platform::Decoder::new(),
-        }
-    }
-
     /// Creates a decoder bound to `context` so decoded pictures stay in GPU memory when the
-    /// platform supports it.
+    /// platform supports it; hardware is opened on the first random-access picture.
     #[must_use]
-    pub fn with_context(context: VideoContext) -> Self {
+    pub fn with_context(context: &VideoContext) -> Self {
         Self {
             inner: platform::Decoder::with_context(context),
         }
@@ -78,12 +91,22 @@ impl Decoder {
 
     /// Decodes one access unit, keeping the newest picture it completes.
     ///
+    /// A unit that depends on a picture the decoder does not have is skipped without an
+    /// error.
+    ///
     /// # Errors
     ///
-    /// Returns [`DecodeError`] when no hardware decoder is available for the codec or the
-    /// stream cannot be decoded; the caller should then request a keyframe.
+    /// Returns [`DecodeError`] when the unit could not be decoded; the decoder then waits
+    /// for a random-access picture, or reports a stream no enabled hardware decodes.
     pub fn decode(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
         self.inner.decode(unit)
+    }
+
+    /// Returns whether the decoder waits for a random-access picture that a keyframe
+    /// request could bring sooner.
+    #[must_use]
+    pub fn needs_keyframe(&self) -> bool {
+        self.inner.needs_keyframe()
     }
 
     /// Takes the newest decoded picture, or `None` when no picture completed since the
@@ -91,14 +114,9 @@ impl Decoder {
     ///
     /// # Errors
     ///
-    /// Returns [`DecodeError`] when the picture cannot be copied out of the decoder.
+    /// Returns [`DecodeError`] when the picture cannot be handed out of the decoder; the
+    /// decoder then waits for a random-access picture.
     pub fn take_picture(&mut self) -> Result<Option<DecodedFrame>, DecodeError> {
         self.inner.take_picture()
-    }
-}
-
-impl Default for Decoder {
-    fn default() -> Self {
-        Self::new()
     }
 }
