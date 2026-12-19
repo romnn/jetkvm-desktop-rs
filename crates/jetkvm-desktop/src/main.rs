@@ -8,6 +8,7 @@ mod connection;
 mod guest;
 mod input;
 mod keymap;
+mod machine;
 mod pipeline;
 mod terminal;
 
@@ -22,16 +23,25 @@ use winit::event_loop::EventLoop;
 use crate::app::App;
 use crate::connection::Status;
 use crate::guest::TransferUpdate;
+use crate::machine::MenuPick;
+use crate::machine::command::MachineOptions;
 use crate::pipeline::FrameSlot;
 use crate::terminal::TerminalEvent;
 
 /// Connects to a JetKVM and shows its screen.
 #[derive(Debug, clap::Parser)]
-#[command(version)]
+#[command(version, args_conflicts_with_subcommands = true)]
 struct Options {
+    #[command(subcommand)]
+    command: Option<Command>,
     /// The device's address, such as `192.168.1.50` or `jetkvm.local`.
     #[arg(env = "JETKVM_ADDRESS")]
-    address: String,
+    address: Option<String>,
+}
+
+#[derive(Debug, clap::Subcommand)]
+enum Command {
+    Machine(MachineOptions),
 }
 
 /// What other threads tell the window.
@@ -51,6 +61,14 @@ pub enum UserEvent {
     Transfer(TransferUpdate),
     /// The guest terminal sent output or ended.
     Terminal(TerminalEvent),
+    /// What the current session's device offers to power the target with.
+    Power(jetkvm_client::power::Power),
+    /// What the current session's power extension reported as the session connected.
+    PowerReading(jetkvm_client::power::Reading),
+    /// The user picked an item of the Machine menu.
+    Menu(MenuPick),
+    /// The power action sent last ended: sent, or why its outcome is unknown.
+    PowerSent(Result<(), String>),
 }
 
 fn main() -> eyre::Result<()> {
@@ -61,16 +79,29 @@ fn main() -> eyre::Result<()> {
         .unwrap_or_else(|_| "info".into())
         .add_directive("tungstenite::handshake::client=off".parse()?);
     tracing_subscriber::fmt().with_env_filter(filter).init();
-    let Options { address } = Options::parse();
-
-    let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
-    let slot = Arc::new(FrameSlot::default());
+    let Options { command, address } = Options::parse();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .thread_name("network")
         .enable_all()
         .build()?;
+    let result = match (command, address) {
+        (Some(Command::Machine(options)), _) => machine::command::run(&options, &runtime),
+        (None, Some(address)) => show(address, &runtime),
+        (None, None) => Err(eyre::eyre!(
+            "pass the device's address, or set JETKVM_ADDRESS"
+        )),
+    };
+    runtime.shutdown_timeout(Duration::from_millis(200));
+    result
+}
 
+/// Shows the device's screen in a window until it is closed.
+fn show(address: String, runtime: &tokio::runtime::Runtime) -> eyre::Result<()> {
+    let mut event_loop = EventLoop::<UserEvent>::with_user_event();
+    machine::prepare_event_loop(&mut event_loop);
+    let event_loop = event_loop.build()?;
+    let slot = Arc::new(FrameSlot::default());
     let mut app = App::new(
         runtime.handle().clone(),
         event_loop.create_proxy(),
@@ -84,6 +115,5 @@ fn main() -> eyre::Result<()> {
         session.close();
         runtime.block_on(session.closed());
     }
-    runtime.shutdown_timeout(Duration::from_millis(200));
     Ok(())
 }

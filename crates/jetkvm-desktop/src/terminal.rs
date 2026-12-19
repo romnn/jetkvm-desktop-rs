@@ -76,17 +76,18 @@ impl TerminalPanel {
         }
     }
 
-    /// Draws the panel; returns `false` once the user closed it.
-    pub fn show(&mut self, context: &egui::Context) -> bool {
+    /// Draws the panel, which sends keys to the shell only while `takes_input` and it has
+    /// the focus; returns `false` once the user closed it.
+    pub fn show(&mut self, context: &egui::Context, takes_input: bool) -> bool {
         let mut open = true;
         egui::Window::new("Terminal")
             .open(&mut open)
             .default_size([760.0, 420.0])
-            .show(context, |ui| self.contents(ui));
+            .show(context, |ui| self.contents(ui, takes_input));
         open
     }
 
-    fn contents(&mut self, ui: &mut egui::Ui) {
+    fn contents(&mut self, ui: &mut egui::Ui, takes_input: bool) {
         if let Some(reason) = &self.closed {
             ui.label(reason.as_str());
         }
@@ -104,7 +105,7 @@ impl TerminalPanel {
         if response.clicked() {
             response.request_focus();
         }
-        if response.has_focus() {
+        if response.has_focus() && takes_input {
             // Keep Tab, arrows and Escape for the shell instead of egui's focus movement.
             ui.memory_mut(|memory| {
                 memory.set_focus_lock_filter(

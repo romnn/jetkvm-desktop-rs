@@ -1,10 +1,12 @@
 //! Keeps a session to the device: connects, reconnects after network failures, logs in
 //! when the device asks for its password, and stops when another client takes over.
 
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use jetkvm_client::auth::{self, Login, LoginError};
+use jetkvm_client::power::{Power, Reading};
 use jetkvm_client::session::{
     CloseReason, ConnectError, Session, SessionEvent, SessionOptions, VideoCodecs,
 };
@@ -269,7 +271,18 @@ async fn attempt(
         session.close();
     }
 
-    while let Some(event) = events.recv().await {
+    // The power controls are read once input is ready, beside the events, so what they
+    // report reaches the window before its session's end.
+    let mut power_read = None;
+    loop {
+        let event = tokio::select! {
+            biased;
+            event = events.recv() => event,
+            () = finished(&mut power_read) => continue,
+        };
+        let Some(event) = event else {
+            break;
+        };
         match &event {
             SessionEvent::Connected => {
                 connected_at.get_or_insert_with(Instant::now);
@@ -279,6 +292,9 @@ async fn attempt(
                 {
                     session.close();
                 }
+            }
+            SessionEvent::InputReady => {
+                power_read.get_or_insert_with(|| Box::pin(read_power(&session, proxy)));
             }
             SessionEvent::Closed(closed) => reason = closed.clone(),
             _ => {}
@@ -302,7 +318,46 @@ async fn attempt(
     Attempt::Ended { stable, reason }
 }
 
-fn error_chain(err: &dyn std::error::Error) -> String {
+/// Reads what the device offers to power the target with, then the one reading the
+/// window shows until the device pushes another, and sends each to the window.
+async fn read_power(session: &Session, proxy: &EventLoopProxy<UserEvent>) {
+    let power = match Power::fetch(session).await {
+        Ok(power) => power,
+        Err(err) => {
+            tracing::warn!(reason = %error_chain(&err), "reading the power controls failed");
+            return;
+        }
+    };
+    tracing::debug!(?power, "read the power controls");
+    let extension = power.extension;
+    if proxy.send_event(UserEvent::Power(power)).is_err() {
+        return;
+    }
+    let Some(extension) = extension else {
+        return;
+    };
+    match Reading::fetch(session, extension).await {
+        Ok(reading) => {
+            if proxy.send_event(UserEvent::PowerReading(reading)).is_err() {
+                tracing::debug!("power reading after the window closed");
+            }
+        }
+        Err(err) => tracing::warn!(reason = %error_chain(&err), "reading the power state failed"),
+    }
+}
+
+/// Completes with the output of `future` once it is running and has finished, which
+/// empties `future`; never completes while it is empty.
+async fn finished<F: Future>(future: &mut Option<Pin<Box<F>>>) -> F::Output {
+    let Some(running) = future else {
+        return std::future::pending().await;
+    };
+    let output = running.as_mut().await;
+    *future = None;
+    output
+}
+
+pub fn error_chain(err: &dyn std::error::Error) -> String {
     let mut text = err.to_string();
     let mut source = err.source();
     while let Some(cause) = source {

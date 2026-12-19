@@ -610,6 +610,9 @@ impl Peer {
         let reason = self
             .drive(&mut socket, &udp, &mut commands, &mut buffer)
             .await;
+        // Nothing the session has not sent yet goes out on its way out, such as a queued
+        // power action that the flushes releasing held keys would otherwise write.
+        self.calls.fail_unsent();
         self.hid.close();
         // A session this side or another client ended can still release what it holds.
         if matches!(reason, CloseReason::Closed | CloseReason::TakenOver) {

@@ -104,6 +104,18 @@ impl Calls {
         Ok(any_taken)
     }
 
+    /// Fails every call not yet handed to SCTP, for a session that is closing, so none is
+    /// sent on its way out; the calls SCTP took keep waiting for an answer.
+    pub(super) fn fail_unsent(&mut self) {
+        for call in std::mem::take(&mut self.pending) {
+            if call.unsent.is_some() {
+                answer(call.reply, Err(CallError::SessionClosed));
+            } else {
+                self.pending.push_back(call);
+            }
+        }
+    }
+
     /// Passes the device's answer to the call with `id`, if it is still pending.
     pub(super) fn answer(&mut self, id: RequestId, outcome: Result<Value, RpcError>) {
         let RequestId(id) = id;
@@ -171,6 +183,48 @@ mod tests {
         calls.answer(RequestId(1), Ok(json!({"ready": true})));
         assert_that!(answer.try_recv(), ok(ok(eq(&json!({"ready": true})))));
         assert_that!(calls.next_deadline(), none());
+    }
+
+    /// A closing session fails the calls SCTP has not taken, which a later flush, such as
+    /// the one releasing held keys, then never writes; a call SCTP took keeps waiting.
+    #[test]
+    fn closing_fails_unsent_calls_before_any_flush() {
+        let mut calls = Calls::default();
+        let start = Instant::now();
+        let (sent_reply, mut sent_answer) = oneshot::channel();
+        let (queued_reply, mut queued_answer) = oneshot::channel();
+        calls.admit("getVideoState", &json!({}), sent_reply, start);
+        calls.admit(
+            "setATXPowerAction",
+            &json!({"action": "reset"}),
+            queued_reply,
+            start,
+        );
+
+        // SCTP takes the first request and refuses the second for now
+        let mut taken = 0;
+        let result: Result<bool, std::convert::Infallible> = calls.flush(|_| {
+            taken += 1;
+            Ok(taken == 1)
+        });
+        assert_that!(result, ok(eq(true)));
+
+        calls.fail_unsent();
+        let mut written = Vec::new();
+        let result: Result<bool, std::convert::Infallible> = calls.flush(|request| {
+            written.push(String::from_utf8_lossy(request).into_owned());
+            Ok(true)
+        });
+        assert_that!(result, ok(eq(false)));
+        assert_that!(written, is_empty());
+        assert_that!(
+            queued_answer.try_recv(),
+            ok(err(matches_pattern!(CallError::SessionClosed)))
+        );
+        assert_that!(
+            sent_answer.try_recv(),
+            err(eq(&oneshot::error::TryRecvError::Empty))
+        );
     }
 
     /// A request too large for one message is refused at once instead of blocking the

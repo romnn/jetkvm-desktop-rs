@@ -13,4 +13,6 @@
 - **The clipboard, dropped files and a terminal on targets that run IP-KVM OS Services.**
 - **Devices with a password.** The window asks for it, logs in, and asks again when the device
   ends the login.
+- **Power the target on and off** through the ATX or DC power extension or Wake-on-LAN, from the
+  Machine menu or `jetkvm-desktop machine`, each action confirmed first.
 - **Prebuilt binaries for Linux, macOS and Windows, and a Homebrew cask.**

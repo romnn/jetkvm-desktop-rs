@@ -4,7 +4,7 @@
 
 <p align="center">
     <a href="#install">Install</a> · <a href="#usage">Usage</a> ·
-    <a href="#os-services">OS Services</a>
+    <a href="#os-services">OS Services</a> · <a href="#power-control">Power control</a>
 </p>
 
 <p align="center">
@@ -101,6 +101,49 @@ When the target runs IP-KVM OS Services and has allowed the device, the window a
   the target comes back when the window loses it.
 - **Copies dropped files** onto the target, into its Downloads folder.
 - **Opens a terminal** on the target, from the panel's <kbd>Open terminal</kbd> button.
+
+## Power control
+
+With the JetKVM's ATX or DC power extension, or machines set up for Wake-on-LAN in its settings,
+the **Machine** menu powers the target on and off.
+It sits in the menu bar on macOS, and in the panel on Linux and Windows.
+
+- **ATX extension:** <kbd>Press Power Button</kbd>, <kbd>Force Off</kbd>, which holds the button
+  for 5 seconds and on some machines starts one that is off, and <kbd>Reset</kbd>.
+  Like the button itself, a press starts the machine, puts it to sleep or shuts it down,
+  depending on its state.
+- **DC extension:** <kbd>Power On</kbd> and <kbd>Power Off</kbd> switch the supply.
+- **Wake-on-LAN:** <kbd>Wake</kbd> for each machine in the device's settings.
+
+Against accidents:
+
+- **No power action has a keyboard shortcut.**
+- **Every action asks first**, naming the device and the action, with <kbd>Cancel</kbd> focused,
+  so <kbd>Enter</kbd> and <kbd>Escape</kbd> cancel.
+  No input reaches the target while it asks.
+- **Nothing is sent twice.**
+  The panel says _sent_ once the device accepted the call; when the device did not answer, it
+  says the outcome is unknown, so check the machine before trying again.
+
+From a terminal or a script:
+
+```bash
+jetkvm-desktop machine power-button 192.168.1.50
+jetkvm-desktop machine wake 192.168.1.50 --device nas --yes
+```
+
+It asks on a terminal and needs `--yes` without one; `wake` with `--yes` needs `--device`.
+A device with a password asks for it on the terminal.
+It opens a session of its own, which takes over from a window on the same device, even when the
+action is then cancelled.
+
+Limits:
+
+- **The panel shows the power LED or the DC output** as the device reports it, which can be stale,
+  so no action depends on it.
+- **Wake-on-LAN cannot tell** whether a machine is on.
+- **The menu is read as the session connects**, so a change in the device's web interface shows
+  after a reconnect.
 
 ## License
 
