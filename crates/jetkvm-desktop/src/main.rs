@@ -19,11 +19,14 @@ use std::time::Duration;
 use clap::Parser as _;
 use color_eyre::eyre;
 use jetkvm_client::session::{Session, SessionEvent};
+use jetkvm_client::system_state::{Broker, Feed};
+use tokio::sync::watch;
 use winit::event_loop::EventLoop;
 
 use crate::app::App;
 use crate::connection::Status;
 use crate::guest::TransferUpdate;
+use crate::hud::HudConfig;
 use crate::machine::MenuPick;
 use crate::machine::command::MachineOptions;
 use crate::pipeline::DecoderOutput;
@@ -39,9 +42,15 @@ struct Options {
     #[arg(env = "JETKVM_ADDRESS")]
     address: Option<String>,
     /// Shows a heads-up display of the stream's frame rates, latency and network
-    /// statistics in a corner of the video.
+    /// statistics in a corner of the video, and of the device's temperature, load and
+    /// memory when it publishes them over MQTT.
     #[arg(long)]
     hud: bool,
+    /// With `--hud`, reads the device's state from this MQTT broker, as `host[:port]`,
+    /// instead of the one in the device's settings; only a broker named here gets the
+    /// password in `JETKVM_MQTT_PASSWORD`.
+    #[arg(long, env = "JETKVM_MQTT_BROKER")]
+    mqtt_broker: Option<String>,
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -60,6 +69,8 @@ pub enum UserEvent {
         session: Session,
         /// What its decoder hands over.
         output: Arc<DecoderOutput>,
+        /// The device's state, while the HUD is on.
+        device: Option<watch::Receiver<Feed>>,
     },
     /// The current session reported something.
     SessionEvent(SessionEvent),
@@ -93,7 +104,9 @@ fn main() -> eyre::Result<()> {
         command,
         address,
         hud,
+        mqtt_broker,
     } = Options::parse();
+    let hud = hud.then(|| hud_config(mqtt_broker)).transpose()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .thread_name("network")
@@ -110,9 +123,44 @@ fn main() -> eyre::Result<()> {
     result
 }
 
+/// Sets the HUD up to read the device's state from `broker`, or the device's own.
+///
+/// The password comes only from the environment, never the command line, where other users
+/// can read it, and goes only to a broker the user named.
+fn hud_config(broker: Option<String>) -> eyre::Result<HudConfig> {
+    let password = match std::env::var("JETKVM_MQTT_PASSWORD") {
+        Ok(password) => Some(password),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            eyre::bail!("JETKVM_MQTT_PASSWORD is not valid UTF-8")
+        }
+    };
+    if let Some(address) = broker {
+        return Ok(HudConfig {
+            broker: Broker::named(&address, password).map_err(|reason| eyre::eyre!(reason))?,
+            password_ignored: false,
+        });
+    }
+    let password_ignored = password.is_some();
+    if password_ignored {
+        tracing::warn!(
+            "JETKVM_MQTT_PASSWORD goes only to a broker named with JETKVM_MQTT_BROKER; \
+             connecting to the device's broker without it"
+        );
+    }
+    Ok(HudConfig {
+        broker: Broker::Device,
+        password_ignored,
+    })
+}
+
 /// Shows the device's screen in a window until it is closed, with the HUD when `hud` is
 /// set.
-fn show(address: String, hud: bool, runtime: &tokio::runtime::Runtime) -> eyre::Result<()> {
+fn show(
+    address: String,
+    hud: Option<HudConfig>,
+    runtime: &tokio::runtime::Runtime,
+) -> eyre::Result<()> {
     let mut event_loop = EventLoop::<UserEvent>::with_user_event();
     machine::prepare_event_loop(&mut event_loop);
     let event_loop = event_loop.build()?;

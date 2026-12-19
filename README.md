@@ -91,6 +91,12 @@ jetkvm-desktop 192.168.1.50
   Click its title to open it.
 - **`--hud`** shows the stream's frame rates, latency and network statistics in the video's
   bottom-right corner, updated about once a second.
+  It also shows the device's temperature, 1-minute load and memory when MQTT is on in the
+  device's settings and this computer reaches the broker there, or the one named with
+  `--mqtt-broker host[:port]` or `JETKVM_MQTT_BROKER`.
+  Only a broker named so gets a password, from `JETKVM_MQTT_PASSWORD`.
+  Only plain MQTT is supported, not TLS, and the values are those of the device's last live
+  report, up to 15 seconds old.
 - **Another browser or client** that connects to the device takes over, and this window stops.
   The panel's <kbd>Reconnect</kbd> button takes the device back.
 

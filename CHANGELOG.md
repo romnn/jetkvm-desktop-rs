@@ -19,3 +19,7 @@
 - **A heads-up display with `--hud`:** the frames received, decoded and shown per second, the
   latency from a frame's first packet, the bitrate, ICE round trip, jitter, loss, and the NACKs
   and PLIs sent.
+- **The device's temperature, load and memory in the HUD**, from the reports a device with MQTT
+  on publishes every 15 seconds.
+  Plain MQTT only; a password from `JETKVM_MQTT_PASSWORD` goes only to a broker named with
+  `--mqtt-broker` or `JETKVM_MQTT_BROKER`, and only live reports count, not retained ones.
