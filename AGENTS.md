@@ -18,6 +18,12 @@ render loop, decoding, the WebRTC session, the frame pipeline and the release fo
 A change that alters a recorded decision comes with a new ADR that supersedes it.
 `depfence.toml` enforces the crate boundaries; `task lint` runs it.
 
+Solve a problem that a widely used, maintained crate solves with that crate, such as resampling,
+codecs, parsers or lock-free queues, rather than an implementation of our own
+([ADR 15](adr/0015-established-crates-over-our-own.md)).
+Write your own only for what is specific to this client, or where every such crate is overkill or
+measurably slower, higher latency or less portable, and say why in the code and the pull request.
+
 ## Checks
 
 Run these before calling a change done:
