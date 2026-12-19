@@ -32,13 +32,7 @@ const COOKIE_NAME: &str = "authToken";
 #[derive(Clone)]
 pub struct Login {
     /// The `Cookie` header that authenticates a request to the device.
-    cookie: HeaderValue,
-}
-
-impl Login {
-    pub(crate) fn cookie(&self) -> &HeaderValue {
-        &self.cookie
-    }
+    pub(crate) cookie: HeaderValue,
 }
 
 impl fmt::Debug for Login {
@@ -209,7 +203,7 @@ mod tests {
         .await?;
         let login = login(&address, "secret").await?;
         assert_that!(
-            login.cookie(),
+            login.cookie,
             eq(&HeaderValue::from_static("authToken=4f1c"))
         );
         let request = received.await?;

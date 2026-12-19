@@ -137,24 +137,27 @@ pub async fn run(
                 retry = FIRST_RETRY;
             }
             Next::LogIn(reason) => {
-                login = match log_in(&address, reason, &proxy).await {
-                    Ok(login) => login,
-                    Err(WindowGone) => return,
-                };
+                if log_in(&address, reason, &proxy, &mut login).await.is_err() {
+                    return;
+                }
                 retry = FIRST_RETRY;
             }
         }
     }
 }
 
-/// Asks for the device's password until a login succeeds.
+/// Asks for the device's password until a login succeeds, and puts the new login in
+/// `login`.
 ///
-/// Returns `None` when the device turns out to have no password any more.
+/// It stays empty when the device turns out to have no password any more.
 async fn log_in(
     address: &str,
     mut reason: Option<String>,
     proxy: &EventLoopProxy<UserEvent>,
-) -> Result<Option<Login>, WindowGone> {
+    login: &mut Option<Login>,
+) -> Result<(), WindowGone> {
+    // The device refused the old login, so it goes before the prompt waits for the user.
+    *login = None;
     loop {
         let (password, answer) = oneshot::channel();
         let status = Status::PasswordRequired {
@@ -162,12 +165,19 @@ async fn log_in(
             password: Some(password),
         };
         show(proxy, status)?;
-        let password = answer.await.map_err(|_| WindowGone)?;
-        show(proxy, Status::Connecting)?;
-        let refused = match auth::login(address, &password).await {
-            Ok(login) => return Ok(Some(login)),
+        // The password lives only for its one login, not through the waits that follow.
+        let outcome = {
+            let password = answer.await.map_err(|_| WindowGone)?;
+            show(proxy, Status::Connecting)?;
+            auth::login(address, &password).await
+        };
+        let refused = match outcome {
+            Ok(new) => {
+                *login = Some(new);
+                return Ok(());
+            }
             // A device whose password was removed needs no login.
-            Err(LoginError::NoPassword) => return Ok(None),
+            Err(LoginError::NoPassword) => return Ok(()),
             Err(LoginError::LockedOut {
                 retry_after: Some(after),
             }) => {

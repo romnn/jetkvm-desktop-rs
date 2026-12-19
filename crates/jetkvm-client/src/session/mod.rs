@@ -1116,7 +1116,7 @@ impl Peer {
 async fn open_signaling(authority: &str, login: Option<&Login>) -> Result<WebSocket, ConnectError> {
     let mut request = format!("ws://{authority}/webrtc/signaling/client").into_client_request()?;
     if let Some(login) = login {
-        request.headers_mut().insert(COOKIE, login.cookie().clone());
+        request.headers_mut().insert(COOKIE, login.cookie.clone());
     }
     match tokio_tungstenite::connect_async(request).await {
         Ok((socket, _)) => Ok(socket),
@@ -1221,6 +1221,88 @@ fn unspecified(like: IpAddr) -> IpAddr {
 mod tests {
     use super::*;
     use googletest::prelude::*;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+    use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+
+    /// Opens signaling with a login to a device stand-in that answers the upgrade with
+    /// `answer`, and returns the outcome of reading the device's first signal together with
+    /// the cookie the upgrade carried.
+    async fn signal_through_stand_in(
+        answer: fn(Response) -> Result<Response, ErrorResponse>,
+        close_code: u16,
+    ) -> googletest::Result<(Result<DeviceSignal, ConnectError>, Option<HeaderValue>)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let authority = listener.local_addr()?.to_string();
+        let device = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await?;
+            let mut cookie = None;
+            let upgraded = tokio_tungstenite::accept_hdr_async(
+                stream,
+                |request: &Request, response: Response| {
+                    cookie = request.headers().get(COOKIE).cloned();
+                    answer(response)
+                },
+            )
+            .await;
+            if let Ok(mut socket) = upgraded {
+                let frame = CloseFrame {
+                    code: close_code.into(),
+                    reason: "".into(),
+                };
+                socket.close(Some(frame)).await?;
+            }
+            Ok::<_, tungstenite::Error>(cookie)
+        });
+        let login = Login {
+            cookie: HeaderValue::from_static("authToken=7d2e"),
+        };
+        let signal = match open_signaling(&authority, Some(&login)).await {
+            Ok(mut socket) => next_signal(&mut socket).await,
+            Err(err) => Err(err),
+        };
+        Ok((signal, device.await??))
+    }
+
+    /// The upgrade carries the login's cookie, and a device that ends the login while the
+    /// session is set up gets the password asked for again.
+    #[tokio::test]
+    async fn an_ended_login_during_setup_asks_for_the_password() -> googletest::Result<()> {
+        let (signal, cookie) = signal_through_stand_in(Ok, LOGIN_EXPIRED).await?;
+        assert_that!(
+            cookie,
+            some(eq(&HeaderValue::from_static("authToken=7d2e")))
+        );
+        assert_that!(
+            signal,
+            err(matches_pattern!(ConnectError::PasswordRequired))
+        );
+        Ok(())
+    }
+
+    /// A device that refuses the upgrade for its login asks for the password; any other
+    /// close does not.
+    #[tokio::test]
+    async fn a_refused_upgrade_asks_for_the_password() -> googletest::Result<()> {
+        let (signal, _) = signal_through_stand_in(
+            |_| {
+                let mut refusal = ErrorResponse::new(None);
+                *refusal.status_mut() = StatusCode::UNAUTHORIZED;
+                Err(refusal)
+            },
+            LOGIN_EXPIRED,
+        )
+        .await?;
+        assert_that!(
+            signal,
+            err(matches_pattern!(ConnectError::PasswordRequired))
+        );
+
+        let (signal, _) = signal_through_stand_in(Ok, 1000).await?;
+        assert_that!(signal, err(matches_pattern!(ConnectError::SignalingClosed)));
+        Ok(())
+    }
 
     /// IPv4, hostnames, bare IPv6 and bracketed IPv6 all format cleanly for URLs and DNS.
     #[test]
