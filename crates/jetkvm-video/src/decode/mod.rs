@@ -1,4 +1,5 @@
-//! Hardware decoding, one implementation per platform.
+//! Video decoding, one implementation per platform: in hardware where it can, in software
+//! otherwise.
 //!
 //! See [ADR 3](../../../../adr/0003-hardware-decoding-per-platform.md).
 
@@ -51,6 +52,17 @@ mod stream;
 
 pub use platform::{DecodeError, VideoContext, request_device};
 
+/// Whether decoding may use the GPU's video decoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Acceleration {
+    /// In hardware where the platform can, and in software otherwise.
+    #[default]
+    Hardware,
+    /// Only in software, which also leaves the GPU's video decoder unopened: the way around
+    /// a broken hardware decoder or driver.
+    Off,
+}
+
 /// A `wgpu` device, queue, and platform video context created together so the decoder and
 /// renderer can share the GPU without copying frames through host memory.
 pub struct GraphicsDevice {
@@ -74,7 +86,7 @@ async fn plain_device(
         .await
 }
 
-/// A hardware video decoder.
+/// A video decoder.
 ///
 /// It decodes every access unit in order, because later units reference earlier ones, but
 /// hands out only the newest picture, and only when asked: transferring a picture out of
@@ -92,7 +104,7 @@ impl Decoder {
     /// Creates a decoder bound to `context` so decoded pictures stay in GPU memory when the
     /// platform supports it; hardware is opened on the first random-access picture.
     ///
-    /// `pictures` gains one, with relaxed ordering, for each picture the hardware completes,
+    /// `pictures` gains one, with relaxed ordering, for each picture the decoder completes,
     /// those that a newer one replaces before [`Decoder::take_picture`] included.
     #[must_use]
     pub fn with_context(context: &VideoContext, pictures: Arc<AtomicU64>) -> Self {
@@ -121,7 +133,7 @@ impl Decoder {
         self.inner.needs_keyframe()
     }
 
-    /// Names the hardware backend decoding the stream, or returns `None` while none is
+    /// Names the backend decoding the stream, or returns `None` while none is
     /// open, such as before the first random-access picture.
     #[must_use]
     pub fn backend(&self) -> Option<&'static str> {

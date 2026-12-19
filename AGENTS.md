@@ -46,7 +46,8 @@ the time from a frame's first packet to the decoder handing it out, and the time
 for display.
 With `--hud`, it also logs each text the HUD shows.
 With `jetkvm_latency=debug` too, it logs an `access unit` line where each access unit's way ends:
-`dropped` at the full decoder queue, `presented`, or otherwise.
+`dropped` at the full decoder queue, `expired` when it waited too long for the decoder,
+`presented`, or otherwise.
 The line has the unit's RTP time, its drift (how much later than its RTP time says its first packet
 was read, from the session's first access unit on), its packets, bytes and keyframe flag, and, in
 milliseconds after its first packet was read, when its last packet was read, when str0m handed it
@@ -55,6 +56,10 @@ after any GPU copy of it had finished, and when the renderer took it and `presen
 A session times its access units only while `jetkvm_latency` is on.
 Every surface reconfigure logs its reason and how long it waited for the decoder's queues;
 `jetkvm_client=debug` adds each keyframe request.
+
+To measure whether a CPU keeps up in software, decode an Annex B file with
+`cargo run --release -p jetkvm-video --example decode -- clip.h265`, under `taskset` to limit the
+cores; `--hardware` decodes through the hardware backends instead.
 
 ## Releases and the changelog
 

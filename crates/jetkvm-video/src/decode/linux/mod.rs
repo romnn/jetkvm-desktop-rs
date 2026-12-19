@@ -1,25 +1,29 @@
-//! Hardware decoding on Linux through FFmpeg, with one backend per Cargo feature.
+//! Decoding on Linux through FFmpeg: in hardware with one backend per Cargo feature, and in
+//! software, which every build has.
 //!
-//! The decoder walks the enabled backends in the order it prefers them:
+//! The decoder walks the backends in the order it prefers them:
 //!
 //! - `vulkan`: Vulkan video on the device `wgpu` renders with, each picture copied on the
 //!   GPU into images the renderer samples.
 //! - `nvdec`: NVDEC through CUDA, each picture read back to host memory.
 //! - `vaapi`: VAAPI, each picture read back to host memory.
+//! - `software`: FFmpeg's own decoders on the CPU, each picture in host memory.
 //!
-//! A backend stays chosen while FFmpeg accepts it for the stream's configuration.
-//! When FFmpeg refuses to configure hardware frames on it, the next backend takes over
-//! until the configuration changes.
+//! The hardware backends are skipped when the context allows no hardware.
+//! A backend stays chosen while it works for the stream's configuration.
+//! When it fails to open, FFmpeg refuses to configure hardware frames on it, or handing a
+//! picture out of it fails, the next backend takes over until the configuration changes.
+//! Once every backend has failed, the stream's pictures are skipped without asking for
+//! keyframes.
 //!
 //! The decoder owns recovery: after lost access units or a failed decode it skips pictures
 //! until the next random-access picture, and a decoder only ever opens at one.
 //! Every picture goes to FFmpeg with the chain of parameter sets it uses whenever FFmpeg
 //! was not sent that chain last.
 
-#[cfg(not(any(feature = "vulkan", feature = "nvdec", feature = "vaapi")))]
-compile_error!("jetkvm-video needs a Linux decode backend: enable `vulkan`, `nvdec` or `vaapi`");
-
 mod ffmpeg;
+mod host;
+mod software;
 
 cfg_select! {
     feature = "vulkan" => {
@@ -31,18 +35,10 @@ cfg_select! {
     }
 }
 
-cfg_select! {
-    any(feature = "nvdec", feature = "vaapi") => {
-        mod readback;
-    }
-    _ => {
-        mod readback_disabled;
-        use readback_disabled as readback;
-    }
-}
-
 #[cfg(feature = "nvdec")]
 mod nvdec;
+#[cfg(any(feature = "nvdec", feature = "vaapi"))]
+mod readback;
 #[cfg(feature = "vaapi")]
 mod vaapi;
 
@@ -54,19 +50,20 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use ffmpeg_sys_next as ffi;
 
 use self::ffmpeg::{BufferRef, CodecContext, Frame, Packet, check, ffmpeg_error};
+use crate::decode::Acceleration;
 use crate::decode::store::Chain;
 use crate::decode::stream::Feed;
 use crate::frame::{AccessUnit, Codec, DecodedFrame, Picture};
 
-pub(crate) use self::readback::HostPicture;
+pub(crate) use self::host::HostPicture;
 pub(crate) use self::vulkan::GpuPicture;
 pub use self::vulkan::{VideoContext, request_device};
 
 /// A decoding failure.
 #[derive(Debug, thiserror::Error)]
 pub enum DecodeError {
-    /// No enabled backend decodes the stream's configuration.
-    #[error("no enabled hardware backend decodes this {codec:?} stream")]
+    /// No backend decodes the stream's configuration.
+    #[error("no backend decodes this {codec:?} stream")]
     Unsupported {
         /// The stream's codec.
         codec: Codec,
@@ -98,13 +95,10 @@ pub enum DecodeError {
     MalformedStream,
 }
 
-/// One way to run FFmpeg's decoder on the hardware and hand its pictures to the renderer.
+/// One way to run FFmpeg's decoder and hand its pictures to the renderer.
 trait Backend: Send {
-    /// Names the backend in logs.
+    /// Names the backend in logs and the HUD.
     fn name(&self) -> &'static str;
-
-    /// Returns the kind of FFmpeg hardware device the backend decodes on.
-    fn device_type(&self) -> ffi::AVHWDeviceType;
 
     /// Whether the backend can decode `codec` at all, as far as is known before FFmpeg
     /// opens a decoder.
@@ -112,17 +106,21 @@ trait Backend: Send {
         true
     }
 
-    /// Creates the FFmpeg hardware device a decoder runs on.
-    fn device(&self) -> Result<BufferRef, DecodeError>;
-
-    /// Returns how the backend sets up the hardware frames FFmpeg decodes a stream into,
-    /// or `None` to leave them to FFmpeg.
-    fn frames_setup(&self) -> Option<FramesSetup> {
-        None
-    }
+    /// Creates the hardware device a decoder of the backend runs on, or returns `None` for
+    /// a backend that decodes on the CPU.
+    fn hardware(&self) -> Result<Option<Hardware>, DecodeError>;
 
     /// Turns a decoded frame into a picture for the renderer.
     fn picture(&mut self, frame: Frame) -> Result<Picture, DecodeError>;
+}
+
+/// The FFmpeg hardware device a decoder runs on.
+struct Hardware {
+    device_type: ffi::AVHWDeviceType,
+    device: BufferRef,
+    /// How the backend sets up the hardware frames FFmpeg decodes a stream into, or `None`
+    /// to leave them to FFmpeg.
+    frames: Option<FramesSetup>,
 }
 
 /// Initializes `frames`, the hardware frames FFmpeg describes for a stream, the way the
@@ -134,14 +132,18 @@ trait Backend: Send {
 /// backend's device and nothing initialized yet.
 type FramesSetup = unsafe fn(frames: *mut ffi::AVBufferRef) -> Result<(), DecodeError>;
 
-/// Returns the enabled backends that can run here, in the order the decoder prefers them.
+/// Returns the backends that can run here, in the order the decoder prefers them: the
+/// enabled hardware backends, unless `video` allows no hardware, then software.
 fn backends(video: &VideoContext) -> Vec<Box<dyn Backend>> {
     let mut backends: Vec<Box<dyn Backend>> = Vec::new();
-    backends.extend(vulkan::backend(video));
-    #[cfg(feature = "nvdec")]
-    backends.push(Box::new(nvdec::backend()));
-    #[cfg(feature = "vaapi")]
-    backends.push(Box::new(vaapi::backend()));
+    if video.acceleration() == Acceleration::Hardware {
+        backends.extend(vulkan::backend(video));
+        #[cfg(feature = "nvdec")]
+        backends.push(Box::new(nvdec::backend()));
+        #[cfg(feature = "vaapi")]
+        backends.push(Box::new(vaapi::backend()));
+    }
+    backends.push(Box::new(software::Software));
     backends
 }
 
@@ -153,8 +155,8 @@ pub(crate) struct Decoder {
     /// The sequence parameter set of the last picture sent, which with the codec decides
     /// whether a backend takes the stream.
     sequence: Option<Vec<u8>>,
-    /// The index of the first backend FFmpeg has not refused for the codec and sequence,
-    /// which `open` runs on.
+    /// The index of the first backend that has not failed for the codec and sequence,
+    /// which `open` runs on; past the last once every backend has failed.
     backend: usize,
     open: Option<OpenDecoder>,
     /// Whether pictures are skipped until the next random-access picture.
@@ -234,8 +236,9 @@ impl Decoder {
             self.backend = 0;
             self.sequence = Some(sequence.to_vec());
         }
-        // A decoder opens only at a picture decoding can start at.
-        if self.open.is_none() && !slice.random_access {
+        // A decoder opens only at a picture decoding can start at, and only while a
+        // backend is left that has not failed for this configuration.
+        if self.open.is_none() && (!slice.random_access || self.backend >= self.backends.len()) {
             self.recovering = true;
             return Ok(());
         }
@@ -280,8 +283,12 @@ impl Decoder {
             return Ok(None);
         };
         let picture = open.take_picture(backend.as_mut());
-        if picture.is_err() {
+        if let Err(err) = &picture {
+            // Handing pictures out of this backend fails, so the next one takes over at the
+            // next random-access picture.
+            tracing::warn!(%err, backend = backend.name(), "the backend failed");
             self.open = None;
+            self.backend += 1;
             self.recovering = true;
         }
         picture
@@ -298,11 +305,11 @@ fn open_next(
     while let Some(candidate) = backends.get(*backend) {
         match OpenDecoder::open(codec, candidate.as_ref()) {
             Ok(open) => {
-                tracing::info!(backend = candidate.name(), ?codec, "hardware decoder open");
+                tracing::info!(backend = candidate.name(), ?codec, "decoder open");
                 return Ok(open);
             }
             Err(err) => {
-                tracing::info!(%err, backend = candidate.name(), "hardware backend unavailable");
+                tracing::info!(%err, backend = candidate.name(), "backend unavailable");
                 *backend += 1;
             }
         }
@@ -322,12 +329,13 @@ struct Negotiation {
     refused: AtomicBool,
 }
 
-/// An open FFmpeg decoder bound to one backend's hardware device.
+/// An open FFmpeg decoder, on one backend's hardware device or on the CPU.
 struct OpenDecoder {
     codec_context: CodecContext,
-    /// Read by `select_hardware_format` through the context's `opaque`; boxed so its
-    /// address stays fixed, and declared after the context so it outlives it.
-    negotiation: Box<Negotiation>,
+    /// Read by `select_hardware_format` through the context's `opaque`, for a decoder on a
+    /// hardware device; boxed so its address stays fixed, and declared after the context so
+    /// it outlives it.
+    negotiation: Option<Box<Negotiation>>,
     packet: Packet,
     /// Where the decoder writes each picture it completes.
     received: Frame,
@@ -346,47 +354,73 @@ impl OpenDecoder {
         if decoder.is_null() || !backend.decodes(codec) {
             return Err(DecodeError::Unsupported { codec });
         }
-        let wanted =
-            hardware_format(decoder, backend.device_type()).ok_or_else(|| DecodeError::Ffmpeg {
-                step: "avcodec_get_hw_config",
-                message: "the decoder has no configuration for this device".into(),
-            })?;
-        let device = backend.device()?;
+        // A hardware device, and the format the decoder is asked for on it.
+        let (device, negotiation) = match backend.hardware()? {
+            Some(Hardware {
+                device_type,
+                device,
+                frames,
+            }) => {
+                let wanted =
+                    hardware_format(decoder, device_type).ok_or_else(|| DecodeError::Ffmpeg {
+                        step: "avcodec_get_hw_config",
+                        message: "the decoder has no configuration for this device".into(),
+                    })?;
+                let negotiation = Negotiation {
+                    wanted,
+                    frames,
+                    refused: AtomicBool::new(false),
+                };
+                (Some(device), Some(Box::new(negotiation)))
+            }
+            None => (None, None),
+        };
         let context = Self {
             codec_context: CodecContext::alloc(decoder)?,
-            negotiation: Box::new(Negotiation {
-                wanted,
-                frames: backend.frames_setup(),
-                refused: AtomicBool::new(false),
-            }),
+            negotiation,
             packet: Packet::alloc()?,
             received: Frame::alloc()?,
             newest: Frame::alloc()?,
         };
         // SAFETY: the context is freshly allocated and exclusively owned.
-        // The device reference moves into it, and freeing the context releases it.
+        // A device reference moves into it, and freeing the context releases it.
         // `opaque` points at the boxed negotiation, which outlives the context.
         unsafe {
             let raw = &mut *context.codec_context.as_ptr();
-            raw.hw_device_ctx = device.into_raw();
-            raw.opaque = ptr::from_ref::<Negotiation>(&context.negotiation)
-                .cast_mut()
-                .cast();
-            raw.get_format = Some(select_hardware_format);
-            // Output each picture as soon as it is decoded, without reordering delay.
+            // Output each picture as soon as it is decoded, without reordering delay; this
+            // also keeps FFmpeg from threading over frames, which would delay each picture.
             raw.flags |= ffi::AV_CODEC_FLAG_LOW_DELAY.cast_signed();
-            raw.thread_count = 1;
+            if let (Some(device), Some(negotiation)) = (device, &context.negotiation) {
+                raw.hw_device_ctx = device.into_raw();
+                raw.opaque = ptr::from_ref::<Negotiation>(negotiation).cast_mut().cast();
+                raw.get_format = Some(select_hardware_format);
+                raw.thread_count = 1;
+            } else {
+                raw.thread_type = ffi::FF_THREAD_SLICE;
+                raw.thread_count = software_threads();
+            }
         }
         // SAFETY: the context and decoder are valid, and no options are passed.
         check("avcodec_open2", unsafe {
             ffi::avcodec_open2(context.codec_context.as_ptr(), decoder, ptr::null_mut())
         })?;
+        if context.negotiation.is_none() {
+            let raw = context.codec_context.get();
+            tracing::info!(
+                threads = raw.thread_count,
+                slice_threads = raw.active_thread_type & ffi::FF_THREAD_SLICE != 0,
+                frame_threads = raw.active_thread_type & ffi::FF_THREAD_FRAME != 0,
+                "software decoder threading"
+            );
+        }
         Ok(context)
     }
 
     /// Whether FFmpeg refused the backend for the stream's configuration.
     fn refused(&self) -> bool {
-        self.negotiation.refused.load(Ordering::Relaxed)
+        self.negotiation
+            .as_ref()
+            .is_some_and(|negotiation| negotiation.refused.load(Ordering::Relaxed))
     }
 
     /// Decodes `data`, an access unit tagged `tag`, keeping the newest picture it completes
@@ -461,6 +495,20 @@ impl OpenDecoder {
         let picture = backend.picture(frame)?;
         Ok(Some(DecodedFrame { picture, tag }))
     }
+}
+
+/// The most threads a software decoder slices pictures across, the most FFmpeg recommends.
+const MAX_SOFTWARE_THREADS: usize = 16;
+
+/// Returns how many threads a software decoder slices pictures across: every core but one,
+/// which stays with the network and the renderer, up to [`MAX_SOFTWARE_THREADS`].
+///
+/// Slices and wavefronts are decoded in parallel without delaying any picture; a stream of
+/// one slice per picture without wavefronts gains nothing from more threads.
+fn software_threads() -> c_int {
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let threads = cores.saturating_sub(1).clamp(1, MAX_SOFTWARE_THREADS);
+    c_int::try_from(threads).unwrap_or(1)
 }
 
 /// Returns the pixel format `decoder` produces on a device of `device_type`.
@@ -618,6 +666,41 @@ mod tests {
             tag: 0,
         })?;
         assert_that!(decoder.recovering, eq(true));
+        Ok(())
+    }
+
+    /// The software backend decodes both codecs into planar pictures the renderer draws,
+    /// and names itself.
+    #[test]
+    fn software_backend_hands_out_planar_pictures() -> googletest::Result<()> {
+        for (codec, sequence, picture) in [
+            (Codec::H264, &H264_SEQUENCE[..], &H264_PICTURE[..]),
+            (Codec::H265, &H265_SEQUENCE[..], &H265_PICTURE[..]),
+        ] {
+            let mut decoder = Decoder::with_context(&VideoContext::software(), Arc::default());
+            for (tag, data) in [(0, sequence), (1, picture)] {
+                decoder.decode(AccessUnit {
+                    codec,
+                    data,
+                    after_loss: false,
+                    tag,
+                })?;
+            }
+            assert_that!(decoder.backend(), some(eq("software")));
+            let frame = decoder.take_picture()?.or_fail()?;
+            assert_that!(frame.tag(), some(eq(1)));
+            let Picture::Host(host) = &frame.picture else {
+                return fail!("not a host picture");
+            };
+            assert_that!(host.planes().layout(), eq(crate::frame::Layout::Planar));
+            assert_that!(
+                host.size(),
+                eq(crate::frame::FrameSize {
+                    width: 16,
+                    height: 16
+                })
+            );
+        }
         Ok(())
     }
 

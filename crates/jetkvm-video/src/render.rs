@@ -7,7 +7,7 @@ use wgpu::util::DeviceExt as _;
 
 use crate::decode::{DecodeError, platform};
 use crate::frame::{
-    ColorMatrix, ColorSpace, DecodedFrame, FrameSize, Nv12, Picture, Plane, PlaneTextures,
+    ColorMatrix, ColorSpace, DecodedFrame, FrameSize, Layout, Picture, Plane, PlaneTextures,
 };
 
 /// A rectangle of the render target, in physical pixels.
@@ -61,8 +61,8 @@ impl Viewport {
 
 /// Draws decoded frames.
 pub struct VideoRenderer {
-    pipeline: wgpu::RenderPipeline,
-    layout: wgpu::BindGroupLayout,
+    nv12: Pipeline,
+    planar: Pipeline,
     sampler: wgpu::Sampler,
     conversion: wgpu::Buffer,
     color_space: ColorSpace,
@@ -70,17 +70,33 @@ pub struct VideoRenderer {
     planes: Option<Planes>,
 }
 
+/// The pipeline that draws pictures of one [`Layout`], and the layout of its bind group.
+struct Pipeline {
+    pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+}
+
+/// The texture of one plane of a [`Layout`], and where the shader reads it.
+struct PlaneTexture {
+    format: wgpu::TextureFormat,
+    /// Whether the plane holds chroma, at half the picture's width and height.
+    chroma: bool,
+    binding: u32,
+}
+
 /// The planes of the picture drawn, with the bind group that samples them.
 struct Planes {
     size: FrameSize,
+    layout: Layout,
     bind_group: wgpu::BindGroup,
     source: Source,
 }
 
 /// Where the drawn planes are.
 enum Source {
-    /// In textures that host pictures of the same size are written into.
-    Host(PlaneTextures),
+    /// In textures, one per plane of the layout, that host pictures of the same size and
+    /// layout are written into.
+    Host(Vec<wgpu::Texture>),
     /// In the images the decoder copied the picture into, held while they are drawn.
     Gpu(
         #[allow(
@@ -100,72 +116,66 @@ struct Conversion {
     blue: [f32; 4],
 }
 
+/// The binding of the sampler, shared by every layout.
+const SAMPLER_BINDING: u32 = 2;
+
+/// The binding of the colour conversion, shared by every layout.
+const CONVERSION_BINDING: u32 = 3;
+
+impl Layout {
+    /// Returns the textures of the layout's planes, in the order of its planes; the
+    /// bindings match those in `video.wgsl`.
+    fn textures(self) -> &'static [PlaneTexture] {
+        match self {
+            Self::Nv12 => &[
+                PlaneTexture {
+                    format: wgpu::TextureFormat::R8Unorm,
+                    chroma: false,
+                    binding: 0,
+                },
+                PlaneTexture {
+                    format: wgpu::TextureFormat::Rg8Unorm,
+                    chroma: true,
+                    binding: 1,
+                },
+            ],
+            Self::Planar => &[
+                PlaneTexture {
+                    format: wgpu::TextureFormat::R8Unorm,
+                    chroma: false,
+                    binding: 0,
+                },
+                PlaneTexture {
+                    format: wgpu::TextureFormat::R8Unorm,
+                    chroma: true,
+                    binding: 4,
+                },
+                PlaneTexture {
+                    format: wgpu::TextureFormat::R8Unorm,
+                    chroma: true,
+                    binding: 5,
+                },
+            ],
+        }
+    }
+
+    /// The fragment entry point in `video.wgsl` that reads the layout's planes.
+    fn fragment_entry_point(self) -> &'static str {
+        match self {
+            Self::Nv12 => "fragment_nv12",
+            Self::Planar => "fragment_planar",
+        }
+    }
+}
+
 impl VideoRenderer {
-    /// Creates the pipeline for a render target of `target_format`.
+    /// Creates the pipelines for a render target of `target_format`.
     ///
     /// The target should not be an sRGB format: decoded video is already gamma-encoded.
     #[must_use]
     pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::include_wgsl!("video.wgsl"));
-        let texture_entry = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("video"),
-            entries: &[
-                texture_entry(0),
-                texture_entry(1),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("video"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("video"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vertex_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fragment_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(target_format.into())],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let pipeline = |layout| Pipeline::new(device, &shader, target_format, layout);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("video"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -182,8 +192,8 @@ impl VideoRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         Self {
-            pipeline,
-            layout,
+            nv12: pipeline(Layout::Nv12),
+            planar: pipeline(Layout::Planar),
             sampler,
             conversion,
             color_space: initial_color_space,
@@ -216,8 +226,8 @@ impl VideoRenderer {
     /// Makes `frame` the picture to draw, replacing the one drawn, and returns whether it
     /// did.
     ///
-    /// A picture in host memory is uploaded at once; a picture on the GPU is sampled where
-    /// it is.
+    /// A picture in host memory is uploaded at once, from the decoder's planes as they are;
+    /// a picture on the GPU is sampled where it is.
     /// A picture without pixels, or larger than `device` takes textures, is dropped and the
     /// previous picture stays.
     /// When [`Self::draws_decoder_images`], the GPU must have finished every draw submitted
@@ -245,15 +255,20 @@ impl VideoRenderer {
         let color_space = frame.color_space();
         match frame.picture {
             Picture::Host(picture) => {
+                let planes = picture.planes();
+                let layout = planes.layout();
+                // Textures are made again only when the size or the layout changes.
                 let fits = matches!(
                     &self.planes,
-                    Some(Planes { size: drawn, source: Source::Host(_), .. }) if *drawn == size
+                    Some(Planes { size: drawn, layout: drawn_layout, source: Source::Host(_), .. })
+                        if *drawn == size && *drawn_layout == layout
                 );
                 if !fits {
-                    let textures = plane_textures(device, size);
-                    let bind_group = self.create_bind_group(device, &textures);
+                    let textures = plane_textures(device, size, layout);
+                    let bind_group = self.create_bind_group(device, layout, &textures);
                     self.planes = Some(Planes {
                         size,
+                        layout,
                         bind_group,
                         source: Source::Host(textures),
                     });
@@ -263,16 +278,25 @@ impl VideoRenderer {
                     ..
                 }) = &self.planes
                 {
-                    let Nv12 { luma, chroma } = picture.nv12();
-                    write_plane(queue, &textures.luma, &luma, size.width);
-                    write_plane(queue, &textures.chroma, &chroma, size.chroma().width);
+                    for ((plane, texture), format) in
+                        planes.planes().iter().zip(textures).zip(layout.textures())
+                    {
+                        let width = if format.chroma {
+                            size.chroma().width
+                        } else {
+                            size.width
+                        };
+                        write_plane(queue, texture, plane, width);
+                    }
                 }
             }
             Picture::Gpu(mut picture) => {
-                let bind_group = picture
-                    .bind_group(device, |textures| self.create_bind_group(device, textures))?;
+                let bind_group = picture.bind_group(device, |PlaneTextures { luma, chroma }| {
+                    self.create_bind_group(device, Layout::Nv12, &[luma.clone(), chroma.clone()])
+                })?;
                 self.planes = Some(Planes {
                     size,
+                    layout: Layout::Nv12,
                     bind_group,
                     source: Source::Gpu(picture),
                 });
@@ -295,6 +319,7 @@ impl VideoRenderer {
         if viewport.width < 1.0 || viewport.height < 1.0 {
             return;
         }
+        let pipeline = self.pipeline(planes.layout);
         pass.set_viewport(
             viewport.x,
             viewport.y,
@@ -303,81 +328,154 @@ impl VideoRenderer {
             0.0,
             1.0,
         );
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(&pipeline.pipeline);
         pass.set_bind_group(0, &planes.bind_group, &[]);
         pass.draw(0..3, 0..1);
     }
 
+    /// Returns the pipeline that draws pictures of `layout`.
+    fn pipeline(&self, layout: Layout) -> &Pipeline {
+        match layout {
+            Layout::Nv12 => &self.nv12,
+            Layout::Planar => &self.planar,
+        }
+    }
+
+    /// Binds `textures`, one per plane of `layout`, with the sampler and the conversion.
     fn create_bind_group(
         &self,
         device: &wgpu::Device,
-        textures: &PlaneTextures,
+        layout: Layout,
+        textures: &[wgpu::Texture],
     ) -> wgpu::BindGroup {
+        let views: Vec<_> = textures
+            .iter()
+            .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()))
+            .collect();
+        let mut entries: Vec<_> = views
+            .iter()
+            .zip(layout.textures())
+            .map(|(view, plane)| wgpu::BindGroupEntry {
+                binding: plane.binding,
+                resource: wgpu::BindingResource::TextureView(view),
+            })
+            .collect();
+        entries.push(wgpu::BindGroupEntry {
+            binding: SAMPLER_BINDING,
+            resource: wgpu::BindingResource::Sampler(&self.sampler),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: CONVERSION_BINDING,
+            resource: self.conversion.as_entire_binding(),
+        });
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("video"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(
-                        &textures
-                            .luma
-                            .create_view(&wgpu::TextureViewDescriptor::default()),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(
-                        &textures
-                            .chroma
-                            .create_view(&wgpu::TextureViewDescriptor::default()),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.conversion.as_entire_binding(),
-                },
-            ],
+            layout: &self.pipeline(layout).bind_group_layout,
+            entries: &entries,
         })
     }
 }
 
-/// Creates textures that host pictures of `size` are uploaded into.
-fn plane_textures(device: &wgpu::Device, size: FrameSize) -> PlaneTextures {
-    let texture = |label, width, height, format| {
-        device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(label),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
+impl Pipeline {
+    /// Creates the pipeline that draws pictures of `layout` with `shader`.
+    fn new(
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        target_format: wgpu::TextureFormat,
+        layout: Layout,
+    ) -> Self {
+        let textures = layout
+            .textures()
+            .iter()
+            .map(|plane| wgpu::BindGroupLayoutEntry {
+                binding: plane.binding,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            });
+        let shared = [
+            wgpu::BindGroupLayoutEntry {
+                binding: SAMPLER_BINDING,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
             },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        })
-    };
-    PlaneTextures {
-        luma: texture(
-            "luma",
-            size.width,
-            size.height,
-            wgpu::TextureFormat::R8Unorm,
-        ),
-        chroma: texture(
-            "chroma",
-            size.chroma().width,
-            size.chroma().height,
-            wgpu::TextureFormat::Rg8Unorm,
-        ),
+            wgpu::BindGroupLayoutEntry {
+                binding: CONVERSION_BINDING,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ];
+        let entries: Vec<_> = textures.chain(shared).collect();
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("video"),
+            entries: &entries,
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("video"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("video"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vertex_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some(layout.fragment_entry_point()),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(target_format.into())],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self {
+            pipeline,
+            bind_group_layout,
+        }
     }
+}
+
+/// Creates one texture per plane of `layout` for host pictures of `size`.
+fn plane_textures(device: &wgpu::Device, size: FrameSize, layout: Layout) -> Vec<wgpu::Texture> {
+    layout
+        .textures()
+        .iter()
+        .map(|plane| {
+            let FrameSize { width, height } = if plane.chroma { size.chroma() } else { size };
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("video plane"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: plane.format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        })
+        .collect()
 }
 
 fn write_plane(queue: &wgpu::Queue, texture: &wgpu::Texture, plane: &Plane<'_>, width: u32) {

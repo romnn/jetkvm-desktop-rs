@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-use crate::frame::{AccessUnit, ColorSpace, DecodedFrame, FrameSize, Nv12};
+use crate::frame::{AccessUnit, ColorSpace, DecodedFrame, FrameSize, HostPlanes};
 
 /// Decoding is not available on this platform.
 #[derive(Debug, thiserror::Error)]
@@ -69,7 +69,7 @@ impl HostPicture {
         match *self {}
     }
 
-    pub(crate) fn nv12(&self) -> Nv12<'_> {
+    pub(crate) fn planes(&self) -> HostPlanes<'_> {
         match *self {}
     }
 }

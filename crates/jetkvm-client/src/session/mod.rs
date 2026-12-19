@@ -139,8 +139,9 @@ pub struct EncodedFrame {
     pub after_loss: bool,
     /// When the session read its first packet.
     pub received: Instant,
-    /// How the rest of its packets arrived and str0m handed it over, while the
-    /// [`LATENCY_LOG`] is on.
+    /// When str0m handed it over complete and the session queued it for the decoder.
+    pub handed_over: Instant,
+    /// How the rest of its packets arrived, while the [`LATENCY_LOG`] is on.
     pub intake: Option<Intake>,
 }
 
@@ -152,7 +153,6 @@ impl EncodedFrame {
             rtp_time,
             last_read,
             packets,
-            handed_over,
             contiguous,
         }) = self.intake
         else {
@@ -168,7 +168,7 @@ impl EncodedFrame {
             packets,
             bytes = self.data.len(),
             last_read_ms = format_args!("{:.1}", after(last_read)),
-            handed_over_ms = format_args!("{:.1}", after(handed_over)),
+            handed_over_ms = format_args!("{:.1}", after(self.handed_over)),
             fate = "dropped",
             "access unit"
         );
@@ -893,8 +893,8 @@ impl Peer {
         self.lost |= !media.contiguous;
         // str0m's network time is when the session read the unit's first packet.
         let received = media.network_time;
+        let handed_over = Instant::now();
         let intake = self.latency_log.then(|| {
-            let handed_over = Instant::now();
             // The low 32 bits of str0m's extended media time are the packets' RTP timestamp.
             // spellcheck:ignore-next-line
             let rtp_time = u32::try_from(media.time.numer() & u64::from(u32::MAX)).unwrap_or(0);
@@ -903,7 +903,6 @@ impl Peer {
                 rtp_time,
                 last_read: arrival.map_or(received, |arrival| arrival.last),
                 packets: arrival.map_or(0, |arrival| arrival.packets),
-                handed_over,
                 contiguous: media.contiguous,
             }
         });
@@ -913,6 +912,7 @@ impl Peer {
             data: media.data,
             after_loss: self.lost,
             received,
+            handed_over,
             intake,
         };
         if let Some(statistics) = &mut self.statistics {

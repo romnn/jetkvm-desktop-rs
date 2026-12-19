@@ -1,4 +1,5 @@
-//! Hardware decoding on macOS through VideoToolbox.
+//! Decoding on macOS through VideoToolbox: in hardware where it can, and with VideoToolbox's
+//! own software decoder otherwise.
 //!
 //! Each Annex B access unit is rewritten into the length-prefixed form VideoToolbox takes
 //! and decoded synchronously into an IOSurface-backed NV12 pixel buffer.
@@ -10,6 +11,8 @@
 //! The decoder owns its recovery: without a session it discards pictures until the next
 //! random-access picture, while the store keeps taking in parameter sets, and lost access
 //! units close the session.
+//! A session that does not open, or hands out a buffer the renderer cannot read, moves the
+//! decoder from hardware-preferred sessions to software-only ones, and from those to none.
 
 use std::ffi::{c_int, c_void};
 use std::ptr::{self, NonNull};
@@ -36,14 +39,16 @@ use objc2_core_video::{
 };
 use objc2_video_toolbox::{
     VTDecodeFrameFlags, VTDecodeInfoFlags, VTDecompressionOutputCallbackRecord,
-    VTDecompressionSession, kVTCouldNotFindVideoDecoderErr,
-    kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder,
+    VTDecompressionSession, VTSessionCopyProperty, kVTCouldNotFindVideoDecoderErr,
+    kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+    kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
 };
 
+use crate::decode::Acceleration;
 use crate::decode::annex_b::{self, FirstSlice, Nal};
 use crate::decode::store::{Chain, OutOfRange, Store};
 use crate::frame::{
-    AccessUnit, Codec, ColorMatrix, ColorSpace, DecodedFrame, FrameSize, Nv12, Plane,
+    AccessUnit, Codec, ColorMatrix, ColorSpace, DecodedFrame, FrameSize, HostPlanes, Plane,
 };
 
 pub(crate) use crate::decode::host_only::GpuPicture;
@@ -58,9 +63,9 @@ const NAL_LENGTH_SIZE: c_int = 4;
 /// A decoding failure.
 #[derive(Debug, thiserror::Error)]
 pub enum DecodeError {
-    /// No hardware decoder takes this codec.
-    #[error("no hardware decoder for {codec:?} in VideoToolbox")]
-    NoHardware {
+    /// No decoder in VideoToolbox takes this codec, as far as it is allowed to look.
+    #[error("no decoder for {codec:?} in VideoToolbox")]
+    NoDecoder {
         /// The codec.
         codec: Codec,
     },
@@ -109,6 +114,11 @@ pub enum DecodeError {
 }
 
 pub(crate) struct Decoder {
+    /// How VideoToolbox is asked to decode, or `None` once every way has failed for the
+    /// stream's codec.
+    engine: Option<Engine>,
+    /// The way tried first for each codec.
+    first_engine: Engine,
     /// The parameter sets of the stream, for its codec.
     store: Option<Store>,
     /// The session decoding the stream, or `None` until a random-access picture starts
@@ -120,10 +130,36 @@ pub(crate) struct Decoder {
     pictures: Arc<AtomicU64>,
 }
 
+/// How VideoToolbox is asked to decode, in the order the decoder tries them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Engine {
+    /// In hardware where it can, and with its own software decoder otherwise.
+    Hardware,
+    /// Only with its software decoder.
+    Software,
+}
+
+impl Engine {
+    /// Returns the way tried after this one failed, if any.
+    fn next(self) -> Option<Self> {
+        match self {
+            Self::Hardware => Some(Self::Software),
+            Self::Software => None,
+        }
+    }
+}
+
 impl Decoder {
-    /// Returns a decoder that opens a session at the first random-access picture.
-    pub(crate) fn with_context(_video: &VideoContext, pictures: Arc<AtomicU64>) -> Self {
+    /// Returns a decoder that opens a session at the first random-access picture, in
+    /// hardware unless `video` allows none.
+    pub(crate) fn with_context(video: &VideoContext, pictures: Arc<AtomicU64>) -> Self {
+        let first_engine = match video.acceleration() {
+            Acceleration::Hardware => Engine::Hardware,
+            Acceleration::Off => Engine::Software,
+        };
         Self {
+            engine: Some(first_engine),
+            first_engine,
             store: None,
             session: None,
             newest: None,
@@ -132,11 +168,19 @@ impl Decoder {
     }
 
     pub(crate) fn needs_keyframe(&self) -> bool {
-        self.session.is_none()
+        self.session.is_none() && self.engine.is_some()
     }
 
     pub(crate) fn backend(&self) -> Option<&'static str> {
-        self.session.as_ref().map(|_| "videotoolbox")
+        self.session.as_ref().and_then(|session| session.backend)
+    }
+
+    /// Moves on to the next way of decoding after the current one failed for its own
+    /// reasons rather than the stream's, such as a session that does not open.
+    fn advance(&mut self, err: &DecodeError) {
+        tracing::warn!(%err, engine = ?self.engine, "VideoToolbox failed; trying the next way");
+        self.session = None;
+        self.engine = self.engine.and_then(Engine::next);
     }
 
     pub(crate) fn decode(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
@@ -161,8 +205,10 @@ impl Decoder {
             .as_ref()
             .is_some_and(|store| store.codec() != unit.codec)
         {
+            // A new codec gives every way of decoding another chance.
             self.store = None;
             self.session = None;
+            self.engine = Some(self.first_engine);
         }
         let store = self.store.get_or_insert_with(|| Store::new(unit.codec));
 
@@ -214,15 +260,22 @@ impl Decoder {
             // sets have all arrived.
             // Dependent pictures before it are discarded, and a keyframe missing a set
             // fails, so that the caller asks for another.
-            if !slice.random_access {
+            // Once every way has failed, the stream's pictures are skipped.
+            let Some(engine) = self.engine.filter(|_| slice.random_access) else {
                 return Ok(());
-            }
+            };
             let chain = chain.ok_or(DecodeError::MissingParameterSets)?;
             let format = match replacement {
                 Some(format) => format,
                 None => Format::new(&chain)?,
             };
-            self.session.insert(Session::open(unit.codec, format)?)
+            match Session::open(unit.codec, format, engine) {
+                Ok(session) => self.session.insert(session),
+                Err(err) => {
+                    self.advance(&err);
+                    return Err(err);
+                }
+            }
         };
         if let Some(buffer) = session.decode(&sample)? {
             self.pictures.fetch_add(1, Ordering::Relaxed);
@@ -240,8 +293,9 @@ impl Decoder {
             return Ok(None);
         };
         let tag = Some(picture.tag);
+        let host = HostPicture::new(picture).inspect_err(|err| self.advance(err))?;
         Ok(Some(DecodedFrame {
-            picture: crate::frame::Picture::Host(HostPicture::new(picture)?),
+            picture: crate::frame::Picture::Host(host),
             tag,
         }))
     }
@@ -295,21 +349,25 @@ impl Format {
 struct Session {
     format: Format,
     decompression: CFRetained<VTDecompressionSession>,
+    /// Names how the session decodes, as it says once opened, or `None` when it does not.
+    backend: Option<&'static str>,
 }
 
 impl Session {
-    fn open(codec: Codec, format: Format) -> Result<Self, DecodeError> {
+    /// Opens a session that decodes in hardware where it can, or only in software for
+    /// [`Engine::Software`]; either way it hands out IOSurface-backed NV12 buffers.
+    fn open(codec: Codec, format: Format, engine: Engine) -> Result<Self, DecodeError> {
         // SAFETY: the keys are VideoToolbox's and CoreVideo's constant strings.
         let (hardware_key, formats_key, io_surface_key) = unsafe {
             (
-                kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder,
+                kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
                 kCVPixelBufferPixelFormatTypeKey,
                 kCVPixelBufferIOSurfacePropertiesKey,
             )
         };
-        let yes: &CFType = CFBoolean::new(true);
-        // Without a software fallback, a machine that lacks the hardware gets a clear error.
-        let specification = CFDictionary::<CFString, CFType>::from_slices(&[hardware_key], &[yes]);
+        let hardware: &CFType = CFBoolean::new(engine == Engine::Hardware);
+        let specification =
+            CFDictionary::<CFString, CFType>::from_slices(&[hardware_key], &[hardware]);
         let pixel_format = CFNumber::new_i32(format.pixel_format().cast_signed());
         // An empty IOSurface dictionary asks for IOSurface-backed buffers with default options.
         let io_surface = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
@@ -336,15 +394,17 @@ impl Session {
             )
         };
         if status == kVTCouldNotFindVideoDecoderErr {
-            return Err(DecodeError::NoHardware { codec });
+            return Err(DecodeError::NoDecoder { codec });
         }
         check("VTDecompressionSessionCreate", status)?;
         // SAFETY: a Create function returns its object with a reference the caller owns.
         let decompression = unsafe { created("VTDecompressionSessionCreate", session)? };
-        tracing::info!(?codec, "hardware decoder open");
+        let backend = backend_of(&decompression);
+        tracing::info!(?codec, ?engine, ?backend, "decoder open");
         Ok(Self {
             format,
             decompression,
+            backend,
         })
     }
 
@@ -628,11 +688,8 @@ impl HostPicture {
         self.color_space
     }
 
-    pub(crate) fn nv12(&self) -> Nv12<'_> {
-        Nv12 {
-            luma: self.luma.plane(),
-            chroma: self.chroma.plane(),
-        }
+    pub(crate) fn planes(&self) -> HostPlanes<'_> {
+        HostPlanes::Nv12([self.luma.plane(), self.chroma.plane()])
     }
 }
 
@@ -822,6 +879,33 @@ fn check(step: &'static str, status: i32) -> Result<(), DecodeError> {
     } else {
         Err(DecodeError::Status { step, status })
     }
+}
+
+/// Names how `decompression` decodes for the HUD: in hardware, or in VideoToolbox's software
+/// decoder; `None` when the session does not say.
+fn backend_of(decompression: &VTDecompressionSession) -> Option<&'static str> {
+    let mut value: *mut CFType = ptr::null_mut();
+    // SAFETY: the session and the key are valid, and `value` receives a new reference to a
+    // CF object on success.
+    let status = unsafe {
+        VTSessionCopyProperty(
+            decompression,
+            kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+            None,
+            (&raw mut value).cast(),
+        )
+    };
+    if status != NO_ERROR {
+        return None;
+    }
+    // SAFETY: a Copy function returns its object with a reference the caller owns.
+    let value = unsafe { created("VTSessionCopyProperty", value) }.ok()?;
+    let hardware = value.downcast_ref::<CFBoolean>()?.as_bool();
+    Some(if hardware {
+        "videotoolbox"
+    } else {
+        "videotoolbox (software)"
+    })
 }
 
 /// Takes over the reference to an object that a CoreFoundation-style Create function

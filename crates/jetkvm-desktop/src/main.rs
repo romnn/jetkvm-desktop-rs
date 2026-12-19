@@ -20,6 +20,7 @@ use clap::Parser as _;
 use color_eyre::eyre;
 use jetkvm_client::session::{Session, SessionEvent};
 use jetkvm_client::system_state::{Broker, Feed, Login};
+use jetkvm_video::Acceleration;
 use tokio::sync::watch;
 use winit::event_loop::EventLoop;
 
@@ -50,6 +51,11 @@ struct Options {
     /// login in `JETKVM_MQTT_USERNAME` and `JETKVM_MQTT_PASSWORD`, in cleartext.
     #[arg(long, env = "JETKVM_MQTT_BROKER")]
     mqtt_broker: Option<String>,
+    /// Decodes video only in software, without opening the GPU's video decoder: the way
+    /// around a hardware decoder or driver that fails.
+    /// Applies on Linux and macOS.
+    #[arg(long)]
+    software_decoding: bool,
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -104,7 +110,13 @@ fn main() -> eyre::Result<()> {
         address,
         hud,
         mqtt_broker,
+        software_decoding,
     } = Options::parse();
+    let acceleration = if software_decoding {
+        Acceleration::Off
+    } else {
+        Acceleration::Hardware
+    };
     let hud = hud.then(|| hud_config(mqtt_broker)).transpose()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -113,7 +125,7 @@ fn main() -> eyre::Result<()> {
         .build()?;
     let result = match (command, address) {
         (Some(Command::Machine(options)), _) => machine::command::run(&options, &runtime),
-        (None, Some(address)) => show(address, hud, &runtime),
+        (None, Some(address)) => show(address, hud, acceleration, &runtime),
         (None, None) => Err(eyre::eyre!(
             "pass the device's address, or set JETKVM_ADDRESS"
         )),
@@ -171,10 +183,11 @@ fn environment(name: &str) -> eyre::Result<Option<String>> {
 }
 
 /// Shows the device's screen in a window until it is closed, with the HUD when `hud` is
-/// set.
+/// set, decoding in hardware as far as `acceleration` allows.
 fn show(
     address: String,
     hud: Option<HudConfig>,
+    acceleration: Acceleration,
     runtime: &tokio::runtime::Runtime,
 ) -> eyre::Result<()> {
     let mut event_loop = EventLoop::<UserEvent>::with_user_event();
@@ -185,6 +198,7 @@ fn show(
         event_loop.create_proxy(),
         address,
         hud,
+        acceleration,
     );
     event_loop.run_app(&mut app)?;
     // Closing releases every key and button the target holds, which stopping the runtime

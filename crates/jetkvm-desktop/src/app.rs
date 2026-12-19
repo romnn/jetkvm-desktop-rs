@@ -14,7 +14,7 @@ use jetkvm_client::power::{Offer, Reading};
 use jetkvm_client::session::{Session, SessionEvent};
 use jetkvm_client::state::VideoState;
 use jetkvm_client::system_state::Broker;
-use jetkvm_video::{GraphicsDevice, VideoContext, VideoRenderer, Viewport};
+use jetkvm_video::{Acceleration, GraphicsDevice, VideoContext, VideoRenderer, Viewport};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
 use winit::event::{
@@ -71,6 +71,8 @@ pub struct App {
     /// The broker the connection follows the device's state on, with `--hud`, until the
     /// window opens and hands it to the connection.
     hud_broker: Option<Broker>,
+    /// Whether video may be decoded in hardware, which decides the graphics device too.
+    acceleration: Acceleration,
 }
 
 /// What exists only while the window does.
@@ -184,6 +186,7 @@ impl App {
         proxy: EventLoopProxy<UserEvent>,
         address: String,
         hud: Option<HudConfig>,
+        acceleration: Acceleration,
     ) -> Self {
         Self {
             machine: Machine::new(address.clone(), &proxy),
@@ -208,6 +211,7 @@ impl App {
             occluded: false,
             hud: hud.as_ref().map(|config| Hud::new(config.login_ignored)),
             hud_broker: hud.map(|config| config.broker),
+            acceleration,
         }
     }
 
@@ -559,9 +563,12 @@ impl Drop for App {
 }
 
 impl View {
+    /// Opens the window and its graphics device, shared with the hardware decoder only when
+    /// `acceleration` allows hardware.
     fn create(
         event_loop: &ActiveEventLoop,
         runtime: &tokio::runtime::Handle,
+        acceleration: Acceleration,
     ) -> color_eyre::eyre::Result<(Self, VideoContext)> {
         let window =
             Arc::new(event_loop.create_window(Window::default_attributes().with_title("JetKVM"))?);
@@ -577,7 +584,7 @@ impl View {
             device,
             queue,
             video: video_context,
-        } = runtime.block_on(jetkvm_video::request_device(&adapter))?;
+        } = runtime.block_on(jetkvm_video::request_device(&adapter, acceleration))?;
         let capabilities = surface.get_capabilities(&adapter);
         // Decoded video is gamma-encoded already, so the surface must not encode it again.
         let format = capabilities
@@ -1082,7 +1089,7 @@ impl ApplicationHandler<UserEvent> for App {
         if self.view.is_some() {
             return;
         }
-        match View::create(event_loop, &self.runtime) {
+        match View::create(event_loop, &self.runtime, self.acceleration) {
             Ok((view, video_context)) => {
                 view.window.request_redraw();
                 self.view = Some(view);

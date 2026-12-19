@@ -23,8 +23,6 @@ pub struct Intake {
     pub last_read: Instant,
     /// How many packets carried it, retransmissions included.
     pub packets: u32,
-    /// When str0m handed the access unit over.
-    pub handed_over: Instant,
     /// Whether str0m found no packets missing before it.
     pub contiguous: bool,
 }

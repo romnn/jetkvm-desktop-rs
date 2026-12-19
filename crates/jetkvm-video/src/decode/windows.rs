@@ -48,7 +48,7 @@ use windows::core::{GUID, Interface};
 
 use crate::decode::stream::Feed;
 use crate::frame::{
-    AccessUnit, Codec, ColorMatrix, ColorSpace, DecodedFrame, FrameSize, Nv12, Plane,
+    AccessUnit, Codec, ColorMatrix, ColorSpace, DecodedFrame, FrameSize, HostPlanes, Plane,
 };
 
 pub(crate) use crate::decode::host_only::GpuPicture;
@@ -425,7 +425,7 @@ impl Session {
         });
         // SAFETY: the staging texture was mapped above.
         unsafe { self.direct3d.context.Unmap(&staging, 0) };
-        let HostPlanes { luma, chroma } = planes.ok_or(layout_error)?;
+        let CopiedPlanes { luma, chroma } = planes.ok_or(layout_error)?;
         Ok(HostPicture {
             luma,
             chroma,
@@ -868,7 +868,7 @@ impl Visible {
 
     /// Copies the visible luma and chroma rows out of a mapped NV12 texture whose luma is
     /// `texture_height` rows tall, or returns `None` when a row lies outside it.
-    fn copy_planes(self, mapped: &MappedTexture, texture_height: u32) -> Option<HostPlanes> {
+    fn copy_planes(self, mapped: &MappedTexture, texture_height: u32) -> Option<CopiedPlanes> {
         let luma = copy_rows(
             mapped,
             RowRange {
@@ -889,7 +889,7 @@ impl Visible {
                 length: self.width.div_ceil(2) as usize * 2,
             },
         )?;
-        Some(HostPlanes { luma, chroma })
+        Some(CopiedPlanes { luma, chroma })
     }
 }
 
@@ -951,7 +951,7 @@ impl MappedTexture {
 }
 
 /// The visible NV12 planes of a picture, each row exactly as long as its visible part.
-struct HostPlanes {
+struct CopiedPlanes {
     luma: Vec<u8>,
     chroma: Vec<u8>,
 }
@@ -1013,19 +1013,19 @@ impl HostPicture {
         self.color_space
     }
 
-    pub(crate) fn nv12(&self) -> Nv12<'_> {
+    pub(crate) fn planes(&self) -> HostPlanes<'_> {
         let FrameSize { width, height } = self.size;
-        Nv12 {
-            luma: Plane {
+        HostPlanes::Nv12([
+            Plane {
                 bytes: &self.luma,
                 bytes_per_row: width,
                 rows: height,
             },
-            chroma: Plane {
+            Plane {
                 bytes: &self.chroma,
                 bytes_per_row: width.div_ceil(2) * 2,
                 rows: height.div_ceil(2),
             },
-        }
+        ])
     }
 }
