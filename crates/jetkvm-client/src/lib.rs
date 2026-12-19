@@ -9,6 +9,7 @@
 pub mod auth;
 pub mod guest;
 pub mod hid;
+pub mod power;
 pub mod rpc;
 pub mod session;
 pub mod signaling;

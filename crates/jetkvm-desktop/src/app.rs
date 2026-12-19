@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use jetkvm_client::hid::{AbsoluteCoordinate, ClientMessage, Modifiers, MouseButtons};
+use jetkvm_client::power::Reading;
 use jetkvm_client::session::{Session, SessionEvent};
 use jetkvm_client::state::VideoState;
 use jetkvm_video::{GraphicsDevice, VideoContext, VideoRenderer, Viewport};
@@ -26,6 +27,7 @@ use crate::connection::{Answer, Status};
 use crate::guest::{ClipboardSync, Transfer};
 use crate::input::ScrollAccumulator;
 use crate::keymap;
+use crate::machine::Machine;
 use crate::pipeline::{Fate, FrameSlot, ReadyFrame};
 use crate::terminal::TerminalPanel;
 
@@ -57,6 +59,7 @@ pub struct App {
     next_transfer: u64,
     transfer_turns: Arc<tokio::sync::Semaphore>,
     terminal: Option<TerminalPanel>,
+    machine: Machine,
     occluded: bool,
 }
 
@@ -145,6 +148,7 @@ impl App {
         slot: Arc<FrameSlot<ReadyFrame>>,
     ) -> Self {
         Self {
+            machine: Machine::new(address.clone(), &proxy),
             runtime,
             proxy,
             address,
@@ -414,6 +418,7 @@ impl App {
                 stats: &self.stats,
                 replaced: self.slot.replaced(),
                 terminal_open: self.terminal.is_some(),
+                machine: &self.machine,
             },
         );
         if let Status::PasswordRequired { reason, password } = &self.status
@@ -435,6 +440,12 @@ impl App {
         }
         if files_panel(context, &self.transfers) {
             self.transfers.retain(|transfer| transfer.outcome.is_none());
+        }
+        if let Some(offer) = self.machine.show_confirmation(context)
+            && let Some(session) = &self.session
+        {
+            self.machine
+                .send(offer, session, &self.runtime, &self.proxy);
         }
         action
     }
@@ -738,6 +749,7 @@ struct StatusView<'a> {
     stats: &'a Stats,
     replaced: u64,
     terminal_open: bool,
+    machine: &'a Machine,
 }
 
 /// What the user asked for in the status panel or the password prompt.
@@ -848,6 +860,10 @@ fn status_panel(context: &egui::Context, view: &StatusView<'_>) -> Option<PanelA
             if terminal.clicked() {
                 action = Some(PanelAction::OpenTerminal);
             }
+
+            // Machine
+            ui.separator();
+            view.machine.show_status(ui);
         });
     action
 }
@@ -931,6 +947,9 @@ fn redraw_after(event_loop: &ActiveEventLoop, delay: Duration) {
 
 impl ApplicationHandler<UserEvent> for App {
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
+        if matches!(cause, StartCause::Init) {
+            self.machine.install_menu();
+        }
         // The only timer is the one `redraw_after` sets.
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
             event_loop.set_control_flow(ControlFlow::Wait);
@@ -979,7 +998,15 @@ impl ApplicationHandler<UserEvent> for App {
                         Err(err) => tracing::warn!(%err, "unexpected video state"),
                     }
                 }
+                SessionEvent::Rpc { method, params } => {
+                    match Reading::from_event(&method, params) {
+                        Some(Ok(reading)) => self.machine.set_reading(reading),
+                        Some(Err(err)) => tracing::warn!(%err, %method, "unexpected power reading"),
+                        None => {}
+                    }
+                }
                 SessionEvent::Closed(_) => {
+                    self.machine.session_ended();
                     self.session = None;
                     self.input_ready = false;
                     self.pointer.buttons = MouseButtons::default();
@@ -1003,6 +1030,14 @@ impl ApplicationHandler<UserEvent> for App {
                     terminal.on_event(event);
                 }
             }
+            UserEvent::Power(power) => self.machine.set_power(power),
+            UserEvent::Menu(pick) => {
+                // Nothing the user holds may stay held on the target behind the confirmation.
+                if self.machine.on_menu(pick) {
+                    self.release_all();
+                }
+            }
+            UserEvent::PowerSent(outcome) => self.machine.on_sent(outcome),
         }
         if let Some(view) = &self.view {
             view.window.request_redraw();
@@ -1015,7 +1050,9 @@ impl ApplicationHandler<UserEvent> for App {
         };
         // Keys reach egui only while one of its panels has focus; egui would otherwise take
         // Tab to move focus into a panel and keep every key after it from the target.
-        let panel_has_keyboard = view.egui.egui_wants_keyboard_input();
+        // A power confirmation takes all input, whatever has the focus.
+        let confirming = self.machine.confirming();
+        let panel_has_keyboard = view.egui.egui_wants_keyboard_input() || confirming;
         let to_egui = panel_has_keyboard || !matches!(event, WindowEvent::KeyboardInput { .. });
         if to_egui
             && view
@@ -1025,7 +1062,7 @@ impl ApplicationHandler<UserEvent> for App {
         {
             view.window.request_redraw();
         }
-        let over_panel = view.egui.egui_wants_pointer_input();
+        let over_panel = view.egui.egui_wants_pointer_input() || confirming;
         let scale_factor = view.window.scale_factor();
         match event {
             // The session closes as the app exits, releasing what the target holds.
