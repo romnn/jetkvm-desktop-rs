@@ -94,5 +94,6 @@ windows = { version = "0.62.2", features = [
 
 [dev-dependencies]
 googletest = "0.14.4"
+offscreen = { path = "../offscreen" }
 tokio = { version = "1.54.1", features = ["rt"] }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

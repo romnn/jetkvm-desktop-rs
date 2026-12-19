@@ -554,7 +554,6 @@ impl App {
                     decoded: self.output.decoded.load(Ordering::Relaxed),
                     timing: self.stats.timing,
                     source: &self.video_state,
-                    scaling: self.scaling,
                 };
                 hud.sample(statistics, &local);
             }
@@ -562,7 +561,7 @@ impl App {
                 || context.content_rect(),
                 |viewport| crate::hud::video_rect(viewport, context.pixels_per_point()),
             );
-            hud.paint(context, video);
+            hud.paint(context, video, self.scaling);
         }
         action
     }

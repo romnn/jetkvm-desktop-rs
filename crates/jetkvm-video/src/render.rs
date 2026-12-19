@@ -622,11 +622,13 @@ fn conversion_for(color_space: ColorSpace) -> Conversion {
             blue_from_cb: 1.772,
         },
     };
-    // Cosited chroma sits half a luma sample, a quarter of a chroma sample, before centred
-    // chroma, which in chroma coordinates moves every luma position a quarter sample on.
+    // Chroma on the first luma sample sits half a luma sample, a quarter of a chroma
+    // sample, before chroma midway between the two, which in chroma coordinates moves every
+    // luma position a quarter sample on; chroma on the second sits as far after.
     let offset = |siting| match siting {
-        Siting::Cosited => 0.25,
-        Siting::Centered => 0.0,
+        Siting::First => 0.25,
+        Siting::Midway => 0.0,
+        Siting::Second => -0.25,
     };
     Conversion {
         chroma_offset: [
@@ -660,6 +662,7 @@ fn conversion_for(color_space: ColorSpace) -> Conversion {
 mod tests {
     use super::*;
     use googletest::prelude::*;
+    use offscreen::{Gpu, Target};
 
     fn apply(conversion: &Conversion, sample: [f32; 3]) -> [f32; 3] {
         let [luma, blue, red] = sample;
@@ -704,7 +707,8 @@ mod tests {
         Ok(())
     }
 
-    /// Cosited chroma moves the chroma position a quarter sample on, centred chroma none.
+    /// Chroma on the first luma sample moves the chroma position a quarter sample on, chroma
+    /// midway none, and chroma on the second a quarter sample back.
     #[test]
     fn chroma_siting_sets_the_offset() {
         let offset = |horizontal, vertical| {
@@ -719,25 +723,17 @@ mod tests {
             .chroma_offset
         };
         assert_that!(
-            offset(Siting::Cosited, Siting::Centered),
+            offset(Siting::First, Siting::Midway),
             eq([0.25, 0.0, 0.0, 0.0])
         );
         assert_that!(
-            offset(Siting::Centered, Siting::Cosited),
+            offset(Siting::Midway, Siting::First),
             eq([0.0, 0.25, 0.0, 0.0])
         );
-    }
-
-    /// A GPU device to draw on, or `None` where no adapter is.
-    fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let runtime = tokio::runtime::Builder::new_current_thread().build().ok()?;
-        let instance = wgpu::Instance::default();
-        let adapter = runtime
-            .block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-            .ok()?;
-        runtime
-            .block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-            .ok()
+        assert_that!(
+            offset(Siting::First, Siting::Second),
+            eq([0.25, -0.25, 0.0, 0.0])
+        );
     }
 
     /// A picture of `size` built from its luma and chroma samples, one byte each, in rows,
@@ -797,105 +793,66 @@ mod tests {
         }
     }
 
-    /// Draws `picture` as `layout` with `color_space` into a target of `width` by `height`
-    /// pixels with `scaling`, and returns the target's RGBA pixels in rows.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "a test helper that names every input"
-    )]
-    fn draw(
-        gpu: &(wgpu::Device, wgpu::Queue),
+    /// Shows `picture` as `layout` with `color_space` in `renderer`.
+    fn show(
+        gpu: &Gpu,
+        renderer: &mut VideoRenderer,
         picture: &TestPicture,
         layout: Layout,
         color_space: ColorSpace,
-        width: u32,
-        height: u32,
-        scaling: Scaling,
-        renderer: &mut VideoRenderer,
-    ) -> Vec<[u8; 4]> {
-        let (device, queue) = gpu;
-        renderer.install_host(device, queue, picture.size, &picture.planes(layout));
-        renderer.set_color_space(queue, color_space);
-        let target = device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let padded = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: u64::from(padded * height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        {
-            let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations::default(),
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            #[expect(clippy::cast_precision_loss, reason = "small test targets")]
-            let viewport = Viewport {
-                x: 0.0,
-                y: 0.0,
-                width: width as f32,
-                height: height as f32,
-            };
-            renderer.draw(&mut pass, viewport, scaling);
-        }
-        encoder.copy_texture_to_buffer(
-            target.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded),
-                    rows_per_image: Some(height),
-                },
-            },
-            target.size(),
+    ) {
+        renderer.install_host(
+            &gpu.device,
+            &gpu.queue,
+            picture.size,
+            &picture.planes(layout),
         );
-        queue.submit([encoder.finish()]);
-        readback.map_async(wgpu::MapMode::Read, .., |_| {});
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .expect("the GPU finishes");
-        let bytes = readback
-            .get_mapped_range(..)
-            .expect("the readback maps")
-            .to_vec();
-        bytes
-            .chunks(padded as usize)
-            .flat_map(|row| row.as_chunks::<4>().0.iter().take(width as usize).copied())
-            .collect()
+        renderer.set_color_space(&gpu.queue, color_space);
     }
 
-    /// A flat field keeps its level through every algorithm, layout, range and size, at
-    /// every phase and border, so the weights of every tap set sum to one.
+    /// Draws the picture `renderer` shows into `viewport` of a target of `width` by
+    /// `height` pixels with `scaling`, and returns the target's RGBA pixels in rows.
+    fn draw_into(
+        gpu: &Gpu,
+        renderer: &VideoRenderer,
+        [width, height]: [u32; 2],
+        viewport: Viewport,
+        scaling: Scaling,
+    ) -> Vec<[u8; 4]> {
+        let target = Target::new(gpu, width, height, wgpu::TextureFormat::Rgba8Unorm);
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        renderer.draw(&mut target.pass(&mut encoder, None), viewport, scaling);
+        target.pixels(gpu, encoder).expect("the target reads back")
+    }
+
+    /// Draws the picture `renderer` shows over all of a target of `size` with `scaling`.
+    fn draw(gpu: &Gpu, renderer: &VideoRenderer, size: [u32; 2], scaling: Scaling) -> Vec<[u8; 4]> {
+        let [width, height] = size;
+        #[expect(clippy::cast_precision_loss, reason = "small test targets")]
+        let viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: width as f32,
+            height: height as f32,
+        };
+        draw_into(gpu, renderer, size, viewport, scaling)
+    }
+
+    /// Opens a device on the test adapter.
+    fn gpu() -> Gpu {
+        Gpu::new(wgpu::Features::empty()).expect("a GPU adapter")
+    }
+
+    /// A field of a level just above black or just below white keeps its level through
+    /// every algorithm, layout, range and size, at every phase and border, so the weights of
+    /// every tap set sum to one and no level clips.
     #[test]
     #[ignore = "draws on a GPU adapter"]
     fn flat_fields_keep_their_level() {
-        let gpu = gpu().expect("a GPU adapter");
-        let mut renderer = VideoRenderer::new(&gpu.0, wgpu::TextureFormat::Rgba8Unorm);
+        let gpu = gpu();
+        let mut renderer = VideoRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
         // An odd size, whose chroma planes round up.
         let size = FrameSize {
             width: 37,
@@ -907,29 +864,21 @@ mod tests {
                 full_range,
                 chroma_siting: ChromaSiting::default(),
             };
-            let (black, white) = if full_range { (0, 255) } else { (16, 235) };
-            for (level, expected) in [(black, 0), (white, 255)] {
+            // One step in from black and white, which RGB shows as about 1 and 254.
+            let (dark, light) = if full_range { (1, 254) } else { (17, 234) };
+            for (level, expected) in [(dark, 1.0), (light, 254.0)] {
                 let picture = TestPicture::new(size, |_, _| level, |_, _| [128, 128]);
                 for layout in [Layout::Nv12, Layout::Planar] {
+                    show(&gpu, &mut renderer, &picture, layout, color_space);
                     for &scaling in Scaling::all() {
-                        for (width, height) in [(5, 3), (13, 9), (37, 23), (101, 67)] {
-                            let pixels = draw(
-                                &gpu,
-                                &picture,
-                                layout,
-                                color_space,
-                                width,
-                                height,
-                                scaling,
-                                &mut renderer,
-                            );
-                            for pixel in pixels {
+                        for target in [[5, 3], [13, 9], [101, 67]] {
+                            for pixel in draw(&gpu, &renderer, target, scaling) {
                                 for channel in &pixel[..3] {
                                     assert_that!(
                                         f64::from(*channel),
-                                        near(f64::from(expected), 1.0),
+                                        near(expected, 1.0),
                                         "{scaling} {layout:?} full range {full_range} at \
-                                         {width}x{height}"
+                                         {target:?}"
                                     );
                                 }
                             }
@@ -940,79 +889,337 @@ mod tests {
         }
     }
 
-    /// A chroma edge lands where the chroma siting puts it, for every algorithm and both
-    /// layouts: drawn one to one, the colours either side of it mirror each other around
-    /// the edge's midpoint, which with left siting lies on a pixel horizontally and between
-    /// two rows vertically.
+    /// The weight `scaling` gives a texel `distance` texels from the output pixel's centre,
+    /// for a pixel that covers `footprint` texels: the shader's kernel, in double precision.
+    fn reference_weight(scaling: Scaling, distance: f64, footprint: f64) -> f64 {
+        let sinc = |x: f64| {
+            if x == 0.0 {
+                1.0
+            } else {
+                (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x)
+            }
+        };
+        // Bicubic and Lanczos widen by the footprint when it is more than one texel, until
+        // they reach 16 texels either side.
+        let widest = if scaling == Scaling::Lanczos {
+            16.0 / 3.0
+        } else {
+            8.0
+        };
+        let x = (distance / footprint.clamp(1.0, widest)).abs();
+        match scaling {
+            // One bilinear sample, which never widens.
+            Scaling::Bilinear => (1.0 - distance.abs()).max(0.0),
+            // Area weighs the overlap of the texel, from `distance - 0.5` to `distance + 0.5`,
+            // with the pixel.
+            Scaling::Area => ((distance + 0.5).min(0.5 * footprint)
+                - (distance - 0.5).max(-0.5 * footprint))
+            .max(0.0),
+            Scaling::Bicubic if x < 1.0 => (1.5 * x - 2.5) * x * x + 1.0,
+            Scaling::Bicubic if x < 2.0 => ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0,
+            Scaling::Lanczos if x < 3.0 => sinc(x) * sinc(x / 3.0),
+            Scaling::Bicubic | Scaling::Lanczos => 0.0,
+        }
+    }
+
+    /// Returns `values`, a line of texels, filtered with `scaling` into `pixels` output
+    /// pixels, with the line's ends repeated beyond it as the sampler repeats them.
+    fn reference_line(values: &[f64], pixels: usize, scaling: Scaling) -> Vec<f64> {
+        #[expect(clippy::cast_precision_loss, reason = "short test lines")]
+        let footprint = values.len() as f64 / pixels as f64;
+        let last = values.len() - 1;
+        let end = i64::try_from(values.len()).expect("a short line");
+        (0..pixels)
+            .map(|pixel| {
+                #[expect(clippy::cast_precision_loss, reason = "short test lines")]
+                let centre = (pixel as f64 + 0.5) * footprint;
+                // Every texel the widest kernel reaches, the repeated ones included.
+                let (sum, total) = (-16..=end + 16)
+                    .map(|texel| {
+                        #[expect(clippy::cast_precision_loss, reason = "short test lines")]
+                        let distance = texel as f64 + 0.5 - centre;
+                        let value = values[usize::try_from(texel).unwrap_or(0).min(last)];
+                        (value, reference_weight(scaling, distance, footprint))
+                    })
+                    .fold((0.0, 0.0), |(sum, total), (value, weight)| {
+                        (sum + value * weight, total + weight)
+                    });
+                sum / total
+            })
+            .collect()
+    }
+
+    /// A sharp luma edge, whose filtered values swing negative weights across it, matches a
+    /// CPU reference of each algorithm's kernel at every pixel phase, shrunk as 3840 to 2560
+    /// pixels do and further, down to one pixel, and enlarged, along each axis: folding two
+    /// texels into one bilinear tap keeps the kernel exact, and area weighs every texel a
+    /// pixel covers.
+    #[test]
+    #[ignore = "draws on a GPU adapter"]
+    fn edges_match_the_kernels() {
+        let gpu = gpu();
+        let mut renderer = VideoRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+        let color_space = ColorSpace {
+            matrix: ColorMatrix::Bt709,
+            full_range: true,
+            chroma_siting: ChromaSiting::default(),
+        };
+        let length = 48;
+        let line: Vec<u8> = (0..length)
+            .map(|texel| if texel < 20 { 224 } else { 32 })
+            .collect();
+        let values: Vec<f64> = line.iter().copied().map(f64::from).collect();
+        for &scaling in Scaling::all() {
+            for pixels in [32, 19, 1, 72] {
+                let expected = reference_line(&values, pixels, scaling);
+                for across in [true, false] {
+                    let (size, target) = if across {
+                        (
+                            FrameSize {
+                                width: 48,
+                                height: 4,
+                            },
+                            [pixels, 4],
+                        )
+                    } else {
+                        (
+                            FrameSize {
+                                width: 4,
+                                height: 48,
+                            },
+                            [4, pixels],
+                        )
+                    };
+                    let picture = TestPicture::new(
+                        size,
+                        |x, y| line[if across { x } else { y } as usize],
+                        |_, _| [128, 128],
+                    );
+                    show(&gpu, &mut renderer, &picture, Layout::Planar, color_space);
+                    #[expect(clippy::cast_possible_truncation, reason = "short test lines")]
+                    let drawn = draw(&gpu, &renderer, target.map(|side| side as u32), scaling);
+                    for (pixel, expected) in expected.iter().enumerate() {
+                        let [red, ..] = if across {
+                            drawn[pixel]
+                        } else {
+                            drawn[pixel * 4]
+                        };
+                        assert_that!(
+                            f64::from(red),
+                            near(*expected, 1.5),
+                            "{scaling} at {pixels} pixels {}, pixel {pixel}",
+                            if across { "across" } else { "down" }
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns `values`, a line of texels, filtered by area into `pixels` output pixels that
+    /// each cover more texels than area's taps can weigh exactly: the taps spread evenly over
+    /// each pixel's footprint, each a bilinear sample at the middle of its equal share.
+    fn reference_spread(values: &[f64], pixels: usize) -> Vec<f64> {
+        let last = values.len() - 1;
+        let texel = |index: f64| {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "indices within a short test line"
+            )]
+            let index = index.max(0.0) as usize;
+            values[index.min(last)]
+        };
+        #[expect(clippy::cast_precision_loss, reason = "short test lines")]
+        let footprint = values.len() as f64 / pixels as f64;
+        let share = footprint / 64.0;
+        (0..pixels)
+            .map(|pixel| {
+                #[expect(clippy::cast_precision_loss, reason = "short test lines")]
+                let start = pixel as f64 * footprint;
+                let sum: f64 = (0..64)
+                    .map(|tap| {
+                        let position = start + (f64::from(tap) + 0.5) * share - 0.5;
+                        let fraction = position - position.floor();
+                        texel(position.floor()) * (1.0 - fraction)
+                            + texel(position.floor() + 1.0) * fraction
+                    })
+                    .sum();
+                sum / 64.0
+            })
+            .collect()
+    }
+
+    /// Area keeps its taps within its budget past 128 texels per pixel, and spreads them over
+    /// the whole footprint, so an edge anywhere in it still counts as a CPU reference of the
+    /// spread taps has it.
+    #[test]
+    #[ignore = "draws on a GPU adapter"]
+    fn area_spreads_its_taps_past_the_budget() {
+        let gpu = gpu();
+        let mut renderer = VideoRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+        let color_space = ColorSpace {
+            matrix: ColorMatrix::Bt709,
+            full_range: true,
+            chroma_siting: ChromaSiting::default(),
+        };
+        let length = 301;
+        let line: Vec<u8> = (0..length)
+            .map(|texel| if texel < 97 { 224 } else { 32 })
+            .collect();
+        let values: Vec<f64> = line.iter().copied().map(f64::from).collect();
+        let size = FrameSize {
+            width: length,
+            height: 4,
+        };
+        let picture = TestPicture::new(size, |x, _| line[x as usize], |_, _| [128, 128]);
+        show(&gpu, &mut renderer, &picture, Layout::Planar, color_space);
+        for pixels in [1, 2] {
+            let expected = reference_spread(&values, pixels);
+            #[expect(clippy::cast_possible_truncation, reason = "two pixels")]
+            let drawn = draw(&gpu, &renderer, [pixels as u32, 4], Scaling::Area);
+            for (pixel, expected) in expected.iter().enumerate() {
+                let [red, ..] = drawn[pixel];
+                assert_that!(
+                    f64::from(red),
+                    near(*expected, 1.5),
+                    "{pixels} pixels, pixel {pixel}"
+                );
+            }
+        }
+    }
+
+    /// A chroma edge lands where the chroma siting puts it, for every algorithm, both
+    /// layouts and every siting, in a picture of an odd size: drawn one to one, the colours
+    /// either side of it mirror each other around the edge's midpoint, which lies on a pixel
+    /// when the chroma sits on a luma sample and between two pixels when it sits midway.
     #[test]
     #[ignore = "draws on a GPU adapter"]
     fn chroma_edges_follow_the_siting() {
-        let gpu = gpu().expect("a GPU adapter");
-        let mut renderer = VideoRenderer::new(&gpu.0, wgpu::TextureFormat::Rgba8Unorm);
+        let gpu = gpu();
+        let mut renderer = VideoRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
         let size = FrameSize {
-            width: 16,
-            height: 16,
+            width: 17,
+            height: 15,
         };
         let (low, high) = (96, 160);
-        let blue = |pixels: &[[u8; 4]], x: usize, y: usize| f64::from(pixels[y * 16 + x][2]);
-        for (horizontal, sited) in [(Siting::Cosited, true), (Siting::Centered, false)] {
+        let blue = |pixels: &[[u8; 4]], x: usize, y: usize| f64::from(pixels[y * 17 + x][2]);
+        // The step between chroma samples 3 and 4 lies at chroma position 4, which luma
+        // position 7.5 reaches with chroma on the first luma sample, 8 midway and 8.5 on the
+        // second: the pixels whose colours mirror each other at each distance from it.
+        let mirrored = |siting, distance: usize| match siting {
+            Siting::First => [7 - distance, 7 + distance],
+            Siting::Midway => [7 - distance, 8 + distance],
+            Siting::Second => [8 - distance, 8 + distance],
+        };
+        let columns = TestPicture::new(
+            size,
+            |_, _| 128,
+            |x, _| [if x < 4 { low } else { high }, 128],
+        );
+        let rows = TestPicture::new(
+            size,
+            |_, _| 128,
+            |_, y| [if y < 4 { low } else { high }, 128],
+        );
+        let flat = TestPicture::new(size, |_, _| 128, |_, _| [128, 128]);
+        for [horizontal, vertical] in [
+            [Siting::First, Siting::Midway],
+            [Siting::Midway, Siting::First],
+            [Siting::First, Siting::Second],
+        ] {
             let color_space = ColorSpace {
                 matrix: ColorMatrix::Bt709,
                 full_range: false,
                 chroma_siting: ChromaSiting {
                     horizontal,
-                    vertical: Siting::Centered,
+                    vertical,
                 },
             };
-            let columns = TestPicture::new(
-                size,
-                |_, _| 128,
-                |x, _| [if x < 4 { low } else { high }, 128],
-            );
-            let rows = TestPicture::new(
-                size,
-                |_, _| 128,
-                |_, y| [if y < 4 { low } else { high }, 128],
-            );
-            let flat = TestPicture::new(size, |_, _| 128, |_, _| [128, 128]);
             for layout in [Layout::Nv12, Layout::Planar] {
                 for &scaling in Scaling::all() {
                     let mut drawn = |picture| {
-                        draw(
-                            &gpu,
-                            picture,
-                            layout,
-                            color_space,
-                            16,
-                            16,
-                            scaling,
-                            &mut renderer,
-                        )
+                        show(&gpu, &mut renderer, picture, layout, color_space);
+                        draw(&gpu, &renderer, [17, 15], scaling)
                     };
                     let middle = blue(&drawn(&flat), 8, 8);
                     let across = drawn(&columns);
                     let down = drawn(&rows);
-                    let context = format!("{scaling} {layout:?} {horizontal:?}");
-                    // Left siting puts the midpoint between chroma columns 3 and 4 on luma
-                    // column 7; centred siting between luma columns 7 and 8.
+                    let context = format!("{scaling} {layout:?} {horizontal:?} {vertical:?}");
                     for distance in 0..3 {
-                        let (left, right) = if sited {
-                            (7 - distance, 7 + distance)
-                        } else {
-                            (7 - distance, 8 + distance)
-                        };
+                        let [left, right] = mirrored(horizontal, distance);
                         assert_that!(
-                            blue(&across, left, 8) + blue(&across, right, 8),
+                            blue(&across, left, 7) + blue(&across, right, 7),
                             near(2.0 * middle, 2.0),
                             "{context}: columns {left} and {right}"
                         );
+                        let [top, bottom] = mirrored(vertical, distance);
                         assert_that!(
-                            blue(&down, 8, 7 - distance) + blue(&down, 8, 8 + distance),
+                            blue(&down, 8, top) + blue(&down, 8, bottom),
                             near(2.0 * middle, 2.0),
-                            "{context}: rows {} and {}",
-                            7 - distance,
-                            8 + distance
+                            "{context}: rows {top} and {bottom}"
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A picture letterboxed one to one into a viewport at an odd origin keeps every pixel,
+    /// a checkerboard of near-black and near-white, with every algorithm, and leaves the
+    /// bars around it as they were cleared.
+    #[test]
+    #[ignore = "draws on a GPU adapter"]
+    fn letterboxed_pictures_keep_their_pixels() {
+        let gpu = gpu();
+        let mut renderer = VideoRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+        let size = FrameSize {
+            width: 33,
+            height: 19,
+        };
+        let light = |x: usize, y: usize| (x + y).is_multiple_of(2);
+        let picture = TestPicture::new(
+            size,
+            |x, y| {
+                if light(x as usize, y as usize) {
+                    234
+                } else {
+                    17
+                }
+            },
+            |_, _| [128, 128],
+        );
+        let color_space = ColorSpace {
+            matrix: ColorMatrix::Bt709,
+            full_range: false,
+            chroma_siting: ChromaSiting::default(),
+        };
+        let viewport = Viewport {
+            x: 3.0,
+            y: 5.0,
+            width: 33.0,
+            height: 19.0,
+        };
+        for layout in [Layout::Nv12, Layout::Planar] {
+            show(&gpu, &mut renderer, &picture, layout, color_space);
+            for &scaling in Scaling::all() {
+                let pixels = draw_into(&gpu, &renderer, [40, 30], viewport, scaling);
+                for (y, row) in pixels.chunks(40).enumerate() {
+                    for (x, pixel) in row.iter().enumerate() {
+                        let expected = if !(3..36).contains(&x) || !(5..24).contains(&y) {
+                            [0.0; 4]
+                        } else if light(x - 3, y - 5) {
+                            [254.0, 254.0, 254.0, 255.0]
+                        } else {
+                            [1.0, 1.0, 1.0, 255.0]
+                        };
+                        for (channel, expected) in pixel.iter().zip(expected) {
+                            assert_that!(
+                                f64::from(*channel),
+                                near(expected, 1.0),
+                                "{scaling} {layout:?} at {x}, {y}"
+                            );
+                        }
                     }
                 }
             }

@@ -106,13 +106,13 @@ jetkvm-desktop 192.168.1.50
   | Algorithm | Shrinking a 4K picture into a small window | GPU time at 1920x1080 |
   |---|---|---|
   | `bilinear` (default) | jagged, shimmering text | 0.04 ms |
-  | `area` | smooth, no halo | 0.1 ms |
-  | `bicubic` | sharper, faint halo along hard edges | 0.5 ms |
-  | `lanczos` | sharpest, stronger halo | 1.2 to 1.5 ms |
+  | `area` | smooth, no halo | 0.12 to 0.16 ms |
+  | `bicubic` | sharper, faint halo along hard edges | 0.7 to 0.9 ms |
+  | `lanczos` | sharpest, stronger halo | 1.8 to 2.3 ms |
 
-  The times are an NVIDIA RTX 5060 Ti's (see
-  [ADR 12](adr/0012-scaling-in-the-one-video-pass.md)); on a GPU ten times slower, `lanczos` can
-  miss a refresh and show the picture a frame later.
+  The times are one NVIDIA RTX 5060 Ti's; on a CPU adapter, `bicubic` and `lanczos` take longer
+  than a refresh and show the picture a refresh later (see
+  [ADR 12](adr/0012-scaling-in-the-one-video-pass.md)).
 - **`--software-decoding`** decodes the video on the CPU, without opening the GPU's video
   decoder, on Linux and macOS.
   It works around a hardware decoder or driver that fails or shows a broken picture; the HUD

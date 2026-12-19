@@ -38,10 +38,16 @@ override RADIUS: f32 = select(select(LANCZOS_LOBES, 2.0, SCALING == 2u), 0.5, SC
 // the two middle texels, which share one.
 override ENLARGING_TAPS: u32 = select(select(5u, 3u, SCALING == 2u), 1u, SCALING == 1u);
 
-// The widest a shrinking kernel gets, in texels per output pixel, so its support reaches 16
-// texels either side at most; beyond, it widens no further and aliases a little rather than
-// costing ever more.
-override WIDEST: f32 = 16.0 / RADIUS;
+// The widest bicubic and Lanczos get, in texels per output pixel, so their support reaches
+// 16 texels either side at most: beyond, they widen no further and alias a little, as the
+// samples each pixel takes would grow with the square of the reduction.
+// Area always spans the whole footprint, within its budget of taps.
+override WIDEST: f32 = select(16.0 / RADIUS, 1e9, SCALING == 1u);
+
+// The most bilinear taps area takes along an axis: each weighs two texels exactly, so area is
+// exact up to 128 texels per output pixel; beyond, the taps spread evenly over the footprint,
+// so a pixel's cost stays bounded however small the target.
+const AREA_TAPS: u32 = 64u;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -109,14 +115,24 @@ struct Tap {
     weight: f32,
 }
 
-// Returns the one tap that weighs the texels starting at `texel` and the one after it as
-// `first` and `second`: between them, nearer the heavier.
-// Weights of opposite signs, which occur only next to a zero crossing, where they are
-// small, are folded as if they shared one.
-fn pair(texel: f32, first: f32, second: f32) -> Tap {
-    let weight = first + second;
-    let toward_second = select(0.5, clamp(second / weight, 0.0, 1.0), abs(weight) > 1e-6);
-    return Tap(texel + 0.5 + toward_second, weight);
+// The taps that weigh the texel starting at `texel` and the one after it.
+struct Pair {
+    first: Tap,
+    // A tap of its own for the second texel, or one of no weight when `first` weighs both.
+    second: Tap,
+}
+
+// Returns the taps that weigh the texel starting at `texel` as `first` and the one after
+// it as `second`: weights of the same sign share one bilinear tap between the two texels,
+// nearer the heavier, which weighs both exactly; weights of opposite signs, next to a zero
+// crossing of the kernel, get a tap each on their texel's centre.
+fn pair(texel: f32, first: f32, second: f32) -> Pair {
+    if first * second >= 0.0 {
+        let weight = first + second;
+        let toward_second = select(0.5, second / weight, abs(weight) > 1e-6);
+        return Pair(Tap(texel + 0.5 + toward_second, weight), Tap(texel + 0.5, 0.0));
+    }
+    return Pair(Tap(texel + 0.5, first), Tap(texel + 1.5, second));
 }
 
 // The taps of an enlarging kernel along one axis, a fixed number of them, so the loops
@@ -137,7 +153,7 @@ fn enlarging_taps(centre: f32, footprint: f32) -> EnlargingTaps {
             middle,
             texel_weight(middle, centre, footprint),
             texel_weight(middle + 1.0, centre, footprint),
-        );
+        ).first;
         return result;
     }
     // The texels before and after the middle pair, outward from it.
@@ -153,7 +169,7 @@ fn enlarging_taps(centre: f32, footprint: f32) -> EnlargingTaps {
         middle,
         texel_weight(middle, centre, footprint),
         texel_weight(middle + 1.0, centre, footprint),
-    );
+    ).first;
     return result;
 }
 
@@ -177,38 +193,89 @@ fn enlarge(plane: texture_2d<f32>, size: vec2<f32>, centre: vec2<f32>, footprint
     return sum / total;
 }
 
+// A weighted sum of samples, and the sum of their weights.
+struct Weighed {
+    sum: vec4<f32>,
+    total: f32,
+}
+
+// How a shrinking kernel takes its taps along one axis.
+struct Axis {
+    // The texel the first pair of texels starts at.
+    first: f32,
+    // The output pixel's centre, in texels.
+    centre: f32,
+    // How many texels the kernel widens to.
+    scale: f32,
+    // How many pairs of texels, or spread taps, it takes.
+    taps: u32,
+    // Whether area spreads its taps over a footprint wider than its budget.
+    spread: bool,
+}
+
+// Returns how a shrinking kernel takes its taps along an axis for an output pixel centred
+// at `centre` texels that covers `footprint` texels.
+fn shrinking_axis(centre: f32, footprint: f32) -> Axis {
+    let scale = min(footprint, WIDEST);
+    let reach = select(RADIUS * max(scale, 1.0), 0.5 * scale, SCALING == 1u);
+    let first = floor(centre - reach);
+    let pairs = u32(ceil((ceil(centre + reach) - first) * 0.5));
+    let spread = SCALING == 1u && pairs > AREA_TAPS;
+    return Axis(first, centre, scale, select(pairs, AREA_TAPS, spread), spread);
+}
+
+// Returns the taps of `axis` at `index`: a pair of texels, or a spread tap, which stands for
+// an equal share of the footprint and samples its middle.
+fn shrinking_pair(axis: Axis, index: u32) -> Pair {
+    if axis.spread {
+        let share = axis.scale / f32(AREA_TAPS);
+        let position = axis.centre - 0.5 * axis.scale + (f32(index) + 0.5) * share;
+        return Pair(Tap(position, share), Tap(position, 0.0));
+    }
+    let texel = axis.first + 2.0 * f32(index);
+    return pair(
+        texel,
+        texel_weight(texel, axis.centre, axis.scale),
+        texel_weight(texel + 1.0, axis.centre, axis.scale),
+    );
+}
+
+// Returns the samples of `plane` of `size` texels along the row at `y` texels, weighed
+// along `axis`.
+fn shrink_line(plane: texture_2d<f32>, size: vec2<f32>, y: f32, axis: Axis) -> Weighed {
+    var line = Weighed(vec4<f32>(0.0), 0.0);
+    for (var column = 0u; column < axis.taps; column++) {
+        let x = shrinking_pair(axis, column);
+        line.sum += textureSampleLevel(plane, picture_sampler, vec2<f32>(x.first.position, y) / size, 0.0)
+            * x.first.weight;
+        line.total += x.first.weight;
+        if x.second.weight != 0.0 {
+            line.sum += textureSampleLevel(plane, picture_sampler, vec2<f32>(x.second.position, y) / size, 0.0)
+                * x.second.weight;
+            line.total += x.second.weight;
+        }
+    }
+    return line;
+}
+
 // Returns `plane` of `size` texels filtered around `centre`, for an output pixel that
 // covers more than one texel along an axis: the kernel widens by the footprint, and each
-// two neighbouring texels share a bilinear tap.
+// two neighbouring texels whose weights share a sign share a bilinear tap.
 fn shrink(plane: texture_2d<f32>, size: vec2<f32>, centre: vec2<f32>, footprint: vec2<f32>) -> vec4<f32> {
-    let scale = min(footprint, vec2<f32>(WIDEST));
-    let reach = select(RADIUS * max(scale, vec2<f32>(1.0)), 0.5 * scale, SCALING == 1u);
-    let first = floor(centre - reach);
-    let pairs = vec2<u32>(ceil((ceil(centre + reach) - first) * 0.5));
+    let horizontal = shrinking_axis(centre.x, footprint.x);
+    let vertical = shrinking_axis(centre.y, footprint.y);
     var sum = vec4<f32>(0.0);
     var total = 0.0;
-    for (var row = 0u; row < pairs.y; row++) {
-        let top = first.y + 2.0 * f32(row);
-        let y = pair(
-            top,
-            texel_weight(top, centre.y, scale.y),
-            texel_weight(top + 1.0, centre.y, scale.y),
-        );
-        var line_sum = vec4<f32>(0.0);
-        var line_total = 0.0;
-        for (var column = 0u; column < pairs.x; column++) {
-            let left = first.x + 2.0 * f32(column);
-            let x = pair(
-                left,
-                texel_weight(left, centre.x, scale.x),
-                texel_weight(left + 1.0, centre.x, scale.x),
-            );
-            let position = vec2<f32>(x.position, y.position) / size;
-            line_sum += textureSampleLevel(plane, picture_sampler, position, 0.0) * x.weight;
-            line_total += x.weight;
+    for (var row = 0u; row < vertical.taps; row++) {
+        let y = shrinking_pair(vertical, row);
+        let line = shrink_line(plane, size, y.first.position, horizontal);
+        sum += line.sum * y.first.weight;
+        total += line.total * y.first.weight;
+        if y.second.weight != 0.0 {
+            let second = shrink_line(plane, size, y.second.position, horizontal);
+            sum += second.sum * y.second.weight;
+            total += second.total * y.second.weight;
         }
-        sum += line_sum * y.weight;
-        total += line_total * y.weight;
     }
     return sum / total;
 }

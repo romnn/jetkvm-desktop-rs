@@ -55,23 +55,29 @@ impl Frame {
             }
             _ => ColorMatrix::Bt709,
         };
-        // A stream that does not say sits its chroma left, as H.264 and H.265 do by default;
-        // bottom siting, which no screen source uses, is taken for centred.
-        let (horizontal, vertical) = match raw.chroma_location {
-            ffi::AVChromaLocation::AVCHROMA_LOC_CENTER
-            | ffi::AVChromaLocation::AVCHROMA_LOC_BOTTOM => (Siting::Centered, Siting::Centered),
-            ffi::AVChromaLocation::AVCHROMA_LOC_TOPLEFT => (Siting::Cosited, Siting::Cosited),
-            ffi::AVChromaLocation::AVCHROMA_LOC_TOP => (Siting::Centered, Siting::Cosited),
-            _ => (Siting::Cosited, Siting::Centered),
-        };
         ColorSpace {
             matrix,
             full_range: raw.color_range == ffi::AVColorRange::AVCOL_RANGE_JPEG,
-            chroma_siting: ChromaSiting {
-                horizontal,
-                vertical,
-            },
+            chroma_siting: chroma_siting(raw.chroma_location),
         }
+    }
+}
+
+/// Returns where FFmpeg's chroma `location` sits the chroma; a stream that does not say
+/// sits it left, as H.264 and H.265 do by default.
+fn chroma_siting(location: ffi::AVChromaLocation) -> ChromaSiting {
+    use ffi::AVChromaLocation as Location;
+    let (horizontal, vertical) = match location {
+        Location::AVCHROMA_LOC_CENTER => (Siting::Midway, Siting::Midway),
+        Location::AVCHROMA_LOC_TOPLEFT => (Siting::First, Siting::First),
+        Location::AVCHROMA_LOC_TOP => (Siting::Midway, Siting::First),
+        Location::AVCHROMA_LOC_BOTTOMLEFT => (Siting::First, Siting::Second),
+        Location::AVCHROMA_LOC_BOTTOM => (Siting::Midway, Siting::Second),
+        _ => (Siting::First, Siting::Midway),
+    };
+    ChromaSiting {
+        horizontal,
+        vertical,
     }
 }
 
@@ -217,5 +223,53 @@ pub(super) fn alloc_error(step: &'static str) -> DecodeError {
     DecodeError::Ffmpeg {
         step,
         message: "out of memory".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+
+    /// Each of FFmpeg's chroma locations maps to its siting, and an unspecified one to left.
+    #[test]
+    fn chroma_locations_map_to_their_siting() {
+        use ffi::AVChromaLocation as Location;
+        let siting = |horizontal, vertical| ChromaSiting {
+            horizontal,
+            vertical,
+        };
+        for (location, expected) in [
+            (
+                Location::AVCHROMA_LOC_UNSPECIFIED,
+                siting(Siting::First, Siting::Midway),
+            ),
+            (
+                Location::AVCHROMA_LOC_LEFT,
+                siting(Siting::First, Siting::Midway),
+            ),
+            (
+                Location::AVCHROMA_LOC_CENTER,
+                siting(Siting::Midway, Siting::Midway),
+            ),
+            (
+                Location::AVCHROMA_LOC_TOPLEFT,
+                siting(Siting::First, Siting::First),
+            ),
+            (
+                Location::AVCHROMA_LOC_TOP,
+                siting(Siting::Midway, Siting::First),
+            ),
+            (
+                Location::AVCHROMA_LOC_BOTTOMLEFT,
+                siting(Siting::First, Siting::Second),
+            ),
+            (
+                Location::AVCHROMA_LOC_BOTTOM,
+                siting(Siting::Midway, Siting::Second),
+            ),
+        ] {
+            assert_that!(chroma_siting(location), eq(expected), "{location:?}");
+        }
     }
 }

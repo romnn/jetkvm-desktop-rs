@@ -39,8 +39,9 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
     MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFT_TRANSFORM_CLSID_Attribute,
     MFTEnumEx, MFVideoArea, MFVideoChromaSubsampling,
-    MFVideoChromaSubsampling_Horizontally_Cosited, MFVideoChromaSubsampling_Vertically_Cosited,
-    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoTransferMatrix_BT601,
+    MFVideoChromaSubsampling_Horizontally_Cosited, MFVideoChromaSubsampling_Unknown,
+    MFVideoChromaSubsampling_Vertically_Cosited, MFVideoFormat_H264, MFVideoFormat_HEVC,
+    MFVideoFormat_NV12, MFVideoTransferMatrix_BT601,
 };
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -808,26 +809,9 @@ impl OutputFormat {
         // SAFETY: the media type is valid.
         let full_range = unsafe { media_type.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) }
             .is_ok_and(|range| range == MFNominalRange_0_255.0.cast_unsigned());
-        // A stream that does not place its chroma sits it left, as H.264 and H.265 do by
-        // default.
         // SAFETY: the media type is valid.
         let chroma_siting = unsafe { media_type.GetUINT32(&MF_MT_VIDEO_CHROMA_SITING) }
-            .map_or_else(
-                |_| ChromaSiting::default(),
-                |flags| {
-                    let cosited = |flag: MFVideoChromaSubsampling| {
-                        if flags & flag.0.cast_unsigned() == 0 {
-                            Siting::Centered
-                        } else {
-                            Siting::Cosited
-                        }
-                    };
-                    ChromaSiting {
-                        horizontal: cosited(MFVideoChromaSubsampling_Horizontally_Cosited),
-                        vertical: cosited(MFVideoChromaSubsampling_Vertically_Cosited),
-                    }
-                },
-            );
+            .map_or_else(|_| ChromaSiting::default(), chroma_siting);
         Ok(Some(Self {
             visible,
             color_space: ColorSpace {
@@ -1072,5 +1056,71 @@ impl HostPicture {
                 rows: height.div_ceil(2),
             },
         ])
+    }
+}
+
+/// Returns where Media Foundation's chroma siting `flags` sit the chroma; a stream that does
+/// not place it, with no flags, sits it left, as H.264 and H.265 do by default.
+fn chroma_siting(flags: u32) -> ChromaSiting {
+    if flags == MFVideoChromaSubsampling_Unknown.0.cast_unsigned() {
+        return ChromaSiting::default();
+    }
+    let siting = |flag: MFVideoChromaSubsampling| {
+        if flags & flag.0.cast_unsigned() == 0 {
+            Siting::Midway
+        } else {
+            Siting::First
+        }
+    };
+    ChromaSiting {
+        horizontal: siting(MFVideoChromaSubsampling_Horizontally_Cosited),
+        vertical: siting(MFVideoChromaSubsampling_Vertically_Cosited),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+    use windows::Win32::Media::MediaFoundation::{
+        MFVideoChromaSubsampling_Cosited, MFVideoChromaSubsampling_DV_PAL,
+        MFVideoChromaSubsampling_MPEG1, MFVideoChromaSubsampling_MPEG2,
+    };
+
+    /// Media Foundation's sitings map to theirs, and an unknown one to left.
+    #[test]
+    fn chroma_sitings_map_to_their_siting() {
+        let siting = |horizontal, vertical| ChromaSiting {
+            horizontal,
+            vertical,
+        };
+        for (flags, expected) in [
+            (
+                MFVideoChromaSubsampling_Unknown,
+                siting(Siting::First, Siting::Midway),
+            ),
+            (
+                MFVideoChromaSubsampling_MPEG2,
+                siting(Siting::First, Siting::Midway),
+            ),
+            (
+                MFVideoChromaSubsampling_MPEG1,
+                siting(Siting::Midway, Siting::Midway),
+            ),
+            (
+                MFVideoChromaSubsampling_DV_PAL,
+                siting(Siting::First, Siting::First),
+            ),
+            (
+                MFVideoChromaSubsampling_Cosited,
+                siting(Siting::First, Siting::First),
+            ),
+        ] {
+            assert_that!(
+                chroma_siting(flags.0.cast_unsigned()),
+                eq(expected),
+                "{flags:?}"
+            );
+        }
     }
 }

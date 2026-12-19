@@ -13,8 +13,8 @@
   A decoder that falls behind skips to a fresh keyframe instead of letting the picture lag.
 - **Scaling algorithms to choose from,** in the status panel or with `--scaling`: `bilinear`, the
   default, `area`, `bicubic` and `lanczos`, all on the GPU in the one video pass.
-  A 4K picture in a small window no longer has to alias, and the chroma now sits where H.264 and
-  H.265 place it.
+  A 4K picture in a small window no longer has to alias, and the chroma now sits where the stream
+  places it.
 - **Video on macOS and Windows.** VideoToolbox decodes it on macOS, and Media Foundation through
   DXVA on Windows, where HEVC needs Microsoft's HEVC Video Extensions.
 - **Keyboard, mouse and scroll wheel go to the target.**

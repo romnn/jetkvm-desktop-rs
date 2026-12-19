@@ -74,8 +74,8 @@ pub struct ChromaSiting {
 impl Default for ChromaSiting {
     fn default() -> Self {
         Self {
-            horizontal: Siting::Cosited,
-            vertical: Siting::Centered,
+            horizontal: Siting::First,
+            vertical: Siting::Midway,
         }
     }
 }
@@ -83,10 +83,12 @@ impl Default for ChromaSiting {
 /// Where a chroma sample sits along one axis, relative to the two luma samples it covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Siting {
-    /// On the first luma sample.
-    Cosited,
+    /// On the first luma sample: left or top.
+    First,
     /// Midway between the two luma samples.
-    Centered,
+    Midway,
+    /// On the second luma sample: bottom, as some streams sit their chroma vertically.
+    Second,
 }
 
 /// A YUV to RGB conversion matrix.
@@ -154,6 +156,14 @@ impl DecodedFrame {
             Picture::Gpu(picture) => picture.color_space(),
         }
     }
+    /// Returns how the picture's planes are laid out; pictures on the GPU are NV12.
+    #[must_use]
+    pub fn layout(&self) -> Layout {
+        match &self.picture {
+            Picture::Host(picture) => picture.planes().layout(),
+            Picture::Gpu(_) => Layout::Nv12,
+        }
+    }
 }
 
 impl std::fmt::Debug for DecodedFrame {
@@ -182,7 +192,7 @@ pub(crate) type HostPlanes<'a> = Planes<Plane<'a>>;
 /// How the planes of a picture are laid out, which picks the textures it is uploaded into
 /// and the shader that reads them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Layout {
+pub enum Layout {
     /// NV12: luma, and chroma interleaved.
     Nv12,
     /// Planar 4:2:0, such as FFmpeg's `yuv420p`: luma, blue chroma and red chroma.

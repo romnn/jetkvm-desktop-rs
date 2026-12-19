@@ -12,5 +12,5 @@ pub mod render;
 pub use decode::{
     Acceleration, DecodeError, Decoder, GraphicsDevice, VideoContext, request_device,
 };
-pub use frame::{AccessUnit, Codec, DecodedFrame, FrameSize};
+pub use frame::{AccessUnit, Codec, DecodedFrame, FrameSize, Layout};
 pub use render::{Scaling, VideoRenderer, Viewport};
