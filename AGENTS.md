@@ -44,6 +44,7 @@ Both take over the device from any other client while they run.
 With `RUST_LOG=info,jetkvm_desktop=debug`, the app logs once a second the frames drawn per second,
 the time from a frame's first packet to the decoder handing it out, and the time to its submission
 for display.
+With `--hud`, it also logs each text the HUD shows.
 With `jetkvm_latency=debug` too, it logs an `access unit` line where each access unit's way ends:
 `dropped` at the full decoder queue, `presented`, or otherwise.
 The line has the unit's RTP time, its drift (how much later than its RTP time says its first packet

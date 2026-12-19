@@ -34,6 +34,7 @@ async fn main() -> eyre::Result<()> {
             h264: true,
         },
         login: None,
+        statistics: false,
     };
     let started = Instant::now();
     let (session, mut events) = Session::connect(options, video_sender).await?;

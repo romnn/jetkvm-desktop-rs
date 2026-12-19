@@ -114,6 +114,8 @@ pub(crate) struct Decoder {
     session: Option<Session>,
     /// The newest decoded picture that has not been taken.
     newest: Option<Picture>,
+    /// The pictures the hardware completed.
+    pictures: u64,
 }
 
 impl Decoder {
@@ -123,11 +125,20 @@ impl Decoder {
             store: None,
             session: None,
             newest: None,
+            pictures: 0,
         }
     }
 
     pub(crate) fn needs_keyframe(&self) -> bool {
         self.session.is_none()
+    }
+
+    pub(crate) fn pictures(&self) -> u64 {
+        self.pictures
+    }
+
+    pub(crate) fn backend(&self) -> Option<&'static str> {
+        self.session.as_ref().map(|_| "videotoolbox")
     }
 
     pub(crate) fn decode(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
@@ -216,6 +227,7 @@ impl Decoder {
             self.session.insert(Session::open(unit.codec, format)?)
         };
         if let Some(buffer) = session.decode(&sample)? {
+            self.pictures += 1;
             self.newest = Some(Picture {
                 buffer,
                 color_space: session.format.color_space,

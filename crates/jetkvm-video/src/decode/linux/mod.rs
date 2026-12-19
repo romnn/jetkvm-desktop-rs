@@ -158,6 +158,8 @@ pub(crate) struct Decoder {
     open: Option<OpenDecoder>,
     /// Whether pictures are skipped until the next random-access picture.
     recovering: bool,
+    /// The pictures the hardware completed.
+    pictures: u64,
 }
 
 impl Decoder {
@@ -170,11 +172,23 @@ impl Decoder {
             open: None,
             // Decoding starts at a random-access picture.
             recovering: true,
+            pictures: 0,
         }
     }
 
     pub(crate) fn needs_keyframe(&self) -> bool {
         self.recovering && self.backend < self.backends.len()
+    }
+
+    pub(crate) fn pictures(&self) -> u64 {
+        self.pictures
+    }
+
+    pub(crate) fn backend(&self) -> Option<&'static str> {
+        self.open.as_ref()?;
+        self.backends
+            .get(self.backend)
+            .map(|backend| backend.name())
     }
 
     pub(crate) fn decode(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
@@ -237,7 +251,8 @@ impl Decoder {
             open
         };
         match open.send(&feed.packet(slice, data)?, tag) {
-            Ok(()) => {
+            Ok(completed) => {
+                self.pictures += completed;
                 if slice.random_access {
                     self.recovering = false;
                 }
@@ -378,8 +393,9 @@ impl OpenDecoder {
         self.negotiation.refused.load(Ordering::Relaxed)
     }
 
-    /// Decodes `data`, an access unit tagged `tag`, keeping the newest picture it completes.
-    fn send(&mut self, data: &[u8], tag: u64) -> Result<(), DecodeError> {
+    /// Decodes `data`, an access unit tagged `tag`, keeping the newest picture it completes,
+    /// and returns how many pictures the decoder completed.
+    fn send(&mut self, data: &[u8], tag: u64) -> Result<u64, DecodeError> {
         self.packet.fill(data)?;
         // FFmpeg hands the timestamp of the packet that carried a picture out with the
         // picture.
@@ -392,13 +408,14 @@ impl OpenDecoder {
     }
 
     /// Sends the packet and drains every completed picture, retrying the send once when
-    /// FFmpeg asks for its output to be drained first.
-    fn send_and_drain(&mut self) -> Result<(), DecodeError> {
+    /// FFmpeg asks for its output to be drained first, and returns how many it drained.
+    fn send_and_drain(&mut self) -> Result<u64, DecodeError> {
         // SAFETY: the codec context and packet are valid and exclusively owned here.
         let sent =
             unsafe { ffi::avcodec_send_packet(self.codec_context.as_ptr(), self.packet.as_ptr()) };
+        let mut drained = 0;
         if sent == ffi::AVERROR(libc::EAGAIN) {
-            self.drain_frames()?;
+            drained = self.drain_frames()?;
             // SAFETY: as above.
             let retry = unsafe {
                 ffi::avcodec_send_packet(self.codec_context.as_ptr(), self.packet.as_ptr())
@@ -407,18 +424,20 @@ impl OpenDecoder {
         } else {
             check("avcodec_send_packet", sent)?;
         }
-        self.drain_frames()
+        Ok(drained + self.drain_frames()?)
     }
 
-    /// Drains every picture the decoder has completed; only the newest is kept.
-    fn drain_frames(&mut self) -> Result<(), DecodeError> {
+    /// Drains every picture the decoder has completed, keeping only the newest, and returns
+    /// how many it drained.
+    fn drain_frames(&mut self) -> Result<u64, DecodeError> {
+        let mut drained = 0;
         loop {
             // SAFETY: the context and the scratch frame are valid and owned here.
             let received = unsafe {
                 ffi::avcodec_receive_frame(self.codec_context.as_ptr(), self.received.as_ptr())
             };
             if received == ffi::AVERROR(libc::EAGAIN) || received == ffi::AVERROR_EOF {
-                return Ok(());
+                return Ok(drained);
             }
             if received < 0 {
                 return Err(ffmpeg_error("avcodec_receive_frame", received));
@@ -430,6 +449,7 @@ impl OpenDecoder {
                 ffi::av_frame_unref(self.newest.as_ptr());
                 ffi::av_frame_move_ref(self.newest.as_ptr(), self.received.as_ptr());
             }
+            drained += 1;
         }
     }
 

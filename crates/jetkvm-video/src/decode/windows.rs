@@ -127,6 +127,8 @@ pub(crate) struct Decoder {
     /// Whether pictures are skipped until the next random-access picture: at the start,
     /// after lost access units, and after a failure.
     recovering: bool,
+    /// The pictures the hardware completed.
+    pictures: u64,
 }
 
 impl Decoder {
@@ -136,11 +138,20 @@ impl Decoder {
             session: None,
             feed: None,
             recovering: true,
+            pictures: 0,
         }
     }
 
     pub(crate) fn needs_keyframe(&self) -> bool {
         self.recovering
+    }
+
+    pub(crate) fn pictures(&self) -> u64 {
+        self.pictures
+    }
+
+    pub(crate) fn backend(&self) -> Option<&'static str> {
+        self.session.as_ref().map(|_| "media foundation")
     }
 
     pub(crate) fn decode(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
@@ -184,7 +195,7 @@ impl Decoder {
             feed.decoder_opened();
             session
         };
-        session.decode(AccessUnit {
+        self.pictures += session.decode(AccessUnit {
             data: &feed.packet(slice, unit.data)?,
             ..unit
         })?;
@@ -264,7 +275,8 @@ impl Session {
         })
     }
 
-    fn decode(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
+    /// Decodes `unit` and returns how many pictures the decoder completed.
+    fn decode(&mut self, unit: AccessUnit<'_>) -> Result<u64, DecodeError> {
         let sample = input_sample(unit)?;
         // SAFETY: decoders have one input stream, number zero, and the drain after every
         // unit leaves the decoder ready for input.
@@ -289,8 +301,9 @@ impl Session {
     }
 
     /// Takes every picture the decoder has completed, keeping the newest, until it needs
-    /// more input.
-    fn drain(&mut self) -> Result<(), DecodeError> {
+    /// more input, and returns how many it took.
+    fn drain(&mut self) -> Result<u64, DecodeError> {
+        let mut drained = 0;
         loop {
             let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
                 dwStreamID: 0,
@@ -317,9 +330,10 @@ impl Session {
                             lack: "output a picture before naming its size",
                         })?;
                         self.newest = Some(Picture { sample, format });
+                        drained += 1;
                     }
                 }
-                Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
+                Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(drained),
                 // The stream's size or format changed, and the decoder offers new output
                 // types; the picture comes from the next call.
                 Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE => {

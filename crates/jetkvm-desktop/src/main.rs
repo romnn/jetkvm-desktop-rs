@@ -6,6 +6,7 @@
 mod app;
 mod connection;
 mod guest;
+mod hud;
 mod input;
 mod keymap;
 mod machine;
@@ -37,6 +38,10 @@ struct Options {
     /// The device's address, such as `192.168.1.50` or `jetkvm.local`.
     #[arg(env = "JETKVM_ADDRESS")]
     address: Option<String>,
+    /// Shows a heads-up display of the stream's frame rates, latency and network
+    /// statistics in a corner of the video.
+    #[arg(long)]
+    hud: bool,
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -79,7 +84,11 @@ fn main() -> eyre::Result<()> {
         .unwrap_or_else(|_| "info".into())
         .add_directive("tungstenite::handshake::client=off".parse()?);
     tracing_subscriber::fmt().with_env_filter(filter).init();
-    let Options { command, address } = Options::parse();
+    let Options {
+        command,
+        address,
+        hud,
+    } = Options::parse();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .thread_name("network")
@@ -87,7 +96,7 @@ fn main() -> eyre::Result<()> {
         .build()?;
     let result = match (command, address) {
         (Some(Command::Machine(options)), _) => machine::command::run(&options, &runtime),
-        (None, Some(address)) => show(address, &runtime),
+        (None, Some(address)) => show(address, hud, &runtime),
         (None, None) => Err(eyre::eyre!(
             "pass the device's address, or set JETKVM_ADDRESS"
         )),
@@ -96,8 +105,9 @@ fn main() -> eyre::Result<()> {
     result
 }
 
-/// Shows the device's screen in a window until it is closed.
-fn show(address: String, runtime: &tokio::runtime::Runtime) -> eyre::Result<()> {
+/// Shows the device's screen in a window until it is closed, with the HUD when `hud` is
+/// set.
+fn show(address: String, hud: bool, runtime: &tokio::runtime::Runtime) -> eyre::Result<()> {
     let mut event_loop = EventLoop::<UserEvent>::with_user_event();
     machine::prepare_event_loop(&mut event_loop);
     let event_loop = event_loop.build()?;
@@ -107,6 +117,7 @@ fn show(address: String, runtime: &tokio::runtime::Runtime) -> eyre::Result<()> 
         event_loop.create_proxy(),
         address,
         slot,
+        hud,
     );
     event_loop.run_app(&mut app)?;
     // Closing releases every key and button the target holds, which stopping the runtime

@@ -8,7 +8,7 @@ use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
 use jetkvm_client::session::{EncodedFrame, Intake, LATENCY_LOG, Session, VideoCodec};
-use jetkvm_video::{AccessUnit, Codec, DecodedFrame, Decoder, VideoContext};
+use jetkvm_video::{AccessUnit, Codec, DecodedFrame, Decoder, FrameSize, VideoContext};
 use parking_lot::Mutex;
 use winit::event_loop::EventLoopProxy;
 
@@ -21,6 +21,19 @@ pub struct ReadyFrame {
     pub handed_out: Instant,
     /// The access unit the picture was decoded from, unless the hardware did not say which.
     pub unit: Option<Unit>,
+    /// What the decoder reported as it handed the picture out, while the HUD is on.
+    pub report: Option<DecoderReport>,
+}
+
+/// The decoder's state as it handed a picture out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecoderReport {
+    /// The backend that decoded the picture.
+    pub backend: Option<&'static str>,
+    /// The picture's size.
+    pub size: FrameSize,
+    /// The pictures the decoder completed so far, see [`Decoder::pictures`].
+    pub pictures: u64,
 }
 
 /// An access unit the decoder took.
@@ -64,8 +77,11 @@ pub enum Fate {
     /// The decoder handed out no picture of it or of a later access unit of the same pass,
     /// as far as it said which unit its picture came from.
     NoPicture,
-    /// Decoding it failed, or handing out the picture of its pass did.
+    /// Decoding it failed, or handing out or uploading the picture of its pass did.
     Failed,
+    /// The decoder handed its picture out at `handed_out`, and its session ended before the
+    /// renderer took it.
+    Discarded { handed_out: Instant },
     /// The decoder handed its picture out at `handed_out`, and a newer picture replaced it
     /// before the renderer took it.
     Replaced { handed_out: Instant },
@@ -96,6 +112,7 @@ impl FrameTimes {
             Fate::NoPicture => ("no picture", none(), none(), none()),
             Fate::Failed => ("failed", none(), none(), none()),
             Fate::Replaced { handed_out } => ("replaced", after(handed_out), none(), none()),
+            Fate::Discarded { handed_out } => ("discarded", after(handed_out), none(), none()),
             Fate::Presented {
                 handed_out,
                 taken,
@@ -219,6 +236,7 @@ impl<T> FrameSlot<T> {
 /// picture, so a burst of frames costs one transfer rather than one per frame.
 /// While the decoder waits for a picture it can start at, it asks `session` for a
 /// keyframe.
+/// With `report`, each picture carries a [`DecoderReport`] for the HUD.
 /// The thread ends when the session closes its video channel.
 pub fn spawn_decoder(
     video: Receiver<EncodedFrame>,
@@ -226,6 +244,7 @@ pub fn spawn_decoder(
     session: Session,
     slot: Arc<FrameSlot<ReadyFrame>>,
     proxy: EventLoopProxy<UserEvent>,
+    report: bool,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("decoder".into())
@@ -274,6 +293,11 @@ pub fn spawn_decoder(
                         let ready = ReadyFrame {
                             handed_out: Instant::now(),
                             unit: settle(&mut pass, frame.tag()),
+                            report: report.then(|| DecoderReport {
+                                backend: decoder.backend(),
+                                size: frame.size(),
+                                pictures: decoder.pictures(),
+                            }),
                             frame,
                         };
                         let Put {

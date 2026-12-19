@@ -77,11 +77,13 @@ enum Next {
 ///
 /// The login lives only here, in memory, and is used again for every reconnect until the
 /// device refuses it.
+/// With `statistics`, every session collects the statistics the HUD shows.
 pub async fn run(
     address: String,
     video_context: VideoContext,
     slot: Arc<FrameSlot<ReadyFrame>>,
     proxy: EventLoopProxy<UserEvent>,
+    statistics: bool,
 ) {
     let mut retry = FIRST_RETRY;
     let mut login: Option<Login> = None;
@@ -92,7 +94,15 @@ pub async fn run(
         {
             return;
         }
-        let attempted = attempt(&address, login.clone(), &video_context, &slot, &proxy).await;
+        let attempted = attempt(
+            &address,
+            login.clone(),
+            &video_context,
+            &slot,
+            &proxy,
+            statistics,
+        )
+        .await;
         let (next, stable) = match attempted {
             Attempt::Ended { stable, reason } => (next_after(reason), stable),
             // A login the device refuses expired, or a login elsewhere replaced it; either
@@ -234,6 +244,7 @@ async fn attempt(
     video_context: &VideoContext,
     slot: &Arc<FrameSlot<ReadyFrame>>,
     proxy: &EventLoopProxy<UserEvent>,
+    statistics: bool,
 ) -> Attempt {
     let (video_sender, video) = std::sync::mpsc::sync_channel(VIDEO_QUEUE);
     let options = SessionOptions {
@@ -243,6 +254,7 @@ async fn attempt(
             h264: true,
         },
         login,
+        statistics,
     };
     let mut connected_at: Option<Instant> = None;
     let mut reason = CloseReason::Closed;
@@ -256,6 +268,7 @@ async fn attempt(
         session.clone(),
         Arc::clone(slot),
         proxy.clone(),
+        statistics,
     ) {
         Ok(handle) => Some(handle),
         Err(err) => {

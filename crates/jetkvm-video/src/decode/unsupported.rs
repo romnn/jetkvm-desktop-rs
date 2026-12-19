@@ -40,6 +40,24 @@ impl Decoder {
         reason = "the stand-in keeps the platform decoders' methods, so shared code calls any \
                   platform the same way"
     )]
+    pub(crate) fn pictures(&self) -> u64 {
+        0
+    }
+
+    #[expect(
+        clippy::unused_self,
+        reason = "the stand-in keeps the platform decoders' methods, so shared code calls any \
+                  platform the same way"
+    )]
+    pub(crate) fn backend(&self) -> Option<&'static str> {
+        None
+    }
+
+    #[expect(
+        clippy::unused_self,
+        reason = "the stand-in keeps the platform decoders' methods, so shared code calls any \
+                  platform the same way"
+    )]
     pub(crate) fn take_picture(&mut self) -> Result<Option<DecodedFrame>, DecodeError> {
         Err(DecodeError)
     }

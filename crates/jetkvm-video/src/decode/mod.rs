@@ -115,6 +115,20 @@ impl Decoder {
         self.inner.needs_keyframe()
     }
 
+    /// Returns how many pictures the hardware completed since the decoder was created,
+    /// those that a newer one replaced before [`Decoder::take_picture`] included.
+    #[must_use]
+    pub fn pictures(&self) -> u64 {
+        self.inner.pictures()
+    }
+
+    /// Names the hardware backend decoding the stream, or returns `None` while none is
+    /// open, such as before the first random-access picture.
+    #[must_use]
+    pub fn backend(&self) -> Option<&'static str> {
+        self.inner.backend()
+    }
+
     /// Takes the newest decoded picture, or `None` when no picture completed since the
     /// last call.
     ///

@@ -25,6 +25,7 @@ use winit::window::{Window, WindowId};
 use crate::UserEvent;
 use crate::connection::{Answer, Status};
 use crate::guest::{ClipboardSync, Transfer};
+use crate::hud::{Hud, Local, Timing};
 use crate::input::ScrollAccumulator;
 use crate::keymap;
 use crate::machine::Machine;
@@ -61,6 +62,8 @@ pub struct App {
     terminal: Option<TerminalPanel>,
     machine: Machine,
     occluded: bool,
+    /// The current session's HUD, with `--hud`.
+    hud: Option<Hud>,
 }
 
 /// What exists only while the window does.
@@ -102,38 +105,44 @@ struct Pointer {
     buttons: MouseButtons,
 }
 
-/// Frame timing, refreshed about once a second.
+/// The frames shown and the newest one's timing, logged about once a second.
 #[derive(Default)]
 struct Stats {
+    /// Frames whose picture the renderer uploaded and presented.
+    shown: u64,
+    /// The newest frame's timing, unless its picture could not be matched to its access
+    /// unit.
+    timing: Option<Timing>,
+    /// When the second of the next log line started, and how many frames were shown by
+    /// then.
     window_start: Option<Instant>,
-    frames_in_window: u32,
-    frames_per_second: f64,
-    /// From the first packet's arrival to the frame's submission for display.
-    latency: Duration,
-    /// From the first packet's arrival to the decoder handing the picture out.
-    decode_latency: Duration,
+    shown_before_window: u64,
 }
 
 impl Stats {
-    /// Counts a frame drawn at `drawn_at`, whose picture the decoder handed out at
-    /// `handed_out`, and whose access unit's first packet arrived at `received_at` when the
+    /// Counts a frame presented at `presented`, whose picture the decoder handed out at
+    /// `handed_out`, and whose access unit's first packet arrived at `received` when the
     /// decoder said which unit it was.
-    fn record(&mut self, received_at: Option<Instant>, handed_out: Instant, drawn_at: Instant) {
-        if let Some(received_at) = received_at {
-            self.latency = drawn_at.duration_since(received_at);
-            self.decode_latency = handed_out.duration_since(received_at);
-        }
-        let start = *self.window_start.get_or_insert(drawn_at);
-        self.frames_in_window += 1;
-        let elapsed = drawn_at.duration_since(start);
+    fn record(&mut self, received: Option<Instant>, handed_out: Instant, presented: Instant) {
+        self.shown += 1;
+        self.timing = received.map(|received| Timing {
+            handed_out: handed_out.duration_since(received),
+            submitted: presented.duration_since(received),
+        });
+        let start = *self.window_start.get_or_insert(presented);
+        let elapsed = presented.duration_since(start);
         if elapsed >= Duration::from_secs(1) {
-            self.frames_per_second = f64::from(self.frames_in_window) / elapsed.as_secs_f64();
-            self.frames_in_window = 0;
-            self.window_start = Some(drawn_at);
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "frames per second are far below f64's exact integer range"
+            )]
+            let frames = (self.shown - self.shown_before_window) as f64;
+            self.window_start = Some(presented);
+            self.shown_before_window = self.shown;
             tracing::debug!(
-                fps = format_args!("{:.1}", self.frames_per_second),
-                decoded_ms = self.decode_latency.as_millis(),
-                on_screen_ms = self.latency.as_millis(),
+                fps = format_args!("{:.1}", frames / elapsed.as_secs_f64()),
+                decoded_ms = ?self.timing.map(|timing| timing.handed_out.as_millis()),
+                on_screen_ms = ?self.timing.map(|timing| timing.submitted.as_millis()),
                 "video"
             );
         }
@@ -146,6 +155,7 @@ impl App {
         proxy: EventLoopProxy<UserEvent>,
         address: String,
         slot: Arc<FrameSlot<ReadyFrame>>,
+        hud: bool,
     ) -> Self {
         Self {
             machine: Machine::new(address.clone(), &proxy),
@@ -168,6 +178,7 @@ impl App {
             transfer_turns: Arc::new(tokio::sync::Semaphore::new(1)),
             terminal: None,
             occluded: false,
+            hud: hud.then(Hud::default),
         }
     }
 
@@ -362,17 +373,25 @@ impl App {
         } else {
             self.slot.take()
         };
-        let timing = ready.map(|ready| {
+        let timing = ready.and_then(|ready| {
             let taken = Instant::now();
             let ReadyFrame {
                 frame,
                 handed_out,
                 unit,
+                report,
             } = ready;
             if let Err(err) = view.video.upload(&view.device, &view.queue, frame) {
                 tracing::warn!(%err, "uploading the decoded picture failed");
+                if let Some(unit) = unit {
+                    unit.log(Fate::Failed);
+                }
+                return None;
             }
-            (unit, handed_out, taken)
+            if let Some((hud, report)) = self.hud.as_mut().zip(report) {
+                hud.on_picture(report, handed_out);
+            }
+            Some((unit, handed_out, taken))
         });
         let raw_input = view.egui_input.take_egui_input(&view.window);
         let egui = view.egui.clone();
@@ -426,8 +445,6 @@ impl App {
                 status: &self.status,
                 input_ready: self.input_ready,
                 video_state: &self.video_state,
-                stats: &self.stats,
-                replaced: self.slot.replaced(),
                 terminal_open: self.terminal.is_some(),
                 machine: &self.machine,
             },
@@ -457,6 +474,19 @@ impl App {
         {
             self.machine
                 .send(offer, session, &self.runtime, &self.proxy);
+        }
+        if let Some(hud) = &mut self.hud {
+            let video = self.view.as_ref().and_then(View::viewport).map_or_else(
+                || context.content_rect(),
+                |viewport| crate::hud::video_rect(viewport, context.pixels_per_point()),
+            );
+            let local = Local {
+                shown: self.stats.shown,
+                replaced: self.slot.replaced(),
+                timing: self.stats.timing,
+                source: &self.video_state,
+            };
+            hud.paint(context, video, &local);
         }
         action
     }
@@ -757,8 +787,6 @@ struct StatusView<'a> {
     status: &'a Status,
     input_ready: bool,
     video_state: &'a VideoState,
-    stats: &'a Stats,
-    replaced: u64,
     terminal_open: bool,
     machine: &'a Machine,
 }
@@ -854,13 +882,6 @@ fn status_panel(context: &egui::Context, view: &StatusView<'_>) -> Option<PanelA
                 "{} source, {}x{}",
                 state.source, state.width, state.height
             ));
-            ui.label(format!(
-                "{:.0} fps · decoded after {} ms · on screen after {} ms",
-                view.stats.frames_per_second,
-                view.stats.decode_latency.as_millis(),
-                view.stats.latency.as_millis(),
-            ));
-            ui.label(format!("{} frames replaced before drawing", view.replaced));
 
             // OS Services
             ui.separator();
@@ -986,6 +1007,7 @@ impl ApplicationHandler<UserEvent> for App {
                     video_context,
                     Arc::clone(&self.slot),
                     self.proxy.clone(),
+                    self.hud.is_some(),
                 ));
             }
             Err(err) => {
@@ -1003,6 +1025,25 @@ impl ApplicationHandler<UserEvent> for App {
                 self.input_ready = false;
                 self.pointer.buttons = MouseButtons::default();
                 self.scroll.reset();
+                // The previous session's decoder has ended, so a picture still waiting is
+                // its last, and it goes with the rest of that session's state.
+                if let Some(ReadyFrame {
+                    unit, handed_out, ..
+                }) = self.slot.take()
+                    && let Some(unit) = unit
+                {
+                    unit.log(Fate::Discarded { handed_out });
+                }
+                if let Some(hud) = &mut self.hud {
+                    *hud = Hud::default();
+                }
+            }
+            // The HUD takes the report on the next redraw that happens anyway.
+            UserEvent::SessionEvent(SessionEvent::Statistics(statistics)) => {
+                if let Some(hud) = &mut self.hud {
+                    hud.on_statistics(statistics);
+                }
+                return;
             }
             UserEvent::SessionEvent(event) => match event {
                 SessionEvent::InputReady => self.input_ready = true,

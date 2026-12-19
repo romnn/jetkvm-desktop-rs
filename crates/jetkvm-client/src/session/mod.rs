@@ -9,6 +9,7 @@ mod calls;
 pub mod channel;
 mod input;
 mod intake;
+mod statistics;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -45,6 +46,8 @@ pub use self::channel::{
 use self::input::{HidQueue, InputState};
 use self::intake::Arrivals;
 pub use self::intake::{Intake, LATENCY_LOG};
+use self::statistics::Counters;
+pub use self::statistics::Statistics;
 
 type WebSocket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -87,6 +90,9 @@ const KEEP_ALIVE_INTERVAL: Duration = Duration::from_millis(50);
 /// [`Session::request_keyframe`] states this value in its documentation.
 const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(300);
 
+/// How often a session that collects [`Statistics`] reports them.
+const STATISTICS_INTERVAL: Duration = Duration::from_secs(1);
+
 /// The video codecs the client's decoder can take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoCodecs {
@@ -105,6 +111,8 @@ pub struct SessionOptions {
     pub codecs: VideoCodecs,
     /// The login for a device with a password, from [`login`](crate::auth::login).
     pub login: Option<Login>,
+    /// Whether the session reports [`SessionEvent::Statistics`] about once a second.
+    pub statistics: bool,
 }
 
 /// A video codec.
@@ -182,6 +190,9 @@ pub enum SessionEvent {
         /// The event payload.
         params: Value,
     },
+    /// The video's statistics, about once a second while [`SessionOptions::statistics`] is
+    /// set and video arrives.
+    Statistics(Statistics),
     /// The session ended; nothing more follows.
     Closed(CloseReason),
 }
@@ -357,6 +368,7 @@ impl Session {
             address,
             codecs,
             login,
+            statistics,
         } = options;
         let mut setup = Setup::start();
         let authority = format_authority(&address);
@@ -387,6 +399,7 @@ impl Session {
             .map_err(ConnectError::Socket)?;
         let mut rtc = Rtc::builder()
             .set_sctp_max_buffered_amount(SCTP_BUFFER_BYTES)
+            .set_stats_interval(statistics.then_some(STATISTICS_INTERVAL))
             .clear_codecs()
             .enable_h265(codecs.h265)
             .enable_h264(codecs.h264)
@@ -449,6 +462,7 @@ impl Session {
             video,
             lost: false,
             last_keyframe_request: None,
+            counters: statistics.then(Counters::default),
             events,
         };
         tokio::spawn(peer.run(socket, udp, command_receiver));
@@ -576,6 +590,8 @@ struct Peer {
     /// Whether frames were lost since the last one the decoder took.
     lost: bool,
     last_keyframe_request: Option<Instant>,
+    /// What the session counts for its [`Statistics`], while it collects them.
+    counters: Option<Counters>,
     events: mpsc::UnboundedSender<SessionEvent>,
 }
 
@@ -813,6 +829,16 @@ impl Peer {
                 }
             }
             Event::ChannelData(data) => self.on_channel_data(data)?,
+            Event::PeerStats(peer) => {
+                if let Some(counters) = &mut self.counters {
+                    counters.on_peer(&peer);
+                }
+            }
+            Event::MediaIngressStats(media) if media.mid == self.video_mid => {
+                if let Some(counters) = &self.counters {
+                    self.emit(SessionEvent::Statistics(counters.statistics(&media)));
+                }
+            }
             Event::ChannelClose(id) => {
                 self.open_channels.remove(&id);
                 if let Some(opened) = self.opened.remove(&id) {
@@ -867,12 +893,19 @@ impl Peer {
             received,
             intake,
         };
+        if let Some(counters) = &mut self.counters {
+            counters.codec = Some(codec);
+            counters.received += 1;
+        }
         match self.video.try_send(frame) {
             Ok(()) => self.lost = false,
             Err(TrySendError::Full(frame)) => {
                 tracing::debug!("decoder behind; dropped a frame");
                 frame.log_dropped();
                 self.lost = true;
+                if let Some(counters) = &mut self.counters {
+                    counters.dropped += 1;
+                }
             }
             // A decoder that went away takes no more video, which the session does not
             // need to act on: its owner is closing it.
