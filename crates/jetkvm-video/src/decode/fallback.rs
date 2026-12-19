@@ -10,13 +10,16 @@
 const MAX_FAILED_RESTARTS: u32 = 3;
 
 /// The backends of a stream in the order they are tried, and the decoder open on one.
+///
+/// A decoder never spans a gap in the stream: a loss, a skipped picture or a new sequence
+/// ends its run, and the next picture decoding can start at opens a fresh decoder.
 pub(crate) struct Fallback<B, D> {
     backends: Vec<B>,
     /// The index of the backend decoders open on; past the last once every backend proved
     /// unable to take the stream.
     current: usize,
-    /// The decoder open on the current backend.
-    decoder: Option<D>,
+    /// The decoder opened last, while it decodes or holds a picture to hand out.
+    run: Option<Run<D>>,
     /// The restarts on the current backend that failed since it last made progress.
     failed_restarts: u32,
     /// The tag of the random-access picture decoding last restarted at, whose own picture
@@ -27,7 +30,16 @@ pub(crate) struct Fallback<B, D> {
     sequence: Option<Vec<u8>>,
 }
 
-/// The current backend and the decoder open on it, both borrowed.
+/// A decoder and the backend it was opened on.
+struct Run<D> {
+    decoder: D,
+    backend: usize,
+    /// Whether it still decodes, rather than only holding a picture it completed before a
+    /// gap, whose hand-out counts against no backend.
+    live: bool,
+}
+
+/// A backend and a decoder open on it, both borrowed.
 pub(crate) struct Active<B, D> {
     pub(crate) backend: B,
     pub(crate) decoder: D,
@@ -40,7 +52,7 @@ impl<B, D> Fallback<B, D> {
         Self {
             backends,
             current: 0,
-            decoder: None,
+            run: None,
             failed_restarts: 0,
             started_at: None,
             sequence: None,
@@ -58,63 +70,112 @@ impl<B, D> Fallback<B, D> {
         self.backend().is_none()
     }
 
+    /// Whether a decoder takes pictures, rather than waiting for a picture decoding can
+    /// start at to open one.
     pub(crate) fn is_open(&self) -> bool {
-        self.decoder.is_some()
+        self.run.as_ref().is_some_and(|run| run.live)
     }
 
-    /// Returns the open decoder with its backend.
+    /// Returns the decoder opened last with its backend, whether it still decodes or only
+    /// holds a picture.
     pub(crate) fn active(&self) -> Option<Active<&B, &D>> {
-        let decoder = self.decoder.as_ref()?;
-        let backend = self.backends.get(self.current)?;
+        let Run {
+            decoder, backend, ..
+        } = self.run.as_ref()?;
+        let backend = self.backends.get(*backend)?;
         Some(Active { backend, decoder })
     }
 
-    /// Returns the open decoder with its backend, to change them.
+    /// Returns the decoder that takes pictures with its backend, to decode with them.
     pub(crate) fn active_mut(&mut self) -> Option<Active<&mut B, &mut D>> {
-        let decoder = self.decoder.as_mut()?;
-        let backend = self.backends.get_mut(self.current)?;
+        let Run {
+            decoder,
+            backend,
+            live: true,
+        } = self.run.as_mut()?
+        else {
+            return None;
+        };
+        let backend = self.backends.get_mut(*backend)?;
         Some(Active { backend, decoder })
     }
 
-    /// Takes `decoder`, just opened on the current backend.
-    pub(crate) fn install(&mut self, decoder: D) {
-        self.decoder = Some(decoder);
+    /// Returns the decoder opened last with its backend, to hand its picture out.
+    pub(crate) fn hand_out(&mut self) -> Option<Active<&mut B, &mut D>> {
+        let Run {
+            decoder, backend, ..
+        } = self.run.as_mut()?;
+        let backend = self.backends.get_mut(*backend)?;
+        Some(Active { backend, decoder })
     }
 
-    /// Records that decoding restarts at the random-access picture tagged `tag`.
-    pub(crate) fn started(&mut self, tag: u64) {
+    /// Takes `decoder`, just opened on the current backend at the random-access picture
+    /// tagged `tag`, which its own picture is no progress past.
+    pub(crate) fn install(&mut self, decoder: D, tag: u64) {
+        self.run = Some(Run {
+            decoder,
+            backend: self.current,
+            live: true,
+        });
         self.started_at = Some(tag);
     }
 
-    /// Closes the decoder without holding it against its backend, as after lost access
-    /// units or when the codec changes.
-    pub(crate) fn close(&mut self) {
-        self.decoder = None;
+    /// Ends the open decoder's run at a gap in the stream, a loss, a skipped picture or a
+    /// change of codec, without holding it against its backend; it stays only to hand out
+    /// a picture it completed.
+    pub(crate) fn retire(&mut self) {
+        if let Some(run) = &mut self.run {
+            run.live = false;
+        }
     }
 
-    /// Notes the sequence parameter set of the active sequence: a new one starts over at
-    /// the first backend with no failures counted, closing a decoder on any other.
-    ///
-    /// On the first backend the decoder stays open, as the decoder follows a new sequence
-    /// itself or makes way for a new one when it cannot.
+    /// Closes the decoder, with any picture it holds, without holding it against its
+    /// backend, so that the next one opens where it held hardware.
+    pub(crate) fn close(&mut self) {
+        self.run = None;
+    }
+
+    /// Notes the sequence parameter set of the active sequence: a new one ends the open
+    /// decoder's run, and starts over at the first backend with no failures counted.
     pub(crate) fn sequence(&mut self, sequence: &[u8]) {
         if self.sequence.as_deref() == Some(sequence) {
             return;
         }
         self.sequence = Some(sequence.to_vec());
-        if self.current != 0 {
-            self.decoder = None;
-        }
+        self.retire();
         self.current = 0;
         self.failed_restarts = 0;
     }
 
     /// Notes that the picture of the unit tagged `tag` was handed out: one tagged after the
     /// picture decoding restarted at shows the backend gets past it, while a late one from
-    /// before shows nothing.
-    pub(crate) fn progressed(&mut self, tag: Option<u64>) {
-        if tag.is_some_and(|tag| self.started_at.is_none_or(|start| tag > start)) {
+    /// before, or one from a retired decoder, shows nothing.
+    pub(crate) fn handed_out(&mut self, tag: Option<u64>) {
+        let live = self.is_open();
+        if live && tag.is_some_and(|tag| self.started_at.is_none_or(|start| tag > start)) {
             self.failed_restarts = 0;
+        }
+    }
+
+    /// Notes that a picture came out in a format the renderer does not take, which, from a
+    /// decoder that still takes pictures, proves the backend [incompatible](Self::incompatible).
+    /// A retired decoder only goes, as its picture predates the gap.
+    pub(crate) fn hand_out_incompatible(&mut self) {
+        if self.is_open() {
+            self.incompatible();
+        } else {
+            self.close();
+        }
+    }
+
+    /// Notes that handing out a picture failed, which, from a decoder that still takes
+    /// pictures, is a [failed restart](Self::failed).
+    /// A retired decoder only goes, as its picture predates the gap.
+    pub(crate) fn hand_out_failed(&mut self) {
+        if self.is_open() {
+            self.failed();
+        } else {
+            self.close();
         }
     }
 
@@ -144,7 +205,7 @@ impl<B, D> Fallback<B, D> {
     /// [`MAX_FAILED_RESTARTS`] in a row without progress the next backend takes over,
     /// unless this is the last.
     pub(crate) fn failed(&mut self) {
-        self.decoder = None;
+        self.run = None;
         self.failed_restarts += 1;
         if self.failed_restarts >= MAX_FAILED_RESTARTS && self.current + 1 < self.backends.len() {
             self.advance();
@@ -152,7 +213,7 @@ impl<B, D> Fallback<B, D> {
     }
 
     fn advance(&mut self) {
-        self.decoder = None;
+        self.run = None;
         self.current += 1;
         self.failed_restarts = 0;
         self.started_at = None;
@@ -172,9 +233,8 @@ mod tests {
     /// Fails a restart that opened at the picture tagged `tag` and handed out only that
     /// picture.
     fn fail_after_keyframe(fallback: &mut Fallback<&'static str, ()>, tag: u64) {
-        fallback.install(());
-        fallback.started(tag);
-        fallback.progressed(Some(tag));
+        fallback.install((), tag);
+        fallback.handed_out(Some(tag));
         fallback.failed();
     }
 
@@ -205,9 +265,8 @@ mod tests {
         let mut fallback = two_backends();
         fail_after_keyframe(&mut fallback, 0);
         fail_after_keyframe(&mut fallback, 1);
-        fallback.install(());
-        fallback.started(2);
-        fallback.progressed(Some(3));
+        fallback.install((), 2);
+        fallback.handed_out(Some(3));
         fallback.failed();
         fail_after_keyframe(&mut fallback, 4);
         assert_that!(fallback.backend(), some(eq(&"first")));
@@ -220,23 +279,41 @@ mod tests {
         for tag in [10, 11] {
             fail_after_keyframe(&mut fallback, tag);
         }
-        fallback.install(());
-        fallback.started(12);
-        fallback.progressed(Some(9));
+        fallback.install((), 12);
+        fallback.handed_out(Some(9));
         fallback.failed();
         assert_that!(fallback.backend(), some(eq(&"last")));
     }
 
-    /// The picture a decoder holds goes with it when a new sequence closes it, so it is
-    /// never handed out, nor counted, on the backend chosen for that sequence.
+    /// A new sequence retires the open decoder, which may still hand out its picture, but
+    /// how that goes is never charged to the backend chosen for the new sequence.
     #[test]
-    fn a_pending_picture_goes_with_its_decoder() {
-        let mut fallback = Fallback::<&str, Option<u64>>::new(vec!["first", "last"]);
+    fn a_new_sequence_retires_a_pending_picture() {
+        let mut fallback = two_backends();
         fallback.sequence(b"one");
-        assert_that!(fallback.unopened(), eq(true));
-        fallback.install(Some(7));
+        fallback.install((), 0);
         fallback.sequence(b"two");
-        assert_that!(fallback.active().is_none(), eq(true));
+        assert_that!(fallback.is_open(), eq(false));
+        assert_that!(fallback.hand_out().is_some(), eq(true));
+        fallback.hand_out_failed();
+        fallback.hand_out_incompatible();
+        assert_that!(fallback.hand_out().is_none(), eq(true));
+        fail_after_keyframe(&mut fallback, 1);
+        fail_after_keyframe(&mut fallback, 2);
+        assert_that!(fallback.backend(), some(eq(&"first")));
+    }
+
+    /// A loss retires the open decoder, which keeps its backend, and the next decoder opens
+    /// fresh.
+    #[test]
+    fn a_loss_retires_the_decoder() {
+        let mut fallback = Fallback::<&str, u64>::new(vec!["first", "last"]);
+        fallback.install(1, 0);
+        fallback.retire();
+        assert_that!(fallback.is_open(), eq(false));
+        assert_that!(fallback.active_mut().is_none(), eq(true));
+        fallback.install(2, 5);
+        assert_that!(fallback.active().map(|active| *active.decoder), some(eq(2)));
         assert_that!(fallback.backend(), some(eq(&"first")));
     }
 

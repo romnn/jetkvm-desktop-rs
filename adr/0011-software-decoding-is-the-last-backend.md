@@ -3,7 +3,7 @@
 **Status:** proposed · **Date:** 2026-12-19
 
 Supersedes the sentence of [ADR 3](0003-hardware-decoding-per-platform.md) that there is no
-software decoder, and its sentence that macOS drops its session after lost access units, and refines "No frame is lost" in
+software decoder, and refines "No frame is lost" in
 [ADR 9](0009-latency-first-reliable-on-every-machine.md) for a decoder that cannot keep up.
 
 ## Context
@@ -50,14 +50,17 @@ per thread at 60 frames per second.
     A picture handed out from a unit tagged after the one decoding restarted at is progress and
     clears the count, as tags grow from unit to unit; a late picture from before the restart is
     none, and lost and expired units count nothing.
-    The picture a decoder holds for hand-out belongs to that decoder, and goes with it when a
-    failure or a change of configuration closes it, so it is never charged to another backend.
-    A decoder therefore stays open across lost units on macOS too, as on Linux, waiting for the
-    next random-access picture with its last picture still to be handed out.
+  - *A decoder never spans a gap.*
+    A lost or skipped picture, a failed decode, or a change of the active sequence or codec ends
+    the open decoder's run, and the next random-access picture opens a fresh decoder on the
+    current backend, so no decoder carries reference state across the gap, which an open-GOP
+    stream restarting at a CRA picture would otherwise decode its leading pictures against.
+    The old decoder stays only to hand out a picture it already completed, until the fresh one
+    opens and takes its place; how that hand-out goes counts against no backend.
   - *The last backend is a floor:* failures never end it, only an incompatible stream, whose
     pictures are then skipped without keyframe requests.
   - *A new sequence* (a changed active SPS or codec) starts over at the first backend with nothing
-    counted, also once no backend was left; a codec change always closes the decoder.
+    counted, also once no backend was left.
 
   Errors cannot decide this, as neither their timing nor their code says whose fault they are, in
   FFmpeg 9.1:

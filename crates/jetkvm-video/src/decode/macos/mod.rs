@@ -8,11 +8,11 @@
 //! [`HostPicture`] keeps the newest buffer locked for reading, so the renderer uploads its
 //! planes straight from the memory the decoder wrote, which Apple silicon shares with the GPU.
 //!
-//! The decoder owns its recovery: after lost access units or a failed decode it discards
-//! pictures until the next random-access picture, while the store keeps taking in parameter
-//! sets.
-//! The session stays across lost units, with the picture it decoded last, and closes only on
-//! a failure or a change of configuration, taking that picture with it.
+//! The decoder owns its recovery, and a session never spans a gap: after lost access units,
+//! a skipped picture, a failed decode or a new sequence it discards pictures until the next
+//! random-access picture, which opens a fresh session, while the store keeps taking in
+//! parameter sets.
+//! The old session stays only to hand out the picture it decoded last.
 //! [`Fallback`] decides when software-only sessions take over from hardware-preferred ones:
 //! at once when a session does not open or cannot take the stream's format, and after
 //! three failed restarts in a row otherwise.
@@ -124,13 +124,11 @@ pub enum DecodeError {
 
 pub(crate) struct Decoder {
     /// The ways VideoToolbox is asked to decode, which one is used, and the session open
-    /// with it: none until a random-access picture starts one, and after a failure or a
-    /// change of configuration.
+    /// with it; none takes pictures until a random-access picture opens one, at the start
+    /// and after every gap.
     fallback: Fallback<Engine, Session>,
     /// The parameter sets of the stream, for its codec.
     store: Option<Store>,
-    /// Whether pictures are skipped until the next random-access picture.
-    recovering: bool,
     /// Gains one for each picture VideoToolbox completes.
     pictures: Arc<AtomicU64>,
 }
@@ -162,14 +160,12 @@ impl Decoder {
         Self {
             fallback: Fallback::new(engines),
             store: None,
-            // Decoding starts at a random-access picture.
-            recovering: true,
             pictures,
         }
     }
 
     pub(crate) fn needs_keyframe(&self) -> bool {
-        self.recovering && !self.fallback.exhausted()
+        !self.fallback.is_open() && !self.fallback.exhausted()
     }
 
     pub(crate) fn backend(&self) -> Option<&'static str> {
@@ -180,24 +176,29 @@ impl Decoder {
 
     pub(crate) fn decode(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
         // The pictures after a loss may depend on lost ones, whatever this unit carries, so
-        // decoding resumes at the next random-access picture.
-        self.recovering |= unit.after_loss;
+        // decoding starts afresh at the next random-access picture.
+        if unit.after_loss {
+            self.fallback.retire();
+        }
         let decoded = self.decode_unit(unit);
         if decoded.is_err() {
-            // Decoding resumes at the next random-access picture.
-            self.recovering = true;
+            // Decoding starts afresh at the next random-access picture.
+            self.fallback.retire();
         }
         decoded
     }
 
     pub(crate) fn skip(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
         // The pictures after a loss before this unit, or after its skipped picture, may
-        // depend on what is missing, so decoding resumes at the next random-access picture;
-        // the loss counts even when the unit cannot be read, and a picture already decoded
-        // stays to be handed out.
-        self.recovering |= unit.after_loss;
-        let picture = self.take_in(unit)?.is_some();
-        self.recovering |= picture;
+        // depend on what is missing, so decoding starts afresh at the next random-access
+        // picture; the loss counts even when the unit cannot be read, and a picture already
+        // decoded stays to be handed out.
+        if unit.after_loss {
+            self.fallback.retire();
+        }
+        if self.take_in(unit)?.is_some() {
+            self.fallback.retire();
+        }
         Ok(())
     }
 
@@ -210,8 +211,7 @@ impl Decoder {
             .is_some_and(|store| store.codec() != unit.codec)
         {
             self.store = None;
-            self.fallback.close();
-            self.recovering = true;
+            self.fallback.retire();
         }
         let store = self.store.get_or_insert_with(|| Store::new(unit.codec));
 
@@ -245,8 +245,9 @@ impl Decoder {
         if let Some(chain) = chain {
             self.fallback.sequence(chain.sequence());
         }
-        // While recovering, only a picture decoding can start at is decoded.
-        if self.recovering && !slice.random_access {
+        // Without a session that takes pictures, only a picture decoding can start at is
+        // decoded, which opens a fresh one.
+        if !self.fallback.is_open() && !slice.random_access {
             return Ok(());
         }
 
@@ -270,22 +271,17 @@ impl Decoder {
             }
         }
         if replacement.is_some() {
-            // The old session goes first, so two never hold the hardware at once.
-            self.fallback.close();
+            self.fallback.retire();
         }
 
-        // Decoding (re)starts at this picture when it ends recovery or opens a session.
-        let starts_here = self.recovering || !self.fallback.is_open();
         if !self.fallback.is_open() {
             // The only place a session starts: a random-access picture whose parameter
             // sets have all arrived.
-            // Dependent pictures before it are discarded, and a keyframe missing a set
-            // fails, so that the caller asks for another.
-            if !slice.random_access {
-                self.recovering = true;
-                return Ok(());
-            }
+            // A keyframe missing a set fails, so that the caller asks for another.
             let chain = chain.ok_or(DecodeError::MissingParameterSets)?;
+            // A session still holding a picture from before goes first, so two never hold
+            // the hardware at once.
+            self.fallback.close();
             while let Some(&engine) = self.fallback.backend() {
                 let format = match replacement.take() {
                     Some(format) => format,
@@ -293,7 +289,7 @@ impl Decoder {
                 };
                 match Session::open(unit.codec, format, engine) {
                     Ok(session) => {
-                        self.fallback.install(session);
+                        self.fallback.install(session, unit.tag);
                         break;
                     }
                     Err(err) => {
@@ -311,9 +307,6 @@ impl Decoder {
                     }
                 }
             }
-        }
-        if starts_here {
-            self.fallback.started(unit.tag);
         }
         // Once no engine takes the stream, its pictures are skipped.
         let Some(Active {
@@ -333,9 +326,6 @@ impl Decoder {
                     color_space,
                     tag: unit.tag,
                 });
-                if slice.random_access {
-                    self.recovering = false;
-                }
                 Ok(())
             }
             // Without temporal processing, VideoToolbox returns each picture before the
@@ -356,7 +346,7 @@ impl Decoder {
     pub(crate) fn take_picture(&mut self) -> Result<Option<DecodedFrame>, DecodeError> {
         let Some(picture) = self
             .fallback
-            .active_mut()
+            .hand_out()
             .and_then(|active| active.decoder.newest.take())
         else {
             return Ok(None);
@@ -364,7 +354,7 @@ impl Decoder {
         let tag = Some(picture.tag);
         match HostPicture::new(picture) {
             Ok(host) => {
-                self.fallback.progressed(tag);
+                self.fallback.handed_out(tag);
                 Ok(Some(DecodedFrame {
                     picture: crate::frame::Picture::Host(host),
                     tag,
@@ -374,11 +364,10 @@ impl Decoder {
                 // A picture in a format the renderer does not take proves the engine cannot
                 // take the stream; any other failure only counts against it.
                 if matches!(err, DecodeError::PixelFormat { .. }) {
-                    self.fallback.incompatible();
+                    self.fallback.hand_out_incompatible();
                 } else {
-                    self.fallback.failed();
+                    self.fallback.hand_out_failed();
                 }
-                self.recovering = true;
                 Err(err)
             }
         }

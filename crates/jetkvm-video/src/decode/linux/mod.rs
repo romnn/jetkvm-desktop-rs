@@ -14,8 +14,10 @@
 //! open or cannot take the stream's format, and after three failed restarts in a row
 //! otherwise; the last backend gives way only to a stream it cannot take.
 //!
-//! The decoder owns recovery: after lost access units or a failed decode it skips pictures
-//! until the next random-access picture, and a decoder only ever opens at one.
+//! The decoder owns recovery, and a decoder never spans a gap: after lost access units, a
+//! skipped picture, a failed decode or a new sequence it skips pictures until the next
+//! random-access picture, which opens a fresh decoder; the old one stays only to hand out a
+//! picture it completed.
 //! Every picture goes to FFmpeg with the chain of parameter sets it uses whenever FFmpeg
 //! was not sent that chain last.
 
@@ -154,12 +156,11 @@ fn backends(video: &VideoContext) -> Vec<Box<dyn Backend>> {
 }
 
 pub(crate) struct Decoder {
-    /// The backends, which one decodes, and the decoder open on it.
+    /// The backends, which one decodes, and the decoder open on it; none takes pictures
+    /// until a random-access picture opens one, at the start and after every gap.
     fallback: Fallback<Box<dyn Backend>, OpenDecoder>,
     /// The stream's parameter sets, for its codec.
     feed: Option<Feed>,
-    /// Whether pictures are skipped until the next random-access picture.
-    recovering: bool,
     /// Gains one for each picture FFmpeg completes.
     pictures: Arc<AtomicU64>,
 }
@@ -169,14 +170,12 @@ impl Decoder {
         Self {
             fallback: Fallback::new(backends(video)),
             feed: None,
-            // Decoding starts at a random-access picture.
-            recovering: true,
             pictures,
         }
     }
 
     pub(crate) fn needs_keyframe(&self) -> bool {
-        self.recovering && !self.fallback.exhausted()
+        !self.fallback.is_open() && !self.fallback.exhausted()
     }
 
     pub(crate) fn backend(&self) -> Option<&'static str> {
@@ -185,23 +184,28 @@ impl Decoder {
 
     pub(crate) fn decode(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
         // The pictures after a loss may depend on lost ones, whatever this unit carries, so
-        // decoding resumes at the next random-access picture.
-        self.recovering |= unit.after_loss;
+        // decoding starts afresh at the next random-access picture.
+        if unit.after_loss {
+            self.fallback.retire();
+        }
         let decoded = self.decode_unit(unit);
         if decoded.is_err() {
-            // Decoding resumes at the next random-access picture.
-            self.recovering = true;
+            // Decoding starts afresh at the next random-access picture.
+            self.fallback.retire();
         }
         decoded
     }
 
     pub(crate) fn skip(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
         // The pictures after a loss before this unit, or after its skipped picture, may
-        // depend on what is missing, so decoding resumes at the next random-access picture;
-        // the loss counts even when the unit cannot be read.
-        self.recovering |= unit.after_loss;
-        let picture = self.take_in(unit.codec, unit.data)?.is_some();
-        self.recovering |= picture;
+        // depend on what is missing, so decoding starts afresh at the next random-access
+        // picture; the loss counts even when the unit cannot be read.
+        if unit.after_loss {
+            self.fallback.retire();
+        }
+        if self.take_in(unit.codec, unit.data)?.is_some() {
+            self.fallback.retire();
+        }
         Ok(())
     }
 
@@ -211,8 +215,7 @@ impl Decoder {
         // A new codec needs a new decoder.
         if self.feed.as_ref().is_some_and(|feed| feed.codec() != codec) {
             self.feed = None;
-            self.fallback.close();
-            self.recovering = true;
+            self.fallback.retire();
         }
         self.feed
             .get_or_insert_with(|| Feed::new(codec))
@@ -236,27 +239,17 @@ impl Decoder {
         if let Ok(chain) = chain {
             self.fallback.sequence(chain.sequence());
         }
-        // FFmpeg is sent only pictures, and while recovering only those decoding can start
-        // at.
-        if self.recovering && !slice.random_access {
+        // Without a decoder that takes pictures, FFmpeg is sent only a picture decoding can
+        // start at, which opens a fresh one.
+        if !self.fallback.is_open() && !slice.random_access {
             return Ok(());
         }
         chain?;
-        // Decoding (re)starts at this picture when it ends recovery or opens a decoder,
-        // which happens only at a picture decoding can start at.
-        let starts_here = self.recovering || !self.fallback.is_open();
         if !self.fallback.is_open() {
-            if !slice.random_access {
-                self.recovering = true;
-                return Ok(());
-            }
-            if !open(&mut self.fallback, codec)? {
+            if !open(&mut self.fallback, codec, tag)? {
                 return Ok(());
             }
             feed.decoder_opened();
-        }
-        if starts_here {
-            self.fallback.started(tag);
         }
         let packet = feed.packet(slice, data)?;
         let Some(Active { decoder: open, .. }) = self.fallback.active_mut() else {
@@ -264,29 +257,22 @@ impl Decoder {
         };
         let sent = open.send(&packet, tag, &self.pictures);
         let refused = open.refused();
-        match &sent {
-            Ok(()) => {
-                if slice.random_access {
-                    self.recovering = false;
-                }
-            }
-            Err(err) => {
-                let backend = self.fallback.backend().map(|backend| backend.name());
-                tracing::warn!(%err, ?backend, ?codec, refused, "decoding failed on the backend");
-                // A refused hardware format proves the backend cannot take the stream;
-                // any other failure only counts against it.
-                if refused {
-                    self.fallback.incompatible();
-                } else {
-                    self.fallback.failed();
-                }
+        if let Err(err) = &sent {
+            let backend = self.fallback.backend().map(|backend| backend.name());
+            tracing::warn!(%err, ?backend, ?codec, refused, "decoding failed on the backend");
+            // A refused hardware format proves the backend cannot take the stream; any
+            // other failure only counts against it.
+            if refused {
+                self.fallback.incompatible();
+            } else {
+                self.fallback.failed();
             }
         }
         sent
     }
 
     pub(crate) fn take_picture(&mut self) -> Result<Option<DecodedFrame>, DecodeError> {
-        let Some(Active { backend, decoder }) = self.fallback.active_mut() else {
+        let Some(Active { backend, decoder }) = self.fallback.hand_out() else {
             return Ok(None);
         };
         let name = backend.name();
@@ -294,25 +280,28 @@ impl Decoder {
         match &picture {
             Ok(frame) => self
                 .fallback
-                .progressed(frame.as_ref().and_then(DecodedFrame::tag)),
+                .handed_out(frame.as_ref().and_then(DecodedFrame::tag)),
             Err(err) => {
                 tracing::warn!(%err, backend = name, "handing a picture out failed");
                 // A picture in a format the renderer does not take proves the backend
                 // cannot take the stream; any other failure only counts against it.
                 if matches!(err, DecodeError::PixelFormat(_)) {
-                    self.fallback.incompatible();
+                    self.fallback.hand_out_incompatible();
                 } else {
-                    self.fallback.failed();
+                    self.fallback.hand_out_failed();
                 }
-                self.recovering = true;
             }
         }
         picture
     }
 }
 
-/// Opens a decoder for `codec` on the current backend of `fallback`, or on the next ones as each
-/// proves unable to; returns `false`, quietly, once no backend takes the stream.
+/// Opens a fresh decoder for `codec` at the random-access picture tagged `tag`, on the
+/// current backend of `fallback` or on the next ones as each proves unable to; returns
+/// `false`, quietly, once no backend takes the stream.
+///
+/// A decoder still holding a picture from before goes first, so two never hold the
+/// hardware at once.
 ///
 /// # Errors
 ///
@@ -321,13 +310,15 @@ impl Decoder {
 fn open(
     fallback: &mut Fallback<Box<dyn Backend>, OpenDecoder>,
     codec: Codec,
+    tag: u64,
 ) -> Result<bool, DecodeError> {
+    fallback.close();
     while let Some(backend) = fallback.backend() {
         let name = backend.name();
         match OpenDecoder::open(codec, backend.as_ref()) {
             Ok(open) => {
                 tracing::info!(backend = name, ?codec, "decoder open");
-                fallback.install(open);
+                fallback.install(open, tag);
                 return Ok(true);
             }
             Err(err) => {
@@ -667,6 +658,7 @@ unsafe fn accept_frames(
 mod tests {
     use super::*;
     use googletest::prelude::*;
+    use std::sync::atomic::AtomicUsize;
 
     /// Empty access units are ignored instead of flushing the decoder into EOF.
     #[test]
@@ -695,7 +687,7 @@ mod tests {
             tag: 0,
         })?;
         assert_that!(decoder.fallback.is_open(), eq(false));
-        assert_that!(decoder.recovering, eq(true));
+        assert_that!(decoder.needs_keyframe(), eq(true));
         Ok(())
     }
 
@@ -704,16 +696,63 @@ mod tests {
     /// against the references the loss broke.
     #[test]
     fn loss_on_a_unit_without_a_picture_starts_recovery() -> googletest::Result<()> {
-        let mut decoder = Decoder::with_context(&VideoContext::default(), Arc::default());
-        decoder.recovering = false;
+        let mut decoder = Decoder::with_context(&VideoContext::software(), Arc::default());
+        decoder.decode(unit(Codec::H264, &H264_SEQUENCE, 0))?;
+        decoder.decode(unit(Codec::H264, &H264_PICTURE, 1))?;
+        assert_that!(decoder.needs_keyframe(), eq(false));
         decoder.decode(AccessUnit {
-            codec: Codec::H264,
-            data: &H264_SEQUENCE,
             after_loss: true,
-            tag: 0,
+            ..unit(Codec::H264, &H264_SEQUENCE, 2)
         })?;
-        assert_that!(decoder.recovering, eq(true));
+        assert_that!(decoder.needs_keyframe(), eq(true));
         Ok(())
+    }
+
+    /// A loss ends the open decoder's run: it still hands out the picture it completed,
+    /// and the next keyframe opens a fresh decoder rather than reach the old one.
+    #[test]
+    fn a_loss_closes_the_decoder_and_the_keyframe_opens_a_fresh_one() -> googletest::Result<()> {
+        let opens = Arc::new(AtomicUsize::new(0));
+        let mut decoder = Decoder::with_context(&VideoContext::software(), Arc::default());
+        decoder.fallback = Fallback::new(vec![Box::new(Counted(Arc::clone(&opens)))]);
+        decoder.decode(unit(Codec::H265, &H265_SEQUENCE, 0))?;
+        decoder.decode(unit(Codec::H265, &H265_PICTURE, 1))?;
+        decoder.decode(unit(Codec::H265, &H265_PICTURE, 2))?;
+        assert_that!(opens.load(Ordering::Relaxed), eq(1));
+        decoder.decode(AccessUnit {
+            after_loss: true,
+            ..unit(Codec::H265, &H265_SEQUENCE, 3)
+        })?;
+        assert_that!(decoder.fallback.is_open(), eq(false));
+        assert_that!(
+            decoder.take_picture()?.and_then(|frame| frame.tag()),
+            some(eq(2))
+        );
+        decoder.decode(unit(Codec::H265, &H265_PICTURE, 4))?;
+        assert_that!(opens.load(Ordering::Relaxed), eq(2));
+        assert_that!(
+            decoder.take_picture()?.and_then(|frame| frame.tag()),
+            some(eq(4))
+        );
+        Ok(())
+    }
+
+    /// A software backend that counts the decoders opened on it.
+    struct Counted(Arc<AtomicUsize>);
+
+    impl Backend for Counted {
+        fn name(&self) -> &'static str {
+            "counted"
+        }
+
+        fn hardware(&self) -> Result<Option<Hardware>, DecodeError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(None)
+        }
+
+        fn picture(&mut self, frame: Frame) -> Result<Picture, DecodeError> {
+            Ok(Picture::Host(HostPicture::new(frame)?))
+        }
     }
 
     /// The software backend decodes both codecs into planar pictures the renderer draws,
