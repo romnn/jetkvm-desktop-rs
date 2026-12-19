@@ -55,6 +55,40 @@ pub struct ColorSpace {
     pub matrix: ColorMatrix,
     /// Whether samples use the full 0 to 255 range rather than 16 to 235.
     pub full_range: bool,
+    /// Where the chroma samples sit among the luma samples.
+    pub chroma_siting: ChromaSiting,
+}
+
+/// Where the chroma samples of a 4:2:0 picture sit among the luma samples, along each axis.
+///
+/// The default is H.264's and H.265's: horizontally with the first of each two luma
+/// samples, and vertically midway between the two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChromaSiting {
+    /// Where the chroma samples sit horizontally.
+    pub horizontal: Siting,
+    /// Where the chroma samples sit vertically.
+    pub vertical: Siting,
+}
+
+impl Default for ChromaSiting {
+    fn default() -> Self {
+        Self {
+            horizontal: Siting::First,
+            vertical: Siting::Midway,
+        }
+    }
+}
+
+/// Where a chroma sample sits along one axis, relative to the two luma samples it covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Siting {
+    /// On the first luma sample: left or top.
+    First,
+    /// Midway between the two luma samples.
+    Midway,
+    /// On the second luma sample: bottom, as some streams sit their chroma vertically.
+    Second,
 }
 
 /// A YUV to RGB conversion matrix.
@@ -122,6 +156,14 @@ impl DecodedFrame {
             Picture::Gpu(picture) => picture.color_space(),
         }
     }
+    /// Returns how the picture's planes are laid out; pictures on the GPU are NV12.
+    #[must_use]
+    pub fn layout(&self) -> Layout {
+        match &self.picture {
+            Picture::Host(picture) => picture.planes().layout(),
+            Picture::Gpu(_) => Layout::Nv12,
+        }
+    }
 }
 
 impl std::fmt::Debug for DecodedFrame {
@@ -150,7 +192,7 @@ pub(crate) type HostPlanes<'a> = Planes<Plane<'a>>;
 /// How the planes of a picture are laid out, which picks the textures it is uploaded into
 /// and the shader that reads them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Layout {
+pub enum Layout {
     /// NV12: luma, and chroma interleaved.
     Nv12,
     /// Planar 4:2:0, such as FFmpeg's `yuv420p`: luma, blue chroma and red chroma.

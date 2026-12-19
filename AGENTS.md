@@ -6,6 +6,8 @@
   Services channels.
 - `crates/jetkvm-video`: hardware decoding per platform, and drawing frames with wgpu.
 - `crates/jetkvm-desktop`: the window, input and panels, the only crate that knows winit and egui.
+- `crates/offscreen`: draws with wgpu into an offscreen target and reads it back, for the
+  renderer's GPU tests and its scaling benchmark only.
 
 ## Decisions
 
@@ -56,6 +58,16 @@ after any GPU copy of it had finished, and when the renderer took it and `presen
 A session times its access units only while `jetkvm_latency` is on.
 Every surface reconfigure logs its reason and how long it waited for the decoder's queues;
 `jetkvm_client=debug` adds each keyframe request.
+
+To measure the GPU time of each scaling algorithm, run
+`cargo run --release -p jetkvm-video --example scaling -- clip.h265 [dir]`, which also writes what
+each draws at 800x450 to `dir`; `--nv12` draws a hardware decoder's NV12 picture, read back to
+host memory, instead of a software one's planar picture, and the example prints the backend and
+layout it got.
+It shares no Vulkan device with a decoder, so it never draws pictures kept on the GPU.
+`WGPU_ADAPTER_NAME=llvmpipe` measures on lavapipe, on the CPU, where `--draws 20` keeps it short.
+The renderer's checks that draw on a GPU are ignored by default:
+`cargo nextest run -p jetkvm-video --run-ignored all render::` runs them where an adapter is.
 
 To measure whether a CPU keeps up in software, decode an Annex B file with
 `cargo run --release -p jetkvm-video --example decode -- clip.h265`, under `taskset` to limit the

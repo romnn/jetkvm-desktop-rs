@@ -6,7 +6,7 @@ use std::ptr::NonNull;
 use ffmpeg_sys_next as ffi;
 
 use super::DecodeError;
-use crate::frame::{ColorMatrix, ColorSpace};
+use crate::frame::{ChromaSiting, ColorMatrix, ColorSpace, Siting};
 
 /// An owned FFmpeg frame.
 pub(super) struct Frame(NonNull<ffi::AVFrame>);
@@ -58,7 +58,26 @@ impl Frame {
         ColorSpace {
             matrix,
             full_range: raw.color_range == ffi::AVColorRange::AVCOL_RANGE_JPEG,
+            chroma_siting: chroma_siting(raw.chroma_location),
         }
+    }
+}
+
+/// Returns where FFmpeg's chroma `location` sits the chroma; a stream that does not say
+/// sits it left, as H.264 and H.265 do by default.
+fn chroma_siting(location: ffi::AVChromaLocation) -> ChromaSiting {
+    use ffi::AVChromaLocation as Location;
+    let (horizontal, vertical) = match location {
+        Location::AVCHROMA_LOC_CENTER => (Siting::Midway, Siting::Midway),
+        Location::AVCHROMA_LOC_TOPLEFT => (Siting::First, Siting::First),
+        Location::AVCHROMA_LOC_TOP => (Siting::Midway, Siting::First),
+        Location::AVCHROMA_LOC_BOTTOMLEFT => (Siting::First, Siting::Second),
+        Location::AVCHROMA_LOC_BOTTOM => (Siting::Midway, Siting::Second),
+        _ => (Siting::First, Siting::Midway),
+    };
+    ChromaSiting {
+        horizontal,
+        vertical,
     }
 }
 
@@ -204,5 +223,53 @@ pub(super) fn alloc_error(step: &'static str) -> DecodeError {
     DecodeError::Ffmpeg {
         step,
         message: "out of memory".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+
+    /// Each of FFmpeg's chroma locations maps to its siting, and an unspecified one to left.
+    #[test]
+    fn chroma_locations_map_to_their_siting() {
+        use ffi::AVChromaLocation as Location;
+        let siting = |horizontal, vertical| ChromaSiting {
+            horizontal,
+            vertical,
+        };
+        for (location, expected) in [
+            (
+                Location::AVCHROMA_LOC_UNSPECIFIED,
+                siting(Siting::First, Siting::Midway),
+            ),
+            (
+                Location::AVCHROMA_LOC_LEFT,
+                siting(Siting::First, Siting::Midway),
+            ),
+            (
+                Location::AVCHROMA_LOC_CENTER,
+                siting(Siting::Midway, Siting::Midway),
+            ),
+            (
+                Location::AVCHROMA_LOC_TOPLEFT,
+                siting(Siting::First, Siting::First),
+            ),
+            (
+                Location::AVCHROMA_LOC_TOP,
+                siting(Siting::Midway, Siting::First),
+            ),
+            (
+                Location::AVCHROMA_LOC_BOTTOMLEFT,
+                siting(Siting::First, Siting::Second),
+            ),
+            (
+                Location::AVCHROMA_LOC_BOTTOM,
+                siting(Siting::Midway, Siting::Second),
+            ),
+        ] {
+            assert_that!(chroma_siting(location), eq(expected), "{location:?}");
+        }
     }
 }

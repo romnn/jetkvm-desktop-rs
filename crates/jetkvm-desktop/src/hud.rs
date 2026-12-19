@@ -17,6 +17,7 @@ use egui::{Color32, FontId, Id, LayerId, Order, Pos2, Rect, Vec2};
 use jetkvm_client::session::{Statistics, VideoCodec, VideoStatistics};
 use jetkvm_client::state::VideoState;
 use jetkvm_client::system_state::{self, Feed, SystemState};
+use jetkvm_video::Scaling;
 use tokio::sync::watch;
 
 use crate::pipeline::PictureReport;
@@ -72,8 +73,17 @@ pub struct Hud {
     picture: Option<PictureReport>,
     /// The counts as of the last sample, from which the next computes its rates.
     baseline: Option<Baseline>,
-    /// The text of the last sample, which egui lays out and caches.
-    text: Option<LayoutJob>,
+    /// The text of the last sample.
+    sampled: Option<String>,
+    /// What the HUD shows, until the next sample or another scaling.
+    shown: Option<Shown>,
+}
+
+/// The text the HUD shows: the last sample, then the row of the scaling it was composed with.
+struct Shown {
+    scaling: Scaling,
+    /// The text, which egui lays out and caches.
+    job: LayoutJob,
 }
 
 /// The counts as of one sample.
@@ -110,7 +120,8 @@ impl Hud {
             device: None,
             picture: None,
             baseline: None,
-            text: None,
+            sampled: None,
+            shown: None,
         }
     }
 
@@ -120,7 +131,8 @@ impl Hud {
         self.device = device;
         self.picture = None;
         self.baseline = None;
-        self.text = None;
+        self.sampled = None;
+        self.shown = None;
     }
 
     /// Keeps what the picture the renderer just installed is.
@@ -154,22 +166,41 @@ impl Hud {
             .map(|row| row.trim_end())
             .collect::<Vec<_>>()
             .join("\n");
-        tracing::debug!("\n{text}");
-        self.text = Some(LayoutJob::simple(
-            text,
-            FontId::monospace(FONT_SIZE),
-            TEXT_COLOR,
-            f32::INFINITY,
-        ));
+        self.sampled = Some(text);
+        self.shown = None;
     }
 
-    /// Paints the last sample's text in the bottom-right corner of `video`.
-    pub fn paint(&self, context: &egui::Context, video: Rect) {
-        let Some(text) = &self.text else {
+    /// Returns the last sample's text followed by the row of the `scaling` the window draws
+    /// with now, or `None` before the first sample; composes and logs it only when the sample
+    /// or the scaling changed.
+    fn shown(&mut self, scaling: Scaling) -> Option<&LayoutJob> {
+        if self
+            .shown
+            .as_ref()
+            .is_none_or(|shown| shown.scaling != scaling)
+        {
+            let sampled = self.sampled.as_ref()?;
+            let text = [sampled.clone(), format!("scaling    {scaling}")].join("\n");
+            tracing::debug!("\n{text}");
+            let job = LayoutJob::simple(
+                text,
+                FontId::monospace(FONT_SIZE),
+                TEXT_COLOR,
+                f32::INFINITY,
+            );
+            self.shown = Some(Shown { scaling, job });
+        }
+        self.shown.as_ref().map(|shown| &shown.job)
+    }
+
+    /// Paints the last sample's text, with the current `scaling`, in the bottom-right corner
+    /// of `video`.
+    pub fn paint(&mut self, context: &egui::Context, video: Rect, scaling: Scaling) {
+        let Some(job) = self.shown(scaling) else {
             return;
         };
         let painter = context.layer_painter(LayerId::new(Order::Background, Id::unique("hud")));
-        let galley = painter.layout_job(text.clone());
+        let galley = painter.layout_job(job.clone());
         let size = galley.size() + Vec2::splat(2.0 * PADDING);
         let corner = video.right_bottom() - Vec2::splat(MARGIN);
         let background = Rect::from_min_max(corner - size, corner);
@@ -449,7 +480,8 @@ mod tests {
 
     /// The first sample of a session only sets the baseline, so every rate shows as unknown,
     /// while the ICE round trip shows before any video report, and jitter and loss stay
-    /// unknown until a receiver report measured them.
+    /// unknown until a receiver report measured them; the scaling row follows the setting
+    /// between samples.
     #[test]
     fn the_first_sample_shows_only_what_was_measured() {
         let mut hud = Hud::new(false);
@@ -468,7 +500,7 @@ mod tests {
             },
             &local,
         );
-        let text = hud.text.map(|job| job.text);
+        let text = hud.shown(Scaling::Lanczos).map(|job| job.text.clone());
         assert_that!(text, some(contains_substring("received        – fps")));
         assert_that!(
             text,
@@ -477,6 +509,12 @@ mod tests {
             ))
         );
         assert_that!(text, some(contains_substring("RR loss         – %")));
+        assert_that!(text, some(contains_substring("scaling    lanczos")));
+        // The scaling row follows the setting between samples.
+        assert_that!(
+            hud.shown(Scaling::Area).map(|job| job.text.clone()),
+            some(contains_substring("scaling    area"))
+        );
     }
 
     /// The device's rows show its state while the newest live report is at most three

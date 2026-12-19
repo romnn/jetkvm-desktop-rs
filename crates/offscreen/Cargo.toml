@@ -1,0 +1,18 @@
+[package]
+name = "offscreen"
+description = "Draws with wgpu into an offscreen target and reads it back, for tests and benchmarks"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt"] }
+wgpu = "30"
+
+[lints]
+workspace = true

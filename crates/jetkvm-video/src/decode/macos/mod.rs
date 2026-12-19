@@ -29,6 +29,10 @@ use objc2_core_media::{
     CMBlockBuffer, CMFormatDescription, CMSampleBuffer, CMTime,
     CMVideoFormatDescriptionCreateFromH264ParameterSets,
     CMVideoFormatDescriptionCreateFromHEVCParameterSets, kCMBlockBufferAssureMemoryNowFlag,
+    kCMFormatDescriptionChromaLocation_Bottom, kCMFormatDescriptionChromaLocation_BottomLeft,
+    kCMFormatDescriptionChromaLocation_Center, kCMFormatDescriptionChromaLocation_Top,
+    kCMFormatDescriptionChromaLocation_TopLeft,
+    kCMFormatDescriptionExtension_ChromaLocationTopField,
     kCMFormatDescriptionExtension_FullRangeVideo, kCMFormatDescriptionExtension_YCbCrMatrix,
     kCMFormatDescriptionYCbCrMatrix_ITU_R_601_4,
 };
@@ -53,7 +57,8 @@ use crate::decode::annex_b::{self, FirstSlice, Nal};
 use crate::decode::fallback::{Active, Fallback};
 use crate::decode::store::{Chain, OutOfRange, Store};
 use crate::frame::{
-    AccessUnit, Codec, ColorMatrix, ColorSpace, DecodedFrame, FrameSize, HostPlanes, Plane,
+    AccessUnit, ChromaSiting, Codec, ColorMatrix, ColorSpace, DecodedFrame, FrameSize, HostPlanes,
+    Plane, Siting,
 };
 
 pub(crate) use crate::decode::host_only::GpuPicture;
@@ -923,15 +928,17 @@ impl Drop for LockedBuffer {
 /// Returns the colours that the parameter sets behind `format` describe.
 ///
 /// A stream that names no matrix is treated as BT.709, the matrix of high-definition video,
-/// and one that does not claim the full range as limited range.
+/// one that does not claim the full range as limited range, and one that does not place
+/// its chroma as sited left, as H.264 and H.265 do by default.
 fn color_space(format: &CMFormatDescription) -> ColorSpace {
     // SAFETY: the keys and the value are CoreMedia's constant strings, and the extensions
     // come from a valid format description.
-    let (bt601, matrix, full_range) = unsafe {
+    let (bt601, matrix, full_range, location) = unsafe {
         (
             kCMFormatDescriptionYCbCrMatrix_ITU_R_601_4,
             format.extension(kCMFormatDescriptionExtension_YCbCrMatrix),
             format.extension(kCMFormatDescriptionExtension_FullRangeVideo),
+            format.extension(kCMFormatDescriptionExtension_ChromaLocationTopField),
         )
     };
     let bt601: &CFType = bt601;
@@ -944,7 +951,56 @@ fn color_space(format: &CMFormatDescription) -> ColorSpace {
             .downcast_ref::<CFBoolean>()
             .is_some_and(CFBoolean::as_bool)
     });
-    ColorSpace { matrix, full_range }
+    ColorSpace {
+        matrix,
+        full_range,
+        chroma_siting: location
+            .map_or_else(ChromaSiting::default, |location| chroma_siting(&location)),
+    }
+}
+
+/// Returns where the chroma sits for `CoreMedia`'s chroma `location`; any other location
+/// sits it left, as H.264 and H.265 do by default.
+fn chroma_siting(location: &CFType) -> ChromaSiting {
+    // SAFETY: the values are CoreMedia's constant strings.
+    let locations = unsafe {
+        [
+            (
+                kCMFormatDescriptionChromaLocation_Center,
+                Siting::Midway,
+                Siting::Midway,
+            ),
+            (
+                kCMFormatDescriptionChromaLocation_TopLeft,
+                Siting::First,
+                Siting::First,
+            ),
+            (
+                kCMFormatDescriptionChromaLocation_Top,
+                Siting::Midway,
+                Siting::First,
+            ),
+            (
+                kCMFormatDescriptionChromaLocation_BottomLeft,
+                Siting::First,
+                Siting::Second,
+            ),
+            (
+                kCMFormatDescriptionChromaLocation_Bottom,
+                Siting::Midway,
+                Siting::Second,
+            ),
+        ]
+    };
+    locations
+        .into_iter()
+        .find(|&(value, _, _)| *location == *AsRef::<CFType>::as_ref(value))
+        .map_or_else(ChromaSiting::default, |(_, horizontal, vertical)| {
+            ChromaSiting {
+                horizontal,
+                vertical,
+            }
+        })
 }
 
 /// Returns the CoreVideo code of NV12 in the full or the limited range.
@@ -1005,4 +1061,58 @@ unsafe fn created<T: Type>(
         // SAFETY: the caller owns the reference, which moves into the `CFRetained`.
         .map(|object| unsafe { CFRetained::from_raw(object) })
         .ok_or(DecodeError::Missing { step })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+    use objc2_core_media::{
+        kCMFormatDescriptionChromaLocation_DV420, kCMFormatDescriptionChromaLocation_Left,
+    };
+
+    /// Each of `CoreMedia`'s chroma locations maps to its siting, and any other to left.
+    #[test]
+    fn chroma_locations_map_to_their_siting() {
+        let siting = |horizontal, vertical| ChromaSiting {
+            horizontal,
+            vertical,
+        };
+        // SAFETY: the values are CoreMedia's constant strings.
+        let cases = unsafe {
+            [
+                (
+                    kCMFormatDescriptionChromaLocation_Left,
+                    siting(Siting::First, Siting::Midway),
+                ),
+                (
+                    kCMFormatDescriptionChromaLocation_DV420,
+                    siting(Siting::First, Siting::Midway),
+                ),
+                (
+                    kCMFormatDescriptionChromaLocation_Center,
+                    siting(Siting::Midway, Siting::Midway),
+                ),
+                (
+                    kCMFormatDescriptionChromaLocation_TopLeft,
+                    siting(Siting::First, Siting::First),
+                ),
+                (
+                    kCMFormatDescriptionChromaLocation_Top,
+                    siting(Siting::Midway, Siting::First),
+                ),
+                (
+                    kCMFormatDescriptionChromaLocation_BottomLeft,
+                    siting(Siting::First, Siting::Second),
+                ),
+                (
+                    kCMFormatDescriptionChromaLocation_Bottom,
+                    siting(Siting::Midway, Siting::Second),
+                ),
+            ]
+        };
+        for (location, expected) in cases {
+            assert_that!(chroma_siting(location.as_ref()), eq(expected), "{location}");
+        }
+    }
 }
