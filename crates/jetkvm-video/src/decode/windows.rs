@@ -15,6 +15,8 @@
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::ptr::{self, NonNull};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
@@ -127,20 +129,27 @@ pub(crate) struct Decoder {
     /// Whether pictures are skipped until the next random-access picture: at the start,
     /// after lost access units, and after a failure.
     recovering: bool,
+    /// Gains one for each picture the decoder transform completes.
+    pictures: Arc<AtomicU64>,
 }
 
 impl Decoder {
     /// Returns a decoder that opens the hardware at the first random-access picture.
-    pub(crate) fn with_context(_video: &VideoContext) -> Self {
+    pub(crate) fn with_context(_video: &VideoContext, pictures: Arc<AtomicU64>) -> Self {
         Self {
             session: None,
             feed: None,
             recovering: true,
+            pictures,
         }
     }
 
     pub(crate) fn needs_keyframe(&self) -> bool {
         self.recovering
+    }
+
+    pub(crate) fn backend(&self) -> Option<&'static str> {
+        self.session.as_ref().map(|_| "media foundation")
     }
 
     pub(crate) fn decode(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
@@ -184,10 +193,13 @@ impl Decoder {
             feed.decoder_opened();
             session
         };
-        session.decode(AccessUnit {
-            data: &feed.packet(slice, unit.data)?,
-            ..unit
-        })?;
+        session.decode(
+            AccessUnit {
+                data: &feed.packet(slice, unit.data)?,
+                ..unit
+            },
+            &self.pictures,
+        )?;
         self.recovering &= !slice.random_access;
         Ok(())
     }
@@ -264,13 +276,14 @@ impl Session {
         })
     }
 
-    fn decode(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
+    /// Decodes `unit`, counting each picture the decoder completes in `pictures`.
+    fn decode(&mut self, unit: AccessUnit<'_>, pictures: &AtomicU64) -> Result<(), DecodeError> {
         let sample = input_sample(unit)?;
         // SAFETY: decoders have one input stream, number zero, and the drain after every
         // unit leaves the decoder ready for input.
         unsafe { self.transform.decoder.ProcessInput(0, &sample, 0) }
             .at("IMFTransform::ProcessInput")?;
-        self.drain()
+        self.drain(pictures)
     }
 
     fn take_picture(&mut self) -> Result<Option<DecodedFrame>, DecodeError> {
@@ -288,9 +301,9 @@ impl Session {
         }))
     }
 
-    /// Takes every picture the decoder has completed, keeping the newest, until it needs
-    /// more input.
-    fn drain(&mut self) -> Result<(), DecodeError> {
+    /// Takes every picture the decoder has completed, counting each in `pictures` and
+    /// keeping the newest, until it needs more input.
+    fn drain(&mut self, pictures: &AtomicU64) -> Result<(), DecodeError> {
         loop {
             let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
                 dwStreamID: 0,
@@ -317,6 +330,7 @@ impl Session {
                             lack: "output a picture before naming its size",
                         })?;
                         self.newest = Some(Picture { sample, format });
+                        pictures.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),

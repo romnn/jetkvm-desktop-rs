@@ -16,3 +16,6 @@
 - **Power the target on and off** through the ATX or DC power extension or Wake-on-LAN, from the
   Machine menu or `jetkvm-desktop machine`, each action confirmed first.
 - **Prebuilt binaries for Linux, macOS and Windows, and a Homebrew cask.**
+- **A heads-up display with `--hud`:** the frames received, decoded and shown per second, the
+  latency from a frame's first packet, the bitrate, ICE round trip, jitter, loss, and the NACKs
+  and PLIs sent.

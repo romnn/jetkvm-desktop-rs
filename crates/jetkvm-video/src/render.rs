@@ -213,10 +213,13 @@ impl VideoRenderer {
         )
     }
 
-    /// Makes `frame` the picture to draw, replacing the one drawn.
+    /// Makes `frame` the picture to draw, replacing the one drawn, and returns whether it
+    /// did.
     ///
     /// A picture in host memory is uploaded at once; a picture on the GPU is sampled where
     /// it is.
+    /// A picture without pixels, or larger than `device` takes textures, is dropped and the
+    /// previous picture stays.
     /// When [`Self::draws_decoder_images`], the GPU must have finished every draw submitted
     /// so far.
     ///
@@ -229,7 +232,7 @@ impl VideoRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         frame: DecodedFrame,
-    ) -> Result<(), DecodeError> {
+    ) -> Result<bool, DecodeError> {
         let size = frame.size();
         let max_dimension = device.limits().max_texture_dimension_2d;
         if size.width == 0
@@ -237,7 +240,7 @@ impl VideoRenderer {
             || size.width > max_dimension
             || size.height > max_dimension
         {
-            return Ok(());
+            return Ok(false);
         }
         let color_space = frame.color_space();
         match frame.picture {
@@ -280,7 +283,7 @@ impl VideoRenderer {
             queue.write_buffer(&self.conversion, 0, bytemuck::bytes_of(&conversion));
             self.color_space = color_space;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Draws the current picture into `viewport` of the pass's target; draws nothing before

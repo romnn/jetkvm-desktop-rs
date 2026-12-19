@@ -15,7 +15,7 @@ use tokio::sync::oneshot;
 use winit::event_loop::EventLoopProxy;
 
 use crate::UserEvent;
-use crate::pipeline::{FrameSlot, ReadyFrame, spawn_decoder};
+use crate::pipeline::{DecoderOutput, Fate, ReadyFrame, spawn_decoder};
 
 /// Encoded frames the decoder may fall behind by before the session drops frames.
 ///
@@ -77,11 +77,12 @@ enum Next {
 ///
 /// The login lives only here, in memory, and is used again for every reconnect until the
 /// device refuses it.
+/// With `statistics`, every session collects the statistics the HUD shows.
 pub async fn run(
     address: String,
     video_context: VideoContext,
-    slot: Arc<FrameSlot<ReadyFrame>>,
     proxy: EventLoopProxy<UserEvent>,
+    statistics: bool,
 ) {
     let mut retry = FIRST_RETRY;
     let mut login: Option<Login> = None;
@@ -92,7 +93,7 @@ pub async fn run(
         {
             return;
         }
-        let attempted = attempt(&address, login.clone(), &video_context, &slot, &proxy).await;
+        let attempted = attempt(&address, login.clone(), &video_context, &proxy, statistics).await;
         let (next, stable) = match attempted {
             Attempt::Ended { stable, reason } => (next_after(reason), stable),
             // A login the device refuses expired, or a login elsewhere replaced it; either
@@ -232,8 +233,8 @@ async fn attempt(
     address: &str,
     login: Option<Login>,
     video_context: &VideoContext,
-    slot: &Arc<FrameSlot<ReadyFrame>>,
     proxy: &EventLoopProxy<UserEvent>,
+    statistics: bool,
 ) -> Attempt {
     let (video_sender, video) = std::sync::mpsc::sync_channel(VIDEO_QUEUE);
     let options = SessionOptions {
@@ -243,6 +244,7 @@ async fn attempt(
             h264: true,
         },
         login,
+        statistics,
     };
     let mut connected_at: Option<Instant> = None;
     let mut reason = CloseReason::Closed;
@@ -250,12 +252,15 @@ async fn attempt(
         Ok(connected) => connected,
         Err(err) => return Attempt::Failed(err),
     };
+    // Each attempt has its own, so no picture of one session can reach another's window.
+    let output = Arc::new(DecoderOutput::default());
     let decoder = match spawn_decoder(
         video,
         video_context.clone(),
         session.clone(),
-        Arc::clone(slot),
+        Arc::clone(&output),
         proxy.clone(),
+        statistics,
     ) {
         Ok(handle) => Some(handle),
         Err(err) => {
@@ -265,7 +270,10 @@ async fn attempt(
         }
     };
     if proxy
-        .send_event(UserEvent::Session(session.clone()))
+        .send_event(UserEvent::Session {
+            session: session.clone(),
+            output: Arc::clone(&output),
+        })
         .is_err()
     {
         session.close();
@@ -313,6 +321,16 @@ async fn attempt(
         && let Err(err) = tokio::task::spawn_blocking(move || handle.join()).await
     {
         tracing::warn!(%err, "failed to join the decoder thread");
+    }
+    // The decoder has ended, so a picture still waiting in its slot is its last, and its
+    // access unit's way ends here.
+    if let Some(ReadyFrame {
+        unit: Some(unit),
+        handed_out,
+        ..
+    }) = output.slot.take()
+    {
+        unit.log(Fate::Discarded { handed_out });
     }
     let stable = connected_at.is_some_and(|at| at.elapsed() >= STABLE_SESSION);
     Attempt::Ended { stable, reason }

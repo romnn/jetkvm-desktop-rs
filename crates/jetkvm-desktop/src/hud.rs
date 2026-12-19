@@ -1,0 +1,405 @@
+//! The heads-up display, which `--hud` turns on: how the stream is doing, painted in a
+//! corner of the video.
+//!
+//! The session publishes its newest statistics about once a second.
+//! On a redraw that happens anyway, the window takes them when they are new, and only then
+//! reads its own counters and formats the HUD's text, so the HUD never asks for a redraw
+//! and costs nothing per frame but painting.
+//! It is painted below every panel and takes part in no hit testing, so input goes to the
+//! target as without it.
+
+use std::time::{Duration, Instant};
+
+use egui::text::LayoutJob;
+use egui::{Color32, FontId, Id, LayerId, Order, Pos2, Rect, Vec2};
+use jetkvm_client::session::{Statistics, VideoCodec, VideoStatistics};
+use jetkvm_client::state::VideoState;
+
+use crate::pipeline::PictureReport;
+
+/// The text's size in points.
+const FONT_SIZE: f32 = 10.0;
+
+/// The space between the text and the edge of its background, in points.
+const PADDING: f32 = 6.0;
+
+/// The space between the background and the corner of the video, in points.
+const MARGIN: f32 = 8.0;
+
+const CORNER_RADIUS: f32 = 4.0;
+
+const TEXT_COLOR: Color32 = Color32::from_gray(225);
+
+/// Black at 70 % opacity, which keeps the text readable over any picture while the
+/// target's screen still shows through.
+const BACKGROUND: Color32 = Color32::from_black_alpha(180);
+
+/// How long a frame took on its way, from the first packet of its access unit.
+#[derive(Debug, Clone, Copy)]
+pub struct Timing {
+    /// To the decoder handing the picture out, complete on the GPU.
+    pub handed_out: Duration,
+    /// To the renderer submitting the frame for presentation, which excludes scanout.
+    pub submitted: Duration,
+}
+
+/// What the window counted for the current session, as the HUD takes a sample.
+pub struct Local<'a> {
+    /// Frames the renderer installed and presented.
+    pub shown: u64,
+    /// Pictures a newer one replaced before the renderer took them.
+    pub replaced: u64,
+    /// Pictures the hardware decoded.
+    pub decoded: u64,
+    /// The newest frame's timing, unless its picture could not be matched to its access
+    /// unit.
+    pub timing: Option<Timing>,
+    /// What the device reports about its video source.
+    pub source: &'a VideoState,
+}
+
+/// The HUD of one session; a new session starts a new one.
+#[derive(Default)]
+pub struct Hud {
+    /// The newest picture the renderer installed.
+    picture: Option<PictureReport>,
+    /// The counts as of the last sample, from which the next computes its rates.
+    baseline: Option<Baseline>,
+    /// The text of the last sample, which egui lays out and caches.
+    text: Option<LayoutJob>,
+}
+
+/// The counts as of one sample.
+#[derive(Debug, Clone, Copy)]
+struct Baseline {
+    statistics: Statistics,
+    /// When the window took the sample, the clock of the counts it keeps itself.
+    taken: Instant,
+    shown: u64,
+    replaced: u64,
+    decoded: u64,
+}
+
+/// Events per second between two samples, each over the time between the moments its
+/// counts were taken.
+#[derive(Debug, Default)]
+struct Rates {
+    received: Option<f64>,
+    decoded: Option<f64>,
+    shown: Option<f64>,
+    dropped: Option<f64>,
+    replaced: Option<f64>,
+    bits: Option<f64>,
+    nacks_sent: Option<f64>,
+    plis_sent: Option<f64>,
+}
+
+impl Hud {
+    /// Keeps what the picture the renderer just installed is.
+    pub fn on_picture(&mut self, report: PictureReport) {
+        self.picture = Some(report);
+    }
+
+    /// Makes the session's new `statistics` and the window's counts the new baseline, and
+    /// formats them with the rates since the previous sample.
+    pub fn sample(&mut self, statistics: Statistics, local: &Local<'_>) {
+        let current = Baseline {
+            statistics,
+            taken: Instant::now(),
+            shown: local.shown,
+            replaced: local.replaced,
+            decoded: local.decoded,
+        };
+        let rates = self.baseline.map_or_else(Rates::default, |previous| {
+            Rates::between(&previous, &current)
+        });
+        self.baseline = Some(current);
+        let text = render(&statistics, self.picture.as_ref(), &rates, local);
+        tracing::debug!("\n{text}");
+        self.text = Some(LayoutJob::simple(
+            text,
+            FontId::monospace(FONT_SIZE),
+            TEXT_COLOR,
+            f32::INFINITY,
+        ));
+    }
+
+    /// Paints the last sample's text in the bottom-right corner of `video`.
+    pub fn paint(&self, context: &egui::Context, video: Rect) {
+        let Some(text) = &self.text else {
+            return;
+        };
+        let painter = context.layer_painter(LayerId::new(Order::Background, Id::unique("hud")));
+        let galley = painter.layout_job(text.clone());
+        let size = galley.size() + Vec2::splat(2.0 * PADDING);
+        let corner = video.right_bottom() - Vec2::splat(MARGIN);
+        let background = Rect::from_min_max(corner - size, corner);
+        painter.rect_filled(background, CORNER_RADIUS, BACKGROUND);
+        painter.galley(background.min + Vec2::splat(PADDING), galley, TEXT_COLOR);
+    }
+}
+
+impl Rates {
+    fn between(previous: &Baseline, current: &Baseline) -> Self {
+        let local = current.taken.saturating_duration_since(previous.taken);
+        let video = previous.statistics.video.zip(current.statistics.video);
+        // The session's counts change by str0m's clock, between its two reports.
+        let video_rate = |count: fn(&VideoStatistics) -> u64| {
+            video.and_then(|(before, now)| {
+                per_second(
+                    count(&now).saturating_sub(count(&before)),
+                    now.at.saturating_duration_since(before.at),
+                )
+            })
+        };
+        Self {
+            received: video_rate(|video| video.received),
+            decoded: per_second(current.decoded.saturating_sub(previous.decoded), local),
+            shown: per_second(current.shown.saturating_sub(previous.shown), local),
+            dropped: video_rate(|video| video.dropped),
+            replaced: per_second(current.replaced.saturating_sub(previous.replaced), local),
+            bits: video_rate(|video| video.bytes).map(|bytes| bytes * 8.0),
+            nacks_sent: video_rate(|video| video.nacks_sent),
+            plis_sent: video_rate(|video| video.plis_sent),
+        }
+    }
+}
+
+/// Returns `count` events over `elapsed` as a rate per second, or `None` over no time.
+fn per_second(count: u64, elapsed: Duration) -> Option<f64> {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "counts between two samples are far below f64's exact integer range"
+    )]
+    let count = count as f64;
+    (!elapsed.is_zero()).then(|| count / elapsed.as_secs_f64())
+}
+
+/// Writes the HUD's rows: a short label, then values right-aligned in columns, each with
+/// its unit; what is not known shows as `–`.
+fn render(
+    statistics: &Statistics,
+    picture: Option<&PictureReport>,
+    rates: &Rates,
+    local: &Local<'_>,
+) -> String {
+    let stream_size = picture.map_or_else(dash, |picture| {
+        format!("{}×{}", picture.size.width, picture.size.height)
+    });
+    let codec = picture
+        .and_then(|picture| picture.codec)
+        .map_or("–", |codec| match codec {
+            VideoCodec::H264 => "H.264",
+            VideoCodec::H265 => "H.265",
+        });
+    let backend = picture.and_then(|picture| picture.backend).unwrap_or("–");
+    let source = local.source;
+    let source_size = if source.ready {
+        format!("{}×{}", source.width, source.height)
+    } else {
+        source.error.clone().unwrap_or_else(dash)
+    };
+    let source_rate = if source.ready {
+        format!("{:.1} Hz", source.fps)
+    } else {
+        dash()
+    };
+    let source_kind = if source.source.is_empty() {
+        "–"
+    } else {
+        source.source.as_str()
+    };
+    let receiver_report = statistics.video.and_then(|video| video.receiver_report);
+    let received = cell(rates.received, "fps");
+    let bitrate = cell(rates.bits.map(|bits| bits / 1e6), "Mbit/s");
+    let decoded = cell(rates.decoded, "fps");
+    let dropped = cell(rates.dropped, "dropped/s");
+    let shown = cell(rates.shown, "fps");
+    let replaced = cell(rates.replaced, "replaced/s");
+    let handed_out = cell(
+        local.timing.map(|timing| milliseconds(timing.handed_out)),
+        "ms hand-out",
+    );
+    let submitted = cell(
+        local.timing.map(|timing| milliseconds(timing.submitted)),
+        "ms submit",
+    );
+    let round_trip = cell(statistics.ice_round_trip.map(milliseconds), "ms ICE RTT");
+    let jitter = cell(
+        receiver_report.map(|report| milliseconds(report.jitter)),
+        "ms jitter",
+    );
+    let loss = cell(
+        receiver_report.map(|report| f64::from(report.loss) * 100.0),
+        "%",
+    );
+    let nacks_sent = cell(rates.nacks_sent, "NACK/s");
+    let plis_sent = cell(rates.plis_sent, "PLI/s");
+    let rows = [
+        format!("stream     {stream_size:<11}{codec:<9}{backend}"),
+        format!("source     {source_size:<11}{source_rate:<9}{source_kind}"),
+        format!("received   {received}{bitrate}"),
+        format!("decoded    {decoded}{dropped}"),
+        format!("shown      {shown}{replaced}"),
+        format!("1st pkt→   {handed_out}{submitted}"),
+        format!("network    {round_trip}{jitter}"),
+        format!("RR loss    {loss}"),
+        format!("sent       {nacks_sent}{plis_sent}"),
+    ];
+    // Cells are padded to their column, which the last one of a row does not need.
+    rows.iter()
+        .map(|row| row.trim_end())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Writes `value` with one decimal, right-aligned, then `unit`, padded to the column's
+/// width.
+fn cell(value: Option<f64>, unit: &str) -> String {
+    let value = value.map_or_else(dash, |value| format!("{value:.1}"));
+    format!("{value:>6} {unit:<11} ")
+}
+
+fn dash() -> String {
+    "–".to_owned()
+}
+
+fn milliseconds(duration: Duration) -> f64 {
+    duration.as_secs_f64() * 1000.0
+}
+
+/// The rectangle of the video in points, from where the renderer draws it in pixels.
+pub fn video_rect(viewport: jetkvm_video::Viewport, pixels_per_point: f32) -> Rect {
+    let jetkvm_video::Viewport {
+        x,
+        y,
+        width,
+        height,
+    } = viewport;
+    Rect::from_min_size(
+        Pos2::new(x, y) / pixels_per_point,
+        Vec2::new(width, height) / pixels_per_point,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+
+    fn video(at: Instant, received: u64, bytes: u64) -> VideoStatistics {
+        VideoStatistics {
+            at,
+            bytes,
+            received,
+            dropped: 0,
+            nacks_sent: 0,
+            plis_sent: 0,
+            receiver_report: None,
+        }
+    }
+
+    fn baseline(statistics: Statistics, taken: Instant) -> Baseline {
+        Baseline {
+            statistics,
+            taken,
+            shown: 0,
+            replaced: 0,
+            decoded: 0,
+        }
+    }
+
+    /// Rates divide each count by the time between the moments it was taken: the session's
+    /// counts by str0m's clock, the window's by the moments it took the samples.
+    #[test]
+    fn rates_divide_by_their_own_clock() {
+        let start = Instant::now();
+        let previous = Baseline {
+            shown: 10,
+            decoded: 50,
+            ..baseline(
+                Statistics {
+                    ice_round_trip: None,
+                    video: Some(video(start, 100, 1_000_000)),
+                },
+                start,
+            )
+        };
+        // str0m reported two seconds later, but a frozen picture kept the window from
+        // taking the sample for four.
+        let current = Baseline {
+            shown: 30,
+            replaced: 4,
+            decoded: 90,
+            ..baseline(
+                Statistics {
+                    ice_round_trip: None,
+                    video: Some(video(start + Duration::from_secs(2), 220, 3_000_000)),
+                },
+                start + Duration::from_secs(4),
+            )
+        };
+        let rates = Rates::between(&previous, &current);
+        assert_that!(rates.received, some(eq(60.0)));
+        assert_that!(rates.bits, some(eq(8_000_000.0)));
+        assert_that!(rates.shown, some(eq(5.0)));
+        assert_that!(rates.replaced, some(eq(1.0)));
+        assert_that!(rates.decoded, some(eq(10.0)));
+    }
+
+    /// The session's rates need a video report on both sides; the window's do not.
+    #[test]
+    fn video_rates_need_two_video_reports() {
+        let start = Instant::now();
+        let peer_only = Statistics {
+            ice_round_trip: Some(Duration::from_millis(2)),
+            video: None,
+        };
+        let previous = baseline(peer_only, start);
+        let current = Baseline {
+            shown: 60,
+            ..baseline(
+                Statistics {
+                    video: Some(video(start, 60, 0)),
+                    ..peer_only
+                },
+                start + Duration::from_secs(1),
+            )
+        };
+        let rates = Rates::between(&previous, &current);
+        assert_that!(rates.received, none());
+        assert_that!(rates.shown, some(eq(60.0)));
+    }
+
+    /// The first sample of a session only sets the baseline, so every rate shows as unknown,
+    /// while the ICE round trip shows before any video report, and jitter and loss stay
+    /// unknown until a receiver report measured them.
+    #[test]
+    fn the_first_sample_shows_only_what_was_measured() {
+        let mut hud = Hud::default();
+        let source = VideoState::default();
+        let local = Local {
+            shown: 0,
+            replaced: 0,
+            decoded: 0,
+            timing: None,
+            source: &source,
+        };
+        hud.sample(
+            Statistics {
+                ice_round_trip: Some(Duration::from_micros(1500)),
+                video: None,
+            },
+            &local,
+        );
+        let text = hud.text.map(|job| job.text);
+        assert_that!(text, some(contains_substring("received        – fps")));
+        assert_that!(
+            text,
+            some(contains_substring(
+                "network       1.5 ms ICE RTT       – ms jitter"
+            ))
+        );
+        assert_that!(text, some(contains_substring("RR loss         – %")));
+    }
+}

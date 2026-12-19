@@ -137,6 +137,7 @@ async fn connect(
             h264: true,
         },
         login,
+        statistics: false,
     };
     Session::connect(options, video).await
 }

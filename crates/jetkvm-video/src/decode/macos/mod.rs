@@ -13,6 +13,8 @@
 
 use std::ffi::{c_int, c_void};
 use std::ptr::{self, NonNull};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use objc2_core_foundation::{
     CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGFloat, CGRect, Type,
@@ -114,20 +116,27 @@ pub(crate) struct Decoder {
     session: Option<Session>,
     /// The newest decoded picture that has not been taken.
     newest: Option<Picture>,
+    /// Gains one for each picture VideoToolbox completes.
+    pictures: Arc<AtomicU64>,
 }
 
 impl Decoder {
     /// Returns a decoder that opens a session at the first random-access picture.
-    pub(crate) fn with_context(_video: &VideoContext) -> Self {
+    pub(crate) fn with_context(_video: &VideoContext, pictures: Arc<AtomicU64>) -> Self {
         Self {
             store: None,
             session: None,
             newest: None,
+            pictures,
         }
     }
 
     pub(crate) fn needs_keyframe(&self) -> bool {
         self.session.is_none()
+    }
+
+    pub(crate) fn backend(&self) -> Option<&'static str> {
+        self.session.as_ref().map(|_| "videotoolbox")
     }
 
     pub(crate) fn decode(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
@@ -216,6 +225,7 @@ impl Decoder {
             self.session.insert(Session::open(unit.codec, format)?)
         };
         if let Some(buffer) = session.decode(&sample)? {
+            self.pictures.fetch_add(1, Ordering::Relaxed);
             self.newest = Some(Picture {
                 buffer,
                 color_space: session.format.color_space,

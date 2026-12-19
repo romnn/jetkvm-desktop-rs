@@ -89,6 +89,8 @@ jetkvm-desktop 192.168.1.50
   Windows or Super key.
 - **The panel** in the top-left corner shows the connection, the frame rate and the latency.
   Click its title to open it.
+- **`--hud`** shows the stream's frame rates, latency and network statistics in the video's
+  bottom-right corner, updated about once a second.
 - **Another browser or client** that connects to the device takes over, and this window stops.
   The panel's <kbd>Reconnect</kbd> button takes the device back.
 
