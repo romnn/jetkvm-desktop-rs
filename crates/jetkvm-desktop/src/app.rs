@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use jetkvm_client::hid::{AbsoluteCoordinate, ClientMessage, Modifiers, MouseButtons};
 use jetkvm_client::power::{Offer, Reading};
-use jetkvm_client::session::{Session, SessionEvent};
+use jetkvm_client::session::{Cipher, Session, SessionEvent};
 use jetkvm_client::state::VideoState;
 use jetkvm_client::system_state::Broker;
 use jetkvm_video::{Acceleration, GraphicsDevice, Scaling, VideoContext, VideoRenderer, Viewport};
@@ -76,6 +76,8 @@ pub struct App {
     /// How the video is scaled to the window: the status panel changes it, and the draw and
     /// the HUD read it.
     scaling: Scaling,
+    /// The SRTP cipher every session asks the device for first.
+    cipher: Cipher,
 }
 
 /// What exists only while the window does.
@@ -191,6 +193,7 @@ impl App {
         hud: Option<HudConfig>,
         acceleration: Acceleration,
         scaling: Scaling,
+        cipher: Cipher,
     ) -> Self {
         Self {
             machine: Machine::new(address.clone(), &proxy),
@@ -217,6 +220,7 @@ impl App {
             hud_broker: hud.map(|config| config.broker),
             acceleration,
             scaling,
+            cipher,
         }
     }
 
@@ -1123,6 +1127,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.view = Some(view);
                 self.runtime.spawn(crate::connection::run(
                     self.address.clone(),
+                    self.cipher,
                     video_context,
                     self.proxy.clone(),
                     self.hud_broker.take(),

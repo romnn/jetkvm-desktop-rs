@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use color_eyre::eyre::{self, OptionExt as _};
 use jetkvm_client::guest::{self, Terminal, TerminalOutput};
-use jetkvm_client::session::{Session, SessionEvent, SessionOptions, VideoCodecs};
+use jetkvm_client::session::{Cipher, Session, SessionEvent, SessionOptions, VideoCodecs};
 
 #[tokio::main]
 async fn main() -> eyre::Result<()> {
@@ -27,6 +27,7 @@ async fn main() -> eyre::Result<()> {
     // Video is not needed; a closed receiver makes the session discard it.
     let (video, _) = std::sync::mpsc::sync_channel(1);
     let options = SessionOptions {
+        cipher: Cipher::default(),
         address,
         codecs: VideoCodecs {
             h265: true,

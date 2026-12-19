@@ -117,6 +117,11 @@ jetkvm-desktop 192.168.1.50
   decoder, on Linux and macOS.
   It works around a hardware decoder or driver that fails or shows a broken picture; the HUD
   then names the backend `software`, or `videotoolbox (software)` on macOS.
+- **`--cipher`** names the SRTP cipher the client prefers for the media: `aes128-cm`, the
+  default and the cheapest for the device, `aes128-gcm` or `aes256-gcm`.
+  The client offers all three with that one first, and the side that runs the DTLS server
+  chooses; with the device's own firmware that is the client, so the preference holds (see
+  [ADR 14](adr/0014-str0m-and-dimpl-come-from-forks.md)).
 - **Another browser or client** that connects to the device takes over, and this window stops.
   The panel's <kbd>Reconnect</kbd> button takes the device back.
 

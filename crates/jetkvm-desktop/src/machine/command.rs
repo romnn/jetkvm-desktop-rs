@@ -7,7 +7,9 @@ use clap::ValueEnum as _;
 use color_eyre::eyre::{self, WrapErr as _};
 use jetkvm_client::auth::{self, Login, LoginError};
 use jetkvm_client::power::{Action, Offer, Power};
-use jetkvm_client::session::{ConnectError, Session, SessionEvent, SessionOptions, VideoCodecs};
+use jetkvm_client::session::{
+    Cipher, ConnectError, Session, SessionEvent, SessionOptions, VideoCodecs,
+};
 use tokio::sync::mpsc;
 
 use super::question;
@@ -131,6 +133,7 @@ async fn connect(
     // A closed receiver makes the session discard the video.
     let (video, _) = std::sync::mpsc::sync_channel(1);
     let options = SessionOptions {
+        cipher: Cipher::default(),
         address: address.into(),
         codecs: VideoCodecs {
             h265: true,

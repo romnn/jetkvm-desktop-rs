@@ -7,6 +7,7 @@
 
 mod calls;
 pub mod channel;
+mod cipher;
 mod input;
 mod intake;
 mod keyframe;
@@ -44,6 +45,7 @@ use self::channel::{
 pub use self::channel::{
     ChannelClosed, ChannelMessage, ChannelReceiver, ChannelSender, DataChannel,
 };
+pub use self::cipher::Cipher;
 use self::input::{HidQueue, InputState};
 use self::intake::Arrivals;
 pub use self::intake::{Intake, LATENCY_LOG};
@@ -106,6 +108,8 @@ pub struct SessionOptions {
     pub address: String,
     /// The codecs to offer.
     pub codecs: VideoCodecs,
+    /// The SRTP protection profile to ask for first.
+    pub cipher: Cipher,
     /// The login for a device with a password, from [`login`](crate::auth::login).
     pub login: Option<Login>,
     /// Whether the session collects [`Statistics`], which
@@ -364,6 +368,7 @@ impl Session {
         let SessionOptions {
             address,
             codecs,
+            cipher,
             login,
             statistics,
         } = options;
@@ -394,7 +399,7 @@ impl Session {
         let (udp, local_address) = bind_media_socket(device_ip)
             .await
             .map_err(ConnectError::Socket)?;
-        let mut rtc = peer_connection(codecs, statistics, local_address)?;
+        let mut rtc = peer_connection(codecs, cipher, statistics, local_address)?;
         let mut change = rtc.sdp_api();
         let video_mid = change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
         let channels = Channels {
@@ -1175,10 +1180,11 @@ impl Peer {
     }
 }
 
-/// Builds the peer connection for `codecs`, collecting statistics when `statistics` is set,
-/// with its one host candidate at `local_address`.
+/// Builds the peer connection for `codecs`, asking for `cipher` first, collecting statistics
+/// when `statistics` is set, with its one host candidate at `local_address`.
 fn peer_connection(
     codecs: VideoCodecs,
+    cipher: Cipher,
     statistics: bool,
     local_address: SocketAddr,
 ) -> Result<Rtc, ConnectError> {
@@ -1188,6 +1194,7 @@ fn peer_connection(
         .clear_codecs()
         .enable_h265(codecs.h265)
         .enable_h264(codecs.h264)
+        .set_srtp_profiles(&cipher.preference())
         .build(Instant::now());
     rtc.add_local_candidate(Candidate::host(local_address, "udp")?);
     Ok(rtc)

@@ -6,7 +6,7 @@ use std::io::Write as _;
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre::{self, OptionExt as _};
-use jetkvm_client::session::{Session, SessionEvent, SessionOptions, VideoCodecs};
+use jetkvm_client::session::{Cipher, Session, SessionEvent, SessionOptions, VideoCodecs};
 use serde_json::json;
 
 #[tokio::main]
@@ -28,6 +28,7 @@ async fn main() -> eyre::Result<()> {
 
     let (video_sender, video) = std::sync::mpsc::sync_channel(8);
     let options = SessionOptions {
+        cipher: Cipher::default(),
         address,
         codecs: VideoCodecs {
             h265: true,

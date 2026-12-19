@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use clap::Parser as _;
 use color_eyre::eyre;
-use jetkvm_client::session::{Session, SessionEvent};
+use jetkvm_client::session::{Cipher, Session, SessionEvent};
 use jetkvm_client::system_state::{Broker, Feed, Login};
 use jetkvm_video::{Acceleration, Scaling};
 use tokio::sync::watch;
@@ -61,6 +61,12 @@ struct Options {
     /// open.
     #[arg(long, default_value_t)]
     scaling: Scaling,
+    /// The SRTP cipher to prefer for the media: `aes128-cm`, the cheapest for the device,
+    /// `aes128-gcm` or `aes256-gcm`.
+    /// The DTLS server chooses among all three, which with the device's firmware is this
+    /// client, so the preference holds there.
+    #[arg(long, default_value_t)]
+    cipher: Cipher,
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -117,6 +123,7 @@ fn main() -> eyre::Result<()> {
         mqtt_broker,
         software_decoding,
         scaling,
+        cipher,
     } = Options::parse();
     let acceleration = if software_decoding {
         Acceleration::Off
@@ -131,7 +138,7 @@ fn main() -> eyre::Result<()> {
         .build()?;
     let result = match (command, address) {
         (Some(Command::Machine(options)), _) => machine::command::run(&options, &runtime),
-        (None, Some(address)) => show(address, hud, acceleration, scaling, &runtime),
+        (None, Some(address)) => show(address, hud, acceleration, scaling, cipher, &runtime),
         (None, None) => Err(eyre::eyre!(
             "pass the device's address, or set JETKVM_ADDRESS"
         )),
@@ -196,6 +203,7 @@ fn show(
     hud: Option<HudConfig>,
     acceleration: Acceleration,
     scaling: Scaling,
+    cipher: Cipher,
     runtime: &tokio::runtime::Runtime,
 ) -> eyre::Result<()> {
     let mut event_loop = EventLoop::<UserEvent>::with_user_event();
@@ -208,6 +216,7 @@ fn show(
         hud,
         acceleration,
         scaling,
+        cipher,
     );
     event_loop.run_app(&mut app)?;
     // Closing releases every key and button the target holds, which stopping the runtime
