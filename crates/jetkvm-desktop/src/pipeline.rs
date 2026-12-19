@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
-use jetkvm_client::session::{EncodedFrame, Session, VideoCodec};
+use jetkvm_client::session::{EncodedFrame, Intake, Session, VideoCodec};
 use jetkvm_video::{AccessUnit, Codec, DecodedFrame, Decoder, VideoContext};
 use parking_lot::Mutex;
 use winit::event_loop::EventLoopProxy;
@@ -17,10 +17,95 @@ use crate::UserEvent;
 /// A decoded frame waiting to be drawn.
 pub struct ReadyFrame {
     pub frame: DecodedFrame,
-    /// When the first packet of the frame arrived from the network.
-    pub received_at: Instant,
-    /// When the decoder finished it.
+    /// How its access unit got here.
+    pub times: FrameTimes,
+    /// When the decoder handed the picture out.
     pub decoded_at: Instant,
+}
+
+/// How one access unit fared on its way to the screen, logged once, where its way ends.
+pub struct FrameTimes {
+    intake: Intake,
+    keyframe: bool,
+    bytes: usize,
+    /// How much later than its RTP time says, measured from the session's first access
+    /// unit, its first packet was read; growth means video queues up on its way in.
+    drift_ms: f64,
+    /// When the decoder thread took it from the session's queue.
+    dequeued: Instant,
+    /// When the decoder returned from decoding it.
+    decoded: Instant,
+}
+
+/// Where an access unit's way to the screen ended.
+#[derive(Debug, Clone, Copy)]
+pub enum Fate {
+    /// A later access unit decoded in the same pass gave the picture handed out.
+    Superseded,
+    /// The decoder skipped it or produced no picture for it.
+    NoPicture,
+    /// Decoding it failed.
+    Failed,
+    /// A newer picture replaced its picture before the renderer took it.
+    Replaced,
+    /// The renderer took its picture at `taken` and presented it by `presented`.
+    Presented { taken: Instant, presented: Instant },
+}
+
+impl FrameTimes {
+    /// When the access unit's first packet was read.
+    pub fn first_read(&self) -> Instant {
+        self.intake.first_read
+    }
+
+    /// Writes the access unit's line of the latency log, with each time in milliseconds
+    /// after its first packet was read.
+    pub fn log(&self, fate: Fate) {
+        let Intake {
+            rtp_time,
+            first_read,
+            last_read,
+            packets,
+            handed_over,
+            contiguous,
+        } = self.intake;
+        let after = |time: Instant| Millis(Some(time.saturating_duration_since(first_read)));
+        let (fate, taken, presented) = match fate {
+            Fate::Superseded => ("superseded", Millis(None), Millis(None)),
+            Fate::NoPicture => ("no picture", Millis(None), Millis(None)),
+            Fate::Failed => ("failed", Millis(None), Millis(None)),
+            Fate::Replaced => ("replaced", Millis(None), Millis(None)),
+            Fate::Presented { taken, presented } => ("presented", after(taken), after(presented)),
+        };
+        tracing::debug!(
+            rtp_time,
+            drift_ms = format_args!("{:.1}", self.drift_ms),
+            keyframe = self.keyframe,
+            contiguous,
+            packets,
+            bytes = self.bytes,
+            last_read_ms = %after(last_read),
+            handed_over_ms = %after(handed_over),
+            dequeued_ms = %after(self.dequeued),
+            decode_ms = %Millis(Some(self.decoded.saturating_duration_since(self.dequeued))),
+            taken_ms = %taken,
+            presented_ms = %presented,
+            fate,
+            "access unit"
+        );
+    }
+}
+
+/// A duration in milliseconds with one decimal, or `-` when there is none.
+struct Millis(Option<std::time::Duration>);
+
+impl std::fmt::Display for Millis {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(duration) => write!(formatter, "{:.1}", duration.as_secs_f64() * 1000.0),
+            None => formatter.write_str("-"),
+        }
+    }
 }
 
 /// The newest value the render thread has not taken yet, and whether it has been woken
@@ -48,16 +133,28 @@ impl<T> Default for FrameSlot<T> {
     }
 }
 
+/// What putting a value in a [`FrameSlot`] did.
+struct Put<T> {
+    /// Whether the render thread needs waking for the value.
+    needs_wakeup: bool,
+    /// The value it replaced, which the render thread never took.
+    replaced: Option<T>,
+}
+
 impl<T> FrameSlot<T> {
-    /// Puts `value` in the slot and reports whether the render thread needs waking.
-    fn put(&self, value: T) -> bool {
+    /// Puts `value` in the slot.
+    fn put(&self, value: T) -> Put<T> {
         let mut state = self.state.lock();
-        if state.value.replace(value).is_some() {
+        let replaced = state.value.replace(value);
+        if replaced.is_some() {
             self.replaced.fetch_add(1, Ordering::Relaxed);
         }
         let needs_wakeup = !state.notified;
         state.notified = true;
-        needs_wakeup
+        Put {
+            needs_wakeup,
+            replaced,
+        }
     }
 
     /// Marks the pending wake-up as handled at the start of a redraw, so a frame arriving
@@ -97,39 +194,90 @@ pub fn spawn_decoder(
         .name("decoder".into())
         .spawn(move || {
             let mut decoder = Decoder::with_context(&video_context);
+            let mut clock = SessionClock::default();
             while let Ok(first) = video.recv() {
                 // Every queued frame goes to the decoder, which skips what it cannot use.
-                let mut newest_arrival = None;
+                let mut newest = None;
                 for encoded in
                     std::iter::once(first).chain(std::iter::from_fn(|| video.try_recv().ok()))
                 {
-                    match decoder.decode(access_unit(&encoded)) {
-                        Ok(()) => newest_arrival = Some(encoded.received_at),
-                        Err(err) => tracing::warn!(%err, "decoding failed"),
+                    let dequeued = Instant::now();
+                    let result = decoder.decode(access_unit(&encoded));
+                    let times = FrameTimes {
+                        intake: encoded.intake,
+                        keyframe: encoded.keyframe,
+                        bytes: encoded.data.len(),
+                        drift_ms: clock.drift_ms(&encoded.intake),
+                        dequeued,
+                        decoded: Instant::now(),
+                    };
+                    match result {
+                        Ok(()) => {
+                            if let Some(earlier) = newest.replace(times) {
+                                earlier.log(Fate::Superseded);
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(%err, "decoding failed");
+                            times.log(Fate::Failed);
+                        }
                     }
                 }
                 if decoder.needs_keyframe() {
                     session.request_keyframe();
                 }
-                let Some(received_at) = newest_arrival else {
+                let Some(times) = newest else {
                     continue;
                 };
                 match decoder.take_picture() {
                     Ok(Some(frame)) => {
                         let ready = ReadyFrame {
                             frame,
-                            received_at,
+                            times,
                             decoded_at: Instant::now(),
                         };
-                        if slot.put(ready) && proxy.send_event(UserEvent::FrameReady).is_err() {
+                        let Put {
+                            needs_wakeup,
+                            replaced,
+                        } = slot.put(ready);
+                        if let Some(replaced) = replaced {
+                            replaced.times.log(Fate::Replaced);
+                        }
+                        if needs_wakeup && proxy.send_event(UserEvent::FrameReady).is_err() {
                             return;
                         }
                     }
-                    Ok(None) => {}
-                    Err(err) => tracing::warn!(%err, "handing out the decoded picture failed"),
+                    Ok(None) => times.log(Fate::NoPicture),
+                    Err(err) => {
+                        tracing::warn!(%err, "handing out the decoded picture failed");
+                        times.log(Fate::Failed);
+                    }
                 }
             }
         })
+}
+
+/// The session's first access unit: when its first packet was read, and its RTP time.
+#[derive(Default)]
+struct SessionClock {
+    origin: Option<(Instant, u32)>,
+}
+
+impl SessionClock {
+    /// Returns how much later than the first access unit's pace, by RTP time, the first
+    /// packet of `intake` was read.
+    fn drift_ms(&mut self, intake: &Intake) -> f64 {
+        let (read, rtp_time) = *self
+            .origin
+            .get_or_insert((intake.first_read, intake.rtp_time));
+        let elapsed = intake
+            .first_read
+            .saturating_duration_since(read)
+            .as_secs_f64();
+        // The video clock runs at 90 kHz and wraps around after 13 hours.
+        let media = f64::from(intake.rtp_time.wrapping_sub(rtp_time)) / 90_000.0;
+        (elapsed - media) * 1000.0
+    }
 }
 
 fn access_unit(encoded: &EncodedFrame) -> AccessUnit<'_> {
@@ -157,15 +305,17 @@ mod tests {
         let slot = FrameSlot::default();
 
         // The first frame wakes the render thread; the second replaces it silently.
-        assert_that!(slot.put(1), eq(true));
-        assert_that!(slot.put(2), eq(false));
+        assert_that!(slot.put(1).needs_wakeup, eq(true));
+        let second = slot.put(2);
+        assert_that!(second.needs_wakeup, eq(false));
+        assert_that!(second.replaced, some(eq(1)));
         assert_that!(slot.replaced(), eq(1));
 
         // A redraw acknowledges the wake-up but skips before taking the frame.
         slot.clear_notified();
 
         // The next frame wakes it again, and the newest frame is the one taken.
-        assert_that!(slot.put(3), eq(true));
+        assert_that!(slot.put(3).needs_wakeup, eq(true));
         assert_that!(slot.take(), some(eq(3)));
         assert_that!(slot.take(), none());
     }

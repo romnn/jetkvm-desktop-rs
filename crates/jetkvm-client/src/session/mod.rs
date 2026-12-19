@@ -8,6 +8,7 @@
 mod calls;
 pub mod channel;
 mod input;
+mod intake;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -39,6 +40,8 @@ pub use self::channel::{
     ChannelClosed, ChannelMessage, ChannelReceiver, ChannelSender, DataChannel,
 };
 use self::input::{HidQueue, InputState};
+use self::intake::Arrivals;
+pub use self::intake::Intake;
 
 type WebSocket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -116,8 +119,8 @@ pub struct EncodedFrame {
     /// Whether access units were lost before this one, on the network or because the
     /// decoder's queue was full, so pictures it depends on may be missing.
     pub after_loss: bool,
-    /// When the first packet of the access unit arrived.
-    pub received_at: Instant,
+    /// When its packets arrived and str0m handed it over.
+    pub intake: Intake,
 }
 
 /// Something that happened in a session.
@@ -338,13 +341,9 @@ impl Session {
         tracing::info!(%device_version, "signaling connected");
 
         // Offer, with the one host candidate inside it
-        let udp = UdpSocket::bind(SocketAddr::new(unspecified(device_ip), 0))
+        let (udp, local_address) = bind_media_socket(device_ip)
             .await
             .map_err(ConnectError::Socket)?;
-        let local_address = SocketAddr::new(
-            route_to(device_ip).map_err(ConnectError::Socket)?,
-            udp.local_addr().map_err(ConnectError::Socket)?.port(),
-        );
         let mut rtc = Rtc::builder()
             .set_sctp_max_buffered_amount(SCTP_BUFFER_BYTES)
             .clear_codecs()
@@ -403,6 +402,7 @@ impl Session {
             open_channels: HashSet::new(),
             hid: Arc::clone(&hid),
             delivered: InputState::default(),
+            arrivals: Arrivals::default(),
             calls: Calls::default(),
             video,
             lost: false,
@@ -524,6 +524,8 @@ struct Peer {
     hid: Arc<HidQueue>,
     /// What the reports SCTP has taken leave held on the target.
     delivered: InputState,
+    /// When the packets of access units str0m has not handed over yet arrived.
+    arrivals: Arrivals,
     calls: Calls,
     video: SyncSender<EncodedFrame>,
     /// Whether frames were lost since the last one the decoder took.
@@ -657,11 +659,15 @@ impl Peer {
         let Some(contents) = buffer.get(..length) else {
             return;
         };
+        let now = Instant::now();
+        if let Some(rtp_time) = intake::rtp_timestamp(contents) {
+            self.arrivals.record(rtp_time, now);
+        }
         let Ok(contents) = contents.try_into() else {
             return;
         };
         let input = Input::Receive(
-            Instant::now(),
+            now,
             Receive {
                 proto: Protocol::Udp,
                 source,
@@ -787,12 +793,24 @@ impl Peer {
             }
         };
         self.lost |= !media.contiguous;
+        let handed_over = Instant::now();
+        // The low 32 bits of str0m's extended media time are the packets' RTP timestamp.
+        // spellcheck:ignore-next-line
+        let rtp_time = u32::try_from(media.time.numer() & u64::from(u32::MAX)).unwrap_or(0);
+        let arrival = self.arrivals.take(rtp_time);
         let frame = EncodedFrame {
             codec,
             keyframe: media.is_keyframe(),
             data: media.data,
             after_loss: self.lost,
-            received_at: media.network_time,
+            intake: Intake {
+                rtp_time,
+                first_read: arrival.map_or(media.network_time, |arrival| arrival.first),
+                last_read: arrival.map_or(media.network_time, |arrival| arrival.last),
+                packets: arrival.map_or(0, |arrival| arrival.packets),
+                handed_over,
+                contiguous: media.contiguous,
+            },
         };
         match self.video.try_send(frame) {
             Ok(()) => self.lost = false,
@@ -818,7 +836,10 @@ impl Peer {
             return;
         };
         match writer.request_keyframe(None, KeyframeRequestKind::Pli) {
-            Ok(()) => self.last_keyframe_request = Some(now),
+            Ok(()) => {
+                tracing::debug!("keyframe requested");
+                self.last_keyframe_request = Some(now);
+            }
             Err(err) => tracing::debug!(%err, "keyframe request failed"),
         }
     }
@@ -1061,6 +1082,14 @@ fn add_remote_candidate(rtc: &mut Rtc, line: &str) {
 }
 
 /// Formats `address` as a URL authority (`host`, `host:port`, `[ipv6]`, or `[ipv6]:port`).
+/// Binds the UDP socket the peer connection uses, and returns it with the address the
+/// device reaches it at.
+async fn bind_media_socket(device_ip: IpAddr) -> std::io::Result<(UdpSocket, SocketAddr)> {
+    let udp = UdpSocket::bind(SocketAddr::new(unspecified(device_ip), 0)).await?;
+    let local_address = SocketAddr::new(route_to(device_ip)?, udp.local_addr()?.port());
+    Ok((udp, local_address))
+}
+
 fn format_authority(address: &str) -> String {
     if address.parse::<std::net::Ipv6Addr>().is_ok() {
         format!("[{address}]")

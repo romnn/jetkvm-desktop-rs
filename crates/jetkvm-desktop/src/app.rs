@@ -25,7 +25,7 @@ use crate::connection::Status;
 use crate::guest::{ClipboardSync, Transfer};
 use crate::input::ScrollAccumulator;
 use crate::keymap;
-use crate::pipeline::{FrameSlot, ReadyFrame};
+use crate::pipeline::{Fate, FrameSlot, ReadyFrame};
 use crate::terminal::TerminalPanel;
 
 /// The application state across the window's lifetime.
@@ -61,6 +61,8 @@ struct View {
     /// the whole device.
     video_context: VideoContext,
     config: wgpu::SurfaceConfiguration,
+    /// How often the surface was configured again, for the latency log.
+    reconfigures: u32,
     video: VideoRenderer,
     egui: egui::Context,
     egui_input: egui_winit::State,
@@ -304,15 +306,16 @@ impl App {
             tracing::warn!(%err, "releasing finished picture copies failed");
         }
         let timing = self.slot.take().map(|ready| {
+            let taken = Instant::now();
             let ReadyFrame {
                 frame,
-                received_at,
+                times,
                 decoded_at,
             } = ready;
             if let Err(err) = view.video.upload(&view.device, &view.queue, frame) {
                 tracing::warn!(%err, "uploading the decoded picture failed");
             }
-            (received_at, decoded_at)
+            (times, decoded_at, taken)
         });
         let raw_input = view.egui_input.take_egui_input(&view.window);
         let egui = view.egui.clone();
@@ -320,12 +323,14 @@ impl App {
         let output = egui.run_pass(raw_input, |context| action = self.panels(context));
         if let Some(view) = self.view.as_mut() {
             view.draw(surface_texture, output);
-            if suboptimal {
-                view.reconfigure();
+            if let Some((times, decoded_at, taken)) = timing {
+                let presented = Instant::now();
+                self.stats.record(times.first_read(), decoded_at, presented);
+                times.log(Fate::Presented { taken, presented });
             }
-        }
-        if let Some((received_at, decoded_at)) = timing {
-            self.stats.record(received_at, decoded_at, Instant::now());
+            if suboptimal {
+                view.reconfigure("suboptimal");
+            }
         }
         match action {
             Some(PanelAction::Reconnect) => self.resume.notify_one(),
@@ -450,6 +455,7 @@ impl View {
                 queue,
                 video_context: video_context.clone(),
                 config,
+                reconfigures: 0,
                 video,
                 egui,
                 egui_input,
@@ -466,7 +472,7 @@ impl View {
             wgpu::CurrentSurfaceTexture::Success(texture) => Some((texture, false)),
             wgpu::CurrentSurfaceTexture::Suboptimal(texture) => Some((texture, true)),
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.reconfigure();
+                self.reconfigure("outdated");
                 self.window.request_redraw();
                 None
             }
@@ -482,9 +488,26 @@ impl View {
         }
     }
 
-    fn reconfigure(&self) {
-        self.video_context
-            .with_decoder_queues_locked(|| self.surface.configure(&self.device, &self.config));
+    /// Configures the surface again, for `reason`, and logs how long that held the decoder
+    /// up.
+    fn reconfigure(&mut self, reason: &'static str) {
+        self.reconfigures += 1;
+        let requested = Instant::now();
+        let locked = self.video_context.with_decoder_queues_locked(|| {
+            let locked = Instant::now();
+            self.surface.configure(&self.device, &self.config);
+            locked
+        });
+        tracing::debug!(
+            reason,
+            count = self.reconfigures,
+            lock_wait_ms = format_args!(
+                "{:.1}",
+                locked.duration_since(requested).as_secs_f64() * 1000.0
+            ),
+            configure_ms = format_args!("{:.1}", locked.elapsed().as_secs_f64() * 1000.0),
+            "surface reconfigured"
+        );
     }
 
     /// Tears the window down, dropping the surface while the decoder's queues are held, as
@@ -592,7 +615,7 @@ impl View {
         let max_dim = self.device.limits().max_texture_dimension_2d.max(1);
         self.config.width = width.clamp(1, max_dim);
         self.config.height = height.clamp(1, max_dim);
-        self.reconfigure();
+        self.reconfigure("resize");
     }
 }
 
