@@ -22,12 +22,17 @@ H.265 fragment into a temporary buffer.
   that the client offered, and a client refuses a server's choice outside its offer.
 - The client offers every profile with the one `--cipher` names first, `aes128-cm`
   (`SRTP_AES128_CM_HMAC_SHA1_80`) by default, so no choice can fail the connection.
-- The forks keep the open segment of a frame as state and extend it per packet, and append each
-  H.265 fragment straight into the reused assembly buffer.
+- The DTLS server chooses the profile. Firmware 0.5.12 answers the client's offer with
+  `setup:active`, which makes the client the server, so its order decides; a device that
+  took the server role would apply pion's own order, which puts AES-256-GCM first.
+- The forks keep the open segment of a frame as state and extend it per packet that arrives in
+  order, and append each H.265 fragment straight into the reused assembly buffer.
 
 ## Consequences
 
-- With the default, the device spent about 12.7% less CPU per transmitted megabit: 6.99% instead
-  of 8.00%, in three alternating 12-second runs of each at about 4.4 Mbit/s.
+- With the default, the device spent less CPU per transmitted megabit than with either GCM
+  profile, each time in three alternating 12-second runs of the two at 4 to 6 Mbit/s:
+  - 6.99% against 8.00% for AES-256-GCM, about 13% less;
+  - 6.52% against 7.29% for AES-128-GCM, about 10% less.
 - Moving to a newer str0m means rebasing the `jetkvm` branches; once upstream offers the same,
   the patch goes away.

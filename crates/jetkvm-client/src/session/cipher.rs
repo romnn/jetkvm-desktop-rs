@@ -2,12 +2,14 @@
 
 use str0m::crypto::dtls::SrtpProfile;
 
-/// The SRTP protection profile the client asks the device to encrypt media with.
+/// The SRTP protection profile the client prefers for media.
 ///
-/// The client offers every profile, this one first, and the device takes the first it
-/// supports, so no choice can fail the connection.
-/// AES-128 in counter mode costs the device the least CPU per megabit, which leaves it
-/// more room for encoding.
+/// The client offers every profile, this one first, so no choice can fail the connection.
+/// The side that runs the DTLS server chooses: the device's firmware answers as the DTLS
+/// client, which leaves the choice to this client and its order, while a device that ran
+/// the server would apply its own order instead.
+/// AES-128 in counter mode costs the device the least CPU per megabit of the three, which
+/// leaves it more room for encoding.
 #[derive(
     Debug,
     Clone,

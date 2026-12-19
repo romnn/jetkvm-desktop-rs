@@ -61,9 +61,10 @@ struct Options {
     /// open.
     #[arg(long, default_value_t)]
     scaling: Scaling,
-    /// The SRTP cipher to ask the device to encrypt media with: `aes128-cm`, the cheapest
-    /// for the device, `aes128-gcm` or `aes256-gcm`.
-    /// The device falls back to another when it lacks this one.
+    /// The SRTP cipher to prefer for the media: `aes128-cm`, the cheapest for the device,
+    /// `aes128-gcm` or `aes256-gcm`.
+    /// The DTLS server chooses among all three, which with the device's firmware is this
+    /// client, so the preference holds there.
     #[arg(long, default_value_t)]
     cipher: Cipher,
 }
