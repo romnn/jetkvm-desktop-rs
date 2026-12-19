@@ -178,6 +178,9 @@ impl Decoder {
     }
 
     pub(crate) fn decode(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
+        // The pictures after a loss may depend on lost ones, whatever this unit carries, so
+        // decoding resumes at the next random-access picture.
+        self.recovering |= unit.after_loss;
         let decoded = self.decode_unit(unit);
         if decoded.is_err() {
             // Decoding resumes at the next random-access picture.
@@ -188,10 +191,7 @@ impl Decoder {
 
     fn decode_unit(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
         let AccessUnit {
-            codec,
-            data,
-            after_loss,
-            tag,
+            codec, data, tag, ..
         } = unit;
         if data.is_empty() {
             return Ok(());
@@ -210,7 +210,6 @@ impl Decoder {
 
         // FFmpeg is sent only pictures, and while recovering only those decoding can start
         // at.
-        self.recovering |= after_loss;
         if self.recovering && !slice.random_access {
             return Ok(());
         }
@@ -587,6 +586,23 @@ mod tests {
             tag: 0,
         })?;
         assert_that!(decoder.open.is_none(), eq(true));
+        assert_that!(decoder.recovering, eq(true));
+        Ok(())
+    }
+
+    /// A loss reported on a unit that carries only parameter sets still makes the decoder
+    /// wait for a random-access picture, so the next dependent picture is not decoded
+    /// against the references the loss broke.
+    #[test]
+    fn loss_on_a_unit_without_a_picture_starts_recovery() -> googletest::Result<()> {
+        let mut decoder = Decoder::with_context(&VideoContext::default());
+        decoder.recovering = false;
+        decoder.decode(AccessUnit {
+            codec: Codec::H264,
+            data: &H264_SEQUENCE,
+            after_loss: true,
+            tag: 0,
+        })?;
         assert_that!(decoder.recovering, eq(true));
         Ok(())
     }

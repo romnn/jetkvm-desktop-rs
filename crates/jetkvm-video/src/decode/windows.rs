@@ -144,6 +144,9 @@ impl Decoder {
     }
 
     pub(crate) fn decode(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
+        // The pictures after a loss may depend on lost ones, whatever this unit carries, so
+        // decoding resumes at the next random-access picture.
+        self.recovering |= unit.after_loss;
         let decoded = self.decode_unit(unit);
         if decoded.is_err() {
             // Decoding starts over with a new session at the next random-access picture.
@@ -171,7 +174,6 @@ impl Decoder {
 
         // The decoder is sent only pictures, and while recovering only those decoding can
         // start at, the only pictures a session opens at.
-        self.recovering |= unit.after_loss;
         if self.recovering && !slice.random_access {
             return Ok(());
         }
