@@ -165,6 +165,9 @@ impl Machine {
     /// cancelling wins over a confirmation in the same frame.
     pub fn show_confirmation(&mut self, context: &egui::Context) -> Option<Offer> {
         let Confirmation { offer, shown } = self.pending.as_mut()?;
+        // Input that arrived before the question was drawn cannot approve it: the action
+        // takes clicks only from the second frame on.
+        let approvable = *shown;
         let mut cancel_clicked = false;
         let mut confirm_clicked = false;
         let modal = egui::Modal::new(egui::Id::unique("power-confirmation")).show(context, |ui| {
@@ -173,16 +176,20 @@ impl Machine {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let cancel = ui.button("Cancel");
-                if !*shown || ui.memory(|memory| memory.focused().is_none()) {
+                if !approvable || ui.memory(|memory| memory.focused().is_none()) {
                     cancel.request_focus();
                 }
                 cancel_clicked = cancel.clicked();
-                confirm_clicked = ui.button(label(offer)).clicked();
+                confirm_clicked = ui
+                    .add_enabled(approvable, egui::Button::new(label(offer)))
+                    .clicked();
             });
         });
         *shown = true;
-        // Escape or a click beside the dialog cancels, whatever else this frame clicked.
-        let cancelled = cancel_clicked || modal.should_close();
+        // Escape, from the first frame on, or a click beside the dialog cancels, whatever else
+        // this frame clicked; egui's own Escape handling starts only in the second frame.
+        let escaped = context.input(|input| input.key_pressed(egui::Key::Escape));
+        let cancelled = cancel_clicked || escaped || modal.should_close();
         if !cancelled && !confirm_clicked {
             return None;
         }
