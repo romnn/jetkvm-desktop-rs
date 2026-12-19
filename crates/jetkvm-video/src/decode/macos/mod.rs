@@ -39,9 +39,10 @@ use objc2_core_media::{
 use objc2_core_video::{
     CVImageBuffer, CVImageBufferGetCleanRect, CVPixelBuffer, CVPixelBufferGetBaseAddressOfPlane,
     CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane,
-    CVPixelBufferGetPixelFormatType, CVPixelBufferGetPlaneCount, CVPixelBufferLockBaseAddress,
-    CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey,
-    kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+    CVPixelBufferGetPixelFormatType, CVPixelBufferGetPlaneCount, CVPixelBufferGetWidthOfPlane,
+    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
+    kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferPixelFormatTypeKey,
+    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
 };
 use objc2_video_toolbox::{
@@ -86,6 +87,9 @@ pub enum DecodeError {
     /// A header ends early, or names an ID outside its range.
     #[error("malformed NAL unit header")]
     MalformedStream,
+    /// An access unit holds slices of a picture without its first, so the picture is lost.
+    #[error("an access unit holds slices of a picture without its first")]
+    PartialPicture,
     /// The stream changed its format at a picture that depends on earlier ones, in a way
     /// the running session cannot follow.
     #[error("format change at a picture that is not a keyframe")]
@@ -201,14 +205,17 @@ impl Decoder {
         if unit.after_loss {
             self.fallback.retire();
         }
-        if self.take_in(unit)?.is_some() {
+        // Only a unit read to hold no coded samples skips no picture; one that cannot be
+        // read may have held one, and one with slices but not the first held one.
+        let taken = self.take_in(unit);
+        if !matches!(taken, Ok(None)) {
             self.fallback.retire();
         }
-        Ok(())
+        taken.map(drop)
     }
 
     /// Takes in the parameter sets of `unit`, and returns the first slice of its picture
-    /// and the NAL units to decode it from, if it has one.
+    /// and the NAL units to decode it from, or `None` when it holds no coded samples.
     fn take_in<'a>(&mut self, unit: AccessUnit<'a>) -> Result<Option<Taken<'a>>, DecodeError> {
         if self
             .store
@@ -223,6 +230,7 @@ impl Decoder {
         // Parameter sets go into the store, everything else into the sample.
         let mut sample = Vec::new();
         let mut first_slice: Option<FirstSlice> = None;
+        let mut slices = false;
         for bytes in annex_b::nal_units(unit.data) {
             match annex_b::parse(unit.codec, bytes).ok_or(DecodeError::MalformedStream)? {
                 Nal::ParameterSet(set) => store.insert(set, bytes)?,
@@ -230,10 +238,18 @@ impl Decoder {
                     first_slice.get_or_insert(slice);
                     sample.push(bytes);
                 }
+                Nal::Slice => {
+                    slices = true;
+                    sample.push(bytes);
+                }
                 Nal::Other => sample.push(bytes),
             }
         }
-        Ok(first_slice.map(|slice| Taken { slice, sample }))
+        match first_slice {
+            Some(slice) => Ok(Some(Taken { slice, sample })),
+            None if slices => Err(DecodeError::PartialPicture),
+            None => Ok(None),
+        }
     }
 
     fn decode_unit(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
@@ -690,6 +706,9 @@ unsafe extern "C-unwind" fn on_decoded(
 }
 
 /// A decoded NV12 picture whose planes stay readable for as long as it lives.
+///
+/// `luma` and `chroma` point into `buffer`, so only a borrow of the picture, which holds
+/// the lock, turns them into planes.
 pub(crate) struct HostPicture {
     #[expect(
         dead_code,
@@ -733,27 +752,28 @@ impl HostPicture {
             width,
             height,
         } = visible;
-        // The chroma plane holds two bytes per two-by-two block of pixels, so a visible
-        // rectangle at an even origin starts `left` bytes into chroma row `top / 2`.
+        // The chroma plane holds one two-byte sample per two-by-two block of pixels.
         let (Some(luma), Some(chroma)) = (
             PlaneLayout::of(
-                &buffer.0,
+                &buffer,
                 0,
                 PlaneRegion {
-                    left_bytes: left,
-                    top_row: top,
-                    row_bytes: width,
-                    rows: height,
+                    left,
+                    top,
+                    width,
+                    height,
+                    bytes_per_sample: 1,
                 },
             ),
             PlaneLayout::of(
-                &buffer.0,
+                &buffer,
                 1,
                 PlaneRegion {
-                    left_bytes: left,
-                    top_row: top / 2,
-                    row_bytes: width.div_ceil(2) * 2,
-                    rows: height.div_ceil(2),
+                    left: left / 2,
+                    top: top / 2,
+                    width: width.div_ceil(2),
+                    height: height.div_ceil(2),
+                    bytes_per_sample: 2,
                 },
             ),
         ) else {
@@ -777,7 +797,20 @@ impl HostPicture {
     }
 
     pub(crate) fn planes(&self) -> HostPlanes<'_> {
-        HostPlanes::Nv12([self.luma.plane(), self.chroma.plane()])
+        let plane = |layout: &PlaneLayout| {
+            let PlaneLayout {
+                start,
+                stride,
+                row_bytes,
+                rows,
+            } = *layout;
+            // SAFETY: `PlaneLayout::of` checked that each of the `rows` rows of `row_bytes`
+            // bytes from `start`, `stride` bytes apart, holds samples within the plane,
+            // which the decoder wrote, and `self.buffer` keeps the buffer locked for reading
+            // for as long as the borrow of `self` lasts.
+            unsafe { Plane::strided(start, stride, row_bytes, rows) }
+        };
+        HostPlanes::Nv12([plane(&self.luma), plane(&self.chroma)])
     }
 }
 
@@ -795,14 +828,17 @@ impl Visible {
     /// `None` when it is empty, outside the buffer, or at an odd origin that 4:2:0 chroma
     /// cannot start at.
     fn of(rect: CGRect, buffer_height: usize) -> Option<Self> {
+        // Each edge rounds on its own, so a rectangle within the buffer stays within it.
         let left = whole_pixels(rect.origin.x)?;
+        let right = whole_pixels(rect.origin.x + rect.size.width)?;
         let bottom = whole_pixels(rect.origin.y)?;
-        let width = whole_pixels(rect.size.width)?;
-        let height = whole_pixels(rect.size.height)?;
+        let upper = whole_pixels(rect.origin.y + rect.size.height)?;
+        let width = right.checked_sub(left)?;
+        let height = upper.checked_sub(bottom)?;
         // CoreVideo puts the origin at the lower-left corner, so the top edge lies `height`
         // rows above the bottom edge.
         let buffer_height = u32::try_from(buffer_height).ok()?;
-        let top = buffer_height.checked_sub(bottom.checked_add(height)?)?;
+        let top = buffer_height.checked_sub(upper)?;
         let usable = width > 0 && height > 0 && left.is_multiple_of(2) && top.is_multiple_of(2);
         usable.then_some(Self {
             left,
@@ -826,77 +862,99 @@ fn whole_pixels(value: CGFloat) -> Option<u32> {
         .then_some(rounded as u32)
 }
 
-/// The rows of a plane that hold the visible rectangle.
+/// The samples of one plane that hold the visible rectangle.
 #[derive(Clone, Copy)]
 struct PlaneRegion {
-    /// How many bytes into each row the visible part starts.
-    left_bytes: u32,
-    top_row: u32,
+    left: u32,
+    top: u32,
+    width: u32,
+    height: u32,
+    bytes_per_sample: u32,
+}
+
+/// The samples of a plane, and how many bytes apart its rows are.
+#[derive(Clone, Copy)]
+struct PlaneSize {
+    width: usize,
+    height: usize,
+    stride: usize,
+}
+
+/// Where a region's samples are in its plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RegionBytes {
+    /// The bytes from the plane's start to the region's first sample.
+    offset: usize,
+    /// The bytes of each of the region's rows.
+    row_bytes: u32,
+}
+
+impl PlaneRegion {
+    /// Returns where the region's samples are in `plane`, or `None` when the region is
+    /// empty or reaches past the plane's samples.
+    ///
+    /// The bounds count samples, as the bytes of a row past its last sample are padding the
+    /// decoder may not write; the stride only addresses rows.
+    fn within(self, plane: PlaneSize) -> Option<RegionBytes> {
+        let Self {
+            left,
+            top,
+            width,
+            height,
+            bytes_per_sample,
+        } = self;
+        let (left, top, bytes_per_sample) =
+            (left as usize, top as usize, bytes_per_sample as usize);
+        let fits = width > 0
+            && height > 0
+            && left.checked_add(width as usize)? <= plane.width
+            && top.checked_add(height as usize)? <= plane.height
+            && plane.width.checked_mul(bytes_per_sample)? <= plane.stride;
+        if !fits {
+            return None;
+        }
+        Some(RegionBytes {
+            offset: top
+                .checked_mul(plane.stride)?
+                .checked_add(left.checked_mul(bytes_per_sample)?)?,
+            row_bytes: width.checked_mul(self.bytes_per_sample)?,
+        })
+    }
+}
+
+/// Where the visible part of one plane of a locked buffer lies in memory.
+///
+/// It is neither `Copy` nor `Clone`, and only [`HostPicture::planes`] turns it into a plane,
+/// so the pointer is never read once the lock it was taken under is gone.
+struct PlaneLayout {
+    /// The first visible byte.
+    start: NonNull<u8>,
+    stride: usize,
     /// How many bytes of each row are visible.
     row_bytes: u32,
     rows: u32,
 }
 
-/// Where the visible part of one plane of a locked buffer lies in memory.
-#[derive(Clone, Copy)]
-struct PlaneLayout {
-    /// The first visible byte.
-    start: NonNull<u8>,
-    /// The length from the first visible byte to the last, across the row stride.
-    length: usize,
-    bytes_per_row: u32,
-    rows: u32,
-}
-
 impl PlaneLayout {
-    /// Returns where `region` of plane `index` of a locked buffer lies, or `None` when the
-    /// plane does not hold it.
-    fn of(buffer: &CVPixelBuffer, index: usize, region: PlaneRegion) -> Option<Self> {
-        let PlaneRegion {
-            left_bytes,
-            top_row,
-            row_bytes,
-            rows,
-        } = region;
+    /// Returns where `region` of plane `index` of `buffer` lies, or `None` when the plane
+    /// does not hold it.
+    fn of(buffer: &LockedBuffer, index: usize, region: PlaneRegion) -> Option<Self> {
+        let buffer = &buffer.0;
         let base = NonNull::new(CVPixelBufferGetBaseAddressOfPlane(buffer, index).cast::<u8>())?;
-        let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, index);
-        let plane_rows = CVPixelBufferGetHeightOfPlane(buffer, index);
-        let (left, top, row_bytes, rows_usize) = (
-            left_bytes as usize,
-            top_row as usize,
-            row_bytes as usize,
-            rows as usize,
-        );
-        let fits = rows > 0 && left + row_bytes <= stride && top + rows_usize <= plane_rows;
-        if !fits {
-            return None;
-        }
-        // SAFETY: the plane holds `plane_rows` rows of `stride` bytes, and the offset lies
-        // within its row `top`, as checked above.
-        let start = unsafe { base.add(top * stride + left) };
+        let plane = PlaneSize {
+            width: CVPixelBufferGetWidthOfPlane(buffer, index),
+            height: CVPixelBufferGetHeightOfPlane(buffer, index),
+            stride: CVPixelBufferGetBytesPerRowOfPlane(buffer, index),
+        };
+        let RegionBytes { offset, row_bytes } = region.within(plane)?;
         Some(Self {
-            start,
-            length: stride * (rows_usize - 1) + row_bytes,
-            bytes_per_row: u32::try_from(stride).ok()?,
-            rows,
+            // SAFETY: the plane holds `plane.height` rows of `plane.stride` bytes from
+            // `base`, and `within` checked that the offset lies within its samples.
+            start: unsafe { base.add(offset) },
+            stride: plane.stride,
+            row_bytes,
+            rows: region.height,
         })
-    }
-
-    fn plane(&self) -> Plane<'_> {
-        let PlaneLayout {
-            start,
-            length,
-            bytes_per_row,
-            rows,
-        } = *self;
-        // SAFETY: `PlaneLayout::of` checked that the `length` bytes from `start` lie within
-        // the plane, and the `HostPicture` holding this layout keeps the buffer locked.
-        let bytes = unsafe { std::slice::from_raw_parts(start.as_ptr(), length) };
-        Plane {
-            bytes,
-            bytes_per_row,
-            rows,
-        }
     }
 }
 
@@ -1065,11 +1123,13 @@ unsafe fn created<T: Type>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use googletest::prelude::*;
+    use objc2_core_foundation::{CGPoint, CGSize};
     use objc2_core_media::{
         kCMFormatDescriptionChromaLocation_DV420, kCMFormatDescriptionChromaLocation_Left,
     };
+
+    use super::*;
+    use googletest::prelude::*;
 
     /// Each of `CoreMedia`'s chroma locations maps to its siting, and any other to left.
     #[test]
@@ -1114,5 +1174,42 @@ mod tests {
         for (location, expected) in cases {
             assert_that!(chroma_siting(location.as_ref()), eq(expected), "{location}");
         }
+    }
+
+    /// A clean aperture whose origin and width are fractional rounds each edge on its own,
+    /// so it stays within the 1918 pixels it lies in, where rounding the width on its own
+    /// would reach the 1919th.
+    #[test]
+    fn fractional_clean_aperture_stays_within_its_edges() -> googletest::Result<()> {
+        let rect = CGRect::new(CGPoint::new(1.5, 0.0), CGSize::new(1916.5, 1080.0));
+        let visible = Visible::of(rect, 1080).or_fail()?;
+        assert_that!((visible.left, visible.width), eq((2, 1916)));
+        Ok(())
+    }
+
+    /// A region that reaches past a plane's samples is refused, even where the padding of
+    /// its rows would still hold it.
+    #[test]
+    fn region_past_the_samples_is_refused() {
+        let plane = PlaneSize {
+            width: 1918,
+            height: 1080,
+            stride: 1920,
+        };
+        let region = |left, width| PlaneRegion {
+            left,
+            top: 0,
+            width,
+            height: 1080,
+            bytes_per_sample: 1,
+        };
+        assert_that!(region(2, 1917).within(plane), none());
+        assert_that!(
+            region(2, 1916).within(plane),
+            some(eq(RegionBytes {
+                offset: 2,
+                row_bytes: 1916
+            }))
+        );
     }
 }

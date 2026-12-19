@@ -35,6 +35,7 @@ use self::copy::Copier;
 use self::planes::PlaneSet;
 use self::queues::QueuePlan;
 use super::ffmpeg::Frame;
+use super::visible::Visible;
 use super::{Backend, DecodeError, Hardware};
 use crate::decode::Acceleration;
 use crate::frame::{Codec, ColorSpace, FrameSize, Picture, PlaneTextures};
@@ -147,12 +148,12 @@ impl Backend for VulkanBackend {
     }
 
     fn picture(&mut self, frame: Frame) -> Result<Picture, DecodeError> {
-        let size = picture_size(&frame)?;
+        let visible = visible_picture(&frame)?;
         let color_space = frame.color_space();
-        let planes = self.copier.copy(frame, size)?;
+        let planes = self.copier.copy(frame, visible)?;
         Ok(Picture::Gpu(GpuPicture {
             planes,
-            size,
+            size: visible.size(),
             color_space,
         }))
     }
@@ -191,10 +192,10 @@ impl GpuPicture {
     }
 }
 
-/// Returns the size of the picture in `frame` after checking that it is a Vulkan frame with
-/// its `AVVkFrame`, whose picture lies within the frames of its pool; the decoder accepted
-/// only single-image NV12 pools.
-fn picture_size(frame: &Frame) -> Result<FrameSize, DecodeError> {
+/// Returns the visible part of the picture in `frame` after checking that it is a Vulkan
+/// frame with its `AVVkFrame`, whose picture lies within the frames of its pool; the decoder
+/// accepted only single-image NV12 pools.
+fn visible_picture(frame: &Frame) -> Result<Visible, DecodeError> {
     let raw = frame.get();
     if raw.format != ffi::AVPixelFormat::AV_PIX_FMT_VULKAN as c_int {
         return Err(DecodeError::PixelFormat(raw.format));
@@ -210,8 +211,8 @@ fn picture_size(frame: &Frame) -> Result<FrameSize, DecodeError> {
     else {
         return Err(DecodeError::PictureLayout);
     };
-    let fits = width > 0 && height > 0 && width <= pool_width && height <= pool_height;
-    if !fits {
+    // The visible part lies within the frame's width and height, and so within the pool's.
+    if width > pool_width || height > pool_height {
         return Err(DecodeError::PictureLayout);
     }
     if raw.data.first().is_none_or(|data| data.is_null()) {
@@ -220,7 +221,7 @@ fn picture_size(frame: &Frame) -> Result<FrameSize, DecodeError> {
             message: "the decoded frame has no AVVkFrame".into(),
         });
     }
-    Ok(FrameSize { width, height })
+    Visible::of(raw)
 }
 
 /// Returns the frames context of a hardware frame, which the frame's reference keeps alive.

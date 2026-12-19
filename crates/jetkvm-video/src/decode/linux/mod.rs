@@ -24,6 +24,7 @@
 mod ffmpeg;
 mod host;
 mod software;
+mod visible;
 
 cfg_select! {
     feature = "vulkan" => {
@@ -101,6 +102,9 @@ pub enum DecodeError {
     /// A NAL unit header ends early, or names an ID outside its range.
     #[error("malformed NAL unit header")]
     MalformedStream,
+    /// An access unit holds slices of a picture without its first, so the picture is lost.
+    #[error("an access unit holds slices of a picture without its first")]
+    PartialPicture,
 }
 
 /// One way to run FFmpeg's decoder and hand its pictures to the renderer.
@@ -203,14 +207,17 @@ impl Decoder {
         if unit.after_loss {
             self.fallback.retire();
         }
-        if self.take_in(unit.codec, unit.data)?.is_some() {
+        // Only a unit read to hold no coded samples skips no picture; one that cannot be
+        // read may have held one, and one with slices but not the first held one.
+        let taken = self.take_in(unit.codec, unit.data);
+        if !matches!(taken, Ok(None)) {
             self.fallback.retire();
         }
-        Ok(())
+        taken.map(drop)
     }
 
     /// Takes in the parameter sets of `data`, an access unit of `codec`, and returns the
-    /// first slice of its picture, if it has one.
+    /// first slice of its picture, or `None` when it holds no coded samples.
     fn take_in(&mut self, codec: Codec, data: &[u8]) -> Result<Option<FirstSlice>, DecodeError> {
         // A new codec needs a new decoder.
         if self.feed.as_ref().is_some_and(|feed| feed.codec() != codec) {
@@ -413,6 +420,12 @@ impl OpenDecoder {
             // Output each picture as soon as it is decoded, without reordering delay; this
             // also keeps FFmpeg from threading over frames, which would delay each picture.
             raw.flags |= ffi::AV_CODEC_FLAG_LOW_DELAY.cast_signed();
+            // FFmpeg would crop a picture in host memory only as far as its planes stay
+            // aligned, dropping a small left crop, and a hardware frame only at the right and
+            // the bottom.
+            // Left on the frame, all of the cropping is applied by `Visible`, the same way on
+            // every backend.
+            raw.apply_cropping = 0;
             if let (Some(device), Some(negotiation)) = (device, &context.negotiation) {
                 raw.hw_device_ctx = device.into_raw();
                 raw.opaque = ptr::from_ref::<Negotiation>(negotiation).cast_mut().cast();
@@ -853,6 +866,63 @@ mod tests {
         });
         assert_that!(skipped, err(anything()));
         assert_that!(decoder.needs_keyframe(), eq(true));
+        Ok(())
+    }
+
+    /// An expired unit that cannot be read ends the decoder's run even without a loss
+    /// before it, as it may have held a picture.
+    #[test]
+    fn an_unreadable_expired_unit_ends_the_run() -> googletest::Result<()> {
+        let mut decoder = Decoder::with_context(&VideoContext::software(), Arc::default());
+        decoder.decode(unit(Codec::H265, &H265_SEQUENCE, 0))?;
+        decoder.decode(unit(Codec::H265, &H265_PICTURE, 1))?;
+        assert_that!(decoder.needs_keyframe(), eq(false));
+        // An SPS that ends right after its header.
+        let truncated = [0x00, 0x00, 0x00, 0x01, 0x42, 0x01];
+        let skipped = decoder.skip(unit(Codec::H265, &truncated, 2));
+        assert_that!(skipped, err(anything()));
+        assert_that!(decoder.needs_keyframe(), eq(true));
+        Ok(())
+    }
+
+    /// An expired unit with a later slice of a picture but not its first ends the
+    /// decoder's run, as the picture is lost.
+    #[test]
+    fn an_expired_unit_without_its_first_slice_ends_the_run() -> googletest::Result<()> {
+        let mut decoder = Decoder::with_context(&VideoContext::software(), Arc::default());
+        decoder.decode(unit(Codec::H265, &H265_SEQUENCE, 0))?;
+        decoder.decode(unit(Codec::H265, &H265_PICTURE, 1))?;
+        assert_that!(decoder.needs_keyframe(), eq(false));
+        // TRAIL_R whose `first_slice_segment_in_pic_flag` is 0.
+        let later = [0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0x7f];
+        let skipped = decoder.skip(unit(Codec::H265, &later, 2));
+        assert_that!(skipped, err(matches_pattern!(DecodeError::PartialPicture)));
+        assert_that!(decoder.needs_keyframe(), eq(true));
+        Ok(())
+    }
+
+    /// An H.264 SPS, PPS and IDR picture of 16 x 16 pixels, whose SPS crops two columns at
+    /// the left and two rows at the top, made with FFmpeg's `h264_metadata` filter.
+    const H264_CROPPED: [u8; 44] = [
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x0a, 0xda, 0x7d, 0x57, 0x01, 0x10, 0x00, 0x00,
+        0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x03, 0x20, 0xf1, 0x22, 0x6a, 0x00, 0x00, 0x00, 0x01,
+        0x68, 0xce, 0x0f, 0xc8, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x3a, 0x26, 0x28, 0x0e,
+    ];
+
+    /// The software decoder leaves the cropping on the picture, which applies the two
+    /// columns at the left that FFmpeg would drop to keep its planes aligned.
+    #[test]
+    fn software_picture_is_cropped_at_the_left_and_top() -> googletest::Result<()> {
+        let mut decoder = Decoder::with_context(&VideoContext::software(), Arc::default());
+        decoder.decode(unit(Codec::H264, &H264_CROPPED, 0))?;
+        let frame = decoder.take_picture()?.or_fail()?;
+        assert_that!(
+            frame.size(),
+            eq(crate::frame::FrameSize {
+                width: 14,
+                height: 14
+            })
+        );
         Ok(())
     }
 

@@ -1,5 +1,8 @@
 //! Encoded input and decoded output of the decoder.
 
+use std::marker::PhantomData;
+use std::ptr::NonNull;
+
 use crate::decode::platform;
 
 /// A video codec the decoder takes.
@@ -230,16 +233,141 @@ impl<T> Planes<T> {
             Self::Planar(planes) => Planes::Planar(planes.map(plane)),
         }
     }
+
+    /// Returns the planes of the same layout, each made from this one's by `plane`, or the
+    /// first error `plane` returns.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            dead_code,
+            reason = "only FFmpeg's host pictures check their planes one by one"
+        )
+    )]
+    pub(crate) fn try_map<U, E>(
+        self,
+        mut plane: impl FnMut(T) -> Result<U, E>,
+    ) -> Result<Planes<U>, E> {
+        Ok(match self {
+            Self::Nv12([luma, chroma]) => Planes::Nv12([plane(luma)?, plane(chroma)?]),
+            Self::Planar([luma, blue, red]) => {
+                Planes::Planar([plane(luma)?, plane(blue)?, plane(red)?])
+            }
+        })
+    }
 }
 
-/// One plane of samples, with the length of a row in memory.
+/// One plane of samples: rows of `row_bytes` bytes each, every row `stride` bytes after the
+/// one before.
 ///
-/// `bytes` holds `rows` rows, each `bytes_per_row` apart, the last of which may end right
-/// after its samples.
+/// A plane borrows the samples of its rows and nothing between them.
+/// Decoders leave the bytes from the end of one row's samples to the start of the next
+/// unwritten, as FFmpeg's hardware transfers do, so no slice ever covers them.
+#[derive(Clone, Copy)]
 pub(crate) struct Plane<'a> {
-    pub(crate) bytes: &'a [u8],
-    pub(crate) bytes_per_row: u32,
-    pub(crate) rows: u32,
+    first: NonNull<u8>,
+    stride: usize,
+    row_bytes: u32,
+    rows: u32,
+    samples: PhantomData<&'a [u8]>,
+}
+
+#[expect(
+    unsafe_code,
+    reason = "a plane borrows the rows of a decoder's strided buffer without the padding \
+              between them, which no safe slice can express"
+)]
+impl<'a> Plane<'a> {
+    /// Returns the plane whose rows of `row_bytes` bytes lie back to back in `bytes`; a
+    /// partial row at the end is left out.
+    #[cfg_attr(
+        not(any(test, windows)),
+        expect(dead_code, reason = "only Windows packs its planes")
+    )]
+    pub(crate) fn packed(bytes: &'a [u8], row_bytes: u32) -> Self {
+        let rows = bytes.len().checked_div(row_bytes as usize).unwrap_or(0);
+        Self {
+            first: NonNull::from(bytes).cast(),
+            stride: row_bytes as usize,
+            row_bytes,
+            // Fewer rows than `bytes` holds stay within it.
+            rows: u32::try_from(rows).unwrap_or(u32::MAX),
+            samples: PhantomData,
+        }
+    }
+
+    /// Returns the plane of `rows` rows of `row_bytes` bytes, the first at `first` and each
+    /// `stride` bytes after the one before.
+    ///
+    /// # Safety
+    ///
+    /// For as long as `'a` lasts:
+    ///
+    /// - The span from `first` to the end of the last row, `(rows - 1) * stride + row_bytes`
+    ///   bytes, must lie within one live allocation, and its length must not exceed
+    ///   `isize::MAX`, so every row is reachable from `first`.
+    /// - The `row_bytes` bytes at `first + row * stride`, for every `row` below `rows`, must
+    ///   be initialized and must not be written.
+    #[cfg_attr(
+        not(any(test, target_os = "linux", target_os = "macos")),
+        expect(
+            dead_code,
+            reason = "only FFmpeg's and CoreVideo's buffers hold strided planes"
+        )
+    )]
+    pub(crate) unsafe fn strided(
+        first: NonNull<u8>,
+        stride: usize,
+        row_bytes: u32,
+        rows: u32,
+    ) -> Self {
+        Self {
+            first,
+            stride,
+            row_bytes,
+            rows,
+            samples: PhantomData,
+        }
+    }
+
+    /// Bytes of samples in each row.
+    pub(crate) fn row_bytes(&self) -> u32 {
+        self.row_bytes
+    }
+
+    pub(crate) fn row_count(&self) -> u32 {
+        self.rows
+    }
+
+    /// Returns the samples of every row as one slice, when the rows lie back to back.
+    pub(crate) fn contiguous(&self) -> Option<&'a [u8]> {
+        let row_bytes = self.row_bytes as usize;
+        (self.stride == row_bytes).then(|| {
+            // SAFETY: the rows lie back to back in one allocation, so their samples form
+            // one run of initialized bytes that nothing writes during `'a`.
+            unsafe {
+                std::slice::from_raw_parts(self.first.as_ptr(), row_bytes * self.rows as usize)
+            }
+        })
+    }
+
+    /// Returns the samples of each row, from the top.
+    pub(crate) fn rows(&self) -> impl Iterator<Item = &'a [u8]> + use<'a> {
+        let Self {
+            first,
+            stride,
+            row_bytes,
+            rows,
+            ..
+        } = *self;
+        (0..rows as usize).map(move |row| {
+            // SAFETY: row `row` starts `row * stride` bytes after `first` within the rows'
+            // allocation, and its `row_bytes` bytes are initialized and not written during
+            // `'a`.
+            unsafe {
+                std::slice::from_raw_parts(first.as_ptr().add(row * stride), row_bytes as usize)
+            }
+        })
+    }
 }
 
 /// The textures the renderer samples of an NV12 picture: luma as `R8Unorm` and chroma as
@@ -247,4 +375,54 @@ pub(crate) struct Plane<'a> {
 pub(crate) struct PlaneTextures {
     pub(crate) luma: wgpu::Texture,
     pub(crate) chroma: wgpu::Texture,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::mem::MaybeUninit;
+    use std::ptr::NonNull;
+
+    use googletest::prelude::*;
+
+    use super::Plane;
+
+    /// A plane whose stride exceeds its rows yields each row's samples and never the
+    /// padding between rows, which here is never written, so Miri fails any read of it.
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "the test builds a plane over a buffer whose padding is uninitialized"
+    )]
+    fn strided_plane_reads_only_the_samples() {
+        const STRIDE: usize = 8;
+        const ROW_BYTES: u32 = 3;
+        const ROWS: u32 = 3;
+        let mut buffer = [MaybeUninit::<u8>::uninit(); STRIDE * 2 + 3];
+        for row in 0..3 {
+            for column in 0..3 {
+                buffer[row * STRIDE + column].write(u8::try_from(row * 10 + column).unwrap());
+            }
+        }
+        let first = NonNull::from(&buffer).cast::<u8>();
+        // SAFETY: the buffer outlives the plane, every row's samples were written above,
+        // and nothing writes the buffer while the plane lives.
+        let plane = unsafe { Plane::strided(first, STRIDE, ROW_BYTES, ROWS) };
+
+        // The rows are not back to back, so only row by row reaches the samples.
+        assert_that!(plane.contiguous(), none());
+        assert_that!(
+            plane.rows().collect::<Vec<_>>(),
+            elements_are![eq(&[0, 1, 2]), eq(&[10, 11, 12]), eq(&[20, 21, 22])]
+        );
+    }
+
+    /// Rows back to back are one slice, without a partial row at the end.
+    #[test]
+    fn packed_plane_is_contiguous() {
+        let bytes = [1, 2, 3, 4, 5, 6, 7];
+        let plane = Plane::packed(&bytes, 3);
+        assert_that!(plane.row_count(), eq(2));
+        assert_that!(plane.contiguous(), some(eq(&[1, 2, 3, 4, 5, 6])));
+        assert_that!(plane.rows().count(), eq(2));
+    }
 }

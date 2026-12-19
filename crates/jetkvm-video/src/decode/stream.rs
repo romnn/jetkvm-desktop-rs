@@ -34,25 +34,31 @@ impl Feed {
     }
 
     /// Keeps the parameter sets of `data`, an access unit, and returns the first slice of
-    /// the picture it holds, or `None` when it holds none.
+    /// the picture it holds, or `None` when it holds no coded samples.
     ///
     /// # Errors
     ///
     /// Returns [`DecodeError::MalformedStream`] when a NAL unit header ends early or names
-    /// an ID outside its range.
+    /// an ID outside its range, and [`DecodeError::PartialPicture`] when the unit holds
+    /// slices of a picture without its first.
     pub(crate) fn take_in(&mut self, data: &[u8]) -> Result<Option<FirstSlice>, DecodeError> {
         let codec = self.codec();
         let mut first_slice = None;
+        let mut slices = false;
         for unit in annex_b::nal_units(data) {
             match annex_b::parse(codec, unit).ok_or(DecodeError::MalformedStream)? {
                 Nal::ParameterSet(set) => self.store.insert(set, unit).map_err(malformed)?,
                 Nal::FirstSlice(slice) => {
                     first_slice.get_or_insert(slice);
                 }
+                Nal::Slice => slices = true,
                 Nal::Other => {}
             }
         }
-        Ok(first_slice)
+        match first_slice {
+            None if slices => Err(DecodeError::PartialPicture),
+            first_slice => Ok(first_slice),
+        }
     }
 
     /// Returns the chain of parameter sets the picture of `slice` uses.
