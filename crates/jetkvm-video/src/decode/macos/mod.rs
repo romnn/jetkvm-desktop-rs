@@ -11,9 +11,6 @@
 //! random-access picture, while the store keeps taking in parameter sets, and lost access
 //! units close the session.
 
-mod annex_b;
-mod store;
-
 use std::ffi::{c_int, c_void};
 use std::ptr::{self, NonNull};
 
@@ -41,8 +38,8 @@ use objc2_video_toolbox::{
     kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder,
 };
 
-use self::annex_b::{FirstSlice, Nal};
-use self::store::{Chain, OutOfRange, Store};
+use crate::decode::annex_b::{self, FirstSlice, Nal};
+use crate::decode::store::{Chain, OutOfRange, Store};
 use crate::frame::{
     AccessUnit, Codec, ColorMatrix, ColorSpace, DecodedFrame, FrameSize, Nv12, Plane,
 };
@@ -222,6 +219,7 @@ impl Decoder {
             self.newest = Some(Picture {
                 buffer,
                 color_space: session.format.color_space,
+                tag: unit.tag,
             });
         }
         Ok(())
@@ -231,8 +229,10 @@ impl Decoder {
         let Some(picture) = self.newest.take() else {
             return Ok(None);
         };
+        let tag = Some(picture.tag);
         Ok(Some(DecodedFrame {
             picture: crate::frame::Picture::Host(HostPicture::new(picture)?),
+            tag,
         }))
     }
 }
@@ -243,10 +243,13 @@ impl From<OutOfRange> for DecodeError {
     }
 }
 
-/// A decoded picture and the colours of the format description it was decoded with.
+/// A decoded picture, the colours of the format description it was decoded with, and the
+/// tag of the access unit it was decoded from, the one being decoded when the session,
+/// which decodes synchronously, returned it.
 struct Picture {
     buffer: CFRetained<CVPixelBuffer>,
     color_space: ColorSpace,
+    tag: u64,
 }
 
 /// A format description and the chain of parameter sets it was built from.
@@ -550,6 +553,7 @@ impl HostPicture {
         let Picture {
             buffer,
             color_space,
+            ..
         } = picture;
         let format = CVPixelBufferGetPixelFormatType(&buffer);
         if format != nv12_format(color_space.full_range) {

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
-use jetkvm_client::session::{EncodedFrame, Intake, Session, VideoCodec};
+use jetkvm_client::session::{EncodedFrame, Intake, LATENCY_LOG, Session, VideoCodec};
 use jetkvm_video::{AccessUnit, Codec, DecodedFrame, Decoder, VideoContext};
 use parking_lot::Mutex;
 use winit::event_loop::EventLoopProxy;
@@ -17,14 +17,33 @@ use crate::UserEvent;
 /// A decoded frame waiting to be drawn.
 pub struct ReadyFrame {
     pub frame: DecodedFrame,
-    /// How its access unit got here.
-    pub times: FrameTimes,
     /// When the decoder handed the picture out, complete on the GPU.
     pub handed_out: Instant,
+    /// The access unit the picture was decoded from, unless the hardware did not say which.
+    pub unit: Option<Unit>,
+}
+
+/// An access unit the decoder took.
+#[derive(Debug)]
+pub struct Unit {
+    /// When the session read its first packet.
+    pub received: Instant,
+    /// How it fared so far, while the latency log is on.
+    times: Option<FrameTimes>,
+}
+
+impl Unit {
+    /// Ends the unit's line of the latency log, while the log is on.
+    pub fn log(&self, fate: Fate) {
+        if let Some(times) = &self.times {
+            times.log(self.received, fate);
+        }
+    }
 }
 
 /// How one access unit fared on its way to the screen, logged once, where its way ends.
-pub struct FrameTimes {
+#[derive(Debug)]
+struct FrameTimes {
     intake: Intake,
     keyframe: bool,
     bytes: usize,
@@ -42,9 +61,10 @@ pub struct FrameTimes {
 pub enum Fate {
     /// A later access unit decoded in the same pass gave the picture handed out.
     Superseded,
-    /// The decoder skipped it or produced no picture for it.
+    /// The decoder handed out no picture of it or of a later access unit of the same pass,
+    /// as far as it said which unit its picture came from.
     NoPicture,
-    /// Decoding it failed.
+    /// Decoding it failed, or handing out the picture of its pass did.
     Failed,
     /// The decoder handed its picture out at `handed_out`, and a newer picture replaced it
     /// before the renderer took it.
@@ -59,23 +79,17 @@ pub enum Fate {
 }
 
 impl FrameTimes {
-    /// When the access unit's first packet was read.
-    pub fn first_read(&self) -> Instant {
-        self.intake.first_read
-    }
-
     /// Writes the access unit's line of the latency log, with each time in milliseconds
-    /// after its first packet was read.
-    pub fn log(&self, fate: Fate) {
+    /// after `received`, when its first packet was read.
+    fn log(&self, received: Instant, fate: Fate) {
         let Intake {
             rtp_time,
-            first_read,
             last_read,
             packets,
             handed_over,
             contiguous,
         } = self.intake;
-        let after = |time: Instant| Millis(Some(time.saturating_duration_since(first_read)));
+        let after = |time: Instant| Millis(Some(time.saturating_duration_since(received)));
         let none = || Millis(None);
         let (fate, handed_out, taken, presented) = match fate {
             Fate::Superseded => ("superseded", none(), none(), none()),
@@ -94,6 +108,7 @@ impl FrameTimes {
             ),
         };
         tracing::debug!(
+            target: LATENCY_LOG,
             rtp_time,
             drift_ms = format_args!("{:.1}", self.drift_ms),
             keyframe = self.keyframe,
@@ -217,69 +232,94 @@ pub fn spawn_decoder(
         .spawn(move || {
             let mut decoder = Decoder::with_context(&video_context);
             let mut clock = SessionClock::default();
+            let mut next_tag: u64 = 0;
+            // The units of one pass the decoder took, by tag.
+            let mut pass: Vec<(u64, Unit)> = Vec::new();
             while let Ok(first) = video.recv() {
                 // Every queued frame goes to the decoder, which skips what it cannot use.
-                let mut newest = None;
                 for encoded in
                     std::iter::once(first).chain(std::iter::from_fn(|| video.try_recv().ok()))
                 {
-                    let dequeued = Instant::now();
-                    let result = decoder.decode(access_unit(&encoded));
-                    let times = FrameTimes {
-                        intake: encoded.intake,
-                        keyframe: encoded.keyframe,
-                        bytes: encoded.data.len(),
-                        drift_ms: clock.drift_ms(&encoded.intake),
-                        dequeued,
-                        decoded: Instant::now(),
+                    let tag = next_tag;
+                    next_tag = next_tag.wrapping_add(1);
+                    let dequeued = encoded.intake.map(|intake| (intake, Instant::now()));
+                    let result = decoder.decode(access_unit(&encoded, tag));
+                    let unit = Unit {
+                        received: encoded.received,
+                        times: dequeued.map(|(intake, dequeued)| FrameTimes {
+                            intake,
+                            keyframe: encoded.keyframe,
+                            bytes: encoded.data.len(),
+                            drift_ms: clock.drift_ms(encoded.received, intake.rtp_time),
+                            dequeued,
+                            decoded: Instant::now(),
+                        }),
                     };
                     match result {
-                        Ok(()) => {
-                            if let Some(earlier) = newest.replace(times) {
-                                earlier.log(Fate::Superseded);
-                            }
-                        }
+                        Ok(()) => pass.push((tag, unit)),
                         Err(err) => {
                             tracing::warn!(%err, "decoding failed");
-                            times.log(Fate::Failed);
+                            unit.log(Fate::Failed);
                         }
                     }
                 }
                 if decoder.needs_keyframe() {
                     session.request_keyframe();
                 }
-                let Some(times) = newest else {
+                if pass.is_empty() {
                     continue;
-                };
+                }
                 match decoder.take_picture() {
                     Ok(Some(frame)) => {
                         let ready = ReadyFrame {
-                            frame,
-                            times,
                             handed_out: Instant::now(),
+                            unit: settle(&mut pass, frame.tag()),
+                            frame,
                         };
                         let Put {
                             needs_wakeup,
                             replaced,
                         } = slot.put(ready);
                         if let Some(ReadyFrame {
-                            times, handed_out, ..
+                            handed_out,
+                            unit: Some(unit),
+                            ..
                         }) = replaced
                         {
-                            times.log(Fate::Replaced { handed_out });
+                            unit.log(Fate::Replaced { handed_out });
                         }
                         if needs_wakeup && proxy.send_event(UserEvent::FrameReady).is_err() {
                             return;
                         }
                     }
-                    Ok(None) => times.log(Fate::NoPicture),
+                    Ok(None) => {
+                        for (_, unit) in pass.drain(..) {
+                            unit.log(Fate::NoPicture);
+                        }
+                    }
                     Err(err) => {
                         tracing::warn!(%err, "handing out the decoded picture failed");
-                        times.log(Fate::Failed);
+                        for (_, unit) in pass.drain(..) {
+                            unit.log(Fate::Failed);
+                        }
                     }
                 }
             }
         })
+}
+
+/// Empties `pass`, ending the lines of its units but the one tagged `picture`, whose
+/// picture the decoder handed out, and returns that one.
+fn settle(pass: &mut Vec<(u64, Unit)>, picture: Option<u64>) -> Option<Unit> {
+    let mut source = None;
+    for (tag, unit) in pass.drain(..) {
+        match picture.map(|picture| tag.cmp(&picture)) {
+            Some(std::cmp::Ordering::Less) => unit.log(Fate::Superseded),
+            Some(std::cmp::Ordering::Equal) => source = Some(unit),
+            Some(std::cmp::Ordering::Greater) | None => unit.log(Fate::NoPicture),
+        }
+    }
+    source
 }
 
 /// The session's first access unit: when its first packet was read, and its RTP time.
@@ -290,22 +330,17 @@ struct SessionClock {
 
 impl SessionClock {
     /// Returns how much later than the first access unit's pace, by RTP time, the first
-    /// packet of `intake` was read.
-    fn drift_ms(&mut self, intake: &Intake) -> f64 {
-        let (read, rtp_time) = *self
-            .origin
-            .get_or_insert((intake.first_read, intake.rtp_time));
-        let elapsed = intake
-            .first_read
-            .saturating_duration_since(read)
-            .as_secs_f64();
+    /// packet of the access unit of `rtp_time` was read, at `received`.
+    fn drift_ms(&mut self, received: Instant, rtp_time: u32) -> f64 {
+        let (origin, origin_rtp_time) = *self.origin.get_or_insert((received, rtp_time));
+        let elapsed = received.saturating_duration_since(origin).as_secs_f64();
         // The video clock runs at 90 kHz and wraps around after 13 hours.
-        let media = f64::from(intake.rtp_time.wrapping_sub(rtp_time)) / 90_000.0;
+        let media = f64::from(rtp_time.wrapping_sub(origin_rtp_time)) / 90_000.0;
         (elapsed - media) * 1000.0
     }
 }
 
-fn access_unit(encoded: &EncodedFrame) -> AccessUnit<'_> {
+fn access_unit(encoded: &EncodedFrame, tag: u64) -> AccessUnit<'_> {
     let codec = match encoded.codec {
         VideoCodec::H264 => Codec::H264,
         VideoCodec::H265 => Codec::H265,
@@ -314,6 +349,7 @@ fn access_unit(encoded: &EncodedFrame) -> AccessUnit<'_> {
         codec,
         data: &encoded.data,
         after_loss: encoded.after_loss,
+        tag,
     }
 }
 
@@ -346,5 +382,27 @@ mod tests {
         assert_that!(slot.take(), some(eq(3)));
         assert_that!(slot.take(), none());
         assert_that!(slot.is_waiting(), eq(false));
+    }
+
+    /// The picture handed out belongs to the unit whose tag it carries, not to the newest
+    /// unit of the pass, which a decoder may have skipped; settling empties the pass.
+    #[test]
+    fn a_picture_goes_with_the_unit_it_came_from() {
+        let start = Instant::now();
+        let unit = |millis| Unit {
+            received: start + std::time::Duration::from_millis(millis),
+            times: None,
+        };
+        let mut pass = vec![(4, unit(0)), (5, unit(16)), (6, unit(33))];
+        let source = settle(&mut pass, Some(5));
+        assert_that!(
+            source.map(|unit| unit.received),
+            some(eq(start + std::time::Duration::from_millis(16)))
+        );
+        assert_that!(pass, is_empty());
+
+        // A picture of no unit in the pass belongs to none of them.
+        let mut pass = vec![(7, unit(50))];
+        assert_that!(settle(&mut pass, Some(3)).map(|unit| unit.received), none());
     }
 }

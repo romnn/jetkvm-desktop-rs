@@ -3,8 +3,10 @@
 **Status:** proposed · **Date:** 2026-12-18
 
 Supersedes the video recovery and pointer-collapsing parts of
-[ADR 4](0004-str0m-carries-webrtc.md) and the full-queue part of
-[ADR 5](0005-the-newest-frame-wins.md).
+[ADR 4](0004-str0m-carries-webrtc.md), the full-queue part of
+[ADR 5](0005-the-newest-frame-wins.md), and the sentence of
+[ADR 3](0003-hardware-decoding-per-platform.md) that leaves parameter sets on Windows to
+Microsoft's decoder.
 
 ## Context
 
@@ -30,11 +32,15 @@ lost on a write error while the session went on.
 - The decoder decides whether it can take a picture: after a loss or a failed decode it skips
   pictures until the next random-access picture, still taking in parameter sets, and asks its own
   session for a keyframe meanwhile.
-  Every platform keeps this contract its own way: on Linux and Windows the decoder finds
-  random-access pictures in the Annex B stream itself and sends the hardware whole pictures only,
-  the parameter sets of the units it did not send going in front of the next picture, as FFmpeg's
-  H.264 decoder refuses parameter sets on their own; on macOS a loss closes the VideoToolbox
-  session, whose store keeps the sets until a random-access picture opens the next.
+  Every platform keeps the stream's parameter sets in the one store ADR 3 describes, a fixed slot
+  per ID, and follows each picture's first slice to the chain of sets it uses.
+  On Linux and Windows the decoder sends the hardware whole pictures only, and a picture goes behind
+  its chain, in the same packet, whenever the decoder was not sent that chain last: after it
+  opened, and after a set of the chain changed.
+  FFmpeg's H.264 decoder refuses parameter sets on their own, and a picture sent without its whole
+  chain can be taken without error and still decode to nothing.
+  On macOS a loss closes the VideoToolbox session, and the next random-access picture opens one
+  from its chain.
 - The decoder thread decodes every queued unit, whatever an earlier one did.
 
 ### Input
@@ -61,10 +67,11 @@ lost on a write error while the session went on.
 
 ## Consequences
 
-- A lost parameter set no longer keeps the decoder from restarting.
+- A lost parameter set no longer keeps the decoder from restarting, and sets that arrive split
+  across access units all reach a restarted decoder.
 - A click lands where it was made, and closing the window releases what the target holds.
 
 ## References
 
-- `crates/jetkvm-client/src/session/`, `crates/jetkvm-video/src/decode/linux/mod.rs`,
-  `crates/jetkvm-desktop/src/pipeline.rs`.
+- `crates/jetkvm-client/src/session/`, `crates/jetkvm-video/src/decode/store.rs`,
+  `crates/jetkvm-video/src/decode/stream.rs`, `crates/jetkvm-desktop/src/pipeline.rs`.

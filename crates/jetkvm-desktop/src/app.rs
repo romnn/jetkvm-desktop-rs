@@ -33,6 +33,10 @@ use crate::terminal::TerminalPanel;
 /// How long a redraw that has to wait for the GPU lets pass before it looks again.
 const GPU_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
+/// How long a redraw that could not create the lost surface again lets pass before it
+/// tries again.
+const SURFACE_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
 /// The application state across the window's lifetime.
 pub struct App {
     runtime: tokio::runtime::Handle,
@@ -108,9 +112,14 @@ struct Stats {
 }
 
 impl Stats {
-    fn record(&mut self, received_at: Instant, handed_out: Instant, drawn_at: Instant) {
-        self.latency = drawn_at.duration_since(received_at);
-        self.decode_latency = handed_out.duration_since(received_at);
+    /// Counts a frame drawn at `drawn_at`, whose picture the decoder handed out at
+    /// `handed_out`, and whose access unit's first packet arrived at `received_at` when the
+    /// decoder said which unit it was.
+    fn record(&mut self, received_at: Option<Instant>, handed_out: Instant, drawn_at: Instant) {
+        if let Some(received_at) = received_at {
+            self.latency = drawn_at.duration_since(received_at);
+            self.decode_latency = handed_out.duration_since(received_at);
+        }
         let start = *self.window_start.get_or_insert(drawn_at);
         self.frames_in_window += 1;
         let elapsed = drawn_at.duration_since(start);
@@ -324,12 +333,13 @@ impl App {
         let waits_for_gpu =
             (view.repair.is_some() || view.video.draws_decoder_images()) && !view.draws_finished();
         if waits_for_gpu && (view.repair.is_some() || self.slot.is_waiting()) {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + GPU_POLL_INTERVAL));
+            redraw_after(event_loop, GPU_POLL_INTERVAL);
             return;
         }
         if let Some(repair) = view.repair.take()
             && !view.repair_surface(repair)
         {
+            redraw_after(event_loop, SURFACE_RETRY_INTERVAL);
             return;
         }
         // Acquire the surface before taking the frame, so waiting for the surface cannot
@@ -347,13 +357,13 @@ impl App {
             let taken = Instant::now();
             let ReadyFrame {
                 frame,
-                times,
                 handed_out,
+                unit,
             } = ready;
             if let Err(err) = view.video.upload(&view.device, &view.queue, frame) {
                 tracing::warn!(%err, "uploading the decoded picture failed");
             }
-            (times, handed_out, taken)
+            (unit, handed_out, taken)
         });
         let raw_input = view.egui_input.take_egui_input(&view.window);
         let egui = view.egui.clone();
@@ -361,14 +371,17 @@ impl App {
         let output = egui.run_pass(raw_input, |context| action = self.panels(context));
         if let Some(view) = self.view.as_mut() {
             view.draw(surface_texture, output);
-            if let Some((times, handed_out, taken)) = timing {
+            if let Some((unit, handed_out, taken)) = timing {
                 let presented = Instant::now();
-                self.stats.record(times.first_read(), handed_out, presented);
-                times.log(Fate::Presented {
-                    handed_out,
-                    taken,
-                    presented,
-                });
+                let received = unit.as_ref().map(|unit| unit.received);
+                self.stats.record(received, handed_out, presented);
+                if let Some(unit) = unit {
+                    unit.log(Fate::Presented {
+                        handed_out,
+                        taken,
+                        presented,
+                    });
+                }
             }
         }
         match action {
@@ -834,9 +847,14 @@ fn files_panel(context: &egui::Context, transfers: &[Transfer]) -> bool {
     clear
 }
 
+/// Asks for a redraw once `delay` has passed, on the event loop's one timer.
+fn redraw_after(event_loop: &ActiveEventLoop, delay: Duration) {
+    event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + delay));
+}
+
 impl ApplicationHandler<UserEvent> for App {
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
-        // The only timer is the one a redraw sets when it waits for the GPU.
+        // The only timer is the one `redraw_after` sets.
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
             event_loop.set_control_flow(ControlFlow::Wait);
             if let Some(view) = &self.view {

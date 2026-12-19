@@ -36,7 +36,13 @@ cfg_select! {
 // Every decoder but Linux's `vulkan` backend hands its pictures over in host memory.
 #[cfg(any(not(target_os = "linux"), not(feature = "vulkan")))]
 mod host_only;
-// The decoders that find random-access pictures in the Annex B stream themselves.
+// Every hardware decoder reads the NAL units of Annex B access units and keeps the stream's
+// parameter sets by ID.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod annex_b;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod store;
+// The decoders that are sent whole Annex B pictures, with the parameter sets they lack.
 #[cfg(any(target_os = "linux", windows))]
 mod stream;
 

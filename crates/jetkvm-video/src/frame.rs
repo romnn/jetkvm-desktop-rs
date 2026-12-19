@@ -21,6 +21,9 @@ pub struct AccessUnit<'a> {
     /// Whether access units were lost before this one, so pictures it depends on may be
     /// missing.
     pub after_loss: bool,
+    /// A number of the caller's choosing that the picture decoded from this unit carries,
+    /// as [`DecodedFrame::tag`].
+    pub tag: u64,
 }
 
 /// The size of a picture, in pixels.
@@ -69,6 +72,8 @@ pub enum ColorMatrix {
 /// GPU work no longer needs it.
 pub struct DecodedFrame {
     pub(crate) picture: Picture,
+    /// The tag of the access unit the picture was decoded from, when the hardware kept it.
+    pub(crate) tag: Option<u64>,
 }
 
 /// Where a [`DecodedFrame`]'s pixels are.
@@ -90,6 +95,13 @@ pub(crate) enum Picture {
 }
 
 impl DecodedFrame {
+    /// Returns the [`AccessUnit::tag`] of the unit the picture was decoded from, or `None`
+    /// when the hardware did not keep it.
+    #[must_use]
+    pub fn tag(&self) -> Option<u64> {
+        self.tag
+    }
+
     /// Returns the visible size of the picture.
     #[must_use]
     pub fn size(&self) -> FrameSize {
@@ -114,6 +126,7 @@ impl std::fmt::Debug for DecodedFrame {
         formatter
             .debug_struct("DecodedFrame")
             .field("size", &self.size())
+            .field("tag", &self.tag)
             .finish_non_exhaustive()
     }
 }

@@ -44,12 +44,14 @@ Both take over the device from any other client while they run.
 With `RUST_LOG=info,jetkvm_desktop=debug`, the app logs once a second the frames drawn per second,
 the time from a frame's first packet to the decoder handing it out, and the time to its submission
 for display.
-It also logs an `access unit` line where each access unit's way ends, `presented` or not, with its
-RTP time, its drift (how much later than its RTP time says its first packet was read, from the
-session's first access unit on), its packets, bytes and keyframe flag, and, in milliseconds after its
-first packet was read, when its last packet was read, when str0m handed it over, when the decoder
-took it, how long decoding took, when the decoder handed its picture out, after any GPU copy of it
-had finished, and when the renderer took it and `present` returned.
+With `jetkvm_latency=debug` too, it logs an `access unit` line where each access unit's way ends:
+`dropped` at the full decoder queue, `presented`, or otherwise.
+The line has the unit's RTP time, its drift (how much later than its RTP time says its first packet
+was read, from the session's first access unit on), its packets, bytes and keyframe flag, and, in
+milliseconds after its first packet was read, when its last packet was read, when str0m handed it
+over, when the decoder took it, how long decoding took, when the decoder handed its picture out,
+after any GPU copy of it had finished, and when the renderer took it and `present` returned.
+A session times its access units only while `jetkvm_latency` is on.
 Every surface reconfigure logs its reason and how long it waited for the decoder's queues;
 `jetkvm_client=debug` adds each keyframe request.
 

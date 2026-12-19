@@ -1,19 +1,24 @@
 //! When each access unit's packets arrived, for the latency log.
 //!
-//! The session reads the RTP timestamp of every packet before str0m takes it.
+//! While the latency log is on, the session reads the RTP timestamp of every packet before
+//! str0m takes it.
 //! SRTP leaves the RTP header readable, and a retransmission carries the timestamp of the
 //! packet it repairs, so the packets of one timestamp are exactly those of one access unit.
 
 use std::collections::VecDeque;
 use std::time::Instant;
 
+/// The tracing target of the latency log, which writes one `access unit` line at debug
+/// level where each access unit's way to the screen ends.
+///
+/// A session collects what the log needs only while this target is enabled at debug level.
+pub const LATENCY_LOG: &str = "jetkvm_latency";
+
 /// How an access unit reached the decoder's queue.
 #[derive(Debug, Clone, Copy)]
 pub struct Intake {
     /// The RTP timestamp of its packets, in the 90 kHz video clock.
     pub rtp_time: u32,
-    /// When the session read its first packet.
-    pub first_read: Instant,
     /// When the session read its last packet, a retransmission included.
     pub last_read: Instant,
     /// How many packets carried it, retransmissions included.
@@ -24,10 +29,9 @@ pub struct Intake {
     pub contiguous: bool,
 }
 
-/// The arrival of the packets of one RTP timestamp.
+/// When the last packet of one RTP timestamp arrived, and how many arrived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Arrival {
-    pub(super) first: Instant,
     pub(super) last: Instant,
     pub(super) packets: u32,
 }
@@ -61,7 +65,6 @@ impl Arrivals {
         self.recent.push_back((
             rtp_time,
             Arrival {
-                first: now,
                 last: now,
                 packets: 1,
             },
@@ -126,7 +129,6 @@ mod tests {
         assert_that!(
             arrivals.take(3000),
             some(eq(Arrival {
-                first: start,
                 last: start + Duration::from_millis(40),
                 packets: 2,
             }))

@@ -41,7 +41,7 @@ pub use self::channel::{
 };
 use self::input::{HidQueue, InputState};
 use self::intake::Arrivals;
-pub use self::intake::Intake;
+pub use self::intake::{Intake, LATENCY_LOG};
 
 type WebSocket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -119,8 +119,42 @@ pub struct EncodedFrame {
     /// Whether access units were lost before this one, on the network or because the
     /// decoder's queue was full, so pictures it depends on may be missing.
     pub after_loss: bool,
-    /// When its packets arrived and str0m handed it over.
-    pub intake: Intake,
+    /// When the session read its first packet.
+    pub received: Instant,
+    /// How the rest of its packets arrived and str0m handed it over, while the
+    /// [`LATENCY_LOG`] is on.
+    pub intake: Option<Intake>,
+}
+
+impl EncodedFrame {
+    /// Ends the frame's line of the latency log when the decoder's full queue turned it
+    /// away.
+    fn log_dropped(&self) {
+        let Some(Intake {
+            rtp_time,
+            last_read,
+            packets,
+            handed_over,
+            contiguous,
+        }) = self.intake
+        else {
+            return;
+        };
+        let after =
+            |time: Instant| time.saturating_duration_since(self.received).as_secs_f64() * 1000.0;
+        tracing::debug!(
+            target: LATENCY_LOG,
+            rtp_time,
+            keyframe = self.keyframe,
+            contiguous,
+            packets,
+            bytes = self.data.len(),
+            last_read_ms = format_args!("{:.1}", after(last_read)),
+            handed_over_ms = format_args!("{:.1}", after(handed_over)),
+            fate = "dropped",
+            "access unit"
+        );
+    }
 }
 
 /// Something that happened in a session.
@@ -402,6 +436,7 @@ impl Session {
             open_channels: HashSet::new(),
             hid: Arc::clone(&hid),
             delivered: InputState::default(),
+            latency_log: tracing::enabled!(target: LATENCY_LOG, tracing::Level::DEBUG),
             arrivals: Arrivals::default(),
             calls: Calls::default(),
             video,
@@ -524,7 +559,10 @@ struct Peer {
     hid: Arc<HidQueue>,
     /// What the reports SCTP has taken leave held on the target.
     delivered: InputState,
-    /// When the packets of access units str0m has not handed over yet arrived.
+    /// Whether the [`LATENCY_LOG`] is on, for which the session times every access unit.
+    latency_log: bool,
+    /// When the packets of access units str0m has not handed over yet arrived, while the
+    /// latency log is on.
     arrivals: Arrivals,
     calls: Calls,
     video: SyncSender<EncodedFrame>,
@@ -660,7 +698,9 @@ impl Peer {
             return;
         };
         let now = Instant::now();
-        if let Some(rtp_time) = intake::rtp_timestamp(contents) {
+        if self.latency_log
+            && let Some(rtp_time) = intake::rtp_timestamp(contents)
+        {
             self.arrivals.record(rtp_time, now);
         }
         let Ok(contents) = contents.try_into() else {
@@ -793,29 +833,35 @@ impl Peer {
             }
         };
         self.lost |= !media.contiguous;
-        let handed_over = Instant::now();
-        // The low 32 bits of str0m's extended media time are the packets' RTP timestamp.
-        // spellcheck:ignore-next-line
-        let rtp_time = u32::try_from(media.time.numer() & u64::from(u32::MAX)).unwrap_or(0);
-        let arrival = self.arrivals.take(rtp_time);
+        // str0m's network time is when the session read the unit's first packet.
+        let received = media.network_time;
+        let intake = self.latency_log.then(|| {
+            let handed_over = Instant::now();
+            // The low 32 bits of str0m's extended media time are the packets' RTP timestamp.
+            // spellcheck:ignore-next-line
+            let rtp_time = u32::try_from(media.time.numer() & u64::from(u32::MAX)).unwrap_or(0);
+            let arrival = self.arrivals.take(rtp_time);
+            Intake {
+                rtp_time,
+                last_read: arrival.map_or(received, |arrival| arrival.last),
+                packets: arrival.map_or(0, |arrival| arrival.packets),
+                handed_over,
+                contiguous: media.contiguous,
+            }
+        });
         let frame = EncodedFrame {
             codec,
             keyframe: media.is_keyframe(),
             data: media.data,
             after_loss: self.lost,
-            intake: Intake {
-                rtp_time,
-                first_read: arrival.map_or(media.network_time, |arrival| arrival.first),
-                last_read: arrival.map_or(media.network_time, |arrival| arrival.last),
-                packets: arrival.map_or(0, |arrival| arrival.packets),
-                handed_over,
-                contiguous: media.contiguous,
-            },
+            received,
+            intake,
         };
         match self.video.try_send(frame) {
             Ok(()) => self.lost = false,
-            Err(TrySendError::Full(_)) => {
+            Err(TrySendError::Full(frame)) => {
                 tracing::debug!("decoder behind; dropped a frame");
+                frame.log_dropped();
                 self.lost = true;
             }
             // A decoder that went away takes no more video, which the session does not

@@ -44,7 +44,7 @@ use windows::Win32::System::Com::{
 };
 use windows::core::{GUID, Interface};
 
-use crate::decode::stream::{ParameterSets, UnitInfo};
+use crate::decode::stream::Feed;
 use crate::frame::{
     AccessUnit, Codec, ColorMatrix, ColorSpace, DecodedFrame, FrameSize, Nv12, Plane,
 };
@@ -83,6 +83,12 @@ pub enum DecodeError {
         /// What it lacks.
         lack: &'static str,
     },
+    /// A picture uses a parameter set the stream has not carried.
+    #[error("a picture refers to a parameter set the stream has not carried")]
+    MissingParameterSets,
+    /// A NAL unit header ends early, or names an ID outside its range.
+    #[error("malformed NAL unit header")]
+    MalformedStream,
     /// An access unit is larger than a Media Foundation buffer can hold.
     #[error("access unit of {length} bytes too large")]
     UnitTooLarge {
@@ -116,9 +122,8 @@ impl<T> AtStep<T> for windows::core::Result<T> {
 
 pub(crate) struct Decoder {
     session: Option<Session>,
-    /// The parameter sets most recently seen, sent with the next picture whenever the
-    /// decoder may lack them.
-    parameter_sets: ParameterSets,
+    /// The stream's parameter sets, for its codec.
+    feed: Option<Feed>,
     /// Whether pictures are skipped until the next random-access picture: at the start,
     /// after lost access units, and after a failure.
     recovering: bool,
@@ -129,7 +134,7 @@ impl Decoder {
     pub(crate) fn with_context(_video: &VideoContext) -> Self {
         Self {
             session: None,
-            parameter_sets: ParameterSets::default(),
+            feed: None,
             recovering: true,
         }
     }
@@ -139,46 +144,50 @@ impl Decoder {
     }
 
     pub(crate) fn decode(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
-        // Shut a session for another codec down first, so two never hold the hardware at once.
-        if self
-            .session
-            .as_ref()
-            .is_some_and(|session| session.codec != unit.codec)
-        {
-            self.session = None;
-            self.parameter_sets = ParameterSets::default();
-            self.recovering = true;
-        }
-        let info = UnitInfo::scan(unit.codec, unit.data);
-        self.parameter_sets.record(&info.parameter_sets);
-
-        // The decoder is sent only pictures, and while recovering only one decoding can
-        // start at; the parameter sets of the units it is not sent go with the next one.
-        self.recovering |= unit.after_loss;
-        if !info.picture || (self.recovering && !info.random_access) {
-            return Ok(());
-        }
-
-        let session = if let Some(session) = &mut self.session {
-            session
-        } else {
-            self.parameter_sets.decoder_opened();
-            self.session.insert(Session::open(unit.codec)?)
-        };
-        let packet = self.parameter_sets.packet(&info, unit.data);
-        let decoded = session.decode(AccessUnit {
-            data: &packet,
-            ..unit
-        });
-        if decoded.is_ok() {
-            self.parameter_sets.delivered();
-            self.recovering &= !info.random_access;
-        } else {
-            // A failed session is reopened from scratch at the next random-access picture.
+        let decoded = self.decode_unit(unit);
+        if decoded.is_err() {
+            // Decoding starts over with a new session at the next random-access picture.
             self.session = None;
             self.recovering = true;
         }
         decoded
+    }
+
+    fn decode_unit(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
+        // Shut a session for another codec down first, so two never hold the hardware at once.
+        if self
+            .feed
+            .as_ref()
+            .is_some_and(|feed| feed.codec() != unit.codec)
+        {
+            self.feed = None;
+            self.session = None;
+            self.recovering = true;
+        }
+        let feed = self.feed.get_or_insert_with(|| Feed::new(unit.codec));
+        let Some(slice) = feed.take_in(unit.data)? else {
+            return Ok(());
+        };
+
+        // The decoder is sent only pictures, and while recovering only those decoding can
+        // start at, the only pictures a session opens at.
+        self.recovering |= unit.after_loss;
+        if self.recovering && !slice.random_access {
+            return Ok(());
+        }
+        let session = if let Some(session) = &mut self.session {
+            session
+        } else {
+            let session = self.session.insert(Session::open(unit.codec)?);
+            feed.decoder_opened();
+            session
+        };
+        session.decode(AccessUnit {
+            data: &feed.packet(slice, unit.data)?,
+            ..unit
+        })?;
+        self.recovering &= !slice.random_access;
+        Ok(())
     }
 
     pub(crate) fn take_picture(&mut self) -> Result<Option<DecodedFrame>, DecodeError> {
@@ -199,7 +208,6 @@ impl Decoder {
 /// Fields drop in order, so the transform shuts down before the device goes, and COM and
 /// Media Foundation stop last.
 struct Session {
-    codec: Codec,
     /// The newest decoded picture, still on the GPU.
     newest: Option<Picture>,
     staging: Option<Staging>,
@@ -246,7 +254,6 @@ impl Session {
         let transform = find_transform(codec, &manager)?;
         tracing::info!(?codec, "Direct3D 11 decoder open");
         Ok(Self {
-            codec,
             newest: None,
             staging: None,
             transform,
@@ -268,8 +275,14 @@ impl Session {
         let Some(picture) = self.newest.take() else {
             return Ok(None);
         };
+        // The decoder carries each input sample's time over to the picture decoded from it.
+        // SAFETY: the sample is valid.
+        let tag = unsafe { picture.sample.GetSampleTime() }
+            .ok()
+            .map(i64::cast_unsigned);
         Ok(Some(DecodedFrame {
             picture: crate::frame::Picture::Host(self.copy_to_host(&picture)?),
+            tag,
         }))
     }
 
@@ -707,6 +720,9 @@ fn input_sample(unit: AccessUnit<'_>) -> Result<IMFSample, DecodeError> {
     let sample = unsafe { MFCreateSample() }.at("MFCreateSample")?;
     // SAFETY: the sample and buffer are valid, and the sample retains the buffer.
     unsafe { sample.AddBuffer(&buffer) }.at("IMFSample::AddBuffer")?;
+    // The time is the unit's tag, which the picture decoded from it carries back out.
+    // SAFETY: the sample is valid.
+    unsafe { sample.SetSampleTime(unit.tag.cast_signed()) }.at("IMFSample::SetSampleTime")?;
     Ok(sample)
 }
 

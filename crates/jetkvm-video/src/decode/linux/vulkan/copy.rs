@@ -293,15 +293,8 @@ fn record_copy(
     destination: [vk::Image; 2],
 ) {
     // The source moves to a transfer layout once the decode has signalled.
-    let to_transfer = [image_barrier(source.image)
-        .src_stage_mask(vk::PipelineStageFlags2::COPY)
-        .src_access_mask(vk::AccessFlags2::NONE)
-        .dst_stage_mask(vk::PipelineStageFlags2::COPY)
-        .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
-        .old_layout(source.layout)
-        .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)]
-    .into_iter()
-    .chain(destination.map(|image| {
+    let [luma, chroma] = destination;
+    let to_destination = |image| {
         image_barrier(image)
             .src_stage_mask(vk::PipelineStageFlags2::NONE)
             .src_access_mask(vk::AccessFlags2::NONE)
@@ -309,8 +302,18 @@ fn record_copy(
             .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
             .old_layout(vk::ImageLayout::UNDEFINED)
             .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-    }))
-    .collect::<Vec<_>>();
+    };
+    let to_transfer = [
+        image_barrier(source.image)
+            .src_stage_mask(vk::PipelineStageFlags2::COPY)
+            .src_access_mask(vk::AccessFlags2::NONE)
+            .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+            .old_layout(source.layout)
+            .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
+        to_destination(luma),
+        to_destination(chroma),
+    ];
     let to_sampled = destination.map(|image| {
         image_barrier(image)
             .src_stage_mask(vk::PipelineStageFlags2::COPY)
@@ -320,7 +323,6 @@ fn record_copy(
             .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
             .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
     });
-    let [luma, chroma] = destination;
     // SAFETY: `commands` is recording, the images are valid, and the barriers leave each in
     // the layout its copy names: plane 0 of the NV12 source is compatible with `R8_UNORM`,
     // plane 1 with `R8G8_UNORM`.
