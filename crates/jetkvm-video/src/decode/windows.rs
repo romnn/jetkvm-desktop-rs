@@ -9,7 +9,8 @@
 //!
 //! The decoder owns its recovery: at the start, after lost access units and after a
 //! failure it skips pictures until the next random-access picture, which it finds in the
-//! Annex B stream itself, while an open decoder still takes in parameter sets.
+//! Annex B stream itself, and sends it with the parameter sets the units it skipped
+//! carried.
 
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
@@ -43,7 +44,7 @@ use windows::Win32::System::Com::{
 };
 use windows::core::{GUID, Interface};
 
-use crate::decode::stream::UnitInfo;
+use crate::decode::stream::{ParameterSets, UnitInfo};
 use crate::frame::{
     AccessUnit, Codec, ColorMatrix, ColorSpace, DecodedFrame, FrameSize, Nv12, Plane,
 };
@@ -115,6 +116,9 @@ impl<T> AtStep<T> for windows::core::Result<T> {
 
 pub(crate) struct Decoder {
     session: Option<Session>,
+    /// The parameter sets most recently seen, sent with the next picture whenever the
+    /// decoder may lack them.
+    parameter_sets: ParameterSets,
     /// Whether pictures are skipped until the next random-access picture: at the start,
     /// after lost access units, and after a failure.
     recovering: bool,
@@ -125,6 +129,7 @@ impl Decoder {
     pub(crate) fn with_context(_video: &VideoContext) -> Self {
         Self {
             session: None,
+            parameter_sets: ParameterSets::default(),
             recovering: true,
         }
     }
@@ -141,48 +146,37 @@ impl Decoder {
             .is_some_and(|session| session.codec != unit.codec)
         {
             self.session = None;
+            self.parameter_sets = ParameterSets::default();
             self.recovering = true;
         }
-        let UnitInfo {
-            parameter_sets,
-            random_access,
-            ..
-        } = UnitInfo::scan(unit.codec, unit.data);
+        let info = UnitInfo::scan(unit.codec, unit.data);
+        self.parameter_sets.record(&info.parameter_sets);
 
-        // Pictures that depend on missing ones are skipped, but an open decoder still takes
-        // in the parameter sets they carry.
+        // The decoder is sent only pictures, and while recovering only one decoding can
+        // start at; the parameter sets of the units it is not sent go with the next one.
         self.recovering |= unit.after_loss;
-        if self.recovering && !random_access {
-            if let Some(session) = &mut self.session
-                && !parameter_sets.is_empty()
-            {
-                let parameters = AccessUnit {
-                    codec: unit.codec,
-                    data: &parameter_sets,
-                    after_loss: false,
-                };
-                if let Err(err) = session.decode(parameters) {
-                    tracing::debug!(%err, "parameter sets not taken while recovering");
-                    self.session = None;
-                }
-            }
+        if !info.picture || (self.recovering && !info.random_access) {
             return Ok(());
         }
 
-        let session = match &mut self.session {
-            Some(session) => session,
-            None => self.session.insert(Session::open(unit.codec)?),
+        let session = if let Some(session) = &mut self.session {
+            session
+        } else {
+            self.parameter_sets.decoder_opened();
+            self.session.insert(Session::open(unit.codec)?)
         };
-        let decoded = session.decode(unit);
-        match &decoded {
-            Ok(()) if random_access => self.recovering = false,
-            Ok(()) => {}
-            Err(_) => {
-                // A failed session is reopened from scratch at the next random-access
-                // picture.
-                self.session = None;
-                self.recovering = true;
-            }
+        let packet = self.parameter_sets.packet(&info, unit.data);
+        let decoded = session.decode(AccessUnit {
+            data: &packet,
+            ..unit
+        });
+        if decoded.is_ok() {
+            self.parameter_sets.delivered();
+            self.recovering &= !info.random_access;
+        } else {
+            // A failed session is reopened from scratch at the next random-access picture.
+            self.session = None;
+            self.recovering = true;
         }
         decoded
     }

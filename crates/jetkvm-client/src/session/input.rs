@@ -1,21 +1,39 @@
-//! The session's HID queue: reports in order until SCTP takes them, and the input state the
-//! target has been sent.
+//! The session's HID input: the bounded queue the app admits reports into, and the input
+//! state the reports SCTP has taken leave on the target.
 
 use std::collections::{HashSet, VecDeque};
+
+use parking_lot::Mutex;
+use tokio::sync::Notify;
 
 use crate::hid::{AbsoluteCoordinate, ClientMessage, KeyUsage, Modifiers, MouseButtons};
 
 /// Reports the queue holds at most; more means the device has stopped taking input.
 pub(super) const QUEUE_LIMIT: usize = 256;
 
-/// HID reports waiting for SCTP, in the order they were sent.
-#[derive(Default)]
-pub(super) struct InputQueue {
-    queued: VecDeque<Queued>,
-    /// What every report SCTP has taken leaves held on the target.
-    delivered: InputState,
+/// HID reports waiting for SCTP, in the order they were admitted.
+///
+/// The session's handles admit reports from the app's thread and its task hands them to
+/// SCTP, so a report waits in no other queue on its way.
+#[derive(Debug, Default)]
+pub(super) struct HidQueue {
+    waiting: Mutex<Waiting>,
+    /// Wakes the session's task when a report was admitted or refused.
+    admitted: Notify,
 }
 
+#[derive(Debug, Default)]
+struct Waiting {
+    reports: VecDeque<Queued>,
+    /// Whether reports are admitted: from the HID handshake until the session ends.
+    open: bool,
+    /// Whether a report found the queue full, which ends the session.
+    overflowed: bool,
+    /// The buttons the last pointer report admitted leaves held.
+    buttons: MouseButtons,
+}
+
+#[derive(Debug)]
 struct Queued {
     message: ClientMessage,
     /// Whether the report is a pointer move with the buttons unchanged, which the next such
@@ -23,36 +41,20 @@ struct Queued {
     motion: bool,
 }
 
-/// The queue is full: the device has stopped taking input.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("the device stopped taking input: {QUEUE_LIMIT} reports wait")]
-pub(super) struct Backlog;
-
-/// What the target holds after the reports it has been sent.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct InputState {
-    keys: HashSet<KeyUsage>,
-    modifiers: Modifiers,
-    buttons: MouseButtons,
-    position: Option<(AbsoluteCoordinate, AbsoluteCoordinate)>,
-}
-
-/// The usages of the eight modifier keys, from left control to right GUI, in the order of
-/// the bits of a keyboard report's modifier byte.
-const MODIFIER_USAGES: std::ops::RangeInclusive<u8> = 0xE0..=0xE7;
-
-impl InputQueue {
-    /// Queues `message` after the reports already waiting.
-    ///
-    /// A pointer move that keeps the buttons as they are replaces such a move waiting at
-    /// the end of the queue; every other report, button changes included, keeps its place.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Backlog`] when the queue is full.
-    pub(super) fn push(&mut self, message: ClientMessage) -> Result<(), Backlog> {
+impl Waiting {
+    /// Queues or merges `message`, or refuses it when the queue is full; returns whether
+    /// the session's task has something new to act on.
+    fn admit(&mut self, message: ClientMessage) -> bool {
+        if !self.open {
+            tracing::debug!(?message, "input outside a ready session dropped");
+            return false;
+        }
         let motion = match &message {
-            ClientMessage::Pointer { buttons, .. } => *buttons == self.queued_buttons(),
+            ClientMessage::Pointer { buttons, .. } => {
+                let motion = *buttons == self.buttons;
+                self.buttons = *buttons;
+                motion
+            }
             _ => false,
         };
         if motion
@@ -65,47 +67,105 @@ impl InputQueue {
                         ..
                     },
                 motion: true,
-            }) = self.queued.back_mut()
+            }) = self.reports.back_mut()
         {
             *last_x = x;
             *last_y = y;
-            return Ok(());
+        } else if self.reports.len() >= QUEUE_LIMIT {
+            self.open = false;
+            self.overflowed = true;
+        } else {
+            self.reports.push_back(Queued { message, motion });
         }
-        if self.queued.len() >= QUEUE_LIMIT {
-            return Err(Backlog);
+        true
+    }
+}
+
+/// The queue overflowed: the device has stopped taking input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the device stopped taking input: {QUEUE_LIMIT} reports wait")]
+pub(super) struct Backlog;
+
+/// What the target holds after the reports SCTP has taken.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct InputState {
+    keys: HashSet<KeyUsage>,
+    modifiers: Modifiers,
+    buttons: MouseButtons,
+    position: Option<(AbsoluteCoordinate, AbsoluteCoordinate)>,
+}
+
+/// The usages of the eight modifier keys, from left control to right GUI, in the order of
+/// the bits of a keyboard report's modifier byte.
+const MODIFIER_USAGES: std::ops::RangeInclusive<u8> = 0xE0..=0xE7;
+
+impl HidQueue {
+    /// Queues `message` after the reports already waiting, once the HID handshake opened
+    /// the queue; earlier reports are dropped, as the device would ignore them.
+    ///
+    /// A pointer move that keeps the buttons as they are replaces such a move waiting at
+    /// the end of the queue; every other report, button changes included, keeps its place.
+    /// A report that finds the queue full is dropped and ends the session.
+    pub(super) fn admit(&self, message: ClientMessage) {
+        if self.waiting.lock().admit(message) {
+            self.admitted.notify_one();
         }
-        self.queued.push_back(Queued { message, motion });
-        Ok(())
+    }
+
+    /// Completes when a report was admitted or refused since the last call.
+    pub(super) async fn admitted(&self) {
+        self.admitted.notified().await;
+    }
+
+    /// Returns [`Backlog`] once a report found the queue full.
+    pub(super) fn check(&self) -> Result<(), Backlog> {
+        if self.waiting.lock().overflowed {
+            Err(Backlog)
+        } else {
+            Ok(())
+        }
     }
 
     /// Puts `message` ahead of every waiting report, as the handshake that opens the
     /// protocol must be.
-    pub(super) fn push_front(&mut self, message: ClientMessage) {
-        self.queued.push_front(Queued {
+    pub(super) fn push_front(&self, message: ClientMessage) {
+        self.waiting.lock().reports.push_front(Queued {
             message,
             motion: false,
         });
     }
 
+    /// Starts admitting the app's reports, once the HID handshake completed.
+    pub(super) fn open(&self) {
+        self.waiting.lock().open = true;
+    }
+
+    /// Stops admitting reports, as the session ends.
+    pub(super) fn close(&self) {
+        self.waiting.lock().open = false;
+    }
+
     /// Hands waiting reports to `write` in order until it refuses one, and returns whether
     /// any was taken.
     ///
-    /// The target's input state advances with each report `write` takes.
+    /// `delivered` advances with each report `write` takes.
     ///
     /// # Errors
     ///
     /// Returns the error of `write`, leaving the refused report first in the queue.
     pub(super) fn flush<E>(
-        &mut self,
+        &self,
+        delivered: &mut InputState,
         mut write: impl FnMut(&[u8]) -> Result<bool, E>,
     ) -> Result<bool, E> {
+        let mut waiting = self.waiting.lock();
         let mut any_taken = false;
-        while let Some(front) = self.queued.front() {
+        while let Some(front) = waiting.reports.front() {
             if !write(&front.message.encode())? {
                 break;
             }
-            if let Some(Queued { message, .. }) = self.queued.pop_front() {
-                self.delivered.apply(&message);
+            if let Some(Queued { message, .. }) = waiting.reports.pop_front() {
+                delivered.apply(&message);
             }
             any_taken = true;
         }
@@ -114,26 +174,20 @@ impl InputQueue {
 
     /// Whether reports wait for SCTP.
     pub(super) fn is_empty(&self) -> bool {
-        self.queued.is_empty()
+        self.waiting.lock().reports.is_empty()
     }
 
-    /// Whether ordinary keys are held on the target, which the firmware releases unless
-    /// kept alive.
-    pub(super) fn keys_held(&self) -> bool {
-        !self.delivered.keys.is_empty()
-    }
-
-    /// Replaces the waiting reports with ones that release every key and button the
-    /// target holds.
+    /// Replaces the waiting reports with ones that release every key and button
+    /// `delivered` says the target holds.
     ///
     /// Waiting reports have not reached the target, so dropping them leaves nothing held.
-    pub(super) fn release_all(&mut self) {
+    pub(super) fn release_all(&self, delivered: &InputState) {
         let InputState {
             keys,
             modifiers,
             buttons,
             position,
-        } = &self.delivered;
+        } = delivered;
         let keyboard = (!keys.is_empty() || *modifiers != Modifiers::default()).then(|| {
             ClientMessage::KeyboardReport {
                 modifiers: Modifiers::default(),
@@ -148,7 +202,8 @@ impl InputQueue {
                 buttons: MouseButtons::default(),
             }
         });
-        self.queued = keyboard
+        let mut waiting = self.waiting.lock();
+        waiting.reports = keyboard
             .into_iter()
             .chain(pointer)
             .map(|message| Queued {
@@ -156,22 +211,17 @@ impl InputQueue {
                 motion: false,
             })
             .collect();
-    }
-
-    /// Returns the buttons the target holds once every waiting report has arrived.
-    fn queued_buttons(&self) -> MouseButtons {
-        self.queued
-            .iter()
-            .rev()
-            .find_map(|queued| match queued.message {
-                ClientMessage::Pointer { buttons, .. } => Some(buttons),
-                _ => None,
-            })
-            .unwrap_or(self.delivered.buttons)
+        waiting.buttons = MouseButtons::default();
     }
 }
 
 impl InputState {
+    /// Whether ordinary keys are held on the target, which the firmware releases unless
+    /// kept alive.
+    pub(super) fn keys_held(&self) -> bool {
+        !self.keys.is_empty()
+    }
+
     fn apply(&mut self, message: &ClientMessage) {
         match message {
             ClientMessage::Keypress { key, pressed } => {
@@ -219,32 +269,48 @@ mod tests {
         }
     }
 
-    /// A press, a drag, a release and a hover reach the target where they happened: the
-    /// press at A, the drag's end at C, the release at C, and the hover's end at E.
-    #[test]
-    fn button_changes_keep_their_place_and_position() -> googletest::Result<()> {
-        let up = MouseButtons::default();
-        let down = up.with(MouseButtons::PRIMARY, true);
-        let mut queue = InputQueue::default();
+    /// Returns a queue the HID handshake opened, with the handshake already taken by SCTP.
+    fn open_queue(delivered: &mut InputState) -> HidQueue {
+        let queue = HidQueue::default();
+        queue.push_front(ClientMessage::Handshake);
+        queue.open();
+        let result: Result<bool, std::convert::Infallible> = queue.flush(delivered, |_| Ok(true));
+        assert_that!(result, ok(eq(true)));
+        queue
+    }
 
-        // Down at A, then moves to B and C with the button held
-        queue.push(pointer(0.1, 0.1, down))?;
-        queue.push(pointer(0.2, 0.2, down))?;
-        queue.push(pointer(0.3, 0.3, down))?;
-        // Up at C, then hovering to D and E
-        queue.push(pointer(0.3, 0.3, up))?;
-        queue.push(pointer(0.4, 0.4, up))?;
-        queue.push(pointer(0.5, 0.5, up))?;
-
-        // Only the adjacent moves merged; the press and the release stayed where they were.
+    /// Returns every waiting report, as SCTP would take them.
+    fn take_all(queue: &HidQueue, delivered: &mut InputState) -> Vec<Vec<u8>> {
         let mut sent = Vec::new();
-        let result: Result<bool, std::convert::Infallible> = queue.flush(|bytes| {
+        let result: Result<bool, std::convert::Infallible> = queue.flush(delivered, |bytes| {
             sent.push(bytes.to_vec());
             Ok(true)
         });
-        assert_that!(result, ok(eq(true)));
+        assert_that!(result, ok(anything()));
+        sent
+    }
+
+    /// A press, a drag, a release and a hover reach the target where they happened: the
+    /// press at A, the drag's end at C, the release at C, and the hover's end at E.
+    #[test]
+    fn button_changes_keep_their_place_and_position() {
+        let up = MouseButtons::default();
+        let down = up.with(MouseButtons::PRIMARY, true);
+        let mut delivered = InputState::default();
+        let queue = open_queue(&mut delivered);
+
+        // Down at A, then moves to B and C with the button held
+        queue.admit(pointer(0.1, 0.1, down));
+        queue.admit(pointer(0.2, 0.2, down));
+        queue.admit(pointer(0.3, 0.3, down));
+        // Up at C, then hovering to D and E
+        queue.admit(pointer(0.3, 0.3, up));
+        queue.admit(pointer(0.4, 0.4, up));
+        queue.admit(pointer(0.5, 0.5, up));
+
+        // Only the adjacent moves merged; the press and the release stayed where they were.
         assert_that!(
-            sent,
+            take_all(&queue, &mut delivered),
             eq(&vec![
                 pointer(0.1, 0.1, down).encode(),
                 pointer(0.3, 0.3, down).encode(),
@@ -253,76 +319,82 @@ mod tests {
             ])
         );
         // Nothing is left to send.
-        let result: Result<bool, std::convert::Infallible> = queue.flush(|_| Ok(true));
-        assert_that!(result, ok(eq(false)));
-        Ok(())
+        assert_that!(take_all(&queue, &mut delivered), is_empty());
+    }
+
+    /// Reports from before the HID handshake are dropped, as the device would ignore them.
+    #[test]
+    fn reports_before_the_handshake_are_dropped() {
+        let queue = HidQueue::default();
+        queue.admit(ClientMessage::KeypressKeepAlive);
+        assert_that!(take_all(&queue, &mut InputState::default()), is_empty());
     }
 
     /// A button the target holds is released at the last delivered position when the
     /// session closes, and reports that never left are dropped instead of sent.
     #[test]
-    fn release_all_releases_what_the_target_holds() -> googletest::Result<()> {
+    fn release_all_releases_what_the_target_holds() {
         let up = MouseButtons::default();
         let down = up.with(MouseButtons::PRIMARY, true);
-        let mut queue = InputQueue::default();
-        queue.push(pointer(0.25, 0.75, down))?;
-        queue.push(ClientMessage::Keypress {
+        let mut delivered = InputState::default();
+        let queue = open_queue(&mut delivered);
+        queue.admit(pointer(0.25, 0.75, down));
+        queue.admit(ClientMessage::Keypress {
             key: KeyUsage(0xE1),
             pressed: true,
-        })?;
+        });
 
         // SCTP takes only the press; the shift press stays queued.
         let mut room = 1;
-        let result: Result<bool, std::convert::Infallible> = queue.flush(|_| {
+        let result: Result<bool, std::convert::Infallible> = queue.flush(&mut delivered, |_| {
             let accepted = room > 0;
             room -= 1;
             Ok(accepted)
         });
         assert_that!(result, ok(eq(true)));
 
-        queue.release_all();
-        let mut sent = Vec::new();
-        let result: Result<bool, std::convert::Infallible> = queue.flush(|bytes| {
-            sent.push(bytes.to_vec());
-            Ok(true)
-        });
-        assert_that!(result, ok(eq(true)));
+        queue.close();
+        queue.release_all(&delivered);
         // The undelivered shift press is gone, so only the button needs releasing.
-        assert_that!(sent, eq(&vec![pointer(0.25, 0.75, up).encode()]));
-        Ok(())
+        assert_that!(
+            take_all(&queue, &mut delivered),
+            eq(&vec![pointer(0.25, 0.75, up).encode()])
+        );
     }
 
     /// A write error leaves the refused report queued, and the target's state reflects
     /// only what was taken.
     #[test]
-    fn refused_reports_stay_queued() -> googletest::Result<()> {
-        let mut queue = InputQueue::default();
-        queue.push(ClientMessage::Keypress {
+    fn refused_reports_stay_queued() {
+        let mut delivered = InputState::default();
+        let queue = open_queue(&mut delivered);
+        queue.admit(ClientMessage::Keypress {
             key: KeyUsage(0x04),
             pressed: true,
-        })?;
-        let result: Result<bool, &str> = queue.flush(|_| Err("broken"));
+        });
+        let result: Result<bool, &str> = queue.flush(&mut delivered, |_| Err("broken"));
         assert_that!(result, err(eq("broken")));
-        assert_that!(queue.keys_held(), eq(false));
+        assert_that!(delivered.keys_held(), eq(false));
 
         // The next flush sends the refused press, and only then does the target hold it.
-        let result: Result<bool, &str> = queue.flush(|_| Ok(true));
+        let result: Result<bool, &str> = queue.flush(&mut delivered, |_| Ok(true));
         assert_that!(result, ok(eq(true)));
-        assert_that!(queue.keys_held(), eq(true));
-        Ok(())
+        assert_that!(delivered.keys_held(), eq(true));
     }
 
-    /// A full queue refuses more reports instead of growing.
+    /// A report that finds the queue full is dropped and ends the session, instead of the
+    /// queue growing.
     #[test]
-    fn a_full_queue_refuses_reports() -> googletest::Result<()> {
-        let mut queue = InputQueue::default();
+    fn a_full_queue_ends_the_session() {
+        let mut delivered = InputState::default();
+        let queue = open_queue(&mut delivered);
         for _ in 0..QUEUE_LIMIT {
-            queue.push(ClientMessage::KeypressKeepAlive)?;
+            queue.admit(ClientMessage::KeypressKeepAlive);
         }
-        assert_that!(
-            queue.push(ClientMessage::KeypressKeepAlive),
-            err(eq(Backlog))
-        );
-        Ok(())
+        assert_that!(queue.check(), ok(()));
+
+        queue.admit(ClientMessage::KeypressKeepAlive);
+        assert_that!(queue.check(), err(eq(Backlog)));
+        assert_that!(take_all(&queue, &mut delivered), len(eq(QUEUE_LIMIT)));
     }
 }

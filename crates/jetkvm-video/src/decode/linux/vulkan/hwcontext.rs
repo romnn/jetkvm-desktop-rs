@@ -112,54 +112,45 @@ pub(super) fn create(shared: &Arc<SharedVulkan>) -> Result<BufferRef, DecodeErro
     Ok(device)
 }
 
-/// Creates the frames FFmpeg decodes into and gives them to `context`, with only the uses
-/// this crate makes of them: decoding, referencing and being copied from.
+/// Initializes the frames FFmpeg decodes into with only the uses this crate makes of
+/// them, decoding, referencing and being copied from, and refuses frames that keep their
+/// two planes in separate images, which the copy cannot read.
 ///
 /// FFmpeg would otherwise also make them storage, sampled and, with video maintenance 1,
 /// encode-source images, which the multi-planar video formats do not support.
 ///
 /// # Safety
 ///
-/// `context` must be a codec context inside its `get_format` callback, with a Vulkan
-/// hardware device.
-pub(super) unsafe fn create_frames(context: *mut ffi::AVCodecContext) -> Result<(), DecodeError> {
-    let mut raw = std::ptr::null_mut();
-    // SAFETY: the caller passes a context being configured, as this call requires.
-    check("avcodec_get_hw_frames_parameters", unsafe {
-        ffi::avcodec_get_hw_frames_parameters(
-            context,
-            (*context).hw_device_ctx,
-            ffi::AVPixelFormat::AV_PIX_FMT_VULKAN,
-            &raw mut raw,
-        )
-    })?;
-    // `frames` owns the reference from here on, and `raw` stays valid while it lives.
-    let frames = BufferRef::new(raw, "avcodec_get_hw_frames_parameters")?;
-    // SAFETY: the frames context was just allocated for Vulkan and is not initialized, so
-    // its `hwctx` is an `AVVulkanFramesContext` nothing else uses yet.
-    unsafe {
+/// `frames` must be a Vulkan frames context `avcodec_get_hw_frames_parameters` returned
+/// and nothing initialized yet.
+pub(super) unsafe fn init_frames(frames: *mut ffi::AVBufferRef) -> Result<(), DecodeError> {
+    // SAFETY: the caller passes a Vulkan frames context that is not initialized, so its
+    // `hwctx` is an `AVVulkanFramesContext` nothing else uses yet.
+    let vulkan = unsafe {
         #[expect(
             clippy::cast_ptr_alignment,
             reason = "FFmpeg allocates AVHWFramesContext with av_malloc's maximal alignment"
         )]
-        let frames_context = (*raw).data.cast::<ffi::AVHWFramesContext>();
-        let vulkan = &mut *(*frames_context).hwctx.cast::<ffi::AVVulkanFramesContext>();
-        let wanted = vk::ImageUsageFlags::TRANSFER_SRC
-            | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
-            | vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR;
-        vulkan.usage = (vk::ImageUsageFlags::from_raw(vulkan.usage.cast_unsigned()) & wanted)
-            .as_raw()
-            .cast_signed();
-    }
+        let frames_context = (*frames).data.cast::<ffi::AVHWFramesContext>();
+        &mut *(*frames_context).hwctx.cast::<ffi::AVVulkanFramesContext>()
+    };
+    let wanted = vk::ImageUsageFlags::TRANSFER_SRC
+        | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
+        | vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR;
+    vulkan.usage = (vk::ImageUsageFlags::from_raw(vulkan.usage.cast_unsigned()) & wanted)
+        .as_raw()
+        .cast_signed();
     // SAFETY: the frames context is fully described.
     check("av_hwframe_ctx_init", unsafe {
-        ffi::av_hwframe_ctx_init(raw)
+        ffi::av_hwframe_ctx_init(frames)
     })?;
-    // SAFETY: the context is being configured, so its frames reference is FFmpeg's to set
-    // and the codec context owns the new one.
-    unsafe {
-        ffi::av_buffer_unref(&raw mut (*context).hw_frames_ctx);
-        (*context).hw_frames_ctx = frames.into_raw();
+    // A frame in one multi-planar image has a single format; one image per plane has one
+    // format each.
+    if vulkan.format.get(1).is_some_and(|&format| format != 0) {
+        return Err(DecodeError::Gpu {
+            step: "av_hwframe_ctx_init",
+            message: "the frames keep their planes in separate images".into(),
+        });
     }
     Ok(())
 }

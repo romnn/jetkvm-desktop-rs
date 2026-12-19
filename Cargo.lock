@@ -1752,6 +1752,7 @@ dependencies = [
  "color-eyre",
  "futures-util",
  "googletest",
+ "parking_lot 0.13.0",
  "serde",
  "serde_json",
  "str0m",

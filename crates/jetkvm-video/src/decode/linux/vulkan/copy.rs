@@ -17,9 +17,8 @@ use crate::frame::{FrameSize, PlaneTextures};
 
 /// Copies decoded pictures into textures the renderer samples.
 ///
-/// Every texture it creates, and every texture it copies into, is in
-/// `SHADER_READ_ONLY_OPTIMAL` between its submissions, which is the state `wgpu` tracks
-/// for them.
+/// The textures it copies into are in `SHADER_READ_ONLY_OPTIMAL`, the layout of the
+/// sampled state `wgpu` tracks for them, before and after each copy.
 pub(crate) struct GpuCopier {
     shared: Arc<SharedVulkan>,
     command_pool: vk::CommandPool,
@@ -38,13 +37,12 @@ struct Recorder {
 /// A submitted copy, owning what it reads and writes until the GPU has finished it.
 struct Submission {
     recorder: Recorder,
-    /// The picture copied from, which FFmpeg may not reuse before the copy ends; `None`
-    /// for the submission that readies new textures.
+    /// The picture copied from, which FFmpeg may not reuse before the copy ends.
     #[expect(
         dead_code,
         reason = "held, never read: it keeps FFmpeg's frame from reuse until the copy ran"
     )]
-    source: Option<GpuPicture>,
+    source: GpuPicture,
     #[expect(
         dead_code,
         reason = "held, never read: it keeps the textures from destruction until the copy ran"
@@ -70,88 +68,8 @@ impl GpuCopier {
         })
     }
 
-    /// Creates the textures for pictures of `size`, ready to be sampled.
-    pub(crate) fn create_planes(
-        &mut self,
-        device: &wgpu::Device,
-        size: FrameSize,
-    ) -> Result<PlaneTextures, DecodeError> {
-        let max_dimension = device.limits().max_texture_dimension_2d;
-        if size.width == 0
-            || size.height == 0
-            || size.width > max_dimension
-            || size.height > max_dimension
-        {
-            return Err(DecodeError::Gpu {
-                step: "vkCreateImage",
-                message: format!("{}x{} exceeds the texture limits", size.width, size.height),
-            });
-        }
-        let luma = PlaneImage::new(&self.shared, size.width, size.height, vk::Format::R8_UNORM)?;
-        let chroma = match PlaneImage::new(
-            &self.shared,
-            size.width.div_ceil(2),
-            size.height.div_ceil(2),
-            vk::Format::R8G8_UNORM,
-        ) {
-            Ok(chroma) => chroma,
-            Err(err) => {
-                luma.destroy(&self.shared);
-                return Err(err);
-            }
-        };
-
-        // Ready both images for sampling before `wgpu` learns of them in that state.
-        let readied = self.record(|raw, commands| {
-            let barriers = [luma.image, chroma.image].map(|image| {
-                image_barrier(image)
-                    .src_stage_mask(vk::PipelineStageFlags2::NONE)
-                    .src_access_mask(vk::AccessFlags2::NONE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
-                    .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
-                    .old_layout(vk::ImageLayout::UNDEFINED)
-                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-            });
-            // SAFETY: `commands` is recording and both images are valid.
-            unsafe {
-                raw.cmd_pipeline_barrier2(
-                    commands,
-                    &vk::DependencyInfo::default().image_memory_barriers(&barriers),
-                );
-            }
-            Ok(SubmitWaits::default())
-        });
-        let recorder = match readied {
-            Ok(recorder) => recorder,
-            Err(err) => {
-                luma.destroy(&self.shared);
-                chroma.destroy(&self.shared);
-                return Err(err);
-            }
-        };
-        let destination = PlaneTextures {
-            luma: luma.into_texture(
-                device,
-                size.width,
-                size.height,
-                wgpu::TextureFormat::R8Unorm,
-            )?,
-            chroma: chroma.into_texture(
-                device,
-                size.width.div_ceil(2),
-                size.height.div_ceil(2),
-                wgpu::TextureFormat::Rg8Unorm,
-            )?,
-        };
-        self.in_flight.push_back(Submission {
-            recorder,
-            source: None,
-            destination: destination.clone(),
-        });
-        Ok(destination)
-    }
-
-    /// Copies `picture` into `destination`, which `create_planes` made for its size.
+    /// Copies `picture` into `destination`, textures of its size that `wgpu` counts as
+    /// initialized and tracks as sampled.
     ///
     /// The copy waits on the GPU until FFmpeg has decoded the picture, and FFmpeg's next
     /// use of the picture waits until the copy has read it.
@@ -207,7 +125,7 @@ impl GpuCopier {
 
         self.in_flight.push_back(Submission {
             recorder: recorded?,
-            source: Some(picture),
+            source: picture,
             destination: destination.clone(),
         });
         Ok(())
@@ -306,8 +224,13 @@ impl GpuCopier {
         }
     }
 
-    /// Releases the submissions the GPU has finished, without waiting for the others.
-    fn retire_finished(&mut self) -> Result<(), DecodeError> {
+    /// Releases the submissions the GPU has finished, with the pictures and textures they
+    /// hold, without waiting for the others.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError::Gpu`] when a fence cannot be read or reset.
+    pub(crate) fn retire_finished(&mut self) -> Result<(), DecodeError> {
         let raw = &self.shared.raw;
         while let Some(oldest) = self.in_flight.front() {
             // SAFETY: the fence is valid and belongs to a submitted command buffer.
@@ -518,7 +441,7 @@ fn plane_copy(aspect: vk::ImageAspectFlags, size: FrameSize) -> vk::ImageCopy {
     }
 }
 
-/// Returns the Vulkan image behind a texture this copier created.
+/// Returns the Vulkan image behind a texture.
 fn raw_image(texture: &wgpu::Texture) -> Result<vk::Image, DecodeError> {
     // SAFETY: the image is only read as a handle, while `texture` keeps it alive.
     let hal_texture = unsafe { texture.as_hal::<hal::api::Vulkan>() };
@@ -529,177 +452,4 @@ fn raw_image(texture: &wgpu::Texture) -> Result<vk::Image, DecodeError> {
             step: "vulkan_texture",
             message: "the texture is not a vulkan texture".into(),
         })
-}
-
-/// A device-local image for one plane, with its own memory, not yet handed to `wgpu`.
-struct PlaneImage {
-    image: vk::Image,
-    memory: vk::DeviceMemory,
-}
-
-impl PlaneImage {
-    fn new(
-        shared: &SharedVulkan,
-        width: u32,
-        height: u32,
-        format: vk::Format,
-    ) -> Result<Self, DecodeError> {
-        let raw = &shared.raw;
-        let info = vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(format)
-            .extent(vk::Extent3D {
-                width,
-                height,
-                depth: 1,
-            })
-            .mip_levels(1)
-            .array_layers(1)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .initial_layout(vk::ImageLayout::UNDEFINED);
-        // SAFETY: the device is valid and `info` describes a plain 2D image.
-        let image =
-            unsafe { raw.create_image(&info, None) }.map_err(vulkan_error("vkCreateImage"))?;
-        let allocated = allocate_memory(shared, image);
-        match allocated {
-            Ok(memory) => Ok(Self { image, memory }),
-            Err(err) => {
-                // SAFETY: the image was just created and is used by nothing.
-                unsafe { raw.destroy_image(image, None) };
-                Err(err)
-            }
-        }
-    }
-
-    /// Destroys an image that was never submitted or handed to `wgpu`.
-    fn destroy(self, shared: &SharedVulkan) {
-        // SAFETY: nothing uses the image or its memory.
-        unsafe {
-            shared.raw.destroy_image(self.image, None);
-            shared.raw.free_memory(self.memory, None);
-        }
-    }
-
-    /// Hands the image and its memory to `wgpu`, which frees them with the texture.
-    fn into_texture(
-        self,
-        device: &wgpu::Device,
-        width: u32,
-        height: u32,
-        format: wgpu::TextureFormat,
-    ) -> Result<wgpu::Texture, DecodeError> {
-        let size = wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        };
-        let hal_descriptor = hal::TextureDescriptor {
-            label: Some("video plane"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUses::RESOURCE | wgpu::TextureUses::COPY_DST,
-            memory_flags: hal::MemoryFlags::empty(),
-            view_formats: Vec::new(),
-        };
-        let hal_texture = {
-            // SAFETY: the device is only used to wrap the image.
-            let Some(hal_device) = (unsafe { device.as_hal::<hal::api::Vulkan>() }) else {
-                return Err(DecodeError::Gpu {
-                    step: "vulkan_device",
-                    message: "the wgpu device is not a vulkan device".into(),
-                });
-            };
-            // SAFETY: the image was created on this device as `hal_descriptor` describes,
-            // and `wgpu` takes ownership of it and of its dedicated memory.
-            unsafe {
-                hal_device.texture_from_raw(
-                    self.image,
-                    &hal_descriptor,
-                    None,
-                    hal::vulkan::TextureMemory::Dedicated(self.memory),
-                )
-            }
-        };
-        let descriptor = wgpu::TextureDescriptor {
-            label: Some("video plane"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        };
-        // SAFETY: the texture belongs to this device and matches `descriptor`.
-        // The submission that moves it to `SHADER_READ_ONLY_OPTIMAL`, the layout
-        // `RESOURCE` stands for, is already on `wgpu`'s queue, ahead of anything `wgpu`
-        // submits.
-        Ok(unsafe {
-            device.create_texture_from_hal::<hal::api::Vulkan>(
-                hal_texture,
-                &descriptor,
-                wgpu::TextureUses::RESOURCE,
-            )
-        })
-    }
-}
-
-/// Allocates and binds device-local memory for `image`.
-fn allocate_memory(
-    shared: &SharedVulkan,
-    image: vk::Image,
-) -> Result<vk::DeviceMemory, DecodeError> {
-    let raw = &shared.raw;
-    // SAFETY: the image is valid.
-    let requirements = unsafe { raw.get_image_memory_requirements(image) };
-    let properties = {
-        // SAFETY: the device's instance and physical device stay valid while it lives.
-        let Some(hal_device) = (unsafe { shared.device.as_hal::<hal::api::Vulkan>() }) else {
-            return Err(DecodeError::Gpu {
-                step: "vulkan_device",
-                message: "the wgpu device is not a vulkan device".into(),
-            });
-        };
-        // SAFETY: as above.
-        unsafe {
-            hal_device
-                .shared_instance()
-                .raw_instance()
-                .get_physical_device_memory_properties(hal_device.raw_physical_device())
-        }
-    };
-    let memory_type = properties
-        .memory_types_as_slice()
-        .iter()
-        .zip(0_u32..)
-        .find(|(memory_type, index)| {
-            requirements.memory_type_bits & (1 << index) != 0
-                && memory_type
-                    .property_flags
-                    .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-        })
-        .map(|(_, index)| index)
-        .ok_or_else(|| DecodeError::Gpu {
-            step: "vkAllocateMemory",
-            message: "no device-local memory for a video plane".into(),
-        })?;
-    let info = vk::MemoryAllocateInfo::default()
-        .allocation_size(requirements.size)
-        .memory_type_index(memory_type);
-    // SAFETY: the size and type come from the image's requirements.
-    let memory =
-        unsafe { raw.allocate_memory(&info, None) }.map_err(vulkan_error("vkAllocateMemory"))?;
-    // SAFETY: the memory satisfies the image's requirements and neither is bound yet.
-    if let Err(err) = unsafe { raw.bind_image_memory(image, memory, 0) } {
-        // SAFETY: the memory was just allocated and is bound to nothing.
-        unsafe { raw.free_memory(memory, None) };
-        return Err(vulkan_error("vkBindImageMemory")(err));
-    }
-    Ok(memory)
 }

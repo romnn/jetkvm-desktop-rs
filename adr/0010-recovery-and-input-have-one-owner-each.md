@@ -30,21 +30,25 @@ lost on a write error while the session went on.
 - The decoder decides whether it can take a picture: after a loss or a failed decode it skips
   pictures until the next random-access picture, still taking in parameter sets, and asks its own
   session for a keyframe meanwhile.
-  Every platform keeps this contract its own way: on Linux FFmpeg still gets the parameter sets;
-  on macOS a loss closes the VideoToolbox session, whose store keeps the sets until a random-access
-  picture opens the next; on Windows the decoder finds random-access pictures in the Annex B stream
-  itself and passes the parameter sets to an open decoder transform.
+  Every platform keeps this contract its own way: on Linux and Windows the decoder finds
+  random-access pictures in the Annex B stream itself and sends the hardware whole pictures only,
+  the parameter sets of the units it did not send going in front of the next picture, as FFmpeg's
+  H.264 decoder refuses parameter sets on their own; on macOS a loss closes the VideoToolbox
+  session, whose store keeps the sets until a random-access picture opens the next.
 - The decoder thread decodes every queued unit, whatever an earlier one did.
 
 ### Input
 
-- The session keeps one ordered, bounded HID queue.
+- The session keeps one ordered, bounded HID queue, into which the app admits each report directly
+  and from which the session's task hands them to SCTP; no other queue lies in between.
   A pointer move that keeps the buttons as they are replaces such a move at the end of the queue;
   presses, releases and every other report keep their place.
   A full queue means the device stopped taking input, and the session ends rather than grow it.
-- What the target holds advances when SCTP takes a report.
+- What the target holds, which the session's task alone tracks, advances when SCTP takes a report.
   Closing the session replaces the queue with reports that release every key and button the target
   holds, and the app waits for that close before it stops.
+  Firmware 0.5.12 also releases held keys and buttons itself when it ends a session, so a release
+  lost in the close cannot leave input held.
 - A write error on the HID or RPC channel ends the session.
 
 ### Calls and setup

@@ -57,19 +57,15 @@ impl GpuCopier {
         match *picture {}
     }
 
-    pub(crate) fn create_planes(
-        &mut self,
-        _device: &wgpu::Device,
-        _size: FrameSize,
-    ) -> Result<PlaneTextures, DecodeError> {
-        match *self {}
-    }
-
     pub(crate) fn copy(
         &mut self,
         _picture: GpuPicture,
         _destination: &PlaneTextures,
     ) -> Result<(), DecodeError> {
+        match *self {}
+    }
+
+    pub(crate) fn retire_finished(&mut self) -> Result<(), DecodeError> {
         match *self {}
     }
 }

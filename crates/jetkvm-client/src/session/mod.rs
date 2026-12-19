@@ -38,7 +38,7 @@ use self::channel::{
 pub use self::channel::{
     ChannelClosed, ChannelMessage, ChannelReceiver, ChannelSender, DataChannel,
 };
-use self::input::InputQueue;
+use self::input::{HidQueue, InputState};
 
 type WebSocket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -218,7 +218,6 @@ pub enum CallError {
 }
 
 enum Command {
-    Hid(ClientMessage),
     Call {
         method: String,
         params: Value,
@@ -243,12 +242,12 @@ enum Command {
 #[derive(Debug, Clone)]
 pub struct Session {
     commands: mpsc::UnboundedSender<Command>,
+    hid: Arc<HidQueue>,
 }
 
 impl std::fmt::Debug for Command {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Hid(message) => write!(formatter, "Hid({message:?})"),
             Self::Call { method, .. } => write!(formatter, "Call({method})"),
             Self::RequestKeyframe => write!(formatter, "RequestKeyframe"),
             Self::OpenChannel { label, .. } => write!(formatter, "OpenChannel({label})"),
@@ -392,6 +391,7 @@ impl Session {
 
         let (commands, command_receiver) = mpsc::unbounded_channel();
         let (events, event_receiver) = mpsc::unbounded_channel();
+        let hid = Arc::new(HidQueue::default());
         let peer = Peer {
             commands: commands.downgrade(),
             opened: HashMap::new(),
@@ -401,7 +401,8 @@ impl Session {
             video_mid,
             channels,
             open_channels: HashSet::new(),
-            input: InputQueue::default(),
+            hid: Arc::clone(&hid),
+            delivered: InputState::default(),
             calls: Calls::default(),
             video,
             lost: false,
@@ -409,7 +410,7 @@ impl Session {
             events,
         };
         tokio::spawn(peer.run(socket, udp, command_receiver));
-        Ok((Self { commands }, event_receiver))
+        Ok((Self { commands, hid }, event_receiver))
     }
 
     /// Sends a HID report to the target.
@@ -419,7 +420,7 @@ impl Session {
     /// A session whose device stops taking input ends with
     /// [`CloseReason::Disconnected`] rather than queue reports without bound.
     pub fn send_hid(&self, message: ClientMessage) {
-        self.send(Command::Hid(message));
+        self.hid.admit(message);
     }
 
     /// Calls a JSON-RPC method on the device.
@@ -487,7 +488,10 @@ impl Session {
     #[cfg(test)]
     pub(crate) fn closed_for_test() -> Self {
         let (commands, _) = mpsc::unbounded_channel();
-        Self { commands }
+        Self {
+            commands,
+            hid: Arc::default(),
+        }
     }
 }
 
@@ -516,7 +520,10 @@ struct Peer {
     video_mid: Mid,
     channels: Channels,
     open_channels: HashSet<ChannelId>,
-    input: InputQueue,
+    /// The HID reports the session's handles admitted, shared with them.
+    hid: Arc<HidQueue>,
+    /// What the reports SCTP has taken leave held on the target.
+    delivered: InputState,
     calls: Calls,
     video: SyncSender<EncodedFrame>,
     /// Whether frames were lost since the last one the decoder took.
@@ -556,6 +563,7 @@ impl Peer {
         let reason = self
             .drive(&mut socket, &udp, &mut commands, &mut buffer)
             .await;
+        self.hid.close();
         // A session this side or another client ended can still release what it holds.
         if matches!(reason, CloseReason::Closed | CloseReason::TakenOver) {
             self.graceful_close(&udp, &mut buffer).await;
@@ -597,7 +605,8 @@ impl Peer {
                 Phase::Ready => None,
             };
             let call_deadline = self.calls.next_deadline();
-            let keys_held = self.input.keys_held();
+            let keys_held = self.delivered.keys_held();
+            let hid = Arc::clone(&self.hid);
             let result = tokio::select! {
                 received = udp.recv_from(buffer) => match received {
                     Ok((length, source)) => {
@@ -629,8 +638,13 @@ impl Peer {
                     // Every handle is gone.
                     None => Err(CloseReason::Closed),
                 },
+                // Admitted reports go out with the next flush, which follows this.
+                () = hid.admitted() => hid
+                    .check()
+                    .map_err(|backlog| CloseReason::Disconnected(backlog.to_string())),
                 _ = keep_alive.tick(), if keys_held => {
-                    self.enqueue_hid(ClientMessage::KeypressKeepAlive)
+                    self.hid.admit(ClientMessage::KeypressKeepAlive);
+                    Ok(())
                 }
             };
             if let Err(reason) = result {
@@ -664,14 +678,14 @@ impl Peer {
     /// releases, and closes the peer connection.
     async fn graceful_close(&mut self, udp: &UdpSocket, buffer: &mut [u8]) {
         if self.open_channels.contains(&self.channels.hid) {
-            self.input.release_all();
+            self.hid.release_all(&self.delivered);
             let deadline = Instant::now() + CLOSE_DRAIN_TIMEOUT;
             while let Ok(poll_deadline) = self.drain(udp) {
                 let hid_buffered = self
                     .rtc
                     .channel(self.channels.hid)
                     .map_or(0, |mut channel| channel.buffered_amount());
-                if (self.input.is_empty() && hid_buffered == 0) || Instant::now() >= deadline {
+                if (self.hid.is_empty() && hid_buffered == 0) || Instant::now() >= deadline {
                     break;
                 }
                 tokio::select! {
@@ -739,7 +753,7 @@ impl Peer {
                 }
                 if id == self.channels.hid {
                     self.advance_setup();
-                    self.input.push_front(ClientMessage::Handshake);
+                    self.hid.push_front(ClientMessage::Handshake);
                 }
             }
             Event::ChannelData(data) => self.on_channel_data(data)?,
@@ -841,6 +855,7 @@ impl Peer {
                 Ok(DeviceMessage::Handshake { version }) => {
                     tracing::debug!(version, "hid handshake complete");
                     self.phase = Phase::Ready;
+                    self.hid.open();
                     self.emit(SessionEvent::InputReady);
                 }
                 Ok(message) => self.emit(SessionEvent::Device(message)),
@@ -886,7 +901,6 @@ impl Peer {
 
     fn on_command(&mut self, command: Command) -> Result<(), CloseReason> {
         match command {
-            Command::Hid(message) => return self.enqueue_hid(message),
             Command::Call {
                 method,
                 params,
@@ -941,18 +955,6 @@ impl Peer {
         Ok(())
     }
 
-    /// Queues a HID report once input is ready; earlier reports are dropped, as the device
-    /// would ignore them.
-    fn enqueue_hid(&mut self, message: ClientMessage) -> Result<(), CloseReason> {
-        if matches!(self.phase, Phase::Establishing(_)) {
-            tracing::debug!(?message, "input before the hid handshake dropped");
-            return Ok(());
-        }
-        self.input
-            .push(message)
-            .map_err(|backlog| CloseReason::Disconnected(backlog.to_string()))
-    }
-
     /// Hands queued messages to SCTP, HID and calls first; returns whether any was written.
     ///
     /// A message that does not fit waits for the next call, which follows every input.
@@ -971,8 +973,8 @@ impl Peer {
             && let Some(mut channel) = self.rtc.channel(self.channels.hid)
         {
             wrote |= self
-                .input
-                .flush(|report| channel.write(true, report))
+                .hid
+                .flush(&mut self.delivered, |report| channel.write(true, report))
                 .map_err(control_failed)?;
         }
         if self.open_channels.contains(&self.channels.rpc)

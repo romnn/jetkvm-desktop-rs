@@ -13,7 +13,8 @@ use crate::rpc::{self, RequestId, RpcError};
 /// Where a call's answer goes.
 pub(super) type Reply = oneshot::Sender<Result<Value, CallError>>;
 
-/// Calls waiting to be sent or answered, in the order they were made.
+/// Calls waiting to be sent or answered, in the order they were made, which is also the
+/// order of their deadlines.
 pub(super) struct Calls {
     pending: VecDeque<PendingCall>,
     next_id: u64,
@@ -67,19 +68,16 @@ impl Calls {
     /// Fails the calls whose deadline has passed at `now`, and drops unsent calls whose
     /// caller stopped waiting, so neither is sent later.
     pub(super) fn expire(&mut self, now: Instant) {
-        let pending = std::mem::take(&mut self.pending);
-        for call in pending {
-            if call.deadline <= now {
-                answer(call.reply, Err(CallError::Timeout));
-            } else if call.unsent.is_none() || !call.reply.is_closed() {
-                self.pending.push_back(call);
-            }
+        while let Some(call) = self.pending.pop_front_if(|call| call.deadline <= now) {
+            answer(call.reply, Err(CallError::Timeout));
         }
+        self.pending
+            .retain(|call| call.unsent.is_none() || !call.reply.is_closed());
     }
 
     /// Returns the earliest deadline of a pending call.
     pub(super) fn next_deadline(&self) -> Option<Instant> {
-        self.pending.iter().map(|call| call.deadline).min()
+        self.pending.front().map(|call| call.deadline)
     }
 
     /// Hands unsent requests to `write` in order until it refuses one, and returns whether

@@ -39,9 +39,11 @@ The first backend in that order is the one measured and kept at its best; the ot
 compiling in the cargo-fc feature matrix and are fixed when a problem is reported.
 
 The decoder binds a backend to the stream configuration, the codec and its sequence parameter set.
-A backend counts as accepted once FFmpeg has set up hardware frames for that configuration; when
-FFmpeg refuses (it then offers `get_format` no hardware format), the next backend takes over until
-the sequence changes, and a stream no backend takes is reported as unsupported.
+A backend counts as accepted once FFmpeg has described hardware frames for that configuration and
+they hold NV12, the only layout the renderer draws, which the decoder checks in `get_format`.
+When FFmpeg refuses (it then offers `get_format` no hardware format) or the frames hold anything
+else, the next backend takes over until the sequence changes, and a stream no backend takes is
+reported as unsupported.
 
 ### One owner per queue of the shared device
 
@@ -70,15 +72,18 @@ copy needs no CPU wait and no second queue.
 (`wgpu-hal` 30's Vulkan queue does take extra wait and signal semaphores, `add_wait_semaphore`, but
 a copy on `wgpu`'s own queue has no use for them.)
 
-The destination textures are Vulkan images the copier creates and moves to
-`SHADER_READ_ONLY_OPTIMAL` on `wgpu`'s queue before `create_texture_from_hal` declares them in that
-state; the renderer keeps them together with their bind group and makes new ones when the picture's
-size changes.
+The renderer creates the destination textures through `wgpu`, writes them once so `wgpu` counts
+them as initialized, and moves them to the sampled state with `transition_resources`, so the state
+`wgpu` tracks is true; every copy reaches the images through `as_hal`, starts from that state's
+`SHADER_READ_ONLY_OPTIMAL` layout and ends in it.
+When the picture's size changes, the new textures and their bind group replace the drawn ones only
+once the first copy into them is submitted.
 Each copy submission owns its picture and its textures until its fence signals, which the render
-thread checks without blocking before the next copy.
+thread checks without blocking every frame.
 
-The backend creates FFmpeg's frames context itself, inside `get_format`, with only the uses this
-crate makes of the frames: decoding, referencing, and being copied from.
+The backend initializes FFmpeg's frames context itself, inside `get_format`, with only the uses
+this crate makes of the frames: decoding, referencing, and being copied from.
+It refuses frames that keep their two planes in separate images, which the copy cannot read.
 
 ## Consequences
 

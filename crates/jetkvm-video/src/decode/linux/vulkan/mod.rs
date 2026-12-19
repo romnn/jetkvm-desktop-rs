@@ -25,7 +25,7 @@ use std::ffi::{CStr, c_int};
 use std::ptr::NonNull;
 use std::sync::Arc;
 
-use ash::vk::{self, Handle as _};
+use ash::vk;
 use ffmpeg_sys_next as ffi;
 use parking_lot::Mutex;
 
@@ -118,7 +118,7 @@ impl Backend for VulkanBackend {
     }
 
     fn frames_setup(&self) -> Option<FramesSetup> {
-        Some(hwcontext::create_frames)
+        Some(hwcontext::init_frames)
     }
 
     fn picture(&self, frame: Frame) -> Result<Picture, DecodeError> {
@@ -137,7 +137,8 @@ pub(crate) struct GpuPicture {
 }
 
 impl GpuPicture {
-    /// Checks that `frame` is a single-image NV12 Vulkan frame.
+    /// Checks that `frame` is a Vulkan frame with its `AVVkFrame`, whose picture lies within
+    /// the frames of its pool; the decoder accepted only single-image NV12 pools.
     fn new(frame: Frame, shared: Arc<SharedVulkan>) -> Result<Self, DecodeError> {
         let raw = frame.get();
         if raw.format != ffi::AVPixelFormat::AV_PIX_FMT_VULKAN as c_int {
@@ -155,30 +156,13 @@ impl GpuPicture {
             return Err(DecodeError::PixelFormat(raw.format));
         };
         let fits = width > 0 && height > 0 && width <= pool_width && height <= pool_height;
-        if frames.sw_format != ffi::AVPixelFormat::AV_PIX_FMT_NV12 || !fits {
-            return Err(DecodeError::PixelFormat(frames.sw_format as c_int));
+        if !fits {
+            return Err(DecodeError::PixelFormat(raw.format));
         }
-        let Some(&vk_frame) = raw.data.first().filter(|data| !data.is_null()) else {
+        if raw.data.first().is_none_or(|data| data.is_null()) {
             return Err(DecodeError::Gpu {
                 step: "vulkan_frame",
                 message: "the decoded frame has no AVVkFrame".into(),
-            });
-        };
-        #[expect(
-            clippy::cast_ptr_alignment,
-            reason = "FFmpeg allocates the AVVkFrame behind data[0] with its own alignment"
-        )]
-        let vk_frame = vk_frame.cast::<ffi::AVVkFrame>();
-        // SAFETY: a Vulkan frame's `data[0]` is the `AVVkFrame` FFmpeg allocated for it,
-        // and only the image handles, which never change for a frame, are read here.
-        let images = unsafe { (*vk_frame).img };
-        if images
-            .get(1)
-            .is_some_and(|&image| vk::Image::from_raw(image) != vk::Image::null())
-        {
-            return Err(DecodeError::Gpu {
-                step: "vulkan_frame",
-                message: "the decoded frame keeps its planes in separate images".into(),
             });
         }
         let color_space = frame.color_space();

@@ -300,6 +300,9 @@ impl App {
         let Some((surface_texture, suboptimal)) = view.acquire() else {
             return;
         };
+        if let Err(err) = view.video.release_finished_copies() {
+            tracing::warn!(%err, "releasing finished picture copies failed");
+        }
         let timing = self.slot.take().map(|ready| {
             let ReadyFrame {
                 frame,

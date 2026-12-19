@@ -12,7 +12,8 @@
 //! until the configuration changes.
 //!
 //! The decoder owns recovery: after lost access units or a failed decode it skips pictures
-//! until the next random-access picture, while FFmpeg keeps taking in parameter sets.
+//! until the next random-access picture, and sends it with the parameter sets the units it
+//! skipped carried.
 
 #[cfg(not(any(feature = "vulkan", feature = "nvdec", feature = "vaapi")))]
 compile_error!("jetkvm-video needs a Linux decode backend: enable `vulkan`, `nvdec` or `vaapi`");
@@ -51,7 +52,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use ffmpeg_sys_next as ffi;
 
 use self::ffmpeg::{BufferRef, CodecContext, Frame, Packet, check, ffmpeg_error};
-use crate::decode::stream::UnitInfo;
+use crate::decode::stream::{ParameterSets, UnitInfo};
 use crate::frame::{AccessUnit, Codec, DecodedFrame, Picture};
 
 pub(crate) use self::readback::HostPicture;
@@ -103,7 +104,7 @@ trait Backend: Send {
     /// Creates the FFmpeg hardware device a decoder runs on.
     fn device(&self) -> Result<BufferRef, DecodeError>;
 
-    /// Returns how the backend creates the hardware frames FFmpeg decodes a stream into,
+    /// Returns how the backend sets up the hardware frames FFmpeg decodes a stream into,
     /// or `None` to leave them to FFmpeg.
     fn frames_setup(&self) -> Option<FramesSetup> {
         None
@@ -113,14 +114,14 @@ trait Backend: Send {
     fn picture(&self, frame: Frame) -> Result<Picture, DecodeError>;
 }
 
-/// Creates the hardware frames for the stream FFmpeg is configuring `context` for, and
-/// gives them to `context`.
+/// Initializes `frames`, the hardware frames FFmpeg describes for a stream, the way the
+/// backend needs them, and refuses frames the backend cannot hand to the renderer.
 ///
 /// # Safety
 ///
-/// `context` must be a codec context inside its `get_format` callback, with the backend's
-/// hardware device.
-type FramesSetup = unsafe fn(*mut ffi::AVCodecContext) -> Result<(), DecodeError>;
+/// `frames` must be a frames context `avcodec_get_hw_frames_parameters` returned for the
+/// backend's device and nothing initialized yet.
+type FramesSetup = unsafe fn(frames: *mut ffi::AVBufferRef) -> Result<(), DecodeError>;
 
 /// Returns the enabled backends that can run here, in the order the decoder prefers them.
 fn backends(video: &VideoContext) -> Vec<Box<dyn Backend>> {
@@ -142,8 +143,9 @@ pub(crate) struct Decoder {
     /// The index of the first backend FFmpeg has not refused for the configuration, which
     /// `open` runs on.
     backend: usize,
-    /// The parameter sets most recently seen, replayed into a newly opened decoder.
-    parameter_sets: Vec<u8>,
+    /// The parameter sets most recently seen, sent with the next picture whenever the
+    /// decoder may lack them.
+    parameter_sets: ParameterSets,
     open: Option<OpenDecoder>,
     /// Whether pictures are skipped until the next random-access picture.
     recovering: bool,
@@ -161,7 +163,7 @@ impl Decoder {
             backends: backends(video),
             configuration: None,
             backend: 0,
-            parameter_sets: Vec::new(),
+            parameter_sets: ParameterSets::default(),
             open: None,
             // Decoding starts at a random-access picture.
             recovering: true,
@@ -181,19 +183,18 @@ impl Decoder {
         if data.is_empty() {
             return Ok(());
         }
-        let UnitInfo {
-            parameter_sets,
-            sequence,
-            random_access,
-        } = UnitInfo::scan(codec, data);
+        let mut info = UnitInfo::scan(codec, data);
 
         // A new codec or sequence gives every backend another chance.
         let codec_changed = self
             .configuration
             .as_ref()
             .is_none_or(|configuration| configuration.codec != codec);
-        if codec_changed || !sequence.is_empty() {
-            let configuration = Configuration { codec, sequence };
+        if codec_changed || !info.sequence.is_empty() {
+            let configuration = Configuration {
+                codec,
+                sequence: std::mem::take(&mut info.sequence),
+            };
             if self.configuration.as_ref() != Some(&configuration) {
                 // On the first backend FFmpeg follows a new sequence itself; any other
                 // backend makes way for it, and a new codec needs a new decoder.
@@ -202,37 +203,32 @@ impl Decoder {
                     self.recovering = true;
                 }
                 if codec_changed {
-                    self.parameter_sets.clear();
+                    self.parameter_sets = ParameterSets::default();
                 }
                 self.backend = 0;
                 self.configuration = Some(configuration);
             }
         }
-        if !parameter_sets.is_empty() {
-            self.parameter_sets.clone_from(&parameter_sets);
-        }
+        self.parameter_sets.record(&info.parameter_sets);
 
-        // Pictures that depend on missing ones are skipped, but FFmpeg still takes in the
-        // parameter sets they carry.
+        // FFmpeg is sent only pictures, and while recovering only one decoding can start
+        // at; the parameter sets of the units it is not sent go with the next one.
         self.recovering |= after_loss;
-        if self.recovering && !random_access {
-            if let Some(open) = self.open.as_mut()
-                && !parameter_sets.is_empty()
-                && let Err(err) = open.send(&parameter_sets)
-            {
-                tracing::debug!(%err, "parameter sets not taken while recovering");
-                self.open = None;
-            }
+        if !info.picture || (self.recovering && !info.random_access) {
             return Ok(());
         }
 
-        let mut open = match self.open.take() {
-            Some(open) => open,
-            None => self.open_next(codec)?,
+        let mut open = if let Some(open) = self.open.take() {
+            open
+        } else {
+            let open = self.open_next(codec)?;
+            self.parameter_sets.decoder_opened();
+            open
         };
-        match open.send(data) {
+        match open.send(&self.parameter_sets.packet(&info, data)) {
             Ok(()) => {
-                if random_access {
+                self.parameter_sets.delivered();
+                if info.random_access {
                     self.recovering = false;
                 }
                 self.open = Some(open);
@@ -262,11 +258,8 @@ impl Decoder {
     fn open_next(&mut self, codec: Codec) -> Result<OpenDecoder, DecodeError> {
         while let Some(backend) = self.backends.get(self.backend) {
             match OpenDecoder::open(codec, backend.as_ref()) {
-                Ok(mut open) => {
+                Ok(open) => {
                     tracing::info!(backend = backend.name(), ?codec, "hardware decoder open");
-                    if !self.parameter_sets.is_empty() {
-                        open.send(&self.parameter_sets)?;
-                    }
                     return Ok(open);
                 }
                 Err(err) => {
@@ -447,8 +440,8 @@ fn hardware_format(
         .map(|config| config.pix_fmt)
 }
 
-/// Picks the backend's hardware format from FFmpeg's offer, sets up its frames, and
-/// records whether the backend takes the stream.
+/// Picks the backend's hardware format from FFmpeg's offer when the backend accepts the
+/// stream, and records whether it does.
 ///
 /// FFmpeg calls this again without the hardware format when setting up hardware frames
 /// for the stream fails, so a missing format means the backend cannot take the stream.
@@ -466,18 +459,14 @@ unsafe extern "C" fn select_hardware_format(
         let mut format = formats;
         while *format != ffi::AVPixelFormat::AV_PIX_FMT_NONE {
             if *format == negotiation.wanted {
-                let frames = match negotiation.frames {
-                    // SAFETY: this is the context's `get_format` callback, and its hardware
-                    // device is the backend's.
-                    Some(setup) => setup(context).inspect_err(
-                        |err| tracing::warn!(%err, "setting up hardware frames failed"),
-                    ),
-                    None => Ok(()),
-                };
+                // SAFETY: this is the context's `get_format` callback, and its hardware
+                // device is the backend's.
+                let accepted = accept_frames(context, negotiation)
+                    .inspect_err(|err| tracing::warn!(%err, "the backend refused the stream"));
                 negotiation
                     .refused
-                    .store(frames.is_err(), Ordering::Relaxed);
-                return if frames.is_ok() {
+                    .store(accepted.is_err(), Ordering::Relaxed);
+                return if accepted.is_ok() {
                     *format
                 } else {
                     ffi::AVPixelFormat::AV_PIX_FMT_NONE
@@ -488,6 +477,57 @@ unsafe extern "C" fn select_hardware_format(
         negotiation.refused.store(true, Ordering::Relaxed);
     }
     ffi::AVPixelFormat::AV_PIX_FMT_NONE
+}
+
+/// Accepts the stream FFmpeg is configuring `context` for when the hardware frames it
+/// would decode into hold NV12, the only layout the renderer draws, and sets up the frames
+/// of a backend that creates its own.
+///
+/// FFmpeg creates the same frames itself for the other backends, after this returns.
+///
+/// # Safety
+///
+/// `context` must be a codec context inside its `get_format` callback, with the hardware
+/// device of the backend `negotiation` belongs to.
+unsafe fn accept_frames(
+    context: *mut ffi::AVCodecContext,
+    negotiation: &Negotiation,
+) -> Result<(), DecodeError> {
+    let mut raw = ptr::null_mut();
+    // SAFETY: the caller passes a context being configured, as this call requires.
+    check("avcodec_get_hw_frames_parameters", unsafe {
+        ffi::avcodec_get_hw_frames_parameters(
+            context,
+            (*context).hw_device_ctx,
+            negotiation.wanted,
+            &raw mut raw,
+        )
+    })?;
+    // `frames` owns the reference from here on, and `raw` stays valid while it lives.
+    let frames = BufferRef::new(raw, "avcodec_get_hw_frames_parameters")?;
+    // SAFETY: a frames reference's data is its `AVHWFramesContext`.
+    let sw_format = unsafe {
+        #[expect(
+            clippy::cast_ptr_alignment,
+            reason = "FFmpeg allocates AVHWFramesContext with av_malloc's maximal alignment"
+        )]
+        let frames_context = (*raw).data.cast::<ffi::AVHWFramesContext>();
+        (*frames_context).sw_format
+    };
+    if sw_format != ffi::AVPixelFormat::AV_PIX_FMT_NV12 {
+        return Err(DecodeError::PixelFormat(sw_format as c_int));
+    }
+    if let Some(setup) = negotiation.frames {
+        // SAFETY: the frames context was just described for the backend's device.
+        unsafe { setup(raw) }?;
+        // SAFETY: the context is being configured, so its frames reference is FFmpeg's to
+        // set and the codec context owns the new one.
+        unsafe {
+            ffi::av_buffer_unref(&raw mut (*context).hw_frames_ctx);
+            (*context).hw_frames_ctx = frames.into_raw();
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -522,5 +562,69 @@ mod tests {
         assert_that!(decoder.open.is_none(), eq(true));
         assert_that!(decoder.recovering, eq(true));
         Ok(())
+    }
+
+    /// A unit of the H.264 parameter sets and the IDR picture after it, a 16x16 grey
+    /// frame as x264 encodes it.
+    const H264_PARAMETER_SETS: [u8; 33] = [
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x0a, 0xda, 0x7b, 0x01, 0x10, 0x00, 0x00, 0x03,
+        0x00, 0x10, 0x00, 0x00, 0x03, 0x00, 0x28, 0xf1, 0x22, 0x6a, 0x00, 0x00, 0x00, 0x01, 0x68,
+        0xce, 0x0f, 0xc8,
+    ];
+    const H264_IDR: [u8; 10] = [0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x3a, 0x26, 0x28, 0x0e];
+
+    /// Parameter sets that arrive on their own reach FFmpeg with the next picture, which
+    /// then decodes; FFmpeg's H.264 decoder refuses a packet of parameter sets alone.
+    #[test]
+    fn h264_parameter_sets_reach_ffmpeg_with_the_picture() -> googletest::Result<()> {
+        // Feed both units the way `Decoder::decode` does, sending only pictures.
+        let mut parameter_sets = ParameterSets::default();
+        let mut sent = Vec::new();
+        for unit in [H264_PARAMETER_SETS.as_slice(), &H264_IDR] {
+            let info = UnitInfo::scan(Codec::H264, unit);
+            parameter_sets.record(&info.parameter_sets);
+            if info.picture {
+                sent.push(parameter_sets.packet(&info, unit).into_owned());
+                parameter_sets.delivered();
+            }
+        }
+
+        // The only packet is the picture behind its parameter sets, and it decodes.
+        assert_that!(sent, len(eq(1)));
+        assert_that!(software_decode(&sent)?, some(eq((16, 16))));
+        Ok(())
+    }
+
+    /// Decodes `packets` with FFmpeg's software H.264 decoder and returns the size of the
+    /// last picture it completed.
+    fn software_decode(packets: &[Vec<u8>]) -> Result<Option<(c_int, c_int)>, DecodeError> {
+        // SAFETY: `avcodec_find_decoder` returns a static descriptor or null.
+        let decoder = unsafe { ffi::avcodec_find_decoder(ffi::AVCodecID::AV_CODEC_ID_H264) };
+        if decoder.is_null() {
+            return Err(DecodeError::Unsupported { codec: Codec::H264 });
+        }
+        let context = CodecContext::alloc(decoder)?;
+        // SAFETY: the context is freshly allocated, and no options are passed.
+        check("avcodec_open2", unsafe {
+            (*context.as_ptr()).flags |= ffi::AV_CODEC_FLAG_LOW_DELAY.cast_signed();
+            ffi::avcodec_open2(context.as_ptr(), decoder, ptr::null_mut())
+        })?;
+        let mut packet = Packet::alloc()?;
+        let frame = Frame::alloc()?;
+        let mut size = None;
+        for data in packets {
+            packet.fill(data)?;
+            // SAFETY: the context, packet and frame are valid and owned here.
+            unsafe {
+                let sent = ffi::avcodec_send_packet(context.as_ptr(), packet.as_ptr());
+                ffi::av_packet_unref(packet.as_ptr());
+                check("avcodec_send_packet", sent)?;
+                while ffi::avcodec_receive_frame(context.as_ptr(), frame.as_ptr()) >= 0 {
+                    size = Some(((*frame.as_ptr()).width, (*frame.as_ptr()).height));
+                    ffi::av_frame_unref(frame.as_ptr());
+                }
+            }
+        }
+        Ok(size)
     }
 }
