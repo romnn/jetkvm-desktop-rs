@@ -19,6 +19,8 @@ use std::time::Duration;
 use clap::Parser as _;
 use color_eyre::eyre;
 use jetkvm_client::session::{Session, SessionEvent};
+use jetkvm_client::system_state::{Broker, Feed, Login};
+use tokio::sync::watch;
 use winit::event_loop::EventLoop;
 
 use crate::app::App;
@@ -39,9 +41,15 @@ struct Options {
     #[arg(env = "JETKVM_ADDRESS")]
     address: Option<String>,
     /// Shows a heads-up display of the stream's frame rates, latency and network
-    /// statistics in a corner of the video.
+    /// statistics in a corner of the video, and of the device's temperature, load and
+    /// memory when it publishes them over MQTT.
     #[arg(long)]
     hud: bool,
+    /// With `--hud`, reads the device's state from this MQTT broker, as `host[:port]`,
+    /// instead of the one in the device's settings; only a broker named here gets the
+    /// login in `JETKVM_MQTT_USERNAME` and `JETKVM_MQTT_PASSWORD`, in cleartext.
+    #[arg(long, env = "JETKVM_MQTT_BROKER")]
+    mqtt_broker: Option<String>,
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -60,6 +68,8 @@ pub enum UserEvent {
         session: Session,
         /// What its decoder hands over.
         output: Arc<DecoderOutput>,
+        /// The device's state, while the HUD is on.
+        device: Option<watch::Receiver<Feed>>,
     },
     /// The current session reported something.
     SessionEvent(SessionEvent),
@@ -93,7 +103,9 @@ fn main() -> eyre::Result<()> {
         command,
         address,
         hud,
+        mqtt_broker,
     } = Options::parse();
+    let hud = hud.then(|| hud_config(mqtt_broker)).transpose()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .thread_name("network")
@@ -110,9 +122,61 @@ fn main() -> eyre::Result<()> {
     result
 }
 
+/// How `--hud` was set up as the app started.
+pub struct HudConfig {
+    /// Where to read the device's state.
+    pub broker: Broker,
+    /// Whether a login is set without a broker named to send it to.
+    pub login_ignored: bool,
+}
+
+/// Sets the HUD up to read the device's state from `broker`, or the device's own.
+///
+/// The login comes only from the environment, never the command line, where other users
+/// can read it, and goes only to a broker the user named.
+fn hud_config(broker: Option<String>) -> eyre::Result<HudConfig> {
+    // An empty username is no username: the broker would get a password without one.
+    let username = environment("JETKVM_MQTT_USERNAME")?.filter(|name| !name.is_empty());
+    let login = match (username, environment("JETKVM_MQTT_PASSWORD")?) {
+        (Some(username), password) => Some(Login { username, password }),
+        (None, Some(_)) => eyre::bail!("JETKVM_MQTT_PASSWORD needs JETKVM_MQTT_USERNAME"),
+        (None, None) => None,
+    };
+    if let Some(address) = broker {
+        return Ok(HudConfig {
+            broker: Broker::named(&address, login).map_err(|reason| eyre::eyre!(reason))?,
+            login_ignored: false,
+        });
+    }
+    let login_ignored = login.is_some();
+    if login_ignored {
+        tracing::warn!(
+            "the MQTT login goes only to a broker named with JETKVM_MQTT_BROKER; connecting \
+             to the device's broker without it"
+        );
+    }
+    Ok(HudConfig {
+        broker: Broker::Device,
+        login_ignored,
+    })
+}
+
+/// Returns the environment variable `name`, if set.
+fn environment(name: &str) -> eyre::Result<Option<String>> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => eyre::bail!("{name} is not valid UTF-8"),
+    }
+}
+
 /// Shows the device's screen in a window until it is closed, with the HUD when `hud` is
 /// set.
-fn show(address: String, hud: bool, runtime: &tokio::runtime::Runtime) -> eyre::Result<()> {
+fn show(
+    address: String,
+    hud: Option<HudConfig>,
+    runtime: &tokio::runtime::Runtime,
+) -> eyre::Result<()> {
     let mut event_loop = EventLoop::<UserEvent>::with_user_event();
     machine::prepare_event_loop(&mut event_loop);
     let event_loop = event_loop.build()?;

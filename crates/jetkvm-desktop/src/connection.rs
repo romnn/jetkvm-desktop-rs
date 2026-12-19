@@ -10,8 +10,9 @@ use jetkvm_client::power::{Power, Reading};
 use jetkvm_client::session::{
     CloseReason, ConnectError, Session, SessionEvent, SessionOptions, VideoCodecs,
 };
+use jetkvm_client::system_state::{self, Broker, Feed};
 use jetkvm_video::VideoContext;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use winit::event_loop::EventLoopProxy;
 
 use crate::UserEvent;
@@ -77,12 +78,13 @@ enum Next {
 ///
 /// The login lives only here, in memory, and is used again for every reconnect until the
 /// device refuses it.
-/// With `statistics`, every session collects the statistics the HUD shows.
+/// With `hud`, every session collects the statistics the HUD shows and follows the
+/// device's state on that broker.
 pub async fn run(
     address: String,
     video_context: VideoContext,
     proxy: EventLoopProxy<UserEvent>,
-    statistics: bool,
+    hud: Option<Broker>,
 ) {
     let mut retry = FIRST_RETRY;
     let mut login: Option<Login> = None;
@@ -93,7 +95,14 @@ pub async fn run(
         {
             return;
         }
-        let attempted = attempt(&address, login.clone(), &video_context, &proxy, statistics).await;
+        let attempted = attempt(
+            &address,
+            login.clone(),
+            &video_context,
+            &proxy,
+            hud.as_ref(),
+        )
+        .await;
         let (next, stable) = match attempted {
             Attempt::Ended { stable, reason } => (next_after(reason), stable),
             // A login the device refuses expired, or a login elsewhere replaced it; either
@@ -234,8 +243,9 @@ async fn attempt(
     login: Option<Login>,
     video_context: &VideoContext,
     proxy: &EventLoopProxy<UserEvent>,
-    statistics: bool,
+    hud: Option<&Broker>,
 ) -> Attempt {
+    let statistics = hud.is_some();
     let (video_sender, video) = std::sync::mpsc::sync_channel(VIDEO_QUEUE);
     let options = SessionOptions {
         address: address.into(),
@@ -269,10 +279,12 @@ async fn attempt(
             None
         }
     };
+    let device_feed = hud.map(|_| watch::Sender::new(Feed::Waiting));
     if proxy
         .send_event(UserEvent::Session {
             session: session.clone(),
             output: Arc::clone(&output),
+            device: device_feed.as_ref().map(watch::Sender::subscribe),
         })
         .is_err()
     {
@@ -281,12 +293,15 @@ async fn attempt(
 
     // The power controls are read once input is ready, beside the events, so what they
     // report reaches the window before its session's end.
+    // The device's state is followed from then on for the HUD, until the session ends.
     let mut power_read = None;
+    let mut device_follow = None;
     loop {
         let event = tokio::select! {
             biased;
             event = events.recv() => event,
             () = finished(&mut power_read) => continue,
+            () = finished(&mut device_follow) => continue,
         };
         let Some(event) = event else {
             break;
@@ -303,6 +318,11 @@ async fn attempt(
             }
             SessionEvent::InputReady => {
                 power_read.get_or_insert_with(|| Box::pin(read_power(&session, proxy)));
+                if let Some((broker, feed)) = hud.zip(device_feed.as_ref()) {
+                    device_follow.get_or_insert_with(|| {
+                        Box::pin(system_state::follow(&session, broker.clone(), feed))
+                    });
+                }
             }
             SessionEvent::Closed(closed) => reason = closed.clone(),
             _ => {}
@@ -315,11 +335,19 @@ async fn attempt(
             break;
         }
     }
+    if let Some(handle) = decoder {
+        end_decoder(handle, &output).await;
+    }
+    let stable = connected_at.is_some_and(|at| at.elapsed() >= STABLE_SESSION);
+    Attempt::Ended { stable, reason }
+}
+
+/// Waits for the ended session's decoder thread, and ends the way of the picture it left
+/// in `output`.
+async fn end_decoder(handle: std::thread::JoinHandle<()>, output: &DecoderOutput) {
     // The ended session's task drops the video channel, which ends the decoder thread;
     // joining it here keeps two decoders from overlapping across reconnects.
-    if let Some(handle) = decoder
-        && let Err(err) = tokio::task::spawn_blocking(move || handle.join()).await
-    {
+    if let Err(err) = tokio::task::spawn_blocking(move || handle.join()).await {
         tracing::warn!(%err, "failed to join the decoder thread");
     }
     // The decoder has ended, so a picture still waiting in its slot is its last, and its
@@ -332,8 +360,6 @@ async fn attempt(
     {
         unit.log(Fate::Discarded { handed_out });
     }
-    let stable = connected_at.is_some_and(|at| at.elapsed() >= STABLE_SESSION);
-    Attempt::Ended { stable, reason }
 }
 
 /// Reads what the device offers to power the target with, then the one reading the

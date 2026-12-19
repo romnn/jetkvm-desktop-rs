@@ -13,6 +13,7 @@ use jetkvm_client::hid::{AbsoluteCoordinate, ClientMessage, Modifiers, MouseButt
 use jetkvm_client::power::{Offer, Reading};
 use jetkvm_client::session::{Session, SessionEvent};
 use jetkvm_client::state::VideoState;
+use jetkvm_client::system_state::Broker;
 use jetkvm_video::{GraphicsDevice, VideoContext, VideoRenderer, Viewport};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
@@ -23,6 +24,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::PhysicalKey;
 use winit::window::{Window, WindowId};
 
+use crate::HudConfig;
 use crate::UserEvent;
 use crate::connection::{Answer, Status};
 use crate::guest::{ClipboardSync, Transfer};
@@ -66,6 +68,9 @@ pub struct App {
     occluded: bool,
     /// The current session's HUD, with `--hud`.
     hud: Option<Hud>,
+    /// The broker the connection follows the device's state on, with `--hud`, until the
+    /// window opens and hands it to the connection.
+    hud_broker: Option<Broker>,
 }
 
 /// What exists only while the window does.
@@ -178,7 +183,7 @@ impl App {
         runtime: tokio::runtime::Handle,
         proxy: EventLoopProxy<UserEvent>,
         address: String,
-        hud: bool,
+        hud: Option<HudConfig>,
     ) -> Self {
         Self {
             machine: Machine::new(address.clone(), &proxy),
@@ -201,7 +206,8 @@ impl App {
             transfer_turns: Arc::new(tokio::sync::Semaphore::new(1)),
             terminal: None,
             occluded: false,
-            hud: hud.then(Hud::default),
+            hud: hud.as_ref().map(|config| Hud::new(config.login_ignored)),
+            hud_broker: hud.map(|config| config.broker),
         }
     }
 
@@ -217,7 +223,7 @@ impl App {
         // draws from them no more.
         self.output = Arc::default();
         if let Some(hud) = &mut self.hud {
-            *hud = Hud::default();
+            hud.reset(None);
         }
     }
 
@@ -1084,7 +1090,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.address.clone(),
                     video_context,
                     self.proxy.clone(),
-                    self.hud.is_some(),
+                    self.hud_broker.take(),
                 ));
             }
             Err(err) => {
@@ -1097,10 +1103,17 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::FrameReady => {}
-            UserEvent::Session { session, output } => {
+            UserEvent::Session {
+                session,
+                output,
+                device,
+            } => {
                 self.forget_session();
                 self.session = Some(session);
                 self.output = output;
+                if let Some(hud) = &mut self.hud {
+                    hud.reset(device);
+                }
             }
             UserEvent::SessionEvent(event) => match event {
                 SessionEvent::InputReady => self.input_ready = true,

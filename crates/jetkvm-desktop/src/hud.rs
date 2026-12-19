@@ -5,6 +5,8 @@
 //! On a redraw that happens anyway, the window takes them when they are new, and only then
 //! reads its own counters and formats the HUD's text, so the HUD never asks for a redraw
 //! and costs nothing per frame but painting.
+//! The device's own state comes over MQTT, from the session's follower of
+//! [`jetkvm_client::system_state`], and is read at the same samples.
 //! It is painted below every panel and takes part in no hit testing, so input goes to the
 //! target as without it.
 
@@ -14,6 +16,8 @@ use egui::text::LayoutJob;
 use egui::{Color32, FontId, Id, LayerId, Order, Pos2, Rect, Vec2};
 use jetkvm_client::session::{Statistics, VideoCodec, VideoStatistics};
 use jetkvm_client::state::VideoState;
+use jetkvm_client::system_state::{self, Feed, SystemState};
+use tokio::sync::watch;
 
 use crate::pipeline::PictureReport;
 
@@ -58,9 +62,12 @@ pub struct Local<'a> {
     pub source: &'a VideoState,
 }
 
-/// The HUD of one session; a new session starts a new one.
-#[derive(Default)]
+/// The HUD: what the current session shows, which ends with the session.
 pub struct Hud {
+    /// Whether a login for the broker is set without a broker named to send it to.
+    login_ignored: bool,
+    /// The current session's device state.
+    device: Option<watch::Receiver<Feed>>,
     /// The newest picture the renderer installed.
     picture: Option<PictureReport>,
     /// The counts as of the last sample, from which the next computes its rates.
@@ -95,6 +102,27 @@ struct Rates {
 }
 
 impl Hud {
+    /// Returns the HUD, which notes that the login is not used when `login_ignored`.
+    #[must_use]
+    pub fn new(login_ignored: bool) -> Self {
+        Self {
+            login_ignored,
+            device: None,
+            picture: None,
+            baseline: None,
+            text: None,
+        }
+    }
+
+    /// Forgets what the session that ended showed, and shows the next session's `device`
+    /// state, if any.
+    pub fn reset(&mut self, device: Option<watch::Receiver<Feed>>) {
+        self.device = device;
+        self.picture = None;
+        self.baseline = None;
+        self.text = None;
+    }
+
     /// Keeps what the picture the renderer just installed is.
     pub fn on_picture(&mut self, report: PictureReport) {
         self.picture = Some(report);
@@ -114,7 +142,18 @@ impl Hud {
             Rates::between(&previous, &current)
         });
         self.baseline = Some(current);
-        let text = render(&statistics, self.picture.as_ref(), &rates, local);
+        let device = self.device.as_ref().map(|device| device.borrow().clone());
+        let mut rows = render(&statistics, self.picture.as_ref(), &rates, local);
+        rows.extend(device_rows(device.as_ref(), current.taken));
+        if self.login_ignored {
+            rows.push("mqtt       the login needs JETKVM_MQTT_BROKER".to_owned());
+        }
+        // Cells are padded to their column, which the last one of a row does not need.
+        let text = rows
+            .iter()
+            .map(|row| row.trim_end())
+            .collect::<Vec<_>>()
+            .join("\n");
         tracing::debug!("\n{text}");
         self.text = Some(LayoutJob::simple(
             text,
@@ -175,14 +214,14 @@ fn per_second(count: u64, elapsed: Duration) -> Option<f64> {
     (!elapsed.is_zero()).then(|| count / elapsed.as_secs_f64())
 }
 
-/// Writes the HUD's rows: a short label, then values right-aligned in columns, each with
-/// its unit; what is not known shows as `–`.
+/// Writes the stream's rows: a short label, then values right-aligned in columns, each
+/// with its unit; what is not known shows as `–`.
 fn render(
     statistics: &Statistics,
     picture: Option<&PictureReport>,
     rates: &Rates,
     local: &Local<'_>,
-) -> String {
+) -> Vec<String> {
     let stream_size = picture.map_or_else(dash, |picture| {
         format!("{}×{}", picture.size.width, picture.size.height)
     });
@@ -235,7 +274,7 @@ fn render(
     );
     let nacks_sent = cell(rates.nacks_sent, "NACK/s");
     let plis_sent = cell(rates.plis_sent, "PLI/s");
-    let rows = [
+    vec![
         format!("stream     {stream_size:<11}{codec:<9}{backend}"),
         format!("source     {source_size:<11}{source_rate:<9}{source_kind}"),
         format!("received   {received}{bitrate}"),
@@ -245,18 +284,55 @@ fn render(
         format!("network    {round_trip}{jitter}"),
         format!("RR loss    {loss}"),
         format!("sent       {nacks_sent}{plis_sent}"),
-    ];
-    // Cells are padded to their column, which the last one of a row does not need.
-    rows.iter()
-        .map(|row| row.trim_end())
-        .collect::<Vec<_>>()
-        .join("\n")
+    ]
+}
+
+/// Writes the device's rows as of `now`: its state while the newest report is fresh,
+/// otherwise why there is none.
+fn device_rows(feed: Option<&Feed>, now: Instant) -> Vec<String> {
+    let line = |text: &str| vec![format!("device     {text}")];
+    let state = match feed {
+        None => return Vec::new(),
+        Some(Feed::Waiting) => return line("waiting for its first MQTT report"),
+        Some(Feed::MqttOff) => return line("turn MQTT on in its settings to show its state"),
+        Some(Feed::TlsUnsupported) => return line("MQTT over TLS is not supported yet"),
+        Some(Feed::Retrying(reason)) => return line(&format!("MQTT retrying: {reason}")),
+        Some(Feed::Stopped(reason)) => return line(&format!("MQTT stopped: {reason}")),
+        Some(Feed::Reading { state, received }) => {
+            // A report older than three periods means the device stopped publishing.
+            let fresh =
+                now.saturating_duration_since(*received) <= 3 * system_state::PUBLISH_PERIOD;
+            fresh.then_some(state)
+        }
+    };
+    let temperature = cell(state.and_then(SystemState::temperature), "°C");
+    let load = cell_text(
+        state.map(|state| format!("{:.2}", state.load())),
+        "1-min load",
+    );
+    let memory = state.and_then(SystemState::memory);
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "memory sizes are far below f64's exact integer range"
+    )]
+    let mebibytes = |bytes: u64| bytes as f64 / f64::from(1 << 20);
+    let used = cell(memory.map(|memory| mebibytes(memory.used)), "MiB used");
+    let total = cell(memory.map(|memory| mebibytes(memory.total)), "MiB total");
+    vec![
+        format!("device     {temperature}{load}"),
+        format!("memory     {used}{total}"),
+    ]
 }
 
 /// Writes `value` with one decimal, right-aligned, then `unit`, padded to the column's
 /// width.
 fn cell(value: Option<f64>, unit: &str) -> String {
-    let value = value.map_or_else(dash, |value| format!("{value:.1}"));
+    cell_text(value.map(|value| format!("{value:.1}")), unit)
+}
+
+/// Writes an already formatted `value` as [`cell`] does.
+fn cell_text(value: Option<String>, unit: &str) -> String {
+    let value = value.unwrap_or_else(dash);
     format!("{value:>6} {unit:<11} ")
 }
 
@@ -376,7 +452,7 @@ mod tests {
     /// unknown until a receiver report measured them.
     #[test]
     fn the_first_sample_shows_only_what_was_measured() {
-        let mut hud = Hud::default();
+        let mut hud = Hud::new(false);
         let source = VideoState::default();
         let local = Local {
             shown: 0,
@@ -401,5 +477,47 @@ mod tests {
             ))
         );
         assert_that!(text, some(contains_substring("RR loss         – %")));
+    }
+
+    /// The device's rows show its state while the newest live report is at most three
+    /// periods old, and `–` after, without a new report arriving.
+    #[test]
+    fn device_rows_expire() -> googletest::Result<()> {
+        let report = serde_json::from_value(serde_json::json!({
+            "cpu_load": 0.42, "temperature": 51.25, "memory_used": 104_857_600_u64,
+            "memory_total": 209_715_200_u64, "storage_used": 0, "storage_free": 0
+        }))?;
+        let received = Instant::now();
+        let feed = Feed::Reading {
+            state: report,
+            received,
+        };
+        let fresh = device_rows(Some(&feed), received + Duration::from_secs(40));
+        assert_that!(
+            fresh,
+            elements_are![
+                eq("device       51.2 °C            0.42 1-min load  "),
+                eq("memory      100.0 MiB used     200.0 MiB total   "),
+            ]
+        );
+        let stale = device_rows(Some(&feed), received + Duration::from_secs(50));
+        assert_that!(
+            stale,
+            elements_are![
+                eq("device          – °C               – 1-min load  "),
+                eq("memory          – MiB used         – MiB total   "),
+            ]
+        );
+        Ok(())
+    }
+
+    /// Without a report, one row says why: here, MQTT is off on the device.
+    #[test]
+    fn device_rows_say_why_there_is_no_state() {
+        assert_that!(
+            device_rows(Some(&Feed::MqttOff), Instant::now()),
+            elements_are![contains_substring("turn MQTT on")]
+        );
+        assert_that!(device_rows(None, Instant::now()), is_empty());
     }
 }
