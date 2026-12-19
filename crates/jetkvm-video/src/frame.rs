@@ -23,6 +23,9 @@ pub struct AccessUnit<'a> {
     pub after_loss: bool,
     /// A number of the caller's choosing that the picture decoded from this unit carries,
     /// as [`DecodedFrame::tag`].
+    ///
+    /// Tags grow from each unit to the next, so the decoder can tell a late picture from
+    /// one decoded after it restarted.
     pub tag: u64,
 }
 
@@ -131,22 +134,74 @@ impl std::fmt::Debug for DecodedFrame {
     }
 }
 
-/// The two planes of an NV12 picture.
-pub(crate) struct Nv12<'a> {
-    /// Luma, one byte per pixel.
-    pub(crate) luma: Plane<'a>,
-    /// Interleaved blue and red chroma, two bytes per two-by-two block of pixels.
-    pub(crate) chroma: Plane<'a>,
+/// The planes of a 4:2:0 picture, or what stands for each of them, in the order of its
+/// layout.
+pub(crate) enum Planes<T> {
+    /// Luma, one byte per pixel, then blue and red chroma interleaved, two bytes per
+    /// two-by-two block of pixels.
+    Nv12([T; 2]),
+    /// Luma, then blue chroma, then red chroma, each one byte per pixel of its plane.
+    Planar([T; 3]),
+}
+
+/// The planes of a picture in host memory, as the decoder laid them out.
+pub(crate) type HostPlanes<'a> = Planes<Plane<'a>>;
+
+/// How the planes of a picture are laid out, which picks the textures it is uploaded into
+/// and the shader that reads them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Layout {
+    /// NV12: luma, and chroma interleaved.
+    Nv12,
+    /// Planar 4:2:0, such as FFmpeg's `yuv420p`: luma, blue chroma and red chroma.
+    Planar,
+}
+
+impl<T> Planes<T> {
+    pub(crate) fn layout(&self) -> Layout {
+        match self {
+            Self::Nv12(_) => Layout::Nv12,
+            Self::Planar(_) => Layout::Planar,
+        }
+    }
+
+    /// Returns the planes in the order of the layout.
+    pub(crate) fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Nv12(planes) => planes,
+            Self::Planar(planes) => planes,
+        }
+    }
+
+    /// Returns the planes, borrowed.
+    pub(crate) fn as_ref(&self) -> Planes<&T> {
+        match self {
+            Self::Nv12(planes) => Planes::Nv12(planes.each_ref()),
+            Self::Planar(planes) => Planes::Planar(planes.each_ref()),
+        }
+    }
+
+    /// Returns the planes of the same layout, each made from this one's by `plane`.
+    pub(crate) fn map<U>(self, plane: impl FnMut(T) -> U) -> Planes<U> {
+        match self {
+            Self::Nv12(planes) => Planes::Nv12(planes.map(plane)),
+            Self::Planar(planes) => Planes::Planar(planes.map(plane)),
+        }
+    }
 }
 
 /// One plane of samples, with the length of a row in memory.
+///
+/// `bytes` holds `rows` rows, each `bytes_per_row` apart, the last of which may end right
+/// after its samples.
 pub(crate) struct Plane<'a> {
     pub(crate) bytes: &'a [u8],
     pub(crate) bytes_per_row: u32,
     pub(crate) rows: u32,
 }
 
-/// The textures the renderer samples: luma as `R8Unorm` and chroma as `Rg8Unorm`.
+/// The textures the renderer samples of an NV12 picture: luma as `R8Unorm` and chroma as
+/// `Rg8Unorm`.
 pub(crate) struct PlaneTextures {
     pub(crate) luma: wgpu::Texture,
     pub(crate) chroma: wgpu::Texture,

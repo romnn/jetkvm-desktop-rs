@@ -25,6 +25,7 @@ Each platform has one best decoder, and each delivers its frames in a different 
   Sharing the textures with wgpu is a later step with its own ADR.
 - There is no software decoder.
   A machine without a supported hardware decoder gets an error that names what is missing.
+  [ADR 11](0011-software-decoding-is-the-last-backend.md) supersedes this on Linux and macOS.
 - The decoder picks the codec from the payload the device actually sends, not from the offer.
 
 ### The decoded frame owns its storage

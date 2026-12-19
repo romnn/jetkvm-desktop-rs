@@ -138,6 +138,11 @@ impl CodecContext {
     pub(super) fn as_ptr(&self) -> *mut ffi::AVCodecContext {
         self.0.as_ptr()
     }
+
+    pub(super) fn get(&self) -> &ffi::AVCodecContext {
+        // SAFETY: the context is valid for as long as `self` lives.
+        unsafe { self.0.as_ref() }
+    }
 }
 
 impl Drop for CodecContext {

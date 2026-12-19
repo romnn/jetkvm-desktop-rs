@@ -58,10 +58,12 @@ Prebuilt archives for Linux, macOS and Windows are attached to every
 
 It needs:
 
-- **Linux** with glibc 2.30 or newer and a GPU that decodes the video through Vulkan video, or an
-  NVIDIA GPU, which decodes it through NVDEC.
-  A build from source also decodes through VAAPI on Intel and AMD GPUs.
-- **macOS**, which decodes the video through VideoToolbox.
+- **Linux** with glibc 2.30 or newer.
+  A GPU that decodes the video through Vulkan video, or an NVIDIA GPU through NVDEC, decodes it in
+  hardware; a build from source also decodes through VAAPI on Intel and AMD GPUs.
+  Without one, the CPU decodes it, which for a 4K stream at 60 frames per second takes a fast core
+  (see [ADR 11](adr/0011-software-decoding-is-the-last-backend.md)).
+- **macOS**, which decodes the video through VideoToolbox, in hardware where it can.
 - **Windows** with a GPU that decodes through DXVA.
   H.265 also needs Microsoft's HEVC Video Extensions from the Microsoft Store.
 - **The device's web interface over plain HTTP**, which it serves by default.
@@ -98,6 +100,10 @@ jetkvm-desktop 192.168.1.50
   and it travels in cleartext, since only plain MQTT is supported, not TLS.
   The values are those of the device's last live report, up to 15 seconds old.
   The device's MQTT settings are read once per connection, so after changing them, reconnect.
+- **`--software-decoding`** decodes the video on the CPU, without opening the GPU's video
+  decoder, on Linux and macOS.
+  It works around a hardware decoder or driver that fails or shows a broken picture; the HUD
+  then names the backend `software`, or `videotoolbox (software)` on macOS.
 - **Another browser or client** that connects to the device takes over, and this window stops.
   The panel's <kbd>Reconnect</kbd> button takes the device back.
 

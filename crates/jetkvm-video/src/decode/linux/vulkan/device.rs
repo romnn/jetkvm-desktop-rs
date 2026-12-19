@@ -10,7 +10,7 @@ use wgpu::hal;
 
 use super::queues::{FamilyCaps, QueuePlan};
 use super::{DeviceFeatures, SharedVulkan, VideoContext};
-use crate::decode::GraphicsDevice;
+use crate::decode::{Acceleration, GraphicsDevice};
 
 const VIDEO_QUEUE: &CStr = c"VK_KHR_video_queue";
 const VIDEO_DECODE_QUEUE: &CStr = c"VK_KHR_video_decode_queue";
@@ -22,25 +22,33 @@ const VIDEO_MAINTENANCE1: &CStr = c"VK_KHR_video_maintenance1";
 const QUEUE_PRIORITIES: [f32; 1] = [1.0];
 
 /// Creates a `wgpu` device on `adapter`, shared with FFmpeg's Vulkan video decoder when
-/// the adapter supports it.
+/// `acceleration` allows hardware and the adapter supports it.
 ///
 /// Falls back to an ordinary `wgpu` device, which the other backends decode beside, when
 /// the adapter has no Vulkan video decoding or no queues for FFmpeg beside `wgpu`'s.
+/// Without hardware, the adapter's video support is not even probed.
 ///
 /// # Errors
 ///
 /// Returns [`wgpu::RequestDeviceError`] when the adapter cannot open a device.
 pub async fn request_device(
     adapter: &wgpu::Adapter,
+    acceleration: Acceleration,
 ) -> Result<GraphicsDevice, wgpu::RequestDeviceError> {
-    if let Some(graphics) = open_shared(adapter) {
-        return Ok(graphics);
-    }
+    let video = match acceleration {
+        Acceleration::Hardware => {
+            if let Some(graphics) = open_shared(adapter) {
+                return Ok(graphics);
+            }
+            VideoContext::default()
+        }
+        Acceleration::Off => VideoContext::software(),
+    };
     let (device, queue) = crate::decode::plain_device(adapter).await?;
     Ok(GraphicsDevice {
         device,
         queue,
-        video: VideoContext::default(),
+        video,
     })
 }
 
@@ -238,6 +246,7 @@ fn open_shared(adapter: &wgpu::Adapter) -> Option<GraphicsDevice> {
         queue,
         video: VideoContext {
             shared: Some(shared),
+            acceleration: Acceleration::Hardware,
         },
     })
 }

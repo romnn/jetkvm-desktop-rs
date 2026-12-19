@@ -46,9 +46,10 @@ use windows::Win32::System::Com::{
 };
 use windows::core::{GUID, Interface};
 
+use crate::decode::annex_b::FirstSlice;
 use crate::decode::stream::Feed;
 use crate::frame::{
-    AccessUnit, Codec, ColorMatrix, ColorSpace, DecodedFrame, FrameSize, Nv12, Plane,
+    AccessUnit, Codec, ColorMatrix, ColorSpace, DecodedFrame, FrameSize, HostPlanes, Plane,
 };
 
 pub(crate) use crate::decode::host_only::GpuPicture;
@@ -165,7 +166,19 @@ impl Decoder {
         decoded
     }
 
-    fn decode_unit(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
+    pub(crate) fn skip(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
+        // The pictures after a loss before this unit, or after its skipped picture, may
+        // depend on what is missing, so decoding resumes at the next random-access picture;
+        // the loss counts even when the unit cannot be read.
+        self.recovering |= unit.after_loss;
+        let picture = self.take_in(unit)?.is_some();
+        self.recovering |= picture;
+        Ok(())
+    }
+
+    /// Takes in the parameter sets of `unit` and returns the first slice of its picture, if
+    /// it has one.
+    fn take_in(&mut self, unit: AccessUnit<'_>) -> Result<Option<FirstSlice>, DecodeError> {
         // Shut a session for another codec down first, so two never hold the hardware at once.
         if self
             .feed
@@ -176,14 +189,20 @@ impl Decoder {
             self.session = None;
             self.recovering = true;
         }
-        let feed = self.feed.get_or_insert_with(|| Feed::new(unit.codec));
-        let Some(slice) = feed.take_in(unit.data)? else {
+        self.feed
+            .get_or_insert_with(|| Feed::new(unit.codec))
+            .take_in(unit.data)
+    }
+
+    fn decode_unit(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
+        let Some(slice) = self.take_in(unit)? else {
             return Ok(());
         };
+        let feed = self.feed.get_or_insert_with(|| Feed::new(unit.codec));
 
         // The decoder is sent only pictures, and while recovering only those decoding can
         // start at, the only pictures a session opens at.
-        if self.recovering && !slice.random_access {
+        if self.recovering && !slice.random_access() {
             return Ok(());
         }
         let session = if let Some(session) = &mut self.session {
@@ -200,7 +219,7 @@ impl Decoder {
             },
             &self.pictures,
         )?;
-        self.recovering &= !slice.random_access;
+        self.recovering &= !slice.random_access();
         Ok(())
     }
 
@@ -425,7 +444,7 @@ impl Session {
         });
         // SAFETY: the staging texture was mapped above.
         unsafe { self.direct3d.context.Unmap(&staging, 0) };
-        let HostPlanes { luma, chroma } = planes.ok_or(layout_error)?;
+        let CopiedPlanes { luma, chroma } = planes.ok_or(layout_error)?;
         Ok(HostPicture {
             luma,
             chroma,
@@ -868,7 +887,7 @@ impl Visible {
 
     /// Copies the visible luma and chroma rows out of a mapped NV12 texture whose luma is
     /// `texture_height` rows tall, or returns `None` when a row lies outside it.
-    fn copy_planes(self, mapped: &MappedTexture, texture_height: u32) -> Option<HostPlanes> {
+    fn copy_planes(self, mapped: &MappedTexture, texture_height: u32) -> Option<CopiedPlanes> {
         let luma = copy_rows(
             mapped,
             RowRange {
@@ -889,7 +908,7 @@ impl Visible {
                 length: self.width.div_ceil(2) as usize * 2,
             },
         )?;
-        Some(HostPlanes { luma, chroma })
+        Some(CopiedPlanes { luma, chroma })
     }
 }
 
@@ -951,7 +970,7 @@ impl MappedTexture {
 }
 
 /// The visible NV12 planes of a picture, each row exactly as long as its visible part.
-struct HostPlanes {
+struct CopiedPlanes {
     luma: Vec<u8>,
     chroma: Vec<u8>,
 }
@@ -1013,19 +1032,19 @@ impl HostPicture {
         self.color_space
     }
 
-    pub(crate) fn nv12(&self) -> Nv12<'_> {
+    pub(crate) fn planes(&self) -> HostPlanes<'_> {
         let FrameSize { width, height } = self.size;
-        Nv12 {
-            luma: Plane {
+        HostPlanes::Nv12([
+            Plane {
                 bytes: &self.luma,
                 bytes_per_row: width,
                 rows: height,
             },
-            chroma: Plane {
+            Plane {
                 bytes: &self.chroma,
                 bytes_per_row: width.div_ceil(2) * 2,
                 rows: height.div_ceil(2),
             },
-        }
+        ])
     }
 }

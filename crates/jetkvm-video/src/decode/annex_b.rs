@@ -35,9 +35,30 @@ pub(super) enum ParameterSet {
 pub(super) struct FirstSlice {
     /// The ID of the picture parameter set the picture uses.
     pub(super) picture_parameter_set: u32,
-    /// Whether decoding can start at this picture: an H.264 IDR picture, or an H.265 IDR,
-    /// CRA or BLA picture.
-    pub(super) random_access: bool,
+    /// What the picture depends on.
+    pub(super) kind: PictureKind,
+}
+
+/// What a picture depends on, relative to the random-access picture before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PictureKind {
+    /// Decoding can start here: an H.264 IDR picture, or an H.265 IDR, CRA or BLA picture.
+    RandomAccess,
+    /// An H.265 RASL picture, which leads its random-access picture in output order and may
+    /// refer to pictures from before it, so a decoder that started at that picture skips it.
+    SkippedLeading,
+    /// An H.265 RADL picture, which leads its random-access picture in output order and
+    /// refers only to it and its other such pictures.
+    DecodableLeading,
+    /// Any other picture.
+    Trailing,
+}
+
+impl FirstSlice {
+    /// Whether decoding can start at this picture.
+    pub(super) fn random_access(self) -> bool {
+        self.kind == PictureKind::RandomAccess
+    }
 }
 
 /// Returns the NAL units in `data`, without start codes, skipping bytes before the first
@@ -112,7 +133,11 @@ pub(super) fn parse(codec: Codec, unit: &[u8]) -> Option<Nal> {
                     reader.unsigned_exp_golomb()?;
                     Some(Nal::FirstSlice(FirstSlice {
                         picture_parameter_set: reader.unsigned_exp_golomb()?,
-                        random_access: kind == 5,
+                        kind: if kind == 5 {
+                            PictureKind::RandomAccess
+                        } else {
+                            PictureKind::Trailing
+                        },
                     }))
                 }
                 _ => Some(Nal::Other),
@@ -152,7 +177,12 @@ pub(super) fn parse(codec: Codec, unit: &[u8]) -> Option<Nal> {
                     }
                     Some(Nal::FirstSlice(FirstSlice {
                         picture_parameter_set: reader.unsigned_exp_golomb()?,
-                        random_access: (16..=21).contains(&kind),
+                        kind: match kind {
+                            16..=21 => PictureKind::RandomAccess,
+                            6 | 7 => PictureKind::DecodableLeading,
+                            8 | 9 => PictureKind::SkippedLeading,
+                            _ => PictureKind::Trailing,
+                        },
                     }))
                 }
                 _ => Some(Nal::Other),
@@ -300,7 +330,7 @@ mod tests {
                 }))),
                 some(eq(&Nal::FirstSlice(FirstSlice {
                     picture_parameter_set: 0,
-                    random_access: true,
+                    kind: PictureKind::RandomAccess,
                 }))),
             ]
         );
@@ -386,7 +416,7 @@ mod tests {
             parsed(Codec::H264, &first),
             elements_are![some(eq(&Nal::FirstSlice(FirstSlice {
                 picture_parameter_set: 1,
-                random_access: false,
+                kind: PictureKind::Trailing,
             })))]
         );
         assert_that!(
@@ -463,14 +493,14 @@ mod tests {
             parsed(Codec::H265, &idr),
             elements_are![some(eq(&Nal::FirstSlice(FirstSlice {
                 picture_parameter_set: 2,
-                random_access: true,
+                kind: PictureKind::RandomAccess,
             })))]
         );
         assert_that!(
             parsed(Codec::H265, &trailing),
             elements_are![some(eq(&Nal::FirstSlice(FirstSlice {
                 picture_parameter_set: 2,
-                random_access: false,
+                kind: PictureKind::Trailing,
             })))]
         );
         assert_that!(

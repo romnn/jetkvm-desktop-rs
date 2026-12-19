@@ -1,6 +1,6 @@
 [package]
 name = "jetkvm-video"
-description = "Hardware-decodes JetKVM video and draws it with wgpu"
+description = "Decodes JetKVM video, in hardware where it can, and draws it with wgpu"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -17,7 +17,8 @@ wgpu = "30"
 
 [features]
 default = ["vulkan", "nvdec", "vaapi"]
-# Linux decode backends, tried in this order; a Linux build needs at least one.
+# Linux hardware decode backends, tried in this order before FFmpeg's software decoders,
+# which every build has.
 # Vulkan video, with each picture copied on the GPU into images the renderer samples.
 vulkan = ["dep:ash", "dep:parking_lot"]
 # NVDEC through CUDA, with each picture read back to host memory.
@@ -32,10 +33,7 @@ static-ffmpeg = ["ffmpeg-sys-next/static"]
 # Only the release build provides the static FFmpeg this feature links.
 exclude_features = ["static-ffmpeg"]
 
-# The backends exist only on Linux, where a build without any of them is refused.
-[package.metadata.cargo-fc.target.'cfg(target_os = "linux")']
-required_feature_groups = [["vulkan", "nvdec", "vaapi"]]
-
+# The hardware backends exist only on Linux.
 [package.metadata.cargo-fc.target.'cfg(not(target_os = "linux"))']
 exclude_features = { add = ["vulkan", "nvdec", "vaapi"] }
 
@@ -77,6 +75,7 @@ objc2-video-toolbox = { version = "0.3.2", default-features = false, features = 
   "VTDecompressionProperties",
   "VTDecompressionSession",
   "VTErrors",
+  "VTSession",
   "objc2-core-media",
   "objc2-core-video",
 ] }
@@ -94,3 +93,5 @@ windows = { version = "0.62.2", features = [
 
 [dev-dependencies]
 googletest = "0.14.4"
+tokio = { version = "1.54.1", features = ["rt"] }
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

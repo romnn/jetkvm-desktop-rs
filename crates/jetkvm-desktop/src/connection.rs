@@ -16,14 +16,7 @@ use tokio::sync::{oneshot, watch};
 use winit::event_loop::EventLoopProxy;
 
 use crate::UserEvent;
-use crate::pipeline::{DecoderOutput, Fate, ReadyFrame, spawn_decoder};
-
-/// Encoded frames the decoder may fall behind by before the session drops frames.
-///
-/// Half a second of video absorbs the bursts the network releases after a retransmission;
-/// a decoder that falls further behind than that cannot catch up, and starts again at a
-/// keyframe.
-const VIDEO_QUEUE: usize = 30;
+use crate::pipeline::{DecoderOutput, Fate, ReadyFrame, VIDEO_QUEUE, spawn_decoder};
 
 const FIRST_RETRY: Duration = Duration::from_millis(500);
 const LAST_RETRY: Duration = Duration::from_secs(10);

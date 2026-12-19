@@ -34,8 +34,9 @@ use parking_lot::Mutex;
 use self::copy::Copier;
 use self::planes::PlaneSet;
 use self::queues::QueuePlan;
-use super::ffmpeg::{BufferRef, Frame};
-use super::{Backend, DecodeError, FramesSetup};
+use super::ffmpeg::Frame;
+use super::{Backend, DecodeError, Hardware};
+use crate::decode::Acceleration;
 use crate::frame::{Codec, ColorSpace, FrameSize, Picture, PlaneTextures};
 
 pub use self::device::request_device;
@@ -47,9 +48,23 @@ pub use self::device::request_device;
 #[derive(Clone, Default)]
 pub struct VideoContext {
     shared: Option<Arc<SharedVulkan>>,
+    acceleration: Acceleration,
 }
 
 impl VideoContext {
+    /// Returns the context of a decoder that decodes only in software, beside no GPU.
+    #[must_use]
+    pub fn software() -> Self {
+        Self {
+            shared: None,
+            acceleration: Acceleration::Off,
+        }
+    }
+
+    pub(crate) fn acceleration(&self) -> Acceleration {
+        self.acceleration
+    }
+
     /// Runs `operation` while the decoder cannot submit GPU work.
     ///
     /// `wgpu` waits for the whole device to go idle when it configures or drops a surface,
@@ -69,6 +84,7 @@ impl std::fmt::Debug for VideoContext {
         formatter
             .debug_struct("VideoContext")
             .field("vulkan_video", &self.shared.is_some())
+            .field("acceleration", &self.acceleration)
             .finish()
     }
 }
@@ -118,20 +134,16 @@ impl Backend for VulkanBackend {
         "vulkan"
     }
 
-    fn device_type(&self) -> ffi::AVHWDeviceType {
-        ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN
-    }
-
     fn decodes(&self, codec: Codec) -> bool {
         self.shared.queues.decodes(codec)
     }
 
-    fn device(&self) -> Result<BufferRef, DecodeError> {
-        hwcontext::create(&self.shared)
-    }
-
-    fn frames_setup(&self) -> Option<FramesSetup> {
-        Some(hwcontext::init_frames)
+    fn hardware(&self) -> Result<Option<Hardware>, DecodeError> {
+        Ok(Some(Hardware {
+            device_type: ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN,
+            device: hwcontext::create(&self.shared)?,
+            frames: Some(hwcontext::init_frames),
+        }))
     }
 
     fn picture(&mut self, frame: Frame) -> Result<Picture, DecodeError> {
@@ -188,7 +200,7 @@ fn picture_size(frame: &Frame) -> Result<FrameSize, DecodeError> {
         return Err(DecodeError::PixelFormat(raw.format));
     }
     let (Ok(width), Ok(height)) = (u32::try_from(raw.width), u32::try_from(raw.height)) else {
-        return Err(DecodeError::PixelFormat(raw.format));
+        return Err(DecodeError::PictureLayout);
     };
     // SAFETY: the frame's reference keeps its frames context alive, and nothing writes the
     // fields read here once the context is initialized.
@@ -196,11 +208,11 @@ fn picture_size(frame: &Frame) -> Result<FrameSize, DecodeError> {
     let (Ok(pool_width), Ok(pool_height)) =
         (u32::try_from(frames.width), u32::try_from(frames.height))
     else {
-        return Err(DecodeError::PixelFormat(raw.format));
+        return Err(DecodeError::PictureLayout);
     };
     let fits = width > 0 && height > 0 && width <= pool_width && height <= pool_height;
     if !fits {
-        return Err(DecodeError::PixelFormat(raw.format));
+        return Err(DecodeError::PictureLayout);
     }
     if raw.data.first().is_none_or(|data| data.is_null()) {
         return Err(DecodeError::Gpu {

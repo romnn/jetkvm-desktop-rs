@@ -1,4 +1,5 @@
-//! Hardware decoding, one implementation per platform.
+//! Video decoding, one implementation per platform: in hardware where it can, in software
+//! otherwise.
 //!
 //! See [ADR 3](../../../../adr/0003-hardware-decoding-per-platform.md).
 
@@ -45,11 +46,25 @@ mod host_only;
 mod annex_b;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod store;
+// The decoders that try several backends in turn.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod fallback;
 // The decoders that are sent whole Annex B pictures, with the parameter sets they lack.
 #[cfg(any(target_os = "linux", windows))]
 mod stream;
 
 pub use platform::{DecodeError, VideoContext, request_device};
+
+/// Whether decoding may use the GPU's video decoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Acceleration {
+    /// In hardware where the platform can, and in software otherwise.
+    #[default]
+    Hardware,
+    /// Only in software, which also leaves the GPU's video decoder unopened: the way around
+    /// a broken hardware decoder or driver.
+    Off,
+}
 
 /// A `wgpu` device, queue, and platform video context created together so the decoder and
 /// renderer can share the GPU without copying frames through host memory.
@@ -74,7 +89,7 @@ async fn plain_device(
         .await
 }
 
-/// A hardware video decoder.
+/// A video decoder.
 ///
 /// It decodes every access unit in order, because later units reference earlier ones, but
 /// hands out only the newest picture, and only when asked: transferring a picture out of
@@ -92,7 +107,7 @@ impl Decoder {
     /// Creates a decoder bound to `context` so decoded pictures stay in GPU memory when the
     /// platform supports it; hardware is opened on the first random-access picture.
     ///
-    /// `pictures` gains one, with relaxed ordering, for each picture the hardware completes,
+    /// `pictures` gains one, with relaxed ordering, for each picture the decoder completes,
     /// those that a newer one replaces before [`Decoder::take_picture`] included.
     #[must_use]
     pub fn with_context(context: &VideoContext, pictures: Arc<AtomicU64>) -> Self {
@@ -108,10 +123,24 @@ impl Decoder {
     ///
     /// # Errors
     ///
-    /// Returns [`DecodeError`] when the unit could not be decoded; the decoder then waits
-    /// for a random-access picture, or reports a stream no enabled hardware decodes.
+    /// Returns [`DecodeError`] when the unit could not be decoded, including when it gave
+    /// no picture; the decoder then waits for a random-access picture, or reports, once, a
+    /// stream no backend decodes.
     pub fn decode(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
         self.inner.decode(unit)
+    }
+
+    /// Takes in the parameter sets of an access unit whose picture is not decoded, such as
+    /// one that waited too long.
+    ///
+    /// A picture it holds counts as lost, as does a loss it follows, so the decoder then
+    /// waits for a random-access picture; a picture already decoded stays to be taken.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError`] when the unit's parameter sets are malformed.
+    pub fn skip(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
+        self.inner.skip(unit)
     }
 
     /// Returns whether the decoder waits for a random-access picture that a keyframe
@@ -121,7 +150,7 @@ impl Decoder {
         self.inner.needs_keyframe()
     }
 
-    /// Names the hardware backend decoding the stream, or returns `None` while none is
+    /// Names the backend decoding the stream, or returns `None` while none is
     /// open, such as before the first random-access picture.
     #[must_use]
     pub fn backend(&self) -> Option<&'static str> {
