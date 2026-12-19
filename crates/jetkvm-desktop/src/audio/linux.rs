@@ -3,9 +3,12 @@
 //!
 //! The client speaks the protocol itself, so it links no audio library, and plays through
 //! the sound server instead of taking the hardware from it.
-//! The default sink qualifies only as an ALSA card on PCI or the platform bus, with no USB
+//! The default sink qualifies only as an ALSA card of this computer on PCI, with no USB
 //! device above it in sysfs, and the stream is pinned to that sink and checked after it
 //! opens.
+//! The sound server may run on another computer, behind a forwarded socket, so its card
+//! numbers count only when the card's long name, which the kernel writes with the card's
+//! bus address, matches this computer's card of that number.
 
 use std::ffi::CStr;
 use std::net::Shutdown;
@@ -80,16 +83,22 @@ impl System {
             .unwrap_or(&sink.name)
             .to_string_lossy()
             .into_owned();
-        let card = sink
-            .props
-            .get_bytes(c"alsa.card")
-            .and_then(|value| CStr::from_bytes_until_nul(value).ok())
-            .and_then(|value| value.to_str().ok());
+        let property = |key: &CStr| {
+            sink.props
+                .get_bytes(key)
+                .and_then(|value| CStr::from_bytes_until_nul(value).ok())
+                .and_then(|value| value.to_str().ok())
+        };
+        let card = property(c"alsa.card")
+            .zip(property(c"alsa.long_card_name"))
+            .map(|(number, long_name)| SinkCard { number, long_name });
+        // Without the card list, no card counts as this computer's.
+        let cards = std::fs::read_to_string("/proc/asound/cards").unwrap_or_default();
         Ok(Some(Endpoint {
             key: sink.index,
             name,
             rate: sink.sample_spec.sample_rate,
-            hardware: classify(card, Path::new("/sys")),
+            hardware: classify(card, Path::new("/sys"), &cards),
         }))
     }
 
@@ -184,15 +193,33 @@ fn wait<T>(request: impl Future<Output = Result<T, pulseaudio::ClientError>>) ->
         .wrap_err("the sound server refused the request")
 }
 
-/// Decides whether a sink on the ALSA card `card`, looked up under `sysfs`, is sound
-/// hardware of this computer off USB: a card on PCI or the platform bus with no USB device
-/// above it.
-fn classify(card: Option<&str>, sysfs: &Path) -> Hardware {
-    let Some(card) = card else {
+/// The ALSA card a sink plays on, as the sound server describes it.
+#[derive(Debug, Clone, Copy)]
+struct SinkCard<'a> {
+    number: &'a str,
+    /// The kernel's long name of the card, such as `HDA Intel PCH at 0xf7f10000 irq 32`.
+    long_name: &'a str,
+}
+
+/// Decides whether a sink on `card` is sound hardware of this computer off USB: a card that
+/// `cards`, this computer's `/proc/asound/cards`, lists under the same number and long name,
+/// and whose device under `sysfs` is on PCI with no USB device above it.
+fn classify(card: Option<SinkCard<'_>>, sysfs: &Path, cards: &str) -> Hardware {
+    let Some(SinkCard {
+        number: card,
+        long_name,
+    }) = card
+    else {
         return Hardware::Other(
             "it is no sound card, such as a virtual, network or Bluetooth output".into(),
         );
     };
+    if local_long_name(cards, card) != Some(long_name) {
+        return Hardware::Other(format!(
+            "its sound card {card} is not this computer's, so the sound server may run on \
+             another computer"
+        ));
+    }
     let device = sysfs.join("class/sound").join(format!("card{card}/device"));
     let Ok(device) = std::fs::canonicalize(&device) else {
         return Hardware::Other(format!("its sound card {card} is not in sysfs"));
@@ -211,13 +238,26 @@ fn classify(card: Option<&str>, sysfs: &Path) -> Hardware {
     {
         return Hardware::Other("it is on USB".into());
     }
+    // Platform devices include virtual cards, such as a loopback card.
     match subsystem(&device).as_deref() {
-        Some("pci" | "platform") => Hardware::LocalNotUsb,
+        Some("pci") => Hardware::LocalNotUsb,
         other => Hardware::Other(format!(
             "its sound card is on the {} bus",
             other.unwrap_or("unknown")
         )),
     }
+}
+
+/// Returns the long name `cards`, the text of `/proc/asound/cards`, gives card `card`: the
+/// line after the one that starts with its number.
+fn local_long_name<'a>(cards: &'a str, card: &str) -> Option<&'a str> {
+    let mut lines = cards.lines();
+    lines.find(|line| {
+        line.trim_start()
+            .split_once(' ')
+            .is_some_and(|(number, _)| number == card)
+    })?;
+    lines.next().map(str::trim)
 }
 
 #[cfg(test)]
@@ -228,6 +268,29 @@ mod tests {
     use std::io::BufReader;
     use std::os::unix::net::UnixListener;
     use std::sync::mpsc;
+
+    /// This computer's cards, as `/proc/asound/cards` lists those of [`sysfs`].
+    const CARDS: &str = indoc::indoc! {"
+         0 [PCH            ]: HDA-Intel - HDA Intel PCH
+                              HDA Intel PCH at 0xf7f10000 irq 32
+         1 [Loopback       ]: Loopback - Loopback
+                              Loopback 1
+         2 [Device         ]: USB-Audio - USB Emulation Device
+                              JetKVM USB Emulation Device at usb-0000:00:14.0-4, high speed
+         3 [Acme           ]: Acme - Acme
+                              Acme 1
+        10 [NVidia         ]: HDA-Intel - HDA NVidia
+                              HDA NVidia at 0x98080000 irq 185
+    "};
+
+    /// The sink `card` as this computer's sound server describes it.
+    fn local(card: &str) -> SinkCard<'_> {
+        let long_name = local_long_name(CARDS, card).unwrap_or("missing");
+        SinkCard {
+            number: card,
+            long_name,
+        }
+    }
 
     /// Lays out a sysfs tree with a PCI card 0, a platform card 1, a card 2 on a USB
     /// interface, and a card 3 on a bus of its own.
@@ -269,31 +332,71 @@ mod tests {
         Ok(root)
     }
 
-    /// Cards on PCI and the platform bus qualify; one on USB, on another bus, missing from
-    /// sysfs, or no card at all does not.
+    /// Only a card on PCI qualifies; one on the platform bus, such as a loopback card, on
+    /// USB, on another bus, missing from sysfs, or no card at all does not.
     #[test]
-    fn only_cards_on_pci_or_the_platform_bus_qualify() -> eyre::Result<()> {
+    fn only_cards_on_pci_qualify() -> eyre::Result<()> {
         let root = sysfs()?;
         let sysfs = root.path();
-        assert_that!(classify(Some("0"), sysfs), eq(&Hardware::LocalNotUsb));
-        assert_that!(classify(Some("1"), sysfs), eq(&Hardware::LocalNotUsb));
         assert_that!(
-            classify(Some("2"), sysfs),
+            classify(Some(local("0")), sysfs, CARDS),
+            eq(&Hardware::LocalNotUsb)
+        );
+        assert_that!(
+            classify(Some(local("1")), sysfs, CARDS),
+            matches_pattern!(Hardware::Other(contains_substring("platform")))
+        );
+        assert_that!(
+            classify(Some(local("2")), sysfs, CARDS),
             eq(&Hardware::Other("it is on USB".into()))
         );
         assert_that!(
-            classify(Some("3"), sysfs),
+            classify(Some(local("3")), sysfs, CARDS),
             matches_pattern!(Hardware::Other(contains_substring("acme")))
         );
         assert_that!(
-            classify(Some("9"), sysfs),
+            classify(Some(local("10")), sysfs, CARDS),
             matches_pattern!(Hardware::Other(contains_substring("not in sysfs")))
         );
         assert_that!(
-            classify(None, sysfs),
+            classify(None, sysfs, CARDS),
             matches_pattern!(Hardware::Other(contains_substring("no sound card")))
         );
         Ok(())
+    }
+
+    /// A sound server on another computer, whose card 0 is a JetKVM, cannot pass for this
+    /// computer's PCI card 0; nor can any card without the list of this computer's cards.
+    #[test]
+    fn another_computers_card_does_not_count() -> eyre::Result<()> {
+        let root = sysfs()?;
+        let remote = Some(SinkCard {
+            number: "0",
+            long_name: "JetKVM USB Emulation Device at usb-xhci-hcd.0.auto-1, high speed",
+        });
+        assert_that!(
+            classify(remote, root.path(), CARDS),
+            matches_pattern!(Hardware::Other(contains_substring("another computer")))
+        );
+        assert_that!(
+            classify(Some(local("0")), root.path(), ""),
+            matches_pattern!(Hardware::Other(contains_substring("another computer")))
+        );
+        Ok(())
+    }
+
+    /// Long names are found by the card's number, which may take two digits.
+    #[test]
+    fn long_names_are_found_by_number() {
+        assert_that!(
+            local_long_name(CARDS, "0"),
+            some(eq("HDA Intel PCH at 0xf7f10000 irq 32"))
+        );
+        assert_that!(
+            local_long_name(CARDS, "10"),
+            some(eq("HDA NVidia at 0x98080000 irq 185"))
+        );
+        assert_that!(local_long_name(CARDS, "4"), none());
     }
 
     /// Accepts `connections` at `path` and completes each handshake, then keeps them open

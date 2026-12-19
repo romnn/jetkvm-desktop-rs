@@ -135,14 +135,20 @@ It plays on this computer's default output, at a moderate volume, with a <kbd>Mu
 the panel.
 
 The audio never loops back through a JetKVM, as it would when the window runs on the target itself.
-Either of two rules keeps it silent, with the reason in the panel:
+Two rules keep it silent, with the reason in the panel:
 
-- **It plays only on this computer's own sound hardware off USB**: built-in speakers, a PCI sound
-  card, or HDMI and DisplayPort outputs.
-  USB and Bluetooth headsets and interfaces, and virtual or network outputs, get no audio, since a
-  JetKVM's sound card is one of them.
-- **It stays off for the session while the JetKVM may be attached to this computer by USB**, or
-  while that cannot be told, and turns off when one is plugged in.
+- **It plays only on this computer's own PCI or HD Audio hardware**: built-in speakers, a PCI
+  sound card, or the graphics card's HDMI and DisplayPort outputs.
+  This is the guarantee, since a JetKVM's sound card is on USB.
+  The output is pinned, so a new default, a plugged-in device or the sound server's fallback
+  cannot move it.
+  A program or a user that deliberately reroutes the stream inside the sound server, such as with
+  `pw-link`, is outside it, as with any player.
+- **As a backstop, it stays off for the session while the JetKVM may be attached to this computer
+  by USB**, or while that cannot be told, and turns off when one is plugged in.
+  It can miss a device the system fails to list.
+
+USB, Bluetooth and Intel Smart Sound outputs, and on Linux platform audio, get no audio.
 
 Limits:
 

@@ -1,8 +1,8 @@
 //! The playback buffer: one adaptive reserve of decoded audio between the network and the
 //! output.
 //!
-//! The player decodes each packet at once and writes it, resampled to the output's rate,
-//! into a ring that the output's callback reads.
+//! The player decodes each packet at once and writes it, resampled to the output's rate by
+//! a short sinc filter, into a ring that the output's callback reads.
 //! What the ring holds when a packet arrives is the reserve that covers network jitter, and
 //! also the latency the buffer adds, so the player keeps it near a target:
 //!
@@ -153,6 +153,9 @@ impl Feed {
     /// Fills `output`, interleaved with `channels` channels, with the next frames, each
     /// mono sample copied to every channel through `convert`; silence where the ring runs
     /// out.
+    ///
+    /// Every sample of `output` is written, a partial frame at its end included, and none
+    /// is read.
     pub fn fill<T: Copy>(&mut self, output: &mut [T], channels: usize, convert: impl Fn(f32) -> T) {
         let channels = channels.max(1);
         let frames = output.len() / channels;
@@ -191,13 +194,15 @@ impl Feed {
             .into_iter()
             .flatten();
         let mut starved = 0_u64;
-        for frame in output.chunks_exact_mut(channels) {
+        let mut frames = output.chunks_exact_mut(channels);
+        for frame in &mut frames {
             let sample = samples.next().unwrap_or_else(|| {
                 starved += 1;
                 0.0
             });
             frame.fill(convert(sample * gain));
         }
+        frames.into_remainder().fill(convert(0.0));
         self.taken += (skip + available) as u64;
         self.shared.taken.store(self.taken, Ordering::Relaxed);
         if starved > 0 {
@@ -248,7 +253,8 @@ pub struct Playout {
     /// Frames written to the ring since the stream's start.
     written: u64,
     decoder: Option<Decoder>,
-    resampler: Resampler,
+    /// The resampler for the codec's rate, missing when it could not be built.
+    resampler: Option<Resampler>,
     /// Where the next packet is due on the input timeline, while a stream plays.
     next: Option<u64>,
     /// The reserve aimed at, in output frames, within the bounds.
@@ -280,7 +286,7 @@ impl Playout {
             rate,
             written: 0,
             decoder: None,
-            resampler: Resampler::new(rate, rate),
+            resampler: None,
             next: None,
             target: frames(START_TARGET, rate),
             level: 0.0,
@@ -345,11 +351,14 @@ impl Playout {
         self.starved_seen = starved_total;
 
         let codec = packet.codec;
+        let input_rate = codec.sample_rate();
         if self.decoder.as_ref().map(Decoder::codec) != Some(codec) {
             self.decoder = Some(Decoder::new(codec));
+            self.resampler = Resampler::new(input_rate, self.rate)
+                .inspect_err(|err| tracing::error!(%err, "the audio resampler failed to start"))
+                .ok();
             self.next = None;
         }
-        let input_rate = codec.sample_rate();
         let length = codec.samples(packet.data.len()) as u64;
         // A late packet never reaches the decoder, whose state follows the stream.
         let Some(placement) = place(self.next, packet, input_rate) else {
@@ -364,7 +373,9 @@ impl Playout {
         match placement {
             Placement::Start => {
                 self.counts.starts += 1;
-                self.resampler = Resampler::new(input_rate, self.rate);
+                if let Some(resampler) = &mut self.resampler {
+                    resampler.reset();
+                }
                 self.replaced = 0;
                 self.prime(waited);
             }
@@ -387,16 +398,19 @@ impl Playout {
                 self.write_silence(silence);
             }
         }
-        self.regulate(input_rate, waited, now);
+        self.regulate(waited, now);
         let Self {
-            resampler,
+            resampler: Some(resampler),
             decoded,
             ring,
             counts,
             replaced,
             written,
             ..
-        } = self;
+        } = self
+        else {
+            return;
+        };
         resampler.process(decoded, |sample| {
             if *replaced > 0 {
                 *replaced -= 1;
@@ -430,7 +444,7 @@ impl Playout {
 
     /// Measures the reserve as a packet that `waited` frames since it arrived is about to be
     /// written, and trims the target, the resampling ratio and the reserve after it.
-    fn regulate(&mut self, input_rate: u32, waited: u64, now: Instant) {
+    fn regulate(&mut self, waited: u64, now: Instant) {
         if now.duration_since(self.stable_since) >= STABLE {
             self.target = self
                 .target
@@ -456,8 +470,9 @@ impl Playout {
         }
         let distance = (self.level - target) / f64::from(self.rate);
         let adjustment = (distance * ADJUSTMENT_PER_SECOND).clamp(-MAX_ADJUSTMENT, MAX_ADJUSTMENT);
-        self.resampler
-            .set_step(f64::from(input_rate) / f64::from(self.rate) * (1.0 + adjustment));
+        if let Some(resampler) = &mut self.resampler {
+            resampler.set_adjustment(adjustment);
+        }
     }
 
     /// Returns the frames written that the callback will still play.
@@ -779,6 +794,20 @@ mod tests {
         assert_that!(playout.shared().starved.load(Ordering::Relaxed), eq(1));
         assert_that!(playout.shared().played(), eq(4));
         assert_that!(playout.counts().skipped, eq(1));
+    }
+
+    /// The callback writes every sample it is handed, a partial frame at the end included,
+    /// so an output whose storage starts uninitialized is filled in full.
+    #[test]
+    fn the_callback_writes_every_sample() {
+        let (mut playout, mut feed) = Playout::new(OUTPUT_RATE, false, Instant::now());
+        write(&mut playout, 1, 1.0);
+        let mut output = [None; 5];
+        feed.fill(&mut output, 2, Some);
+        assert_that!(
+            output,
+            eq([Some(GAIN), Some(GAIN), Some(0.0), Some(0.0), Some(0.0)])
+        );
     }
 
     /// A skip the player asked for against what it last saw drops only the audio still

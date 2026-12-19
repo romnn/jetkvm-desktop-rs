@@ -1,8 +1,9 @@
 //! Audio output on Windows, through WASAPI.
 //!
-//! The default endpoint qualifies only when the device it belongs to is a High Definition
-//! Audio or Intel Smart Sound function, which sits on the computer's own audio controller:
-//! its instance ID starts with `HDAUDIO\` or `INTELAUDIO\`.
+//! The default endpoint qualifies only when the device it belongs to is a codec on the
+//! computer's High Definition Audio link, onboard or the GPU's HDMI and DisplayPort: its
+//! instance ID starts with `HDAUDIO\`.
+//! Intel Smart Sound devices, `INTELAUDIO\`, do not, as they include USB audio.
 //! The stream is opened on that endpoint itself, so a later change of the default cannot
 //! move it.
 
@@ -21,7 +22,7 @@ use super::playout::Feed;
 use super::safety::{Endpoint, Hardware, SafeEndpoint};
 
 /// The instance ID prefixes of devices on the computer's own audio controller.
-const LOCAL_NOT_USB: [&str; 2] = [r"HDAUDIO\", r"INTELAUDIO\"];
+const LOCAL_NOT_USB: &str = r"HDAUDIO\";
 
 /// The period the output is asked for, 10 ms, within what it supports.
 const PERIOD: Duration = Duration::from_millis(10);
@@ -134,7 +135,7 @@ fn build<T: SizedSample + FromSample<f32>>(
 /// this computer off USB.
 fn classify(parent: &str) -> Hardware {
     let upper = parent.to_ascii_uppercase();
-    if LOCAL_NOT_USB.iter().any(|prefix| upper.starts_with(prefix)) {
+    if upper.starts_with(LOCAL_NOT_USB) {
         Hardware::LocalNotUsb
     } else {
         Hardware::Other(format!(
@@ -179,19 +180,16 @@ mod tests {
     use super::*;
     use googletest::prelude::*;
 
-    /// Endpoints of High Definition Audio and Intel Smart Sound functions qualify; USB,
-    /// Bluetooth and software ones do not.
+    /// Endpoints of High Definition Audio codecs qualify; Intel Smart Sound, USB, Bluetooth
+    /// and software ones do not.
     #[test]
     fn only_the_audio_controllers_functions_qualify() {
         assert_that!(
             classify(r"HDAUDIO\FUNC_01&VEN_10EC&DEV_0256&SUBSYS_1028097D&REV_1000\4&1f4d&0&0001"),
             eq(&Hardware::LocalNotUsb)
         );
-        assert_that!(
-            classify(r"IntelAudio\FUNC_01&VEN_8086"),
-            eq(&Hardware::LocalNotUsb)
-        );
         for parent in [
+            r"INTELAUDIO\CTLR_DEV_51C8&LINKTYPE_06&DEVTYPE_06&VEN_8086&DEV_AE50\5&2b5a&0&0600",
             r"USB\VID_1D6B&PID_0104&MI_03\7&2a1b&0&0003",
             r"BTHHFENUM\{0000111e-0000-1000-8000-00805f9b34fb}",
             r"ROOT\MEDIA\0000",

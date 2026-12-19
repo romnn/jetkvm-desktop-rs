@@ -28,6 +28,31 @@ const STALLED: Duration = Duration::from_secs(1);
 /// How often the playback buffer's state is logged while it plays.
 const LOG_INTERVAL: Duration = Duration::from_secs(10);
 
+/// The wait before the output is tried again, which doubles with each failure in a row.
+struct Backoff {
+    delay: Duration,
+}
+
+impl Backoff {
+    const fn new() -> Self {
+        Self { delay: FIRST_RETRY }
+    }
+
+    /// Returns when to try again after an attempt that failed just now.
+    ///
+    /// The wait counts from the attempt's end, so an attempt that took long to fail still
+    /// waits the whole delay.
+    fn after_failure(&mut self) -> Instant {
+        let at = Instant::now() + self.delay;
+        self.delay = (self.delay * 2).min(LAST_RETRY);
+        at
+    }
+
+    fn reset(&mut self) {
+        self.delay = FIRST_RETRY;
+    }
+}
+
 /// The output while it plays.
 struct Open {
     #[expect(dead_code, reason = "the output plays until the stream is dropped")]
@@ -70,7 +95,7 @@ struct Player {
     /// The codec the device sends, once a packet arrived.
     codec: Option<AudioCodec>,
     state: State,
-    retry: Duration,
+    retry: Backoff,
     published: Option<AudioStatus>,
 }
 
@@ -92,7 +117,7 @@ pub fn run(
             retry_at: Instant::now(),
             reason: None,
         },
-        retry: FIRST_RETRY,
+        retry: Backoff::new(),
         published: None,
     };
     loop {
@@ -173,7 +198,7 @@ impl Player {
                 match self.open(now) {
                     Ok(open) => {
                         tracing::info!(output = %open.name, "audio output opened");
-                        self.retry = FIRST_RETRY;
+                        self.retry.reset();
                         self.state = State::Open(Box::new(open));
                     }
                     Err(reason) => {
@@ -182,10 +207,9 @@ impl Player {
                             tracing::info!(%reason, "audio stays silent");
                         }
                         self.state = State::Closed {
-                            retry_at: now + self.retry,
+                            retry_at: self.retry.after_failure(),
                             reason: Some(reason),
                         };
-                        self.retry = (self.retry * 2).min(LAST_RETRY);
                     }
                 }
             }
@@ -271,5 +295,27 @@ impl Player {
                 tracing::debug!("audio status after the window closed");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+
+    /// The wait counts from the failure, and doubles up to its longest.
+    #[test]
+    fn retries_wait_from_the_failure_and_back_off() {
+        let mut backoff = Backoff::new();
+        // An attempt that took a while to fail
+        std::thread::sleep(Duration::from_millis(20));
+        let failed = Instant::now();
+        assert_that!(backoff.after_failure(), ge(failed + FIRST_RETRY));
+        for _ in 0..10 {
+            backoff.after_failure();
+        }
+        assert_that!(backoff.delay, eq(LAST_RETRY));
+        backoff.reset();
+        assert_that!(backoff.delay, eq(FIRST_RETRY));
     }
 }

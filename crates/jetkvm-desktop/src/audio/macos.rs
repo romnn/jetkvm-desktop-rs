@@ -7,6 +7,7 @@
 //! It links only functions macOS has had since 10.6.
 
 use std::ffi::c_void;
+use std::mem::MaybeUninit;
 use std::ptr::{self, NonNull, null, null_mut};
 
 use color_eyre::eyre;
@@ -243,13 +244,14 @@ unsafe extern "C-unwind" fn render_callback(
     else {
         return 0;
     };
-    let Some(samples) = NonNull::new(mData.cast::<f32>()) else {
+    let Some(samples) = NonNull::new(mData.cast::<MaybeUninit<f32>>()) else {
         return 0;
     };
     let length = usize::try_from(*mDataByteSize).unwrap_or(0) / size_of::<f32>();
-    // SAFETY: the buffer holds `length` samples of the format set, for this call only.
+    // SAFETY: the buffer has room for `length` samples of the format set, for this call
+    // only; they need not be initialized, as the feed only writes each one.
     let samples = unsafe { std::slice::from_raw_parts_mut(samples.as_ptr(), length) };
-    feed.fill(samples, CHANNELS as usize, |sample| sample);
+    feed.fill(samples, CHANNELS as usize, MaybeUninit::new);
     0
 }
 

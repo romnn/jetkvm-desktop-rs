@@ -51,6 +51,10 @@ older systems lack.
 
 - One player thread per connection attempt decodes each packet and writes it, resampled to the
   output's rate, into one lock-free ring that the output's callback reads.
+- rubato's asynchronous sinc resampler converts the rate, a packet at a time, with a 64-tap filter
+  that delays the audio by 2 ms for G.722 and 4 ms for PCMU.
+  Linear interpolation would leave images of the codec's band above it, 47 dB down; the filter
+  holds them more than 80 dB down.
 - That ring is the only buffer: a 40 ms reserve that grows by 20 ms when the output runs dry in a
   running stream and shrinks by 5 ms after 20 quiet seconds, between 20 ms and 100 ms.
   The resampling ratio follows the reserve by at most ±0.1% to absorb the two sample clocks'
@@ -64,27 +68,42 @@ older systems lack.
 
 ### Where audio may play
 
-Two independent rules, either of which stops playback, live in `audio/safety.rs`:
+Two independent rules, either of which stops playback, live in `audio/safety.rs`.
 
-1. **Audio plays only on sound hardware of this computer that is not on USB**, which can never be
-   a JetKVM's sound card, whatever is attached.
+1. **Audio plays only on this computer's own PCI or High Definition Audio hardware, pinned to
+   it.**
+   This rule carries the guarantee: such hardware is never a JetKVM's USB sound card, whatever
+   is attached.
    The default output qualifies only when the platform positively identifies it:
-   - on Linux, an ALSA card whose sysfs device sits on the PCI or platform bus with no USB device
-     above it;
+   - on Linux, an ALSA card whose sysfs device is on PCI, with no USB device above it.
+     The sound server may run on another computer behind a forwarded socket, so the sink's card
+     counts only when its long name, which the kernel writes with the card's bus address,
+     matches this computer's card of that number.
+     The peer credentials of the socket cannot tell: a socket-activated server's socket
+     belongs to systemd;
    - on macOS, the transport types built-in, PCI, HDMI and DisplayPort;
-   - on Windows, an endpoint whose device's instance ID starts with `HDAUDIO\` or `INTELAUDIO\`.
+   - on Windows, an endpoint whose device's instance ID starts with `HDAUDIO\`: a codec on the HD
+     Audio link, onboard or the GPU's HDMI and DisplayPort.
+     Intel Smart Sound devices, `INTELAUDIO\`, include USB audio and do not qualify.
 
-   Anything else, virtual, network, Bluetooth and USB outputs among it, stays silent, with the
-   reason in the panel and without an override.
+   Anything else stays silent, with the reason in the panel and without an override.
    The stream opens only on an endpoint this check passed, pinned to that device, and is checked
-   to be on it once it plays, so a later change of the default cannot move it.
-2. **No audio for the session while the connected JetKVM may be attached here.**
+   to be on it once it plays.
+   Automatic routing, such as a new default, hotplug or the sound server's fallback, cannot move
+   it.
+   Outside this rule is a program or a user that deliberately relinks the stream inside the
+   sound server, for example with `pw-link`, which could cause feedback with any player.
+2. **No audio for the session while the connected JetKVM may be attached here**, a best-effort
+   backstop.
    Before any output opens, the client compares the attached USB devices with the identity the
    device's `getUsbConfig` reports, read as the kernel's configfs reads it, and with the default
    identity and manufacturer.
    A match, an unreadable identity or an unlistable bus ends audio for the session, without an
-   override.
-   A match among later hotplug events silences the callback at once and closes the output.
+   override, and a match among later hotplug events silences the callback at once and closes
+   the output.
+   The USB library leaves out devices it fails to probe, and on Windows a failed enumeration can
+   look like an empty bus, so this rule can miss an attached JetKVM.
+   When it sees one, it also covers a stream deliberately relinked toward it.
 
 The user's <kbd>Mute</kbd> is a plain mute on top of both.
 
@@ -101,8 +120,8 @@ The user's <kbd>Mute</kbd> is a plain mute on top of both.
 
 ## Consequences
 
-- USB and Bluetooth headsets and interfaces get no audio, in exchange for a guarantee that does not
-  depend on finding the JetKVM.
+- USB, Bluetooth and Intel Smart Sound outputs, and on Linux platform audio, get no audio, in
+  exchange for a guarantee that does not depend on finding the JetKVM.
 - A session with its JetKVM attached to this computer by USB has no audio, even on a safe output.
 - A JetKVM connected to this computer by video alone, without USB, cannot be detected; the first
   rule still keeps audio out of its sound card.

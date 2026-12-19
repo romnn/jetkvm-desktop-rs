@@ -8,12 +8,13 @@
 //! remote output can reach the sound card with nothing attached here.
 //! So:
 //!
-//! - [`select`] plays only on an output the platform positively identified as sound
-//!   hardware of this computer that is not on USB, which can never be a JetKVM's sound card.
-//!   Anything else gets no audio, without an override; USB and Bluetooth headsets and
-//!   interfaces among it.
-//! - [`Identities::check`] gives no audio for the session while the connected JetKVM may be
-//!   attached to this computer, or while that cannot be told.
+//! - [`select`] plays only on an output the platform positively identified as this
+//!   computer's own PCI or High Definition Audio hardware, which can never be a JetKVM's
+//!   sound card; this rule carries the guarantee.
+//!   Anything else gets no audio, without an override; USB, Bluetooth and Intel Smart Sound
+//!   outputs among it.
+//! - [`Identities::check`], a best-effort backstop, gives no audio for the session while the
+//!   connected JetKVM may be attached to this computer, or while that cannot be told.
 //!
 //! A stream opens only on a [`SafeEndpoint`], which only [`select`] makes.
 
@@ -96,8 +97,8 @@ impl Identities {
 /// What the platform found the output to be.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Hardware {
-    /// Sound hardware of this computer that is not on USB: built in, on PCI or the
-    /// platform's own bus, or HDMI and DisplayPort from the GPU.
+    /// This computer's own PCI or High Definition Audio hardware, which is never on USB:
+    /// built in, a PCI card, or HDMI and DisplayPort from the GPU.
     LocalNotUsb,
     /// Anything else, or anything not identified, for this reason.
     Other(String),
