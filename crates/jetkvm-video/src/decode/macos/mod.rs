@@ -115,10 +115,13 @@ pub enum DecodeError {
 
 pub(crate) struct Decoder {
     /// How VideoToolbox is asked to decode, or `None` once every way has failed for the
-    /// stream's codec.
+    /// active sequence.
     engine: Option<Engine>,
-    /// The way tried first for each codec.
+    /// The way tried first for each sequence.
     first_engine: Engine,
+    /// The sequence parameter set of the last picture, whose change gives every way of
+    /// decoding another chance.
+    sequence: Option<Vec<u8>>,
     /// The parameter sets of the stream, for its codec.
     store: Option<Store>,
     /// The session decoding the stream, or `None` until a random-access picture starts
@@ -128,6 +131,13 @@ pub(crate) struct Decoder {
     newest: Option<Picture>,
     /// Gains one for each picture VideoToolbox completes.
     pictures: Arc<AtomicU64>,
+}
+
+/// The picture of an access unit, once its parameter sets went into the store.
+struct Taken<'a> {
+    slice: FirstSlice,
+    /// The NAL units to decode the picture from.
+    sample: Vec<&'a [u8]>,
 }
 
 /// How VideoToolbox is asked to decode, in the order the decoder tries them.
@@ -160,6 +170,7 @@ impl Decoder {
         Self {
             engine: Some(first_engine),
             first_engine,
+            sequence: None,
             store: None,
             session: None,
             newest: None,
@@ -199,16 +210,24 @@ impl Decoder {
         decoded
     }
 
-    fn decode_unit(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
+    pub(crate) fn skip(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
+        // The pictures after this one may depend on it, so decoding restarts at the next
+        // random-access picture.
+        self.session = None;
+        self.take_in(unit)?;
+        Ok(())
+    }
+
+    /// Takes in the parameter sets of `unit`, and returns the first slice of its picture
+    /// and the NAL units to decode it from, if it has one.
+    fn take_in<'a>(&mut self, unit: AccessUnit<'a>) -> Result<Option<Taken<'a>>, DecodeError> {
         if self
             .store
             .as_ref()
             .is_some_and(|store| store.codec() != unit.codec)
         {
-            // A new codec gives every way of decoding another chance.
             self.store = None;
             self.session = None;
-            self.engine = Some(self.first_engine);
         }
         let store = self.store.get_or_insert_with(|| Store::new(unit.codec));
 
@@ -225,12 +244,26 @@ impl Decoder {
                 Nal::Other => sample.push(bytes),
             }
         }
-        let Some(slice) = first_slice else {
+        Ok(first_slice.map(|slice| Taken { slice, sample }))
+    }
+
+    fn decode_unit(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
+        let Some(Taken { slice, sample }) = self.take_in(unit)? else {
             return Ok(());
         };
+        let store = self.store.get_or_insert_with(|| Store::new(unit.codec));
 
         // The slice selects the active chain of parameter sets.
         let chain = store.chain(slice.picture_parameter_set)?;
+
+        // A new sequence gives every way of decoding another chance, from its first picture
+        // on, so that a decoder whose ways all failed asks for its keyframe at once.
+        if let Some(chain) = chain
+            && self.sequence.as_deref() != Some(chain.sequence())
+        {
+            self.sequence = Some(chain.sequence().to_vec());
+            self.engine = Some(self.first_engine);
+        }
 
         // A running session decodes the picture while its format matches the chain or
         // VideoToolbox accepts the change; only a keyframe may replace it.
@@ -253,8 +286,8 @@ impl Decoder {
             self.session = None;
         }
 
-        let session = if let Some(session) = &mut self.session {
-            session
+        let (session, restarting) = if let Some(session) = &mut self.session {
+            (session, false)
         } else {
             // The only place a session starts: a random-access picture whose parameter
             // sets have all arrived.
@@ -270,22 +303,33 @@ impl Decoder {
                 None => Format::new(&chain)?,
             };
             match Session::open(unit.codec, format, engine) {
-                Ok(session) => self.session.insert(session),
+                Ok(session) => (self.session.insert(session), true),
                 Err(err) => {
                     self.advance(&err);
                     return Err(err);
                 }
             }
         };
-        if let Some(buffer) = session.decode(&sample)? {
-            self.pictures.fetch_add(1, Ordering::Relaxed);
-            self.newest = Some(Picture {
-                buffer,
-                color_space: session.format.color_space,
-                tag: unit.tag,
-            });
+        let color_space = session.format.color_space;
+        match session.decode(&sample) {
+            Ok(Some(buffer)) => {
+                self.pictures.fetch_add(1, Ordering::Relaxed);
+                self.newest = Some(Picture {
+                    buffer,
+                    color_space,
+                    tag: unit.tag,
+                });
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            // The picture a session starts at arrived whole, as the session hands over only
+            // complete units, so failing on it is the session's failure, not the stream's.
+            Err(err) if restarting => {
+                self.advance(&err);
+                Err(err)
+            }
+            Err(err) => Err(err),
         }
-        Ok(())
     }
 
     pub(crate) fn take_picture(&mut self) -> Result<Option<DecodedFrame>, DecodeError> {

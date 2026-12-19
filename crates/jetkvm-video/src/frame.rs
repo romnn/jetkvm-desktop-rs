@@ -131,21 +131,18 @@ impl std::fmt::Debug for DecodedFrame {
     }
 }
 
-/// The planes of a 4:2:0 picture in host memory, as the decoder laid them out.
-pub(crate) enum HostPlanes<'a> {
+/// The planes of a 4:2:0 picture, or what stands for each of them, in the order of its
+/// layout.
+pub(crate) enum Planes<T> {
     /// Luma, one byte per pixel, then blue and red chroma interleaved, two bytes per
     /// two-by-two block of pixels.
-    Nv12([Plane<'a>; 2]),
+    Nv12([T; 2]),
     /// Luma, then blue chroma, then red chroma, each one byte per pixel of its plane.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        expect(
-            dead_code,
-            reason = "only FFmpeg's software decoders on Linux hand out planar pictures"
-        )
-    )]
-    Planar([Plane<'a>; 3]),
+    Planar([T; 3]),
 }
+
+/// The planes of a picture in host memory, as the decoder laid them out.
+pub(crate) type HostPlanes<'a> = Planes<Plane<'a>>;
 
 /// How the planes of a picture are laid out, which picks the textures it is uploaded into
 /// and the shader that reads them.
@@ -157,7 +154,7 @@ pub(crate) enum Layout {
     Planar,
 }
 
-impl HostPlanes<'_> {
+impl<T> Planes<T> {
     pub(crate) fn layout(&self) -> Layout {
         match self {
             Self::Nv12(_) => Layout::Nv12,
@@ -166,10 +163,26 @@ impl HostPlanes<'_> {
     }
 
     /// Returns the planes in the order of the layout.
-    pub(crate) fn planes(&self) -> &[Plane<'_>] {
+    pub(crate) fn as_slice(&self) -> &[T] {
         match self {
             Self::Nv12(planes) => planes,
             Self::Planar(planes) => planes,
+        }
+    }
+
+    /// Returns the planes, borrowed.
+    pub(crate) fn as_ref(&self) -> Planes<&T> {
+        match self {
+            Self::Nv12(planes) => Planes::Nv12(planes.each_ref()),
+            Self::Planar(planes) => Planes::Planar(planes.each_ref()),
+        }
+    }
+
+    /// Returns the planes of the same layout, each made from this one's by `plane`.
+    pub(crate) fn map<U>(self, plane: impl FnMut(T) -> U) -> Planes<U> {
+        match self {
+            Self::Nv12(planes) => Planes::Nv12(planes.map(plane)),
+            Self::Planar(planes) => Planes::Planar(planes.map(plane)),
         }
     }
 }

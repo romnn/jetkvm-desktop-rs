@@ -1,7 +1,7 @@
 // Draws one 4:2:0 picture over the whole viewport, converting YUV to RGB.
 //
 // Each layout of planes has its own fragment entry point and bind group layout; the
-// bindings match `Layout::textures` in render.rs.
+// bindings match the `*_BINDING` constants in render.rs.
 
 struct Conversion {
     // Rows of the 3x4 matrix taking (y, cb, cr, 1) to (r, g, b).

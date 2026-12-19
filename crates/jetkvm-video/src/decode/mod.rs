@@ -126,6 +126,17 @@ impl Decoder {
         self.inner.decode(unit)
     }
 
+    /// Takes in the parameter sets of an access unit whose picture is not decoded, such as
+    /// one that waited too long; the picture counts as lost, so the decoder waits for a
+    /// random-access picture.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError`] when the unit's parameter sets are malformed.
+    pub fn skip(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
+        self.inner.skip(unit)
+    }
+
     /// Returns whether the decoder waits for a random-access picture that a keyframe
     /// request could bring sooner.
     #[must_use]

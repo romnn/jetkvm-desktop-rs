@@ -34,6 +34,15 @@ impl Decoder {
         reason = "the stand-in keeps the platform decoders' methods, so shared code calls any \
                   platform the same way"
     )]
+    pub(crate) fn skip(&mut self, _unit: AccessUnit<'_>) -> Result<(), DecodeError> {
+        Err(DecodeError)
+    }
+
+    #[expect(
+        clippy::unused_self,
+        reason = "the stand-in keeps the platform decoders' methods, so shared code calls any \
+                  platform the same way"
+    )]
     pub(crate) fn needs_keyframe(&self) -> bool {
         false
     }

@@ -15,6 +15,13 @@ use winit::event_loop::EventLoopProxy;
 
 use crate::UserEvent;
 
+/// Encoded frames the decoder may fall behind by before the session drops frames.
+///
+/// Half a second of video absorbs the bursts the network releases after a retransmission;
+/// a decoder that falls further behind than that cannot catch up, and starts again at a
+/// keyframe.
+pub const VIDEO_QUEUE: usize = 30;
+
 /// How long a complete access unit may wait for the decoder.
 ///
 /// A decoder slower than the stream falls behind; units that waited longer than this are
@@ -271,11 +278,12 @@ impl<T> FrameSlot<T> {
 
 /// Starts a decoder thread for one session's video.
 ///
-/// The thread decodes the frames that have arrived when a pass starts, then hands out only
-/// the newest picture, so a burst of frames costs one transfer rather than one per frame.
-/// A frame that waited longer than [`MAX_UNIT_WAIT`] by then is skipped as lost, so a
-/// decoder slower than the stream recovers at the next random-access picture rather than
-/// fall further behind.
+/// The thread decodes the frames that have arrived when a pass starts, at most
+/// [`VIDEO_QUEUE`], then hands out only the newest picture, so a burst of frames costs one
+/// transfer rather than one per frame.
+/// A frame that waited longer than [`MAX_UNIT_WAIT`] by then has only its parameter sets
+/// taken in, and its picture counts as lost, so a decoder slower than the stream recovers
+/// at the next random-access picture rather than fall further behind.
 /// While the decoder waits for a picture it can start at, it asks `session` for a
 /// keyframe.
 /// With `report`, each picture carries a [`PictureReport`] for the HUD.
@@ -294,28 +302,27 @@ pub fn spawn_decoder(
             let mut decoder = Decoder::with_context(&video_context, Arc::clone(&output.decoded));
             let mut clock = SessionClock::default();
             let mut next_tag: u64 = 0;
-            // The frames a pass takes: those queued as it starts, so that a stream faster
-            // than the decoder cannot keep a pass from ever ending.
-            let mut queued: Vec<EncodedFrame> = Vec::new();
+            // The frames a pass takes: at most as many as the queue holds, so that a stream
+            // faster than the decoder cannot keep a pass from ever ending.
+            let mut queued: Vec<EncodedFrame> = Vec::with_capacity(VIDEO_QUEUE);
             // The units of one pass the decoder took, by tag.
             let mut pass: Vec<(u64, Unit)> = Vec::new();
-            // Whether frames were skipped since the last one the decoder took.
-            let mut skipped = false;
             while let Ok(first) = video.recv() {
                 queued.push(first);
-                queued.extend(video.try_iter());
-                // Every queued frame young enough goes to the decoder, which skips what it
-                // cannot use.
+                queued.extend(video.try_iter().take(VIDEO_QUEUE - 1));
+                // Every queued frame goes to the decoder, which skips what it cannot use,
+                // and only the parameter sets of a frame that waited too long.
                 for encoded in queued.drain(..) {
                     let tag = next_tag;
                     next_tag = next_tag.wrapping_add(1);
                     let dequeued = encoded.intake.map(|intake| (intake, Instant::now()));
                     let expired = encoded.handed_over.elapsed() > MAX_UNIT_WAIT;
-                    let result = (!expired).then(|| {
-                        let after_loss = encoded.after_loss || std::mem::take(&mut skipped);
-                        decoder.decode(access_unit(&encoded, tag, after_loss))
-                    });
-                    skipped |= expired;
+                    let unit = access_unit(&encoded, tag);
+                    let result = if expired {
+                        decoder.skip(unit)
+                    } else {
+                        decoder.decode(unit)
+                    };
                     let unit = Unit {
                         received: encoded.received,
                         codec: encoded.codec,
@@ -330,65 +337,79 @@ pub fn spawn_decoder(
                         }),
                     };
                     match result {
-                        Some(Ok(())) => pass.push((tag, unit)),
-                        Some(Err(err)) => {
+                        Ok(()) if expired => unit.log(Fate::Expired),
+                        Ok(()) => pass.push((tag, unit)),
+                        Err(err) => {
                             tracing::warn!(%err, "decoding failed");
                             unit.log(Fate::Failed);
                         }
-                        None => unit.log(Fate::Expired),
                     }
                 }
+                if !pass.is_empty() && !hand_out(&mut decoder, &mut pass, &output, &proxy, report) {
+                    return;
+                }
+                // Decoding, and handing the picture out, may leave the decoder waiting for a
+                // keyframe.
                 if decoder.needs_keyframe() {
                     session.request_keyframe();
                 }
-                if pass.is_empty() {
-                    continue;
-                }
-                match decoder.take_picture() {
-                    Ok(Some(frame)) => {
-                        // Settling logs the superseded units, which the hand-out time leaves out.
-                        let handed_out = Instant::now();
-                        let unit = settle(&mut pass, frame.tag());
-                        let ready = ReadyFrame {
-                            handed_out,
-                            report: report.then(|| PictureReport {
-                                codec: unit.as_ref().map(|unit| unit.codec),
-                                backend: decoder.backend(),
-                                size: frame.size(),
-                            }),
-                            unit,
-                            frame,
-                        };
-                        let Put {
-                            needs_wakeup,
-                            replaced,
-                        } = output.slot.put(ready);
-                        if let Some(ReadyFrame {
-                            handed_out,
-                            unit: Some(unit),
-                            ..
-                        }) = replaced
-                        {
-                            unit.log(Fate::Replaced { handed_out });
-                        }
-                        if needs_wakeup && proxy.send_event(UserEvent::FrameReady).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(None) => {
-                        for (_, unit) in pass.drain(..) {
-                            unit.log(Fate::NoPicture);
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!(%err, "handing out the decoded picture failed");
-                        for (_, unit) in pass.drain(..) {
-                            unit.log(Fate::Failed);
-                        }
-                    }
-                }
             }
         })
+}
+
+/// Hands the newest picture of `pass` out to the renderer and ends the latency log lines
+/// of the pass's units; returns `false` once the window is gone.
+fn hand_out(
+    decoder: &mut Decoder,
+    pass: &mut Vec<(u64, Unit)>,
+    output: &DecoderOutput,
+    proxy: &EventLoopProxy<UserEvent>,
+    report: bool,
+) -> bool {
+    match decoder.take_picture() {
+        Ok(Some(frame)) => {
+            // Settling logs the superseded units, which the hand-out time leaves out.
+            let handed_out = Instant::now();
+            let unit = settle(pass, frame.tag());
+            let ready = ReadyFrame {
+                handed_out,
+                report: report.then(|| PictureReport {
+                    codec: unit.as_ref().map(|unit| unit.codec),
+                    backend: decoder.backend(),
+                    size: frame.size(),
+                }),
+                unit,
+                frame,
+            };
+            let Put {
+                needs_wakeup,
+                replaced,
+            } = output.slot.put(ready);
+            if let Some(ReadyFrame {
+                handed_out,
+                unit: Some(unit),
+                ..
+            }) = replaced
+            {
+                unit.log(Fate::Replaced { handed_out });
+            }
+            if needs_wakeup && proxy.send_event(UserEvent::FrameReady).is_err() {
+                return false;
+            }
+        }
+        Ok(None) => {
+            for (_, unit) in pass.drain(..) {
+                unit.log(Fate::NoPicture);
+            }
+        }
+        Err(err) => {
+            tracing::warn!(%err, "handing out the decoded picture failed");
+            for (_, unit) in pass.drain(..) {
+                unit.log(Fate::Failed);
+            }
+        }
+    }
+    true
 }
 
 /// Empties `pass`, ending the lines of its units but the one tagged `picture`, whose
@@ -423,9 +444,7 @@ impl SessionClock {
     }
 }
 
-/// Returns `encoded` as the decoder takes it, marked as following lost units when
-/// `after_loss`.
-fn access_unit(encoded: &EncodedFrame, tag: u64, after_loss: bool) -> AccessUnit<'_> {
+fn access_unit(encoded: &EncodedFrame, tag: u64) -> AccessUnit<'_> {
     let codec = match encoded.codec {
         VideoCodec::H264 => Codec::H264,
         VideoCodec::H265 => Codec::H265,
@@ -433,7 +452,7 @@ fn access_unit(encoded: &EncodedFrame, tag: u64, after_loss: bool) -> AccessUnit
     AccessUnit {
         codec,
         data: &encoded.data,
-        after_loss,
+        after_loss: encoded.after_loss,
         tag,
     }
 }

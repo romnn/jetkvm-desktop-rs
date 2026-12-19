@@ -46,6 +46,7 @@ use windows::Win32::System::Com::{
 };
 use windows::core::{GUID, Interface};
 
+use crate::decode::annex_b::FirstSlice;
 use crate::decode::stream::Feed;
 use crate::frame::{
     AccessUnit, Codec, ColorMatrix, ColorSpace, DecodedFrame, FrameSize, HostPlanes, Plane,
@@ -165,7 +166,17 @@ impl Decoder {
         decoded
     }
 
-    fn decode_unit(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
+    pub(crate) fn skip(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
+        // The pictures after this one may depend on it, so decoding resumes at the next
+        // random-access picture.
+        self.recovering = true;
+        self.take_in(unit)?;
+        Ok(())
+    }
+
+    /// Takes in the parameter sets of `unit` and returns the first slice of its picture, if
+    /// it has one.
+    fn take_in(&mut self, unit: AccessUnit<'_>) -> Result<Option<FirstSlice>, DecodeError> {
         // Shut a session for another codec down first, so two never hold the hardware at once.
         if self
             .feed
@@ -176,10 +187,16 @@ impl Decoder {
             self.session = None;
             self.recovering = true;
         }
-        let feed = self.feed.get_or_insert_with(|| Feed::new(unit.codec));
-        let Some(slice) = feed.take_in(unit.data)? else {
+        self.feed
+            .get_or_insert_with(|| Feed::new(unit.codec))
+            .take_in(unit.data)
+    }
+
+    fn decode_unit(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
+        let Some(slice) = self.take_in(unit)? else {
             return Ok(());
         };
+        let feed = self.feed.get_or_insert_with(|| Feed::new(unit.codec));
 
         // The decoder is sent only pictures, and while recovering only those decoding can
         // start at, the only pictures a session opens at.

@@ -28,9 +28,15 @@ per thread at 60 frames per second.
   names the session `videotoolbox` or `videotoolbox (software)`, as the session reports it.
 - **Windows** keeps hardware only for now.
 - **A backend that fails hands over to the next one:** when it does not open, FFmpeg refuses its
-  hardware frames, or handing a picture out of it fails.
-  The choice holds until the stream's codec or sequence changes.
-  Lost or corrupt access units keep the recovery of [ADR 10](0010-recovery-and-input-have-one-owner-each.md).
+  hardware frames, it fails on the random-access picture it starts or restarts at, or handing a
+  picture out of it fails.
+  That picture arrived whole, since the session hands over only complete units, so its failure is
+  the backend's, not the stream's.
+  The choice holds until the stream's codec or active sequence changes, on macOS too, and a new
+  sequence counts from its first picture, so a decoder whose backends all failed asks for its
+  keyframe at once.
+  Failures after the restart, on lost or corrupt access units, keep the recovery of
+  [ADR 10](0010-recovery-and-input-have-one-owner-each.md) on the same backend.
   Once every backend has failed, the stream's pictures are skipped without keyframe requests; this
   is how a 10-bit Main10 stream ends, which no backend draws.
 - **`--software-decoding`** skips the hardware: the graphics device is an ordinary one, and the
@@ -41,10 +47,11 @@ per thread at 60 frames per second.
   16, the most FFmpeg recommends.
   Slice threads delay no picture; for the device's stream they do nothing, and for streams with
   slices or wavefronts they cut the decode time without cost.
-- **Overload policy:** each decoder pass takes the access units queued when it starts, and a unit
-  that waited longer than 250 ms since it arrived complete is not decoded.
-  It goes through the loss gate, so decoding starts again at a fresh random-access picture, with
-  ADR 10's keyframe requests and the parameter sets kept.
+- **Overload policy:** each decoder pass takes at most as many access units as the session's
+  queue holds, 30, and a unit that waited longer than 250 ms since it arrived complete has its
+  picture skipped.
+  The decoder still takes in its parameter sets, and counts the picture as lost, so decoding
+  starts again at a fresh random-access picture, with ADR 10's keyframe requests.
   On a machine that cannot keep up, the picture lags by at most that wait plus the decoding, and
   the HUD shows fewer frames decoded than received.
 
@@ -87,6 +94,21 @@ Vulkan video takes 7.2 ms (p99 32.8 ms) from first packet to hand-out on the sam
 software adds about 5 ms per picture here.
 With a 100 ms wait instead of 250 ms, a 1.2 MB keyframe took 81 ms to decode, the units behind it
 expired, and the keyframe requested in turn started the same wait again: no picture for seconds.
+
+The hardware path keeps its speed: three alternating 15-second runs each of the previous release
+and this change, with Vulkan video on the same stream, pooled:
+
+| Build | First packet to hand-out, median / p99 | To submit, median / p99 |
+|---|---|---|
+| Before | 2.6 / 4.7 ms | 14.0 / 19.0 ms |
+| After | 2.6 / 4.8 ms | 7.2 / 19.5 ms |
+
+The submit median follows where the display's refresh falls, which differs from run to run.
+The first keyframe now shows on its own, about 300 ms after its first packet, where before it was
+superseded within the same decoder pass by the frames that queued while the decoder opened.
+
+These measure the video alone: how input latency changes while the CPU decodes was not measured,
+since no input may be sent to the machine the device is attached to.
 
 ### What a machine needs
 
