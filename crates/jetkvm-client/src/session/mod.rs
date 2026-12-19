@@ -26,8 +26,11 @@ use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 use tokio::net::UdpSocket;
 use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+use tokio_tungstenite::tungstenite::http::header::COOKIE;
 use tokio_tungstenite::tungstenite::{self, Message};
 
+use crate::auth::Login;
 use crate::hid::{ClientMessage, DeviceMessage};
 use crate::rpc::{Incoming, RpcError};
 use crate::signaling::{self, DeviceSignal};
@@ -52,6 +55,10 @@ type WebSocket =
 ///
 /// [`Session::connect`] states this value in its documentation.
 const SETUP_STEP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The close code the device's signaling socket ends with when it no longer accepts the
+/// login: it expired, or another login replaced it.
+const LOGIN_EXPIRED: u16 = 4003;
 
 /// How long a JSON-RPC call may wait for an answer from the device.
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
@@ -96,6 +103,8 @@ pub struct SessionOptions {
     pub address: String,
     /// The codecs to offer.
     pub codecs: VideoCodecs,
+    /// The login for a device with a password, from [`login`](crate::auth::login).
+    pub login: Option<Login>,
 }
 
 /// A video codec.
@@ -202,7 +211,8 @@ pub enum ConnectError {
         #[source]
         source: std::io::Error,
     },
-    /// The device requires a password, which this client does not send yet.
+    /// The device requires a password: there is no login, or the device no longer accepts
+    /// it.
     #[error("the device requires a password")]
     PasswordRequired,
     /// The signaling WebSocket failed.
@@ -343,23 +353,20 @@ impl Session {
         options: SessionOptions,
         video: SyncSender<EncodedFrame>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<SessionEvent>), ConnectError> {
-        let SessionOptions { address, codecs } = options;
+        let SessionOptions {
+            address,
+            codecs,
+            login,
+        } = options;
         let mut setup = Setup::start();
         let authority = format_authority(&address);
         let device_ip = setup.step(resolve(&address, &authority)).await?;
 
-        // Signaling: the device speaks first
-        let url = format!("ws://{authority}/webrtc/signaling/client");
+        // Signaling: the device speaks first.
+        // The WebSocket handshake's future is large and runs once, so it lives on the heap
+        // instead of in every caller's future.
         let mut socket = setup
-            .step(async {
-                match tokio_tungstenite::connect_async(url).await {
-                    Ok((socket, _)) => Ok(socket),
-                    Err(tungstenite::Error::Http(response)) if response.status() == 401 => {
-                        Err(ConnectError::PasswordRequired)
-                    }
-                    Err(err) => Err(err.into()),
-                }
-            })
+            .step(Box::pin(open_signaling(&authority, login.as_ref())))
             .await?;
         let device_version = setup
             .step(async {
@@ -953,8 +960,7 @@ impl Peer {
                 Err(err) => tracing::warn!(%err, "ignored signaling message"),
             },
             Message::Close(frame) => {
-                // The device closes with 4003 when the login expired.
-                let expired = frame.is_some_and(|frame| u16::from(frame.code) == 4003);
+                let expired = frame.is_some_and(|frame| u16::from(frame.code) == LOGIN_EXPIRED);
                 return Err(if expired {
                     CloseReason::SessionExpired
                 } else {
@@ -1106,10 +1112,29 @@ impl Peer {
     }
 }
 
+/// Opens the signaling WebSocket, with the login's cookie for a device with a password.
+async fn open_signaling(authority: &str, login: Option<&Login>) -> Result<WebSocket, ConnectError> {
+    let mut request = format!("ws://{authority}/webrtc/signaling/client").into_client_request()?;
+    if let Some(login) = login {
+        request.headers_mut().insert(COOKIE, login.cookie.clone());
+    }
+    match tokio_tungstenite::connect_async(request).await {
+        Ok((socket, _)) => Ok(socket),
+        Err(tungstenite::Error::Http(response)) if response.status() == 401 => {
+            Err(ConnectError::PasswordRequired)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
 async fn next_signal(socket: &mut WebSocket) -> Result<DeviceSignal, ConnectError> {
     loop {
         match socket.next().await {
             Some(Ok(Message::Text(text))) => return Ok(DeviceSignal::decode(&text)?),
+            // The device closes with 4003 when the login expired or another replaced it.
+            Some(Ok(Message::Close(Some(frame)))) if u16::from(frame.code) == LOGIN_EXPIRED => {
+                return Err(ConnectError::PasswordRequired);
+            }
             Some(Ok(Message::Close(_))) | None => return Err(ConnectError::SignalingClosed),
             Some(Ok(_)) => {}
             Some(Err(err)) => return Err(err.into()),
@@ -1127,7 +1152,6 @@ fn add_remote_candidate(rtc: &mut Rtc, line: &str) {
     }
 }
 
-/// Formats `address` as a URL authority (`host`, `host:port`, `[ipv6]`, or `[ipv6]:port`).
 /// Binds the UDP socket the peer connection uses, and returns it with the address the
 /// device reaches it at.
 async fn bind_media_socket(device_ip: IpAddr) -> std::io::Result<(UdpSocket, SocketAddr)> {
@@ -1136,7 +1160,8 @@ async fn bind_media_socket(device_ip: IpAddr) -> std::io::Result<(UdpSocket, Soc
     Ok((udp, local_address))
 }
 
-fn format_authority(address: &str) -> String {
+/// Formats `address` as a URL authority (`host`, `host:port`, `[ipv6]`, or `[ipv6]:port`).
+pub(crate) fn format_authority(address: &str) -> String {
     if address.parse::<std::net::Ipv6Addr>().is_ok() {
         format!("[{address}]")
     } else {
@@ -1145,7 +1170,7 @@ fn format_authority(address: &str) -> String {
 }
 
 /// Ensures `authority` carries a port so `tokio::net::lookup_host` can resolve it.
-fn host_with_default_port(authority: &str) -> String {
+pub(crate) fn host_with_default_port(authority: &str) -> String {
     if let Some(rest) = authority.strip_prefix('[') {
         if rest.contains("]:") {
             authority.to_owned()
@@ -1196,6 +1221,88 @@ fn unspecified(like: IpAddr) -> IpAddr {
 mod tests {
     use super::*;
     use googletest::prelude::*;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+    use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+
+    /// Opens signaling with a login to a device stand-in that answers the upgrade with
+    /// `answer`, and returns the outcome of reading the device's first signal together with
+    /// the cookie the upgrade carried.
+    async fn signal_through_stand_in(
+        answer: fn(Response) -> Result<Response, ErrorResponse>,
+        close_code: u16,
+    ) -> googletest::Result<(Result<DeviceSignal, ConnectError>, Option<HeaderValue>)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let authority = listener.local_addr()?.to_string();
+        let device = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await?;
+            let mut cookie = None;
+            let upgraded = tokio_tungstenite::accept_hdr_async(
+                stream,
+                |request: &Request, response: Response| {
+                    cookie = request.headers().get(COOKIE).cloned();
+                    answer(response)
+                },
+            )
+            .await;
+            if let Ok(mut socket) = upgraded {
+                let frame = CloseFrame {
+                    code: close_code.into(),
+                    reason: "".into(),
+                };
+                socket.close(Some(frame)).await?;
+            }
+            Ok::<_, tungstenite::Error>(cookie)
+        });
+        let login = Login {
+            cookie: HeaderValue::from_static("authToken=7d2e"),
+        };
+        let signal = match open_signaling(&authority, Some(&login)).await {
+            Ok(mut socket) => next_signal(&mut socket).await,
+            Err(err) => Err(err),
+        };
+        Ok((signal, device.await??))
+    }
+
+    /// The upgrade carries the login's cookie, and a device that ends the login while the
+    /// session is set up gets the password asked for again.
+    #[tokio::test]
+    async fn an_ended_login_during_setup_asks_for_the_password() -> googletest::Result<()> {
+        let (signal, cookie) = signal_through_stand_in(Ok, LOGIN_EXPIRED).await?;
+        assert_that!(
+            cookie,
+            some(eq(&HeaderValue::from_static("authToken=7d2e")))
+        );
+        assert_that!(
+            signal,
+            err(matches_pattern!(ConnectError::PasswordRequired))
+        );
+        Ok(())
+    }
+
+    /// A device that refuses the upgrade for its login asks for the password; any other
+    /// close does not.
+    #[tokio::test]
+    async fn a_refused_upgrade_asks_for_the_password() -> googletest::Result<()> {
+        let (signal, _) = signal_through_stand_in(
+            |_| {
+                let mut refusal = ErrorResponse::new(None);
+                *refusal.status_mut() = StatusCode::UNAUTHORIZED;
+                Err(refusal)
+            },
+            LOGIN_EXPIRED,
+        )
+        .await?;
+        assert_that!(
+            signal,
+            err(matches_pattern!(ConnectError::PasswordRequired))
+        );
+
+        let (signal, _) = signal_through_stand_in(Ok, 1000).await?;
+        assert_that!(signal, err(matches_pattern!(ConnectError::SignalingClosed)));
+        Ok(())
+    }
 
     /// IPv4, hostnames, bare IPv6 and bracketed IPv6 all format cleanly for URLs and DNS.
     #[test]

@@ -64,8 +64,10 @@ It needs:
 - **macOS**, which decodes the video through VideoToolbox.
 - **Windows** with a GPU that decodes through DXVA.
   H.265 also needs Microsoft's HEVC Video Extensions from the Microsoft Store.
-- **A device without a password.**
-  A device that asks for one is not supported yet.
+- **The device's web interface over plain HTTP**, which it serves by default.
+  For a device with a password, the window asks for it and logs in once; the login lasts until
+  the device ends it, or a login in a browser replaces it.
+  The password travels unencrypted, as it does to the web interface over HTTP.
 
 Building from source on Linux also needs FFmpeg 7.1 or newer with its decoder library, and libclang,
 which Debian 13 and Ubuntu 25.04 or newer install with:

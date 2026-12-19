@@ -11,4 +11,6 @@
 - **Command acts as Control on a Mac**, so <kbd>Command</kbd>+<kbd>C</kbd> copies on the target;
   <kbd>Control</kbd> becomes the target's Super key.
 - **The clipboard, dropped files and a terminal on targets that run IP-KVM OS Services.**
+- **Devices with a password.** The window asks for it, logs in, and asks again when the device
+  ends the login.
 - **Prebuilt binaries for Linux, macOS and Windows, and a Homebrew cask.**

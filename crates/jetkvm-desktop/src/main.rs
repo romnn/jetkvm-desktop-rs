@@ -17,7 +17,6 @@ use std::time::Duration;
 use clap::Parser as _;
 use color_eyre::eyre;
 use jetkvm_client::session::{Session, SessionEvent};
-use tokio::sync::Notify;
 use winit::event_loop::EventLoop;
 
 use crate::app::App;
@@ -56,16 +55,16 @@ pub enum UserEvent {
 
 fn main() -> eyre::Result<()> {
     color_eyre::install()?;
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+    // tungstenite logs the signaling upgrade request at trace level, and with it the login
+    // cookie, so its handshake never logs.
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "info".into())
+        .add_directive("tungstenite::handshake::client=off".parse()?);
+    tracing_subscriber::fmt().with_env_filter(filter).init();
     let Options { address } = Options::parse();
 
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     let slot = Arc::new(FrameSlot::default());
-    let resume = Arc::new(Notify::new());
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .thread_name("network")
@@ -77,7 +76,6 @@ fn main() -> eyre::Result<()> {
         event_loop.create_proxy(),
         address,
         slot,
-        resume,
     );
     event_loop.run_app(&mut app)?;
     // Closing releases every key and button the target holds, which stopping the runtime

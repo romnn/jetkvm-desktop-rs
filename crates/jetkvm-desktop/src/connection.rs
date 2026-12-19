@@ -1,14 +1,15 @@
-//! Keeps a session to the device: connects, reconnects after network failures, and stops
-//! when another client takes over or the login ends.
+//! Keeps a session to the device: connects, reconnects after network failures, logs in
+//! when the device asks for its password, and stops when another client takes over.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use jetkvm_client::auth::{self, Login, LoginError};
 use jetkvm_client::session::{
     CloseReason, ConnectError, Session, SessionEvent, SessionOptions, VideoCodecs,
 };
 use jetkvm_video::VideoContext;
-use tokio::sync::Notify;
+use tokio::sync::oneshot;
 use winit::event_loop::EventLoopProxy;
 
 use crate::UserEvent;
@@ -28,7 +29,7 @@ const LAST_RETRY: Duration = Duration::from_secs(10);
 const STABLE_SESSION: Duration = Duration::from_secs(5);
 
 /// What the connection is doing, for the status display.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum Status {
     /// Connecting for the first time or after a failure.
     Connecting,
@@ -36,9 +37,29 @@ pub enum Status {
     Connected,
     /// Waiting before the next attempt.
     Retrying { after: Duration, reason: String },
-    /// Not reconnecting until the user asks to.
-    Stopped { reason: String },
+    /// Not reconnecting until the user answers `reconnect`.
+    Stopped {
+        reason: String,
+        reconnect: Answer<()>,
+    },
+    /// Waiting for the device's password as the answer to `password`; `reason` says why the
+    /// last login did not do.
+    ///
+    /// Without `password`, the device refuses logins for now, and the connection asks again
+    /// once it accepts them.
+    PasswordRequired {
+        reason: Option<String>,
+        password: Answer<String>,
+    },
 }
+
+/// The user's answer to what a [`Status`] asks, which the window takes once.
+///
+/// Each prompt has its own, so an answer can never reach a later prompt.
+pub type Answer<T> = Option<oneshot::Sender<T>>;
+
+/// The window went away while the connection waited for it.
+struct WindowGone;
 
 /// What follows a connection attempt.
 enum Next {
@@ -46,19 +67,22 @@ enum Next {
     Retry(String),
     /// Wait for the user to ask for a reconnect.
     Stop(String),
+    /// Wait for the user's password.
+    LogIn(Option<String>),
 }
 
 /// Runs the connection on the current tokio runtime until the event loop goes away.
 ///
-/// `resume` wakes a stopped connection when the user asks to reconnect.
+/// The login lives only here, in memory, and is used again for every reconnect until the
+/// device refuses it.
 pub async fn run(
     address: String,
     video_context: VideoContext,
     slot: Arc<FrameSlot<ReadyFrame>>,
     proxy: EventLoopProxy<UserEvent>,
-    resume: Arc<Notify>,
 ) {
     let mut retry = FIRST_RETRY;
+    let mut login: Option<Login> = None;
     loop {
         if proxy
             .send_event(UserEvent::Status(Status::Connecting))
@@ -66,10 +90,17 @@ pub async fn run(
         {
             return;
         }
-        let (next, stable) = match attempt(&address, &video_context, &slot, &proxy).await {
+        let attempted = attempt(&address, login.clone(), &video_context, &slot, &proxy).await;
+        let (next, stable) = match attempted {
             Attempt::Ended { stable, reason } => (next_after(reason), stable),
+            // A login the device refuses expired, or a login elsewhere replaced it; either
+            // way only a new password helps.
             Attempt::Failed(ConnectError::PasswordRequired) => (
-                Next::Stop("the device requires a password, which is not supported yet".into()),
+                Next::LogIn(
+                    login
+                        .take()
+                        .map(|_| "the device no longer accepts the login".to_owned()),
+                ),
                 false,
             ),
             Attempt::Failed(err) => {
@@ -95,17 +126,84 @@ pub async fn run(
                 retry = (retry * 2).min(LAST_RETRY);
             }
             Next::Stop(reason) => {
-                if proxy
-                    .send_event(UserEvent::Status(Status::Stopped { reason }))
-                    .is_err()
-                {
+                let (reconnect, answer) = oneshot::channel();
+                let status = Status::Stopped {
+                    reason,
+                    reconnect: Some(reconnect),
+                };
+                if show(&proxy, status).is_err() || answer.await.is_err() {
                     return;
                 }
-                resume.notified().await;
+                retry = FIRST_RETRY;
+            }
+            Next::LogIn(reason) => {
+                if log_in(&address, reason, &proxy, &mut login).await.is_err() {
+                    return;
+                }
                 retry = FIRST_RETRY;
             }
         }
     }
+}
+
+/// Asks for the device's password until a login succeeds, and puts the new login in
+/// `login`.
+///
+/// It stays empty when the device turns out to have no password any more.
+async fn log_in(
+    address: &str,
+    mut reason: Option<String>,
+    proxy: &EventLoopProxy<UserEvent>,
+    login: &mut Option<Login>,
+) -> Result<(), WindowGone> {
+    // The device refused the old login, so it goes before the prompt waits for the user.
+    *login = None;
+    loop {
+        let (password, answer) = oneshot::channel();
+        let status = Status::PasswordRequired {
+            reason: reason.take(),
+            password: Some(password),
+        };
+        show(proxy, status)?;
+        // The password lives only for its one login, not through the waits that follow.
+        let outcome = {
+            let password = answer.await.map_err(|_| WindowGone)?;
+            show(proxy, Status::Connecting)?;
+            auth::login(address, &password).await
+        };
+        let refused = match outcome {
+            Ok(new) => {
+                *login = Some(new);
+                return Ok(());
+            }
+            // A device whose password was removed needs no login.
+            Err(LoginError::NoPassword) => return Ok(()),
+            Err(LoginError::LockedOut {
+                retry_after: Some(after),
+            }) => {
+                // The device refuses every login until then, so none is asked for.
+                let status = Status::PasswordRequired {
+                    reason: Some(format!(
+                        "too many failed attempts; the device accepts logins again in {} s",
+                        after.as_secs()
+                    )),
+                    password: None,
+                };
+                show(proxy, status)?;
+                tokio::time::sleep(after).await;
+                "too many failed attempts".to_owned()
+            }
+            Err(err) => error_chain(&err),
+        };
+        reason = Some(refused);
+    }
+}
+
+/// Shows `status` in the window.
+fn show(proxy: &EventLoopProxy<UserEvent>, status: Status) -> Result<(), WindowGone> {
+    proxy
+        .send_event(UserEvent::Status(status))
+        .map_err(|_| WindowGone)
 }
 
 /// Decides from how a session ended whether to connect again on its own.
@@ -113,7 +211,7 @@ fn next_after(reason: CloseReason) -> Next {
     match reason {
         CloseReason::Disconnected(detail) => Next::Retry(detail),
         CloseReason::TakenOver => Next::Stop("another client took over the device".into()),
-        CloseReason::SessionExpired => Next::Stop("the login expired".into()),
+        CloseReason::SessionExpired => Next::LogIn(Some("the login expired".into())),
         CloseReason::Closed => Next::Stop("closed".into()),
     }
 }
@@ -130,6 +228,7 @@ enum Attempt {
 
 async fn attempt(
     address: &str,
+    login: Option<Login>,
     video_context: &VideoContext,
     slot: &Arc<FrameSlot<ReadyFrame>>,
     proxy: &EventLoopProxy<UserEvent>,
@@ -141,6 +240,7 @@ async fn attempt(
             h265: true,
             h264: true,
         },
+        login,
     };
     let mut connected_at: Option<Instant> = None;
     let mut reason = CloseReason::Closed;
