@@ -6,6 +6,7 @@
 //! It knows nothing about windows, rendering or decoding: video leaves it as encoded
 //! access units.
 
+pub mod auth;
 pub mod guest;
 pub mod hid;
 pub mod rpc;

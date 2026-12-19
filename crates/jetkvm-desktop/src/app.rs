@@ -12,7 +12,6 @@ use jetkvm_client::hid::{AbsoluteCoordinate, ClientMessage, Modifiers, MouseButt
 use jetkvm_client::session::{Session, SessionEvent};
 use jetkvm_client::state::VideoState;
 use jetkvm_video::{GraphicsDevice, VideoContext, VideoRenderer, Viewport};
-use tokio::sync::Notify;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
 use winit::event::{
@@ -23,7 +22,7 @@ use winit::keyboard::PhysicalKey;
 use winit::window::{Window, WindowId};
 
 use crate::UserEvent;
-use crate::connection::Status;
+use crate::connection::{Answer, Status};
 use crate::guest::{ClipboardSync, Transfer};
 use crate::input::ScrollAccumulator;
 use crate::keymap;
@@ -43,11 +42,12 @@ pub struct App {
     proxy: EventLoopProxy<UserEvent>,
     address: String,
     slot: Arc<FrameSlot<ReadyFrame>>,
-    resume: Arc<Notify>,
     view: Option<View>,
     session: Option<Session>,
     input_ready: bool,
     status: Status,
+    /// What the password prompt holds until the user submits it.
+    password: String,
     video_state: VideoState,
     stats: Stats,
     pointer: Pointer,
@@ -143,18 +143,17 @@ impl App {
         proxy: EventLoopProxy<UserEvent>,
         address: String,
         slot: Arc<FrameSlot<ReadyFrame>>,
-        resume: Arc<Notify>,
     ) -> Self {
         Self {
             runtime,
             proxy,
             address,
             slot,
-            resume,
             view: None,
             session: None,
             input_ready: false,
             status: Status::Connecting,
+            password: String::new(),
             video_state: VideoState::default(),
             stats: Stats::default(),
             pointer: Pointer::default(),
@@ -385,7 +384,16 @@ impl App {
             }
         }
         match action {
-            Some(PanelAction::Reconnect) => self.resume.notify_one(),
+            Some(PanelAction::Reconnect) => {
+                if let Status::Stopped { reconnect, .. } = &mut self.status {
+                    answer(reconnect, ());
+                }
+            }
+            Some(PanelAction::LogIn(entered)) => {
+                if let Status::PasswordRequired { password, .. } = &mut self.status {
+                    answer(password, entered);
+                }
+            }
             Some(PanelAction::OpenTerminal) => {
                 if let Some(session) = &self.session {
                     self.terminal = Some(TerminalPanel::open(session, &self.runtime, &self.proxy));
@@ -396,7 +404,7 @@ impl App {
     }
 
     fn panels(&mut self, context: &egui::Context) -> Option<PanelAction> {
-        let action = status_panel(
+        let mut action = status_panel(
             context,
             &StatusView {
                 address: &self.address,
@@ -408,6 +416,16 @@ impl App {
                 terminal_open: self.terminal.is_some(),
             },
         );
+        if let Status::PasswordRequired { reason, password } = &self.status
+            && let Some(entered) = password_prompt(
+                context,
+                reason.as_deref(),
+                password.is_some(),
+                &mut self.password,
+            )
+        {
+            action = Some(PanelAction::LogIn(entered));
+        }
         if self
             .terminal
             .as_mut()
@@ -722,10 +740,61 @@ struct StatusView<'a> {
     terminal_open: bool,
 }
 
-/// What the user asked for in the status panel.
+/// What the user asked for in the status panel or the password prompt.
 enum PanelAction {
     Reconnect,
+    LogIn(String),
     OpenTerminal,
+}
+
+/// Gives the connection the user's answer to what the status asks, once.
+fn answer<T>(answer: &mut Answer<T>, value: T) {
+    if let Some(sender) = answer.take()
+        && sender.send(value).is_err()
+    {
+        tracing::debug!("the connection no longer waits for the answer");
+    }
+}
+
+/// Asks for the device's password in a window of its own, and returns it once the user
+/// submits it.
+///
+/// While the device refuses logins, `enabled` is false and only `reason` explains why.
+fn password_prompt(
+    context: &egui::Context,
+    reason: Option<&str>,
+    enabled: bool,
+    password: &mut String,
+) -> Option<String> {
+    let mut submitted = None;
+    egui::Window::new("Password")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(context, |ui| {
+            ui.label("The device requires a password.");
+            if let Some(reason) = reason {
+                ui.colored_label(ui.visuals().warn_fg_color, reason);
+            }
+            ui.add_enabled_ui(enabled, |ui| {
+                let field = ui.add(
+                    egui::TextEdit::singleline(password)
+                        .password(true)
+                        .hint_text("password"),
+                );
+                let entered =
+                    field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                let clicked = ui.button("Log in").clicked();
+                if (entered || clicked) && !password.is_empty() {
+                    submitted = Some(std::mem::take(password));
+                    // The field's undo history holds what was typed, in plain text.
+                    ui.data_mut(|data| data.remove::<egui::text_edit::TextEditState>(field.id));
+                } else if ui.memory(|memory| memory.focused().is_none()) {
+                    field.request_focus();
+                }
+            });
+        });
+    submitted
 }
 
 fn status_panel(context: &egui::Context, view: &StatusView<'_>) -> Option<PanelAction> {
@@ -740,10 +809,18 @@ fn status_panel(context: &egui::Context, view: &StatusView<'_>) -> Option<PanelA
                 Status::Connected if view.input_ready => "connected".to_owned(),
                 Status::Connected => "connected, waiting for input".to_owned(),
                 Status::Retrying { after, reason } => format!("retrying in {after:?}: {reason}"),
-                Status::Stopped { reason } => format!("stopped: {reason}"),
+                Status::Stopped { reason, .. } => format!("stopped: {reason}"),
+                Status::PasswordRequired { .. } => "waiting for the password".to_owned(),
             };
             ui.label(format!("{} · {status}", view.address));
-            if matches!(view.status, Status::Stopped { .. }) && ui.button("Reconnect").clicked() {
+            if matches!(
+                view.status,
+                Status::Stopped {
+                    reconnect: Some(_),
+                    ..
+                }
+            ) && ui.button("Reconnect").clicked()
+            {
                 action = Some(PanelAction::Reconnect);
             }
 
@@ -876,7 +953,6 @@ impl ApplicationHandler<UserEvent> for App {
                     video_context,
                     Arc::clone(&self.slot),
                     self.proxy.clone(),
-                    Arc::clone(&self.resume),
                 ));
             }
             Err(err) => {
