@@ -164,8 +164,9 @@ impl Stats {
             self.shown_before_window = self.shown;
             tracing::debug!(
                 fps = format_args!("{frames_per_second:.1}"),
-                decoded_ms = ?self.timing.map(|timing| timing.handed_out.as_millis()),
-                on_screen_ms = ?self.timing.map(|timing| timing.submitted.as_millis()),
+                // A field without a timing sample is left out rather than printed as `None`.
+                decoded_ms = self.timing.map(|timing| timing.handed_out.as_millis()),
+                on_screen_ms = self.timing.map(|timing| timing.submitted.as_millis()),
                 "video"
             );
         }
@@ -212,6 +213,9 @@ impl App {
         self.scroll.reset();
         self.video_state = VideoState::default();
         self.stats = Stats::default();
+        // The ended session's decoder and pictures are its connection's to retire; the window
+        // draws from them no more.
+        self.output = Arc::default();
         if let Some(hud) = &mut self.hud {
             *hud = Hud::default();
         }
@@ -641,10 +645,9 @@ impl View {
     fn install(&mut self, frame: jetkvm_video::DecodedFrame) -> bool {
         match self.video.upload(&self.device, &self.queue, frame) {
             Ok(true) => true,
-            Ok(false) => {
-                tracing::warn!("the decoded picture has no size the renderer takes");
-                false
-            }
+            // A size the renderer cannot take would repeat with every picture of the stream,
+            // so only the frame's fate records it.
+            Ok(false) => false,
             Err(err) => {
                 tracing::warn!(%err, "uploading the decoded picture failed");
                 false
@@ -1095,19 +1098,9 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             UserEvent::FrameReady => {}
             UserEvent::Session { session, output } => {
-                self.session = Some(session);
                 self.forget_session();
-                // The previous session's decoder has ended, so a picture still waiting in its
-                // slot is its last, and ends its way here.
-                let previous = std::mem::replace(&mut self.output, output);
-                if let Some(ReadyFrame {
-                    unit: Some(unit),
-                    handed_out,
-                    ..
-                }) = previous.slot.take()
-                {
-                    unit.log(Fate::Discarded { handed_out });
-                }
+                self.session = Some(session);
+                self.output = output;
             }
             UserEvent::SessionEvent(event) => match event {
                 SessionEvent::InputReady => self.input_ready = true,

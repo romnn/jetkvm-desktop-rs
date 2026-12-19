@@ -15,7 +15,7 @@ use tokio::sync::oneshot;
 use winit::event_loop::EventLoopProxy;
 
 use crate::UserEvent;
-use crate::pipeline::{DecoderOutput, spawn_decoder};
+use crate::pipeline::{DecoderOutput, Fate, ReadyFrame, spawn_decoder};
 
 /// Encoded frames the decoder may fall behind by before the session drops frames.
 ///
@@ -272,7 +272,7 @@ async fn attempt(
     if proxy
         .send_event(UserEvent::Session {
             session: session.clone(),
-            output,
+            output: Arc::clone(&output),
         })
         .is_err()
     {
@@ -321,6 +321,16 @@ async fn attempt(
         && let Err(err) = tokio::task::spawn_blocking(move || handle.join()).await
     {
         tracing::warn!(%err, "failed to join the decoder thread");
+    }
+    // The decoder has ended, so a picture still waiting in its slot is its last, and its
+    // access unit's way ends here.
+    if let Some(ReadyFrame {
+        unit: Some(unit),
+        handed_out,
+        ..
+    }) = output.slot.take()
+    {
+        unit.log(Fate::Discarded { handed_out });
     }
     let stable = connected_at.is_some_and(|at| at.elapsed() >= STABLE_SESSION);
     Attempt::Ended { stable, reason }

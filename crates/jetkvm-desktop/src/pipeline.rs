@@ -312,9 +312,11 @@ pub fn spawn_decoder(
                 }
                 match decoder.take_picture() {
                     Ok(Some(frame)) => {
+                        // Settling logs the superseded units, which the hand-out time leaves out.
+                        let handed_out = Instant::now();
                         let unit = settle(&mut pass, frame.tag());
                         let ready = ReadyFrame {
-                            handed_out: Instant::now(),
+                            handed_out,
                             report: report.then(|| PictureReport {
                                 codec: unit.as_ref().map(|unit| unit.codec),
                                 backend: decoder.backend(),
