@@ -46,6 +46,9 @@ mod host_only;
 mod annex_b;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod store;
+// The decoders that try several backends in turn.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod fallback;
 // The decoders that are sent whole Annex B pictures, with the parameter sets they lack.
 #[cfg(any(target_os = "linux", windows))]
 mod stream;
@@ -120,15 +123,18 @@ impl Decoder {
     ///
     /// # Errors
     ///
-    /// Returns [`DecodeError`] when the unit could not be decoded; the decoder then waits
-    /// for a random-access picture, or reports a stream no enabled hardware decodes.
+    /// Returns [`DecodeError`] when the unit could not be decoded, including when it gave
+    /// no picture; the decoder then waits for a random-access picture, or reports, once, a
+    /// stream no backend decodes.
     pub fn decode(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
         self.inner.decode(unit)
     }
 
     /// Takes in the parameter sets of an access unit whose picture is not decoded, such as
-    /// one that waited too long; the picture counts as lost, so the decoder waits for a
-    /// random-access picture.
+    /// one that waited too long.
+    ///
+    /// A picture it holds counts as lost, as does a loss it follows, so the decoder then
+    /// waits for a random-access picture; a picture already decoded stays to be taken.
     ///
     /// # Errors
     ///

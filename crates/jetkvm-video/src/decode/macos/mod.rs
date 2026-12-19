@@ -11,8 +11,9 @@
 //! The decoder owns its recovery: without a session it discards pictures until the next
 //! random-access picture, while the store keeps taking in parameter sets, and lost access
 //! units close the session.
-//! A session that does not open, or hands out a buffer the renderer cannot read, moves the
-//! decoder from hardware-preferred sessions to software-only ones, and from those to none.
+//! [`Fallback`] decides when software-only sessions take over from hardware-preferred ones:
+//! at once when a session does not open or cannot take the stream's format, and after
+//! three failed restarts in a row otherwise.
 
 use std::ffi::{c_int, c_void};
 use std::ptr::{self, NonNull};
@@ -42,10 +43,12 @@ use objc2_video_toolbox::{
     VTDecompressionSession, VTSessionCopyProperty, kVTCouldNotFindVideoDecoderErr,
     kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
     kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
+    kVTVideoDecoderUnsupportedDataFormatErr,
 };
 
 use crate::decode::Acceleration;
 use crate::decode::annex_b::{self, FirstSlice, Nal};
+use crate::decode::fallback::{Active, Fallback};
 use crate::decode::store::{Chain, OutOfRange, Store};
 use crate::frame::{
     AccessUnit, Codec, ColorMatrix, ColorSpace, DecodedFrame, FrameSize, HostPlanes, Plane,
@@ -63,8 +66,9 @@ const NAL_LENGTH_SIZE: c_int = 4;
 /// A decoding failure.
 #[derive(Debug, thiserror::Error)]
 pub enum DecodeError {
-    /// No decoder in VideoToolbox takes this codec, as far as it is allowed to look.
-    #[error("no decoder for {codec:?} in VideoToolbox")]
+    /// No decoder in VideoToolbox takes this codec or the stream's format, as far as it is
+    /// allowed to look.
+    #[error("no decoder for this {codec:?} stream in VideoToolbox")]
     NoDecoder {
         /// The codec.
         codec: Codec,
@@ -99,6 +103,9 @@ pub enum DecodeError {
         /// The call.
         step: &'static str,
     },
+    /// VideoToolbox decoded no picture for an access unit.
+    #[error("no picture from VideoToolbox for an access unit")]
+    NoPicture,
     /// The decoder returned a pixel format the renderer does not draw.
     #[error("unsupported decoded pixel format {format:#010x}")]
     PixelFormat {
@@ -114,19 +121,12 @@ pub enum DecodeError {
 }
 
 pub(crate) struct Decoder {
-    /// How VideoToolbox is asked to decode, or `None` once every way has failed for the
-    /// active sequence.
-    engine: Option<Engine>,
-    /// The way tried first for each sequence.
-    first_engine: Engine,
-    /// The sequence parameter set of the last picture, whose change gives every way of
-    /// decoding another chance.
-    sequence: Option<Vec<u8>>,
+    /// The ways VideoToolbox is asked to decode, which one is used, and the session open
+    /// with it: none until a random-access picture starts one, at the start, after lost
+    /// access units, and after a failure.
+    fallback: Fallback<Engine, Session>,
     /// The parameter sets of the stream, for its codec.
     store: Option<Store>,
-    /// The session decoding the stream, or `None` until a random-access picture starts
-    /// one: at the start, after lost access units, and after a failure.
-    session: Option<Session>,
     /// The newest decoded picture that has not been taken.
     newest: Option<Picture>,
     /// Gains one for each picture VideoToolbox completes.
@@ -140,7 +140,7 @@ struct Taken<'a> {
     sample: Vec<&'a [u8]>,
 }
 
-/// How VideoToolbox is asked to decode, in the order the decoder tries them.
+/// How VideoToolbox is asked to decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Engine {
     /// In hardware where it can, and with its own software decoder otherwise.
@@ -149,72 +149,56 @@ enum Engine {
     Software,
 }
 
-impl Engine {
-    /// Returns the way tried after this one failed, if any.
-    fn next(self) -> Option<Self> {
-        match self {
-            Self::Hardware => Some(Self::Software),
-            Self::Software => None,
-        }
-    }
-}
-
 impl Decoder {
     /// Returns a decoder that opens a session at the first random-access picture, in
-    /// hardware unless `video` allows none.
+    /// hardware unless `video` allows none, and then only in software.
     pub(crate) fn with_context(video: &VideoContext, pictures: Arc<AtomicU64>) -> Self {
-        let first_engine = match video.acceleration() {
-            Acceleration::Hardware => Engine::Hardware,
-            Acceleration::Off => Engine::Software,
+        let engines = match video.acceleration() {
+            Acceleration::Hardware => vec![Engine::Hardware, Engine::Software],
+            Acceleration::Off => vec![Engine::Software],
         };
         Self {
-            engine: Some(first_engine),
-            first_engine,
-            sequence: None,
+            fallback: Fallback::new(engines),
             store: None,
-            session: None,
             newest: None,
             pictures,
         }
     }
 
     pub(crate) fn needs_keyframe(&self) -> bool {
-        self.session.is_none() && self.engine.is_some()
+        !self.fallback.is_open() && !self.fallback.exhausted()
     }
 
     pub(crate) fn backend(&self) -> Option<&'static str> {
-        self.session.as_ref().and_then(|session| session.backend)
-    }
-
-    /// Moves on to the next way of decoding after the current one failed for its own
-    /// reasons rather than the stream's, such as a session that does not open.
-    fn advance(&mut self, err: &DecodeError) {
-        tracing::warn!(%err, engine = ?self.engine, "VideoToolbox failed; trying the next way");
-        self.session = None;
-        self.engine = self.engine.and_then(Engine::next);
+        self.fallback
+            .active()
+            .and_then(|active| active.decoder.backend)
     }
 
     pub(crate) fn decode(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
         if unit.after_loss {
             // The pictures that follow may depend on lost ones, so decoding restarts at the
             // next random-access picture.
-            self.session = None;
+            self.fallback.close();
         }
         let decoded = self.decode_unit(unit);
         if decoded.is_err() {
             // Decoding restarts at the next random-access picture, and a picture decoded
             // before the failure is not shown after it.
-            self.session = None;
+            self.fallback.close();
             self.newest = None;
         }
         decoded
     }
 
     pub(crate) fn skip(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
-        // The pictures after this one may depend on it, so decoding restarts at the next
-        // random-access picture.
-        self.session = None;
-        self.take_in(unit)?;
+        // The pictures after a skipped picture, or after a loss before it, may depend on
+        // what is missing, so decoding restarts at the next random-access picture; a
+        // picture already decoded stays to be handed out.
+        let picture = self.take_in(unit)?.is_some();
+        if unit.after_loss || picture {
+            self.fallback.close();
+        }
         Ok(())
     }
 
@@ -227,7 +211,7 @@ impl Decoder {
             .is_some_and(|store| store.codec() != unit.codec)
         {
             self.store = None;
-            self.session = None;
+            self.fallback.close();
         }
         let store = self.store.get_or_insert_with(|| Store::new(unit.codec));
 
@@ -256,19 +240,19 @@ impl Decoder {
         // The slice selects the active chain of parameter sets.
         let chain = store.chain(slice.picture_parameter_set)?;
 
-        // A new sequence gives every way of decoding another chance, from its first picture
-        // on, so that a decoder whose ways all failed asks for its keyframe at once.
-        if let Some(chain) = chain
-            && self.sequence.as_deref() != Some(chain.sequence())
-        {
-            self.sequence = Some(chain.sequence().to_vec());
-            self.engine = Some(self.first_engine);
+        // A new sequence counts from its first picture on, so that a decoder no way took
+        // asks for a keyframe of the new sequence at once.
+        if let Some(chain) = chain {
+            self.fallback.sequence(chain.sequence());
         }
 
         // A running session decodes the picture while its format matches the chain or
         // VideoToolbox accepts the change; only a keyframe may replace it.
         let mut replacement = None;
-        if let Some(session) = &mut self.session {
+        if let Some(Active {
+            decoder: session, ..
+        }) = self.fallback.active_mut()
+        {
             let chain = chain.ok_or(DecodeError::MissingParameterSets)?;
             if !session.format.matches(&chain) {
                 let format = Format::new(&chain)?;
@@ -283,35 +267,56 @@ impl Decoder {
         }
         if replacement.is_some() {
             // The old session goes first, so two never hold the hardware at once.
-            self.session = None;
+            self.fallback.close();
         }
 
-        let (session, restarting) = if let Some(session) = &mut self.session {
-            (session, false)
-        } else {
+        if !self.fallback.is_open() {
             // The only place a session starts: a random-access picture whose parameter
             // sets have all arrived.
             // Dependent pictures before it are discarded, and a keyframe missing a set
             // fails, so that the caller asks for another.
-            // Once every way has failed, the stream's pictures are skipped.
-            let Some(engine) = self.engine.filter(|_| slice.random_access) else {
+            if !slice.random_access {
                 return Ok(());
-            };
+            }
             let chain = chain.ok_or(DecodeError::MissingParameterSets)?;
-            let format = match replacement {
-                Some(format) => format,
-                None => Format::new(&chain)?,
-            };
-            match Session::open(unit.codec, format, engine) {
-                Ok(session) => (self.session.insert(session), true),
-                Err(err) => {
-                    self.advance(&err);
-                    return Err(err);
+            while let Some(&engine) = self.fallback.backend() {
+                let format = match replacement.take() {
+                    Some(format) => format,
+                    None => Format::new(&chain)?,
+                };
+                match Session::open(unit.codec, format, engine) {
+                    Ok(session) => {
+                        self.fallback.install(session);
+                        self.fallback.started(unit.tag);
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, ?engine, "VideoToolbox did not open a session");
+                        // Only a codec or format VideoToolbox does not decode proves the
+                        // engine cannot take the stream.
+                        let next = if matches!(err, DecodeError::NoDecoder { .. }) {
+                            self.fallback.incompatible()
+                        } else {
+                            self.fallback.unopened()
+                        };
+                        if !next {
+                            return Err(err);
+                        }
+                    }
                 }
             }
+        }
+        // Once no engine takes the stream, its pictures are skipped.
+        let Some(Active {
+            backend: &mut engine,
+            decoder: session,
+        }) = self.fallback.active_mut()
+        else {
+            return Ok(());
         };
         let color_space = session.format.color_space;
-        match session.decode(&sample) {
+        let decoded = session.decode(&sample);
+        match decoded {
             Ok(Some(buffer)) => {
                 self.pictures.fetch_add(1, Ordering::Relaxed);
                 self.newest = Some(Picture {
@@ -321,14 +326,18 @@ impl Decoder {
                 });
                 Ok(())
             }
-            Ok(None) => Ok(()),
-            // The picture a session starts at arrived whole, as the session hands over only
-            // complete units, so failing on it is the session's failure, not the stream's.
-            Err(err) if restarting => {
-                self.advance(&err);
+            // Without temporal processing, VideoToolbox returns each picture before the
+            // decode call returns, so a unit without one failed.
+            Ok(None) => {
+                tracing::warn!(?engine, "VideoToolbox returned no picture");
+                self.fallback.failed();
+                Err(DecodeError::NoPicture)
+            }
+            Err(err) => {
+                tracing::warn!(%err, ?engine, "VideoToolbox failed to decode");
+                self.fallback.failed();
                 Err(err)
             }
-            Err(err) => Err(err),
         }
     }
 
@@ -337,11 +346,25 @@ impl Decoder {
             return Ok(None);
         };
         let tag = Some(picture.tag);
-        let host = HostPicture::new(picture).inspect_err(|err| self.advance(err))?;
-        Ok(Some(DecodedFrame {
-            picture: crate::frame::Picture::Host(host),
-            tag,
-        }))
+        match HostPicture::new(picture) {
+            Ok(host) => {
+                self.fallback.progressed(tag);
+                Ok(Some(DecodedFrame {
+                    picture: crate::frame::Picture::Host(host),
+                    tag,
+                }))
+            }
+            Err(err) => {
+                // A picture in a format the renderer does not take proves the engine cannot
+                // take the stream; any other failure only counts against it.
+                if matches!(err, DecodeError::PixelFormat { .. }) {
+                    self.fallback.incompatible();
+                } else {
+                    self.fallback.failed();
+                }
+                Err(err)
+            }
+        }
     }
 }
 
@@ -437,7 +460,9 @@ impl Session {
                 NonNull::from(&mut session),
             )
         };
-        if status == kVTCouldNotFindVideoDecoderErr {
+        if status == kVTCouldNotFindVideoDecoderErr
+            || status == kVTVideoDecoderUnsupportedDataFormatErr
+        {
             return Err(DecodeError::NoDecoder { codec });
         }
         check("VTDecompressionSessionCreate", status)?;

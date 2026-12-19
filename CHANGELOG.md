@@ -7,8 +7,9 @@
   source builds choose the backends with the `vulkan`, `nvdec` and `vaapi` features.
 - **Software decoding when no hardware decoder takes the stream**, on Linux through FFmpeg's own
   decoders and on macOS through VideoToolbox's.
-  A backend that fails mid-stream hands over to the next one, and `--software-decoding` skips the
-  hardware altogether, the way around a broken hardware decoder.
+  A backend that cannot take the stream, or keeps failing to get past a keyframe, hands over to
+  the next one, and `--software-decoding` skips the hardware altogether, the way around a broken
+  hardware decoder.
   A decoder that falls behind skips to a fresh keyframe instead of letting the picture lag.
 - **Video on macOS and Windows.** VideoToolbox decodes it on macOS, and Media Foundation through
   DXVA on Windows, where HEVC needs Microsoft's HEVC Video Extensions.

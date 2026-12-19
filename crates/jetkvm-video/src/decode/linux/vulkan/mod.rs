@@ -200,7 +200,7 @@ fn picture_size(frame: &Frame) -> Result<FrameSize, DecodeError> {
         return Err(DecodeError::PixelFormat(raw.format));
     }
     let (Ok(width), Ok(height)) = (u32::try_from(raw.width), u32::try_from(raw.height)) else {
-        return Err(DecodeError::PixelFormat(raw.format));
+        return Err(DecodeError::PictureLayout);
     };
     // SAFETY: the frame's reference keeps its frames context alive, and nothing writes the
     // fields read here once the context is initialized.
@@ -208,11 +208,11 @@ fn picture_size(frame: &Frame) -> Result<FrameSize, DecodeError> {
     let (Ok(pool_width), Ok(pool_height)) =
         (u32::try_from(frames.width), u32::try_from(frames.height))
     else {
-        return Err(DecodeError::PixelFormat(raw.format));
+        return Err(DecodeError::PictureLayout);
     };
     let fits = width > 0 && height > 0 && width <= pool_width && height <= pool_height;
     if !fits {
-        return Err(DecodeError::PixelFormat(raw.format));
+        return Err(DecodeError::PictureLayout);
     }
     if raw.data.first().is_none_or(|data| data.is_null()) {
         return Err(DecodeError::Gpu {

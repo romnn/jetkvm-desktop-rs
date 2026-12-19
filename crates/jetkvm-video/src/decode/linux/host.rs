@@ -46,7 +46,8 @@ impl HostPicture {
     /// # Errors
     ///
     /// Returns [`DecodeError::PixelFormat`] for any other format, such as the 10-bit
-    /// `yuv420p10le` of a Main10 stream, and for planes that do not fit their buffers.
+    /// `yuv420p10le` of a Main10 stream, and [`DecodeError::PictureLayout`] for planes that
+    /// do not fit their buffers.
     pub(super) fn new(frame: Frame) -> Result<Self, DecodeError> {
         let raw = frame.get();
         let unsupported = DecodeError::PixelFormat(raw.format);
@@ -93,7 +94,7 @@ impl HostPicture {
         };
         let mut spans = [Span::default(); 3];
         for (span, extent) in spans.iter_mut().zip(extents) {
-            *span = span_of(&frame, extent).ok_or(DecodeError::PixelFormat(raw.format))?;
+            *span = span_of(&frame, extent).ok_or(DecodeError::PictureLayout)?;
         }
         Ok(Self {
             frame,
@@ -236,9 +237,6 @@ mod tests {
     #[test]
     fn plane_past_its_buffer_is_refused() {
         let picture = HostPicture::new(planar_frame(6, 4, 16, -1));
-        assert_that!(
-            matches!(picture, Err(DecodeError::PixelFormat(_))),
-            eq(true)
-        );
+        assert_that!(matches!(picture, Err(DecodeError::PictureLayout)), eq(true));
     }
 }

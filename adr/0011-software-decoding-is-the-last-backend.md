@@ -27,18 +27,48 @@ per thread at 60 frames per second.
   The decoder tries hardware-preferred sessions first and software-only sessions second; the HUD
   names the session `videotoolbox` or `videotoolbox (software)`, as the session reports it.
 - **Windows** keeps hardware only for now.
-- **A backend that fails hands over to the next one:** when it does not open, FFmpeg refuses its
-  hardware frames, it fails on the random-access picture it starts or restarts at, or handing a
-  picture out of it fails.
-  That picture arrived whole, since the session hands over only complete units, so its failure is
-  the backend's, not the stream's.
-  The choice holds until the stream's codec or active sequence changes, on macOS too, and a new
-  sequence counts from its first picture, so a decoder whose backends all failed asks for its
-  keyframe at once.
-  Failures after the restart, on lost or corrupt access units, keep the recovery of
-  [ADR 10](0010-recovery-and-input-have-one-owner-each.md) on the same backend.
-  Once every backend has failed, the stream's pictures are skipped without keyframe requests; this
-  is how a 10-bit Main10 stream ends, which no backend draws.
+- **Progress, not errors, decides when the next backend takes over.**
+  One owner, `Fallback` in `decode/fallback.rs`, holds the backends in order, the one in use,
+  the decoder open on it, and its failed restarts, for Linux's backends and macOS's two ways of
+  asking VideoToolbox alike.
+  - *Incompatible:* a backend that cannot take the stream gives way at once.
+    Only proof counts: FFmpeg refusing the backend's hardware format, a decoded format the
+    renderer does not draw (such as Main10's `yuv420p10le`), or a codec or format the backend
+    reports as unsupported (VideoToolbox's `kVTCouldNotFindVideoDecoderErr` and
+    `kVTVideoDecoderUnsupportedDataFormatErr`).
+  - *Unopened:* a backend that fails to open for another reason, such as memory or a busy
+    device, gives way at once too, unless it is the last.
+  - *Failed restart:* every other failure, a decode error, a failed hand-out or a picture that
+    never came, closes the decoder and keeps the backend, which restarts at the next
+    random-access picture under [ADR 10](0010-recovery-and-input-have-one-owner-each.md)'s
+    rate-limited keyframe requests.
+    A picture never came when more units in a row than the stream's reorder depth gave none:
+    FFmpeg holds back as many pictures as the parameter sets allow even with the low-delay flag
+    (`hevcdec.c:3578-3580` and `refs.c:302-314`, `h264_slice.c:1383-1394`), which it keeps in
+    `has_b_frames`, while VideoToolbox without temporal processing returns each picture at once.
+  - *Three failed restarts in a row* move to the next backend.
+    A picture handed out from a unit after the one decoding restarted at is progress and clears
+    the count; lost and expired units count nothing.
+  - *The last backend is a floor:* failures never end it, only an incompatible stream, whose
+    pictures are then skipped without keyframe requests.
+  - *A new sequence* (a changed active SPS or codec) starts over at the first backend with nothing
+    counted, also once no backend was left; a codec change always closes the decoder.
+
+  Errors cannot decide this, as neither their timing nor their code says whose fault they are, in
+  FFmpeg 9.1:
+  H.264 passes a failed hardware `start_frame`, such as NVDEC out of surfaces, straight back as a
+  decoding error (`h264dec.c:750-753`);
+  VAAPI reports decode errors from damaged input as `EIO` from `vaSyncSurface`
+  (`hwcontext_vaapi.c:866-870`);
+  HEVC turns a damaged slice into success with no picture, on hardware too
+  (`hevcdec.c:3884-3888`);
+  and a hardware decoder can also return nothing at all, which no error shows.
+
+  Two limits follow.
+  A backend that decodes the keyframe and one dependent picture, then fails on the next, keeps
+  recovering instead of moving on: some progress is guaranteed, sustained decoding is not.
+  Three damaged restarts in a row can move a healthy hardware decoder to the next backend until
+  the sequence changes, which the software floor makes cheap.
 - **`--software-decoding`** skips the hardware: the graphics device is an ordinary one, and the
   hardware decoders are never opened.
 - **Threading:** slice threads only, never frame threads, with `AV_CODEC_FLAG_LOW_DELAY`, which
@@ -51,7 +81,8 @@ per thread at 60 frames per second.
   queue holds, 30, and a unit that waited longer than 250 ms since it arrived complete has its
   picture skipped.
   The decoder still takes in its parameter sets, and counts the picture as lost, so decoding
-  starts again at a fresh random-access picture, with ADR 10's keyframe requests.
+  starts again at a fresh random-access picture, with ADR 10's keyframe requests; a unit of
+  parameter sets alone loses nothing, and a picture already decoded is still handed out.
   On a machine that cannot keep up, the picture lags by at most that wait plus the decoding, and
   the HUD shows fewer frames decoded than received.
 
@@ -131,5 +162,6 @@ since no input may be sent to the machine the device is attached to.
 ## References
 
 - `crates/jetkvm-video/src/decode/linux/software.rs`, `crates/jetkvm-video/src/decode/linux/host.rs`
+- `crates/jetkvm-video/src/decode/fallback.rs`
 - `crates/jetkvm-video/examples/decode.rs`
 - `MAX_UNIT_WAIT` in `crates/jetkvm-desktop/src/pipeline.rs`

@@ -10,11 +10,9 @@
 //! - `software`: FFmpeg's own decoders on the CPU, each picture in host memory.
 //!
 //! The hardware backends are skipped when the context allows no hardware.
-//! A backend stays chosen while it works for the stream's configuration.
-//! When it fails to open, FFmpeg refuses to configure hardware frames on it, or handing a
-//! picture out of it fails, the next backend takes over until the configuration changes.
-//! Once every backend has failed, the stream's pictures are skipped without asking for
-//! keyframes.
+//! [`Fallback`] decides when the next backend takes over: at once when a backend does not
+//! open or cannot take the stream's format, and after three failed restarts in a row
+//! otherwise; the last backend gives way only to a stream it cannot take.
 //!
 //! The decoder owns recovery: after lost access units or a failed decode it skips pictures
 //! until the next random-access picture, and a decoder only ever opens at one.
@@ -52,6 +50,7 @@ use ffmpeg_sys_next as ffi;
 use self::ffmpeg::{BufferRef, CodecContext, Frame, Packet, check, ffmpeg_error};
 use crate::decode::Acceleration;
 use crate::decode::annex_b::FirstSlice;
+use crate::decode::fallback::{Active, Fallback};
 use crate::decode::stream::Feed;
 use crate::frame::{AccessUnit, Codec, DecodedFrame, Picture};
 
@@ -84,9 +83,16 @@ pub enum DecodeError {
         /// The driver's description of the error.
         message: String,
     },
-    /// The hardware returned a pixel format the renderer does not draw.
+    /// The decoder returned a pixel format the renderer does not draw.
     #[error("unsupported decoded pixel format {0}")]
     PixelFormat(i32),
+    /// A decoded picture's planes do not lie within its buffers or its pool.
+    #[error("the decoded picture's planes do not fit its buffers")]
+    PictureLayout,
+    /// The decoder completed no picture for more access units in a row than the stream
+    /// may hold back.
+    #[error("the decoder returned no picture for a whole access unit")]
+    NoPicture,
     /// A picture uses a parameter set the stream has not carried.
     #[error("a picture refers to a parameter set the stream has not carried")]
     MissingParameterSets,
@@ -148,17 +154,10 @@ fn backends(video: &VideoContext) -> Vec<Box<dyn Backend>> {
 }
 
 pub(crate) struct Decoder {
-    /// The enabled backends that can run here, in the order they are preferred.
-    backends: Vec<Box<dyn Backend>>,
+    /// The backends, which one decodes, and the decoder open on it.
+    fallback: Fallback<Box<dyn Backend>, OpenDecoder>,
     /// The stream's parameter sets, for its codec.
     feed: Option<Feed>,
-    /// The sequence parameter set of the last picture sent, which with the codec decides
-    /// whether a backend takes the stream.
-    sequence: Option<Vec<u8>>,
-    /// The index of the first backend that has not failed for the codec and sequence,
-    /// which `open` runs on; past the last once every backend has failed.
-    backend: usize,
-    open: Option<OpenDecoder>,
     /// Whether pictures are skipped until the next random-access picture.
     recovering: bool,
     /// Gains one for each picture FFmpeg completes.
@@ -168,11 +167,8 @@ pub(crate) struct Decoder {
 impl Decoder {
     pub(crate) fn with_context(video: &VideoContext, pictures: Arc<AtomicU64>) -> Self {
         Self {
-            backends: backends(video),
+            fallback: Fallback::new(backends(video)),
             feed: None,
-            sequence: None,
-            backend: 0,
-            open: None,
             // Decoding starts at a random-access picture.
             recovering: true,
             pictures,
@@ -180,14 +176,11 @@ impl Decoder {
     }
 
     pub(crate) fn needs_keyframe(&self) -> bool {
-        self.recovering && self.backend < self.backends.len()
+        self.recovering && !self.fallback.exhausted()
     }
 
     pub(crate) fn backend(&self) -> Option<&'static str> {
-        self.open.as_ref()?;
-        self.backends
-            .get(self.backend)
-            .map(|backend| backend.name())
+        self.fallback.active().map(|active| active.backend.name())
     }
 
     pub(crate) fn decode(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
@@ -203,21 +196,20 @@ impl Decoder {
     }
 
     pub(crate) fn skip(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
-        // The pictures after this one may depend on it, so decoding resumes at the next
-        // random-access picture.
-        self.recovering = true;
-        self.take_in(unit.codec, unit.data)?;
+        // The pictures after a skipped picture, or after a loss before it, may depend on
+        // what is missing, so decoding resumes at the next random-access picture.
+        let picture = self.take_in(unit.codec, unit.data)?.is_some();
+        self.recovering |= unit.after_loss || picture;
         Ok(())
     }
 
     /// Takes in the parameter sets of `data`, an access unit of `codec`, and returns the
     /// first slice of its picture, if it has one.
     fn take_in(&mut self, codec: Codec, data: &[u8]) -> Result<Option<FirstSlice>, DecodeError> {
-        // A new codec needs a new decoder, and its sequence gives every backend another
-        // chance.
+        // A new codec needs a new decoder.
         if self.feed.as_ref().is_some_and(|feed| feed.codec() != codec) {
             self.feed = None;
-            self.open = None;
+            self.fallback.close();
             self.recovering = true;
         }
         self.feed
@@ -236,20 +228,11 @@ impl Decoder {
             return Ok(());
         };
         let feed = self.feed.get_or_insert_with(|| Feed::new(codec));
-
-        // A new sequence gives every backend another chance: on the first one FFmpeg
-        // follows it itself, and any other makes way for a decoder on the first.
-        // It counts from its first picture on, so that a decoder whose backends all failed
-        // asks for a keyframe of the new sequence at once.
+        // A new sequence counts from its first picture on, so that a decoder no backend
+        // took asks for a keyframe of the new sequence at once.
         let chain = feed.chain(slice);
-        if let Ok(chain) = chain
-            && self.sequence.as_deref() != Some(chain.sequence())
-        {
-            if self.backend != 0 {
-                self.open = None;
-            }
-            self.backend = 0;
-            self.sequence = Some(chain.sequence().to_vec());
+        if let Ok(chain) = chain {
+            self.fallback.sequence(chain.sequence());
         }
         // FFmpeg is sent only pictures, and while recovering only those decoding can start
         // at.
@@ -257,85 +240,108 @@ impl Decoder {
             return Ok(());
         }
         chain?;
-        // A decoder opens only at a picture decoding can start at, and only while a
-        // backend is left that has not failed for this configuration.
-        if self.open.is_none() && (!slice.random_access || self.backend >= self.backends.len()) {
-            self.recovering = true;
-            return Ok(());
-        }
-
-        let mut open = if let Some(open) = self.open.take() {
-            open
-        } else {
-            let open = open_next(&self.backends, &mut self.backend, codec)?;
+        // Decoding (re)starts at this picture when it ends recovery or opens a decoder,
+        // which happens only at a picture decoding can start at.
+        let starts_here = self.recovering || !self.fallback.is_open();
+        if !self.fallback.is_open() {
+            if !slice.random_access {
+                self.recovering = true;
+                return Ok(());
+            }
+            if !open(&mut self.fallback, codec)? {
+                return Ok(());
+            }
             feed.decoder_opened();
-            open
+        }
+        if starts_here {
+            self.fallback.started(tag);
+        }
+        let packet = feed.packet(slice, data)?;
+        let Some(Active { decoder: open, .. }) = self.fallback.active_mut() else {
+            return Ok(());
         };
-        // A picture that starts decoding arrived whole, as the session hands over only
-        // complete units, so failing on it is the backend's failure, not the stream's.
-        let restarting = self.recovering;
-        match open.send(&feed.packet(slice, data)?, tag, &self.pictures) {
+        let sent = open.send(&packet, tag, &self.pictures);
+        let refused = open.refused();
+        match &sent {
             Ok(()) => {
                 if slice.random_access {
                     self.recovering = false;
                 }
-                self.open = Some(open);
-                Ok(())
             }
             Err(err) => {
-                // The decoder is reopened at the next random-access picture, on the next
-                // backend when this one refused the stream or failed to start on it.
-                if open.refused() || restarting {
-                    let backend = self
-                        .backends
-                        .get(self.backend)
-                        .map(|backend| backend.name());
-                    tracing::warn!(%err, ?backend, ?codec, "the backend failed on this stream");
-                    self.backend += 1;
+                let backend = self.fallback.backend().map(|backend| backend.name());
+                tracing::warn!(%err, ?backend, ?codec, refused, "decoding failed on the backend");
+                // A refused hardware format proves the backend cannot take the stream;
+                // any other failure only counts against it.
+                if refused {
+                    self.fallback.incompatible();
+                } else {
+                    self.fallback.failed();
                 }
-                Err(err)
             }
         }
+        sent
     }
 
     pub(crate) fn take_picture(&mut self) -> Result<Option<DecodedFrame>, DecodeError> {
-        let (Some(open), Some(backend)) = (self.open.as_mut(), self.backends.get_mut(self.backend))
-        else {
+        let Some(Active { backend, decoder }) = self.fallback.active_mut() else {
             return Ok(None);
         };
-        let picture = open.take_picture(backend.as_mut());
-        if let Err(err) = &picture {
-            // Handing pictures out of this backend fails, so the next one takes over at the
-            // next random-access picture.
-            tracing::warn!(%err, backend = backend.name(), "the backend failed");
-            self.open = None;
-            self.backend += 1;
-            self.recovering = true;
+        let name = backend.name();
+        let picture = decoder.take_picture(backend.as_mut());
+        match &picture {
+            Ok(frame) => self
+                .fallback
+                .progressed(frame.as_ref().and_then(DecodedFrame::tag)),
+            Err(err) => {
+                tracing::warn!(%err, backend = name, "handing a picture out failed");
+                // A picture in a format the renderer does not take proves the backend
+                // cannot take the stream; any other failure only counts against it.
+                if matches!(err, DecodeError::PixelFormat(_)) {
+                    self.fallback.incompatible();
+                } else {
+                    self.fallback.failed();
+                }
+                self.recovering = true;
+            }
         }
         picture
     }
 }
 
-/// Opens a decoder on the first of `backends` that opens, from index `backend` on, which
-/// it leaves at the backend that opened.
-fn open_next(
-    backends: &[Box<dyn Backend>],
-    backend: &mut usize,
+/// Opens a decoder for `codec` on the current backend of `fallback`, or on the next ones as each
+/// proves unable to; returns `false`, quietly, once no backend takes the stream.
+///
+/// # Errors
+///
+/// Returns [`DecodeError`] when the last backend does not open, or the last that could
+/// does not take the stream.
+fn open(
+    fallback: &mut Fallback<Box<dyn Backend>, OpenDecoder>,
     codec: Codec,
-) -> Result<OpenDecoder, DecodeError> {
-    while let Some(candidate) = backends.get(*backend) {
-        match OpenDecoder::open(codec, candidate.as_ref()) {
+) -> Result<bool, DecodeError> {
+    while let Some(backend) = fallback.backend() {
+        let name = backend.name();
+        match OpenDecoder::open(codec, backend.as_ref()) {
             Ok(open) => {
-                tracing::info!(backend = candidate.name(), ?codec, "decoder open");
-                return Ok(open);
+                tracing::info!(backend = name, ?codec, "decoder open");
+                fallback.install(open);
+                return Ok(true);
             }
             Err(err) => {
-                tracing::info!(%err, backend = candidate.name(), "backend unavailable");
-                *backend += 1;
+                tracing::info!(%err, backend = name, "backend unavailable");
+                let next = if matches!(err, DecodeError::Unsupported { .. }) {
+                    fallback.incompatible()
+                } else {
+                    fallback.unopened()
+                };
+                if !next {
+                    return Err(err);
+                }
             }
         }
     }
-    Err(DecodeError::Unsupported { codec })
+    Ok(false)
 }
 
 /// What the decoder asked FFmpeg for, and whether FFmpeg offered it.
@@ -347,6 +353,7 @@ struct Negotiation {
     /// Whether the backend cannot take the stream: FFmpeg offered no `wanted` format, which
     /// it does when the hardware cannot take the stream's configuration or failed to set up
     /// frames for it, or the backend's own frames could not be set up.
+    /// It is the one decoding failure that proves a backend incompatible.
     refused: AtomicBool,
 }
 
@@ -362,6 +369,8 @@ struct OpenDecoder {
     received: Frame,
     /// The newest completed picture, still on the hardware, or an empty frame.
     newest: Frame,
+    /// The picture units sent in a row since the decoder last completed a picture.
+    unanswered: c_int,
 }
 
 impl OpenDecoder {
@@ -382,11 +391,8 @@ impl OpenDecoder {
                 device,
                 frames,
             }) => {
-                let wanted =
-                    hardware_format(decoder, device_type).ok_or_else(|| DecodeError::Ffmpeg {
-                        step: "avcodec_get_hw_config",
-                        message: "the decoder has no configuration for this device".into(),
-                    })?;
+                let wanted = hardware_format(decoder, device_type)
+                    .ok_or(DecodeError::Unsupported { codec })?;
                 let negotiation = Negotiation {
                     wanted,
                     frames,
@@ -402,6 +408,7 @@ impl OpenDecoder {
             packet: Packet::alloc()?,
             received: Frame::alloc()?,
             newest: Frame::alloc()?,
+            unanswered: 0,
         };
         // SAFETY: the context is freshly allocated and exclusively owned.
         // A device reference moves into it, and freeing the context releases it.
@@ -446,16 +453,33 @@ impl OpenDecoder {
 
     /// Decodes `data`, an access unit tagged `tag`, keeping the newest picture it completes
     /// and counting each in `pictures`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError::NoPicture`] once more units in a row than the stream may hold
+    /// back for reordering completed no picture.
     fn send(&mut self, data: &[u8], tag: u64, pictures: &AtomicU64) -> Result<(), DecodeError> {
         self.packet.fill(data)?;
         // FFmpeg hands the timestamp of the packet that carried a picture out with the
         // picture.
         // SAFETY: `self.packet` is exclusively owned and valid.
         unsafe { (*self.packet.as_ptr()).pts = tag.cast_signed() };
+        let before = pictures.load(Ordering::Relaxed);
         let result = self.send_and_drain(pictures);
         // SAFETY: `self.packet` is exclusively owned and valid.
         unsafe { ffi::av_packet_unref(self.packet.as_ptr()) };
-        result
+        result?;
+        if pictures.load(Ordering::Relaxed) == before {
+            self.unanswered += 1;
+        } else {
+            self.unanswered = 0;
+        }
+        // With the low-delay flag and no frame threading, FFmpeg holds pictures back only
+        // as far as the stream's reorder depth asks, which it keeps in `has_b_frames`.
+        if self.unanswered > self.codec_context.get().has_b_frames {
+            return Err(DecodeError::NoPicture);
+        }
+        Ok(())
     }
 
     /// Sends the packet and drains every completed picture, retrying the send once when
@@ -668,7 +692,7 @@ mod tests {
             after_loss: false,
             tag: 0,
         })?;
-        assert_that!(decoder.open.is_none(), eq(true));
+        assert_that!(decoder.fallback.is_open(), eq(false));
         assert_that!(decoder.recovering, eq(true));
         Ok(())
     }
@@ -771,34 +795,159 @@ mod tests {
         Ok(())
     }
 
-    /// A backend that fails on the keyframe it restarts at, which arrived whole, gives way
-    /// to the next backend, as a refusal does.
-    #[test]
-    fn failure_on_the_restarting_keyframe_moves_to_the_next_backend() -> googletest::Result<()> {
+    /// A software backend under a name of its own, to tell backends apart.
+    struct Named(&'static str);
+
+    impl Backend for Named {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+
+        fn hardware(&self) -> Result<Option<Hardware>, DecodeError> {
+            Ok(None)
+        }
+
+        fn picture(&mut self, frame: Frame) -> Result<Picture, DecodeError> {
+            Ok(Picture::Host(HostPicture::new(frame)?))
+        }
+    }
+
+    /// Returns a decoder with the backends `names`, in their order, that has taken in the
+    /// H.265 frame's parameter sets.
+    fn decoder_with(names: &[&'static str]) -> googletest::Result<Decoder> {
         let mut decoder = Decoder::with_context(&VideoContext::software(), Arc::default());
-        decoder.backends = vec![Box::new(software::Software), Box::new(software::Software)];
+        let backends = names
+            .iter()
+            .map(|&name| Box::new(Named(name)) as Box<dyn Backend>)
+            .collect();
+        decoder.fallback = Fallback::new(backends);
         decoder.decode(unit(Codec::H265, &H265_SEQUENCE, 0))?;
-        decoder.decode(unit(Codec::H265, &H265_PICTURE, 1))?;
-        // FFmpeg conceals broken slices unless told to fail on them, which here stands in
-        // for a backend that fails.
-        let open = decoder.open.as_ref().or_fail()?;
+        Ok(decoder)
+    }
+
+    /// Restarts at the keyframe tagged `tag`, hands its picture out, and then fails on a
+    /// broken keyframe.
+    ///
+    /// FFmpeg conceals broken slices unless told to fail on them, which here stands in for
+    /// a backend that fails.
+    fn restart_and_fail(decoder: &mut Decoder, tag: u64) -> googletest::Result<()> {
+        decoder.decode(unit(Codec::H265, &H265_PICTURE, tag))?;
+        assert_that!(
+            decoder.take_picture()?.and_then(|frame| frame.tag()),
+            some(eq(tag))
+        );
+        let open = decoder.fallback.active_mut().or_fail()?.decoder;
         // SAFETY: the context is open and owned by the decoder, and nothing else uses it.
         unsafe {
             (*open.codec_context.as_ptr()).err_recognition |= ffi::AV_EF_EXPLODE;
         }
-        let broken = AccessUnit {
-            after_loss: true,
-            ..unit(Codec::H265, &H265_BROKEN_PICTURE, 2)
-        };
-        assert_that!(decoder.decode(broken), err(anything()));
-        assert_that!(decoder.backend, eq(1));
+        verify_that!(
+            decoder.decode(unit(Codec::H265, &H265_BROKEN_PICTURE, tag + 1)),
+            err(anything())
+        )
+    }
+
+    /// Returns the name of the backend the next decoder opens on.
+    fn current(decoder: &Decoder) -> Option<&'static str> {
+        decoder.fallback.backend().map(|backend| backend.name())
+    }
+
+    /// One broken keyframe neither moves a backend on nor ends the last one, which decodes
+    /// again at the next keyframe.
+    #[test]
+    fn one_broken_keyframe_keeps_the_backend() -> googletest::Result<()> {
+        for names in [&["first", "last"][..], &["last"]] {
+            let mut decoder = decoder_with(names)?;
+            restart_and_fail(&mut decoder, 1)?;
+            assert_that!(decoder.needs_keyframe(), eq(true));
+            assert_that!(current(&decoder), some(eq(names[0])));
+            decoder.decode(unit(Codec::H265, &H265_PICTURE, 3))?;
+            assert_that!(decoder.backend(), some(eq(names[0])));
+        }
+        Ok(())
+    }
+
+    /// A backend that hands out the keyframes it restarts at but fails on what follows
+    /// gives way after three restarts, while the last backend never does.
+    #[test]
+    fn three_failed_restarts_move_on() -> googletest::Result<()> {
+        let mut decoder = decoder_with(&["first", "last"])?;
+        for tag in [1, 3, 5] {
+            restart_and_fail(&mut decoder, tag)?;
+        }
+        assert_that!(current(&decoder), some(eq("last")));
+        for tag in [7, 9, 11, 13] {
+            restart_and_fail(&mut decoder, tag)?;
+        }
+        assert_that!(current(&decoder), some(eq("last")));
         assert_that!(decoder.needs_keyframe(), eq(true));
-        decoder.decode(unit(Codec::H265, &H265_PICTURE, 3))?;
-        assert_that!(decoder.backend, eq(1));
+        Ok(())
+    }
+
+    /// A unit that should give a picture and gives none counts as a failed restart and
+    /// asks for a keyframe.
+    #[test]
+    fn a_unit_without_a_picture_fails() -> googletest::Result<()> {
+        let mut decoder = decoder_with(&["first", "last"])?;
+        decoder.decode(unit(Codec::H265, &H265_PICTURE, 1))?;
+        assert_that!(
+            decoder.decode(unit(Codec::H265, &H265_BROKEN_PICTURE, 2)),
+            err(pat!(DecodeError::NoPicture))
+        );
+        assert_that!(decoder.needs_keyframe(), eq(true));
+        assert_that!(decoder.fallback.is_open(), eq(false));
+        assert_that!(current(&decoder), some(eq("first")));
+        Ok(())
+    }
+
+    /// A stream that holds a picture back for reordering gives none for its first unit,
+    /// which is no failure.
+    #[test]
+    fn reordering_delay_is_no_failure() -> googletest::Result<()> {
+        let mut decoder = Decoder::with_context(&VideoContext::software(), Arc::default());
+        decoder.decode(unit(Codec::H264, &H264_REORDERED_KEYFRAME, 0))?;
+        assert_that!(decoder.take_picture()?, none());
+        assert_that!(decoder.needs_keyframe(), eq(false));
+        decoder.decode(unit(Codec::H264, &H264_REORDERED_PREDICTED, 1))?;
         assert_that!(
             decoder.take_picture()?.and_then(|frame| frame.tag()),
-            some(eq(3))
+            some(eq(0))
         );
+        Ok(())
+    }
+
+    /// A new sequence goes back to the first backend.
+    #[test]
+    fn a_new_sequence_goes_back_to_the_first_backend() -> googletest::Result<()> {
+        let mut decoder = decoder_with(&["first", "last"])?;
+        for tag in [1, 3, 5] {
+            restart_and_fail(&mut decoder, tag)?;
+        }
+        assert_that!(current(&decoder), some(eq("last")));
+        decoder.decode(unit(Codec::H264, &H264_SEQUENCE, 7))?;
+        decoder.decode(unit(Codec::H264, &H264_PICTURE, 8))?;
+        assert_that!(decoder.backend(), some(eq("first")));
+        Ok(())
+    }
+
+    /// An expired unit of parameter sets alone loses no picture, so decoding goes on, unless
+    /// a loss came before it.
+    #[test]
+    fn expired_parameter_sets_start_no_recovery() -> googletest::Result<()> {
+        let mut decoder = Decoder::with_context(&VideoContext::software(), Arc::default());
+        decoder.decode(unit(Codec::H265, &H265_SEQUENCE, 0))?;
+        decoder.decode(unit(Codec::H265, &H265_PICTURE, 1))?;
+        decoder.skip(unit(Codec::H265, &H265_SEQUENCE, 2))?;
+        assert_that!(decoder.needs_keyframe(), eq(false));
+        assert_that!(
+            decoder.take_picture()?.and_then(|frame| frame.tag()),
+            some(eq(1))
+        );
+        decoder.skip(AccessUnit {
+            after_loss: true,
+            ..unit(Codec::H265, &H265_SEQUENCE, 3)
+        })?;
+        assert_that!(decoder.needs_keyframe(), eq(true));
         Ok(())
     }
 
@@ -825,6 +974,17 @@ mod tests {
         0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xc1, 0x73, 0xc0, 0x89, 0x00, 0x00, 0x01, 0x28, 0x01,
         0xad, 0xe0, 0xce, 0x1f, 0xbf, 0x0b, 0x80,
     ];
+
+    /// The SPS, PPS and IDR picture of a 16x16 grey stream that x264 encoded with one
+    /// B-frame, so its SPS lets the decoder hold one picture back.
+    const H264_REORDERED_KEYFRAME: [u8; 43] = [
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x4d, 0x40, 0x0a, 0xf6, 0xf6, 0x02, 0x20, 0x00, 0x00, 0x03,
+        0x00, 0x20, 0x00, 0x00, 0x06, 0x41, 0xe2, 0x44, 0xa7, 0x00, 0x00, 0x00, 0x01, 0x68, 0xce,
+        0x0f, 0xc8, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x03, 0xa2, 0x62, 0x80, 0xe0,
+    ];
+    /// The P picture after that keyframe in decoding order.
+    const H264_REORDERED_PREDICTED: [u8; 10] =
+        [0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x28, 0x02, 0xe9, 0x40];
 
     /// That frame's PPS and IDR picture with a slice type no decoder knows, 3, in its
     /// slice header.

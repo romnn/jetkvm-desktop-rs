@@ -167,10 +167,10 @@ impl Decoder {
     }
 
     pub(crate) fn skip(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
-        // The pictures after this one may depend on it, so decoding resumes at the next
-        // random-access picture.
-        self.recovering = true;
-        self.take_in(unit)?;
+        // The pictures after a skipped picture, or after a loss before it, may depend on
+        // what is missing, so decoding resumes at the next random-access picture.
+        let picture = self.take_in(unit)?.is_some();
+        self.recovering |= unit.after_loss || picture;
         Ok(())
     }
 
