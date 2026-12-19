@@ -109,10 +109,11 @@ impl<B, D> Fallback<B, D> {
         self.failed_restarts = 0;
     }
 
-    /// Notes that the picture of the unit tagged `tag` was handed out: one after the
-    /// picture decoding restarted at shows the backend gets past it.
+    /// Notes that the picture of the unit tagged `tag` was handed out: one tagged after the
+    /// picture decoding restarted at shows the backend gets past it, while a late one from
+    /// before shows nothing.
     pub(crate) fn progressed(&mut self, tag: Option<u64>) {
-        if tag.is_some() && tag != self.started_at {
+        if tag.is_some_and(|tag| self.started_at.is_none_or(|start| tag > start)) {
             self.failed_restarts = 0;
         }
     }
@@ -209,6 +210,33 @@ mod tests {
         fallback.progressed(Some(3));
         fallback.failed();
         fail_after_keyframe(&mut fallback, 4);
+        assert_that!(fallback.backend(), some(eq(&"first")));
+    }
+
+    /// A late picture from before the restart is no progress.
+    #[test]
+    fn a_picture_from_before_the_restart_is_no_progress() {
+        let mut fallback = two_backends();
+        for tag in [10, 11] {
+            fail_after_keyframe(&mut fallback, tag);
+        }
+        fallback.install(());
+        fallback.started(12);
+        fallback.progressed(Some(9));
+        fallback.failed();
+        assert_that!(fallback.backend(), some(eq(&"last")));
+    }
+
+    /// The picture a decoder holds goes with it when a new sequence closes it, so it is
+    /// never handed out, nor counted, on the backend chosen for that sequence.
+    #[test]
+    fn a_pending_picture_goes_with_its_decoder() {
+        let mut fallback = Fallback::<&str, Option<u64>>::new(vec!["first", "last"]);
+        fallback.sequence(b"one");
+        assert_that!(fallback.unopened(), eq(true));
+        fallback.install(Some(7));
+        fallback.sequence(b"two");
+        assert_that!(fallback.active().is_none(), eq(true));
         assert_that!(fallback.backend(), some(eq(&"first")));
     }
 

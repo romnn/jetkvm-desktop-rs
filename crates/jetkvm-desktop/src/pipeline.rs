@@ -314,7 +314,8 @@ pub fn spawn_decoder(
                 // and only the parameter sets of a frame that waited too long.
                 for encoded in queued.drain(..) {
                     let tag = next_tag;
-                    next_tag = next_tag.wrapping_add(1);
+                    // Tags grow without wrapping, as the decoder orders pictures by them.
+                    next_tag += 1;
                     let dequeued = encoded.intake.map(|intake| (intake, Instant::now()));
                     let expired = encoded.handed_over.elapsed() > MAX_UNIT_WAIT;
                     let unit = access_unit(&encoded, tag);

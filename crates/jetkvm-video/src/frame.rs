@@ -23,6 +23,9 @@ pub struct AccessUnit<'a> {
     pub after_loss: bool,
     /// A number of the caller's choosing that the picture decoded from this unit carries,
     /// as [`DecodedFrame::tag`].
+    ///
+    /// Tags grow from each unit to the next, so the decoder can tell a late picture from
+    /// one decoded after it restarted.
     pub tag: u64,
 }
 

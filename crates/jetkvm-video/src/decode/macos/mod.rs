@@ -8,9 +8,11 @@
 //! [`HostPicture`] keeps the newest buffer locked for reading, so the renderer uploads its
 //! planes straight from the memory the decoder wrote, which Apple silicon shares with the GPU.
 //!
-//! The decoder owns its recovery: without a session it discards pictures until the next
-//! random-access picture, while the store keeps taking in parameter sets, and lost access
-//! units close the session.
+//! The decoder owns its recovery: after lost access units or a failed decode it discards
+//! pictures until the next random-access picture, while the store keeps taking in parameter
+//! sets.
+//! The session stays across lost units, with the picture it decoded last, and closes only on
+//! a failure or a change of configuration, taking that picture with it.
 //! [`Fallback`] decides when software-only sessions take over from hardware-preferred ones:
 //! at once when a session does not open or cannot take the stream's format, and after
 //! three failed restarts in a row otherwise.
@@ -122,13 +124,13 @@ pub enum DecodeError {
 
 pub(crate) struct Decoder {
     /// The ways VideoToolbox is asked to decode, which one is used, and the session open
-    /// with it: none until a random-access picture starts one, at the start, after lost
-    /// access units, and after a failure.
+    /// with it: none until a random-access picture starts one, and after a failure or a
+    /// change of configuration.
     fallback: Fallback<Engine, Session>,
     /// The parameter sets of the stream, for its codec.
     store: Option<Store>,
-    /// The newest decoded picture that has not been taken.
-    newest: Option<Picture>,
+    /// Whether pictures are skipped until the next random-access picture.
+    recovering: bool,
     /// Gains one for each picture VideoToolbox completes.
     pictures: Arc<AtomicU64>,
 }
@@ -160,13 +162,14 @@ impl Decoder {
         Self {
             fallback: Fallback::new(engines),
             store: None,
-            newest: None,
+            // Decoding starts at a random-access picture.
+            recovering: true,
             pictures,
         }
     }
 
     pub(crate) fn needs_keyframe(&self) -> bool {
-        !self.fallback.is_open() && !self.fallback.exhausted()
+        self.recovering && !self.fallback.exhausted()
     }
 
     pub(crate) fn backend(&self) -> Option<&'static str> {
@@ -176,29 +179,25 @@ impl Decoder {
     }
 
     pub(crate) fn decode(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
-        if unit.after_loss {
-            // The pictures that follow may depend on lost ones, so decoding restarts at the
-            // next random-access picture.
-            self.fallback.close();
-        }
+        // The pictures after a loss may depend on lost ones, whatever this unit carries, so
+        // decoding resumes at the next random-access picture.
+        self.recovering |= unit.after_loss;
         let decoded = self.decode_unit(unit);
         if decoded.is_err() {
-            // Decoding restarts at the next random-access picture, and a picture decoded
-            // before the failure is not shown after it.
-            self.fallback.close();
-            self.newest = None;
+            // Decoding resumes at the next random-access picture.
+            self.recovering = true;
         }
         decoded
     }
 
     pub(crate) fn skip(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
-        // The pictures after a skipped picture, or after a loss before it, may depend on
-        // what is missing, so decoding restarts at the next random-access picture; a
-        // picture already decoded stays to be handed out.
+        // The pictures after a loss before this unit, or after its skipped picture, may
+        // depend on what is missing, so decoding resumes at the next random-access picture;
+        // the loss counts even when the unit cannot be read, and a picture already decoded
+        // stays to be handed out.
+        self.recovering |= unit.after_loss;
         let picture = self.take_in(unit)?.is_some();
-        if unit.after_loss || picture {
-            self.fallback.close();
-        }
+        self.recovering |= picture;
         Ok(())
     }
 
@@ -212,6 +211,7 @@ impl Decoder {
         {
             self.store = None;
             self.fallback.close();
+            self.recovering = true;
         }
         let store = self.store.get_or_insert_with(|| Store::new(unit.codec));
 
@@ -245,6 +245,10 @@ impl Decoder {
         if let Some(chain) = chain {
             self.fallback.sequence(chain.sequence());
         }
+        // While recovering, only a picture decoding can start at is decoded.
+        if self.recovering && !slice.random_access {
+            return Ok(());
+        }
 
         // A running session decodes the picture while its format matches the chain or
         // VideoToolbox accepts the change; only a keyframe may replace it.
@@ -270,12 +274,15 @@ impl Decoder {
             self.fallback.close();
         }
 
+        // Decoding (re)starts at this picture when it ends recovery or opens a session.
+        let starts_here = self.recovering || !self.fallback.is_open();
         if !self.fallback.is_open() {
             // The only place a session starts: a random-access picture whose parameter
             // sets have all arrived.
             // Dependent pictures before it are discarded, and a keyframe missing a set
             // fails, so that the caller asks for another.
             if !slice.random_access {
+                self.recovering = true;
                 return Ok(());
             }
             let chain = chain.ok_or(DecodeError::MissingParameterSets)?;
@@ -287,7 +294,6 @@ impl Decoder {
                 match Session::open(unit.codec, format, engine) {
                     Ok(session) => {
                         self.fallback.install(session);
-                        self.fallback.started(unit.tag);
                         break;
                     }
                     Err(err) => {
@@ -306,6 +312,9 @@ impl Decoder {
                 }
             }
         }
+        if starts_here {
+            self.fallback.started(unit.tag);
+        }
         // Once no engine takes the stream, its pictures are skipped.
         let Some(Active {
             backend: &mut engine,
@@ -319,11 +328,14 @@ impl Decoder {
         match decoded {
             Ok(Some(buffer)) => {
                 self.pictures.fetch_add(1, Ordering::Relaxed);
-                self.newest = Some(Picture {
+                session.newest = Some(Picture {
                     buffer,
                     color_space,
                     tag: unit.tag,
                 });
+                if slice.random_access {
+                    self.recovering = false;
+                }
                 Ok(())
             }
             // Without temporal processing, VideoToolbox returns each picture before the
@@ -342,7 +354,11 @@ impl Decoder {
     }
 
     pub(crate) fn take_picture(&mut self) -> Result<Option<DecodedFrame>, DecodeError> {
-        let Some(picture) = self.newest.take() else {
+        let Some(picture) = self
+            .fallback
+            .active_mut()
+            .and_then(|active| active.decoder.newest.take())
+        else {
             return Ok(None);
         };
         let tag = Some(picture.tag);
@@ -362,6 +378,7 @@ impl Decoder {
                 } else {
                     self.fallback.failed();
                 }
+                self.recovering = true;
                 Err(err)
             }
         }
@@ -418,6 +435,9 @@ struct Session {
     decompression: CFRetained<VTDecompressionSession>,
     /// Names how the session decodes, as it says once opened, or `None` when it does not.
     backend: Option<&'static str>,
+    /// The newest picture the session decoded that has not been taken, which goes when the
+    /// session does.
+    newest: Option<Picture>,
 }
 
 impl Session {
@@ -474,6 +494,7 @@ impl Session {
             format,
             decompression,
             backend,
+            newest: None,
         })
     }
 

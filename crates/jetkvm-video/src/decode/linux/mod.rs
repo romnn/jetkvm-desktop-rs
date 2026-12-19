@@ -196,10 +196,12 @@ impl Decoder {
     }
 
     pub(crate) fn skip(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
-        // The pictures after a skipped picture, or after a loss before it, may depend on
-        // what is missing, so decoding resumes at the next random-access picture.
+        // The pictures after a loss before this unit, or after its skipped picture, may
+        // depend on what is missing, so decoding resumes at the next random-access picture;
+        // the loss counts even when the unit cannot be read.
+        self.recovering |= unit.after_loss;
         let picture = self.take_in(unit.codec, unit.data)?.is_some();
-        self.recovering |= unit.after_loss || picture;
+        self.recovering |= picture;
         Ok(())
     }
 
@@ -792,6 +794,24 @@ mod tests {
             decoder.take_picture()?.and_then(|frame| frame.tag()),
             some(eq(3))
         );
+        Ok(())
+    }
+
+    /// A loss before an expired unit counts even when the unit cannot be read.
+    #[test]
+    fn a_loss_before_an_unreadable_expired_unit_counts() -> googletest::Result<()> {
+        let mut decoder = Decoder::with_context(&VideoContext::software(), Arc::default());
+        decoder.decode(unit(Codec::H265, &H265_SEQUENCE, 0))?;
+        decoder.decode(unit(Codec::H265, &H265_PICTURE, 1))?;
+        assert_that!(decoder.needs_keyframe(), eq(false));
+        // An SPS that ends right after its header.
+        let truncated = [0x00, 0x00, 0x00, 0x01, 0x42, 0x01];
+        let skipped = decoder.skip(AccessUnit {
+            after_loss: true,
+            ..unit(Codec::H265, &truncated, 2)
+        });
+        assert_that!(skipped, err(anything()));
+        assert_that!(decoder.needs_keyframe(), eq(true));
         Ok(())
     }
 

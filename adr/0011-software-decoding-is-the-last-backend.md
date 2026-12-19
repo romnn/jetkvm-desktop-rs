@@ -3,7 +3,7 @@
 **Status:** proposed · **Date:** 2026-12-19
 
 Supersedes the sentence of [ADR 3](0003-hardware-decoding-per-platform.md) that there is no
-software decoder, and refines "No frame is lost" in
+software decoder, and its sentence that macOS drops its session after lost access units, and refines "No frame is lost" in
 [ADR 9](0009-latency-first-reliable-on-every-machine.md) for a decoder that cannot keep up.
 
 ## Context
@@ -47,8 +47,13 @@ per thread at 60 frames per second.
     (`hevcdec.c:3578-3580` and `refs.c:302-314`, `h264_slice.c:1383-1394`), which it keeps in
     `has_b_frames`, while VideoToolbox without temporal processing returns each picture at once.
   - *Three failed restarts in a row* move to the next backend.
-    A picture handed out from a unit after the one decoding restarted at is progress and clears
-    the count; lost and expired units count nothing.
+    A picture handed out from a unit tagged after the one decoding restarted at is progress and
+    clears the count, as tags grow from unit to unit; a late picture from before the restart is
+    none, and lost and expired units count nothing.
+    The picture a decoder holds for hand-out belongs to that decoder, and goes with it when a
+    failure or a change of configuration closes it, so it is never charged to another backend.
+    A decoder therefore stays open across lost units on macOS too, as on Linux, waiting for the
+    next random-access picture with its last picture still to be handed out.
   - *The last backend is a floor:* failures never end it, only an incompatible stream, whose
     pictures are then skipped without keyframe requests.
   - *A new sequence* (a changed active SPS or codec) starts over at the first backend with nothing
@@ -82,7 +87,8 @@ per thread at 60 frames per second.
   picture skipped.
   The decoder still takes in its parameter sets, and counts the picture as lost, so decoding
   starts again at a fresh random-access picture, with ADR 10's keyframe requests; a unit of
-  parameter sets alone loses nothing, and a picture already decoded is still handed out.
+  parameter sets alone loses nothing, a loss before the unit counts even when the unit cannot
+  be read, and a picture already decoded is still handed out.
   On a machine that cannot keep up, the picture lags by at most that wait plus the decoding, and
   the HUD shows fewer frames decoded than received.
 

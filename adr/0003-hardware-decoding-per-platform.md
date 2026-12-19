@@ -43,6 +43,7 @@ A chain whose bytes differ from the current one replaces the description, and th
 A session opens in one place only: at a random-access picture whose chain is complete, which also replaces a session that cannot follow its change.
 A change the session cannot follow at a dependent picture fails, and so does a random-access picture with a set missing, so the caller asks for another keyframe.
 After a failure, or after lost access units, the decoder drops its session, keeps the stored sets, and discards dependent pictures until such a picture arrives ([ADR 10](0010-recovery-and-input-have-one-owner-each.md)).
+[ADR 11](0011-software-decoding-is-the-last-backend.md) keeps the session across lost access units.
 On Windows, Microsoft's decoder keeps the parameter sets itself.
 
 ### Unsafe code stays in the FFI modules
