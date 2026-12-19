@@ -5,6 +5,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use jetkvm_client::audio::{self, UsbIdentity};
 use jetkvm_client::auth::{self, Login, LoginError};
 use jetkvm_client::power::{Power, Reading};
 use jetkvm_client::session::{
@@ -16,6 +17,7 @@ use tokio::sync::{oneshot, watch};
 use winit::event_loop::EventLoopProxy;
 
 use crate::UserEvent;
+use crate::audio::{AudioControl, Control, DeviceSettings};
 use crate::pipeline::{DecoderOutput, Fate, ReadyFrame, VIDEO_QUEUE, spawn_decoder};
 
 const FIRST_RETRY: Duration = Duration::from_millis(500);
@@ -74,12 +76,14 @@ enum Next {
 /// device refuses it.
 /// With `hud`, every session collects the statistics the HUD shows and follows the
 /// device's state on that broker.
+/// With `audio`, every session asks for the target's audio and plays it.
 pub async fn run(
     address: String,
     cipher: Cipher,
     video_context: VideoContext,
     proxy: EventLoopProxy<UserEvent>,
     hud: Option<Broker>,
+    audio: bool,
 ) {
     let mut retry = FIRST_RETRY;
     let mut login: Option<Login> = None;
@@ -97,6 +101,7 @@ pub async fn run(
             &video_context,
             &proxy,
             hud.as_ref(),
+            audio,
         )
         .await;
         let (next, stable) = match attempted {
@@ -241,9 +246,11 @@ async fn attempt(
     video_context: &VideoContext,
     proxy: &EventLoopProxy<UserEvent>,
     hud: Option<&Broker>,
+    audio: bool,
 ) -> Attempt {
     let statistics = hud.is_some();
     let (video_sender, video) = std::sync::mpsc::sync_channel(VIDEO_QUEUE);
+    let (audio_sender, audio_queues) = audio.then(crate::audio::queues).unzip();
     let options = SessionOptions {
         address: address.into(),
         codecs: VideoCodecs {
@@ -256,7 +263,7 @@ async fn attempt(
     };
     let mut connected_at: Option<Instant> = None;
     let mut reason = CloseReason::Closed;
-    let (session, mut events) = match Session::connect(options, video_sender).await {
+    let (session, mut events) = match Session::connect(options, video_sender, audio_sender).await {
         Ok(connected) => connected,
         Err(err) => return Attempt::Failed(err),
     };
@@ -283,22 +290,26 @@ async fn attempt(
             session: session.clone(),
             output: Arc::clone(&output),
             device: device_feed.as_ref().map(watch::Sender::subscribe),
+            audio: audio_queues.as_ref().map(|queues| queues.control.clone()),
         })
         .is_err()
     {
         session.close();
     }
+    // Each attempt has its own player, which starts after the window knows the session, so
+    // its reports follow the session's, and no audio of one session plays in another.
+    let player = audio_queues.and_then(|queues| queues.spawn(proxy.clone()));
 
-    // The power controls are read once input is ready, beside the events, so what they
-    // report reaches the window before its session's end.
+    // The power controls and the audio settings are read once input is ready, beside the
+    // events, so what they report reaches the window before its session's end.
     // The device's state is followed from then on for the HUD, until the session ends.
-    let mut power_read = None;
+    let mut settings_read = None;
     let mut device_follow = None;
     loop {
         let event = tokio::select! {
             biased;
             event = events.recv() => event,
-            () = finished(&mut power_read) => continue,
+            () = finished(&mut settings_read) => continue,
             () = finished(&mut device_follow) => continue,
         };
         let Some(event) = event else {
@@ -315,7 +326,9 @@ async fn attempt(
                 }
             }
             SessionEvent::InputReady => {
-                power_read.get_or_insert_with(|| Box::pin(read_power(&session, proxy)));
+                let audio = player.as_ref().map(|player| player.control.clone());
+                settings_read
+                    .get_or_insert_with(|| Box::pin(read_settings(&session, proxy, audio)));
                 if let Some((broker, feed)) = hud.zip(device_feed.as_ref()) {
                     device_follow.get_or_insert_with(|| {
                         Box::pin(system_state::follow(&session, broker.clone(), feed))
@@ -335,6 +348,10 @@ async fn attempt(
     }
     if let Some(handle) = decoder {
         end_decoder(handle, &output).await;
+    }
+    // Joining the player keeps two from overlapping across reconnects.
+    if let Some(player) = player {
+        player.join().await;
     }
     let stable = connected_at.is_some_and(|at| at.elapsed() >= STABLE_SESSION);
     Attempt::Ended { stable, reason }
@@ -386,6 +403,41 @@ async fn read_power(session: &Session, proxy: &EventLoopProxy<UserEvent>) {
         }
         Err(err) => tracing::warn!(reason = %error_chain(&err), "reading the power state failed"),
     }
+}
+
+/// Reads the power controls for the window and the audio settings for the player, if
+/// there is one, side by side.
+async fn read_settings(
+    session: &Session,
+    proxy: &EventLoopProxy<UserEvent>,
+    audio: Option<AudioControl>,
+) {
+    let audio = async {
+        if let Some(control) = audio {
+            read_audio_settings(session, control).await;
+        }
+    };
+    tokio::join!(read_power(session, proxy), audio);
+}
+
+/// Reads the device's audio settings and hands them to the player.
+///
+/// A device that cannot answer leaves a setting unknown, which never fails the session.
+async fn read_audio_settings(session: &Session, control: AudioControl) {
+    let enabled = audio::playback_enabled(session)
+        .await
+        .inspect_err(
+            |err| tracing::warn!(reason = %error_chain(err), "reading the audio setting failed"),
+        )
+        .ok();
+    let identity = UsbIdentity::fetch(session)
+        .await
+        .inspect_err(
+            |err| tracing::warn!(reason = %error_chain(err), "reading the USB identity failed"),
+        )
+        .ok();
+    tracing::debug!(?enabled, ?identity, "read the audio settings");
+    control.send(Control::Settings(DeviceSettings { enabled, identity }));
 }
 
 /// Completes with the output of `future` once it is running and has finished, which

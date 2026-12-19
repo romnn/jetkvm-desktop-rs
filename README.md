@@ -3,7 +3,7 @@
 <p align="center">A native desktop client for JetKVM devices.</p>
 
 <p align="center">
-    <a href="#install">Install</a> · <a href="#usage">Usage</a> ·
+    <a href="#install">Install</a> · <a href="#usage">Usage</a> · <a href="#audio">Audio</a> ·
     <a href="#os-services">OS Services</a> · <a href="#power-control">Power control</a>
 </p>
 
@@ -25,8 +25,8 @@
     /></a>
 </p>
 
-`jetkvm-desktop` shows a [JetKVM](https://jetkvm.com)'s screen in a native window and forwards the
-keyboard and mouse.
+`jetkvm-desktop` shows a [JetKVM](https://jetkvm.com)'s screen in a native window, plays the
+target's audio, and forwards the keyboard and mouse.
 It decodes the video on the GPU and draws each frame as soon as it arrives, which keeps a 4K stream
 at up to 60 frames per second.
 
@@ -113,6 +113,8 @@ jetkvm-desktop 192.168.1.50
   The times are one NVIDIA RTX 5060 Ti's; on a CPU adapter, `bicubic` and `lanczos` take longer
   than a refresh and show the picture a refresh later (see
   [ADR 12](adr/0012-scaling-in-the-one-video-pass.md)).
+- **`--no-audio`** leaves the target's audio out.
+  Otherwise the window plays it, as described under [Audio](#audio).
 - **`--software-decoding`** decodes the video on the CPU, without opening the GPU's video
   decoder, on Linux and macOS.
   It works around a hardware decoder or driver that fails or shows a broken picture; the HUD
@@ -124,6 +126,28 @@ jetkvm-desktop 192.168.1.50
   [ADR 14](adr/0014-str0m-and-dimpl-come-from-forks.md)).
 - **Another browser or client** that connects to the device takes over, and this window stops.
   The panel's <kbd>Reconnect</kbd> button takes the device back.
+
+## Audio
+
+The window plays what the target plays into the JetKVM's USB sound card, once audio is on in the
+JetKVM's web interface, under Audio & Camera; the panel says when it is off.
+It plays on this computer's default output, at a moderate volume, with a <kbd>Mute</kbd> button in
+the panel.
+
+The audio never loops back through a JetKVM, as it would when the window runs on the target itself:
+
+- **It plays only on an output traced to its hardware** that is not a JetKVM, and stays on that
+  output when the default changes.
+  A virtual, network or aggregate output, or one that cannot be traced, stays silent, and the
+  panel says why.
+- **It starts muted while a JetKVM is attached to this computer by USB**, and mutes again when one
+  is plugged in; <kbd>Unmute</kbd> plays it.
+
+Limits:
+
+- **The device sends speech-grade audio**, G.722 at 16 kHz, so music sounds dull.
+- **On Linux it plays through PulseAudio or PipeWire**, and stays silent without either.
+- **Echo** from speakers into a microphone in the same room is not prevented.
 
 ## OS Services
 

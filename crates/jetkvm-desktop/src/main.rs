@@ -4,6 +4,7 @@
 //! decodes video, and the main thread owns the window, draws, and forwards input.
 
 mod app;
+mod audio;
 mod connection;
 mod guest;
 mod hud;
@@ -25,6 +26,7 @@ use tokio::sync::watch;
 use winit::event_loop::EventLoop;
 
 use crate::app::App;
+use crate::audio::{AudioControl, AudioStatus};
 use crate::connection::Status;
 use crate::guest::TransferUpdate;
 use crate::machine::MenuPick;
@@ -67,6 +69,10 @@ struct Options {
     /// client, so the preference holds there.
     #[arg(long, default_value_t)]
     cipher: Cipher,
+    /// Leaves the target's audio out: the client asks the device for none, and looks at
+    /// no sound device.
+    #[arg(long)]
+    no_audio: bool,
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -87,7 +93,11 @@ pub enum UserEvent {
         output: Arc<DecoderOutput>,
         /// The device's state, while the HUD is on.
         device: Option<watch::Receiver<Feed>>,
+        /// Its audio player, unless audio is off.
+        audio: Option<AudioControl>,
     },
+    /// The current session's audio changed.
+    Audio(AudioStatus),
     /// The current session reported something.
     SessionEvent(SessionEvent),
     /// The connection's state changed.
@@ -124,6 +134,7 @@ fn main() -> eyre::Result<()> {
         software_decoding,
         scaling,
         cipher,
+        no_audio,
     } = Options::parse();
     let acceleration = if software_decoding {
         Acceleration::Off
@@ -138,7 +149,17 @@ fn main() -> eyre::Result<()> {
         .build()?;
     let result = match (command, address) {
         (Some(Command::Machine(options)), _) => machine::command::run(&options, &runtime),
-        (None, Some(address)) => show(address, hud, acceleration, scaling, cipher, &runtime),
+        (None, Some(address)) => show(
+            address,
+            hud,
+            Playback {
+                acceleration,
+                audio: !no_audio,
+            },
+            scaling,
+            cipher,
+            &runtime,
+        ),
         (None, None) => Err(eyre::eyre!(
             "pass the device's address, or set JETKVM_ADDRESS"
         )),
@@ -195,13 +216,22 @@ fn environment(name: &str) -> eyre::Result<Option<String>> {
     }
 }
 
+/// How the window plays the device's media.
+#[derive(Debug, Clone, Copy)]
+pub struct Playback {
+    /// How far video may be decoded in hardware.
+    pub acceleration: Acceleration,
+    /// Whether the target's audio plays.
+    pub audio: bool,
+}
+
 /// Shows the device's screen in a window until it is closed, with the HUD when `hud` is
-/// set, decoding in hardware as far as `acceleration` allows and scaling with `scaling`
-/// until the user picks another.
+/// set, playing media as `playback` says and scaling with `scaling` until the user picks
+/// another.
 fn show(
     address: String,
     hud: Option<HudConfig>,
-    acceleration: Acceleration,
+    playback: Playback,
     scaling: Scaling,
     cipher: Cipher,
     runtime: &tokio::runtime::Runtime,
@@ -214,7 +244,7 @@ fn show(
         event_loop.create_proxy(),
         address,
         hud,
-        acceleration,
+        playback,
         scaling,
         cipher,
     );

@@ -24,8 +24,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::PhysicalKey;
 use winit::window::{Window, WindowId};
 
-use crate::HudConfig;
-use crate::UserEvent;
+use crate::audio::{AudioControl, AudioStatus, Control};
 use crate::connection::{Answer, Status};
 use crate::guest::{ClipboardSync, Transfer};
 use crate::hud::{Hud, Local, Timing};
@@ -34,6 +33,7 @@ use crate::keymap;
 use crate::machine::Machine;
 use crate::pipeline::{DecoderOutput, Fate, FrameSlot, ReadyFrame};
 use crate::terminal::TerminalPanel;
+use crate::{HudConfig, Playback, UserEvent};
 
 /// How long a redraw that has to wait for the GPU lets pass before it looks again.
 const GPU_POLL_INTERVAL: Duration = Duration::from_millis(1);
@@ -71,13 +71,18 @@ pub struct App {
     /// The broker the connection follows the device's state on, with `--hud`, until the
     /// window opens and hands it to the connection.
     hud_broker: Option<Broker>,
-    /// Whether video may be decoded in hardware, which decides the graphics device too.
-    acceleration: Acceleration,
+    /// How media plays; whether video may be decoded in hardware decides the graphics
+    /// device too.
+    playback: Playback,
     /// How the video is scaled to the window: the status panel changes it, and the draw and
     /// the HUD read it.
     scaling: Scaling,
     /// The SRTP cipher every session asks the device for first.
     cipher: Cipher,
+    /// The current session's audio player, unless audio is off.
+    audio: Option<AudioControl>,
+    /// What the current session's audio player last reported.
+    audio_status: Option<AudioStatus>,
 }
 
 /// What exists only while the window does.
@@ -191,7 +196,7 @@ impl App {
         proxy: EventLoopProxy<UserEvent>,
         address: String,
         hud: Option<HudConfig>,
-        acceleration: Acceleration,
+        playback: Playback,
         scaling: Scaling,
         cipher: Cipher,
     ) -> Self {
@@ -218,9 +223,11 @@ impl App {
             occluded: false,
             hud: hud.as_ref().map(|config| Hud::new(config.login_ignored)),
             hud_broker: hud.map(|config| config.broker),
-            acceleration,
+            playback,
             scaling,
             cipher,
+            audio: None,
+            audio_status: None,
         }
     }
 
@@ -232,6 +239,8 @@ impl App {
         self.scroll.reset();
         self.video_state = VideoState::default();
         self.stats = Stats::default();
+        self.audio = None;
+        self.audio_status = None;
         // The ended session's decoder and pictures are its connection's to retire; the window
         // draws from them no more.
         self.output = Arc::default();
@@ -472,35 +481,46 @@ impl App {
                 }
             }
         }
+        if let Some(action) = action {
+            self.act(action);
+        }
+    }
+
+    /// Carries out what the user chose in a panel.
+    fn act(&mut self, action: PanelAction) {
         match action {
-            Some(PanelAction::Reconnect) => {
+            PanelAction::Reconnect => {
                 if let Status::Stopped { reconnect, .. } = &mut self.status {
                     answer(reconnect, ());
                 }
             }
-            Some(PanelAction::LogIn(entered)) => {
+            PanelAction::LogIn(entered) => {
                 if let Status::PasswordRequired { password, .. } = &mut self.status {
                     answer(password, entered);
                 }
             }
-            Some(PanelAction::OpenTerminal) => {
+            PanelAction::OpenTerminal => {
                 if let Some(session) = &self.session {
                     self.terminal = Some(TerminalPanel::open(session, &self.runtime, &self.proxy));
                 }
             }
-            Some(PanelAction::Scale(scaling)) => {
+            PanelAction::Scale(scaling) => {
                 // The held picture is drawn again at once, scaled the new way.
                 self.scaling = scaling;
                 if let Some(view) = &self.view {
                     view.window.request_redraw();
                 }
             }
-            Some(PanelAction::Power(offer)) => {
+            PanelAction::Power(offer) => {
                 // Release what the target holds before the confirmation takes all input.
                 self.release_all();
                 self.machine.ask(offer);
             }
-            None => {}
+            PanelAction::SetMuted(muted) => {
+                if let Some(audio) = &self.audio {
+                    audio.send(Control::SetMuted(muted));
+                }
+            }
         }
     }
 
@@ -522,6 +542,7 @@ impl App {
                 terminal_open: self.terminal.is_some(),
                 machine: &self.machine,
                 scaling: self.scaling,
+                audio: self.audio_status.as_ref(),
             },
         );
         if let Status::PasswordRequired { reason, password } = &self.status
@@ -895,6 +916,7 @@ struct StatusView<'a> {
     terminal_open: bool,
     machine: &'a Machine,
     scaling: Scaling,
+    audio: Option<&'a AudioStatus>,
 }
 
 /// What the user asked for in the status panel or the password prompt.
@@ -904,6 +926,7 @@ enum PanelAction {
     OpenTerminal,
     Power(Offer),
     Scale(Scaling),
+    SetMuted(bool),
 }
 
 /// Gives the connection the user's answer to what the status asks, once.
@@ -1004,6 +1027,21 @@ fn status_panel(context: &egui::Context, view: &StatusView<'_>) -> Option<PanelA
                 });
             if scaling != view.scaling {
                 action = Some(PanelAction::Scale(scaling));
+            }
+
+            // Audio
+            if let Some(audio) = view.audio {
+                ui.separator();
+                ui.label(audio.summary());
+                if let Some(mute) = &audio.mute {
+                    if let Some(reason) = &mute.reason {
+                        ui.colored_label(ui.visuals().warn_fg_color, format!("Muted: {reason}"));
+                    }
+                    let label = if mute.muted { "Unmute" } else { "Mute" };
+                    if ui.button(label).clicked() {
+                        action = Some(PanelAction::SetMuted(!mute.muted));
+                    }
+                }
             }
 
             // OS Services
@@ -1121,7 +1159,7 @@ impl ApplicationHandler<UserEvent> for App {
         if self.view.is_some() {
             return;
         }
-        match View::create(event_loop, &self.runtime, self.acceleration) {
+        match View::create(event_loop, &self.runtime, self.playback.acceleration) {
             Ok((view, video_context)) => {
                 view.window.request_redraw();
                 self.view = Some(view);
@@ -1131,6 +1169,7 @@ impl ApplicationHandler<UserEvent> for App {
                     video_context,
                     self.proxy.clone(),
                     self.hud_broker.take(),
+                    self.playback.audio,
                 ));
             }
             Err(err) => {
@@ -1147,10 +1186,12 @@ impl ApplicationHandler<UserEvent> for App {
                 session,
                 output,
                 device,
+                audio,
             } => {
                 self.forget_session();
                 self.session = Some(session);
                 self.output = output;
+                self.audio = audio;
                 if let Some(hud) = &mut self.hud {
                     hud.reset(device);
                 }
@@ -1178,6 +1219,13 @@ impl ApplicationHandler<UserEvent> for App {
                 _ => {}
             },
             UserEvent::Status(status) => self.status = status,
+            // Only the current session's player is running: the connection joins each before
+            // the next attempt starts.
+            UserEvent::Audio(status) => {
+                if self.audio.is_some() {
+                    self.audio_status = Some(status);
+                }
+            }
             UserEvent::GuestClipboard(text) => self.clipboard.accept(text),
             UserEvent::Transfer(update) => {
                 if let Some(transfer) = self

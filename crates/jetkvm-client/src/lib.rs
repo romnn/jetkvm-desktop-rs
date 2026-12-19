@@ -4,8 +4,9 @@
 //! speaks the device's two control protocols: JSON-RPC on the `rpc` data channel and
 //! binary HID reports on the `hidrpc` channels.
 //! It knows nothing about windows, rendering or decoding: video leaves it as encoded
-//! access units.
+//! access units, and audio as encoded packets.
 
+pub mod audio;
 pub mod auth;
 pub mod guest;
 pub mod hid;

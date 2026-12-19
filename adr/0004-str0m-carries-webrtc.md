@@ -1,6 +1,6 @@
 # 4. str0m carries WebRTC, and each connection attempt is a session of its own
 
-**Status:** proposed, partly superseded by [ADR 10](0010-recovery-and-input-have-one-owner-each.md) · **Date:** 2026-12-18
+**Status:** proposed, partly superseded by [ADR 10](0010-recovery-and-input-have-one-owner-each.md) and [ADR 13](0013-audio-plays-only-where-it-cannot-loop.md) · **Date:** 2026-12-18
 
 ## Context
 

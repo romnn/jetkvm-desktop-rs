@@ -1,9 +1,11 @@
 //! When each access unit's packets arrived, for the latency log.
 //!
-//! While the latency log is on, the session reads the RTP timestamp of every packet before
-//! str0m takes it.
+//! While the latency log is on, the session reads the RTP timestamp of every video packet
+//! before str0m takes it.
 //! SRTP leaves the RTP header readable, and a retransmission carries the timestamp of the
 //! packet it repairs, so the packets of one timestamp are exactly those of one access unit.
+//! Audio packets are left out, as their timestamps run on another clock and would collide
+//! with video's.
 
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -79,16 +81,20 @@ impl Arrivals {
     }
 }
 
-/// Returns the RTP timestamp of `datagram` when it is an RTP packet.
+/// Returns the RTP timestamp of `datagram` when it is a video RTP packet.
 ///
 /// RFC 7983 sets RTP and RTCP apart from STUN and DTLS by a first byte of 128 to 191, and
 /// RTCP apart from RTP by packet types 192 to 223 in the second byte.
-pub(super) fn rtp_timestamp(datagram: &[u8]) -> Option<u32> {
+/// H.264 and H.265 have no static payload type, so video and its retransmissions carry the
+/// dynamic types 96 to 127, while the audio codecs the client offers, PCMU and G.722, have
+/// the static types 0 and 9 (RFC 3551).
+pub(super) fn video_rtp_timestamp(datagram: &[u8]) -> Option<u32> {
     let &[first, second, _, _, a, b, c, d] = datagram.get(..8)? else {
         return None;
     };
     let rtcp = (192..=223).contains(&(second | 0x80));
-    ((128..=191).contains(&first) && !rtcp).then_some(u32::from_be_bytes([a, b, c, d]))
+    let dynamic = (96..=127).contains(&(second & 0x7f));
+    ((128..=191).contains(&first) && !rtcp && dynamic).then_some(u32::from_be_bytes([a, b, c, d]))
 }
 
 #[cfg(test)]
@@ -97,21 +103,33 @@ mod tests {
     use googletest::prelude::*;
     use std::time::Duration;
 
-    /// The timestamp of an RTP packet is read, while RTCP, STUN and DTLS packets have none.
+    /// The timestamp of a video RTP packet is read, while audio RTP, RTCP, STUN and DTLS
+    /// packets have none.
     #[test]
-    fn only_rtp_packets_have_a_timestamp() {
+    fn only_video_rtp_packets_have_a_timestamp() {
         // Version 2, marker and payload type 96, sequence 1, timestamp 0x01020304
         let media = [0x80, 0xe0, 0x00, 0x01, 0x01, 0x02, 0x03, 0x04, 0, 0, 0, 1];
-        assert_that!(rtp_timestamp(&media), some(eq(0x0102_0304)));
+        assert_that!(video_rtp_timestamp(&media), some(eq(0x0102_0304)));
+        // Payload type 127, the last dynamic one
+        let last_dynamic = [0x80, 0x7f, 0x00, 0x01, 0x01, 0x02, 0x03, 0x04, 0, 0, 0, 1];
+        assert_that!(video_rtp_timestamp(&last_dynamic), some(eq(0x0102_0304)));
 
+        // G.722 (payload type 9) and PCMU (payload type 0) audio
+        let g722 = [0x80, 0x09, 0x00, 0x01, 0x01, 0x02, 0x03, 0x04, 0, 0, 0, 2];
+        assert_that!(video_rtp_timestamp(&g722), none());
+        let pcmu = [0x80, 0x80, 0x00, 0x01, 0x01, 0x02, 0x03, 0x04, 0, 0, 0, 2];
+        assert_that!(video_rtp_timestamp(&pcmu), none());
         // A receiver report (packet type 201)
         let report = [0x81, 0xc9, 0x00, 0x07, 0x01, 0x02, 0x03, 0x04];
-        assert_that!(rtp_timestamp(&report), none());
+        assert_that!(video_rtp_timestamp(&report), none());
         // A STUN binding request and a DTLS record
-        assert_that!(rtp_timestamp(&[0x00, 0x01, 0, 0, 0, 0, 0, 0]), none());
-        assert_that!(rtp_timestamp(&[0x16, 0xfe, 0xfd, 0, 0, 0, 0, 0]), none());
+        assert_that!(video_rtp_timestamp(&[0x00, 0x01, 0, 0, 0, 0, 0, 0]), none());
+        assert_that!(
+            video_rtp_timestamp(&[0x16, 0xfe, 0xfd, 0, 0, 0, 0, 0]),
+            none()
+        );
         // Too short to hold a timestamp
-        assert_that!(rtp_timestamp(&media[..7]), none());
+        assert_that!(video_rtp_timestamp(&media[..7]), none());
     }
 
     /// The packets of one timestamp, a late retransmission included, make one arrival,

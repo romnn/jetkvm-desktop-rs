@@ -36,7 +36,7 @@ async fn main() -> eyre::Result<()> {
         login: None,
         statistics: false,
     };
-    let (session, mut events) = Session::connect(options, video).await?;
+    let (session, mut events) = Session::connect(options, video, None).await?;
     while let Some(event) = events.recv().await {
         if matches!(event, SessionEvent::InputReady) {
             break;

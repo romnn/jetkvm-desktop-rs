@@ -1,11 +1,14 @@
-//! Connects to a device, records its video for a few seconds, and prints what arrived.
+//! Connects to a device, records its video for a few seconds, and prints what arrived, the
+//! audio packets counted beside it.
 //!
 //! Usage: `cargo run --example probe -- <address> [seconds] [output.h265]`
 
 use std::io::Write as _;
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre::{self, OptionExt as _};
+use jetkvm_client::audio::EncodedAudio;
 use jetkvm_client::session::{Cipher, Session, SessionEvent, SessionOptions, VideoCodecs};
 use serde_json::json;
 
@@ -27,6 +30,7 @@ async fn main() -> eyre::Result<()> {
     let output = arguments.next();
 
     let (video_sender, video) = std::sync::mpsc::sync_channel(8);
+    let (audio_sender, audio) = std::sync::mpsc::sync_channel(8);
     let options = SessionOptions {
         cipher: Cipher::default(),
         address,
@@ -38,7 +42,7 @@ async fn main() -> eyre::Result<()> {
         statistics: false,
     };
     let started = Instant::now();
-    let (session, mut events) = Session::connect(options, video_sender).await?;
+    let (session, mut events) = Session::connect(options, video_sender, Some(audio_sender)).await?;
     println!("answer applied after {:?}", started.elapsed());
 
     // Record video on a plain thread, as a decoder would.
@@ -74,6 +78,9 @@ async fn main() -> eyre::Result<()> {
         Ok(())
     });
 
+    // Count audio on a plain thread, as a player would, playing nothing.
+    let listener = std::thread::spawn(move || count_audio(&audio));
+
     let deadline = tokio::time::sleep(Duration::from_secs(seconds));
     tokio::pin!(deadline);
     loop {
@@ -98,7 +105,7 @@ async fn main() -> eyre::Result<()> {
         }
     }
     session.close();
-    // Let the session end so the video channel closes and the recorder finishes.
+    // Let the session end so the media channels close and the threads finish.
     while let Some(event) = events.recv().await {
         if matches!(event, SessionEvent::Closed(_)) {
             break;
@@ -107,5 +114,24 @@ async fn main() -> eyre::Result<()> {
     recorder
         .join()
         .map_err(|_| eyre::eyre!("recorder panicked"))??;
+    listener
+        .join()
+        .map_err(|_| eyre::eyre!("audio listener panicked"))?;
     Ok(())
+}
+
+/// Counts the audio packets that arrive until the session ends, and prints the count.
+fn count_audio(audio: &Receiver<EncodedAudio>) {
+    let mut packets = 0_u64;
+    let mut gaps = 0_u64;
+    let mut first = None;
+    while let Ok(packet) = audio.recv() {
+        first.get_or_insert(packet.codec);
+        packets += 1;
+        gaps += u64::from(!packet.contiguous);
+    }
+    match first {
+        Some(codec) => println!("audio: {codec:?}, {packets} packets, {gaps} after a gap"),
+        None => println!("audio: nothing arrived"),
+    }
 }
