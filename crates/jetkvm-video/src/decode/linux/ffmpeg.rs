@@ -6,7 +6,7 @@ use std::ptr::NonNull;
 use ffmpeg_sys_next as ffi;
 
 use super::DecodeError;
-use crate::frame::{ColorMatrix, ColorSpace};
+use crate::frame::{ChromaSiting, ColorMatrix, ColorSpace, Siting};
 
 /// An owned FFmpeg frame.
 pub(super) struct Frame(NonNull<ffi::AVFrame>);
@@ -55,9 +55,22 @@ impl Frame {
             }
             _ => ColorMatrix::Bt709,
         };
+        // A stream that does not say sits its chroma left, as H.264 and H.265 do by default;
+        // bottom siting, which no screen source uses, is taken for centred.
+        let (horizontal, vertical) = match raw.chroma_location {
+            ffi::AVChromaLocation::AVCHROMA_LOC_CENTER
+            | ffi::AVChromaLocation::AVCHROMA_LOC_BOTTOM => (Siting::Centered, Siting::Centered),
+            ffi::AVChromaLocation::AVCHROMA_LOC_TOPLEFT => (Siting::Cosited, Siting::Cosited),
+            ffi::AVChromaLocation::AVCHROMA_LOC_TOP => (Siting::Centered, Siting::Cosited),
+            _ => (Siting::Cosited, Siting::Centered),
+        };
         ColorSpace {
             matrix,
             full_range: raw.color_range == ffi::AVColorRange::AVCOL_RANGE_JPEG,
+            chroma_siting: ChromaSiting {
+                horizontal,
+                vertical,
+            },
         }
     }
 }

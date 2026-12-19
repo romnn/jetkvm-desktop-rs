@@ -31,15 +31,16 @@ use windows::Win32::Media::MediaFoundation::{
     IMFDXGIDeviceManager, IMFMediaType, IMFSample, IMFTransform, MF_E_NO_MORE_TYPES,
     MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_FRAME_SIZE,
     MF_MT_GEOMETRIC_APERTURE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE,
-    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE, MF_VERSION,
-    MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MF_MT_VIDEO_CHROMA_SITING, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE,
+    MF_VERSION, MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
     MFMediaType_Video, MFNominalRange_0_255, MFSTARTUP_LITE, MFShutdown, MFStartup,
     MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
     MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFT_TRANSFORM_CLSID_Attribute,
-    MFTEnumEx, MFVideoArea, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
-    MFVideoTransferMatrix_BT601,
+    MFTEnumEx, MFVideoArea, MFVideoChromaSubsampling,
+    MFVideoChromaSubsampling_Horizontally_Cosited, MFVideoChromaSubsampling_Vertically_Cosited,
+    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoTransferMatrix_BT601,
 };
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -49,7 +50,8 @@ use windows::core::{GUID, Interface};
 use crate::decode::annex_b::FirstSlice;
 use crate::decode::stream::Feed;
 use crate::frame::{
-    AccessUnit, Codec, ColorMatrix, ColorSpace, DecodedFrame, FrameSize, HostPlanes, Plane,
+    AccessUnit, ChromaSiting, Codec, ColorMatrix, ColorSpace, DecodedFrame, FrameSize, HostPlanes,
+    Plane, Siting,
 };
 
 pub(crate) use crate::decode::host_only::GpuPicture;
@@ -806,9 +808,33 @@ impl OutputFormat {
         // SAFETY: the media type is valid.
         let full_range = unsafe { media_type.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) }
             .is_ok_and(|range| range == MFNominalRange_0_255.0.cast_unsigned());
+        // A stream that does not place its chroma sits it left, as H.264 and H.265 do by
+        // default.
+        // SAFETY: the media type is valid.
+        let chroma_siting = unsafe { media_type.GetUINT32(&MF_MT_VIDEO_CHROMA_SITING) }
+            .map_or_else(
+                |_| ChromaSiting::default(),
+                |flags| {
+                    let cosited = |flag: MFVideoChromaSubsampling| {
+                        if flags & flag.0.cast_unsigned() == 0 {
+                            Siting::Centered
+                        } else {
+                            Siting::Cosited
+                        }
+                    };
+                    ChromaSiting {
+                        horizontal: cosited(MFVideoChromaSubsampling_Horizontally_Cosited),
+                        vertical: cosited(MFVideoChromaSubsampling_Vertically_Cosited),
+                    }
+                },
+            );
         Ok(Some(Self {
             visible,
-            color_space: ColorSpace { matrix, full_range },
+            color_space: ColorSpace {
+                matrix,
+                full_range,
+                chroma_siting,
+            },
         }))
     }
 }

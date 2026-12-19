@@ -57,6 +57,13 @@ A session times its access units only while `jetkvm_latency` is on.
 Every surface reconfigure logs its reason and how long it waited for the decoder's queues;
 `jetkvm_client=debug` adds each keyframe request.
 
+To measure the GPU time of each scaling algorithm, run
+`cargo run --release -p jetkvm-video --example scaling -- clip.h265 [dir]`, which also writes what
+each draws at 800x450 to `dir`; `--nv12` draws a hardware decoder's NV12 picture instead of a
+software one's planar picture.
+The renderer's checks that draw on a GPU are ignored by default:
+`cargo nextest run -p jetkvm-video --run-ignored all render::` runs them where an adapter is.
+
 To measure whether a CPU keeps up in software, decode an Annex B file with
 `cargo run --release -p jetkvm-video --example decode -- clip.h265`, under `taskset` to limit the
 cores; `--hardware` decodes through the hardware backends instead.

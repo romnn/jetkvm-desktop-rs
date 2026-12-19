@@ -55,6 +55,38 @@ pub struct ColorSpace {
     pub matrix: ColorMatrix,
     /// Whether samples use the full 0 to 255 range rather than 16 to 235.
     pub full_range: bool,
+    /// Where the chroma samples sit among the luma samples.
+    pub chroma_siting: ChromaSiting,
+}
+
+/// Where the chroma samples of a 4:2:0 picture sit among the luma samples, along each axis.
+///
+/// The default is H.264's and H.265's: horizontally with the first of each two luma
+/// samples, and vertically midway between the two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChromaSiting {
+    /// Where the chroma samples sit horizontally.
+    pub horizontal: Siting,
+    /// Where the chroma samples sit vertically.
+    pub vertical: Siting,
+}
+
+impl Default for ChromaSiting {
+    fn default() -> Self {
+        Self {
+            horizontal: Siting::Cosited,
+            vertical: Siting::Centered,
+        }
+    }
+}
+
+/// Where a chroma sample sits along one axis, relative to the two luma samples it covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Siting {
+    /// On the first luma sample.
+    Cosited,
+    /// Midway between the two luma samples.
+    Centered,
 }
 
 /// A YUV to RGB conversion matrix.

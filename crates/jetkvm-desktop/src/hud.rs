@@ -17,6 +17,7 @@ use egui::{Color32, FontId, Id, LayerId, Order, Pos2, Rect, Vec2};
 use jetkvm_client::session::{Statistics, VideoCodec, VideoStatistics};
 use jetkvm_client::state::VideoState;
 use jetkvm_client::system_state::{self, Feed, SystemState};
+use jetkvm_video::Scaling;
 use tokio::sync::watch;
 
 use crate::pipeline::PictureReport;
@@ -60,6 +61,8 @@ pub struct Local<'a> {
     pub timing: Option<Timing>,
     /// What the device reports about its video source.
     pub source: &'a VideoState,
+    /// How the video is scaled to the window.
+    pub scaling: Scaling,
 }
 
 /// The HUD: what the current session shows, which ends with the session.
@@ -280,6 +283,7 @@ fn render(
         format!("received   {received}{bitrate}"),
         format!("decoded    {decoded}{dropped}"),
         format!("shown      {shown}{replaced}"),
+        format!("scaling    {}", local.scaling),
         format!("1st pkt→   {handed_out}{submitted}"),
         format!("network    {round_trip}{jitter}"),
         format!("RR loss    {loss}"),
@@ -460,6 +464,7 @@ mod tests {
             decoded: 0,
             timing: None,
             source: &source,
+            scaling: Scaling::Lanczos,
         };
         hud.sample(
             Statistics {
@@ -477,6 +482,7 @@ mod tests {
             ))
         );
         assert_that!(text, some(contains_substring("RR loss         – %")));
+        assert_that!(text, some(contains_substring("scaling    lanczos")));
     }
 
     /// The device's rows show its state while the newest live report is at most three

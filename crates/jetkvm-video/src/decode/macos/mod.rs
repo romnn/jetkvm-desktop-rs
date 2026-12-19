@@ -29,6 +29,9 @@ use objc2_core_media::{
     CMBlockBuffer, CMFormatDescription, CMSampleBuffer, CMTime,
     CMVideoFormatDescriptionCreateFromH264ParameterSets,
     CMVideoFormatDescriptionCreateFromHEVCParameterSets, kCMBlockBufferAssureMemoryNowFlag,
+    kCMFormatDescriptionChromaLocation_Bottom, kCMFormatDescriptionChromaLocation_Center,
+    kCMFormatDescriptionChromaLocation_Top, kCMFormatDescriptionChromaLocation_TopLeft,
+    kCMFormatDescriptionExtension_ChromaLocationTopField,
     kCMFormatDescriptionExtension_FullRangeVideo, kCMFormatDescriptionExtension_YCbCrMatrix,
     kCMFormatDescriptionYCbCrMatrix_ITU_R_601_4,
 };
@@ -53,7 +56,8 @@ use crate::decode::annex_b::{self, FirstSlice, Nal};
 use crate::decode::fallback::{Active, Fallback};
 use crate::decode::store::{Chain, OutOfRange, Store};
 use crate::frame::{
-    AccessUnit, Codec, ColorMatrix, ColorSpace, DecodedFrame, FrameSize, HostPlanes, Plane,
+    AccessUnit, ChromaSiting, Codec, ColorMatrix, ColorSpace, DecodedFrame, FrameSize, HostPlanes,
+    Plane, Siting,
 };
 
 pub(crate) use crate::decode::host_only::GpuPicture;
@@ -923,15 +927,17 @@ impl Drop for LockedBuffer {
 /// Returns the colours that the parameter sets behind `format` describe.
 ///
 /// A stream that names no matrix is treated as BT.709, the matrix of high-definition video,
-/// and one that does not claim the full range as limited range.
+/// one that does not claim the full range as limited range, and one that does not place
+/// its chroma as sited left, as H.264 and H.265 do by default.
 fn color_space(format: &CMFormatDescription) -> ColorSpace {
     // SAFETY: the keys and the value are CoreMedia's constant strings, and the extensions
     // come from a valid format description.
-    let (bt601, matrix, full_range) = unsafe {
+    let (bt601, matrix, full_range, location) = unsafe {
         (
             kCMFormatDescriptionYCbCrMatrix_ITU_R_601_4,
             format.extension(kCMFormatDescriptionExtension_YCbCrMatrix),
             format.extension(kCMFormatDescriptionExtension_FullRangeVideo),
+            format.extension(kCMFormatDescriptionExtension_ChromaLocationTopField),
         )
     };
     let bt601: &CFType = bt601;
@@ -944,7 +950,40 @@ fn color_space(format: &CMFormatDescription) -> ColorSpace {
             .downcast_ref::<CFBoolean>()
             .is_some_and(CFBoolean::as_bool)
     });
-    ColorSpace { matrix, full_range }
+    ColorSpace {
+        matrix,
+        full_range,
+        chroma_siting: location
+            .map_or_else(ChromaSiting::default, |location| chroma_siting(&location)),
+    }
+}
+
+/// Returns where the chroma sits for `CoreMedia`'s chroma `location`; bottom siting, which no
+/// screen source uses, is taken for centred.
+fn chroma_siting(location: &CFType) -> ChromaSiting {
+    // SAFETY: the values are CoreMedia's constant strings.
+    let (center, top_left, top, bottom) = unsafe {
+        (
+            kCMFormatDescriptionChromaLocation_Center,
+            kCMFormatDescriptionChromaLocation_TopLeft,
+            kCMFormatDescriptionChromaLocation_Top,
+            kCMFormatDescriptionChromaLocation_Bottom,
+        )
+    };
+    let is = |value: &CFString| *location == *AsRef::<CFType>::as_ref(value);
+    let (horizontal, vertical) = if is(center) || is(bottom) {
+        (Siting::Centered, Siting::Centered)
+    } else if is(top_left) {
+        (Siting::Cosited, Siting::Cosited)
+    } else if is(top) {
+        (Siting::Centered, Siting::Cosited)
+    } else {
+        (Siting::Cosited, Siting::Centered)
+    };
+    ChromaSiting {
+        horizontal,
+        vertical,
+    }
 }
 
 /// Returns the CoreVideo code of NV12 in the full or the limited range.

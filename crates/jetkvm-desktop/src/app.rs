@@ -14,7 +14,7 @@ use jetkvm_client::power::{Offer, Reading};
 use jetkvm_client::session::{Session, SessionEvent};
 use jetkvm_client::state::VideoState;
 use jetkvm_client::system_state::Broker;
-use jetkvm_video::{Acceleration, GraphicsDevice, VideoContext, VideoRenderer, Viewport};
+use jetkvm_video::{Acceleration, GraphicsDevice, Scaling, VideoContext, VideoRenderer, Viewport};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
 use winit::event::{
@@ -73,6 +73,9 @@ pub struct App {
     hud_broker: Option<Broker>,
     /// Whether video may be decoded in hardware, which decides the graphics device too.
     acceleration: Acceleration,
+    /// How the video is scaled to the window: the status panel changes it, and the draw and
+    /// the HUD read it.
+    scaling: Scaling,
 }
 
 /// What exists only while the window does.
@@ -187,6 +190,7 @@ impl App {
         address: String,
         hud: Option<HudConfig>,
         acceleration: Acceleration,
+        scaling: Scaling,
     ) -> Self {
         Self {
             machine: Machine::new(address.clone(), &proxy),
@@ -212,6 +216,7 @@ impl App {
             hud: hud.as_ref().map(|config| Hud::new(config.login_ignored)),
             hud_broker: hud.map(|config| config.broker),
             acceleration,
+            scaling,
         }
     }
 
@@ -449,7 +454,7 @@ impl App {
             action = self.panels(context, viewport);
         });
         if let Some(view) = self.view.as_mut() {
-            view.draw(surface_texture, output, viewport);
+            view.draw(surface_texture, output, viewport, self.scaling);
             if let Some((unit, handed_out, taken)) = timing {
                 let presented = Instant::now();
                 let received = unit.as_ref().map(|unit| unit.received);
@@ -479,6 +484,13 @@ impl App {
                     self.terminal = Some(TerminalPanel::open(session, &self.runtime, &self.proxy));
                 }
             }
+            Some(PanelAction::Scale(scaling)) => {
+                // The held picture is drawn again at once, scaled the new way.
+                self.scaling = scaling;
+                if let Some(view) = &self.view {
+                    view.window.request_redraw();
+                }
+            }
             Some(PanelAction::Power(offer)) => {
                 // Release what the target holds before the confirmation takes all input.
                 self.release_all();
@@ -505,6 +517,7 @@ impl App {
                 slot: &self.output.slot,
                 terminal_open: self.terminal.is_some(),
                 machine: &self.machine,
+                scaling: self.scaling,
             },
         );
         if let Status::PasswordRequired { reason, password } = &self.status
@@ -541,6 +554,7 @@ impl App {
                     decoded: self.output.decoded.load(Ordering::Relaxed),
                     timing: self.stats.timing,
                     source: &self.video_state,
+                    scaling: self.scaling,
                 };
                 hud.sample(statistics, &local);
             }
@@ -765,12 +779,14 @@ impl View {
         });
     }
 
-    /// Draws the uploaded video with the panels over it and presents the result.
+    /// Draws the uploaded video, scaled with `scaling`, with the panels over it and presents
+    /// the result.
     fn draw(
         &mut self,
         surface_texture: wgpu::SurfaceTexture,
         output: egui::FullOutput,
         viewport: Option<Viewport>,
+        scaling: Scaling,
     ) {
         self.egui_input
             .handle_platform_output(&self.window, output.platform_output);
@@ -822,7 +838,7 @@ impl View {
                 })
                 .forget_lifetime();
             if let Some(viewport) = viewport {
-                self.video.draw(&mut pass, viewport);
+                self.video.draw(&mut pass, viewport, scaling);
             }
             self.egui_renderer.render(&mut pass, &jobs, &screen);
         }
@@ -875,6 +891,7 @@ struct StatusView<'a> {
     slot: &'a FrameSlot<ReadyFrame>,
     terminal_open: bool,
     machine: &'a Machine,
+    scaling: Scaling,
 }
 
 /// What the user asked for in the status panel or the password prompt.
@@ -883,6 +900,7 @@ enum PanelAction {
     LogIn(String),
     OpenTerminal,
     Power(Offer),
+    Scale(Scaling),
 }
 
 /// Gives the connection the user's answer to what the status asks, once.
@@ -973,6 +991,17 @@ fn status_panel(context: &egui::Context, view: &StatusView<'_>) -> Option<PanelA
                 "{} frames replaced before drawing",
                 view.slot.replaced()
             ));
+            let mut scaling = view.scaling;
+            egui::ComboBox::from_label("Scaling")
+                .selected_text(scaling.name())
+                .show_ui(ui, |ui| {
+                    for &choice in Scaling::all() {
+                        ui.selectable_value(&mut scaling, choice, choice.name());
+                    }
+                });
+            if scaling != view.scaling {
+                action = Some(PanelAction::Scale(scaling));
+            }
 
             // OS Services
             ui.separator();

@@ -3,11 +3,13 @@
 //! The renderer knows nothing about windows: the app creates the device and the surface,
 //! hands it each new frame, and records the draw into its own render pass.
 
+use strum::VariantArray as _;
 use wgpu::util::DeviceExt as _;
 
 use crate::decode::{DecodeError, platform};
 use crate::frame::{
-    ColorMatrix, ColorSpace, DecodedFrame, FrameSize, Layout, Picture, Plane, PlaneTextures, Planes,
+    ChromaSiting, ColorMatrix, ColorSpace, DecodedFrame, FrameSize, HostPlanes, Layout, Picture,
+    Plane, PlaneTextures, Planes, Siting,
 };
 
 /// A rectangle of the render target, in physical pixels.
@@ -59,10 +61,66 @@ impl Viewport {
     }
 }
 
+/// How the picture is scaled to the size it is drawn at.
+///
+/// Each algorithm filters every plane at its own resolution, in the one draw, and the
+/// smoothing filters widen by the downscale factor, so that they filter the reduced
+/// picture instead of aliasing.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    strum::Display,
+    strum::EnumString,
+    strum::IntoStaticStr,
+    strum::VariantArray,
+)]
+#[strum(serialize_all = "lowercase")]
+pub enum Scaling {
+    /// One bilinear sample per pixel: the cheapest, which aliases when it shrinks the
+    /// picture much.
+    #[default]
+    Bilinear,
+    /// The average of the area each pixel covers: sharp and without aliasing when it
+    /// shrinks, and blocky when it enlarges.
+    Area,
+    /// Catmull-Rom bicubic: sharper than bilinear, with a faint halo along hard edges.
+    Bicubic,
+    /// Three-lobed Lanczos: the sharpest, with the strongest halo, and the most expensive.
+    Lanczos,
+}
+
+impl Scaling {
+    /// Every algorithm, from the cheapest to the most expensive.
+    #[must_use]
+    pub fn all() -> &'static [Self] {
+        Self::VARIANTS
+    }
+
+    /// The algorithm's name, which [`str::parse`] takes.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        self.into()
+    }
+
+    /// The value of `video.wgsl`'s `SCALING` constant that selects the algorithm.
+    fn constant(self) -> f64 {
+        match self {
+            Self::Bilinear => 0.0,
+            Self::Area => 1.0,
+            Self::Bicubic => 2.0,
+            Self::Lanczos => 3.0,
+        }
+    }
+}
+
 /// Draws decoded frames.
 pub struct VideoRenderer {
-    nv12: Pipeline,
-    planar: Pipeline,
+    nv12: Pipelines,
+    planar: Pipelines,
     sampler: wgpu::Sampler,
     conversion: wgpu::Buffer,
     color_space: ColorSpace,
@@ -70,9 +128,13 @@ pub struct VideoRenderer {
     drawn: Option<Drawn>,
 }
 
-/// The pipeline that draws pictures of one [`Layout`], and the layout of its bind group.
-struct Pipeline {
-    pipeline: wgpu::RenderPipeline,
+/// The pipelines that draw pictures of one [`Layout`], one per [`Scaling`], and the layout
+/// of the bind group they share.
+struct Pipelines {
+    bilinear: wgpu::RenderPipeline,
+    area: wgpu::RenderPipeline,
+    bicubic: wgpu::RenderPipeline,
+    lanczos: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
 }
 
@@ -99,12 +161,16 @@ enum Source {
     ),
 }
 
+/// The conversion `video.wgsl` reads: a matrix from YUV to RGB, and where the chroma sits.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Conversion {
     red: [f32; 4],
     green: [f32; 4],
     blue: [f32; 4],
+    /// How far the chroma samples sit from where centred chroma would, in chroma samples
+    /// along each axis, then padding.
+    chroma_offset: [f32; 4],
 }
 
 /// Where `video.wgsl` reads the luma plane, in every layout.
@@ -153,13 +219,14 @@ impl Drawn {
 }
 
 impl VideoRenderer {
-    /// Creates the pipelines for a render target of `target_format`.
+    /// Creates the pipelines for a render target of `target_format`, for every layout and
+    /// every [`Scaling`], so that switching costs nothing.
     ///
     /// The target should not be an sRGB format: decoded video is already gamma-encoded.
     #[must_use]
     pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::include_wgsl!("video.wgsl"));
-        let pipeline = |layout| Pipeline::new(device, &shader, target_format, layout);
+        let pipeline = |layout| Pipelines::new(device, &shader, target_format, layout);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("video"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -169,6 +236,7 @@ impl VideoRenderer {
         let initial_color_space = ColorSpace {
             matrix: ColorMatrix::Bt709,
             full_range: false,
+            chroma_siting: ChromaSiting::default(),
         };
         let conversion = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("video conversion"),
@@ -238,35 +306,7 @@ impl VideoRenderer {
         }
         let color_space = frame.color_space();
         match frame.picture {
-            Picture::Host(picture) => {
-                let planes = picture.planes();
-                // Textures are made again only when the size or the layout changes.
-                let drawn = match self.drawn.take() {
-                    Some(Drawn {
-                        size: drawn_size,
-                        bind_group,
-                        source: Source::Host(textures),
-                    }) if drawn_size == size && textures.layout() == planes.layout() => Drawn {
-                        size,
-                        bind_group,
-                        source: Source::Host(textures),
-                    },
-                    _ => {
-                        let textures = plane_textures(device, size, planes.layout());
-                        Drawn {
-                            size,
-                            bind_group: self.create_bind_group(device, textures.as_ref()),
-                            source: Source::Host(Box::new(textures)),
-                        }
-                    }
-                };
-                if let Source::Host(textures) = &drawn.source {
-                    for (plane, texture) in planes.as_slice().iter().zip(textures.as_slice()) {
-                        write_plane(queue, texture, plane);
-                    }
-                }
-                self.drawn = Some(drawn);
-            }
+            Picture::Host(picture) => self.install_host(device, queue, size, &picture.planes()),
             Picture::Gpu(mut picture) => {
                 let bind_group = picture.bind_group(device, |PlaneTextures { luma, chroma }| {
                     self.create_bind_group(device, Planes::Nv12([luma, chroma]))
@@ -278,24 +318,65 @@ impl VideoRenderer {
                 });
             }
         }
+        self.set_color_space(queue, color_space);
+        Ok(true)
+    }
+
+    /// Writes the host planes of a picture of `size` into textures, made again only when
+    /// the size or the layout changes, and draws them from now on.
+    fn install_host(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        size: FrameSize,
+        planes: &HostPlanes<'_>,
+    ) {
+        let drawn = match self.drawn.take() {
+            Some(Drawn {
+                size: drawn_size,
+                bind_group,
+                source: Source::Host(textures),
+            }) if drawn_size == size && textures.layout() == planes.layout() => Drawn {
+                size,
+                bind_group,
+                source: Source::Host(textures),
+            },
+            _ => {
+                let textures = plane_textures(device, size, planes.layout());
+                Drawn {
+                    size,
+                    bind_group: self.create_bind_group(device, textures.as_ref()),
+                    source: Source::Host(Box::new(textures)),
+                }
+            }
+        };
+        if let Source::Host(textures) = &drawn.source {
+            for (plane, texture) in planes.as_slice().iter().zip(textures.as_slice()) {
+                write_plane(queue, texture, plane);
+            }
+        }
+        self.drawn = Some(drawn);
+    }
+
+    /// Converts with `color_space` from now on.
+    fn set_color_space(&mut self, queue: &wgpu::Queue, color_space: ColorSpace) {
         if color_space != self.color_space {
             let conversion = conversion_for(color_space);
             queue.write_buffer(&self.conversion, 0, bytemuck::bytes_of(&conversion));
             self.color_space = color_space;
         }
-        Ok(true)
     }
 
-    /// Draws the current picture into `viewport` of the pass's target; draws nothing before
-    /// the first picture.
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, viewport: Viewport) {
+    /// Draws the current picture into `viewport` of the pass's target, scaled with
+    /// `scaling`; draws nothing before the first picture.
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, viewport: Viewport, scaling: Scaling) {
         let Some(drawn) = &self.drawn else {
             return;
         };
         if viewport.width < 1.0 || viewport.height < 1.0 {
             return;
         }
-        let pipeline = self.pipeline(drawn.layout());
+        let pipeline = self.pipelines(drawn.layout()).scaled(scaling);
         pass.set_viewport(
             viewport.x,
             viewport.y,
@@ -304,13 +385,13 @@ impl VideoRenderer {
             0.0,
             1.0,
         );
-        pass.set_pipeline(&pipeline.pipeline);
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &drawn.bind_group, &[]);
         pass.draw(0..3, 0..1);
     }
 
-    /// Returns the pipeline that draws pictures of `layout`.
-    fn pipeline(&self, layout: Layout) -> &Pipeline {
+    /// Returns the pipelines that draw pictures of `layout`.
+    fn pipelines(&self, layout: Layout) -> &Pipelines {
         match layout {
             Layout::Nv12 => &self.nv12,
             Layout::Planar => &self.planar,
@@ -341,7 +422,7 @@ impl VideoRenderer {
         let bind = |entries: &[wgpu::BindGroupEntry<'_>]| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("video"),
-                layout: &self.pipeline(layout).bind_group_layout,
+                layout: &self.pipelines(layout).bind_group_layout,
                 entries,
             })
         };
@@ -363,8 +444,8 @@ impl VideoRenderer {
     }
 }
 
-impl Pipeline {
-    /// Creates the pipeline that draws pictures of `layout` with `shader`.
+impl Pipelines {
+    /// Creates the pipelines that draw pictures of `layout` with `shader`.
     fn new(
         device: &wgpu::Device,
         shader: &wgpu::ShaderModule,
@@ -412,30 +493,49 @@ impl Pipeline {
             bind_group_layouts: &[Some(&bind_group_layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("video"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: shader,
-                entry_point: Some("vertex_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: shader,
-                entry_point: Some(layout.fragment_entry_point()),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(target_format.into())],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let pipeline = |scaling: Scaling| {
+            let constants = [("SCALING", scaling.constant())];
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("video"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: shader,
+                    entry_point: Some("vertex_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: shader,
+                    entry_point: Some(layout.fragment_entry_point()),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &constants,
+                        ..wgpu::PipelineCompilationOptions::default()
+                    },
+                    targets: &[Some(target_format.into())],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
         Self {
-            pipeline,
+            bilinear: pipeline(Scaling::Bilinear),
+            area: pipeline(Scaling::Area),
+            bicubic: pipeline(Scaling::Bicubic),
+            lanczos: pipeline(Scaling::Lanczos),
             bind_group_layout,
+        }
+    }
+
+    /// Returns the pipeline that scales with `scaling`.
+    fn scaled(&self, scaling: Scaling) -> &wgpu::RenderPipeline {
+        match scaling {
+            Scaling::Bilinear => &self.bilinear,
+            Scaling::Area => &self.area,
+            Scaling::Bicubic => &self.bicubic,
+            Scaling::Lanczos => &self.lanczos,
         }
     }
 }
@@ -522,7 +622,19 @@ fn conversion_for(color_space: ColorSpace) -> Conversion {
             blue_from_cb: 1.772,
         },
     };
+    // Cosited chroma sits half a luma sample, a quarter of a chroma sample, before centred
+    // chroma, which in chroma coordinates moves every luma position a quarter sample on.
+    let offset = |siting| match siting {
+        Siting::Cosited => 0.25,
+        Siting::Centered => 0.0,
+    };
     Conversion {
+        chroma_offset: [
+            offset(color_space.chroma_siting.horizontal),
+            offset(color_space.chroma_siting.vertical),
+            0.0,
+            0.0,
+        ],
         red: [
             luma_scale,
             0.0,
@@ -571,11 +683,338 @@ mod tests {
         let conversion = conversion_for(ColorSpace {
             matrix: ColorMatrix::Bt709,
             full_range: false,
+            chroma_siting: ChromaSiting::default(),
         });
         let neutral = 128.0 / 255.0;
         for (level, expected) in [(16.0 / 255.0, 0.0), (235.0 / 255.0, 1.0)] {
             for channel in apply(&conversion, [level, neutral, neutral]) {
                 assert_that!(channel, near(expected, 1e-5));
+            }
+        }
+    }
+
+    /// Every algorithm parses from its name and shows as it.
+    #[test]
+    fn scaling_names_round_trip() -> googletest::Result<()> {
+        for &scaling in Scaling::all() {
+            assert_that!(scaling.name().parse::<Scaling>()?, eq(scaling));
+            assert_that!(scaling.to_string(), eq(scaling.name()));
+        }
+        assert_that!("nearest".parse::<Scaling>(), err(anything()));
+        Ok(())
+    }
+
+    /// Cosited chroma moves the chroma position a quarter sample on, centred chroma none.
+    #[test]
+    fn chroma_siting_sets_the_offset() {
+        let offset = |horizontal, vertical| {
+            conversion_for(ColorSpace {
+                matrix: ColorMatrix::Bt709,
+                full_range: false,
+                chroma_siting: ChromaSiting {
+                    horizontal,
+                    vertical,
+                },
+            })
+            .chroma_offset
+        };
+        assert_that!(
+            offset(Siting::Cosited, Siting::Centered),
+            eq([0.25, 0.0, 0.0, 0.0])
+        );
+        assert_that!(
+            offset(Siting::Centered, Siting::Cosited),
+            eq([0.0, 0.25, 0.0, 0.0])
+        );
+    }
+
+    /// A GPU device to draw on, or `None` where no adapter is.
+    fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().ok()?;
+        let instance = wgpu::Instance::default();
+        let adapter = runtime
+            .block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .ok()?;
+        runtime
+            .block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+            .ok()
+    }
+
+    /// A picture of `size` built from its luma and chroma samples, one byte each, in rows,
+    /// and laid out as `layout`.
+    struct TestPicture {
+        size: FrameSize,
+        luma: Vec<u8>,
+        blue: Vec<u8>,
+        red: Vec<u8>,
+        interleaved: Vec<u8>,
+    }
+
+    impl TestPicture {
+        /// Builds the picture from the sample at each luma and each chroma position.
+        fn new(
+            size: FrameSize,
+            luma: impl Fn(u32, u32) -> u8,
+            chroma: impl Fn(u32, u32) -> [u8; 2],
+        ) -> Self {
+            let chroma_size = size.chroma();
+            let luma = (0..size.height)
+                .flat_map(|y| (0..size.width).map(move |x| (x, y)))
+                .map(|(x, y)| luma(x, y))
+                .collect();
+            let samples: Vec<[u8; 2]> = (0..chroma_size.height)
+                .flat_map(|y| (0..chroma_size.width).map(move |x| (x, y)))
+                .map(|(x, y)| chroma(x, y))
+                .collect();
+            Self {
+                size,
+                luma,
+                blue: samples.iter().map(|&[blue, _]| blue).collect(),
+                red: samples.iter().map(|&[_, red]| red).collect(),
+                interleaved: samples.concat(),
+            }
+        }
+
+        fn planes(&self, layout: Layout) -> HostPlanes<'_> {
+            let chroma = self.size.chroma();
+            let plane = |bytes, bytes_per_row, rows| Plane {
+                bytes,
+                bytes_per_row,
+                rows,
+            };
+            let luma = plane(&self.luma[..], self.size.width, self.size.height);
+            match layout {
+                Layout::Nv12 => Planes::Nv12([
+                    luma,
+                    plane(&self.interleaved[..], chroma.width * 2, chroma.height),
+                ]),
+                Layout::Planar => Planes::Planar([
+                    luma,
+                    plane(&self.blue[..], chroma.width, chroma.height),
+                    plane(&self.red[..], chroma.width, chroma.height),
+                ]),
+            }
+        }
+    }
+
+    /// Draws `picture` as `layout` with `color_space` into a target of `width` by `height`
+    /// pixels with `scaling`, and returns the target's RGBA pixels in rows.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a test helper that names every input"
+    )]
+    fn draw(
+        gpu: &(wgpu::Device, wgpu::Queue),
+        picture: &TestPicture,
+        layout: Layout,
+        color_space: ColorSpace,
+        width: u32,
+        height: u32,
+        scaling: Scaling,
+        renderer: &mut VideoRenderer,
+    ) -> Vec<[u8; 4]> {
+        let (device, queue) = gpu;
+        renderer.install_host(device, queue, picture.size, &picture.planes(layout));
+        renderer.set_color_space(queue, color_space);
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let padded = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(padded * height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        {
+            let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations::default(),
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            #[expect(clippy::cast_precision_loss, reason = "small test targets")]
+            let viewport = Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: width as f32,
+                height: height as f32,
+            };
+            renderer.draw(&mut pass, viewport, scaling);
+        }
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(height),
+                },
+            },
+            target.size(),
+        );
+        queue.submit([encoder.finish()]);
+        readback.map_async(wgpu::MapMode::Read, .., |_| {});
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("the GPU finishes");
+        let bytes = readback
+            .get_mapped_range(..)
+            .expect("the readback maps")
+            .to_vec();
+        bytes
+            .chunks(padded as usize)
+            .flat_map(|row| row.as_chunks::<4>().0.iter().take(width as usize).copied())
+            .collect()
+    }
+
+    /// A flat field keeps its level through every algorithm, layout, range and size, at
+    /// every phase and border, so the weights of every tap set sum to one.
+    #[test]
+    #[ignore = "draws on a GPU adapter"]
+    fn flat_fields_keep_their_level() {
+        let gpu = gpu().expect("a GPU adapter");
+        let mut renderer = VideoRenderer::new(&gpu.0, wgpu::TextureFormat::Rgba8Unorm);
+        // An odd size, whose chroma planes round up.
+        let size = FrameSize {
+            width: 37,
+            height: 23,
+        };
+        for full_range in [false, true] {
+            let color_space = ColorSpace {
+                matrix: ColorMatrix::Bt709,
+                full_range,
+                chroma_siting: ChromaSiting::default(),
+            };
+            let (black, white) = if full_range { (0, 255) } else { (16, 235) };
+            for (level, expected) in [(black, 0), (white, 255)] {
+                let picture = TestPicture::new(size, |_, _| level, |_, _| [128, 128]);
+                for layout in [Layout::Nv12, Layout::Planar] {
+                    for &scaling in Scaling::all() {
+                        for (width, height) in [(5, 3), (13, 9), (37, 23), (101, 67)] {
+                            let pixels = draw(
+                                &gpu,
+                                &picture,
+                                layout,
+                                color_space,
+                                width,
+                                height,
+                                scaling,
+                                &mut renderer,
+                            );
+                            for pixel in pixels {
+                                for channel in &pixel[..3] {
+                                    assert_that!(
+                                        f64::from(*channel),
+                                        near(f64::from(expected), 1.0),
+                                        "{scaling} {layout:?} full range {full_range} at \
+                                         {width}x{height}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A chroma edge lands where the chroma siting puts it, for every algorithm and both
+    /// layouts: drawn one to one, the colours either side of it mirror each other around
+    /// the edge's midpoint, which with left siting lies on a pixel horizontally and between
+    /// two rows vertically.
+    #[test]
+    #[ignore = "draws on a GPU adapter"]
+    fn chroma_edges_follow_the_siting() {
+        let gpu = gpu().expect("a GPU adapter");
+        let mut renderer = VideoRenderer::new(&gpu.0, wgpu::TextureFormat::Rgba8Unorm);
+        let size = FrameSize {
+            width: 16,
+            height: 16,
+        };
+        let (low, high) = (96, 160);
+        let blue = |pixels: &[[u8; 4]], x: usize, y: usize| f64::from(pixels[y * 16 + x][2]);
+        for (horizontal, sited) in [(Siting::Cosited, true), (Siting::Centered, false)] {
+            let color_space = ColorSpace {
+                matrix: ColorMatrix::Bt709,
+                full_range: false,
+                chroma_siting: ChromaSiting {
+                    horizontal,
+                    vertical: Siting::Centered,
+                },
+            };
+            let columns = TestPicture::new(
+                size,
+                |_, _| 128,
+                |x, _| [if x < 4 { low } else { high }, 128],
+            );
+            let rows = TestPicture::new(
+                size,
+                |_, _| 128,
+                |_, y| [if y < 4 { low } else { high }, 128],
+            );
+            let flat = TestPicture::new(size, |_, _| 128, |_, _| [128, 128]);
+            for layout in [Layout::Nv12, Layout::Planar] {
+                for &scaling in Scaling::all() {
+                    let mut drawn = |picture| {
+                        draw(
+                            &gpu,
+                            picture,
+                            layout,
+                            color_space,
+                            16,
+                            16,
+                            scaling,
+                            &mut renderer,
+                        )
+                    };
+                    let middle = blue(&drawn(&flat), 8, 8);
+                    let across = drawn(&columns);
+                    let down = drawn(&rows);
+                    let context = format!("{scaling} {layout:?} {horizontal:?}");
+                    // Left siting puts the midpoint between chroma columns 3 and 4 on luma
+                    // column 7; centred siting between luma columns 7 and 8.
+                    for distance in 0..3 {
+                        let (left, right) = if sited {
+                            (7 - distance, 7 + distance)
+                        } else {
+                            (7 - distance, 8 + distance)
+                        };
+                        assert_that!(
+                            blue(&across, left, 8) + blue(&across, right, 8),
+                            near(2.0 * middle, 2.0),
+                            "{context}: columns {left} and {right}"
+                        );
+                        assert_that!(
+                            blue(&down, 8, 7 - distance) + blue(&down, 8, 8 + distance),
+                            near(2.0 * middle, 2.0),
+                            "{context}: rows {} and {}",
+                            7 - distance,
+                            8 + distance
+                        );
+                    }
+                }
             }
         }
     }
