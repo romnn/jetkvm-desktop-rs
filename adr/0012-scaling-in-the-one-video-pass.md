@@ -37,9 +37,13 @@ chooses.
 - **Area spans the whole footprint, within a budget of 64 taps per axis.**
   Up to about 128 texels per pixel, 30x17 pixels for a 4K picture, it weighs each texel exactly by how
   much of it the pixel covers.
-  Beyond, it spreads its 64 taps evenly over the footprint, each a bilinear sample at the middle of
-  an equal share, so every part of the footprint still counts, though texels between the taps do
-  not.
+  Beyond, below about 30x17 for a 4K picture, it spreads its 64 taps evenly over the footprint,
+  each a bilinear sample at the middle of an equal share, and texels between the taps do not
+  count.
+  There the budget bounds the cost and no longer averages exactly: evenly spaced taps can alias a
+  periodic pattern, so one white column in five, drawn from 3840 to 24 pixels wide, can average 0
+  instead of 51 of 255.
+  This is an accepted limit, as nobody reads a picture at that size.
   Its total samples are about the picture's size however small the target, but a smaller target
   runs them in fewer pixels in parallel: without the budget, a 1x1 target took 331 ms per draw on
   the GPU measured below, and with it 2.3 ms.
@@ -70,6 +74,9 @@ makes unnecessary.
 GPU time of the video pass alone, per draw, from timestamp queries, with
 `cargo run --release -p jetkvm-video --example scaling -- [--nv12] <file.h265> [dir]`, drawing a
 4K picture of a desktop; median / p99 in ms over 100 draws.
+With `--nv12` the example draws a hardware decoder's picture read back to host memory: it shares
+no Vulkan device with a decoder, so it never draws the Vulkan decoder's pictures kept on the GPU,
+which the app samples where they are.
 These are the times of the one machine measured, not of GPUs in general.
 
 On an NVIDIA GeForce RTX 5060 Ti through Vulkan, the planar picture from the software decoder and
@@ -126,20 +133,19 @@ The app runs on a CPU adapter only where one exists and can present to the windo
 In the app, passively for 15 s per algorithm on the same RTX 5060 Ti through Vulkan, at the default
 window size, with the device streaming a 4K desktop at up to 60 frames per second and a 60 Hz
 display: frame age runs from the first packet of a picture to the submit of the frame that shows
-it, replaced frames are pictures a newer one replaced before the renderer took them, and a missed
-refresh is a refresh period by which a frame's age grew over the previous frame's.
-Some runs of every algorithm, `bilinear` included, stopped presenting for seconds while the
-stream went on, which follows the window and the network rather than the algorithm; the table
-shows a run of each that presented throughout, after its first second.
+it, and replaced frames are pictures a newer one replaced before the renderer took them.
+In some runs of every algorithm, `bilinear` included, the window stopped presenting for seconds
+while the stream went on, for causes these runs do not show; the table shows, for each algorithm,
+a run that presented throughout, after its first second, and leaves those stalls out.
 
-| Algorithm | Presented | Replaced, whole run | Frame age, median / p99 | Missed refreshes |
-|---|---|---|---|---|
-| bilinear | 771 in 12.9 s | 20 | 19.7 / 22.2 ms | 0 |
-| area | 632 in 13.0 s | 122 | 15.8 / 48.5 ms | 58 |
-| bicubic | 709 in 13.0 s | 77 | 18.7 / 29.8 ms | 22 |
-| lanczos | 661 in 12.4 s | 100 | 12.9 / 24.3 ms | 8 |
+| Algorithm | Presented | Replaced, whole run | Frame age, median / p99 |
+|---|---|---|---|
+| bilinear | 771 in 12.9 s | 20 | 19.7 / 22.2 ms |
+| area | 632 in 13.0 s | 122 | 15.8 / 48.5 ms |
+| bicubic | 709 in 13.0 s | 77 | 18.7 / 29.8 ms |
+| lanczos | 661 in 12.4 s | 100 | 12.9 / 24.3 ms |
 
-The `area` run had the network's worst seconds, with pictures handed out up to 290 ms late.
+In the `area` run, some pictures were handed out up to 290 ms after their first packet.
 
 Building the eight pipelines took 418 ms the first time this driver compiled them and 4.6 ms with
 its shader cache, and 127 to 142 ms on lavapipe.

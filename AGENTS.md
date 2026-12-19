@@ -61,8 +61,10 @@ Every surface reconfigure logs its reason and how long it waited for the decoder
 
 To measure the GPU time of each scaling algorithm, run
 `cargo run --release -p jetkvm-video --example scaling -- clip.h265 [dir]`, which also writes what
-each draws at 800x450 to `dir`; `--nv12` draws the picture of the decoder the app would pick
-instead of a software one's planar picture, and the example prints the backend and layout it got.
+each draws at 800x450 to `dir`; `--nv12` draws a hardware decoder's NV12 picture, read back to
+host memory, instead of a software one's planar picture, and the example prints the backend and
+layout it got.
+It shares no Vulkan device with a decoder, so it never draws pictures kept on the GPU.
 `WGPU_ADAPTER_NAME=llvmpipe` measures on lavapipe, on the CPU, where `--draws 20` keeps it short.
 The renderer's checks that draw on a GPU are ignored by default:
 `cargo nextest run -p jetkvm-video --run-ignored all render::` runs them where an adapter is.

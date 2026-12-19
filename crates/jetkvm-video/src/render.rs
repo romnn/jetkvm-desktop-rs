@@ -845,7 +845,7 @@ mod tests {
         Gpu::new(wgpu::Features::empty()).expect("a GPU adapter")
     }
 
-    /// A field of a level just above black or just below white keeps its level through
+    /// A field of a level a little above black or below white keeps its level through
     /// every algorithm, layout, range and size, at every phase and border, so the weights of
     /// every tap set sum to one and no level clips.
     #[test]
@@ -864,9 +864,14 @@ mod tests {
                 full_range,
                 chroma_siting: ChromaSiting::default(),
             };
-            // One step in from black and white, which RGB shows as about 1 and 254.
-            let (dark, light) = if full_range { (1, 254) } else { (17, 234) };
-            for (level, expected) in [(dark, 1.0), (light, 254.0)] {
+            // Levels several steps in from black and white, so that taking a picture for the
+            // other range moves them, or clips them, by more than a level.
+            let levels = if full_range {
+                [(8, 8.0), (247, 247.0)]
+            } else {
+                [(24, 9.3), (226, 244.5)]
+            };
+            for (level, expected) in levels {
                 let picture = TestPicture::new(size, |_, _| level, |_, _| [128, 128]);
                 for layout in [Layout::Nv12, Layout::Planar] {
                     show(&gpu, &mut renderer, &picture, layout, color_space);
@@ -1182,9 +1187,9 @@ mod tests {
             size,
             |x, y| {
                 if light(x as usize, y as usize) {
-                    234
+                    226
                 } else {
-                    17
+                    24
                 }
             },
             |_, _| [128, 128],
@@ -1209,9 +1214,9 @@ mod tests {
                         let expected = if !(3..36).contains(&x) || !(5..24).contains(&y) {
                             [0.0; 4]
                         } else if light(x - 3, y - 5) {
-                            [254.0, 254.0, 254.0, 255.0]
+                            [244.5, 244.5, 244.5, 255.0]
                         } else {
-                            [1.0, 1.0, 1.0, 255.0]
+                            [9.3, 9.3, 9.3, 255.0]
                         };
                         for (channel, expected) in pixel.iter().zip(expected) {
                             assert_that!(

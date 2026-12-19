@@ -74,7 +74,16 @@ pub struct Hud {
     /// The counts as of the last sample, from which the next computes its rates.
     baseline: Option<Baseline>,
     /// The text of the last sample.
-    text: Option<String>,
+    sampled: Option<String>,
+    /// What the HUD shows, until the next sample or another scaling.
+    shown: Option<Shown>,
+}
+
+/// The text the HUD shows: the last sample, then the row of the scaling it was composed with.
+struct Shown {
+    scaling: Scaling,
+    /// The text, which egui lays out and caches.
+    job: LayoutJob,
 }
 
 /// The counts as of one sample.
@@ -111,7 +120,8 @@ impl Hud {
             device: None,
             picture: None,
             baseline: None,
-            text: None,
+            sampled: None,
+            shown: None,
         }
     }
 
@@ -121,7 +131,8 @@ impl Hud {
         self.device = device;
         self.picture = None;
         self.baseline = None;
-        self.text = None;
+        self.sampled = None;
+        self.shown = None;
     }
 
     /// Keeps what the picture the renderer just installed is.
@@ -155,30 +166,41 @@ impl Hud {
             .map(|row| row.trim_end())
             .collect::<Vec<_>>()
             .join("\n");
-        tracing::debug!("\n{text}");
-        self.text = Some(text);
+        self.sampled = Some(text);
+        self.shown = None;
     }
 
-    /// Returns the last sample's text, followed by the row of the `scaling` the window
-    /// draws with now, or `None` before the first sample.
-    fn text(&self, scaling: Scaling) -> Option<String> {
-        let text = self.text.as_ref()?;
-        Some([text.clone(), format!("scaling    {scaling}")].join("\n"))
+    /// Returns the last sample's text followed by the row of the `scaling` the window draws
+    /// with now, or `None` before the first sample; composes and logs it only when the sample
+    /// or the scaling changed.
+    fn shown(&mut self, scaling: Scaling) -> Option<&LayoutJob> {
+        if self
+            .shown
+            .as_ref()
+            .is_none_or(|shown| shown.scaling != scaling)
+        {
+            let sampled = self.sampled.as_ref()?;
+            let text = [sampled.clone(), format!("scaling    {scaling}")].join("\n");
+            tracing::debug!("\n{text}");
+            let job = LayoutJob::simple(
+                text,
+                FontId::monospace(FONT_SIZE),
+                TEXT_COLOR,
+                f32::INFINITY,
+            );
+            self.shown = Some(Shown { scaling, job });
+        }
+        self.shown.as_ref().map(|shown| &shown.job)
     }
 
     /// Paints the last sample's text, with the current `scaling`, in the bottom-right corner
-    /// of `video`; egui lays the text out again only when it changes.
-    pub fn paint(&self, context: &egui::Context, video: Rect, scaling: Scaling) {
-        let Some(text) = self.text(scaling) else {
+    /// of `video`.
+    pub fn paint(&mut self, context: &egui::Context, video: Rect, scaling: Scaling) {
+        let Some(job) = self.shown(scaling) else {
             return;
         };
         let painter = context.layer_painter(LayerId::new(Order::Background, Id::unique("hud")));
-        let galley = painter.layout_job(LayoutJob::simple(
-            text,
-            FontId::monospace(FONT_SIZE),
-            TEXT_COLOR,
-            f32::INFINITY,
-        ));
+        let galley = painter.layout_job(job.clone());
         let size = galley.size() + Vec2::splat(2.0 * PADDING);
         let corner = video.right_bottom() - Vec2::splat(MARGIN);
         let background = Rect::from_min_max(corner - size, corner);
@@ -478,7 +500,7 @@ mod tests {
             },
             &local,
         );
-        let text = hud.text(Scaling::Lanczos);
+        let text = hud.shown(Scaling::Lanczos).map(|job| job.text.clone());
         assert_that!(text, some(contains_substring("received        – fps")));
         assert_that!(
             text,
@@ -490,7 +512,7 @@ mod tests {
         assert_that!(text, some(contains_substring("scaling    lanczos")));
         // The scaling row follows the setting between samples.
         assert_that!(
-            hud.text(Scaling::Area),
+            hud.shown(Scaling::Area).map(|job| job.text.clone()),
             some(contains_substring("scaling    area"))
         );
     }

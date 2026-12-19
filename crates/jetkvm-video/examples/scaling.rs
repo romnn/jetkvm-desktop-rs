@@ -5,10 +5,12 @@
 //! Usage: `cargo run --release -p jetkvm-video --example scaling -- [--nv12] [--draws <n>]
 //! <file.h265> [dir]`
 //!
-//! The picture is the file's 30th, decoded in software, or with `--nv12` by the decoder the
-//! app would pick, which may read its pictures back as NV12 or keep them on the GPU; the
-//! example prints the backend and layout it got.
-//! Each algorithm and size gets 100 timed draws, or `--draws`.
+//! The picture is the file's 30th, decoded in software, or with `--nv12` by a hardware
+//! decoder that reads its pictures back to host memory as NV12; the example opens no Vulkan
+//! device to share with a decoder, so unlike the app it never draws pictures the Vulkan
+//! decoder keeps on the GPU.
+//! It prints the backend and layout it got.
+//! Each algorithm and size gets 100 timed draws, or `--draws`, from 1 to 2048.
 //! Timing needs the adapter's timestamp queries, which the example asks for only where the
 //! adapter has them.
 //! `WGPU_ADAPTER_NAME` picks the adapter by name, such as `llvmpipe` for lavapipe on the CPU.
@@ -16,7 +18,9 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use jetkvm_video::{AccessUnit, Decoder, Scaling, VideoContext, VideoRenderer, Viewport};
+use jetkvm_video::{
+    AccessUnit, DecodedFrame, Decoder, Scaling, VideoContext, VideoRenderer, Viewport,
+};
 use offscreen::{Gpu, Target};
 
 mod common;
@@ -40,8 +44,12 @@ const TARGETS: [[u32; 2]; 11] = [
 /// The target format, which the PPM files take as it is.
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
+/// The most timed draws per algorithm and size, each of which writes two of the at most 4096
+/// queries a query set holds.
+const MOST_DRAWS: u32 = 2048;
+
 /// The usage the example prints when its arguments are wrong.
-const USAGE: &str = "usage: scaling [--nv12] [--draws <n>] <file.h264|file.h265> [dir]";
+const USAGE: &str = "usage: scaling [--nv12] [--draws <1..=2048>] <file.h264|file.h265> [dir]";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut nv12 = false;
@@ -51,7 +59,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--nv12" => nv12 = true,
-            "--draws" => draws = arguments.next().ok_or(USAGE)?.parse()?,
+            "--draws" => {
+                draws = arguments
+                    .next()
+                    .and_then(|draws| draws.parse().ok())
+                    .filter(|draws| (1..=MOST_DRAWS).contains(draws))
+                    .ok_or(USAGE)?;
+            }
             _ => paths.push(argument),
         }
     }
@@ -81,16 +95,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             after_loss: false,
             tag,
         })?;
-        newest = decoder.take_picture()?.or(newest);
+        if let Some(frame) = decoder.take_picture()? {
+            newest = Some(Decoded {
+                frame,
+                backend: decoder.backend(),
+            });
+        }
     }
-    let frame = newest.ok_or("the file holds no picture")?;
+    let Decoded { frame, backend } = newest.ok_or("the file holds no picture")?;
     let size = frame.size();
     println!(
         "picture: {}x{}, {:?}, decoded by {}",
         size.width,
         size.height,
         frame.layout(),
-        decoder.backend().unwrap_or("nothing")
+        backend.unwrap_or("nothing")
     );
 
     let started = Instant::now();
@@ -130,6 +149,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+/// A decoded picture and the backend that handed it out.
+struct Decoded {
+    frame: DecodedFrame,
+    backend: Option<&'static str>,
 }
 
 /// Prints a table of the median and 99th percentile GPU time of `draws` draws per algorithm
