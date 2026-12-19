@@ -202,7 +202,7 @@ impl Decoder {
 
         // The decoder is sent only pictures, and while recovering only those decoding can
         // start at, the only pictures a session opens at.
-        if self.recovering && !slice.random_access {
+        if self.recovering && !slice.random_access() {
             return Ok(());
         }
         let session = if let Some(session) = &mut self.session {
@@ -219,7 +219,7 @@ impl Decoder {
             },
             &self.pictures,
         )?;
-        self.recovering &= !slice.random_access;
+        self.recovering &= !slice.random_access();
         Ok(())
     }
 

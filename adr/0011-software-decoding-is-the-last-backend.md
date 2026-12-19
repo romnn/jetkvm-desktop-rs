@@ -57,6 +57,9 @@ per thread at 60 frames per second.
     stream restarting at a CRA picture would otherwise decode its leading pictures against.
     The old decoder stays only to hand out a picture it already completed, until the fresh one
     opens and takes its place; how that hand-out goes counts against no backend.
+    A fresh decoder skips the RASL pictures of the CRA picture it starts at, as HEVC's
+    `NoRaslOutputFlag` asks, since they may refer to pictures from before the gap; skipping
+    them is neither a loss nor a failure.
   - *The last backend is a floor:* failures never end it, only an incompatible stream, whose
     pictures are then skipped without keyframe requests.
   - *A new sequence* (a changed active SPS or codec) starts over at the first backend with nothing

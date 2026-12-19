@@ -247,7 +247,11 @@ impl Decoder {
         }
         // Without a session that takes pictures, only a picture decoding can start at is
         // decoded, which opens a fresh one.
-        if !self.fallback.is_open() && !slice.random_access {
+        if !self.fallback.is_open() && !slice.random_access() {
+            return Ok(());
+        }
+        // A session started at a CRA picture skips the RASL pictures after it.
+        if self.fallback.is_open() && !self.fallback.admits(slice.kind) {
             return Ok(());
         }
 
@@ -263,7 +267,7 @@ impl Decoder {
                 let format = Format::new(&chain)?;
                 if session.accepts(&format) {
                     session.format = format;
-                } else if slice.random_access {
+                } else if slice.random_access() {
                     replacement = Some(format);
                 } else {
                     return Err(DecodeError::IncompatibleFormatChange);

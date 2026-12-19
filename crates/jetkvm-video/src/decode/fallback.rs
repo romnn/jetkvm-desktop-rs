@@ -6,6 +6,8 @@
 //! gives way to the next one, and the last one never gives way to a failure.
 //! See [ADR 11](../../../../adr/0011-software-decoding-is-the-last-backend.md).
 
+use crate::decode::annex_b::PictureKind;
+
 /// How many failed restarts in a row a backend gets before the next one takes over.
 const MAX_FAILED_RESTARTS: u32 = 3;
 
@@ -37,6 +39,9 @@ struct Run<D> {
     /// Whether it still decodes, rather than only holding a picture it completed before a
     /// gap, whose hand-out counts against no backend.
     live: bool,
+    /// Whether no trailing picture followed the random-access picture it started at yet,
+    /// so RASL pictures, whose references it never had, are skipped.
+    leading: bool,
 }
 
 /// A backend and a decoder open on it, both borrowed.
@@ -92,6 +97,7 @@ impl<B, D> Fallback<B, D> {
             decoder,
             backend,
             live: true,
+            ..
         } = self.run.as_mut()?
         else {
             return None;
@@ -116,8 +122,31 @@ impl<B, D> Fallback<B, D> {
             decoder,
             backend: self.current,
             live: true,
+            leading: true,
         });
         self.started_at = Some(tag);
+    }
+
+    /// Returns whether a picture of `kind`, after the one the run started at, goes to the
+    /// open decoder.
+    ///
+    /// The RASL pictures of the random-access picture a run started at may refer to pictures
+    /// from before the gap, so they are skipped, as an HEVC decoder that starts at a CRA
+    /// picture does (8.1.3, `NoRaslOutputFlag`); the first trailing or random-access picture
+    /// ends them.
+    /// A skipped picture is neither a loss nor a failure.
+    pub(crate) fn admits(&mut self, kind: PictureKind) -> bool {
+        let Some(run) = self.run.as_mut().filter(|run| run.live) else {
+            return false;
+        };
+        match kind {
+            PictureKind::SkippedLeading => !run.leading,
+            PictureKind::DecodableLeading => true,
+            PictureKind::RandomAccess | PictureKind::Trailing => {
+                run.leading = false;
+                true
+            }
+        }
     }
 
     /// Ends the open decoder's run at a gap in the stream, a loss, a skipped picture or a
@@ -315,6 +344,21 @@ mod tests {
         fallback.install(2, 5);
         assert_that!(fallback.active().map(|active| *active.decoder), some(eq(2)));
         assert_that!(fallback.backend(), some(eq(&"first")));
+    }
+
+    /// The RASL pictures right after the picture a run started at are skipped, the others
+    /// go to the decoder, and a trailing picture ends the skipping.
+    #[test]
+    fn rasl_pictures_after_the_start_are_skipped() {
+        let mut fallback = two_backends();
+        assert_that!(fallback.admits(PictureKind::Trailing), eq(false));
+        fallback.install((), 0);
+        assert_that!(fallback.admits(PictureKind::SkippedLeading), eq(false));
+        assert_that!(fallback.admits(PictureKind::DecodableLeading), eq(true));
+        assert_that!(fallback.admits(PictureKind::SkippedLeading), eq(false));
+        assert_that!(fallback.admits(PictureKind::Trailing), eq(true));
+        assert_that!(fallback.admits(PictureKind::SkippedLeading), eq(true));
+        assert_that!(fallback.is_open(), eq(true));
     }
 
     /// The last backend never gives way to failures, only to an incompatible stream.
