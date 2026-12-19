@@ -17,6 +17,7 @@ use super::planes::{PlanePool, PlaneSet};
 use super::{SharedVulkan, frames_context, vulkan_error};
 use crate::decode::linux::DecodeError;
 use crate::decode::linux::ffmpeg::Frame;
+use crate::decode::linux::visible::{Region, Visible};
 use crate::frame::FrameSize;
 
 /// How long the decoder thread waits for a copy, far beyond the milliseconds a decode and a
@@ -82,20 +83,20 @@ impl Copier {
         Ok(copier)
     }
 
-    /// Copies the picture of `frame`, of `size`, into a set of images and returns the set
-    /// once the GPU has written it.
+    /// Copies the `visible` part of the picture of `frame` into a set of images of its size
+    /// and returns the set once the GPU has written it.
     ///
     /// A copy that misses its deadline is an error, and so is every copy after it until the
     /// GPU has run that one.
-    pub(super) fn copy(&mut self, frame: Frame, size: FrameSize) -> Result<PlaneSet, DecodeError> {
+    pub(super) fn copy(&mut self, frame: Frame, visible: Visible) -> Result<PlaneSet, DecodeError> {
         if let Some(stalled) = &self.stalled {
             if !stalled.finished(&self.shared.raw) {
                 return Err(stalled_error());
             }
             self.stalled = None;
         }
-        let planes = self.planes.take(&self.shared, size)?;
-        let running = self.submit(frame, planes, size)?;
+        let planes = self.planes.take(&self.shared, visible.size())?;
+        let running = self.submit(frame, planes, visible)?;
 
         let semaphores = [running.semaphore];
         let values = [running.done];
@@ -121,7 +122,7 @@ impl Copier {
         &self,
         frame: Frame,
         planes: PlaneSet,
-        size: FrameSize,
+        visible: Visible,
     ) -> Result<Running, DecodeError> {
         let raw_frame = frame.get();
         let frames = frames_context(raw_frame)?.as_ptr();
@@ -152,7 +153,7 @@ impl Copier {
         unsafe { lock_frame(frames, vk_frame) };
         // SAFETY: the frame is locked, so FFmpeg does not touch it.
         let source = unsafe { SourceImage::read(&*vk_frame) };
-        let submitted = self.record_and_submit(&source, size, planes.images());
+        let submitted = self.record_and_submit(&source, visible, planes.images());
         if submitted.is_ok() {
             // SAFETY: the frame is still locked and the copy that moves it to
             // `TRANSFER_SRC_OPTIMAL` and signals `value + 1` is submitted.
@@ -174,7 +175,7 @@ impl Copier {
     fn record_and_submit(
         &self,
         source: &SourceImage,
-        size: FrameSize,
+        visible: Visible,
         destination: [vk::Image; 2],
     ) -> Result<(), DecodeError> {
         if source.semaphore == vk::Semaphore::null() {
@@ -189,7 +190,7 @@ impl Copier {
         // SAFETY: the command buffer is idle: new, or the copy it last held has finished.
         unsafe { raw.begin_command_buffer(self.commands, &begin) }
             .map_err(vulkan_error("vkBeginCommandBuffer"))?;
-        record_copy(raw, self.commands, source, size, destination);
+        record_copy(raw, self.commands, source, visible, destination);
         // SAFETY: the command buffer is recording.
         unsafe { raw.end_command_buffer(self.commands) }
             .map_err(vulkan_error("vkEndCommandBuffer"))?;
@@ -279,7 +280,8 @@ impl SourceImage {
     }
 }
 
-/// Records the copy of `source`'s two planes into the `[luma, chroma]` images.
+/// Records the copy of the `visible` part of `source`'s two planes into the `[luma, chroma]`
+/// images.
 ///
 /// The destination images are overwritten whole, so their old contents are discarded.
 /// They end in `SHADER_READ_ONLY_OPTIMAL`, where the renderer samples them, and the
@@ -289,7 +291,7 @@ fn record_copy(
     raw: &ash::Device,
     commands: vk::CommandBuffer,
     source: &SourceImage,
-    size: FrameSize,
+    visible: Visible,
     destination: [vk::Image; 2],
 ) {
     // The source moves to a transfer layout once the decode has signalled.
@@ -325,7 +327,7 @@ fn record_copy(
     });
     // SAFETY: `commands` is recording, the images are valid, and the barriers leave each in
     // the layout its copy names: plane 0 of the NV12 source is compatible with `R8_UNORM`,
-    // plane 1 with `R8G8_UNORM`.
+    // plane 1 with `R8G8_UNORM`, and each copy's region lies within its plane.
     unsafe {
         raw.cmd_pipeline_barrier2(
             commands,
@@ -337,7 +339,7 @@ fn record_copy(
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
             luma,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            &[plane_copy(vk::ImageAspectFlags::PLANE_0, size)],
+            &[plane_copy(vk::ImageAspectFlags::PLANE_0, visible.luma())],
         );
         raw.cmd_copy_image(
             commands,
@@ -345,7 +347,7 @@ fn record_copy(
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
             chroma,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            &[plane_copy(vk::ImageAspectFlags::PLANE_1, size.chroma())],
+            &[plane_copy(vk::ImageAspectFlags::PLANE_1, visible.chroma())],
         );
         raw.cmd_pipeline_barrier2(
             commands,
@@ -370,7 +372,14 @@ fn image_barrier(image: vk::Image) -> vk::ImageMemoryBarrier2<'static> {
         })
 }
 
-fn plane_copy(aspect: vk::ImageAspectFlags, size: FrameSize) -> vk::ImageCopy {
+/// The copy of `region` of the source's plane `aspect` to the top-left corner of an image of
+/// its size; a plane's offsets count its own samples, so chroma's are half luma's.
+fn plane_copy(aspect: vk::ImageAspectFlags, region: Region) -> vk::ImageCopy {
+    let Region {
+        left,
+        top,
+        size: FrameSize { width, height },
+    } = region;
     let layers = |aspect_mask| vk::ImageSubresourceLayers {
         aspect_mask,
         mip_level: 0,
@@ -379,13 +388,61 @@ fn plane_copy(aspect: vk::ImageAspectFlags, size: FrameSize) -> vk::ImageCopy {
     };
     vk::ImageCopy {
         src_subresource: layers(aspect),
-        src_offset: vk::Offset3D::default(),
+        // The region lies within the frame, whose size is a `c_int`, so it fits an `i32`.
+        src_offset: vk::Offset3D {
+            x: left.cast_signed(),
+            y: top.cast_signed(),
+            z: 0,
+        },
         dst_subresource: layers(vk::ImageAspectFlags::COLOR),
         dst_offset: vk::Offset3D::default(),
         extent: vk::Extent3D {
-            width: size.width,
-            height: size.height,
+            width,
+            height,
             depth: 1,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+
+    /// A frame FFmpeg cropped at the right and the bottom, with eight columns and two rows
+    /// still to crop at the left and the top, is copied from that origin, in chroma from
+    /// half of it.
+    #[test]
+    fn copy_starts_at_the_cropped_origin() -> googletest::Result<()> {
+        // SAFETY: an `AVFrame` is plain data, for which all zeroes is a valid value.
+        let mut frame: ffi::AVFrame = unsafe { std::mem::zeroed() };
+        frame.width = 1928;
+        frame.height = 1090;
+        frame.crop_left = 8;
+        frame.crop_top = 2;
+        let visible = Visible::of(&frame)?;
+
+        let luma = plane_copy(vk::ImageAspectFlags::PLANE_0, visible.luma());
+        assert_that!(luma.src_offset, eq(vk::Offset3D { x: 8, y: 2, z: 0 }));
+        assert_that!(luma.dst_offset, eq(vk::Offset3D::default()));
+        assert_that!(
+            luma.extent,
+            eq(vk::Extent3D {
+                width: 1920,
+                height: 1088,
+                depth: 1
+            })
+        );
+        let chroma = plane_copy(vk::ImageAspectFlags::PLANE_1, visible.chroma());
+        assert_that!(chroma.src_offset, eq(vk::Offset3D { x: 4, y: 1, z: 0 }));
+        assert_that!(
+            chroma.extent,
+            eq(vk::Extent3D {
+                width: 960,
+                height: 544,
+                depth: 1
+            })
+        );
+        Ok(())
     }
 }

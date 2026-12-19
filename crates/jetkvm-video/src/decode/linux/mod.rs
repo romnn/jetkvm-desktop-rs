@@ -24,6 +24,7 @@
 mod ffmpeg;
 mod host;
 mod software;
+mod visible;
 
 cfg_select! {
     feature = "vulkan" => {
@@ -203,10 +204,13 @@ impl Decoder {
         if unit.after_loss {
             self.fallback.retire();
         }
-        if self.take_in(unit.codec, unit.data)?.is_some() {
+        // Only a unit read as parameter sets alone skips no picture; one that cannot be
+        // read may have held one.
+        let taken = self.take_in(unit.codec, unit.data);
+        if !matches!(taken, Ok(None)) {
             self.fallback.retire();
         }
-        Ok(())
+        taken.map(drop)
     }
 
     /// Takes in the parameter sets of `data`, an access unit of `codec`, and returns the
@@ -851,6 +855,22 @@ mod tests {
             after_loss: true,
             ..unit(Codec::H265, &truncated, 2)
         });
+        assert_that!(skipped, err(anything()));
+        assert_that!(decoder.needs_keyframe(), eq(true));
+        Ok(())
+    }
+
+    /// An expired unit that cannot be read ends the decoder's run even without a loss
+    /// before it, as it may have held a picture.
+    #[test]
+    fn an_unreadable_expired_unit_ends_the_run() -> googletest::Result<()> {
+        let mut decoder = Decoder::with_context(&VideoContext::software(), Arc::default());
+        decoder.decode(unit(Codec::H265, &H265_SEQUENCE, 0))?;
+        decoder.decode(unit(Codec::H265, &H265_PICTURE, 1))?;
+        assert_that!(decoder.needs_keyframe(), eq(false));
+        // An SPS that ends right after its header.
+        let truncated = [0x00, 0x00, 0x00, 0x01, 0x42, 0x01];
+        let skipped = decoder.skip(unit(Codec::H265, &truncated, 2));
         assert_that!(skipped, err(anything()));
         assert_that!(decoder.needs_keyframe(), eq(true));
         Ok(())

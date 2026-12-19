@@ -126,6 +126,9 @@ pub struct VideoRenderer {
     color_space: ColorSpace,
     /// The picture drawn, once one arrived.
     drawn: Option<Drawn>,
+    /// Where the rows of a host plane that are not back to back are packed for upload,
+    /// kept from picture to picture.
+    packed: Vec<u8>,
 }
 
 /// The pipelines that draw pictures of one [`Layout`], one per [`Scaling`], and the layout
@@ -250,6 +253,7 @@ impl VideoRenderer {
             conversion,
             color_space: initial_color_space,
             drawn: None,
+            packed: Vec::new(),
         }
     }
 
@@ -278,8 +282,9 @@ impl VideoRenderer {
     /// Makes `frame` the picture to draw, replacing the one drawn, and returns whether it
     /// did.
     ///
-    /// A picture in host memory is uploaded at once, from the decoder's planes as they are;
-    /// a picture on the GPU is sampled where it is.
+    /// A picture in host memory is uploaded at once, from the decoder's planes as they are
+    /// when their rows lie back to back, and packed first otherwise; a picture on the GPU
+    /// is sampled where it is.
     /// A picture without pixels, or larger than `device` takes textures, is dropped and the
     /// previous picture stays.
     /// When [`Self::draws_decoder_images`], the GPU must have finished every draw submitted
@@ -352,7 +357,7 @@ impl VideoRenderer {
         };
         if let Source::Host(textures) = &drawn.source {
             for (plane, texture) in planes.as_slice().iter().zip(textures.as_slice()) {
-                write_plane(queue, texture, plane);
+                write_plane(queue, texture, *plane, &mut self.packed);
             }
         }
         self.drawn = Some(drawn);
@@ -570,18 +575,36 @@ fn plane_textures(device: &wgpu::Device, size: FrameSize, layout: Layout) -> Pla
 }
 
 /// Writes the rows of `plane` into `texture`, whose width is the plane's in samples.
-fn write_plane(queue: &wgpu::Queue, texture: &wgpu::Texture, plane: &Plane<'_>) {
+///
+/// `write_texture` takes one slice, which for rows that are not back to back would span the
+/// padding between them, bytes the decoder may never have written.
+/// Such rows are packed into `packed` first, which keeps its memory for the next picture.
+fn write_plane(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    plane: Plane<'_>,
+    packed: &mut Vec<u8>,
+) {
+    let bytes = if let Some(bytes) = plane.contiguous() {
+        bytes
+    } else {
+        packed.clear();
+        for row in plane.rows() {
+            packed.extend_from_slice(row);
+        }
+        packed.as_slice()
+    };
     queue.write_texture(
         texture.as_image_copy(),
-        plane.bytes,
+        bytes,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(plane.bytes_per_row),
-            rows_per_image: Some(plane.rows),
+            bytes_per_row: Some(plane.row_bytes()),
+            rows_per_image: Some(plane.row_count()),
         },
         wgpu::Extent3d {
             width: texture.width(),
-            height: plane.rows,
+            height: plane.row_count(),
             depth_or_array_layers: 1,
         },
     );
@@ -772,22 +795,17 @@ mod tests {
         }
 
         fn planes(&self, layout: Layout) -> HostPlanes<'_> {
+            // Each fixture plane holds its rows back to back, no more.
             let chroma = self.size.chroma();
-            let plane = |bytes, bytes_per_row, rows| Plane {
-                bytes,
-                bytes_per_row,
-                rows,
-            };
-            let luma = plane(&self.luma[..], self.size.width, self.size.height);
+            let luma = Plane::packed(&self.luma, self.size.width);
             match layout {
-                Layout::Nv12 => Planes::Nv12([
-                    luma,
-                    plane(&self.interleaved[..], chroma.width * 2, chroma.height),
-                ]),
+                Layout::Nv12 => {
+                    Planes::Nv12([luma, Plane::packed(&self.interleaved, chroma.width * 2)])
+                }
                 Layout::Planar => Planes::Planar([
                     luma,
-                    plane(&self.blue[..], chroma.width, chroma.height),
-                    plane(&self.red[..], chroma.width, chroma.height),
+                    Plane::packed(&self.blue, chroma.width),
+                    Plane::packed(&self.red, chroma.width),
                 ]),
             }
         }

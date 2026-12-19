@@ -201,10 +201,13 @@ impl Decoder {
         if unit.after_loss {
             self.fallback.retire();
         }
-        if self.take_in(unit)?.is_some() {
+        // Only a unit read as parameter sets alone skips no picture; one that cannot be
+        // read may have held one.
+        let taken = self.take_in(unit);
+        if !matches!(taken, Ok(None)) {
             self.fallback.retire();
         }
-        Ok(())
+        taken.map(drop)
     }
 
     /// Takes in the parameter sets of `unit`, and returns the first slice of its picture
@@ -842,9 +845,9 @@ struct PlaneRegion {
 struct PlaneLayout {
     /// The first visible byte.
     start: NonNull<u8>,
-    /// The length from the first visible byte to the last, across the row stride.
-    length: usize,
-    bytes_per_row: u32,
+    stride: usize,
+    /// How many bytes of each row are visible.
+    row_bytes: u32,
     rows: u32,
 }
 
@@ -876,8 +879,8 @@ impl PlaneLayout {
         let start = unsafe { base.add(top * stride + left) };
         Some(Self {
             start,
-            length: stride * (rows_usize - 1) + row_bytes,
-            bytes_per_row: u32::try_from(stride).ok()?,
+            stride,
+            row_bytes: region.row_bytes,
             rows,
         })
     }
@@ -885,18 +888,15 @@ impl PlaneLayout {
     fn plane(&self) -> Plane<'_> {
         let PlaneLayout {
             start,
-            length,
-            bytes_per_row,
+            stride,
+            row_bytes,
             rows,
         } = *self;
-        // SAFETY: `PlaneLayout::of` checked that the `length` bytes from `start` lie within
-        // the plane, and the `HostPicture` holding this layout keeps the buffer locked.
-        let bytes = unsafe { std::slice::from_raw_parts(start.as_ptr(), length) };
-        Plane {
-            bytes,
-            bytes_per_row,
-            rows,
-        }
+        // SAFETY: `PlaneLayout::of` checked that each of the `rows` rows of `row_bytes`
+        // bytes from `start`, `stride` bytes apart, lies within the plane, whose visible
+        // samples the decoder wrote, and the `HostPicture` holding this layout keeps the
+        // buffer locked for reading.
+        unsafe { Plane::strided(start, stride, row_bytes, rows) }
     }
 }
 

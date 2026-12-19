@@ -174,9 +174,11 @@ impl Decoder {
         // depend on what is missing, so decoding resumes at the next random-access picture;
         // the loss counts even when the unit cannot be read.
         self.recovering |= unit.after_loss;
-        let picture = self.take_in(unit)?.is_some();
-        self.recovering |= picture;
-        Ok(())
+        // Only a unit read as parameter sets alone skips no picture; one that cannot be
+        // read may have held one.
+        let taken = self.take_in(unit);
+        self.recovering |= !matches!(taken, Ok(None));
+        taken.map(drop)
     }
 
     /// Takes in the parameter sets of `unit` and returns the first slice of its picture, if
@@ -1043,18 +1045,10 @@ impl HostPicture {
     }
 
     pub(crate) fn planes(&self) -> HostPlanes<'_> {
-        let FrameSize { width, height } = self.size;
+        let width = self.size.width;
         HostPlanes::Nv12([
-            Plane {
-                bytes: &self.luma,
-                bytes_per_row: width,
-                rows: height,
-            },
-            Plane {
-                bytes: &self.chroma,
-                bytes_per_row: width.div_ceil(2) * 2,
-                rows: height.div_ceil(2),
-            },
+            Plane::packed(&self.luma, width),
+            Plane::packed(&self.chroma, width.div_ceil(2) * 2),
         ])
     }
 }
