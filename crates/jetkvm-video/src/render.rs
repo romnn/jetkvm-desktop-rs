@@ -1,11 +1,14 @@
 //! The wgpu pass that draws a decoded frame.
 //!
 //! The renderer knows nothing about windows: the app creates the device and the surface,
-//! uploads each new frame, and records the draw into its own render pass.
+//! hands it each new frame, and records the draw into its own render pass.
 
 use wgpu::util::DeviceExt as _;
 
-use crate::frame::{ColorMatrix, ColorSpace, DecodedFrame, FrameSize, Plane};
+use crate::decode::{DecodeError, platform};
+use crate::frame::{
+    ColorMatrix, ColorSpace, DecodedFrame, FrameSize, Nv12, Picture, Plane, PlaneTextures,
+};
 
 /// A rectangle of the render target, in physical pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -43,9 +46,12 @@ impl Viewport {
     }
 
     /// Returns where `(x, y)` lies in the viewport, as fractions from `0.0` to `1.0` per
-    /// axis, or `None` when it lies outside.
+    /// axis, or `None` when it lies outside or the viewport is empty.
     #[must_use]
     pub fn fraction_at(&self, x: f64, y: f64) -> Option<(f64, f64)> {
+        if self.width <= 0.0 || self.height <= 0.0 {
+            return None;
+        }
         let fraction_x = (x - f64::from(self.x)) / f64::from(self.width);
         let fraction_y = (y - f64::from(self.y)) / f64::from(self.height);
         let inside = (0.0..=1.0).contains(&fraction_x) && (0.0..=1.0).contains(&fraction_y);
@@ -59,15 +65,31 @@ pub struct VideoRenderer {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     conversion: wgpu::Buffer,
-    picture: Option<Picture>,
+    color_space: ColorSpace,
+    /// The planes drawn, once a picture arrived.
+    planes: Option<Planes>,
 }
 
-/// The textures of the current picture size.
-struct Picture {
+/// The planes of the picture drawn, with the bind group that samples them.
+struct Planes {
     size: FrameSize,
-    luma: wgpu::Texture,
-    chroma: wgpu::Texture,
     bind_group: wgpu::BindGroup,
+    source: Source,
+}
+
+/// Where the drawn planes are.
+enum Source {
+    /// In textures that host pictures of the same size are written into.
+    Host(PlaneTextures),
+    /// In the images the decoder copied the picture into, held while they are drawn.
+    Gpu(
+        #[allow(
+            dead_code,
+            reason = "held, never read: it keeps the images from going back to the decoder; \
+                      platforms without GPU pictures never even build it"
+        )]
+        platform::GpuPicture,
+    ),
 }
 
 #[repr(C)]
@@ -150,12 +172,13 @@ impl VideoRenderer {
             min_filter: wgpu::FilterMode::Linear,
             ..wgpu::SamplerDescriptor::default()
         });
+        let initial_color_space = ColorSpace {
+            matrix: ColorMatrix::Bt709,
+            full_range: false,
+        };
         let conversion = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("video conversion"),
-            contents: bytemuck::bytes_of(&conversion_for(ColorSpace {
-                matrix: ColorMatrix::Bt709,
-                full_range: false,
-            })),
+            contents: bytemuck::bytes_of(&conversion_for(initial_color_space)),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         Self {
@@ -163,43 +186,107 @@ impl VideoRenderer {
             layout,
             sampler,
             conversion,
-            picture: None,
+            color_space: initial_color_space,
+            planes: None,
         }
     }
 
-    /// Returns the size of the picture drawn, once one has been uploaded.
+    /// Returns the size of the picture drawn, once one has arrived.
     #[must_use]
     pub fn frame_size(&self) -> Option<FrameSize> {
-        self.picture.as_ref().map(|picture| picture.size)
+        self.planes.as_ref().map(|planes| planes.size)
     }
 
-    /// Uploads `frame` as the picture to draw.
+    /// Whether the picture drawn is in images the decoder copied it into, which go back to
+    /// the decoder when the picture is replaced.
     ///
-    /// The frame's bytes are copied into GPU memory during the call, so the frame may be
-    /// dropped as soon as it returns.
-    pub fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: &DecodedFrame) {
+    /// Such a picture may be replaced only once the GPU has finished every draw submitted
+    /// so far, as the decoder writes the images again.
+    #[must_use]
+    pub fn draws_decoder_images(&self) -> bool {
+        matches!(
+            self.planes,
+            Some(Planes {
+                source: Source::Gpu(_),
+                ..
+            })
+        )
+    }
+
+    /// Makes `frame` the picture to draw, replacing the one drawn.
+    ///
+    /// A picture in host memory is uploaded at once; a picture on the GPU is sampled where
+    /// it is.
+    /// When [`Self::draws_decoder_images`], the GPU must have finished every draw submitted
+    /// so far.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError`] when a picture on the GPU cannot be sampled on `device`; the
+    /// previous picture stays.
+    pub fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: DecodedFrame,
+    ) -> Result<(), DecodeError> {
         let size = frame.size();
-        let picture = match self.picture.take() {
-            Some(picture) if picture.size == size => picture,
-            _ => self.create_picture(device, size),
-        };
-        let conversion = conversion_for(frame.color_space());
-        queue.write_buffer(&self.conversion, 0, bytemuck::bytes_of(&conversion));
-        let planes = frame.storage.nv12();
-        write_plane(queue, &picture.luma, &planes.luma, size.width);
-        write_plane(
-            queue,
-            &picture.chroma,
-            &planes.chroma,
-            size.width.div_ceil(2),
-        );
-        self.picture = Some(picture);
+        let max_dimension = device.limits().max_texture_dimension_2d;
+        if size.width == 0
+            || size.height == 0
+            || size.width > max_dimension
+            || size.height > max_dimension
+        {
+            return Ok(());
+        }
+        let color_space = frame.color_space();
+        match frame.picture {
+            Picture::Host(picture) => {
+                let fits = matches!(
+                    &self.planes,
+                    Some(Planes { size: drawn, source: Source::Host(_), .. }) if *drawn == size
+                );
+                if !fits {
+                    let textures = plane_textures(device, size);
+                    let bind_group = self.create_bind_group(device, &textures);
+                    self.planes = Some(Planes {
+                        size,
+                        bind_group,
+                        source: Source::Host(textures),
+                    });
+                }
+                if let Some(Planes {
+                    source: Source::Host(textures),
+                    ..
+                }) = &self.planes
+                {
+                    let Nv12 { luma, chroma } = picture.nv12();
+                    write_plane(queue, &textures.luma, &luma, size.width);
+                    write_plane(queue, &textures.chroma, &chroma, size.chroma().width);
+                }
+            }
+            Picture::Gpu(mut picture) => {
+                let bind_group = picture
+                    .bind_group(device, |textures| self.create_bind_group(device, textures))?;
+                self.planes = Some(Planes {
+                    size,
+                    bind_group,
+                    source: Source::Gpu(picture),
+                });
+            }
+        }
+        if color_space != self.color_space {
+            let conversion = conversion_for(color_space);
+            queue.write_buffer(&self.conversion, 0, bytemuck::bytes_of(&conversion));
+            self.color_space = color_space;
+        }
+        Ok(())
     }
 
     /// Draws the current picture into `viewport` of the pass's target; draws nothing before
-    /// the first upload.
+    /// the first picture.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, viewport: Viewport) {
-        let Some(picture) = &self.picture else {
+        let Some(planes) = &self.planes else {
             return;
         };
         if viewport.width < 1.0 || viewport.height < 1.0 {
@@ -214,53 +301,33 @@ impl VideoRenderer {
             1.0,
         );
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &picture.bind_group, &[]);
+        pass.set_bind_group(0, &planes.bind_group, &[]);
         pass.draw(0..3, 0..1);
     }
 
-    fn create_picture(&self, device: &wgpu::Device, size: FrameSize) -> Picture {
-        let texture = |label, width, height, format| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            })
-        };
-        let luma = texture(
-            "luma",
-            size.width,
-            size.height,
-            wgpu::TextureFormat::R8Unorm,
-        );
-        let chroma = texture(
-            "chroma",
-            size.width.div_ceil(2),
-            size.height.div_ceil(2),
-            wgpu::TextureFormat::Rg8Unorm,
-        );
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+    fn create_bind_group(
+        &self,
+        device: &wgpu::Device,
+        textures: &PlaneTextures,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("video"),
             layout: &self.layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: wgpu::BindingResource::TextureView(
-                        &luma.create_view(&wgpu::TextureViewDescriptor::default()),
+                        &textures
+                            .luma
+                            .create_view(&wgpu::TextureViewDescriptor::default()),
                     ),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::TextureView(
-                        &chroma.create_view(&wgpu::TextureViewDescriptor::default()),
+                        &textures
+                            .chroma
+                            .create_view(&wgpu::TextureViewDescriptor::default()),
                     ),
                 },
                 wgpu::BindGroupEntry {
@@ -272,13 +339,41 @@ impl VideoRenderer {
                     resource: self.conversion.as_entire_binding(),
                 },
             ],
-        });
-        Picture {
-            size,
-            luma,
-            chroma,
-            bind_group,
-        }
+        })
+    }
+}
+
+/// Creates textures that host pictures of `size` are uploaded into.
+fn plane_textures(device: &wgpu::Device, size: FrameSize) -> PlaneTextures {
+    let texture = |label, width, height, format| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        })
+    };
+    PlaneTextures {
+        luma: texture(
+            "luma",
+            size.width,
+            size.height,
+            wgpu::TextureFormat::R8Unorm,
+        ),
+        chroma: texture(
+            "chroma",
+            size.chroma().width,
+            size.chroma().height,
+            wgpu::TextureFormat::Rg8Unorm,
+        ),
     }
 }
 
@@ -407,5 +502,14 @@ mod tests {
         // The bars are outside the picture; its centre is in the middle.
         assert_that!(viewport.fraction_at(100.0, 450.0), none());
         assert_that!(viewport.fraction_at(1000.0, 450.0), some(eq((0.5, 0.5))));
+
+        // A collapsed viewport returns None rather than NaN or infinity.
+        let empty = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 100.0,
+        };
+        assert_that!(empty.fraction_at(0.0, 50.0), none());
     }
 }

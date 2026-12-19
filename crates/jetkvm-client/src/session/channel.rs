@@ -18,10 +18,12 @@ pub(super) const OUTBOX_BYTES: usize = 64 * 1024;
 pub(super) const CHANNEL_WINDOW_BYTES: usize = 64 * 1024;
 
 /// The bytes SCTP may hold across all channels.
-///
-/// It leaves room beside several channel windows, so a keystroke or call is never
-/// refused because a transfer filled the buffer.
 pub(super) const SCTP_BUFFER_BYTES: usize = 1024 * 1024;
+
+/// The part of [`SCTP_BUFFER_BYTES`] that channels opened with
+/// [`Session::open_channel`](super::Session::open_channel) never take, so HID reports and
+/// calls always find room: the largest call, and a full HID queue.
+pub(super) const CONTROL_RESERVE_BYTES: usize = super::MAX_MESSAGE_BYTES + 16 * 1024;
 
 /// A message received on a data channel, or a change of its state.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,13 +60,56 @@ pub(super) struct Outgoing {
 /// Dropping the handle closes the channel.
 #[derive(Debug)]
 pub struct DataChannel {
+    pub(super) sender: ChannelSender,
+    pub(super) receiver: ChannelReceiver,
+}
+
+/// The sending half of a [`DataChannel`].
+#[derive(Debug)]
+pub struct ChannelSender {
     pub(super) id: ChannelId,
     pub(super) commands: mpsc::UnboundedSender<Command>,
     pub(super) budget: Arc<Semaphore>,
+}
+
+/// The receiving half of a [`DataChannel`].
+#[derive(Debug)]
+pub struct ChannelReceiver {
     pub(super) incoming: mpsc::UnboundedReceiver<ChannelMessage>,
 }
 
 impl DataChannel {
+    /// Borrows the two halves apart, so a send can wait for budget while messages are
+    /// received.
+    pub fn split(&mut self) -> (&ChannelSender, &mut ChannelReceiver) {
+        (&self.sender, &mut self.receiver)
+    }
+
+    /// Sends a binary message, waiting while earlier messages fill the send budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChannelClosed`] when the channel or its session has ended.
+    pub async fn send_binary(&self, data: Vec<u8>) -> Result<(), ChannelClosed> {
+        self.sender.send_binary(data).await
+    }
+
+    /// Sends a text message, waiting while earlier messages fill the send budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChannelClosed`] when the channel or its session has ended.
+    pub async fn send_text(&self, text: String) -> Result<(), ChannelClosed> {
+        self.sender.send(false, text.into_bytes()).await
+    }
+
+    /// Returns the next message, or `None` once [`ChannelMessage::Closed`] was returned.
+    pub async fn recv(&mut self) -> Option<ChannelMessage> {
+        self.receiver.recv().await
+    }
+}
+
+impl ChannelSender {
     /// Sends a binary message, waiting while earlier messages fill the send budget.
     ///
     /// # Errors
@@ -74,36 +119,17 @@ impl DataChannel {
         self.send(true, data).await
     }
 
-    /// Sends a text message, waiting while earlier messages fill the send budget.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ChannelClosed`] when the channel or its session has ended.
-    pub async fn send_text(&self, text: String) -> Result<(), ChannelClosed> {
-        self.send(false, text.into_bytes()).await
-    }
-
-    /// Returns the next message, or `None` once [`ChannelMessage::Closed`] was returned.
-    pub async fn recv(&mut self) -> Option<ChannelMessage> {
-        self.incoming.recv().await
-    }
-
-    /// Returns a message that has already arrived, without waiting.
-    pub fn try_recv(&mut self) -> Option<ChannelMessage> {
-        self.incoming.try_recv().ok()
-    }
-
     async fn send(&self, binary: bool, data: Vec<u8>) -> Result<(), ChannelClosed> {
         // A message larger than the whole budget takes all of it rather than waiting forever.
         let cost = u32::try_from(data.len().clamp(1, OUTBOX_BYTES)).unwrap_or(u32::MAX);
-        let budget = Arc::clone(&self.budget)
+        let permit = Arc::clone(&self.budget)
             .acquire_many_owned(cost)
             .await
             .map_err(|_| ChannelClosed)?;
         let message = Outgoing {
             binary,
             data,
-            budget,
+            budget: permit,
         };
         self.commands
             .send(Command::ChannelSend {
@@ -114,10 +140,22 @@ impl DataChannel {
     }
 }
 
+impl ChannelReceiver {
+    /// Returns the next message, or `None` once [`ChannelMessage::Closed`] was returned.
+    pub async fn recv(&mut self) -> Option<ChannelMessage> {
+        self.incoming.recv().await
+    }
+}
+
 impl Drop for DataChannel {
     fn drop(&mut self) {
         // A session that has ended has closed the channel already.
-        if self.commands.send(Command::CloseChannel(self.id)).is_err() {
+        if self
+            .sender
+            .commands
+            .send(Command::CloseChannel(self.sender.id))
+            .is_err()
+        {
             tracing::debug!("channel dropped after its session ended");
         }
     }

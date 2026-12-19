@@ -7,10 +7,13 @@ use crate::frame::{AccessUnit, ColorSpace, DecodedFrame, FrameSize, Nv12};
 #[error("hardware decoding is not implemented on this platform")]
 pub struct DecodeError;
 
+pub(crate) use crate::decode::host_only::GpuPicture;
+pub use crate::decode::host_only::{VideoContext, request_device};
+
 pub(crate) struct Decoder;
 
 impl Decoder {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn with_context(_context: &VideoContext) -> Self {
         Self
     }
 
@@ -28,15 +31,24 @@ impl Decoder {
         reason = "the stand-in keeps the platform decoders' methods, so shared code calls any \
                   platform the same way"
     )]
+    pub(crate) fn needs_keyframe(&self) -> bool {
+        false
+    }
+
+    #[expect(
+        clippy::unused_self,
+        reason = "the stand-in keeps the platform decoders' methods, so shared code calls any \
+                  platform the same way"
+    )]
     pub(crate) fn take_picture(&mut self) -> Result<Option<DecodedFrame>, DecodeError> {
         Err(DecodeError)
     }
 }
 
-/// No frame is ever decoded here, so the storage holds nothing.
-pub(crate) enum Storage {}
+/// A host-memory picture, which no decoder produces here.
+pub(crate) enum HostPicture {}
 
-impl Storage {
+impl HostPicture {
     pub(crate) fn size(&self) -> FrameSize {
         match *self {}
     }

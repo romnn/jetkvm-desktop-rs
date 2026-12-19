@@ -5,6 +5,7 @@
 //! which of them it offers.
 
 use std::path::Path;
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::json;
@@ -23,6 +24,9 @@ const TERMINAL_CHUNK_BYTES: usize = 16 * 1024;
 
 /// The largest file message: the device forwards each one as one USB chunk.
 const FILE_CHUNK_BYTES: usize = 32 * 1024;
+
+/// How long a file transfer may go without sending a chunk or hearing from the target.
+const FILE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What the target's clipboard answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -175,6 +179,12 @@ pub enum FileDropError {
         #[source]
         source: std::io::Error,
     },
+    /// The dropped path is not a regular file, such as a directory.
+    #[error("{path} is not a regular file")]
+    NotAFile {
+        /// The path.
+        path: std::path::PathBuf,
+    },
     /// The device refused the drop or the session ended.
     #[error("the device refused the file")]
     Call(#[from] CallError),
@@ -184,6 +194,9 @@ pub enum FileDropError {
     /// The data channel closed before the target reported an outcome.
     #[error("the transfer ended without an outcome")]
     ChannelClosed,
+    /// Neither a chunk nor a message from the target moved forward in time.
+    #[error("the transfer stalled for {FILE_IDLE_TIMEOUT:?}")]
+    Timeout,
 }
 
 /// Copies the local file at `path` to the target, which saves it in its Downloads folder.
@@ -192,8 +205,8 @@ pub enum FileDropError {
 ///
 /// # Errors
 ///
-/// Returns [`FileDropError`] when the file cannot be read, the device refuses it, or the
-/// transfer ends without an outcome.
+/// Returns [`FileDropError`] when the path is not a regular file, cannot be read, the
+/// device refuses it, the transfer stalls, or the channel closes without an outcome.
 pub async fn drop_file(
     session: &Session,
     path: &Path,
@@ -208,8 +221,15 @@ pub async fn drop_file(
         path: path.to_path_buf(),
         source,
     };
+    // Checked before opening, since Windows refuses to open a directory at all.
+    let metadata = tokio::fs::metadata(path).await.map_err(read_error)?;
+    if !metadata.is_file() {
+        return Err(FileDropError::NotAFile {
+            path: path.to_path_buf(),
+        });
+    }
+    let size = metadata.len();
     let mut file = tokio::fs::File::open(path).await.map_err(read_error)?;
-    let size = file.metadata().await.map_err(read_error)?.len();
     let name = path
         .file_name()
         .map_or_else(|| "file".into(), |name| name.to_string_lossy().into_owned());
@@ -227,36 +247,51 @@ pub async fn drop_file(
         return Err(FileDropError::Transfers(transfers.len()));
     };
     let mut channel = session.open_channel(&channel).await?;
+    let (sender, receiver) = channel.split();
 
-    // Send within the credit the target grants; credits and the outcome arrive as text.
+    // Send within the credit the target grants; credits and the outcome arrive as text,
+    // and keep arriving while a chunk waits for send budget.
     let mut credit: u64 = 0;
     let mut sent: u64 = 0;
     loop {
-        while let Some(message) = channel.try_recv() {
-            if let Some(outcome) = on_file_message(message, &mut credit)? {
-                return Ok(outcome);
-            }
-        }
-        if credit > 0 && sent < size {
-            let length = credit.min(size - sent).min(FILE_CHUNK_BYTES as u64);
-            // Each message is the transfer id, little-endian, then the bytes.
-            let mut message = transfer.to_le_bytes().to_vec();
-            message.resize(4 + usize::try_from(length).unwrap_or(FILE_CHUNK_BYTES), 0);
-            let (_, body) = message.split_at_mut(4);
-            file.read_exact(body).await.map_err(read_error)?;
-            channel
-                .send_binary(message)
+        // Nothing to send: wait for credit or the outcome
+        while credit == 0 || sent == size {
+            let message = tokio::time::timeout(FILE_IDLE_TIMEOUT, receiver.recv())
                 .await
-                .map_err(|ChannelClosed| FileDropError::ChannelClosed)?;
-            sent += length;
-            credit -= length;
-            progress(sent);
-        } else {
-            let message = channel.recv().await.ok_or(FileDropError::ChannelClosed)?;
+                .map_err(|_| FileDropError::Timeout)?
+                .ok_or(FileDropError::ChannelClosed)?;
             if let Some(outcome) = on_file_message(message, &mut credit)? {
                 return Ok(outcome);
             }
         }
+
+        // Each message is the transfer id, little-endian, then the bytes.
+        let length = credit.min(size - sent).min(FILE_CHUNK_BYTES as u64);
+        let mut message = transfer.to_le_bytes().to_vec();
+        message.resize(4 + usize::try_from(length).unwrap_or(FILE_CHUNK_BYTES), 0);
+        let (_, body) = message.split_at_mut(4);
+        file.read_exact(body).await.map_err(read_error)?;
+        let chunk = sender.send_binary(message);
+        tokio::pin!(chunk);
+        loop {
+            tokio::select! {
+                biased;
+                message = receiver.recv() => {
+                    let message = message.ok_or(FileDropError::ChannelClosed)?;
+                    if let Some(outcome) = on_file_message(message, &mut credit)? {
+                        return Ok(outcome);
+                    }
+                }
+                result = &mut chunk => {
+                    result.map_err(|ChannelClosed| FileDropError::ChannelClosed)?;
+                    break;
+                }
+                () = tokio::time::sleep(FILE_IDLE_TIMEOUT) => return Err(FileDropError::Timeout),
+            }
+        }
+        sent += length;
+        credit = credit.saturating_sub(length);
+        progress(sent);
     }
 }
 
@@ -267,7 +302,7 @@ fn on_file_message(
 ) -> Result<Option<FileOutcome>, FileDropError> {
     match message {
         ChannelMessage::Text(text) => match FileMessage::parse(&text) {
-            Some(FileMessage::Credit { bytes }) => *credit += bytes,
+            Some(FileMessage::Credit { bytes }) => *credit = credit.saturating_add(bytes),
             Some(FileMessage::Done { status, path }) => {
                 return Ok(Some(FileOutcome { status, path }));
             }
@@ -308,5 +343,54 @@ impl FileMessage {
             Raw::Credit { bytes } => Some(Self::Credit { bytes }),
             Raw::Done { status, path } => Some(Self::Done { status, path }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+
+    /// File channel messages saturate credit on overflow, return Done outcomes and fail on close.
+    #[test]
+    fn file_channel_messages_saturate_and_terminate() -> googletest::Result<()> {
+        let mut credit = u64::MAX - 10;
+        let outcome = on_file_message(
+            ChannelMessage::Text(r#"{"type":"credit","bytes":100}"#.into()),
+            &mut credit,
+        )?;
+        assert_that!(outcome, none());
+        assert_that!(credit, eq(u64::MAX));
+
+        let outcome = on_file_message(
+            ChannelMessage::Text(r#"{"type":"done","status":"ok","path":"/tmp/a.txt"}"#.into()),
+            &mut credit,
+        )?;
+        assert_that!(
+            outcome,
+            some(eq(&FileOutcome {
+                status: "ok".into(),
+                path: Some("/tmp/a.txt".into()),
+            }))
+        );
+
+        assert_that!(
+            on_file_message(ChannelMessage::Closed, &mut credit),
+            err(matches_pattern!(FileDropError::ChannelClosed))
+        );
+        Ok(())
+    }
+
+    /// Dropping a directory is rejected locally before touching the session.
+    #[tokio::test]
+    async fn drop_file_rejects_directories() -> googletest::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let session = Session::closed_for_test();
+        let result = drop_file(&session, dir.path(), |_| {}).await;
+        assert_that!(
+            result,
+            err(matches_pattern!(FileDropError::NotAFile { .. }))
+        );
+        Ok(())
     }
 }

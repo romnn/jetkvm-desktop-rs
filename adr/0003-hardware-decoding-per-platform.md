@@ -41,7 +41,7 @@ For each picture it follows the PPS its first slice names to that PPS's SPS, and
 A chain whose bytes differ from the current one replaces the description, and the session stays when VideoToolbox accepts the new description and the pixel format stays.
 A session opens in one place only: at a random-access picture whose chain is complete, which also replaces a session that cannot follow its change.
 A change the session cannot follow at a dependent picture fails, and so does a random-access picture with a set missing, so the caller asks for another keyframe.
-After a failure the decoder drops its session, keeps the stored sets, and discards dependent pictures until such a picture arrives.
+After a failure, or after lost access units, the decoder drops its session, keeps the stored sets, and discards dependent pictures until such a picture arrives ([ADR 10](0010-recovery-and-input-have-one-owner-each.md)).
 On Windows, Microsoft's decoder keeps the parameter sets itself.
 
 ### Unsafe code stays in the FFI modules

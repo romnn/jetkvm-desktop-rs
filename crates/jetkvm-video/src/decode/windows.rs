@@ -5,7 +5,12 @@
 //! They are synchronous: each access unit goes in with `ProcessInput`, and `ProcessOutput`
 //! then hands out every picture it completed.
 //! Only the picture that will be shown is copied, through a staging texture, into host
-//! memory that [`Storage`] owns.
+//! memory that [`HostPicture`] owns.
+//!
+//! The decoder owns its recovery: at the start, after lost access units and after a
+//! failure it skips pictures until the next random-access picture, which it finds in the
+//! Annex B stream itself, and sends it with the parameter sets the units it skipped
+//! carried.
 
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
@@ -39,9 +44,13 @@ use windows::Win32::System::Com::{
 };
 use windows::core::{GUID, Interface};
 
+use crate::decode::stream::Feed;
 use crate::frame::{
     AccessUnit, Codec, ColorMatrix, ColorSpace, DecodedFrame, FrameSize, Nv12, Plane,
 };
+
+pub(crate) use crate::decode::host_only::GpuPicture;
+pub use crate::decode::host_only::{VideoContext, request_device};
 
 /// A decoding failure.
 #[derive(Debug, thiserror::Error)]
@@ -74,6 +83,12 @@ pub enum DecodeError {
         /// What it lacks.
         lack: &'static str,
     },
+    /// A picture uses a parameter set the stream has not carried.
+    #[error("a picture refers to a parameter set the stream has not carried")]
+    MissingParameterSets,
+    /// A NAL unit header ends early, or names an ID outside its range.
+    #[error("malformed NAL unit header")]
+    MalformedStream,
     /// An access unit is larger than a Media Foundation buffer can hold.
     #[error("access unit of {length} bytes too large")]
     UnitTooLarge {
@@ -107,34 +122,74 @@ impl<T> AtStep<T> for windows::core::Result<T> {
 
 pub(crate) struct Decoder {
     session: Option<Session>,
+    /// The stream's parameter sets, for its codec.
+    feed: Option<Feed>,
+    /// Whether pictures are skipped until the next random-access picture: at the start,
+    /// after lost access units, and after a failure.
+    recovering: bool,
 }
 
 impl Decoder {
-    /// Returns a decoder that opens the hardware on the first access unit.
-    pub(crate) fn new() -> Self {
-        Self { session: None }
+    /// Returns a decoder that opens the hardware at the first random-access picture.
+    pub(crate) fn with_context(_video: &VideoContext) -> Self {
+        Self {
+            session: None,
+            feed: None,
+            recovering: true,
+        }
+    }
+
+    pub(crate) fn needs_keyframe(&self) -> bool {
+        self.recovering
     }
 
     pub(crate) fn decode(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
-        // Shut a session for another codec down first, so two never hold the hardware at once.
-        if self
-            .session
-            .as_ref()
-            .is_some_and(|session| session.codec != unit.codec)
-        {
-            self.session = None;
-        }
-        let session = match &mut self.session {
-            Some(session) => session,
-            None => self.session.insert(Session::open(unit.codec)?),
-        };
-        let decoded = session.decode(unit);
+        // The pictures after a loss may depend on lost ones, whatever this unit carries, so
+        // decoding resumes at the next random-access picture.
+        self.recovering |= unit.after_loss;
+        let decoded = self.decode_unit(unit);
         if decoded.is_err() {
-            // A failed session is reopened from scratch on the next unit, which the caller
-            // feeds from a keyframe on.
+            // Decoding starts over with a new session at the next random-access picture.
             self.session = None;
+            self.recovering = true;
         }
         decoded
+    }
+
+    fn decode_unit(&mut self, unit: AccessUnit<'_>) -> Result<(), DecodeError> {
+        // Shut a session for another codec down first, so two never hold the hardware at once.
+        if self
+            .feed
+            .as_ref()
+            .is_some_and(|feed| feed.codec() != unit.codec)
+        {
+            self.feed = None;
+            self.session = None;
+            self.recovering = true;
+        }
+        let feed = self.feed.get_or_insert_with(|| Feed::new(unit.codec));
+        let Some(slice) = feed.take_in(unit.data)? else {
+            return Ok(());
+        };
+
+        // The decoder is sent only pictures, and while recovering only those decoding can
+        // start at, the only pictures a session opens at.
+        if self.recovering && !slice.random_access {
+            return Ok(());
+        }
+        let session = if let Some(session) = &mut self.session {
+            session
+        } else {
+            let session = self.session.insert(Session::open(unit.codec)?);
+            feed.decoder_opened();
+            session
+        };
+        session.decode(AccessUnit {
+            data: &feed.packet(slice, unit.data)?,
+            ..unit
+        })?;
+        self.recovering &= !slice.random_access;
+        Ok(())
     }
 
     pub(crate) fn take_picture(&mut self) -> Result<Option<DecodedFrame>, DecodeError> {
@@ -144,6 +199,7 @@ impl Decoder {
         let picture = session.take_picture();
         if picture.is_err() {
             self.session = None;
+            self.recovering = true;
         }
         picture
     }
@@ -154,7 +210,6 @@ impl Decoder {
 /// Fields drop in order, so the transform shuts down before the device goes, and COM and
 /// Media Foundation stop last.
 struct Session {
-    codec: Codec,
     /// The newest decoded picture, still on the GPU.
     newest: Option<Picture>,
     staging: Option<Staging>,
@@ -201,7 +256,6 @@ impl Session {
         let transform = find_transform(codec, &manager)?;
         tracing::info!(?codec, "Direct3D 11 decoder open");
         Ok(Self {
-            codec,
             newest: None,
             staging: None,
             transform,
@@ -223,8 +277,14 @@ impl Session {
         let Some(picture) = self.newest.take() else {
             return Ok(None);
         };
+        // The decoder carries each input sample's time over to the picture decoded from it.
+        // SAFETY: the sample is valid.
+        let tag = unsafe { picture.sample.GetSampleTime() }
+            .ok()
+            .map(i64::cast_unsigned);
         Ok(Some(DecodedFrame {
-            storage: self.copy_to_host(&picture)?,
+            picture: crate::frame::Picture::Host(self.copy_to_host(&picture)?),
+            tag,
         }))
     }
 
@@ -277,7 +337,7 @@ impl Session {
 
     /// Copies the visible rectangle of `picture` from its decoder texture into tight host
     /// planes.
-    fn copy_to_host(&mut self, picture: &Picture) -> Result<Storage, DecodeError> {
+    fn copy_to_host(&mut self, picture: &Picture) -> Result<HostPicture, DecodeError> {
         // SAFETY: the sample is valid; a decoder sample holds one buffer.
         let buffer =
             unsafe { picture.sample.GetBufferByIndex(0) }.at("IMFSample::GetBufferByIndex")?;
@@ -352,7 +412,7 @@ impl Session {
         // SAFETY: the staging texture was mapped above.
         unsafe { self.direct3d.context.Unmap(&staging, 0) };
         let HostPlanes { luma, chroma } = planes.ok_or(layout_error)?;
-        Ok(Storage {
+        Ok(HostPicture {
             luma,
             chroma,
             size: FrameSize {
@@ -662,6 +722,9 @@ fn input_sample(unit: AccessUnit<'_>) -> Result<IMFSample, DecodeError> {
     let sample = unsafe { MFCreateSample() }.at("MFCreateSample")?;
     // SAFETY: the sample and buffer are valid, and the sample retains the buffer.
     unsafe { sample.AddBuffer(&buffer) }.at("IMFSample::AddBuffer")?;
+    // The time is the unit's tag, which the picture decoded from it carries back out.
+    // SAFETY: the sample is valid.
+    unsafe { sample.SetSampleTime(unit.tag.cast_signed()) }.at("IMFSample::SetSampleTime")?;
     Ok(sample)
 }
 
@@ -920,14 +983,14 @@ impl Drop for Runtime {
 }
 
 /// A decoded NV12 picture in host memory, in tight planes of its visible rectangle.
-pub(crate) struct Storage {
+pub(crate) struct HostPicture {
     luma: Vec<u8>,
     chroma: Vec<u8>,
     size: FrameSize,
     color_space: ColorSpace,
 }
 
-impl Storage {
+impl HostPicture {
     pub(crate) fn size(&self) -> FrameSize {
         self.size
     }

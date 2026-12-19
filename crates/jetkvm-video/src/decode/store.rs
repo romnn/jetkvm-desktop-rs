@@ -1,7 +1,7 @@
 //! The parameter sets of a stream, kept in fixed slots by ID, and the chain of them that a
 //! picture uses.
 
-use super::annex_b::ParameterSet;
+use crate::decode::annex_b::ParameterSet;
 use crate::frame::Codec;
 
 /// A parameter set ID, or the ID one refers to, lies outside its range, or a set does not
@@ -177,7 +177,8 @@ pub(super) enum Chain<'a> {
 }
 
 impl<'a> Chain<'a> {
-    /// Returns the sets in the order `CoreMedia` takes them.
+    /// Returns the sets in the order a decoder reads them, the order `CoreMedia` takes them
+    /// in too.
     pub(super) fn sets(self) -> impl Iterator<Item = &'a [u8]> {
         let sets = match self {
             Self::H264 { sequence, picture } => [None, Some(sequence), Some(picture)],

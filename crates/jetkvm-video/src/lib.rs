@@ -8,6 +8,6 @@ pub mod decode;
 pub mod frame;
 pub mod render;
 
-pub use decode::{DecodeError, Decoder};
+pub use decode::{DecodeError, Decoder, GraphicsDevice, VideoContext, request_device};
 pub use frame::{AccessUnit, Codec, DecodedFrame, FrameSize};
 pub use render::{VideoRenderer, Viewport};

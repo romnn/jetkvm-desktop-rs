@@ -75,7 +75,8 @@ impl<'a> Iterator for NalUnits<'a> {
     }
 }
 
-const START_CODE: [u8; 3] = [0, 0, 1];
+/// The bytes in front of every NAL unit.
+pub(super) const START_CODE: [u8; 3] = [0, 0, 1];
 
 fn find_start_code(data: &[u8]) -> Option<usize> {
     data.windows(START_CODE.len())

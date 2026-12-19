@@ -17,7 +17,8 @@ env:
 
 jobs:
     lint:
-        runs-on: ubuntu-24.04
+        # The Vulkan decoder needs FFmpeg 7.1 or newer, which the latest Ubuntu ships.
+        runs-on: ubuntu-latest
         timeout-minutes: 60
         steps:
             - uses: actions/checkout@v7
@@ -39,8 +40,14 @@ jobs:
               uses: dtolnay/rust-toolchain@stable
               with:
                   components: clippy
+            # The cache holds bindings generated from the image's system headers, such as FFmpeg's,
+            # which their build scripts never regenerate, so every runner image gets its own cache.
+            - name: Name the runner image
+              shell: bash
+              run: echo "RUNNER_IMAGE=$ImageOS" >> "$GITHUB_ENV"
             - uses: Swatinem/rust-cache@v2
               with:
+                  key: ${{ env.RUNNER_IMAGE }}
                   cache-on-failure: true
             - name: Audit
               continue-on-error: true

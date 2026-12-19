@@ -1,11 +1,14 @@
 //! One WebRTC session with a device, which is one connection attempt.
 //!
 //! [`Session::connect`] opens the signaling WebSocket, exchanges the offer and answer, and
-//! spawns one task that owns the UDP socket, the str0m peer connection, the data channels
-//! and the pending requests.
+//! spawns one task that owns the UDP socket, the str0m peer connection, the data channels,
+//! the HID queue and the pending calls.
 //! Everything of the session ends with that task: a reconnect is a new [`Session`].
 
+mod calls;
 pub mod channel;
+mod input;
+mod intake;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -25,23 +28,56 @@ use tokio::net::UdpSocket;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::{self, Message};
 
-use crate::hid::{ClientMessage, DeviceMessage, KeyUsage};
-use crate::rpc::{self, Incoming, RequestId, RpcError};
+use crate::hid::{ClientMessage, DeviceMessage};
+use crate::rpc::{Incoming, RpcError};
 use crate::signaling::{self, DeviceSignal};
 
-use channel::{CHANNEL_WINDOW_BYTES, OUTBOX_BYTES, Outgoing, SCTP_BUFFER_BYTES};
-pub use channel::{ChannelClosed, ChannelMessage, DataChannel};
+use self::calls::{Calls, Reply};
+use self::channel::{
+    CHANNEL_WINDOW_BYTES, CONTROL_RESERVE_BYTES, OUTBOX_BYTES, Outgoing, SCTP_BUFFER_BYTES,
+};
+pub use self::channel::{
+    ChannelClosed, ChannelMessage, ChannelReceiver, ChannelSender, DataChannel,
+};
+use self::input::{HidQueue, InputState};
+use self::intake::Arrivals;
+pub use self::intake::{Intake, LATENCY_LOG};
 
 type WebSocket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-/// How long the device may take to send its metadata and its answer.
-const SIGNALING_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long each step of setting a session up may take: resolving the address, opening
+/// signaling, each signaling exchange, ICE and DTLS, opening the HID channel and its
+/// handshake.
+///
+/// [`Session::connect`] states this value in its documentation.
+const SETUP_STEP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a JSON-RPC call may wait for an answer from the device.
+const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The largest data channel message str0m sends when the answer advertises no limit,
+/// which the device's does not.
+const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+
+/// How long a graceful close waits for the releasing HID reports to flush through SCTP.
+const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// How long closing waits for the signaling WebSocket's close frame to flush.
+const WS_CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Ceiling for sleeping on str0m's next timeout, guarding against far-future sentinels.
+const MAX_POLL_WAIT: Duration = Duration::from_secs(60);
+
+/// Largest UDP datagram accepted from the peer without truncation.
+const UDP_BUFFER_BYTES: usize = 65_536;
 
 /// The interval at which held keys are kept down, from the firmware's keep-alive check.
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_millis(50);
 
 /// The shortest interval between keyframe requests; the firmware ignores faster ones.
+///
+/// [`Session::request_keyframe`] states this value in its documentation.
 const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(300);
 
 /// The video codecs the client's decoder can take.
@@ -80,8 +116,45 @@ pub struct EncodedFrame {
     pub data: Arc<[u8]>,
     /// Whether the access unit is a random-access point a decoder can start at.
     pub keyframe: bool,
-    /// When the first packet of the access unit arrived.
-    pub received_at: Instant,
+    /// Whether access units were lost before this one, on the network or because the
+    /// decoder's queue was full, so pictures it depends on may be missing.
+    pub after_loss: bool,
+    /// When the session read its first packet.
+    pub received: Instant,
+    /// How the rest of its packets arrived and str0m handed it over, while the
+    /// [`LATENCY_LOG`] is on.
+    pub intake: Option<Intake>,
+}
+
+impl EncodedFrame {
+    /// Ends the frame's line of the latency log when the decoder's full queue turned it
+    /// away.
+    fn log_dropped(&self) {
+        let Some(Intake {
+            rtp_time,
+            last_read,
+            packets,
+            handed_over,
+            contiguous,
+        }) = self.intake
+        else {
+            return;
+        };
+        let after =
+            |time: Instant| time.saturating_duration_since(self.received).as_secs_f64() * 1000.0;
+        tracing::debug!(
+            target: LATENCY_LOG,
+            rtp_time,
+            keyframe = self.keyframe,
+            contiguous,
+            packets,
+            bytes = self.data.len(),
+            last_read_ms = format_args!("{:.1}", after(last_read)),
+            handed_over_ms = format_args!("{:.1}", after(handed_over)),
+            fate = "dropped",
+            "access unit"
+        );
+    }
 }
 
 /// Something that happened in a session.
@@ -109,6 +182,8 @@ pub enum SessionEvent {
 pub enum CloseReason {
     /// The client closed it.
     Closed,
+    /// Another client connected to the device, which serves one session at a time.
+    TakenOver,
     /// The network path failed; a new session may succeed.
     Disconnected(String),
     /// The device ended the login; reconnecting needs a new login.
@@ -136,8 +211,8 @@ pub enum ConnectError {
     /// A signaling message was malformed.
     #[error("malformed signaling message")]
     Signal(#[from] signaling::SignalError),
-    /// The device did not answer in time.
-    #[error("the device did not answer within {SIGNALING_TIMEOUT:?}")]
+    /// A step of the setup did not finish in time.
+    #[error("the connection setup stalled for {SETUP_STEP_TIMEOUT:?}")]
     Timeout,
     /// The WebSocket closed before the answer.
     #[error("the device closed signaling before answering")]
@@ -165,17 +240,25 @@ pub enum CallError {
     /// The session ended before the answer.
     #[error("the session ended before the device answered")]
     SessionClosed,
+    /// The device did not answer in time; a request not yet sent by then never is.
+    #[error("the device did not answer within {RPC_TIMEOUT:?}")]
+    Timeout,
+    /// The request does not fit one data channel message.
+    #[error("the request of {bytes} bytes exceeds the {MAX_MESSAGE_BYTES} bytes of one message")]
+    TooLarge {
+        /// The size of the encoded request.
+        bytes: usize,
+    },
     /// The device's result does not have the expected shape.
     #[error("the device's answer was not understood")]
     Answer(#[source] serde_json::Error),
 }
 
 enum Command {
-    Hid(ClientMessage),
     Call {
         method: String,
         params: Value,
-        reply: oneshot::Sender<Result<Value, RpcError>>,
+        reply: Reply,
     },
     RequestKeyframe,
     OpenChannel {
@@ -196,12 +279,12 @@ enum Command {
 #[derive(Debug, Clone)]
 pub struct Session {
     commands: mpsc::UnboundedSender<Command>,
+    hid: Arc<HidQueue>,
 }
 
 impl std::fmt::Debug for Command {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Hid(message) => write!(formatter, "Hid({message:?})"),
             Self::Call { method, .. } => write!(formatter, "Call({method})"),
             Self::RequestKeyframe => write!(formatter, "RequestKeyframe"),
             Self::OpenChannel { label, .. } => write!(formatter, "OpenChannel({label})"),
@@ -212,47 +295,89 @@ impl std::fmt::Debug for Command {
     }
 }
 
+/// The deadline of the setup step underway; each finished step gives the next a fresh one.
+struct Setup {
+    deadline: Instant,
+}
+
+impl Setup {
+    fn start() -> Self {
+        Self {
+            deadline: Instant::now() + SETUP_STEP_TIMEOUT,
+        }
+    }
+
+    fn advance(&mut self) {
+        self.deadline = Instant::now() + SETUP_STEP_TIMEOUT;
+    }
+
+    /// Runs one step of the setup within its deadline.
+    async fn step<T>(
+        &mut self,
+        step: impl Future<Output = Result<T, ConnectError>>,
+    ) -> Result<T, ConnectError> {
+        let output = tokio::time::timeout_at(self.deadline.into(), step)
+            .await
+            .map_err(|_| ConnectError::Timeout)??;
+        self.advance();
+        Ok(output)
+    }
+}
+
 impl Session {
     /// Connects to a device and starts the session's task on the current tokio runtime.
     ///
+    /// Each step of the setup, from resolving the address to the HID handshake, must
+    /// finish within 10 seconds of the previous one.
+    /// The steps after the answer run in the session's task, which ends with
+    /// [`CloseReason::Disconnected`] when one stalls.
+    ///
     /// Encoded video goes to `video` without ever blocking: when the queue is full, the
-    /// session drops frames until the next keyframe and asks the device for one.
+    /// session drops the frame and marks the next one it delivers as following a loss.
     ///
     /// # Errors
     ///
     /// Returns [`ConnectError`] when the device is unreachable, needs a password, or does
-    /// not complete the offer and answer exchange.
+    /// not complete the offer and answer exchange in time.
     pub async fn connect(
         options: SessionOptions,
         video: SyncSender<EncodedFrame>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<SessionEvent>), ConnectError> {
         let SessionOptions { address, codecs } = options;
-        let device_ip = resolve(&address).await?;
+        let mut setup = Setup::start();
+        let authority = format_authority(&address);
+        let device_ip = setup.step(resolve(&address, &authority)).await?;
 
         // Signaling: the device speaks first
-        let url = format!("ws://{address}/webrtc/signaling/client");
-        let (mut socket, _) = match tokio_tungstenite::connect_async(url).await {
-            Ok(connection) => connection,
-            Err(tungstenite::Error::Http(response)) if response.status() == 401 => {
-                return Err(ConnectError::PasswordRequired);
-            }
-            Err(err) => return Err(err.into()),
-        };
-        let device_version = loop {
-            if let DeviceSignal::Metadata { device_version } = next_signal(&mut socket).await? {
-                break device_version;
-            }
-        };
+        let url = format!("ws://{authority}/webrtc/signaling/client");
+        let mut socket = setup
+            .step(async {
+                match tokio_tungstenite::connect_async(url).await {
+                    Ok((socket, _)) => Ok(socket),
+                    Err(tungstenite::Error::Http(response)) if response.status() == 401 => {
+                        Err(ConnectError::PasswordRequired)
+                    }
+                    Err(err) => Err(err.into()),
+                }
+            })
+            .await?;
+        let device_version = setup
+            .step(async {
+                loop {
+                    if let DeviceSignal::Metadata { device_version } =
+                        next_signal(&mut socket).await?
+                    {
+                        break Ok(device_version);
+                    }
+                }
+            })
+            .await?;
         tracing::info!(%device_version, "signaling connected");
 
         // Offer, with the one host candidate inside it
-        let udp = UdpSocket::bind(SocketAddr::new(unspecified(device_ip), 0))
+        let (udp, local_address) = bind_media_socket(device_ip)
             .await
             .map_err(ConnectError::Socket)?;
-        let local_address = SocketAddr::new(
-            route_to(device_ip).map_err(ConnectError::Socket)?,
-            udp.local_addr().map_err(ConnectError::Socket)?.port(),
-        );
         let mut rtc = Rtc::builder()
             .set_sctp_max_buffered_amount(SCTP_BUFFER_BYTES)
             .clear_codecs()
@@ -274,21 +399,24 @@ impl Session {
         let Some((offer, pending)) = change.apply() else {
             return Err(ConnectError::SignalingClosed);
         };
-        socket
-            .send(Message::text(signaling::encode_offer(
-                &offer.to_sdp_string(),
-            )))
-            .await?;
+        let offer = Message::text(signaling::encode_offer(&offer.to_sdp_string()));
+        setup.step(async { Ok(socket.send(offer).await?) }).await?;
 
         // Answer; candidates that come first wait for it
         let mut early_candidates = Vec::new();
-        let answer = loop {
-            match next_signal(&mut socket).await? {
-                DeviceSignal::Answer { sdp } => break SdpAnswer::from_sdp_string(&sdp)?,
-                DeviceSignal::Candidate(candidate) => early_candidates.push(candidate),
-                DeviceSignal::Metadata { .. } | DeviceSignal::Ignored => {}
-            }
-        };
+        let answer = setup
+            .step(async {
+                loop {
+                    match next_signal(&mut socket).await? {
+                        DeviceSignal::Answer { sdp } => {
+                            break Ok(SdpAnswer::from_sdp_string(&sdp)?);
+                        }
+                        DeviceSignal::Candidate(candidate) => early_candidates.push(candidate),
+                        DeviceSignal::Metadata { .. } | DeviceSignal::Ignored => {}
+                    }
+                }
+            })
+            .await?;
         rtc.sdp_api().accept_answer(pending, answer)?;
         for candidate in early_candidates {
             add_remote_candidate(&mut rtc, &candidate.candidate);
@@ -296,40 +424,47 @@ impl Session {
 
         let (commands, command_receiver) = mpsc::unbounded_channel();
         let (events, event_receiver) = mpsc::unbounded_channel();
+        let hid = Arc::new(HidQueue::default());
         let peer = Peer {
             commands: commands.downgrade(),
             opened: HashMap::new(),
             rtc,
+            phase: Phase::Establishing(setup),
             local_address,
             video_mid,
             channels,
             open_channels: HashSet::new(),
-            rpc_backlog: Vec::new(),
-            pending_calls: HashMap::new(),
-            next_request_id: 1,
-            held_keys: HashSet::new(),
+            hid: Arc::clone(&hid),
+            delivered: InputState::default(),
+            latency_log: tracing::enabled!(target: LATENCY_LOG, tracing::Level::DEBUG),
+            arrivals: Arrivals::default(),
+            calls: Calls::default(),
             video,
-            awaiting_keyframe: true,
+            lost: false,
             last_keyframe_request: None,
             events,
         };
         tokio::spawn(peer.run(socket, udp, command_receiver));
-        Ok((Self { commands }, event_receiver))
+        Ok((Self { commands, hid }, event_receiver))
     }
 
     /// Sends a HID report to the target.
     ///
     /// Reports sent before [`SessionEvent::InputReady`] are dropped, as the device would
     /// ignore them.
+    /// A session whose device stops taking input ends with
+    /// [`CloseReason::Disconnected`] rather than queue reports without bound.
     pub fn send_hid(&self, message: ClientMessage) {
-        self.send(Command::Hid(message));
+        self.hid.admit(message);
     }
 
     /// Calls a JSON-RPC method on the device.
     ///
     /// # Errors
     ///
-    /// Returns [`CallError::Rpc`] when the device rejects the call and
+    /// Returns [`CallError::Rpc`] when the device rejects the call,
+    /// [`CallError::Timeout`] when the device does not answer in time,
+    /// [`CallError::TooLarge`] when the request does not fit one message, and
     /// [`CallError::SessionClosed`] when the session ends first.
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, CallError> {
         let (reply, answer) = oneshot::channel();
@@ -338,10 +473,7 @@ impl Session {
             params,
             reply,
         });
-        answer
-            .await
-            .map_err(|_| CallError::SessionClosed)?
-            .map_err(CallError::Rpc)
+        answer.await.map_err(|_| CallError::SessionClosed)?
     }
 
     /// Opens a reliable, ordered data channel with `label` on the running session.
@@ -361,22 +493,39 @@ impl Session {
         channel.await.map_err(|_| CallError::SessionClosed)
     }
 
-    /// Asks the device for a keyframe and drops video until it arrives.
+    /// Asks the device for a keyframe, at most once every 300 ms.
     ///
-    /// The decoder calls this when it can no longer decode the stream.
+    /// The decoder calls this while it waits for a picture it can start decoding at.
     pub fn request_keyframe(&self) {
         self.send(Command::RequestKeyframe);
     }
 
-    /// Ends the session.
+    /// Ends the session, first releasing every key and button the target holds.
+    ///
+    /// [`Session::closed`] completes once the session has ended.
     pub fn close(&self) {
         self.send(Command::Close);
+    }
+
+    /// Completes once the session's task has ended, after a graceful close has sent its
+    /// releasing reports and closed the peer connection.
+    pub async fn closed(&self) {
+        self.commands.closed().await;
     }
 
     fn send(&self, command: Command) {
         // A closed session has already reported why; commands to it have no effect.
         if self.commands.send(command).is_err() {
             tracing::debug!("command to a closed session ignored");
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn closed_for_test() -> Self {
+        let (commands, _) = mpsc::unbounded_channel();
+        Self {
+            commands,
+            hid: Arc::default(),
         }
     }
 }
@@ -386,6 +535,14 @@ struct Channels {
     hid: ChannelId,
 }
 
+/// How far the session is set up.
+enum Phase {
+    /// Steps remain before input is ready, the current one bounded by its deadline.
+    Establishing(Setup),
+    /// The HID handshake completed: input is admitted.
+    Ready,
+}
+
 struct Peer {
     /// A sender for the handles of opened channels; weak, so the session still ends when
     /// every [`Session`] handle is gone.
@@ -393,16 +550,24 @@ struct Peer {
     /// The channels opened with [`Session::open_channel`].
     opened: HashMap<ChannelId, OpenedChannel>,
     rtc: Rtc,
+    phase: Phase,
     local_address: SocketAddr,
     video_mid: Mid,
     channels: Channels,
     open_channels: HashSet<ChannelId>,
-    rpc_backlog: Vec<String>,
-    pending_calls: HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>,
-    next_request_id: u64,
-    held_keys: HashSet<KeyUsage>,
+    /// The HID reports the session's handles admitted, shared with them.
+    hid: Arc<HidQueue>,
+    /// What the reports SCTP has taken leave held on the target.
+    delivered: InputState,
+    /// Whether the [`LATENCY_LOG`] is on, for which the session times every access unit.
+    latency_log: bool,
+    /// When the packets of access units str0m has not handed over yet arrived, while the
+    /// latency log is on.
+    arrivals: Arrivals,
+    calls: Calls,
     video: SyncSender<EncodedFrame>,
-    awaiting_keyframe: bool,
+    /// Whether frames were lost since the last one the decoder took.
+    lost: bool,
     last_keyframe_request: Option<Instant>,
     events: mpsc::UnboundedSender<SessionEvent>,
 }
@@ -426,23 +591,36 @@ impl OpenedChannel {
 }
 
 impl Peer {
+    /// Runs the session to its end; returning drops `commands`, which completes
+    /// [`Session::closed`].
     async fn run(
         mut self,
         mut socket: WebSocket,
         udp: UdpSocket,
         mut commands: mpsc::UnboundedReceiver<Command>,
     ) {
-        let reason = self.drive(&mut socket, &udp, &mut commands).await;
-        tracing::info!(?reason, "session closed");
-        if let Err(err) = socket.close(None).await {
-            tracing::debug!(%err, "closing signaling failed");
+        let mut buffer = vec![0; UDP_BUFFER_BYTES];
+        let reason = self
+            .drive(&mut socket, &udp, &mut commands, &mut buffer)
+            .await;
+        self.hid.close();
+        // A session this side or another client ended can still release what it holds.
+        if matches!(reason, CloseReason::Closed | CloseReason::TakenOver) {
+            self.graceful_close(&udp, &mut buffer).await;
         }
-        // Dropping the pending replies fails every outstanding call.
-        self.pending_calls.clear();
+        tracing::info!(?reason, "session closed");
+        // Fail outstanding calls, close data channels and notify listeners before closing
+        // the WebSocket, so a stalled TCP teardown cannot hang callers or reconnection.
+        drop(std::mem::take(&mut self.calls));
         for (_, opened) in self.opened.drain() {
             opened.end();
         }
         self.emit(SessionEvent::Closed(reason));
+        match tokio::time::timeout(WS_CLOSE_TIMEOUT, socket.close(None)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => tracing::debug!(%err, "closing signaling failed"),
+            Err(_) => tracing::debug!("closing signaling timed out"),
+        }
     }
 
     /// Runs the session until it ends, following str0m's rule that every mutation of the
@@ -452,72 +630,140 @@ impl Peer {
         socket: &mut WebSocket,
         udp: &UdpSocket,
         commands: &mut mpsc::UnboundedReceiver<Command>,
+        buffer: &mut [u8],
     ) -> CloseReason {
-        let mut buffer = vec![0; 2000];
         let mut keep_alive = tokio::time::interval(KEEP_ALIVE_INTERVAL);
         keep_alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // A pointer move that arrived while collapsing moves, waiting for its turn.
-        let mut deferred: Option<Command> = None;
         loop {
             let deadline = match self.drain(udp) {
                 Ok(deadline) => deadline,
                 Err(reason) => return reason,
             };
-            if let Some(command) = deferred.take() {
-                if let Err(reason) = self.on_command(command, commands, &mut deferred) {
-                    return reason;
-                }
-                continue;
-            }
-            let keys_held = !self.held_keys.is_empty();
-            tokio::select! {
-                received = udp.recv_from(&mut buffer) => {
-                    let (length, source) = match received {
-                        Ok(received) => received,
-                        Err(err) => return CloseReason::Disconnected(err.to_string()),
-                    };
-                    let Some(contents) = buffer.get(..length) else { continue };
-                    let Ok(contents) = contents.try_into() else { continue };
-                    let input = Input::Receive(Instant::now(), Receive {
-                        proto: Protocol::Udp,
-                        source,
-                        destination: self.local_address,
-                        contents,
-                    });
-                    if let Err(err) = self.rtc.handle_input(input) {
-                        tracing::warn!(%err, "dropped a datagram");
+            let sleep_deadline = deadline.min(Instant::now() + MAX_POLL_WAIT);
+            let setup_deadline = match &self.phase {
+                Phase::Establishing(setup) => Some(setup.deadline),
+                Phase::Ready => None,
+            };
+            let call_deadline = self.calls.next_deadline();
+            let keys_held = self.delivered.keys_held();
+            let hid = Arc::clone(&self.hid);
+            let result = tokio::select! {
+                received = udp.recv_from(buffer) => match received {
+                    Ok((length, source)) => {
+                        self.handle_udp(buffer, length, source);
+                        Ok(())
                     }
+                    Err(err) => Err(CloseReason::Disconnected(err.to_string())),
+                },
+                () = tokio::time::sleep_until(sleep_deadline.into()) => self
+                    .rtc
+                    .handle_input(Input::Timeout(Instant::now()))
+                    .map_err(|err| CloseReason::Disconnected(err.to_string())),
+                () = tokio::time::sleep_until(setup_deadline.unwrap_or(sleep_deadline).into()),
+                    if setup_deadline.is_some() =>
+                {
+                    Err(CloseReason::Disconnected(format!(
+                        "the session setup stalled for {SETUP_STEP_TIMEOUT:?}"
+                    )))
                 }
-                () = tokio::time::sleep_until(deadline.into()) => {
-                    if let Err(err) = self.rtc.handle_input(Input::Timeout(Instant::now())) {
-                        return CloseReason::Disconnected(err.to_string());
-                    }
+                () = tokio::time::sleep_until(call_deadline.unwrap_or(sleep_deadline).into()),
+                    if call_deadline.is_some() =>
+                {
+                    self.calls.expire(Instant::now());
+                    Ok(())
                 }
-                message = socket.next() => {
-                    if let Err(reason) = self.on_signaling(message) {
-                        return reason;
-                    }
-                }
-                command = commands.recv() => {
-                    let Some(command) = command else { return CloseReason::Closed };
-                    if let Err(reason) = self.on_command(command, commands, &mut deferred) {
-                        return reason;
-                    }
-                }
+                message = socket.next() => self.on_signaling(message),
+                command = commands.recv() => match command {
+                    Some(command) => self.on_command(command),
+                    // Every handle is gone.
+                    None => Err(CloseReason::Closed),
+                },
+                // Admitted reports go out with the next flush, which follows this.
+                () = hid.admitted() => hid
+                    .check()
+                    .map_err(|backlog| CloseReason::Disconnected(backlog.to_string())),
                 _ = keep_alive.tick(), if keys_held => {
-                    self.write_hid(&ClientMessage::KeypressKeepAlive);
+                    self.hid.admit(ClientMessage::KeypressKeepAlive);
+                    Ok(())
+                }
+            };
+            if let Err(reason) = result {
+                return reason;
+            }
+        }
+    }
+
+    fn handle_udp(&mut self, buffer: &[u8], length: usize, source: SocketAddr) {
+        let Some(contents) = buffer.get(..length) else {
+            return;
+        };
+        let now = Instant::now();
+        if self.latency_log
+            && let Some(rtp_time) = intake::rtp_timestamp(contents)
+        {
+            self.arrivals.record(rtp_time, now);
+        }
+        let Ok(contents) = contents.try_into() else {
+            return;
+        };
+        let input = Input::Receive(
+            now,
+            Receive {
+                proto: Protocol::Udp,
+                source,
+                destination: self.local_address,
+                contents,
+            },
+        );
+        if let Err(err) = self.rtc.handle_input(input) {
+            tracing::warn!(%err, "dropped a datagram");
+        }
+    }
+
+    /// Releases every key and button the target holds, waits briefly for SCTP to send the
+    /// releases, and closes the peer connection.
+    async fn graceful_close(&mut self, udp: &UdpSocket, buffer: &mut [u8]) {
+        if self.open_channels.contains(&self.channels.hid) {
+            self.hid.release_all(&self.delivered);
+            let deadline = Instant::now() + CLOSE_DRAIN_TIMEOUT;
+            while let Ok(poll_deadline) = self.drain(udp) {
+                let hid_buffered = self
+                    .rtc
+                    .channel(self.channels.hid)
+                    .map_or(0, |mut channel| channel.buffered_amount());
+                if (self.hid.is_empty() && hid_buffered == 0) || Instant::now() >= deadline {
+                    break;
+                }
+                tokio::select! {
+                    received = udp.recv_from(buffer) => {
+                        let Ok((length, source)) = received else { break };
+                        self.handle_udp(buffer, length, source);
+                    }
+                    () = tokio::time::sleep_until(poll_deadline.min(deadline).into()) => {
+                        if self.rtc.handle_input(Input::Timeout(Instant::now())).is_err() {
+                            break;
+                        }
+                    }
                 }
             }
+        }
+        if let Err(err) = self.rtc.close() {
+            tracing::debug!(%err, "closing the peer connection failed");
+        } else if let Err(reason) = self.drain(udp) {
+            tracing::debug!(?reason, "close drain ended");
         }
     }
 
     fn drain(&mut self, udp: &UdpSocket) -> Result<Instant, CloseReason> {
         loop {
+            if !self.rtc.is_alive() {
+                return Err(CloseReason::Disconnected("peer closed".into()));
+            }
             match self.rtc.poll_output() {
                 // Queued channel messages go out once nothing else is pending.
                 // Writing one changes the peer, whose output is then drained again.
                 Ok(Output::Timeout(deadline)) => {
-                    if !self.flush() {
+                    if !self.flush()? {
                         return Ok(deadline);
                     }
                 }
@@ -534,7 +780,10 @@ impl Peer {
 
     fn on_event(&mut self, event: Event) -> Result<(), CloseReason> {
         match event {
-            Event::Connected => self.emit(SessionEvent::Connected),
+            Event::Connected => {
+                self.advance_setup();
+                self.emit(SessionEvent::Connected);
+            }
             Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
                 return Err(CloseReason::Disconnected("ice disconnected".into()));
             }
@@ -549,23 +798,29 @@ impl Peer {
                     }
                 }
                 if id == self.channels.hid {
-                    self.write_hid_unchecked(&ClientMessage::Handshake);
-                } else if id == self.channels.rpc {
-                    for request in std::mem::take(&mut self.rpc_backlog) {
-                        self.write_rpc(&request);
-                    }
+                    self.advance_setup();
+                    self.hid.push_front(ClientMessage::Handshake);
                 }
             }
-            Event::ChannelData(data) => self.on_channel_data(data),
+            Event::ChannelData(data) => self.on_channel_data(data)?,
             Event::ChannelClose(id) => {
                 self.open_channels.remove(&id);
                 if let Some(opened) = self.opened.remove(&id) {
                     opened.end();
+                } else if id == self.channels.rpc || id == self.channels.hid {
+                    return Err(CloseReason::Disconnected("control channel closed".into()));
                 }
             }
             _ => {}
         }
         Ok(())
+    }
+
+    /// Gives the next setup step a fresh deadline, if setup is still underway.
+    fn advance_setup(&mut self) {
+        if let Phase::Establishing(setup) = &mut self.phase {
+            setup.advance();
+        }
     }
 
     fn on_video(&mut self, media: MediaData) {
@@ -577,28 +832,41 @@ impl Peer {
                 return;
             }
         };
-        let keyframe = media.is_keyframe();
-        if !media.contiguous && !keyframe {
-            tracing::debug!("video gap; waiting for a keyframe");
-            self.awaiting_keyframe = true;
-        }
-        if self.awaiting_keyframe && !keyframe {
-            self.request_keyframe();
-            return;
-        }
-        self.awaiting_keyframe = false;
+        self.lost |= !media.contiguous;
+        // str0m's network time is when the session read the unit's first packet.
+        let received = media.network_time;
+        let intake = self.latency_log.then(|| {
+            let handed_over = Instant::now();
+            // The low 32 bits of str0m's extended media time are the packets' RTP timestamp.
+            // spellcheck:ignore-next-line
+            let rtp_time = u32::try_from(media.time.numer() & u64::from(u32::MAX)).unwrap_or(0);
+            let arrival = self.arrivals.take(rtp_time);
+            Intake {
+                rtp_time,
+                last_read: arrival.map_or(received, |arrival| arrival.last),
+                packets: arrival.map_or(0, |arrival| arrival.packets),
+                handed_over,
+                contiguous: media.contiguous,
+            }
+        });
         let frame = EncodedFrame {
             codec,
+            keyframe: media.is_keyframe(),
             data: media.data,
-            keyframe,
-            received_at: media.network_time,
+            after_loss: self.lost,
+            received,
+            intake,
         };
-        // A decoder that went away takes no more video, which the session does not need
-        // to act on: its owner is closing it.
-        if let Err(TrySendError::Full(_)) = self.video.try_send(frame) {
-            tracing::debug!("decoder behind; waiting for a keyframe");
-            self.awaiting_keyframe = true;
-            self.request_keyframe();
+        match self.video.try_send(frame) {
+            Ok(()) => self.lost = false,
+            Err(TrySendError::Full(frame)) => {
+                tracing::debug!("decoder behind; dropped a frame");
+                frame.log_dropped();
+                self.lost = true;
+            }
+            // A decoder that went away takes no more video, which the session does not
+            // need to act on: its owner is closing it.
+            Err(TrySendError::Disconnected(_)) => {}
         }
     }
 
@@ -614,12 +882,15 @@ impl Peer {
             return;
         };
         match writer.request_keyframe(None, KeyframeRequestKind::Pli) {
-            Ok(()) => self.last_keyframe_request = Some(now),
+            Ok(()) => {
+                tracing::debug!("keyframe requested");
+                self.last_keyframe_request = Some(now);
+            }
             Err(err) => tracing::debug!(%err, "keyframe request failed"),
         }
     }
 
-    fn on_channel_data(&mut self, data: ChannelData) {
+    fn on_channel_data(&mut self, data: ChannelData) -> Result<(), CloseReason> {
         if let Some(opened) = self.opened.get(&data.id) {
             let message = if data.binary {
                 ChannelMessage::Binary(data.data)
@@ -632,19 +903,17 @@ impl Peer {
         } else if data.id == self.channels.rpc {
             let Ok(text) = std::str::from_utf8(&data.data) else {
                 tracing::warn!("rpc message is not utf-8");
-                return;
+                return Ok(());
             };
             match Incoming::decode(text) {
-                Ok(Incoming::Response { id, outcome }) => {
-                    if let Some(reply) = self.pending_calls.remove(&id.0) {
-                        // The caller may have stopped waiting; then the answer has no reader.
-                        if reply.send(outcome).is_err() {
-                            tracing::debug!("rpc answer arrived after its caller left");
-                        }
-                    }
-                }
+                Ok(Incoming::Response { id, outcome }) => self.calls.answer(id, outcome),
                 Ok(Incoming::Event { method, params }) => {
+                    // The device serves one session and has handed this one's to another.
+                    let taken_over = method == "otherSessionConnected";
                     self.emit(SessionEvent::Rpc { method, params });
+                    if taken_over {
+                        return Err(CloseReason::TakenOver);
+                    }
                 }
                 Err(err) => tracing::warn!(%err, "ignored rpc message"),
             }
@@ -652,14 +921,20 @@ impl Peer {
             match DeviceMessage::decode(&data.data) {
                 Ok(DeviceMessage::Handshake { version }) => {
                     tracing::debug!(version, "hid handshake complete");
+                    self.phase = Phase::Ready;
+                    self.hid.open();
                     self.emit(SessionEvent::InputReady);
                 }
                 Ok(message) => self.emit(SessionEvent::Device(message)),
                 Err(err) => tracing::warn!(%err, "ignored hid message"),
             }
         }
+        Ok(())
     }
 
+    /// Processes a signaling frame.
+    ///
+    /// tungstenite answers a Ping with a Pong it sends on the next read.
     fn on_signaling(
         &mut self,
         message: Option<Result<Message, tungstenite::Error>>,
@@ -691,52 +966,14 @@ impl Peer {
         Ok(())
     }
 
-    fn on_command(
-        &mut self,
-        command: Command,
-        commands: &mut mpsc::UnboundedReceiver<Command>,
-        deferred: &mut Option<Command>,
-    ) -> Result<(), CloseReason> {
+    fn on_command(&mut self, command: Command) -> Result<(), CloseReason> {
         match command {
-            Command::Hid(ClientMessage::Pointer { .. }) => {
-                // Send only the newest of the moves already queued; any other command
-                // ends the run and waits for the next turn.
-                let mut newest = command;
-                while let Ok(next) = commands.try_recv() {
-                    if matches!(next, Command::Hid(ClientMessage::Pointer { .. })) {
-                        newest = next;
-                    } else {
-                        *deferred = Some(next);
-                        break;
-                    }
-                }
-                if let Command::Hid(message) = newest {
-                    self.write_hid(&message);
-                }
-            }
-            Command::Hid(message) => {
-                self.track_held_keys(&message);
-                self.write_hid(&message);
-            }
             Command::Call {
                 method,
                 params,
                 reply,
-            } => {
-                let id = self.next_request_id;
-                self.next_request_id += 1;
-                self.pending_calls.insert(id, reply);
-                let request = rpc::encode_request(RequestId(id), &method, &params);
-                if self.open_channels.contains(&self.channels.rpc) {
-                    self.write_rpc(&request);
-                } else {
-                    self.rpc_backlog.push(request);
-                }
-            }
-            Command::RequestKeyframe => {
-                self.awaiting_keyframe = true;
-                self.request_keyframe();
-            }
+            } => self.calls.admit(&method, &params, reply, Instant::now()),
+            Command::RequestKeyframe => self.request_keyframe(),
             Command::OpenChannel { label, reply } => {
                 let Some(commands) = self.commands.upgrade() else {
                     return Err(CloseReason::Closed);
@@ -757,10 +994,12 @@ impl Peer {
                     },
                 );
                 let channel = DataChannel {
-                    id,
-                    commands,
-                    budget,
-                    incoming,
+                    sender: ChannelSender {
+                        id,
+                        commands,
+                        budget,
+                    },
+                    receiver: ChannelReceiver { incoming },
                 };
                 // A caller that stopped waiting drops the handle, which closes the channel.
                 if reply.send(channel).is_err() {
@@ -783,44 +1022,54 @@ impl Peer {
         Ok(())
     }
 
-    /// Tracks the keys the device would auto-release without a keep-alive.
-    ///
-    /// The firmware auto-releases ordinary keys after 100 ms of silence but never the
-    /// modifiers (usages `0xE0` to `0xE7`), so only ordinary keys need the keep-alive.
-    fn track_held_keys(&mut self, message: &ClientMessage) {
-        match message {
-            ClientMessage::Keypress { key, pressed } if !(0xE0..=0xE7).contains(&key.0) => {
-                if *pressed {
-                    self.held_keys.insert(*key);
-                } else {
-                    self.held_keys.remove(key);
-                }
-            }
-            ClientMessage::KeyboardReport { keys, .. } => {
-                self.held_keys = keys.iter().copied().collect();
-            }
-            _ => {}
-        }
-    }
-
-    /// Hands queued messages to SCTP while their channel holds less than
-    /// [`CHANNEL_WINDOW_BYTES`] there; returns whether any message was written.
+    /// Hands queued messages to SCTP, HID and calls first; returns whether any was written.
     ///
     /// A message that does not fit waits for the next call, which follows every input.
-    fn flush(&mut self) -> bool {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CloseReason::Disconnected`] when the HID or RPC channel fails, which
+    /// leaves the session no way to deliver input or answers.
+    fn flush(&mut self) -> Result<bool, CloseReason> {
+        self.calls.expire(Instant::now());
         let mut wrote = false;
+        let control_failed = |err: str0m::RtcError| {
+            CloseReason::Disconnected(format!("control channel write failed: {err}"))
+        };
+        if self.open_channels.contains(&self.channels.hid)
+            && let Some(mut channel) = self.rtc.channel(self.channels.hid)
+        {
+            wrote |= self
+                .hid
+                .flush(&mut self.delivered, |report| channel.write(true, report))
+                .map_err(control_failed)?;
+        }
+        if self.open_channels.contains(&self.channels.rpc)
+            && let Some(mut channel) = self.rtc.channel(self.channels.rpc)
+        {
+            wrote |= self
+                .calls
+                .flush(|request| channel.write(false, request))
+                .map_err(control_failed)?;
+        }
+
+        // Bulk channels take only what leaves the control reserve free.
+        let mut buffered = self.buffered_bytes();
         for (&id, opened) in self.opened.iter_mut().filter(|(_, opened)| opened.open) {
             let Some(mut channel) = self.rtc.channel(id) else {
                 continue;
             };
-            while channel.buffered_amount() < CHANNEL_WINDOW_BYTES {
-                let Some(message) = opened.outbox.front() else {
+            while let Some(message) = opened.outbox.front() {
+                let fits = channel.buffered_amount() < CHANNEL_WINDOW_BYTES
+                    && buffered + message.data.len() + CONTROL_RESERVE_BYTES <= SCTP_BUFFER_BYTES;
+                if !fits {
                     break;
-                };
+                }
                 match channel.write(message.binary, &message.data) {
                     // Dropping the message returns its bytes to the sender's budget.
                     Ok(true) => {
-                        drop(opened.outbox.pop_front());
+                        buffered += message.data.len();
+                        opened.outbox.pop_front();
                         wrote = true;
                     }
                     Ok(false) => break,
@@ -833,35 +1082,20 @@ impl Peer {
                 }
             }
         }
-        wrote
+        Ok(wrote)
     }
 
-    fn write_hid(&mut self, message: &ClientMessage) {
-        if self.open_channels.contains(&self.channels.hid) {
-            self.write_hid_unchecked(message);
-        }
-    }
-
-    fn write_hid_unchecked(&mut self, message: &ClientMessage) {
-        let Some(mut channel) = self.rtc.channel(self.channels.hid) else {
-            return;
-        };
-        match channel.write(true, &message.encode()) {
-            Ok(true) => {}
-            Ok(false) => tracing::warn!(?message, "hid channel full; report dropped"),
-            Err(err) => tracing::warn!(%err, "hid write failed"),
-        }
-    }
-
-    fn write_rpc(&mut self, request: &str) {
-        let Some(mut channel) = self.rtc.channel(self.channels.rpc) else {
-            return;
-        };
-        match channel.write(false, request.as_bytes()) {
-            Ok(true) => {}
-            Ok(false) => tracing::warn!("rpc channel full; request dropped"),
-            Err(err) => tracing::warn!(%err, "rpc write failed"),
-        }
+    /// Returns the bytes SCTP holds across every channel, sent but not yet acknowledged.
+    fn buffered_bytes(&mut self) -> usize {
+        let rtc = &mut self.rtc;
+        [self.channels.rpc, self.channels.hid]
+            .into_iter()
+            .chain(self.opened.keys().copied())
+            .map(|id| {
+                rtc.channel(id)
+                    .map_or(0, |mut channel| channel.buffered_amount())
+            })
+            .sum()
     }
 
     fn emit(&self, event: SessionEvent) {
@@ -874,10 +1108,7 @@ impl Peer {
 
 async fn next_signal(socket: &mut WebSocket) -> Result<DeviceSignal, ConnectError> {
     loop {
-        let message = tokio::time::timeout(SIGNALING_TIMEOUT, socket.next())
-            .await
-            .map_err(|_| ConnectError::Timeout)?;
-        match message {
+        match socket.next().await {
             Some(Ok(Message::Text(text))) => return Ok(DeviceSignal::decode(&text)?),
             Some(Ok(Message::Close(_))) | None => return Err(ConnectError::SignalingClosed),
             Some(Ok(_)) => {}
@@ -896,12 +1127,40 @@ fn add_remote_candidate(rtc: &mut Rtc, line: &str) {
     }
 }
 
-async fn resolve(address: &str) -> Result<IpAddr, ConnectError> {
-    let with_port = if address.contains(':') {
-        address.to_owned()
+/// Formats `address` as a URL authority (`host`, `host:port`, `[ipv6]`, or `[ipv6]:port`).
+/// Binds the UDP socket the peer connection uses, and returns it with the address the
+/// device reaches it at.
+async fn bind_media_socket(device_ip: IpAddr) -> std::io::Result<(UdpSocket, SocketAddr)> {
+    let udp = UdpSocket::bind(SocketAddr::new(unspecified(device_ip), 0)).await?;
+    let local_address = SocketAddr::new(route_to(device_ip)?, udp.local_addr()?.port());
+    Ok((udp, local_address))
+}
+
+fn format_authority(address: &str) -> String {
+    if address.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{address}]")
     } else {
-        format!("{address}:80")
-    };
+        address.to_owned()
+    }
+}
+
+/// Ensures `authority` carries a port so `tokio::net::lookup_host` can resolve it.
+fn host_with_default_port(authority: &str) -> String {
+    if let Some(rest) = authority.strip_prefix('[') {
+        if rest.contains("]:") {
+            authority.to_owned()
+        } else {
+            format!("{authority}:80")
+        }
+    } else if authority.contains(':') {
+        authority.to_owned()
+    } else {
+        format!("{authority}:80")
+    }
+}
+
+async fn resolve(address: &str, authority: &str) -> Result<IpAddr, ConnectError> {
+    let with_port = host_with_default_port(authority);
     let resolved = tokio::net::lookup_host(&with_port)
         .await
         .map_err(|source| ConnectError::Resolve {
@@ -930,5 +1189,32 @@ fn unspecified(like: IpAddr) -> IpAddr {
     match like {
         IpAddr::V4(_) => IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
         IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+
+    /// IPv4, hostnames, bare IPv6 and bracketed IPv6 all format cleanly for URLs and DNS.
+    #[test]
+    fn address_authority_and_default_port_handle_ipv6() {
+        for (input, expected_authority, expected_host_port) in [
+            ("192.168.1.50", "192.168.1.50", "192.168.1.50:80"),
+            (
+                "192.168.1.50:8080",
+                "192.168.1.50:8080",
+                "192.168.1.50:8080",
+            ),
+            ("jetkvm.local", "jetkvm.local", "jetkvm.local:80"),
+            ("::1", "[::1]", "[::1]:80"),
+            ("[::1]", "[::1]", "[::1]:80"),
+            ("[::1]:8080", "[::1]:8080", "[::1]:8080"),
+        ] {
+            let authority = format_authority(input);
+            assert_that!(authority, eq(expected_authority));
+            assert_that!(host_with_default_port(&authority), eq(expected_host_port));
+        }
     }
 }

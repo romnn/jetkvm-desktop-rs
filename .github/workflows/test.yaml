@@ -24,7 +24,8 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                os: [ubuntu-24.04, macos-latest, windows-latest]
+                # The Vulkan decoder needs FFmpeg 7.1 or newer, which the latest Ubuntu ships.
+                os: [ubuntu-latest, macos-latest, windows-latest]
         steps:
             - uses: actions/checkout@v7
             # Temporary files go on D:, the runner's work disk, instead of C:'s user temp directory.
@@ -47,8 +48,14 @@ jobs:
               if: runner.os == 'Linux'
               run: task deps:linux
             - uses: dtolnay/rust-toolchain@stable
+            # The cache holds bindings generated from the image's system headers, such as FFmpeg's,
+            # which their build scripts never regenerate, so every runner image gets its own cache.
+            - name: Name the runner image
+              shell: bash
+              run: echo "RUNNER_IMAGE=$ImageOS" >> "$GITHUB_ENV"
             - uses: Swatinem/rust-cache@v2
               with:
+                  key: ${{ env.RUNNER_IMAGE }}
                   cache-on-failure: true
             - name: Feature-combination tests
               run: task test:fc
