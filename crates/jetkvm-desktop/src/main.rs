@@ -135,10 +135,9 @@ pub struct HudConfig {
 /// The login comes only from the environment, never the command line, where other users
 /// can read it, and goes only to a broker the user named.
 fn hud_config(broker: Option<String>) -> eyre::Result<HudConfig> {
-    let login = match (
-        environment("JETKVM_MQTT_USERNAME")?,
-        environment("JETKVM_MQTT_PASSWORD")?,
-    ) {
+    // An empty username is no username: the broker would get a password without one.
+    let username = environment("JETKVM_MQTT_USERNAME")?.filter(|name| !name.is_empty());
+    let login = match (username, environment("JETKVM_MQTT_PASSWORD")?) {
         (Some(username), password) => Some(Login { username, password }),
         (None, Some(_)) => eyre::bail!("JETKVM_MQTT_PASSWORD needs JETKVM_MQTT_USERNAME"),
         (None, None) => None,

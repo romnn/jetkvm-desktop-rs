@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use rumqttc::{
     AsyncClient, ConnectReturnCode, ConnectionError, Event, EventLoop, MqttOptions, NetworkOptions,
-    Packet, QoS, SubscribeReasonCode,
+    Packet, QoS, StateError, SubscribeReasonCode,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -343,8 +343,15 @@ fn classify(err: &ConnectionError) -> Result<Problem, Problem> {
         ConnectionError::ConnectionRefused(ConnectReturnCode::ServiceUnavailable) => {
             Ok(Problem::Unavailable)
         }
-        ConnectionError::NetworkTimeout | ConnectionError::FlushTimeout => Ok(Problem::Timeout),
-        ConnectionError::Io(_) => Ok(Problem::Unreachable),
+        // A missed ping answer is a broker gone quiet, as during a restart.
+        ConnectionError::NetworkTimeout
+        | ConnectionError::FlushTimeout
+        | ConnectionError::MqttState(StateError::AwaitPingResp) => Ok(Problem::Timeout),
+        // A broker that closes the socket, as on a restart, is unreachable for now.
+        ConnectionError::Io(_)
+        | ConnectionError::MqttState(StateError::Io(_) | StateError::ConnectionAborted) => {
+            Ok(Problem::Unreachable)
+        }
         _ => Ok(Problem::Protocol),
     }
 }
