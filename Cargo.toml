@@ -63,3 +63,10 @@ struct_excessive_bools = "allow"
 [profile.release]
 lto = "fat"
 codegen-units = 1
+
+# The forks choose the SRTP cipher and depacketize in linear time (ADR 14).
+[patch.crates-io]
+dimpl = { git = "https://github.com/romnn/dimpl", rev = "8527a98032b76c3ccc6f455bc5256162b44d32a0" }
+str0m = { git = "https://github.com/romnn/str0m", rev = "aab4db025b0a2fe3dc48d63332f5637bcced7539" }
+str0m-aws-lc-rs = { git = "https://github.com/romnn/str0m", rev = "aab4db025b0a2fe3dc48d63332f5637bcced7539" }
+str0m-proto = { git = "https://github.com/romnn/str0m", rev = "aab4db025b0a2fe3dc48d63332f5637bcced7539" }

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use jetkvm_client::auth::{self, Login, LoginError};
 use jetkvm_client::power::{Power, Reading};
 use jetkvm_client::session::{
-    CloseReason, ConnectError, Session, SessionEvent, SessionOptions, VideoCodecs,
+    Cipher, CloseReason, ConnectError, Session, SessionEvent, SessionOptions, VideoCodecs,
 };
 use jetkvm_client::system_state::{self, Broker, Feed};
 use jetkvm_video::VideoContext;
@@ -69,12 +69,14 @@ enum Next {
 
 /// Runs the connection on the current tokio runtime until the event loop goes away.
 ///
+/// Every session asks the device to encrypt its media with `cipher` first.
 /// The login lives only here, in memory, and is used again for every reconnect until the
 /// device refuses it.
 /// With `hud`, every session collects the statistics the HUD shows and follows the
 /// device's state on that broker.
 pub async fn run(
     address: String,
+    cipher: Cipher,
     video_context: VideoContext,
     proxy: EventLoopProxy<UserEvent>,
     hud: Option<Broker>,
@@ -90,6 +92,7 @@ pub async fn run(
         }
         let attempted = attempt(
             &address,
+            cipher,
             login.clone(),
             &video_context,
             &proxy,
@@ -233,6 +236,7 @@ enum Attempt {
 
 async fn attempt(
     address: &str,
+    cipher: Cipher,
     login: Option<Login>,
     video_context: &VideoContext,
     proxy: &EventLoopProxy<UserEvent>,
@@ -246,6 +250,7 @@ async fn attempt(
             h265: true,
             h264: true,
         },
+        cipher,
         login,
         statistics,
     };
