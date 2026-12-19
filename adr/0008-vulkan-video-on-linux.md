@@ -87,7 +87,7 @@ crate makes of the frames: decoding, referencing, and being copied from.
 - GPUs without Vulkan video, or without queues for FFmpeg beside `wgpu`'s, decode with NVDEC or
   VAAPI.
 - Releases carry the `vulkan` backend too: their static FFmpeg is built with Vulkan video
-  ([ADR 6](0006-releases-link-a-minimal-static-ffmpeg.md)).
+  ([ADR 6](0006-releases-link-everything-they-can-statically.md)).
 - The backend builds against FFmpeg 7.1 to 9.1.
   It leaves the per-purpose queue fields that FFmpeg 9 removed at zero, which FFmpeg 7 and 8 read
   as naming no queue, and FFmpeg 9 deprecates `lock_queue` for
