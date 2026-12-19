@@ -19,14 +19,13 @@ use std::time::Duration;
 use clap::Parser as _;
 use color_eyre::eyre;
 use jetkvm_client::session::{Session, SessionEvent};
-use jetkvm_client::system_state::{Broker, Feed};
+use jetkvm_client::system_state::{Broker, Feed, Login};
 use tokio::sync::watch;
 use winit::event_loop::EventLoop;
 
 use crate::app::App;
 use crate::connection::Status;
 use crate::guest::TransferUpdate;
-use crate::hud::HudConfig;
 use crate::machine::MenuPick;
 use crate::machine::command::MachineOptions;
 use crate::pipeline::DecoderOutput;
@@ -48,7 +47,7 @@ struct Options {
     hud: bool,
     /// With `--hud`, reads the device's state from this MQTT broker, as `host[:port]`,
     /// instead of the one in the device's settings; only a broker named here gets the
-    /// password in `JETKVM_MQTT_PASSWORD`.
+    /// login in `JETKVM_MQTT_USERNAME` and `JETKVM_MQTT_PASSWORD`, in cleartext.
     #[arg(long, env = "JETKVM_MQTT_BROKER")]
     mqtt_broker: Option<String>,
 }
@@ -123,35 +122,53 @@ fn main() -> eyre::Result<()> {
     result
 }
 
+/// How `--hud` was set up as the app started.
+pub struct HudConfig {
+    /// Where to read the device's state.
+    pub broker: Broker,
+    /// Whether a login is set without a broker named to send it to.
+    pub login_ignored: bool,
+}
+
 /// Sets the HUD up to read the device's state from `broker`, or the device's own.
 ///
-/// The password comes only from the environment, never the command line, where other users
+/// The login comes only from the environment, never the command line, where other users
 /// can read it, and goes only to a broker the user named.
 fn hud_config(broker: Option<String>) -> eyre::Result<HudConfig> {
-    let password = match std::env::var("JETKVM_MQTT_PASSWORD") {
-        Ok(password) => Some(password),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(std::env::VarError::NotUnicode(_)) => {
-            eyre::bail!("JETKVM_MQTT_PASSWORD is not valid UTF-8")
-        }
+    let login = match (
+        environment("JETKVM_MQTT_USERNAME")?,
+        environment("JETKVM_MQTT_PASSWORD")?,
+    ) {
+        (Some(username), password) => Some(Login { username, password }),
+        (None, Some(_)) => eyre::bail!("JETKVM_MQTT_PASSWORD needs JETKVM_MQTT_USERNAME"),
+        (None, None) => None,
     };
     if let Some(address) = broker {
         return Ok(HudConfig {
-            broker: Broker::named(&address, password).map_err(|reason| eyre::eyre!(reason))?,
-            password_ignored: false,
+            broker: Broker::named(&address, login).map_err(|reason| eyre::eyre!(reason))?,
+            login_ignored: false,
         });
     }
-    let password_ignored = password.is_some();
-    if password_ignored {
+    let login_ignored = login.is_some();
+    if login_ignored {
         tracing::warn!(
-            "JETKVM_MQTT_PASSWORD goes only to a broker named with JETKVM_MQTT_BROKER; \
-             connecting to the device's broker without it"
+            "the MQTT login goes only to a broker named with JETKVM_MQTT_BROKER; connecting \
+             to the device's broker without it"
         );
     }
     Ok(HudConfig {
         broker: Broker::Device,
-        password_ignored,
+        login_ignored,
     })
+}
+
+/// Returns the environment variable `name`, if set.
+fn environment(name: &str) -> eyre::Result<Option<String>> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => eyre::bail!("{name} is not valid UTF-8"),
+    }
 }
 
 /// Shows the device's screen in a window until it is closed, with the HUD when `hud` is

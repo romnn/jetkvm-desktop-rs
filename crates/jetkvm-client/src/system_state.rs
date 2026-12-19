@@ -5,7 +5,7 @@
 //! [`PUBLISH_PERIOD`] to `<topic>/system/state` on the broker in its settings.
 //! [`follow`] reads those settings once over the session, subscribes on that broker or one
 //! the user names, and keeps the newest live reading in a [`watch`] cell.
-//! Only plain MQTT is supported.
+//! Only plain MQTT is supported, so a login travels in cleartext.
 
 use std::hash::{BuildHasher as _, Hasher as _};
 use std::time::{Duration, Instant};
@@ -28,6 +28,13 @@ const DEFAULT_PORT: u16 = 1883;
 
 /// How long connecting to the broker, the MQTT handshake included, may take.
 const CONNECT_TIMEOUT_SECONDS: u64 = 5;
+
+/// How long the broker may take to answer the subscription.
+const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a subscription has to hold before its loss counts as new trouble rather than
+/// more of the same.
+const STABLE_SUBSCRIPTION: Duration = Duration::from_secs(30);
 
 /// The largest packet taken or sent; the device's report is a few hundred bytes.
 const MAX_PACKET_BYTES: usize = 4096;
@@ -66,10 +73,10 @@ pub enum Feed {
     MqttOff,
     /// The device's broker takes only TLS, which is not supported yet.
     TlsUnsupported,
-    /// The broker could not be reached; following tries again after a while.
-    Retrying(String),
-    /// Following stopped for this session, for the reason given.
-    Stopped(String),
+    /// Following failed for now and tries again after a while.
+    Retrying(Problem),
+    /// Following stopped for this session.
+    Stopped(Problem),
     /// The newest live report.
     Reading {
         /// What it says.
@@ -80,43 +87,92 @@ pub enum Feed {
     },
 }
 
+/// Why following the device's reports failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum Problem {
+    /// The device did not say how it publishes: its MQTT settings or its ID.
+    #[error("the device's MQTT settings could not be read")]
+    Settings,
+    /// The device's topic has a wildcard or a space, so it publishes nothing.
+    #[error("the device's MQTT topic is not valid")]
+    Topic,
+    /// The broker could not be reached, or the connection to it broke.
+    #[error("the broker is unreachable")]
+    Unreachable,
+    /// The broker did not answer in time.
+    #[error("the broker did not answer in time")]
+    Timeout,
+    /// The broker turned the connection away for now.
+    #[error("the broker is unavailable")]
+    Unavailable,
+    /// The broker refused the login, or the lack of one.
+    #[error("the broker refused the login")]
+    Login,
+    /// The broker denied the subscription to the device's topic.
+    #[error("the broker denied the subscription")]
+    Subscription,
+    /// The broker sent what MQTT does not allow.
+    #[error("the broker broke the MQTT protocol")]
+    Protocol,
+}
+
 /// Which broker to subscribe on.
 ///
 /// It has no debug output, which would show the password.
 #[derive(Clone)]
 pub enum Broker {
-    /// The one in the device's settings, without a password.
+    /// The one in the device's settings, without a login.
     Device,
-    /// One the user named, with the username in the device's settings and `password`.
+    /// One the user named, with the user's login, if any.
     Named {
         /// Its host name or IP address.
         host: String,
         /// Its port.
         port: u16,
-        /// The password, which goes only to this broker.
-        password: Option<String>,
+        /// The login, which goes only to this broker.
+        login: Option<Login>,
     },
 }
 
+/// A login to a broker the user named.
+#[derive(Clone)]
+pub struct Login {
+    /// The username.
+    pub username: String,
+    /// The password, if the broker needs one.
+    pub password: Option<String>,
+}
+
 /// The device's MQTT settings, as far as following its reports needs them.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+///
+/// `enabled` is required, so that an answer without it is not taken for MQTT off.
+#[derive(Debug, Deserialize)]
 struct Settings {
     enabled: bool,
+    #[serde(default)]
     broker: String,
+    #[serde(default)]
     port: u16,
-    username: String,
+    #[serde(default)]
     base_topic: String,
+    #[serde(default)]
     use_tls: bool,
 }
 
+/// How one connection to the broker ended, short of stopping.
+struct Lost {
+    problem: Problem,
+    /// Whether it delivered a live report or held its subscription long enough that its
+    /// loss starts the delays over.
+    held: bool,
+}
+
 impl SystemState {
-    /// Returns the temperature, unless the report carries none: a zero temperature with no
-    /// memory figures is a device that could read neither.
+    /// Returns the temperature, unless the device read none: it reports 0 °C then, which
+    /// its chip never is while running.
     #[must_use]
     pub fn temperature(&self) -> Option<f64> {
-        let unread = self.temperature == 0.0 && self.memory().is_none();
-        (!unread).then_some(self.temperature)
+        (self.temperature != 0.0).then_some(self.temperature)
     }
 
     /// Returns the 1-minute load average.
@@ -139,12 +195,12 @@ impl SystemState {
 }
 
 impl Broker {
-    /// Returns the broker the user names as `host[:port]`.
+    /// Returns the broker the user names as `host[:port]`, to log in to with `login`.
     ///
     /// # Errors
     ///
     /// Returns a message when the port is not a number from 1 to 65535.
-    pub fn named(address: &str, password: Option<String>) -> Result<Self, String> {
+    pub fn named(address: &str, login: Option<Login>) -> Result<Self, String> {
         let (host, port) = match address.rsplit_once(':') {
             Some((host, port)) => (
                 host,
@@ -158,7 +214,7 @@ impl Broker {
         Ok(Self::Named {
             host: host.to_owned(),
             port,
-            password,
+            login,
         })
     }
 }
@@ -167,48 +223,78 @@ impl Broker {
 /// newest in `feed`.
 ///
 /// It reads the device's MQTT settings and ID once, then subscribes on `broker` to the
-/// topic the device publishes on.
+/// topic the device publishes on, with a new connection for every attempt.
 /// Reports the broker retained from before are skipped, since nothing says how old they
 /// are.
-/// It reconnects after a lost connection with capped, jittered delays, and stops when the
-/// broker refuses the connection or the subscription.
-/// Dropping the future closes the connection, also while it waits to reconnect.
+/// It tries again after a lost connection, a timeout or a broker that is unavailable for
+/// now, with capped, jittered delays, and stops when the broker refuses the login or the
+/// subscription.
+/// Dropping the future closes the connection, also while it waits to try again.
 pub async fn follow(session: &Session, broker: Broker, feed: &watch::Sender<Feed>) {
-    let stopped = match run(session, broker, feed).await {
-        Ok(never) => match never {},
-        Err(stop) => stop,
-    };
-    feed.send_replace(stopped);
+    feed.send_replace(run(session, &broker, feed).await);
 }
 
 /// Follows the device's reports until it has to stop, and returns the state to show then.
-async fn run(
-    session: &Session,
-    broker: Broker,
-    feed: &watch::Sender<Feed>,
-) -> Result<std::convert::Infallible, Feed> {
-    let settings: Settings = call(session, "getMqttSettings")
-        .await
-        .map_err(|err| Feed::Stopped(format!("reading the MQTT settings failed: {err}")))?;
+async fn run(session: &Session, broker: &Broker, feed: &watch::Sender<Feed>) -> Feed {
+    let Ok(settings) = call::<Settings>(session, "getMqttSettings").await else {
+        return Feed::Stopped(Problem::Settings);
+    };
     if !settings.enabled {
-        return Err(Feed::MqttOff);
+        return Feed::MqttOff;
     }
     if settings.use_tls {
-        return Err(Feed::TlsUnsupported);
+        return Feed::TlsUnsupported;
     }
-    let device_id: String = call(session, "getDeviceID")
-        .await
-        .map_err(|err| Feed::Stopped(format!("reading the device's ID failed: {err}")))?;
-    let topic = system_state_topic(&settings.base_topic, &device_id).map_err(Feed::Stopped)?;
-    let (client, mut events) = connection(&settings, broker);
+    let Ok(device_id) = call::<String>(session, "getDeviceID").await else {
+        return Feed::Stopped(Problem::Settings);
+    };
+    let Some(topic) = system_state_topic(&settings.base_topic, &device_id) else {
+        return Feed::Stopped(Problem::Topic);
+    };
+    let client_id = format!("jetkvm-desktop-{:016x}", random());
     let mut retry = FIRST_RETRY;
     loop {
-        match events.poll().await {
+        let (client, events) = connection(&settings, broker, &client_id);
+        let Lost { problem, held } = match attempt(&client, events, &topic, feed).await {
+            Ok(lost) => lost,
+            Err(problem) => return Feed::Stopped(problem),
+        };
+        tracing::debug!(%problem, "lost the MQTT broker");
+        if held {
+            retry = FIRST_RETRY;
+        }
+        feed.send_replace(Feed::Retrying(problem));
+        tokio::time::sleep(jittered(retry)).await;
+        retry = (retry * 2).min(LAST_RETRY);
+    }
+}
+
+/// Connects once and follows the device's reports until the connection is lost, which it
+/// returns, or a problem that stops following, which it returns as the error.
+async fn attempt(
+    client: &AsyncClient,
+    mut events: EventLoop,
+    topic: &str,
+    feed: &watch::Sender<Feed>,
+) -> Result<Lost, Problem> {
+    // By when the broker has to grant the subscription it was sent, and when it did.
+    let mut subscribe_by: Option<Instant> = None;
+    let mut subscribed: Option<Instant> = None;
+    let mut reported = false;
+    loop {
+        let polled = match subscribe_by {
+            Some(deadline) => tokio::time::timeout_at(deadline.into(), events.poll())
+                .await
+                .unwrap_or(Err(ConnectionError::NetworkTimeout)),
+            None => events.poll().await,
+        };
+        match polled {
             Ok(Event::Incoming(Packet::ConnAck(_))) => {
-                // The session is clean, so every connection subscribes anew.
-                client
-                    .try_subscribe(topic.as_str(), QoS::AtMostOnce)
-                    .map_err(|err| Feed::Stopped(format!("subscribing failed: {err}")))?;
+                // The session is clean, so the subscription is made on every connection.
+                if client.try_subscribe(topic, QoS::AtMostOnce).is_err() {
+                    return Err(Problem::Protocol);
+                }
+                subscribe_by = Some(Instant::now() + SUBSCRIBE_TIMEOUT);
                 feed.send_if_modified(|feed| {
                     let retrying = matches!(feed, Feed::Retrying(_));
                     if retrying {
@@ -217,47 +303,58 @@ async fn run(
                     retrying
                 });
             }
-            Ok(Event::Incoming(Packet::SubAck(subscribed))) => {
-                if subscribed
-                    .return_codes
-                    .contains(&SubscribeReasonCode::Failure)
-                {
-                    return Err(Feed::Stopped("the broker denied the subscription".into()));
+            Ok(Event::Incoming(Packet::SubAck(granted))) => {
+                if granted.return_codes.contains(&SubscribeReasonCode::Failure) {
+                    return Err(Problem::Subscription);
                 }
-                // A granted subscription ends the broker's trouble, so the next failure
-                // starts the delays over.
-                retry = FIRST_RETRY;
+                subscribe_by = None;
+                subscribed = Some(Instant::now());
             }
-            Ok(Event::Incoming(Packet::Publish(publish))) if !publish.retain => {
-                match serde_json::from_slice::<SystemState>(&publish.payload) {
-                    Ok(state) => {
-                        feed.send_replace(Feed::Reading {
-                            state,
-                            received: Instant::now(),
-                        });
-                    }
-                    Err(err) => tracing::warn!(%err, "unexpected system state from the device"),
+            Ok(Event::Incoming(Packet::Publish(publish)))
+                if !publish.retain && publish.topic == topic =>
+            {
+                // A report that does not parse is dropped; the next one comes soon.
+                if let Ok(state) = serde_json::from_slice::<SystemState>(&publish.payload) {
+                    reported = true;
+                    feed.send_replace(Feed::Reading {
+                        state,
+                        received: Instant::now(),
+                    });
                 }
             }
             Ok(_) => {}
-            Err(ConnectionError::ConnectionRefused(code)) => {
-                return Err(Feed::Stopped(refusal(code)));
-            }
             Err(err) => {
-                tracing::debug!(%err, "the MQTT broker is unavailable");
-                feed.send_replace(Feed::Retrying(err.to_string()));
-                tokio::time::sleep(jittered(retry)).await;
-                retry = (retry * 2).min(LAST_RETRY);
+                let problem = classify(&err)?;
+                let held =
+                    reported || subscribed.is_some_and(|at| at.elapsed() >= STABLE_SUBSCRIPTION);
+                return Ok(Lost { problem, held });
             }
         }
     }
 }
 
-/// Sets the connection to the broker up, without connecting yet.
+/// Sorts a connection error into a problem that is tried again, or returns the one that
+/// stops following as the error.
+fn classify(err: &ConnectionError) -> Result<Problem, Problem> {
+    match err {
+        ConnectionError::ConnectionRefused(
+            ConnectReturnCode::BadUserNamePassword | ConnectReturnCode::NotAuthorized,
+        ) => Err(Problem::Login),
+        ConnectionError::ConnectionRefused(ConnectReturnCode::ServiceUnavailable) => {
+            Ok(Problem::Unavailable)
+        }
+        ConnectionError::NetworkTimeout | ConnectionError::FlushTimeout => Ok(Problem::Timeout),
+        ConnectionError::Io(_) => Ok(Problem::Unreachable),
+        _ => Ok(Problem::Protocol),
+    }
+}
+
+/// Sets a new connection to the broker up, without connecting yet.
 ///
+/// Each attempt gets a new one, since an event loop keeps what it had buffered across
+/// reconnects.
 /// The options are never logged: their debug output includes the password.
-fn connection(settings: &Settings, broker: Broker) -> (AsyncClient, EventLoop) {
-    let client_id = format!("jetkvm-desktop-{:016x}", random());
+fn connection(settings: &Settings, broker: &Broker, client_id: &str) -> (AsyncClient, EventLoop) {
     let mut options = match broker {
         Broker::Device => {
             let port = if settings.port == 0 {
@@ -267,14 +364,10 @@ fn connection(settings: &Settings, broker: Broker) -> (AsyncClient, EventLoop) {
             };
             MqttOptions::new(client_id, settings.broker.as_str(), port)
         }
-        Broker::Named {
-            host,
-            port,
-            password,
-        } => {
-            let mut options = MqttOptions::new(client_id, host, port);
-            if let Some(password) = password {
-                options.set_credentials(settings.username.as_str(), password);
+        Broker::Named { host, port, login } => {
+            let mut options = MqttOptions::new(client_id, host.as_str(), *port);
+            if let Some(Login { username, password }) = login {
+                options.set_credentials(username.as_str(), password.as_deref().unwrap_or(""));
             }
             options
         }
@@ -293,32 +386,22 @@ fn connection(settings: &Settings, broker: Broker) -> (AsyncClient, EventLoop) {
 /// its settings: the base topic, `jetkvm` when empty, with the device's ID appended unless
 /// the base topic already contains it.
 ///
-/// # Errors
-///
-/// Returns why the device would not publish on it: a wildcard or a space in the topic.
-fn system_state_topic(base_topic: &str, device_id: &str) -> Result<String, String> {
+/// Returns `None` for a base topic the firmware refuses, with a wildcard or a space, on
+/// which it publishes nothing.
+fn system_state_topic(base_topic: &str, device_id: &str) -> Option<String> {
     let base = if base_topic.is_empty() {
         "jetkvm"
     } else {
         base_topic
     };
     if base.contains(['+', '#', ' ']) {
-        return Err(format!("the device's MQTT topic {base:?} is not valid"));
+        return None;
     }
-    Ok(if base.contains(device_id) {
+    Some(if base.contains(device_id) {
         format!("{base}/system/state")
     } else {
         format!("{base}/{device_id}/system/state")
     })
-}
-
-fn refusal(code: ConnectReturnCode) -> String {
-    match code {
-        ConnectReturnCode::BadUserNamePassword | ConnectReturnCode::NotAuthorized => {
-            "the broker refused the login".into()
-        }
-        other => format!("the broker refused the connection: {other:?}"),
-    }
 }
 
 /// Returns `delay` shortened by a random part of up to half, so clients that lost the
@@ -383,6 +466,15 @@ mod tests {
         assert_that!(unread.memory(), none());
         assert_that!(unread.temperature(), none());
 
+        // The firmware's 0 °C means it read no temperature, whatever else it read.
+        let no_temperature = SystemState {
+            memory_used: 1,
+            memory_total: 2,
+            ..unread
+        };
+        assert_that!(no_temperature.temperature(), none());
+        assert_that!(no_temperature.memory(), some(anything()));
+
         // More memory used than installed cannot be right either.
         let inconsistent = SystemState {
             memory_used: 2,
@@ -400,19 +492,19 @@ mod tests {
     fn derives_the_topic_as_the_firmware_does() {
         assert_that!(
             system_state_topic("", "abc123"),
-            ok(eq("jetkvm/abc123/system/state"))
+            some(eq("jetkvm/abc123/system/state"))
         );
         assert_that!(
             system_state_topic("home/kvm", "abc123"),
-            ok(eq("home/kvm/abc123/system/state"))
+            some(eq("home/kvm/abc123/system/state"))
         );
         assert_that!(
             system_state_topic("home/abc123", "abc123"),
-            ok(eq("home/abc123/system/state"))
+            some(eq("home/abc123/system/state"))
         );
-        assert_that!(system_state_topic("home/+", "abc123"), err(anything()));
-        assert_that!(system_state_topic("home/#", "abc123"), err(anything()));
-        assert_that!(system_state_topic("home kvm", "abc123"), err(anything()));
+        assert_that!(system_state_topic("home/+", "abc123"), none());
+        assert_that!(system_state_topic("home/#", "abc123"), none());
+        assert_that!(system_state_topic("home kvm", "abc123"), none());
     }
 
     /// A named broker takes `host[:port]`, with the default MQTT port when none is given.
@@ -440,5 +532,39 @@ mod tests {
         assert_that!(settings.enabled, eq(false));
         assert_that!(settings.port, eq(1883));
         Ok(())
+    }
+
+    /// Settings without `enabled` are an answer not understood, never MQTT off.
+    #[test]
+    fn settings_without_enabled_are_not_understood() {
+        let settings = serde_json::from_value::<Settings>(json!({"broker": "", "port": 1883}));
+        assert_that!(settings, err(anything()));
+    }
+
+    /// A temporary refusal and a lost connection are tried again; a refused login stops.
+    #[test]
+    fn sorts_broker_failures() {
+        assert_that!(
+            classify(&ConnectionError::ConnectionRefused(
+                ConnectReturnCode::ServiceUnavailable
+            )),
+            ok(eq(Problem::Unavailable))
+        );
+        assert_that!(
+            classify(&ConnectionError::ConnectionRefused(
+                ConnectReturnCode::NotAuthorized
+            )),
+            err(eq(Problem::Login))
+        );
+        assert_that!(
+            classify(&ConnectionError::NetworkTimeout),
+            ok(eq(Problem::Timeout))
+        );
+        assert_that!(
+            classify(&ConnectionError::Io(
+                std::io::ErrorKind::ConnectionRefused.into()
+            )),
+            ok(eq(Problem::Unreachable))
+        );
     }
 }

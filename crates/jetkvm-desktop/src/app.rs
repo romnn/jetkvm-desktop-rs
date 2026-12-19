@@ -13,6 +13,7 @@ use jetkvm_client::hid::{AbsoluteCoordinate, ClientMessage, Modifiers, MouseButt
 use jetkvm_client::power::{Offer, Reading};
 use jetkvm_client::session::{Session, SessionEvent};
 use jetkvm_client::state::VideoState;
+use jetkvm_client::system_state::Broker;
 use jetkvm_video::{GraphicsDevice, VideoContext, VideoRenderer, Viewport};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
@@ -23,10 +24,11 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::PhysicalKey;
 use winit::window::{Window, WindowId};
 
+use crate::HudConfig;
 use crate::UserEvent;
 use crate::connection::{Answer, Status};
 use crate::guest::{ClipboardSync, Transfer};
-use crate::hud::{Hud, HudConfig, Local, Timing};
+use crate::hud::{Hud, Local, Timing};
 use crate::input::ScrollAccumulator;
 use crate::keymap;
 use crate::machine::Machine;
@@ -66,6 +68,9 @@ pub struct App {
     occluded: bool,
     /// The current session's HUD, with `--hud`.
     hud: Option<Hud>,
+    /// The broker the connection follows the device's state on, with `--hud`, until the
+    /// window opens and hands it to the connection.
+    hud_broker: Option<Broker>,
 }
 
 /// What exists only while the window does.
@@ -201,7 +206,8 @@ impl App {
             transfer_turns: Arc::new(tokio::sync::Semaphore::new(1)),
             terminal: None,
             occluded: false,
-            hud: hud.map(Hud::new),
+            hud: hud.as_ref().map(|config| Hud::new(config.login_ignored)),
+            hud_broker: hud.map(|config| config.broker),
         }
     }
 
@@ -1084,7 +1090,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.address.clone(),
                     video_context,
                     self.proxy.clone(),
-                    self.hud.as_ref().map(|hud| hud.broker().clone()),
+                    self.hud_broker.take(),
                 ));
             }
             Err(err) => {

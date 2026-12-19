@@ -16,7 +16,7 @@ use egui::text::LayoutJob;
 use egui::{Color32, FontId, Id, LayerId, Order, Pos2, Rect, Vec2};
 use jetkvm_client::session::{Statistics, VideoCodec, VideoStatistics};
 use jetkvm_client::state::VideoState;
-use jetkvm_client::system_state::{self, Broker, Feed, SystemState};
+use jetkvm_client::system_state::{self, Feed, SystemState};
 use tokio::sync::watch;
 
 use crate::pipeline::PictureReport;
@@ -62,17 +62,10 @@ pub struct Local<'a> {
     pub source: &'a VideoState,
 }
 
-/// How `--hud` was set up as the app started.
-pub struct HudConfig {
-    /// Where to read the device's state.
-    pub broker: Broker,
-    /// Whether `JETKVM_MQTT_PASSWORD` is set without a broker named to send it to.
-    pub password_ignored: bool,
-}
-
-/// The HUD: its setup, and what the current session shows, which ends with the session.
+/// The HUD: what the current session shows, which ends with the session.
 pub struct Hud {
-    config: HudConfig,
+    /// Whether a login for the broker is set without a broker named to send it to.
+    login_ignored: bool,
     /// The current session's device state.
     device: Option<watch::Receiver<Feed>>,
     /// The newest picture the renderer installed.
@@ -109,21 +102,16 @@ struct Rates {
 }
 
 impl Hud {
+    /// Returns the HUD, which notes that the login is not used when `login_ignored`.
     #[must_use]
-    pub fn new(config: HudConfig) -> Self {
+    pub fn new(login_ignored: bool) -> Self {
         Self {
-            config,
+            login_ignored,
             device: None,
             picture: None,
             baseline: None,
             text: None,
         }
-    }
-
-    /// Where the sessions read the device's state.
-    #[must_use]
-    pub fn broker(&self) -> &Broker {
-        &self.config.broker
     }
 
     /// Forgets what the session that ended showed, and shows the next session's `device`
@@ -157,8 +145,8 @@ impl Hud {
         let device = self.device.as_ref().map(|device| device.borrow().clone());
         let mut rows = render(&statistics, self.picture.as_ref(), &rates, local);
         rows.extend(device_rows(device.as_ref(), current.taken));
-        if self.config.password_ignored {
-            rows.push("mqtt       JETKVM_MQTT_PASSWORD needs JETKVM_MQTT_BROKER".to_owned());
+        if self.login_ignored {
+            rows.push("mqtt       the login needs JETKVM_MQTT_BROKER".to_owned());
         }
         // Cells are padded to their column, which the last one of a row does not need.
         let text = rows
@@ -464,10 +452,7 @@ mod tests {
     /// unknown until a receiver report measured them.
     #[test]
     fn the_first_sample_shows_only_what_was_measured() {
-        let mut hud = Hud::new(HudConfig {
-            broker: Broker::Device,
-            password_ignored: false,
-        });
+        let mut hud = Hud::new(false);
         let source = VideoState::default();
         let local = Local {
             shown: 0,

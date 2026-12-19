@@ -94,9 +94,10 @@ jetkvm-desktop 192.168.1.50
   It also shows the device's temperature, 1-minute load and memory when MQTT is on in the
   device's settings and this computer reaches the broker there, or the one named with
   `--mqtt-broker host[:port]` or `JETKVM_MQTT_BROKER`.
-  Only a broker named so gets a password, from `JETKVM_MQTT_PASSWORD`.
-  Only plain MQTT is supported, not TLS, and the values are those of the device's last live
-  report, up to 15 seconds old.
+  Only a broker named so gets a login, from `JETKVM_MQTT_USERNAME` and `JETKVM_MQTT_PASSWORD`,
+  and it travels in cleartext, since only plain MQTT is supported, not TLS.
+  The values are those of the device's last live report, up to 15 seconds old.
+  The device's MQTT settings are read once per connection, so after changing them, reconnect.
 - **Another browser or client** that connects to the device takes over, and this window stops.
   The panel's <kbd>Reconnect</kbd> button takes the device back.
 

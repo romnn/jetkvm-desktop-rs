@@ -21,5 +21,6 @@
   and PLIs sent.
 - **The device's temperature, load and memory in the HUD**, from the reports a device with MQTT
   on publishes every 15 seconds.
-  Plain MQTT only; a password from `JETKVM_MQTT_PASSWORD` goes only to a broker named with
-  `--mqtt-broker` or `JETKVM_MQTT_BROKER`, and only live reports count, not retained ones.
+  Plain MQTT only; a login from `JETKVM_MQTT_USERNAME` and `JETKVM_MQTT_PASSWORD` goes only to a
+  broker named with `--mqtt-broker` or `JETKVM_MQTT_BROKER`, in cleartext, and only live
+  reports count, not retained ones.
