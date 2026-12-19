@@ -19,4 +19,3 @@
 - **A heads-up display with `--hud`:** the frames received, decoded and shown per second, the
   latency from a frame's first packet, the bitrate, ICE round trip, jitter, loss, and the NACKs
   and PLIs sent.
-  The panel no longer shows the frame rate and latency.

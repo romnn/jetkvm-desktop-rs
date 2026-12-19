@@ -1,5 +1,8 @@
 //! The decoder on platforms without a hardware implementation yet.
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+
 use crate::frame::{AccessUnit, ColorSpace, DecodedFrame, FrameSize, Nv12};
 
 /// Decoding is not available on this platform.
@@ -13,7 +16,7 @@ pub use crate::decode::host_only::{VideoContext, request_device};
 pub(crate) struct Decoder;
 
 impl Decoder {
-    pub(crate) fn with_context(_context: &VideoContext) -> Self {
+    pub(crate) fn with_context(_context: &VideoContext, _pictures: Arc<AtomicU64>) -> Self {
         Self
     }
 
@@ -33,15 +36,6 @@ impl Decoder {
     )]
     pub(crate) fn needs_keyframe(&self) -> bool {
         false
-    }
-
-    #[expect(
-        clippy::unused_self,
-        reason = "the stand-in keeps the platform decoders' methods, so shared code calls any \
-                  platform the same way"
-    )]
-    pub(crate) fn pictures(&self) -> u64 {
-        0
     }
 
     #[expect(

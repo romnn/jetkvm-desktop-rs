@@ -1,20 +1,21 @@
 //! The heads-up display, which `--hud` turns on: how the stream is doing, painted in a
 //! corner of the video.
 //!
-//! The session reports its statistics about once a second.
-//! The HUD keeps only the newest report and takes it on the next redraw that happens
-//! anyway, so it never asks for a redraw itself, and lays its text out once per report.
+//! The session publishes its newest statistics about once a second.
+//! On a redraw that happens anyway, the window takes them when they are new, and only then
+//! reads its own counters and formats the HUD's text, so the HUD never asks for a redraw
+//! and costs nothing per frame but painting.
 //! It is painted below every panel and takes part in no hit testing, so input goes to the
 //! target as without it.
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use egui::{Color32, FontId, Galley, Id, LayerId, Order, Painter, Pos2, Rect, Vec2};
-use jetkvm_client::session::{Statistics, VideoCodec};
+use egui::text::LayoutJob;
+use egui::{Color32, FontId, Id, LayerId, Order, Pos2, Rect, Vec2};
+use jetkvm_client::session::{Statistics, VideoCodec, VideoStatistics};
 use jetkvm_client::state::VideoState;
 
-use crate::pipeline::DecoderReport;
+use crate::pipeline::PictureReport;
 
 /// The text's size in points.
 const FONT_SIZE: f32 = 10.0;
@@ -42,12 +43,14 @@ pub struct Timing {
     pub submitted: Duration,
 }
 
-/// What the window counted, as the HUD takes a report.
+/// What the window counted for the current session, as the HUD takes a sample.
 pub struct Local<'a> {
-    /// Frames the renderer uploaded and presented since the app started.
+    /// Frames the renderer installed and presented.
     pub shown: u64,
-    /// Pictures a newer one replaced before the renderer took them, since the app started.
+    /// Pictures a newer one replaced before the renderer took them.
     pub replaced: u64,
+    /// Pictures the hardware decoded.
+    pub decoded: u64,
     /// The newest frame's timing, unless its picture could not be matched to its access
     /// unit.
     pub timing: Option<Timing>,
@@ -58,36 +61,26 @@ pub struct Local<'a> {
 /// The HUD of one session; a new session starts a new one.
 #[derive(Default)]
 pub struct Hud {
-    /// The session's newest report, not shown yet.
-    pending: Option<Statistics>,
-    /// What the decoder reported with the newest picture the renderer took.
-    decoder: Option<HandOut>,
-    /// The counts as of the report shown last, from which the next computes its rates.
+    /// The newest picture the renderer installed.
+    picture: Option<PictureReport>,
+    /// The counts as of the last sample, from which the next computes its rates.
     baseline: Option<Baseline>,
-    /// The text of the report shown last.
-    text: Option<Text>,
+    /// The text of the last sample, which egui lays out and caches.
+    text: Option<LayoutJob>,
 }
 
-/// What the decoder reported as it handed a picture out at `at`.
-#[derive(Debug, Clone, Copy)]
-struct HandOut {
-    report: DecoderReport,
-    at: Instant,
-}
-
-/// The counts as of one report.
+/// The counts as of one sample.
 #[derive(Debug, Clone, Copy)]
 struct Baseline {
     statistics: Statistics,
-    /// When the renderer took the report, the clock of the counts it keeps itself.
+    /// When the window took the sample, the clock of the counts it keeps itself.
     taken: Instant,
     shown: u64,
     replaced: u64,
-    /// The decoder's newest hand-out, whose time is the clock of its count.
-    decoded: Option<HandOut>,
+    decoded: u64,
 }
 
-/// Events per second between two reports, each over the time between the moments its
+/// Events per second between two samples, each over the time between the moments its
 /// counts were taken.
 #[derive(Debug, Default)]
 struct Rates {
@@ -101,112 +94,73 @@ struct Rates {
     plis_sent: Option<f64>,
 }
 
-/// The HUD's text and its layout, which is valid at one scale.
-struct Text {
-    text: String,
-    galley: Arc<Galley>,
-}
-
 impl Hud {
-    /// Keeps the session's newest report for the next redraw.
-    pub fn on_statistics(&mut self, statistics: Statistics) {
-        self.pending = Some(statistics);
+    /// Keeps what the picture the renderer just installed is.
+    pub fn on_picture(&mut self, report: PictureReport) {
+        self.picture = Some(report);
     }
 
-    /// Keeps what the decoder reported with the picture the renderer just took, which it
-    /// handed out at `handed_out`.
-    pub fn on_picture(&mut self, report: DecoderReport, handed_out: Instant) {
-        self.decoder = Some(HandOut {
-            report,
-            at: handed_out,
-        });
-    }
-
-    /// Paints the HUD in the bottom-right corner of `video`, after taking the pending
-    /// report, if any, with what the window counted as of now.
-    pub fn paint(&mut self, context: &egui::Context, video: Rect, local: &Local<'_>) {
-        let painter = context.layer_painter(LayerId::new(Order::Background, Id::unique("hud")));
-        if let Some(statistics) = self.pending.take() {
-            let text = self.take(statistics, local);
-            self.text = Some(Text {
-                galley: layout(&painter, text.clone()),
-                text,
-            });
-        }
-        let Some(text) = &mut self.text else {
-            return;
-        };
-        // A change of scale invalidates the glyphs the layout refers to.
-        #[expect(
-            clippy::float_cmp,
-            reason = "both scales come from the same window setting, so equal means unchanged"
-        )]
-        let rescaled = text.galley.pixels_per_point != painter.pixels_per_point();
-        if rescaled {
-            text.galley = layout(&painter, text.text.clone());
-        }
-        let size = text.galley.size() + Vec2::splat(2.0 * PADDING);
-        let corner = video.right_bottom() - Vec2::splat(MARGIN);
-        let background = Rect::from_min_max(corner - size, corner);
-        painter.rect_filled(background, CORNER_RADIUS, BACKGROUND);
-        painter.galley(
-            background.min + Vec2::splat(PADDING),
-            Arc::clone(&text.galley),
-            TEXT_COLOR,
-        );
-    }
-
-    /// Makes the report and the window's counts the new baseline, and returns the text
-    /// that shows them with the rates since the previous one.
-    fn take(&mut self, statistics: Statistics, local: &Local<'_>) -> String {
+    /// Makes the session's new `statistics` and the window's counts the new baseline, and
+    /// formats them with the rates since the previous sample.
+    pub fn sample(&mut self, statistics: Statistics, local: &Local<'_>) {
         let current = Baseline {
             statistics,
             taken: Instant::now(),
             shown: local.shown,
             replaced: local.replaced,
-            decoded: self.decoder,
+            decoded: local.decoded,
         };
         let rates = self.baseline.map_or_else(Rates::default, |previous| {
             Rates::between(&previous, &current)
         });
         self.baseline = Some(current);
-        let report = self.decoder.map(|hand_out| hand_out.report);
-        let text = render(&statistics, report.as_ref(), &rates, local);
+        let text = render(&statistics, self.picture.as_ref(), &rates, local);
         tracing::debug!("\n{text}");
-        text
+        self.text = Some(LayoutJob::simple(
+            text,
+            FontId::monospace(FONT_SIZE),
+            TEXT_COLOR,
+            f32::INFINITY,
+        ));
+    }
+
+    /// Paints the last sample's text in the bottom-right corner of `video`.
+    pub fn paint(&self, context: &egui::Context, video: Rect) {
+        let Some(text) = &self.text else {
+            return;
+        };
+        let painter = context.layer_painter(LayerId::new(Order::Background, Id::unique("hud")));
+        let galley = painter.layout_job(text.clone());
+        let size = galley.size() + Vec2::splat(2.0 * PADDING);
+        let corner = video.right_bottom() - Vec2::splat(MARGIN);
+        let background = Rect::from_min_max(corner - size, corner);
+        painter.rect_filled(background, CORNER_RADIUS, BACKGROUND);
+        painter.galley(background.min + Vec2::splat(PADDING), galley, TEXT_COLOR);
     }
 }
 
 impl Rates {
     fn between(previous: &Baseline, current: &Baseline) -> Self {
-        let network = current
-            .statistics
-            .at
-            .saturating_duration_since(previous.statistics.at);
         let local = current.taken.saturating_duration_since(previous.taken);
-        let (before, now) = (&previous.statistics, &current.statistics);
-        let decoded = previous
-            .decoded
-            .zip(current.decoded)
-            .and_then(|(previous, current)| {
+        let video = previous.statistics.video.zip(current.statistics.video);
+        // The session's counts change by str0m's clock, between its two reports.
+        let video_rate = |count: fn(&VideoStatistics) -> u64| {
+            video.and_then(|(before, now)| {
                 per_second(
-                    current
-                        .report
-                        .pictures
-                        .saturating_sub(previous.report.pictures),
-                    current.at.saturating_duration_since(previous.at),
+                    count(&now).saturating_sub(count(&before)),
+                    now.at.saturating_duration_since(before.at),
                 )
-            });
+            })
+        };
         Self {
-            received: per_second(now.received.saturating_sub(before.received), network),
-            decoded,
+            received: video_rate(|video| video.received),
+            decoded: per_second(current.decoded.saturating_sub(previous.decoded), local),
             shown: per_second(current.shown.saturating_sub(previous.shown), local),
-            dropped: per_second(now.dropped.saturating_sub(before.dropped), network),
+            dropped: video_rate(|video| video.dropped),
             replaced: per_second(current.replaced.saturating_sub(previous.replaced), local),
-            bits: per_second(now.bytes.saturating_sub(before.bytes), network)
-                .map(|bytes| bytes * 8.0),
-            nacks_sent: per_second(now.nacks_sent.saturating_sub(before.nacks_sent), network),
-            plis_sent: per_second(now.plis_sent.saturating_sub(before.plis_sent), network),
+            bits: video_rate(|video| video.bytes).map(|bytes| bytes * 8.0),
+            nacks_sent: video_rate(|video| video.nacks_sent),
+            plis_sent: video_rate(|video| video.plis_sent),
         }
     }
 }
@@ -215,32 +169,30 @@ impl Rates {
 fn per_second(count: u64, elapsed: Duration) -> Option<f64> {
     #[expect(
         clippy::cast_precision_loss,
-        reason = "counts between two reports are far below f64's exact integer range"
+        reason = "counts between two samples are far below f64's exact integer range"
     )]
     let count = count as f64;
     (!elapsed.is_zero()).then(|| count / elapsed.as_secs_f64())
-}
-
-fn layout(painter: &Painter, text: String) -> Arc<Galley> {
-    painter.layout_no_wrap(text, FontId::monospace(FONT_SIZE), TEXT_COLOR)
 }
 
 /// Writes the HUD's rows: a short label, then values right-aligned in columns, each with
 /// its unit; what is not known shows as `–`.
 fn render(
     statistics: &Statistics,
-    report: Option<&DecoderReport>,
+    picture: Option<&PictureReport>,
     rates: &Rates,
     local: &Local<'_>,
 ) -> String {
-    let stream_size = report.map_or_else(dash, |report| {
-        format!("{}×{}", report.size.width, report.size.height)
+    let stream_size = picture.map_or_else(dash, |picture| {
+        format!("{}×{}", picture.size.width, picture.size.height)
     });
-    let codec = statistics.codec.map_or("–", |codec| match codec {
-        VideoCodec::H264 => "H.264",
-        VideoCodec::H265 => "H.265",
-    });
-    let backend = report.and_then(|report| report.backend).unwrap_or("–");
+    let codec = picture
+        .and_then(|picture| picture.codec)
+        .map_or("–", |codec| match codec {
+            VideoCodec::H264 => "H.264",
+            VideoCodec::H265 => "H.265",
+        });
+    let backend = picture.and_then(|picture| picture.backend).unwrap_or("–");
     let source = local.source;
     let source_size = if source.ready {
         format!("{}×{}", source.width, source.height)
@@ -257,6 +209,7 @@ fn render(
     } else {
         source.source.as_str()
     };
+    let receiver_report = statistics.video.and_then(|video| video.receiver_report);
     let received = cell(rates.received, "fps");
     let bitrate = cell(rates.bits.map(|bits| bits / 1e6), "Mbit/s");
     let decoded = cell(rates.decoded, "fps");
@@ -272,8 +225,14 @@ fn render(
         "ms submit",
     );
     let round_trip = cell(statistics.ice_round_trip.map(milliseconds), "ms ICE RTT");
-    let jitter = cell(Some(milliseconds(statistics.jitter)), "ms jitter");
-    let loss = cell(statistics.loss.map(|loss| f64::from(loss) * 100.0), "%");
+    let jitter = cell(
+        receiver_report.map(|report| milliseconds(report.jitter)),
+        "ms jitter",
+    );
+    let loss = cell(
+        receiver_report.map(|report| f64::from(report.loss) * 100.0),
+        "%",
+    );
     let nacks_sent = cell(rates.nacks_sent, "NACK/s");
     let plis_sent = cell(rates.plis_sent, "PLI/s");
     let rows = [
@@ -328,57 +287,57 @@ mod tests {
     use super::*;
     use googletest::prelude::*;
 
-    fn statistics(at: Instant, received: u64, bytes: u64) -> Statistics {
-        Statistics {
+    fn video(at: Instant, received: u64, bytes: u64) -> VideoStatistics {
+        VideoStatistics {
             at,
-            codec: Some(VideoCodec::H265),
             bytes,
             received,
             dropped: 0,
             nacks_sent: 0,
             plis_sent: 0,
-            jitter: Duration::ZERO,
-            loss: None,
-            ice_round_trip: None,
+            receiver_report: None,
         }
     }
 
-    fn hand_out(at: Instant, pictures: u64) -> HandOut {
-        HandOut {
-            report: DecoderReport {
-                backend: Some("vulkan"),
-                size: jetkvm_video::FrameSize {
-                    width: 3840,
-                    height: 2160,
-                },
-                pictures,
-            },
-            at,
+    fn baseline(statistics: Statistics, taken: Instant) -> Baseline {
+        Baseline {
+            statistics,
+            taken,
+            shown: 0,
+            replaced: 0,
+            decoded: 0,
         }
     }
 
     /// Rates divide each count by the time between the moments it was taken: the session's
-    /// counts by the session's clock, the decoder's by its hand-outs, and the window's by
-    /// the moments the HUD took the reports.
+    /// counts by str0m's clock, the window's by the moments it took the samples.
     #[test]
     fn rates_divide_by_their_own_clock() {
         let start = Instant::now();
         let previous = Baseline {
-            statistics: statistics(start, 100, 1_000_000),
-            taken: start,
             shown: 10,
-            replaced: 0,
-            decoded: Some(hand_out(start, 50)),
+            decoded: 50,
+            ..baseline(
+                Statistics {
+                    ice_round_trip: None,
+                    video: Some(video(start, 100, 1_000_000)),
+                },
+                start,
+            )
         };
-        // The session reported two seconds later, but a frozen picture kept the window
-        // from taking the report for four, and the decoder handed its last picture out
-        // after three.
+        // str0m reported two seconds later, but a frozen picture kept the window from
+        // taking the sample for four.
         let current = Baseline {
-            statistics: statistics(start + Duration::from_secs(2), 220, 3_000_000),
-            taken: start + Duration::from_secs(4),
             shown: 30,
             replaced: 4,
-            decoded: Some(hand_out(start + Duration::from_secs(3), 80)),
+            decoded: 90,
+            ..baseline(
+                Statistics {
+                    ice_round_trip: None,
+                    video: Some(video(start + Duration::from_secs(2), 220, 3_000_000)),
+                },
+                start + Duration::from_secs(4),
+            )
         };
         let rates = Rates::between(&previous, &current);
         assert_that!(rates.received, some(eq(60.0)));
@@ -388,45 +347,59 @@ mod tests {
         assert_that!(rates.decoded, some(eq(10.0)));
     }
 
-    /// Without a decoder report on both sides, nothing says how many pictures were decoded
-    /// in between.
+    /// The session's rates need a video report on both sides; the window's do not.
     #[test]
-    fn decoded_needs_two_reports() {
+    fn video_rates_need_two_video_reports() {
         let start = Instant::now();
-        let previous = Baseline {
-            statistics: statistics(start, 0, 0),
-            taken: start,
-            shown: 0,
-            replaced: 0,
-            decoded: None,
+        let peer_only = Statistics {
+            ice_round_trip: Some(Duration::from_millis(2)),
+            video: None,
         };
+        let previous = baseline(peer_only, start);
         let current = Baseline {
-            decoded: Some(hand_out(start, 60)),
-            taken: start + Duration::from_secs(1),
-            ..previous
+            shown: 60,
+            ..baseline(
+                Statistics {
+                    video: Some(video(start, 60, 0)),
+                    ..peer_only
+                },
+                start + Duration::from_secs(1),
+            )
         };
-        assert_that!(Rates::between(&previous, &current).decoded, none());
+        let rates = Rates::between(&previous, &current);
+        assert_that!(rates.received, none());
+        assert_that!(rates.shown, some(eq(60.0)));
     }
 
-    /// The first report of a session only sets the baseline, so every rate shows as unknown
-    /// while what the report measured itself shows.
+    /// The first sample of a session only sets the baseline, so every rate shows as unknown,
+    /// while the ICE round trip shows before any video report, and jitter and loss stay
+    /// unknown until a receiver report measured them.
     #[test]
-    fn the_first_report_shows_no_rates() {
+    fn the_first_sample_shows_only_what_was_measured() {
         let mut hud = Hud::default();
         let source = VideoState::default();
         let local = Local {
             shown: 0,
             replaced: 0,
+            decoded: 0,
             timing: None,
             source: &source,
         };
-        let first = Statistics {
-            ice_round_trip: Some(Duration::from_micros(1500)),
-            ..statistics(Instant::now(), 0, 0)
-        };
-        let text = hud.take(first, &local);
-        assert_that!(text, contains_substring("received        – fps"));
-        assert_that!(text, contains_substring("network       1.5 ms ICE RTT"));
-        assert_that!(text, contains_substring("RR loss         – %"));
+        hud.sample(
+            Statistics {
+                ice_round_trip: Some(Duration::from_micros(1500)),
+                video: None,
+            },
+            &local,
+        );
+        let text = hud.text.map(|job| job.text);
+        assert_that!(text, some(contains_substring("received        – fps")));
+        assert_that!(
+            text,
+            some(contains_substring(
+                "network       1.5 ms ICE RTT       – ms jitter"
+            ))
+        );
+        assert_that!(text, some(contains_substring("RR loss         – %")));
     }
 }

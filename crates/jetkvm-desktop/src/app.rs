@@ -6,6 +6,7 @@
 //! moved is never left held there.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use jetkvm_client::hid::{AbsoluteCoordinate, ClientMessage, Modifiers, MouseButtons};
@@ -29,7 +30,7 @@ use crate::hud::{Hud, Local, Timing};
 use crate::input::ScrollAccumulator;
 use crate::keymap;
 use crate::machine::Machine;
-use crate::pipeline::{Fate, FrameSlot, ReadyFrame};
+use crate::pipeline::{DecoderOutput, Fate, FrameSlot, ReadyFrame};
 use crate::terminal::TerminalPanel;
 
 /// How long a redraw that has to wait for the GPU lets pass before it looks again.
@@ -44,7 +45,8 @@ pub struct App {
     runtime: tokio::runtime::Handle,
     proxy: EventLoopProxy<UserEvent>,
     address: String,
-    slot: Arc<FrameSlot<ReadyFrame>>,
+    /// What the current session's decoder hands over.
+    output: Arc<DecoderOutput>,
     view: Option<View>,
     session: Option<Session>,
     input_ready: bool,
@@ -105,21 +107,40 @@ struct Pointer {
     buttons: MouseButtons,
 }
 
-/// The frames shown and the newest one's timing, logged about once a second.
+/// The current session's frames shown and the newest one's timing, with the frame rate
+/// of each second, which is also logged.
 #[derive(Default)]
 struct Stats {
-    /// Frames whose picture the renderer uploaded and presented.
+    /// Frames whose picture the renderer installed and presented.
     shown: u64,
     /// The newest frame's timing, unless its picture could not be matched to its access
     /// unit.
     timing: Option<Timing>,
-    /// When the second of the next log line started, and how many frames were shown by
-    /// then.
+    /// The frames presented per second over the last full second.
+    frames_per_second: Option<f64>,
+    /// When the current second started, and how many frames were shown by then.
     window_start: Option<Instant>,
     shown_before_window: u64,
 }
 
 impl Stats {
+    /// Describes the frame rate and the newest frame's timing in one line.
+    fn summary(&self) -> String {
+        let unknown = || "–".to_owned();
+        let milliseconds = |time: fn(&Timing) -> Duration| {
+            self.timing.as_ref().map_or_else(unknown, |timing| {
+                format!("{:.1}", time(timing).as_secs_f64() * 1000.0)
+            })
+        };
+        format!(
+            "{} fps · first packet → hand-out {} ms, → submit {} ms",
+            self.frames_per_second
+                .map_or_else(unknown, |fps| format!("{fps:.0}")),
+            milliseconds(|timing| timing.handed_out),
+            milliseconds(|timing| timing.submitted),
+        )
+    }
+
     /// Counts a frame presented at `presented`, whose picture the decoder handed out at
     /// `handed_out`, and whose access unit's first packet arrived at `received` when the
     /// decoder said which unit it was.
@@ -137,10 +158,12 @@ impl Stats {
                 reason = "frames per second are far below f64's exact integer range"
             )]
             let frames = (self.shown - self.shown_before_window) as f64;
+            let frames_per_second = frames / elapsed.as_secs_f64();
+            self.frames_per_second = Some(frames_per_second);
             self.window_start = Some(presented);
             self.shown_before_window = self.shown;
             tracing::debug!(
-                fps = format_args!("{:.1}", frames / elapsed.as_secs_f64()),
+                fps = format_args!("{frames_per_second:.1}"),
                 decoded_ms = ?self.timing.map(|timing| timing.handed_out.as_millis()),
                 on_screen_ms = ?self.timing.map(|timing| timing.submitted.as_millis()),
                 "video"
@@ -154,7 +177,6 @@ impl App {
         runtime: tokio::runtime::Handle,
         proxy: EventLoopProxy<UserEvent>,
         address: String,
-        slot: Arc<FrameSlot<ReadyFrame>>,
         hud: bool,
     ) -> Self {
         Self {
@@ -162,7 +184,7 @@ impl App {
             runtime,
             proxy,
             address,
-            slot,
+            output: Arc::default(),
             view: None,
             session: None,
             input_ready: false,
@@ -179,6 +201,19 @@ impl App {
             terminal: None,
             occluded: false,
             hud: hud.then(Hud::default),
+        }
+    }
+
+    /// Forgets what belonged to the session that ended, so nothing of it shows with the
+    /// next.
+    fn forget_session(&mut self) {
+        self.input_ready = false;
+        self.pointer.buttons = MouseButtons::default();
+        self.scroll.reset();
+        self.video_state = VideoState::default();
+        self.stats = Stats::default();
+        if let Some(hud) = &mut self.hud {
+            *hud = Hud::default();
         }
     }
 
@@ -345,14 +380,14 @@ impl App {
         };
         // Acknowledge the frame-ready wake-up before anything can skip this redraw, so a
         // skipped redraw cannot leave `FrameSlot` permanently muted.
-        self.slot.clear_notified();
+        self.output.slot.clear_notified();
         // Configuring the surface waits for the whole device while the decoder's queues are
         // held, and replacing a picture in the decoder's images gives them back to the
         // decoder to write, so both wait until the GPU has finished every draw.
         // Until then this thread submits nothing and looks again shortly.
         let waits_for_gpu =
             (view.repair.is_some() || view.video.draws_decoder_images()) && !view.draws_finished();
-        if waits_for_gpu && (view.repair.is_some() || self.slot.is_waiting()) {
+        if waits_for_gpu && (view.repair.is_some() || self.output.slot.is_waiting()) {
             redraw_after(event_loop, GPU_POLL_INTERVAL);
             return;
         }
@@ -371,7 +406,7 @@ impl App {
         let ready = if waits_for_gpu {
             None
         } else {
-            self.slot.take()
+            self.output.slot.take()
         };
         let timing = ready.and_then(|ready| {
             let taken = Instant::now();
@@ -381,24 +416,26 @@ impl App {
                 unit,
                 report,
             } = ready;
-            if let Err(err) = view.video.upload(&view.device, &view.queue, frame) {
-                tracing::warn!(%err, "uploading the decoded picture failed");
+            if !view.install(frame) {
                 if let Some(unit) = unit {
                     unit.log(Fate::Failed);
                 }
                 return None;
             }
             if let Some((hud, report)) = self.hud.as_mut().zip(report) {
-                hud.on_picture(report, handed_out);
+                hud.on_picture(report);
             }
             Some((unit, handed_out, taken))
         });
+        let viewport = view.viewport();
         let raw_input = view.egui_input.take_egui_input(&view.window);
         let egui = view.egui.clone();
         let mut action = None;
-        let output = egui.run_pass(raw_input, |context| action = self.panels(context));
+        let output = egui.run_pass(raw_input, |context| {
+            action = self.panels(context, viewport);
+        });
         if let Some(view) = self.view.as_mut() {
-            view.draw(surface_texture, output);
+            view.draw(surface_texture, output, viewport);
             if let Some((unit, handed_out, taken)) = timing {
                 let presented = Instant::now();
                 let received = unit.as_ref().map(|unit| unit.received);
@@ -437,7 +474,12 @@ impl App {
         }
     }
 
-    fn panels(&mut self, context: &egui::Context) -> Option<PanelAction> {
+    /// Shows the panels, and the HUD over the video drawn in `viewport`.
+    fn panels(
+        &mut self,
+        context: &egui::Context,
+        viewport: Option<Viewport>,
+    ) -> Option<PanelAction> {
         let mut action = status_panel(
             context,
             &StatusView {
@@ -445,6 +487,8 @@ impl App {
                 status: &self.status,
                 input_ready: self.input_ready,
                 video_state: &self.video_state,
+                stats: &self.stats,
+                slot: &self.output.slot,
                 terminal_open: self.terminal.is_some(),
                 machine: &self.machine,
             },
@@ -476,17 +520,21 @@ impl App {
                 .send(offer, session, &self.runtime, &self.proxy);
         }
         if let Some(hud) = &mut self.hud {
-            let video = self.view.as_ref().and_then(View::viewport).map_or_else(
+            if let Some(statistics) = self.session.as_mut().and_then(Session::new_statistics) {
+                let local = Local {
+                    shown: self.stats.shown,
+                    replaced: self.output.slot.replaced(),
+                    decoded: self.output.decoded.load(Ordering::Relaxed),
+                    timing: self.stats.timing,
+                    source: &self.video_state,
+                };
+                hud.sample(statistics, &local);
+            }
+            let video = viewport.map_or_else(
                 || context.content_rect(),
                 |viewport| crate::hud::video_rect(viewport, context.pixels_per_point()),
             );
-            let local = Local {
-                shown: self.stats.shown,
-                replaced: self.slot.replaced(),
-                timing: self.stats.timing,
-                source: &self.video_state,
-            };
-            hud.paint(context, video, &local);
+            hud.paint(context, video);
         }
         action
     }
@@ -589,6 +637,21 @@ impl View {
         ))
     }
 
+    /// Makes `frame` the picture to draw, and returns whether it is.
+    fn install(&mut self, frame: jetkvm_video::DecodedFrame) -> bool {
+        match self.video.upload(&self.device, &self.queue, frame) {
+            Ok(true) => true,
+            Ok(false) => {
+                tracing::warn!("the decoded picture has no size the renderer takes");
+                false
+            }
+            Err(err) => {
+                tracing::warn!(%err, "uploading the decoded picture failed");
+                false
+            }
+        }
+    }
+
     /// Returns the next surface texture, or `None` when this redraw has to be skipped.
     fn acquire(&mut self) -> Option<wgpu::SurfaceTexture> {
         match self.surface.get_current_texture() {
@@ -687,7 +750,12 @@ impl View {
     }
 
     /// Draws the uploaded video with the panels over it and presents the result.
-    fn draw(&mut self, surface_texture: wgpu::SurfaceTexture, output: egui::FullOutput) {
+    fn draw(
+        &mut self,
+        surface_texture: wgpu::SurfaceTexture,
+        output: egui::FullOutput,
+        viewport: Option<Viewport>,
+    ) {
         self.egui_input
             .handle_platform_output(&self.window, output.platform_output);
         let jobs = self.egui.tessellate(output.shapes, output.pixels_per_point);
@@ -737,7 +805,7 @@ impl View {
                     multiview_mask: None,
                 })
                 .forget_lifetime();
-            if let Some(viewport) = self.viewport() {
+            if let Some(viewport) = viewport {
                 self.video.draw(&mut pass, viewport);
             }
             self.egui_renderer.render(&mut pass, &jobs, &screen);
@@ -787,6 +855,8 @@ struct StatusView<'a> {
     status: &'a Status,
     input_ready: bool,
     video_state: &'a VideoState,
+    stats: &'a Stats,
+    slot: &'a FrameSlot<ReadyFrame>,
     terminal_open: bool,
     machine: &'a Machine,
 }
@@ -881,6 +951,11 @@ fn status_panel(context: &egui::Context, view: &StatusView<'_>) -> Option<PanelA
             ui.label(format!(
                 "{} source, {}x{}",
                 state.source, state.width, state.height
+            ));
+            ui.label(view.stats.summary());
+            ui.label(format!(
+                "{} frames replaced before drawing",
+                view.slot.replaced()
             ));
 
             // OS Services
@@ -1005,7 +1080,6 @@ impl ApplicationHandler<UserEvent> for App {
                 self.runtime.spawn(crate::connection::run(
                     self.address.clone(),
                     video_context,
-                    Arc::clone(&self.slot),
                     self.proxy.clone(),
                     self.hud.is_some(),
                 ));
@@ -1020,30 +1094,20 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::FrameReady => {}
-            UserEvent::Session(session) => {
+            UserEvent::Session { session, output } => {
                 self.session = Some(session);
-                self.input_ready = false;
-                self.pointer.buttons = MouseButtons::default();
-                self.scroll.reset();
-                // The previous session's decoder has ended, so a picture still waiting is
-                // its last, and it goes with the rest of that session's state.
+                self.forget_session();
+                // The previous session's decoder has ended, so a picture still waiting in its
+                // slot is its last, and ends its way here.
+                let previous = std::mem::replace(&mut self.output, output);
                 if let Some(ReadyFrame {
-                    unit, handed_out, ..
-                }) = self.slot.take()
-                    && let Some(unit) = unit
+                    unit: Some(unit),
+                    handed_out,
+                    ..
+                }) = previous.slot.take()
                 {
                     unit.log(Fate::Discarded { handed_out });
                 }
-                if let Some(hud) = &mut self.hud {
-                    *hud = Hud::default();
-                }
-            }
-            // The HUD takes the report on the next redraw that happens anyway.
-            UserEvent::SessionEvent(SessionEvent::Statistics(statistics)) => {
-                if let Some(hud) = &mut self.hud {
-                    hud.on_statistics(statistics);
-                }
-                return;
             }
             UserEvent::SessionEvent(event) => match event {
                 SessionEvent::InputReady => self.input_ready = true,
@@ -1063,9 +1127,7 @@ impl ApplicationHandler<UserEvent> for App {
                 SessionEvent::Closed(_) => {
                     self.machine.session_ended();
                     self.session = None;
-                    self.input_ready = false;
-                    self.pointer.buttons = MouseButtons::default();
-                    self.scroll.reset();
+                    self.forget_session();
                 }
                 _ => {}
             },

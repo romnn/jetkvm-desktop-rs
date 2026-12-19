@@ -1,4 +1,5 @@
-//! The decoder thread and the single slot that hands its newest frame to the render thread.
+//! The decoder thread and what it hands the render thread: the single slot with its newest
+//! frame, and how many pictures it decoded.
 //!
 //! See [ADR 5](../../../adr/0005-the-newest-frame-wins.md).
 
@@ -21,19 +22,37 @@ pub struct ReadyFrame {
     pub handed_out: Instant,
     /// The access unit the picture was decoded from, unless the hardware did not say which.
     pub unit: Option<Unit>,
-    /// What the decoder reported as it handed the picture out, while the HUD is on.
-    pub report: Option<DecoderReport>,
+    /// What the picture is, while the HUD is on.
+    pub report: Option<PictureReport>,
 }
 
-/// The decoder's state as it handed a picture out.
+/// What a picture is, as the decoder handed it out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DecoderReport {
-    /// The backend that decoded the picture.
+pub struct PictureReport {
+    /// The codec of the access unit it was decoded from, unless the hardware did not say
+    /// which unit that was.
+    pub codec: Option<VideoCodec>,
+    /// The backend that decoded it.
     pub backend: Option<&'static str>,
-    /// The picture's size.
     pub size: FrameSize,
-    /// The pictures the decoder completed so far, see [`Decoder::pictures`].
-    pub pictures: u64,
+}
+
+/// What one session's decoder thread shares with the render thread.
+#[derive(Default)]
+pub struct DecoderOutput {
+    /// The newest picture.
+    pub slot: FrameSlot<ReadyFrame>,
+    /// The pictures the hardware completed, as [`Decoder::with_context`] counts them.
+    pub decoded: Arc<AtomicU64>,
+}
+
+impl std::fmt::Debug for DecoderOutput {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DecoderOutput")
+            .field("decoded", &self.decoded)
+            .finish_non_exhaustive()
+    }
 }
 
 /// An access unit the decoder took.
@@ -41,6 +60,7 @@ pub struct DecoderReport {
 pub struct Unit {
     /// When the session read its first packet.
     pub received: Instant,
+    codec: VideoCodec,
     /// How it fared so far, while the latency log is on.
     times: Option<FrameTimes>,
 }
@@ -77,7 +97,8 @@ pub enum Fate {
     /// The decoder handed out no picture of it or of a later access unit of the same pass,
     /// as far as it said which unit its picture came from.
     NoPicture,
-    /// Decoding it failed, or handing out or uploading the picture of its pass did.
+    /// Decoding it failed, handing out the picture of its pass did, or the renderer could
+    /// not install that picture.
     Failed,
     /// The decoder handed its picture out at `handed_out`, and its session ended before the
     /// renderer took it.
@@ -236,20 +257,20 @@ impl<T> FrameSlot<T> {
 /// picture, so a burst of frames costs one transfer rather than one per frame.
 /// While the decoder waits for a picture it can start at, it asks `session` for a
 /// keyframe.
-/// With `report`, each picture carries a [`DecoderReport`] for the HUD.
+/// With `report`, each picture carries a [`PictureReport`] for the HUD.
 /// The thread ends when the session closes its video channel.
 pub fn spawn_decoder(
     video: Receiver<EncodedFrame>,
     video_context: VideoContext,
     session: Session,
-    slot: Arc<FrameSlot<ReadyFrame>>,
+    output: Arc<DecoderOutput>,
     proxy: EventLoopProxy<UserEvent>,
     report: bool,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("decoder".into())
         .spawn(move || {
-            let mut decoder = Decoder::with_context(&video_context);
+            let mut decoder = Decoder::with_context(&video_context, Arc::clone(&output.decoded));
             let mut clock = SessionClock::default();
             let mut next_tag: u64 = 0;
             // The units of one pass the decoder took, by tag.
@@ -265,6 +286,7 @@ pub fn spawn_decoder(
                     let result = decoder.decode(access_unit(&encoded, tag));
                     let unit = Unit {
                         received: encoded.received,
+                        codec: encoded.codec,
                         times: dequeued.map(|(intake, dequeued)| FrameTimes {
                             intake,
                             keyframe: encoded.keyframe,
@@ -290,20 +312,21 @@ pub fn spawn_decoder(
                 }
                 match decoder.take_picture() {
                     Ok(Some(frame)) => {
+                        let unit = settle(&mut pass, frame.tag());
                         let ready = ReadyFrame {
                             handed_out: Instant::now(),
-                            unit: settle(&mut pass, frame.tag()),
-                            report: report.then(|| DecoderReport {
+                            report: report.then(|| PictureReport {
+                                codec: unit.as_ref().map(|unit| unit.codec),
                                 backend: decoder.backend(),
                                 size: frame.size(),
-                                pictures: decoder.pictures(),
                             }),
+                            unit,
                             frame,
                         };
                         let Put {
                             needs_wakeup,
                             replaced,
-                        } = slot.put(ready);
+                        } = output.slot.put(ready);
                         if let Some(ReadyFrame {
                             handed_out,
                             unit: Some(unit),
@@ -415,6 +438,7 @@ mod tests {
         let start = Instant::now();
         let unit = |millis| Unit {
             received: start + std::time::Duration::from_millis(millis),
+            codec: VideoCodec::H265,
             times: None,
         };
         let mut pass = vec![(4, unit(0)), (5, unit(16)), (6, unit(33))];

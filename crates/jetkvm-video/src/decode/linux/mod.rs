@@ -48,7 +48,8 @@ mod vaapi;
 
 use std::ffi::c_int;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ffmpeg_sys_next as ffi;
 
@@ -158,12 +159,12 @@ pub(crate) struct Decoder {
     open: Option<OpenDecoder>,
     /// Whether pictures are skipped until the next random-access picture.
     recovering: bool,
-    /// The pictures the hardware completed.
-    pictures: u64,
+    /// Gains one for each picture FFmpeg completes.
+    pictures: Arc<AtomicU64>,
 }
 
 impl Decoder {
-    pub(crate) fn with_context(video: &VideoContext) -> Self {
+    pub(crate) fn with_context(video: &VideoContext, pictures: Arc<AtomicU64>) -> Self {
         Self {
             backends: backends(video),
             feed: None,
@@ -172,16 +173,12 @@ impl Decoder {
             open: None,
             // Decoding starts at a random-access picture.
             recovering: true,
-            pictures: 0,
+            pictures,
         }
     }
 
     pub(crate) fn needs_keyframe(&self) -> bool {
         self.recovering && self.backend < self.backends.len()
-    }
-
-    pub(crate) fn pictures(&self) -> u64 {
-        self.pictures
     }
 
     pub(crate) fn backend(&self) -> Option<&'static str> {
@@ -250,9 +247,8 @@ impl Decoder {
             feed.decoder_opened();
             open
         };
-        match open.send(&feed.packet(slice, data)?, tag) {
-            Ok(completed) => {
-                self.pictures += completed;
+        match open.send(&feed.packet(slice, data)?, tag, &self.pictures) {
+            Ok(()) => {
                 if slice.random_access {
                     self.recovering = false;
                 }
@@ -393,29 +389,28 @@ impl OpenDecoder {
         self.negotiation.refused.load(Ordering::Relaxed)
     }
 
-    /// Decodes `data`, an access unit tagged `tag`, keeping the newest picture it completes,
-    /// and returns how many pictures the decoder completed.
-    fn send(&mut self, data: &[u8], tag: u64) -> Result<u64, DecodeError> {
+    /// Decodes `data`, an access unit tagged `tag`, keeping the newest picture it completes
+    /// and counting each in `pictures`.
+    fn send(&mut self, data: &[u8], tag: u64, pictures: &AtomicU64) -> Result<(), DecodeError> {
         self.packet.fill(data)?;
         // FFmpeg hands the timestamp of the packet that carried a picture out with the
         // picture.
         // SAFETY: `self.packet` is exclusively owned and valid.
         unsafe { (*self.packet.as_ptr()).pts = tag.cast_signed() };
-        let result = self.send_and_drain();
+        let result = self.send_and_drain(pictures);
         // SAFETY: `self.packet` is exclusively owned and valid.
         unsafe { ffi::av_packet_unref(self.packet.as_ptr()) };
         result
     }
 
     /// Sends the packet and drains every completed picture, retrying the send once when
-    /// FFmpeg asks for its output to be drained first, and returns how many it drained.
-    fn send_and_drain(&mut self) -> Result<u64, DecodeError> {
+    /// FFmpeg asks for its output to be drained first.
+    fn send_and_drain(&mut self, pictures: &AtomicU64) -> Result<(), DecodeError> {
         // SAFETY: the codec context and packet are valid and exclusively owned here.
         let sent =
             unsafe { ffi::avcodec_send_packet(self.codec_context.as_ptr(), self.packet.as_ptr()) };
-        let mut drained = 0;
         if sent == ffi::AVERROR(libc::EAGAIN) {
-            drained = self.drain_frames()?;
+            self.drain_frames(pictures)?;
             // SAFETY: as above.
             let retry = unsafe {
                 ffi::avcodec_send_packet(self.codec_context.as_ptr(), self.packet.as_ptr())
@@ -424,20 +419,19 @@ impl OpenDecoder {
         } else {
             check("avcodec_send_packet", sent)?;
         }
-        Ok(drained + self.drain_frames()?)
+        self.drain_frames(pictures)
     }
 
-    /// Drains every picture the decoder has completed, keeping only the newest, and returns
-    /// how many it drained.
-    fn drain_frames(&mut self) -> Result<u64, DecodeError> {
-        let mut drained = 0;
+    /// Drains every picture the decoder has completed, counting each in `pictures`; only the
+    /// newest is kept.
+    fn drain_frames(&mut self, pictures: &AtomicU64) -> Result<(), DecodeError> {
         loop {
             // SAFETY: the context and the scratch frame are valid and owned here.
             let received = unsafe {
                 ffi::avcodec_receive_frame(self.codec_context.as_ptr(), self.received.as_ptr())
             };
             if received == ffi::AVERROR(libc::EAGAIN) || received == ffi::AVERROR_EOF {
-                return Ok(drained);
+                return Ok(());
             }
             if received < 0 {
                 return Err(ffmpeg_error("avcodec_receive_frame", received));
@@ -449,7 +443,7 @@ impl OpenDecoder {
                 ffi::av_frame_unref(self.newest.as_ptr());
                 ffi::av_frame_move_ref(self.newest.as_ptr(), self.received.as_ptr());
             }
-            drained += 1;
+            pictures.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -582,7 +576,7 @@ mod tests {
     /// Empty access units are ignored instead of flushing the decoder into EOF.
     #[test]
     fn empty_access_unit_is_ignored() -> googletest::Result<()> {
-        let mut decoder = Decoder::with_context(&VideoContext::default());
+        let mut decoder = Decoder::with_context(&VideoContext::default(), Arc::default());
         decoder.decode(AccessUnit {
             codec: Codec::H265,
             data: &[],
@@ -597,7 +591,7 @@ mod tests {
     /// hardware, and the decoder asks for a keyframe meanwhile.
     #[test]
     fn dependent_pictures_wait_for_random_access() -> googletest::Result<()> {
-        let mut decoder = Decoder::with_context(&VideoContext::default());
+        let mut decoder = Decoder::with_context(&VideoContext::default(), Arc::default());
         // A TRAIL_R slice depends on pictures the decoder never saw.
         decoder.decode(AccessUnit {
             codec: Codec::H265,
@@ -615,7 +609,7 @@ mod tests {
     /// against the references the loss broke.
     #[test]
     fn loss_on_a_unit_without_a_picture_starts_recovery() -> googletest::Result<()> {
-        let mut decoder = Decoder::with_context(&VideoContext::default());
+        let mut decoder = Decoder::with_context(&VideoContext::default(), Arc::default());
         decoder.recovering = false;
         decoder.decode(AccessUnit {
             codec: Codec::H264,

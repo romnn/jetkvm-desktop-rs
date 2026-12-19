@@ -87,7 +87,7 @@ jetkvm-desktop 192.168.1.50
 - **Keyboard and mouse** go to the target while the window has focus.
   On a Mac, <kbd>Command</kbd> acts as the target's <kbd>Ctrl</kbd>, and <kbd>Control</kbd> as its
   Windows or Super key.
-- **The panel** in the top-left corner shows the connection and the video source.
+- **The panel** in the top-left corner shows the connection, the frame rate and the latency.
   Click its title to open it.
 - **`--hud`** shows the stream's frame rates, latency and network statistics in the video's
   bottom-right corner, updated about once a second.

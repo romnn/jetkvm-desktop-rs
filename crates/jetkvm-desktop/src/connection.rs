@@ -15,7 +15,7 @@ use tokio::sync::oneshot;
 use winit::event_loop::EventLoopProxy;
 
 use crate::UserEvent;
-use crate::pipeline::{FrameSlot, ReadyFrame, spawn_decoder};
+use crate::pipeline::{DecoderOutput, spawn_decoder};
 
 /// Encoded frames the decoder may fall behind by before the session drops frames.
 ///
@@ -81,7 +81,6 @@ enum Next {
 pub async fn run(
     address: String,
     video_context: VideoContext,
-    slot: Arc<FrameSlot<ReadyFrame>>,
     proxy: EventLoopProxy<UserEvent>,
     statistics: bool,
 ) {
@@ -94,15 +93,7 @@ pub async fn run(
         {
             return;
         }
-        let attempted = attempt(
-            &address,
-            login.clone(),
-            &video_context,
-            &slot,
-            &proxy,
-            statistics,
-        )
-        .await;
+        let attempted = attempt(&address, login.clone(), &video_context, &proxy, statistics).await;
         let (next, stable) = match attempted {
             Attempt::Ended { stable, reason } => (next_after(reason), stable),
             // A login the device refuses expired, or a login elsewhere replaced it; either
@@ -242,7 +233,6 @@ async fn attempt(
     address: &str,
     login: Option<Login>,
     video_context: &VideoContext,
-    slot: &Arc<FrameSlot<ReadyFrame>>,
     proxy: &EventLoopProxy<UserEvent>,
     statistics: bool,
 ) -> Attempt {
@@ -262,11 +252,13 @@ async fn attempt(
         Ok(connected) => connected,
         Err(err) => return Attempt::Failed(err),
     };
+    // Each attempt has its own, so no picture of one session can reach another's window.
+    let output = Arc::new(DecoderOutput::default());
     let decoder = match spawn_decoder(
         video,
         video_context.clone(),
         session.clone(),
-        Arc::clone(slot),
+        Arc::clone(&output),
         proxy.clone(),
         statistics,
     ) {
@@ -278,7 +270,10 @@ async fn attempt(
         }
     };
     if proxy
-        .send_event(UserEvent::Session(session.clone()))
+        .send_event(UserEvent::Session {
+            session: session.clone(),
+            output,
+        })
         .is_err()
     {
         session.close();

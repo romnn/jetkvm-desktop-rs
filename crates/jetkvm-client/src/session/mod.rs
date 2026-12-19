@@ -26,7 +26,7 @@ use str0m::media::{Direction, KeyframeRequestKind, MediaData, MediaKind, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 use tokio::net::UdpSocket;
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::header::COOKIE;
 use tokio_tungstenite::tungstenite::{self, Message};
@@ -46,8 +46,8 @@ pub use self::channel::{
 use self::input::{HidQueue, InputState};
 use self::intake::Arrivals;
 pub use self::intake::{Intake, LATENCY_LOG};
-use self::statistics::Counters;
-pub use self::statistics::Statistics;
+use self::statistics::Collector;
+pub use self::statistics::{ReceiverReport, Statistics, VideoStatistics};
 
 type WebSocket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -111,7 +111,8 @@ pub struct SessionOptions {
     pub codecs: VideoCodecs,
     /// The login for a device with a password, from [`login`](crate::auth::login).
     pub login: Option<Login>,
-    /// Whether the session reports [`SessionEvent::Statistics`] about once a second.
+    /// Whether the session collects [`Statistics`], which
+    /// [`Session::new_statistics`] returns about once a second.
     pub statistics: bool,
 }
 
@@ -190,9 +191,6 @@ pub enum SessionEvent {
         /// The event payload.
         params: Value,
     },
-    /// The video's statistics, about once a second while [`SessionOptions::statistics`] is
-    /// set and video arrives.
-    Statistics(Statistics),
     /// The session ended; nothing more follows.
     Closed(CloseReason),
 }
@@ -301,6 +299,8 @@ enum Command {
 pub struct Session {
     commands: mpsc::UnboundedSender<Command>,
     hid: Arc<HidQueue>,
+    /// The newest statistics, while the session collects them.
+    statistics: watch::Receiver<Option<Statistics>>,
 }
 
 impl std::fmt::Debug for Command {
@@ -397,14 +397,7 @@ impl Session {
         let (udp, local_address) = bind_media_socket(device_ip)
             .await
             .map_err(ConnectError::Socket)?;
-        let mut rtc = Rtc::builder()
-            .set_sctp_max_buffered_amount(SCTP_BUFFER_BYTES)
-            .set_stats_interval(statistics.then_some(STATISTICS_INTERVAL))
-            .clear_codecs()
-            .enable_h265(codecs.h265)
-            .enable_h264(codecs.h264)
-            .build(Instant::now());
-        rtc.add_local_candidate(Candidate::host(local_address, "udp")?);
+        let mut rtc = peer_connection(codecs, statistics, local_address)?;
         let mut change = rtc.sdp_api();
         let video_mid = change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
         let channels = Channels {
@@ -445,6 +438,7 @@ impl Session {
         let (commands, command_receiver) = mpsc::unbounded_channel();
         let (events, event_receiver) = mpsc::unbounded_channel();
         let hid = Arc::new(HidQueue::default());
+        let (published, statistics_cell) = watch::channel(None);
         let peer = Peer {
             commands: commands.downgrade(),
             opened: HashMap::new(),
@@ -462,11 +456,18 @@ impl Session {
             video,
             lost: false,
             last_keyframe_request: None,
-            counters: statistics.then(Counters::default),
+            statistics: statistics.then(|| Collector::new(published)),
             events,
         };
         tokio::spawn(peer.run(socket, udp, command_receiver));
-        Ok((Self { commands, hid }, event_receiver))
+        Ok((
+            Self {
+                commands,
+                hid,
+                statistics: statistics_cell,
+            },
+            event_receiver,
+        ))
     }
 
     /// Sends a HID report to the target.
@@ -514,6 +515,21 @@ impl Session {
         channel.await.map_err(|_| CallError::SessionClosed)
     }
 
+    /// Returns the session's newest [`Statistics`] when they changed since this handle last
+    /// returned them, which is about once a second while [`SessionOptions::statistics`] is
+    /// set; returns `None` otherwise.
+    ///
+    /// Only the newest statistics are kept, so a caller that reads them seldom misses the
+    /// ones in between rather than falling behind.
+    pub fn new_statistics(&mut self) -> Option<Statistics> {
+        // A session that ended, or never collected statistics, has none to report.
+        if self.statistics.has_changed().unwrap_or(false) {
+            *self.statistics.borrow_and_update()
+        } else {
+            None
+        }
+    }
+
     /// Asks the device for a keyframe, at most once every 300 ms.
     ///
     /// The decoder calls this while it waits for a picture it can start decoding at.
@@ -544,9 +560,11 @@ impl Session {
     #[cfg(test)]
     pub(crate) fn closed_for_test() -> Self {
         let (commands, _) = mpsc::unbounded_channel();
+        let (_, statistics) = watch::channel(None);
         Self {
             commands,
             hid: Arc::default(),
+            statistics,
         }
     }
 }
@@ -590,8 +608,8 @@ struct Peer {
     /// Whether frames were lost since the last one the decoder took.
     lost: bool,
     last_keyframe_request: Option<Instant>,
-    /// What the session counts for its [`Statistics`], while it collects them.
-    counters: Option<Counters>,
+    /// What the session collects for its [`Statistics`], while it does.
+    statistics: Option<Collector>,
     events: mpsc::UnboundedSender<SessionEvent>,
 }
 
@@ -790,6 +808,10 @@ impl Peer {
                 // Writing one changes the peer, whose output is then drained again.
                 Ok(Output::Timeout(deadline)) => {
                     if !self.flush()? {
+                        // str0m has emitted every event of the moment, its reports included.
+                        if let Some(statistics) = &mut self.statistics {
+                            statistics.publish();
+                        }
                         return Ok(deadline);
                     }
                 }
@@ -830,13 +852,13 @@ impl Peer {
             }
             Event::ChannelData(data) => self.on_channel_data(data)?,
             Event::PeerStats(peer) => {
-                if let Some(counters) = &mut self.counters {
-                    counters.on_peer(&peer);
+                if let Some(statistics) = &mut self.statistics {
+                    statistics.on_peer(&peer);
                 }
             }
             Event::MediaIngressStats(media) if media.mid == self.video_mid => {
-                if let Some(counters) = &self.counters {
-                    self.emit(SessionEvent::Statistics(counters.statistics(&media)));
+                if let Some(statistics) = &mut self.statistics {
+                    statistics.on_video(&media);
                 }
             }
             Event::ChannelClose(id) => {
@@ -893,9 +915,8 @@ impl Peer {
             received,
             intake,
         };
-        if let Some(counters) = &mut self.counters {
-            counters.codec = Some(codec);
-            counters.received += 1;
+        if let Some(statistics) = &mut self.statistics {
+            statistics.received += 1;
         }
         match self.video.try_send(frame) {
             Ok(()) => self.lost = false,
@@ -903,8 +924,8 @@ impl Peer {
                 tracing::debug!("decoder behind; dropped a frame");
                 frame.log_dropped();
                 self.lost = true;
-                if let Some(counters) = &mut self.counters {
-                    counters.dropped += 1;
+                if let Some(statistics) = &mut self.statistics {
+                    statistics.dropped += 1;
                 }
             }
             // A decoder that went away takes no more video, which the session does not
@@ -1146,6 +1167,24 @@ impl Peer {
             tracing::debug!("session event without a listener");
         }
     }
+}
+
+/// Builds the peer connection for `codecs`, collecting statistics when `statistics` is set,
+/// with its one host candidate at `local_address`.
+fn peer_connection(
+    codecs: VideoCodecs,
+    statistics: bool,
+    local_address: SocketAddr,
+) -> Result<Rtc, ConnectError> {
+    let mut rtc = Rtc::builder()
+        .set_sctp_max_buffered_amount(SCTP_BUFFER_BYTES)
+        .set_stats_interval(statistics.then_some(STATISTICS_INTERVAL))
+        .clear_codecs()
+        .enable_h265(codecs.h265)
+        .enable_h264(codecs.h264)
+        .build(Instant::now());
+    rtc.add_local_candidate(Candidate::host(local_address, "udp")?);
+    Ok(rtc)
 }
 
 /// Opens the signaling WebSocket, with the login's cookie for a device with a password.

@@ -2,6 +2,9 @@
 //!
 //! See [ADR 3](../../../../adr/0003-hardware-decoding-per-platform.md).
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+
 use crate::frame::{AccessUnit, DecodedFrame};
 
 cfg_select! {
@@ -88,10 +91,13 @@ pub struct Decoder {
 impl Decoder {
     /// Creates a decoder bound to `context` so decoded pictures stay in GPU memory when the
     /// platform supports it; hardware is opened on the first random-access picture.
+    ///
+    /// `pictures` gains one, with relaxed ordering, for each picture the hardware completes,
+    /// those that a newer one replaces before [`Decoder::take_picture`] included.
     #[must_use]
-    pub fn with_context(context: &VideoContext) -> Self {
+    pub fn with_context(context: &VideoContext, pictures: Arc<AtomicU64>) -> Self {
         Self {
-            inner: platform::Decoder::with_context(context),
+            inner: platform::Decoder::with_context(context, pictures),
         }
     }
 
@@ -113,13 +119,6 @@ impl Decoder {
     #[must_use]
     pub fn needs_keyframe(&self) -> bool {
         self.inner.needs_keyframe()
-    }
-
-    /// Returns how many pictures the hardware completed since the decoder was created,
-    /// those that a newer one replaced before [`Decoder::take_picture`] included.
-    #[must_use]
-    pub fn pictures(&self) -> u64 {
-        self.inner.pictures()
     }
 
     /// Names the hardware backend decoding the stream, or returns `None` while none is

@@ -26,7 +26,7 @@ use crate::connection::Status;
 use crate::guest::TransferUpdate;
 use crate::machine::MenuPick;
 use crate::machine::command::MachineOptions;
-use crate::pipeline::FrameSlot;
+use crate::pipeline::DecoderOutput;
 use crate::terminal::TerminalEvent;
 
 /// Connects to a JetKVM and shows its screen.
@@ -52,10 +52,15 @@ enum Command {
 /// What other threads tell the window.
 #[derive(Debug)]
 pub enum UserEvent {
-    /// A decoded frame is waiting in the slot.
+    /// A decoded frame is waiting in the current session's slot.
     FrameReady,
-    /// A new session is connected; input goes to it from now on.
-    Session(Session),
+    /// A new session is connected.
+    Session {
+        /// Input goes to it from now on.
+        session: Session,
+        /// What its decoder hands over.
+        output: Arc<DecoderOutput>,
+    },
     /// The current session reported something.
     SessionEvent(SessionEvent),
     /// The connection's state changed.
@@ -111,12 +116,10 @@ fn show(address: String, hud: bool, runtime: &tokio::runtime::Runtime) -> eyre::
     let mut event_loop = EventLoop::<UserEvent>::with_user_event();
     machine::prepare_event_loop(&mut event_loop);
     let event_loop = event_loop.build()?;
-    let slot = Arc::new(FrameSlot::default());
     let mut app = App::new(
         runtime.handle().clone(),
         event_loop.create_proxy(),
         address,
-        slot,
         hud,
     );
     event_loop.run_app(&mut app)?;
