@@ -940,14 +940,10 @@ impl Peer {
         }
     }
 
-    fn request_keyframe(&mut self) {
-        self.keyframes.ask();
-        self.send_keyframe_request();
-    }
-
     /// Sends the waiting keyframe request, if the pacer lets it go out now.
     ///
-    /// One that cannot be written waits for the next interval, so it is retried, paced.
+    /// Before the video has a source to ask, the request waits for the next interval; one
+    /// str0m refuses, as from a peer that never negotiated PLI, is dropped.
     fn send_keyframe_request(&mut self) {
         if !self.keyframes.take(Instant::now()) {
             return;
@@ -958,10 +954,7 @@ impl Peer {
             .map(|mut writer| writer.request_keyframe(None, KeyframeRequestKind::Pli));
         match written {
             Some(Ok(())) => tracing::debug!("keyframe requested"),
-            Some(Err(err)) => {
-                tracing::debug!(%err, "keyframe request failed");
-                self.keyframes.ask();
-            }
+            Some(Err(err)) => tracing::debug!(%err, "keyframe request failed"),
             None => self.keyframes.ask(),
         }
     }
@@ -1048,7 +1041,8 @@ impl Peer {
                 params,
                 reply,
             } => self.calls.admit(&method, &params, reply, Instant::now()),
-            Command::RequestKeyframe => self.request_keyframe(),
+            // The loop sends it before its next drain, once the pacer lets it go.
+            Command::RequestKeyframe => self.keyframes.ask(),
             Command::OpenChannel { label, reply } => {
                 let Some(commands) = self.commands.upgrade() else {
                     return Err(CloseReason::Closed);

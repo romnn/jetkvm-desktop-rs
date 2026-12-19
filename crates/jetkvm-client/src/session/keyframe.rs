@@ -2,7 +2,8 @@
 
 use std::time::{Duration, Instant};
 
-/// The shortest interval between keyframe requests; the firmware ignores faster ones.
+/// The shortest interval between keyframe requests, the firmware's own cooldown between
+/// the keyframes it asks its encoder for.
 ///
 /// [`super::Session::request_keyframe`] states this value in its documentation.
 pub(super) const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(300);
