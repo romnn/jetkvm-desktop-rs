@@ -1,4 +1,4 @@
-# 6. Releases are glibc binaries that link a minimal FFmpeg statically
+# 6. Releases link everything they can statically, and load only what the host must provide
 
 **Status:** proposed · **Date:** 2026-12-18
 
@@ -14,6 +14,15 @@ The Linux decoder uses FFmpeg (ADR 3), whose `libavcodec` differs in version and
 A release that links the system's FFmpeg runs only on the distribution it was built for.
 
 ## Decision
+
+A release links every library it can statically, so it runs the same on every machine and needs nothing installed beside it.
+Only what has to match the host comes from the system:
+
+- glibc and its loader on Linux;
+- the window system and the GPU drivers, which winit, wgpu and FFmpeg load at runtime rather than link, so a missing one disables a feature instead of stopping the binary from starting;
+- the system frameworks on macOS and Windows.
+
+A new dependency follows the same rule.
 
 Linux releases are `x86_64-unknown-linux-gnu.2.30` and `aarch64-unknown-linux-gnu.2.30` binaries: zig links them against glibc 2.30, so one binary runs on any distribution with glibc 2.30 or newer.
 Beyond glibc it needs only what any graphical program needs: a display server, a Vulkan driver, and for video an NVIDIA driver and GPU that decode the stream's codec.

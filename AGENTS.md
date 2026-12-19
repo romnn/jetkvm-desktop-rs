@@ -9,6 +9,8 @@
 
 ## Decisions
 
+[ADR 9](adr/0009-latency-first-reliable-on-every-machine.md) states the goals every change is weighed
+against: the lowest latency, rock-solid reliability, and as many machines as possible.
 Read the records in [`adr/`](adr/) before changing an area they govern: the crate boundaries, the
 render loop, decoding, the WebRTC session, the frame pipeline and the release format.
 A change that alters a recorded decision comes with a new ADR that supersedes it.
@@ -25,7 +27,7 @@ Run these before calling a change done:
 
 The Linux build needs FFmpeg's development files and libclang; `task deps:linux` installs them.
 `task build:goreleaser` cross-builds every release target in a container, the static FFmpeg of
-[ADR 6](adr/0006-releases-link-a-minimal-static-ffmpeg.md) included; the `build` workflow runs it
+[ADR 6](adr/0006-releases-link-everything-they-can-statically.md) included; the `build` workflow runs it
 on every pull request.
 
 ## Testing against a device
