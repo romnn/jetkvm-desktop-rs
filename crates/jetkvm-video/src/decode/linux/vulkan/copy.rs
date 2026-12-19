@@ -1,88 +1,131 @@
-//! The render thread's copy of each decoded picture into the textures it samples.
+//! The decoder thread's copy of each picture it hands out, from FFmpeg's frame into a set of
+//! images the renderer samples.
 //!
-//! The copy runs on `wgpu`'s own queue, recorded and submitted on the render thread, the
-//! only thread that submits to that queue, so the copy, its barriers and the render pass
-//! that samples the result are ordered on one queue.
+//! The copy runs on the decoder thread's compute queue, right after FFmpeg submitted the
+//! picture's decode and before it decodes the next one, so every image FFmpeg decodes into is
+//! decoded, copied and decoded into again in that order.
+//! The thread waits until the GPU has finished the copy, so a picture leaves the decoder only
+//! complete, and FFmpeg's frame goes back to it at once.
 
-use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ash::vk::{self, Handle as _};
 use ffmpeg_sys_next as ffi;
-use wgpu::hal;
 
-use super::{GpuPicture, SharedVulkan, frames_context, vulkan_error};
+use super::planes::{PlanePool, PlaneSet};
+use super::{SharedVulkan, frames_context, vulkan_error};
 use crate::decode::linux::DecodeError;
-use crate::frame::{FrameSize, PlaneTextures};
+use crate::decode::linux::ffmpeg::Frame;
+use crate::frame::FrameSize;
 
-/// Copies decoded pictures into textures the renderer samples.
-///
-/// The textures it copies into are in `SHADER_READ_ONLY_OPTIMAL`, the layout of the
-/// sampled state `wgpu` tracks for them, before and after each copy.
-pub(crate) struct GpuCopier {
+/// How long the decoder thread waits for a copy, far beyond the milliseconds a decode and a
+/// copy take on a working GPU.
+const COPY_DEADLINE: Duration = Duration::from_secs(1);
+
+/// Copies pictures out of FFmpeg's frames, one at a time.
+pub(super) struct Copier {
     shared: Arc<SharedVulkan>,
     command_pool: vk::CommandPool,
-    /// Submissions the GPU may still run, oldest first.
-    in_flight: VecDeque<Submission>,
-    /// Command buffers whose submissions finished, ready to record again.
-    idle: Vec<Recorder>,
-}
-
-/// A command buffer and the fence that signals when its submission finished.
-struct Recorder {
+    /// The one command buffer, recorded again for every copy.
     commands: vk::CommandBuffer,
-    fence: vk::Fence,
+    planes: PlanePool,
+    /// A copy that missed its deadline, which owns what it reads and writes until the GPU
+    /// has run it.
+    stalled: Option<Running>,
 }
 
-/// A submitted copy, owning what it reads and writes until the GPU has finished it.
-struct Submission {
-    recorder: Recorder,
-    /// The picture copied from, which FFmpeg may not reuse before the copy ends.
-    #[expect(
-        dead_code,
-        reason = "held, never read: it keeps FFmpeg's frame from reuse until the copy ran"
-    )]
-    source: GpuPicture,
-    #[expect(
-        dead_code,
-        reason = "held, never read: it keeps the textures from destruction until the copy ran"
-    )]
-    destination: PlaneTextures,
+/// A submitted copy and what it reads and writes.
+struct Running {
+    /// FFmpeg's frame, which it must not reuse before the copy has read it.
+    _source: Frame,
+    planes: PlaneSet,
+    /// The frame's timeline semaphore, which reaches `done` when the copy has run.
+    semaphore: vk::Semaphore,
+    done: u64,
 }
 
-impl GpuCopier {
-    /// Prepares to copy pictures of the device `picture` was decoded on.
-    pub(crate) fn new(picture: &GpuPicture) -> Result<Self, DecodeError> {
-        let shared = Arc::clone(&picture.shared);
+impl Running {
+    fn finished(&self, raw: &ash::Device) -> bool {
+        // SAFETY: the semaphore belongs to the frame the copy holds.
+        unsafe { raw.get_semaphore_counter_value(self.semaphore) }
+            .is_ok_and(|value| value >= self.done)
+    }
+}
+
+impl Copier {
+    pub(super) fn new(shared: &Arc<SharedVulkan>) -> Result<Self, DecodeError> {
+        let raw = &shared.raw;
         let info = vk::CommandPoolCreateInfo::default()
-            .queue_family_index(0)
+            .queue_family_index(shared.queues.compute)
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
-        // SAFETY: the device is valid, and family 0 is `wgpu`'s, whose queue copies run on.
-        let command_pool = unsafe { shared.raw.create_command_pool(&info, None) }
+        // SAFETY: the device is valid and has a queue of the compute family.
+        let command_pool = unsafe { raw.create_command_pool(&info, None) }
             .map_err(vulkan_error("vkCreateCommandPool"))?;
-        Ok(Self {
-            shared,
+        let mut copier = Self {
+            shared: Arc::clone(shared),
             command_pool,
-            in_flight: VecDeque::new(),
-            idle: Vec::new(),
-        })
+            commands: vk::CommandBuffer::null(),
+            planes: PlanePool::default(),
+            stalled: None,
+        };
+        let allocate = vk::CommandBufferAllocateInfo::default()
+            .command_pool(command_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: the pool is valid and used by this copier only.
+        copier.commands = unsafe { raw.allocate_command_buffers(&allocate) }
+            .map_err(vulkan_error("vkAllocateCommandBuffers"))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| vulkan_error("vkAllocateCommandBuffers")(vk::Result::ERROR_UNKNOWN))?;
+        Ok(copier)
     }
 
-    /// Copies `picture` into `destination`, textures of its size that `wgpu` counts as
-    /// initialized and tracks as sampled.
+    /// Copies the picture of `frame`, of `size`, into a set of images and returns the set
+    /// once the GPU has written it.
     ///
-    /// The copy waits on the GPU until FFmpeg has decoded the picture, and FFmpeg's next
-    /// use of the picture waits until the copy has read it.
-    pub(crate) fn copy(
-        &mut self,
-        picture: GpuPicture,
-        destination: &PlaneTextures,
-    ) -> Result<(), DecodeError> {
-        let luma = raw_image(&destination.luma)?;
-        let chroma = raw_image(&destination.chroma)?;
-        let frame = picture.frame.get();
-        let frames = frames_context(frame)?.as_ptr();
-        // SAFETY: `picture` keeps the frames context alive, and a Vulkan frames context's
+    /// A copy that misses its deadline is an error, and so is every copy after it until the
+    /// GPU has run that one.
+    pub(super) fn copy(&mut self, frame: Frame, size: FrameSize) -> Result<PlaneSet, DecodeError> {
+        if let Some(stalled) = &self.stalled {
+            if !stalled.finished(&self.shared.raw) {
+                return Err(stalled_error());
+            }
+            self.stalled = None;
+        }
+        let planes = self.planes.take(&self.shared, size)?;
+        let running = self.submit(frame, planes, size)?;
+
+        let semaphores = [running.semaphore];
+        let values = [running.done];
+        let wait = vk::SemaphoreWaitInfo::default()
+            .semaphores(&semaphores)
+            .values(&values);
+        let deadline = u64::try_from(COPY_DEADLINE.as_nanos()).unwrap_or(u64::MAX);
+        // SAFETY: the semaphore belongs to the frame `running` holds, and no lock is held.
+        let waited = unsafe { self.shared.raw.wait_semaphores(&wait, deadline) };
+        if waited.is_ok() {
+            let Running { planes, .. } = running;
+            return Ok(planes);
+        }
+        // The GPU may still run the copy, so it keeps its frame, images and command buffer.
+        self.stalled = Some(running);
+        Err(stalled_error())
+    }
+
+    /// Records and submits the copy of `frame` into `planes`, following FFmpeg's contract for
+    /// its frames: read and update a frame's layout and semaphore value only while it is
+    /// locked, and submit work on it before unlocking.
+    fn submit(
+        &self,
+        frame: Frame,
+        planes: PlaneSet,
+        size: FrameSize,
+    ) -> Result<Running, DecodeError> {
+        let raw_frame = frame.get();
+        let frames = frames_context(raw_frame)?.as_ptr();
+        // SAFETY: `frame` keeps the frames context alive, and a Vulkan frames context's
         // `hwctx` is its `AVVulkanFramesContext`, whose lock functions are only read here.
         let vulkan_frames = unsafe { &*(*frames).hwctx.cast::<ffi::AVVulkanFramesContext>() };
         let (Some(lock_frame), Some(unlock_frame)) =
@@ -93,206 +136,111 @@ impl GpuCopier {
                 message: "the frames context cannot lock its frames".into(),
             });
         };
-        let vk_frame = frame.data.first().copied().unwrap_or(std::ptr::null_mut());
+        let vk_frame = raw_frame
+            .data
+            .first()
+            .copied()
+            .unwrap_or(std::ptr::null_mut());
         #[expect(
             clippy::cast_ptr_alignment,
             reason = "FFmpeg allocates the AVVkFrame behind data[0] with its own alignment"
         )]
         let vk_frame = vk_frame.cast::<ffi::AVVkFrame>();
 
-        // FFmpeg's contract: read and update a frame's layout and semaphore value only
-        // while it is locked, and submit work on it before unlocking.
-        // SAFETY: `picture` holds a reference to the frame, so the frame and its frames
-        // context stay alive, and every lock is paired with the unlock below.
+        // SAFETY: `frame` holds a reference to the frame, which the backend checked has an
+        // `AVVkFrame`, and the lock is paired with the unlock below.
         unsafe { lock_frame(frames, vk_frame) };
-        // SAFETY: the frame is locked, so FFmpeg's decoder thread does not touch it.
+        // SAFETY: the frame is locked, so FFmpeg does not touch it.
         let source = unsafe { SourceImage::read(&*vk_frame) };
-        let size = picture.size;
-        let recorded = self.record(|raw, commands| {
-            record_copy(raw, commands, &source, size, [luma, chroma]);
-            Ok(SubmitWaits {
-                semaphore: source.semaphore,
-                value: source.value,
-            })
-        });
-        if recorded.is_ok() {
-            // SAFETY: the frame is still locked and the copy that moved it to
+        let submitted = self.record_and_submit(&source, size, planes.images());
+        if submitted.is_ok() {
+            // SAFETY: the frame is still locked and the copy that moves it to
             // `TRANSFER_SRC_OPTIMAL` and signals `value + 1` is submitted.
             unsafe { source.publish(&mut *vk_frame) };
         }
         // SAFETY: balances the lock above.
         unsafe { unlock_frame(frames, vk_frame) };
-
-        self.in_flight.push_back(Submission {
-            recorder: recorded?,
-            source: picture,
-            destination: destination.clone(),
-        });
-        Ok(())
+        submitted?;
+        Ok(Running {
+            _source: frame,
+            planes,
+            semaphore: source.semaphore,
+            done: source.value + 1,
+        })
     }
 
-    /// Records a command buffer with `record` and submits it on `wgpu`'s queue, returning
-    /// the recorder that now belongs to the submission.
-    fn record(
-        &mut self,
-        record: impl FnOnce(&ash::Device, vk::CommandBuffer) -> Result<SubmitWaits, DecodeError>,
-    ) -> Result<Recorder, DecodeError> {
-        self.retire_finished()?;
-        let recorder = match self.idle.pop() {
-            Some(recorder) => recorder,
-            None => self.new_recorder()?,
-        };
-        match self.submit(&recorder, record) {
-            Ok(()) => Ok(recorder),
-            Err(err) => {
-                // A recorder that was not submitted is idle again, its fence unsignalled.
-                self.idle.push(recorder);
-                Err(err)
-            }
-        }
-    }
-
-    fn submit(
+    /// Records the copy into the command buffer and submits it on the compute queue, waiting
+    /// on the frame's semaphore at its value and signalling the next.
+    fn record_and_submit(
         &self,
-        recorder: &Recorder,
-        record: impl FnOnce(&ash::Device, vk::CommandBuffer) -> Result<SubmitWaits, DecodeError>,
+        source: &SourceImage,
+        size: FrameSize,
+        destination: [vk::Image; 2],
     ) -> Result<(), DecodeError> {
+        if source.semaphore == vk::Semaphore::null() {
+            return Err(DecodeError::Gpu {
+                step: "vulkan_frame",
+                message: "the decoded frame has no timeline semaphore".into(),
+            });
+        }
         let raw = &self.shared.raw;
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        // SAFETY: the command buffer is idle: new, or its last submission finished.
-        unsafe { raw.begin_command_buffer(recorder.commands, &begin) }
+        // SAFETY: the command buffer is idle: new, or the copy it last held has finished.
+        unsafe { raw.begin_command_buffer(self.commands, &begin) }
             .map_err(vulkan_error("vkBeginCommandBuffer"))?;
-        let waits = record(raw, recorder.commands)?;
+        record_copy(raw, self.commands, source, size, destination);
         // SAFETY: the command buffer is recording.
-        unsafe { raw.end_command_buffer(recorder.commands) }
+        unsafe { raw.end_command_buffer(self.commands) }
             .map_err(vulkan_error("vkEndCommandBuffer"))?;
 
-        let wait_infos: Vec<vk::SemaphoreSubmitInfo<'_>> = waits
-            .wait()
-            .map(|(semaphore, value)| {
-                vk::SemaphoreSubmitInfo::default()
-                    .semaphore(semaphore)
-                    .value(value)
-                    .stage_mask(vk::PipelineStageFlags2::COPY)
-            })
-            .collect();
-        let signal_infos: Vec<vk::SemaphoreSubmitInfo<'_>> = waits
-            .wait()
-            .map(|(semaphore, value)| {
-                vk::SemaphoreSubmitInfo::default()
-                    .semaphore(semaphore)
-                    .value(value + 1)
-                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            })
-            .collect();
-        let command_infos =
-            [vk::CommandBufferSubmitInfo::default().command_buffer(recorder.commands)];
+        let waits = [vk::SemaphoreSubmitInfo::default()
+            .semaphore(source.semaphore)
+            .value(source.value)
+            .stage_mask(vk::PipelineStageFlags2::COPY)];
+        let signals = [vk::SemaphoreSubmitInfo::default()
+            .semaphore(source.semaphore)
+            .value(source.value + 1)
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(self.commands)];
         let submit = vk::SubmitInfo2::default()
-            .wait_semaphore_infos(&wait_infos)
-            .command_buffer_infos(&command_infos)
-            .signal_semaphore_infos(&signal_infos);
-        // SAFETY: the queue is `wgpu`'s, which only the render thread, running this,
-        // submits to; the fence is unsignalled and the semaphore belongs to a frame this
-        // copier's caller keeps locked.
-        unsafe { raw.queue_submit2(self.shared.graphics_queue, &[submit], recorder.fence) }
+            .wait_semaphore_infos(&waits)
+            .command_buffer_infos(&commands)
+            .signal_semaphore_infos(&signals);
+        // FFmpeg submits to the same queue under this lock.
+        let _queues = self.shared.decoder_queues.lock();
+        // SAFETY: the queue is the decoder thread's compute queue, submitted to only under
+        // the lock held here, and the semaphore belongs to a frame the caller keeps locked.
+        unsafe { raw.queue_submit2(self.shared.compute_queue, &[submit], vk::Fence::null()) }
             .map_err(vulkan_error("vkQueueSubmit2"))
     }
-
-    fn new_recorder(&self) -> Result<Recorder, DecodeError> {
-        let raw = &self.shared.raw;
-        let info = vk::CommandBufferAllocateInfo::default()
-            .command_pool(self.command_pool)
-            .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(1);
-        // SAFETY: the pool is valid and used by this thread only.
-        let commands = unsafe { raw.allocate_command_buffers(&info) }
-            .map_err(vulkan_error("vkAllocateCommandBuffers"))?
-            .into_iter()
-            .next()
-            .ok_or_else(|| vulkan_error("vkAllocateCommandBuffers")(vk::Result::ERROR_UNKNOWN))?;
-        // SAFETY: the device is valid.
-        let fence = unsafe { raw.create_fence(&vk::FenceCreateInfo::default(), None) }
-            .map_err(vulkan_error("vkCreateFence"));
-        match fence {
-            Ok(fence) => Ok(Recorder { commands, fence }),
-            Err(err) => {
-                // SAFETY: the command buffer was never submitted.
-                unsafe { raw.free_command_buffers(self.command_pool, &[commands]) };
-                Err(err)
-            }
-        }
-    }
-
-    /// Releases the submissions the GPU has finished, with the pictures and textures they
-    /// hold, without waiting for the others.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DecodeError::Gpu`] when a fence cannot be read or reset.
-    pub(crate) fn retire_finished(&mut self) -> Result<(), DecodeError> {
-        let raw = &self.shared.raw;
-        while let Some(oldest) = self.in_flight.front() {
-            // SAFETY: the fence is valid and belongs to a submitted command buffer.
-            let finished = unsafe { raw.get_fence_status(oldest.recorder.fence) }
-                .map_err(vulkan_error("vkGetFenceStatus"))?;
-            if !finished {
-                break;
-            }
-            let Some(Submission { recorder, .. }) = self.in_flight.pop_front() else {
-                break;
-            };
-            // SAFETY: the fence's submission finished, so the fence and its command buffer
-            // are idle.
-            unsafe { raw.reset_fences(&[recorder.fence]) }
-                .map_err(vulkan_error("vkResetFences"))?;
-            self.idle.push(recorder);
-        }
-        Ok(())
-    }
 }
 
-impl Drop for GpuCopier {
+impl Drop for Copier {
     fn drop(&mut self) {
-        let raw = &self.shared.raw;
-        let fences: Vec<vk::Fence> = self
-            .in_flight
-            .iter()
-            .map(|submission| submission.recorder.fence)
-            .collect();
-        // The submissions own pictures and textures the GPU may still use, so they end
-        // only after their fences.
-        if !fences.is_empty()
-            // SAFETY: the fences are valid and belong to submitted command buffers.
-            && let Err(err) = unsafe { raw.wait_for_fences(&fences, true, u64::MAX) }
+        if let Some(stalled) = self.stalled.take()
+            && !stalled.finished(&self.shared.raw)
         {
-            tracing::warn!(%err, "waiting for picture copies failed");
+            // The GPU may still run the copy, and a GPU that does not progress cannot be
+            // waited for, so its frame, images and command buffer are left behind.
+            tracing::warn!("leaving a stalled picture copy behind");
+            std::mem::forget(stalled);
+            return;
         }
-        for Recorder { fence, .. } in self.idle.drain(..).chain(
-            self.in_flight
-                .drain(..)
-                .map(|submission| submission.recorder),
-        ) {
-            // SAFETY: no submission is pending on the fence any more.
-            unsafe { raw.destroy_fence(fence, None) };
+        // SAFETY: no copy is pending, so the pool's command buffer is idle; destroying the
+        // pool frees it.
+        unsafe {
+            self.shared
+                .raw
+                .destroy_command_pool(self.command_pool, None);
         }
-        // SAFETY: every command buffer of the pool is idle; destroying the pool frees them.
-        unsafe { raw.destroy_command_pool(self.command_pool, None) };
     }
 }
 
-/// The semaphore a copy waits on at `value` and signals at `value + 1`, if any.
-#[derive(Default)]
-struct SubmitWaits {
-    semaphore: vk::Semaphore,
-    value: u64,
-}
-
-impl SubmitWaits {
-    fn wait(&self) -> impl Iterator<Item = (vk::Semaphore, u64)> {
-        (self.semaphore != vk::Semaphore::null())
-            .then_some((self.semaphore, self.value))
-            .into_iter()
+fn stalled_error() -> DecodeError {
+    DecodeError::Gpu {
+        step: "picture copy",
+        message: format!("the GPU has not run it after {COPY_DEADLINE:?}"),
     }
 }
 
@@ -326,14 +274,17 @@ impl SourceImage {
         // the transfer-read bit has the same value.
         let [access, ..] = &mut frame.access;
         *access = TryFrom::try_from(vk::AccessFlags::TRANSFER_READ.as_raw()).unwrap_or(0);
-        if self.semaphore != vk::Semaphore::null() {
-            let [value, ..] = &mut frame.sem_value;
-            *value = self.value + 1;
-        }
+        let [value, ..] = &mut frame.sem_value;
+        *value = self.value + 1;
     }
 }
 
 /// Records the copy of `source`'s two planes into the `[luma, chroma]` images.
+///
+/// The destination images are overwritten whole, so their old contents are discarded.
+/// They end in `SHADER_READ_ONLY_OPTIMAL`, where the renderer samples them, and the
+/// semaphore signal the decoder thread waits for makes the writes available to the
+/// renderer's next submission.
 fn record_copy(
     raw: &ash::Device,
     commands: vk::CommandBuffer,
@@ -341,8 +292,7 @@ fn record_copy(
     size: FrameSize,
     destination: [vk::Image; 2],
 ) {
-    // The source moves to a transfer layout once the decode has signalled; each
-    // destination waits for the last render pass that sampled it.
+    // The source moves to a transfer layout once the decode has signalled.
     let to_transfer = [image_barrier(source.image)
         .src_stage_mask(vk::PipelineStageFlags2::COPY)
         .src_access_mask(vk::AccessFlags2::NONE)
@@ -353,28 +303,24 @@ fn record_copy(
     .into_iter()
     .chain(destination.map(|image| {
         image_barrier(image)
-            .src_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+            .src_stage_mask(vk::PipelineStageFlags2::NONE)
             .src_access_mask(vk::AccessFlags2::NONE)
             .dst_stage_mask(vk::PipelineStageFlags2::COPY)
             .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .old_layout(vk::ImageLayout::UNDEFINED)
             .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
     }))
     .collect::<Vec<_>>();
-    let [luma, chroma] = destination;
-    let chroma_size = FrameSize {
-        width: size.width.div_ceil(2),
-        height: size.height.div_ceil(2),
-    };
     let to_sampled = destination.map(|image| {
         image_barrier(image)
             .src_stage_mask(vk::PipelineStageFlags2::COPY)
             .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
-            .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+            .dst_stage_mask(vk::PipelineStageFlags2::NONE)
+            .dst_access_mask(vk::AccessFlags2::NONE)
             .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
             .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
     });
+    let [luma, chroma] = destination;
     // SAFETY: `commands` is recording, the images are valid, and the barriers leave each in
     // the layout its copy names: plane 0 of the NV12 source is compatible with `R8_UNORM`,
     // plane 1 with `R8G8_UNORM`.
@@ -397,7 +343,7 @@ fn record_copy(
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
             chroma,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            &[plane_copy(vk::ImageAspectFlags::PLANE_1, chroma_size)],
+            &[plane_copy(vk::ImageAspectFlags::PLANE_1, size.chroma())],
         );
         raw.cmd_pipeline_barrier2(
             commands,
@@ -406,7 +352,8 @@ fn record_copy(
     }
 }
 
-/// A barrier on the single colour subresource of `image`, used by one queue family.
+/// A barrier on the single colour subresource of `image`, which every queue family that
+/// uses it shares concurrently.
 fn image_barrier(image: vk::Image) -> vk::ImageMemoryBarrier2<'static> {
     vk::ImageMemoryBarrier2::default()
         .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
@@ -439,17 +386,4 @@ fn plane_copy(aspect: vk::ImageAspectFlags, size: FrameSize) -> vk::ImageCopy {
             depth: 1,
         },
     }
-}
-
-/// Returns the Vulkan image behind a texture.
-fn raw_image(texture: &wgpu::Texture) -> Result<vk::Image, DecodeError> {
-    // SAFETY: the image is only read as a handle, while `texture` keeps it alive.
-    let hal_texture = unsafe { texture.as_hal::<hal::api::Vulkan>() };
-    hal_texture
-        // SAFETY: as above.
-        .map(|texture| unsafe { texture.raw_handle() })
-        .ok_or_else(|| DecodeError::Gpu {
-            step: "vulkan_texture",
-            message: "the texture is not a vulkan texture".into(),
-        })
 }

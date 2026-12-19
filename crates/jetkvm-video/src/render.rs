@@ -1,7 +1,7 @@
 //! The wgpu pass that draws a decoded frame.
 //!
 //! The renderer knows nothing about windows: the app creates the device and the surface,
-//! uploads each new frame, and records the draw into its own render pass.
+//! hands it each new frame, and records the draw into its own render pass.
 
 use wgpu::util::DeviceExt as _;
 
@@ -66,34 +66,30 @@ pub struct VideoRenderer {
     sampler: wgpu::Sampler,
     conversion: wgpu::Buffer,
     color_space: ColorSpace,
-    /// The textures drawn, once a picture was uploaded.
+    /// The planes drawn, once a picture arrived.
     planes: Option<Planes>,
-    /// Copies pictures from the decoder's GPU memory, made for the first such picture.
-    copier: Option<platform::GpuCopier>,
 }
 
-/// The textures of the picture drawn, with the bind group that samples them.
+/// The planes of the picture drawn, with the bind group that samples them.
 struct Planes {
     size: FrameSize,
-    source: Source,
-    textures: PlaneTextures,
     bind_group: wgpu::BindGroup,
+    source: Source,
 }
 
-/// Where a picture's textures get their pixels from, which decides how they were made.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Where the drawn planes are.
 enum Source {
-    /// Uploaded from host memory.
-    Host,
-    /// Copied on the GPU by the platform's copier, into textures it readied for its copies.
-    Gpu,
-}
-
-impl Planes {
-    /// Whether the textures take a picture of `size` from `source`.
-    fn fits(&self, size: FrameSize, source: Source) -> bool {
-        self.size == size && self.source == source
-    }
+    /// In textures that host pictures of the same size are written into.
+    Host(PlaneTextures),
+    /// In the images the decoder copied the picture into, held while they are drawn.
+    Gpu(
+        #[allow(
+            dead_code,
+            reason = "held, never read: it keeps the images from going back to the decoder; \
+                      platforms without GPU pictures never even build it"
+        )]
+        platform::GpuPicture,
+    ),
 }
 
 #[repr(C)]
@@ -192,25 +188,41 @@ impl VideoRenderer {
             conversion,
             color_space: initial_color_space,
             planes: None,
-            copier: None,
         }
     }
 
-    /// Returns the size of the picture drawn, once one has been uploaded.
+    /// Returns the size of the picture drawn, once one has arrived.
     #[must_use]
     pub fn frame_size(&self) -> Option<FrameSize> {
         self.planes.as_ref().map(|planes| planes.size)
     }
 
-    /// Prepares `frame` as the picture to draw.
+    /// Whether the picture drawn is in images the decoder copied it into, which go back to
+    /// the decoder when the picture is replaced.
     ///
-    /// A picture in host memory is uploaded at once.
-    /// A picture in the decoder's GPU memory is copied on the GPU, on the queue the next
-    /// draw is submitted to, and stays referenced until that copy has run.
+    /// Such a picture may be replaced only once the GPU has finished every draw submitted
+    /// so far, as the decoder writes the images again.
+    #[must_use]
+    pub fn draws_decoder_images(&self) -> bool {
+        matches!(
+            self.planes,
+            Some(Planes {
+                source: Source::Gpu(_),
+                ..
+            })
+        )
+    }
+
+    /// Makes `frame` the picture to draw, replacing the one drawn.
+    ///
+    /// A picture in host memory is uploaded at once; a picture on the GPU is sampled where
+    /// it is.
+    /// When [`Self::draws_decoder_images`], the GPU must have finished every draw submitted
+    /// so far.
     ///
     /// # Errors
     ///
-    /// Returns [`DecodeError`] when the GPU copy cannot be recorded or submitted; the
+    /// Returns [`DecodeError`] when a picture on the GPU cannot be sampled on `device`; the
     /// previous picture stays.
     pub fn upload(
         &mut self,
@@ -228,98 +240,51 @@ impl VideoRenderer {
             return Ok(());
         }
         let color_space = frame.color_space();
-        let uploaded = match frame.picture {
+        match frame.picture {
             Picture::Host(picture) => {
-                if !self
-                    .planes
-                    .as_ref()
-                    .is_some_and(|planes| planes.fits(size, Source::Host))
-                {
+                let fits = matches!(
+                    &self.planes,
+                    Some(Planes { size: drawn, source: Source::Host(_), .. }) if *drawn == size
+                );
+                if !fits {
                     let textures = plane_textures(device, size);
-                    self.planes = Some(self.planes_for(device, size, Source::Host, textures));
+                    let bind_group = self.create_bind_group(device, &textures);
+                    self.planes = Some(Planes {
+                        size,
+                        bind_group,
+                        source: Source::Host(textures),
+                    });
                 }
-                if let Some(planes) = &self.planes {
+                if let Some(Planes {
+                    source: Source::Host(textures),
+                    ..
+                }) = &self.planes
+                {
                     let Nv12 { luma, chroma } = picture.nv12();
-                    write_plane(queue, &planes.textures.luma, &luma, size.width);
-                    write_plane(
-                        queue,
-                        &planes.textures.chroma,
-                        &chroma,
-                        size.width.div_ceil(2),
-                    );
+                    write_plane(queue, &textures.luma, &luma, size.width);
+                    write_plane(queue, &textures.chroma, &chroma, size.chroma().width);
                 }
-                Ok(())
             }
-            Picture::Gpu(picture) => {
-                let mut copier = match self.copier.take() {
-                    Some(copier) => copier,
-                    None => platform::GpuCopier::new(&picture)?,
-                };
-                let result = self.copy_on_gpu(device, queue, &mut copier, picture, size);
-                self.copier = Some(copier);
-                result
+            Picture::Gpu(mut picture) => {
+                let bind_group = picture
+                    .bind_group(device, |textures| self.create_bind_group(device, textures))?;
+                self.planes = Some(Planes {
+                    size,
+                    bind_group,
+                    source: Source::Gpu(picture),
+                });
             }
-        };
-        if uploaded.is_ok() && color_space != self.color_space {
+        }
+        if color_space != self.color_space {
             let conversion = conversion_for(color_space);
             queue.write_buffer(&self.conversion, 0, bytemuck::bytes_of(&conversion));
             self.color_space = color_space;
         }
-        uploaded
-    }
-
-    /// Releases the GPU copies that have run, with the decoder's pictures they held; call
-    /// it once per frame.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DecodeError`] when the copies' state cannot be read.
-    pub fn release_finished_copies(&mut self) -> Result<(), DecodeError> {
-        self.copier
-            .as_mut()
-            .map_or(Ok(()), platform::GpuCopier::retire_finished)
-    }
-
-    fn copy_on_gpu(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        copier: &mut platform::GpuCopier,
-        picture: platform::GpuPicture,
-        size: FrameSize,
-    ) -> Result<(), DecodeError> {
-        if let Some(planes) = self
-            .planes
-            .as_ref()
-            .filter(|planes| planes.fits(size, Source::Gpu))
-        {
-            return copier.copy(picture, &planes.textures);
-        }
-        // New textures replace the drawn ones once the first copy into them is submitted.
-        let textures = copy_textures(device, queue, size);
-        copier.copy(picture, &textures)?;
-        self.planes = Some(self.planes_for(device, size, Source::Gpu, textures));
         Ok(())
     }
 
-    fn planes_for(
-        &self,
-        device: &wgpu::Device,
-        size: FrameSize,
-        source: Source,
-        textures: PlaneTextures,
-    ) -> Planes {
-        let bind_group = self.create_bind_group(device, &textures);
-        Planes {
-            size,
-            source,
-            textures,
-            bind_group,
-        }
-    }
-
     /// Draws the current picture into `viewport` of the pass's target; draws nothing before
-    /// the first upload.
+    /// the first picture.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, viewport: Viewport) {
         let Some(planes) = &self.planes else {
             return;
@@ -405,49 +370,11 @@ fn plane_textures(device: &wgpu::Device, size: FrameSize) -> PlaneTextures {
         ),
         chroma: texture(
             "chroma",
-            size.width.div_ceil(2),
-            size.height.div_ceil(2),
+            size.chroma().width,
+            size.chroma().height,
             wgpu::TextureFormat::Rg8Unorm,
         ),
     }
-}
-
-/// Creates textures for pictures of `size` that the platform's copier writes on the GPU.
-///
-/// They are written once, so `wgpu` counts them as initialized rather than clearing them
-/// before their first use, after the first copy.
-/// They are then moved to the sampled state, whose `SHADER_READ_ONLY_OPTIMAL` layout every
-/// copy starts and ends in; copies run after the submission that does both.
-fn copy_textures(device: &wgpu::Device, queue: &wgpu::Queue, size: FrameSize) -> PlaneTextures {
-    let textures = plane_textures(device, size);
-    let planes = [&textures.luma, &textures.chroma];
-    for texture in planes {
-        let extent = texture.size();
-        let bytes_per_row = extent.width * texture.format().block_copy_size(None).unwrap_or(1);
-        queue.write_texture(
-            texture.as_image_copy(),
-            &vec![0; bytes_per_row as usize * extent.height as usize],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(bytes_per_row),
-                rows_per_image: None,
-            },
-            extent,
-        );
-    }
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("video planes"),
-    });
-    encoder.transition_resources(
-        std::iter::empty(),
-        planes.into_iter().map(|texture| wgpu::TextureTransition {
-            texture,
-            selector: None,
-            state: wgpu::TextureUses::RESOURCE,
-        }),
-    );
-    queue.submit([encoder.finish()]);
-    textures
 }
 
 fn write_plane(queue: &wgpu::Queue, texture: &wgpu::Texture, plane: &Plane<'_>, width: u32) {

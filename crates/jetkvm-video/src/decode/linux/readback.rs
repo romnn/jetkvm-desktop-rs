@@ -41,7 +41,7 @@ impl Backend for HostReadback {
         BufferRef::new(device, "av_hwdevice_ctx_create")
     }
 
-    fn picture(&self, frame: Frame) -> Result<Picture, DecodeError> {
+    fn picture(&mut self, frame: Frame) -> Result<Picture, DecodeError> {
         let host = Frame::alloc()?;
         // SAFETY: both frames are valid; the host frame is empty, so FFmpeg allocates it in
         // the hardware frame's software format.

@@ -1,12 +1,15 @@
-//! Which queues the shared device creates, and whether `wgpu` or FFmpeg owns each.
+//! Which queues the shared device creates besides `wgpu`'s, and which codecs they decode.
 //!
 //! One plan feeds both the device's `VkDeviceQueueCreateInfo`s and FFmpeg's queue family
 //! table, so the two can never disagree.
 //! `wgpu` renders on queue 0 of family 0.
-//! FFmpeg decodes, and prepares new frames with compute and transfer work, on one queue of
-//! each family it needs, all outside family 0, so no queue handle has two owners.
+//! The decoder thread decodes, prepares new frames, and copies pictures out, through FFmpeg
+//! and on its own, on one queue of each family it needs, all outside family 0, so no queue
+//! handle has two owners.
 
 use ash::vk;
+
+use crate::frame::Codec;
 
 /// What a queue family can do, as the device reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,41 +20,25 @@ pub(super) struct FamilyCaps {
     pub(super) video_ops: vk::VideoCodecOperationFlagsKHR,
 }
 
-/// Who submits to a planned family's one queue.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Owner {
-    /// FFmpeg, for decoding or for preparing frames.
-    Ffmpeg,
-    /// `wgpu`, which renders, presents and copies pictures on it.
-    Wgpu,
-}
-
-/// A queue family the device creates one queue on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct PlannedFamily {
-    pub(super) caps: FamilyCaps,
-    pub(super) owner: Owner,
-}
-
-/// The queues of the shared device.
+/// The decoder thread's queues on the shared device.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct QueuePlan {
-    /// Every family the device creates a queue on, in FFmpeg's order of preference.
+    /// Every family the decoder thread gets one queue of, in FFmpeg's order of preference.
     ///
     /// FFmpeg takes, for each purpose, the first family that can serve it, and shares its
     /// frames with every listed family.
-    /// The graphics family comes last, listed only so the render thread may read FFmpeg's
-    /// frames.
-    pub(super) families: Vec<PlannedFamily>,
+    pub(super) families: Vec<FamilyCaps>,
     /// The family FFmpeg decodes on.
     pub(super) decode: u32,
-    /// The family FFmpeg runs compute work on.
+    /// The family FFmpeg runs compute work on, and the decoder thread copies pictures on.
     pub(super) compute: u32,
     /// The family FFmpeg runs transfers on.
     pub(super) transfer: u32,
+    /// The codecs one of the families decodes.
+    codecs: vk::VideoCodecOperationFlagsKHR,
 }
 
-/// The queue family the device lacks to run FFmpeg's queues beside `wgpu`'s.
+/// The queue family the device lacks to run the decoder's queues beside `wgpu`'s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub(super) enum MissingFamily {
     /// Family 0, where `wgpu` renders, has no graphics capability.
@@ -74,7 +61,7 @@ impl QueuePlan {
         families: &[FamilyCaps],
         codec_ops: vk::VideoCodecOperationFlagsKHR,
     ) -> Result<Self, MissingFamily> {
-        let graphics = families
+        families
             .first()
             .filter(|family| family.index == 0 && family.flags.contains(vk::QueueFlags::GRAPHICS))
             .ok_or(MissingFamily::Graphics)?;
@@ -88,6 +75,7 @@ impl QueuePlan {
 
         // FFmpeg looks for a decode family per codec, so each wanted codec gets one.
         let mut decode_families: Vec<u32> = Vec::new();
+        let mut codecs = vk::VideoCodecOperationFlagsKHR::empty();
         for op in [
             vk::VideoCodecOperationFlagsKHR::DECODE_H265,
             vk::VideoCodecOperationFlagsKHR::DECODE_H264,
@@ -97,10 +85,11 @@ impl QueuePlan {
                     && family.flags.contains(vk::QueueFlags::VIDEO_DECODE_KHR)
                     && family.video_ops.contains(op)
             });
-            if let Some(family) = decoding
-                && !decode_families.contains(&family.index)
-            {
-                decode_families.push(family.index);
+            if let Some(family) = decoding {
+                codecs |= op;
+                if !decode_families.contains(&family.index) {
+                    decode_families.push(family.index);
+                }
             }
         }
         let &decode = decode_families.first().ok_or(MissingFamily::Decode)?;
@@ -111,20 +100,23 @@ impl QueuePlan {
             |index: u32| decode_families.contains(&index) || index == compute || index == transfer;
         let families = candidates
             .filter(|family| used(family.index))
-            .map(|&caps| PlannedFamily {
-                caps,
-                owner: Owner::Ffmpeg,
-            })
-            .chain([PlannedFamily {
-                caps: *graphics,
-                owner: Owner::Wgpu,
-            }])
+            .copied()
             .collect();
         Ok(Self {
             families,
             decode,
             compute,
             transfer,
+            codecs,
+        })
+    }
+
+    /// Whether one of the families decodes `codec`, without which FFmpeg cannot open a
+    /// decoder for it.
+    pub(super) fn decodes(&self, codec: Codec) -> bool {
+        self.codecs.contains(match codec {
+            Codec::H264 => vk::VideoCodecOperationFlagsKHR::DECODE_H264,
+            Codec::H265 => vk::VideoCodecOperationFlagsKHR::DECODE_H265,
         })
     }
 }
@@ -160,11 +152,10 @@ mod tests {
     );
     const NONE: vk::VideoCodecOperationFlagsKHR = vk::VideoCodecOperationFlagsKHR::empty();
 
-    /// With dedicated transfer, compute and video families, as NVIDIA GPUs have, FFmpeg
-    /// gets one queue of each, and the graphics family is listed last with its full
-    /// capabilities for `wgpu`.
+    /// With dedicated transfer, compute and video families, as NVIDIA GPUs have, the
+    /// decoder gets one queue of each, and the graphics family stays `wgpu`'s alone.
     #[test]
-    fn dedicated_families_go_to_ffmpeg_and_family_zero_to_wgpu() -> googletest::Result<()> {
+    fn dedicated_families_go_to_the_decoder() -> googletest::Result<()> {
         let graphics = family(0, GRAPHICS, NONE);
         let transfer = family(1, vk::QueueFlags::TRANSFER, NONE);
         let compute = family(2, COMPUTE, NONE);
@@ -176,35 +167,25 @@ mod tests {
         let encode = family(4, vk::QueueFlags::VIDEO_ENCODE_KHR, NONE);
         let plan = QueuePlan::new(&[graphics, transfer, compute, decode, encode], BOTH_CODECS)?;
 
-        // The encode family is not created; FFmpeg's picks come before wgpu's family.
-        let ffmpeg = |caps| PlannedFamily {
-            caps,
-            owner: Owner::Ffmpeg,
-        };
+        // Neither the encode family nor wgpu's is listed for FFmpeg.
         assert_that!(
             plan,
             eq(&QueuePlan {
-                families: vec![
-                    ffmpeg(transfer),
-                    ffmpeg(compute),
-                    ffmpeg(decode),
-                    PlannedFamily {
-                        caps: graphics,
-                        owner: Owner::Wgpu,
-                    },
-                ],
+                families: vec![transfer, compute, decode],
                 decode: 3,
                 compute: 2,
                 transfer: 1,
+                codecs: BOTH_CODECS,
             })
         );
         Ok(())
     }
 
-    /// A graphics family with a single queue, as on AMD GPUs, still decodes: FFmpeg's
-    /// compute and transfer work runs on the compute family.
+    /// A graphics family with a single queue, as on AMD GPUs, still decodes: the decoder's
+    /// compute and transfer work runs on the compute family, and only the codec a family
+    /// decodes counts as decodable.
     #[test]
-    fn a_single_graphics_queue_leaves_ffmpeg_the_compute_family() -> googletest::Result<()> {
+    fn a_single_graphics_queue_leaves_the_decoder_the_compute_family() -> googletest::Result<()> {
         let plan = QueuePlan::new(
             &[
                 family(0, GRAPHICS, NONE),
@@ -218,24 +199,17 @@ mod tests {
             BOTH_CODECS,
         )?;
         assert_that!((plan.decode, plan.compute, plan.transfer), eq((2, 1, 1)));
-        let owners: Vec<(u32, Owner)> = plan
-            .families
-            .iter()
-            .map(|planned| (planned.caps.index, planned.owner))
-            .collect();
+        let indices: Vec<u32> = plan.families.iter().map(|family| family.index).collect();
+        assert_that!(indices, eq(&vec![1, 2]));
         assert_that!(
-            owners,
-            eq(&vec![
-                (1, Owner::Ffmpeg),
-                (2, Owner::Ffmpeg),
-                (0, Owner::Wgpu)
-            ])
+            (plan.decodes(Codec::H265), plan.decodes(Codec::H264)),
+            eq((true, false))
         );
         Ok(())
     }
 
-    /// A device whose only compute family is wgpu's would have FFmpeg submit to wgpu's
-    /// queue, so it gets no plan; neither does one without a decode family for the
+    /// A device whose only compute family is wgpu's would have the decoder submit to
+    /// wgpu's queue, so it gets no plan; neither does one without a decode family for the
     /// wanted codecs.
     #[test]
     fn devices_without_separate_queues_get_no_plan() {

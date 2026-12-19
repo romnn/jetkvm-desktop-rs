@@ -19,8 +19,8 @@ pub struct ReadyFrame {
     pub frame: DecodedFrame,
     /// How its access unit got here.
     pub times: FrameTimes,
-    /// When the decoder handed the picture out.
-    pub decoded_at: Instant,
+    /// When the decoder handed the picture out, complete on the GPU.
+    pub handed_out: Instant,
 }
 
 /// How one access unit fared on its way to the screen, logged once, where its way ends.
@@ -46,10 +46,16 @@ pub enum Fate {
     NoPicture,
     /// Decoding it failed.
     Failed,
-    /// A newer picture replaced its picture before the renderer took it.
-    Replaced,
-    /// The renderer took its picture at `taken` and presented it by `presented`.
-    Presented { taken: Instant, presented: Instant },
+    /// The decoder handed its picture out at `handed_out`, and a newer picture replaced it
+    /// before the renderer took it.
+    Replaced { handed_out: Instant },
+    /// The decoder handed its picture out at `handed_out`, and the renderer took it at
+    /// `taken` and presented it by `presented`.
+    Presented {
+        handed_out: Instant,
+        taken: Instant,
+        presented: Instant,
+    },
 }
 
 impl FrameTimes {
@@ -70,12 +76,22 @@ impl FrameTimes {
             contiguous,
         } = self.intake;
         let after = |time: Instant| Millis(Some(time.saturating_duration_since(first_read)));
-        let (fate, taken, presented) = match fate {
-            Fate::Superseded => ("superseded", Millis(None), Millis(None)),
-            Fate::NoPicture => ("no picture", Millis(None), Millis(None)),
-            Fate::Failed => ("failed", Millis(None), Millis(None)),
-            Fate::Replaced => ("replaced", Millis(None), Millis(None)),
-            Fate::Presented { taken, presented } => ("presented", after(taken), after(presented)),
+        let none = || Millis(None);
+        let (fate, handed_out, taken, presented) = match fate {
+            Fate::Superseded => ("superseded", none(), none(), none()),
+            Fate::NoPicture => ("no picture", none(), none(), none()),
+            Fate::Failed => ("failed", none(), none(), none()),
+            Fate::Replaced { handed_out } => ("replaced", after(handed_out), none(), none()),
+            Fate::Presented {
+                handed_out,
+                taken,
+                presented,
+            } => (
+                "presented",
+                after(handed_out),
+                after(taken),
+                after(presented),
+            ),
         };
         tracing::debug!(
             rtp_time,
@@ -88,6 +104,7 @@ impl FrameTimes {
             handed_over_ms = %after(handed_over),
             dequeued_ms = %after(self.dequeued),
             decode_ms = %Millis(Some(self.decoded.saturating_duration_since(self.dequeued))),
+            handed_out_ms = %handed_out,
             taken_ms = %taken,
             presented_ms = %presented,
             fate,
@@ -163,6 +180,11 @@ impl<T> FrameSlot<T> {
         self.state.lock().notified = false;
     }
 
+    /// Whether a value waits to be taken.
+    pub fn is_waiting(&self) -> bool {
+        self.state.lock().value.is_some()
+    }
+
     /// Takes the newest value, if one arrived since the last call.
     pub fn take(&self) -> Option<T> {
         let mut state = self.state.lock();
@@ -234,14 +256,17 @@ pub fn spawn_decoder(
                         let ready = ReadyFrame {
                             frame,
                             times,
-                            decoded_at: Instant::now(),
+                            handed_out: Instant::now(),
                         };
                         let Put {
                             needs_wakeup,
                             replaced,
                         } = slot.put(ready);
-                        if let Some(replaced) = replaced {
-                            replaced.times.log(Fate::Replaced);
+                        if let Some(ReadyFrame {
+                            times, handed_out, ..
+                        }) = replaced
+                        {
+                            times.log(Fate::Replaced { handed_out });
                         }
                         if needs_wakeup && proxy.send_event(UserEvent::FrameReady).is_err() {
                             return;
@@ -305,7 +330,9 @@ mod tests {
         let slot = FrameSlot::default();
 
         // The first frame wakes the render thread; the second replaces it silently.
+        assert_that!(slot.is_waiting(), eq(false));
         assert_that!(slot.put(1).needs_wakeup, eq(true));
+        assert_that!(slot.is_waiting(), eq(true));
         let second = slot.put(2);
         assert_that!(second.needs_wakeup, eq(false));
         assert_that!(second.replaced, some(eq(1)));
@@ -318,5 +345,6 @@ mod tests {
         assert_that!(slot.put(3).needs_wakeup, eq(true));
         assert_that!(slot.take(), some(eq(3)));
         assert_that!(slot.take(), none());
+        assert_that!(slot.is_waiting(), eq(false));
     }
 }

@@ -32,6 +32,16 @@ pub struct FrameSize {
     pub height: u32,
 }
 
+impl FrameSize {
+    /// Returns the size of the chroma plane of an NV12 picture of this size.
+    pub(crate) fn chroma(self) -> Self {
+        Self {
+            width: self.width.div_ceil(2),
+            height: self.height.div_ceil(2),
+        }
+    }
+}
+
 /// How the decoded samples map to colours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColorSpace {
@@ -52,9 +62,9 @@ pub enum ColorMatrix {
 
 /// A decoded picture, owning whatever memory backs it.
 ///
-/// The storage is private to the platform's decoder: a picture still in the decoder's GPU
-/// memory, or NV12 planes in host memory, which on macOS is a locked CoreVideo pixel buffer
-/// the GPU shares.
+/// The storage is private to the platform's decoder: images on the GPU that the decoder
+/// copied the picture into, or NV12 planes in host memory, which on macOS is a locked
+/// CoreVideo pixel buffer the GPU shares.
 /// Dropping the frame releases that storage, so the renderer keeps a frame alive until its
 /// GPU work no longer needs it.
 pub struct DecodedFrame {
@@ -70,8 +80,7 @@ pub(crate) enum Picture {
                   picture type is uninhabited"
     )]
     Host(platform::HostPicture),
-    /// A picture in the decoder's GPU memory, which the platform's
-    /// [`GpuCopier`](platform::GpuCopier) copies into the renderer's textures.
+    /// NV12 planes in images on the GPU, which the renderer samples where they are.
     #[allow(
         dead_code,
         reason = "only some platforms and backends produce GPU pictures; elsewhere the \
@@ -125,7 +134,6 @@ pub(crate) struct Plane<'a> {
 }
 
 /// The textures the renderer samples: luma as `R8Unorm` and chroma as `Rg8Unorm`.
-#[derive(Clone)]
 pub(crate) struct PlaneTextures {
     pub(crate) luma: wgpu::Texture,
     pub(crate) chroma: wgpu::Texture,

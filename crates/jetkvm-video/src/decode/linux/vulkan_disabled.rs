@@ -3,7 +3,7 @@
 
 use super::Backend;
 
-pub(crate) use crate::decode::host_only::{GpuCopier, GpuPicture};
+pub(crate) use crate::decode::host_only::GpuPicture;
 pub use crate::decode::host_only::{VideoContext, request_device};
 
 pub(super) fn backend(_video: &VideoContext) -> Option<Box<dyn Backend>> {

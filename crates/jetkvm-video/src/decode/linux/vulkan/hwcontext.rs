@@ -8,7 +8,6 @@ use ffmpeg_sys_next as ffi;
 use wgpu::hal;
 
 use super::SharedVulkan;
-use super::queues::Owner;
 use crate::decode::linux::DecodeError;
 use crate::decode::linux::ffmpeg::{BufferRef, check};
 
@@ -161,20 +160,15 @@ fn count(length: usize) -> c_int {
 
 /// Fills FFmpeg's queue family table from the shared device's queue plan.
 ///
-/// FFmpeg uses queues `0..num` of the first family that serves each purpose, and shares
-/// its frames with every listed family; `wgpu`'s family comes last with no queues for
-/// FFmpeg, listed so the render thread may read the frames.
+/// FFmpeg uses queue 0 of the first family that serves each purpose, and shares its frames
+/// with every listed family; `wgpu`'s family is not listed, as nothing on it touches them.
 fn describe_queues(shared: &SharedVulkan, vulkan: &mut ffi::AVVulkanDeviceContext) {
-    let plan = &shared.queues;
     let mut listed: c_int = 0;
-    for (slot, planned) in vulkan.qf.iter_mut().zip(&plan.families) {
-        slot.idx = planned.caps.index.cast_signed();
-        slot.num = match planned.owner {
-            Owner::Ffmpeg => 1,
-            Owner::Wgpu => 0,
-        };
-        slot.flags = planned.caps.flags.as_raw();
-        slot.video_caps = planned.caps.video_ops.as_raw().cast_signed();
+    for (slot, family) in vulkan.qf.iter_mut().zip(&shared.queues.families) {
+        slot.idx = family.index.cast_signed();
+        slot.num = 1;
+        slot.flags = family.flags.as_raw();
+        slot.video_caps = family.video_ops.as_raw().cast_signed();
         listed += 1;
     }
     // FFmpeg 7 and 8 also read the deprecated per-purpose queue fields, which FFmpeg 9

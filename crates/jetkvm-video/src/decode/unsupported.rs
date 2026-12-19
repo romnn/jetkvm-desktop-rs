@@ -7,7 +7,7 @@ use crate::frame::{AccessUnit, ColorSpace, DecodedFrame, FrameSize, Nv12};
 #[error("hardware decoding is not implemented on this platform")]
 pub struct DecodeError;
 
-pub(crate) use crate::decode::host_only::{GpuCopier, GpuPicture};
+pub(crate) use crate::decode::host_only::GpuPicture;
 pub use crate::decode::host_only::{VideoContext, request_device};
 
 pub(crate) struct Decoder;

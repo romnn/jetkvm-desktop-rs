@@ -15,8 +15,10 @@ use jetkvm_video::{GraphicsDevice, VideoContext, VideoRenderer, Viewport};
 use tokio::sync::Notify;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
-use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
+use winit::event::{
+    ElementState, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent,
+};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::PhysicalKey;
 use winit::window::{Window, WindowId};
 
@@ -27,6 +29,9 @@ use crate::input::ScrollAccumulator;
 use crate::keymap;
 use crate::pipeline::{Fate, FrameSlot, ReadyFrame};
 use crate::terminal::TerminalPanel;
+
+/// How long a redraw that has to wait for the GPU lets pass before it looks again.
+const GPU_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
 /// The application state across the window's lifetime.
 pub struct App {
@@ -54,6 +59,8 @@ pub struct App {
 /// What exists only while the window does.
 struct View {
     window: Arc<Window>,
+    /// Creates the surface again when it is lost.
+    instance: wgpu::Instance,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -61,12 +68,25 @@ struct View {
     /// the whole device.
     video_context: VideoContext,
     config: wgpu::SurfaceConfiguration,
+    /// What the surface needs before the next draw, if anything.
+    repair: Option<SurfaceRepair>,
     /// How often the surface was configured again, for the latency log.
     reconfigures: u32,
     video: VideoRenderer,
     egui: egui::Context,
     egui_input: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
+}
+
+/// Why the surface has to be configured again; each variant covers the ones before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SurfaceRepair {
+    /// The window's size changed.
+    Resized,
+    /// The swapchain no longer matches the surface.
+    Outdated,
+    /// The surface is gone and has to be created again.
+    Lost,
 }
 
 #[derive(Default)]
@@ -83,14 +103,14 @@ struct Stats {
     frames_per_second: f64,
     /// From the first packet's arrival to the frame's submission for display.
     latency: Duration,
-    /// From the first packet's arrival to the end of decoding.
+    /// From the first packet's arrival to the decoder handing the picture out.
     decode_latency: Duration,
 }
 
 impl Stats {
-    fn record(&mut self, received_at: Instant, decoded_at: Instant, drawn_at: Instant) {
+    fn record(&mut self, received_at: Instant, handed_out: Instant, drawn_at: Instant) {
         self.latency = drawn_at.duration_since(received_at);
-        self.decode_latency = decoded_at.duration_since(received_at);
+        self.decode_latency = handed_out.duration_since(received_at);
         let start = *self.window_start.get_or_insert(drawn_at);
         self.frames_in_window += 1;
         let elapsed = drawn_at.duration_since(start);
@@ -287,35 +307,53 @@ impl App {
         }
     }
 
-    fn redraw(&mut self) {
+    fn redraw(&mut self, event_loop: &ActiveEventLoop) {
         if self.occluded {
             return;
         }
         let Some(view) = self.view.as_mut() else {
             return;
         };
-        // Acknowledge the frame-ready wake-up before acquiring the surface so a skipped
-        // acquire cannot leave `FrameSlot` permanently muted.
+        // Acknowledge the frame-ready wake-up before anything can skip this redraw, so a
+        // skipped redraw cannot leave `FrameSlot` permanently muted.
         self.slot.clear_notified();
+        // Configuring the surface waits for the whole device while the decoder's queues are
+        // held, and replacing a picture in the decoder's images gives them back to the
+        // decoder to write, so both wait until the GPU has finished every draw.
+        // Until then this thread submits nothing and looks again shortly.
+        let waits_for_gpu =
+            (view.repair.is_some() || view.video.draws_decoder_images()) && !view.draws_finished();
+        if waits_for_gpu && (view.repair.is_some() || self.slot.is_waiting()) {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + GPU_POLL_INTERVAL));
+            return;
+        }
+        if let Some(repair) = view.repair.take()
+            && !view.repair_surface(repair)
+        {
+            return;
+        }
         // Acquire the surface before taking the frame, so waiting for the surface cannot
         // age a frame already chosen.
-        let Some((surface_texture, suboptimal)) = view.acquire() else {
+        let Some(surface_texture) = view.acquire() else {
             return;
         };
-        if let Err(err) = view.video.release_finished_copies() {
-            tracing::warn!(%err, "releasing finished picture copies failed");
-        }
-        let timing = self.slot.take().map(|ready| {
+        // A frame that arrived after the check above asks for a redraw of its own.
+        let ready = if waits_for_gpu {
+            None
+        } else {
+            self.slot.take()
+        };
+        let timing = ready.map(|ready| {
             let taken = Instant::now();
             let ReadyFrame {
                 frame,
                 times,
-                decoded_at,
+                handed_out,
             } = ready;
             if let Err(err) = view.video.upload(&view.device, &view.queue, frame) {
                 tracing::warn!(%err, "uploading the decoded picture failed");
             }
-            (times, decoded_at, taken)
+            (times, handed_out, taken)
         });
         let raw_input = view.egui_input.take_egui_input(&view.window);
         let egui = view.egui.clone();
@@ -323,13 +361,14 @@ impl App {
         let output = egui.run_pass(raw_input, |context| action = self.panels(context));
         if let Some(view) = self.view.as_mut() {
             view.draw(surface_texture, output);
-            if let Some((times, decoded_at, taken)) = timing {
+            if let Some((times, handed_out, taken)) = timing {
                 let presented = Instant::now();
-                self.stats.record(times.first_read(), decoded_at, presented);
-                times.log(Fate::Presented { taken, presented });
-            }
-            if suboptimal {
-                view.reconfigure("suboptimal");
+                self.stats.record(times.first_read(), handed_out, presented);
+                times.log(Fate::Presented {
+                    handed_out,
+                    taken,
+                    presented,
+                });
             }
         }
         match action {
@@ -450,11 +489,13 @@ impl View {
         Ok((
             Self {
                 window,
+                instance,
                 surface,
                 device,
                 queue,
                 video_context: video_context.clone(),
                 config,
+                repair: None,
                 reconfigures: 0,
                 video,
                 egui,
@@ -465,14 +506,20 @@ impl View {
         ))
     }
 
-    /// Returns the next surface texture and whether the surface was suboptimal, or `None`
-    /// when this redraw has to be skipped.
-    fn acquire(&mut self) -> Option<(wgpu::SurfaceTexture, bool)> {
+    /// Returns the next surface texture, or `None` when this redraw has to be skipped.
+    fn acquire(&mut self) -> Option<wgpu::SurfaceTexture> {
         match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(texture) => Some((texture, false)),
-            wgpu::CurrentSurfaceTexture::Suboptimal(texture) => Some((texture, true)),
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.reconfigure("outdated");
+            // A suboptimal swapchain still presents correctly, so it is kept until the
+            // window's size changes.
+            wgpu::CurrentSurfaceTexture::Success(texture)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => Some(texture),
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                self.needs(SurfaceRepair::Outdated);
+                self.window.request_redraw();
+                None
+            }
+            wgpu::CurrentSurfaceTexture::Lost => {
+                self.needs(SurfaceRepair::Lost);
                 self.window.request_redraw();
                 None
             }
@@ -488,18 +535,47 @@ impl View {
         }
     }
 
-    /// Configures the surface again, for `reason`, and logs how long that held the decoder
-    /// up.
-    fn reconfigure(&mut self, reason: &'static str) {
+    /// Records that the surface needs `repair` before the next draw.
+    fn needs(&mut self, repair: SurfaceRepair) {
+        self.repair = self.repair.max(Some(repair));
+    }
+
+    /// Whether the GPU has finished every draw submitted so far.
+    fn draws_finished(&self) -> bool {
+        // A lost device runs nothing any more, so there is nothing left to wait for.
+        self.device
+            .poll(wgpu::PollType::Poll)
+            .map_or(true, |status| status.is_queue_empty())
+    }
+
+    /// Configures the surface again, after creating it again when it was lost, and logs how
+    /// long that held the decoder up; returns whether there is a surface to draw on.
+    fn repair_surface(&mut self, repair: SurfaceRepair) -> bool {
+        let replacement = match repair {
+            SurfaceRepair::Resized | SurfaceRepair::Outdated => None,
+            SurfaceRepair::Lost => match self.instance.create_surface(Arc::clone(&self.window)) {
+                Ok(surface) => Some(surface),
+                Err(err) => {
+                    tracing::warn!(%err, "creating the lost surface again failed");
+                    self.needs(SurfaceRepair::Lost);
+                    return false;
+                }
+            },
+        };
         self.reconfigures += 1;
         let requested = Instant::now();
         let locked = self.video_context.with_decoder_queues_locked(|| {
             let locked = Instant::now();
+            if let Some(surface) = replacement {
+                // Replacing the lost surface releases its swapchain, which also waits for
+                // the whole device.
+                self.surface = surface;
+            }
             self.surface.configure(&self.device, &self.config);
             locked
         });
         tracing::debug!(
-            reason,
+            ?repair,
             count = self.reconfigures,
             lock_wait_ms = format_args!(
                 "{:.1}",
@@ -508,6 +584,7 @@ impl View {
             configure_ms = format_args!("{:.1}", locked.elapsed().as_secs_f64() * 1000.0),
             "surface reconfigured"
         );
+        true
     }
 
     /// Tears the window down, dropping the surface while the decoder's queues are held, as
@@ -613,9 +690,12 @@ impl View {
 
     fn resize(&mut self, width: u32, height: u32) {
         let max_dim = self.device.limits().max_texture_dimension_2d.max(1);
-        self.config.width = width.clamp(1, max_dim);
-        self.config.height = height.clamp(1, max_dim);
-        self.reconfigure("resize");
+        let (width, height) = (width.clamp(1, max_dim), height.clamp(1, max_dim));
+        if (width, height) != (self.config.width, self.config.height) {
+            self.config.width = width;
+            self.config.height = height;
+            self.needs(SurfaceRepair::Resized);
+        }
     }
 }
 
@@ -755,6 +835,16 @@ fn files_panel(context: &egui::Context, transfers: &[Transfer]) -> bool {
 }
 
 impl ApplicationHandler<UserEvent> for App {
+    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
+        // The only timer is the one a redraw sets when it waits for the GPU.
+        if matches!(cause, StartCause::ResumeTimeReached { .. }) {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            if let Some(view) = &self.view {
+                view.window.request_redraw();
+            }
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.view.is_some() {
             return;
@@ -856,7 +946,7 @@ impl ApplicationHandler<UserEvent> for App {
                 view.resize(size.width, size.height);
                 view.window.request_redraw();
             }
-            WindowEvent::RedrawRequested => self.redraw(),
+            WindowEvent::RedrawRequested => self.redraw(event_loop),
             WindowEvent::Focused(focused) => {
                 if !focused {
                     self.release_all();

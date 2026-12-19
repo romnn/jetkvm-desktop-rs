@@ -47,25 +47,12 @@ impl GpuPicture {
     pub(crate) fn color_space(&self) -> ColorSpace {
         match *self {}
     }
-}
 
-/// Copies GPU pictures, of which there are none.
-pub(crate) enum GpuCopier {}
-
-impl GpuCopier {
-    pub(crate) fn new(picture: &GpuPicture) -> Result<Self, DecodeError> {
-        match *picture {}
-    }
-
-    pub(crate) fn copy(
+    pub(crate) fn bind_group(
         &mut self,
-        _picture: GpuPicture,
-        _destination: &PlaneTextures,
-    ) -> Result<(), DecodeError> {
-        match *self {}
-    }
-
-    pub(crate) fn retire_finished(&mut self) -> Result<(), DecodeError> {
+        _device: &wgpu::Device,
+        _bind: impl FnOnce(&PlaneTextures) -> wgpu::BindGroup,
+    ) -> Result<wgpu::BindGroup, DecodeError> {
         match *self {}
     }
 }

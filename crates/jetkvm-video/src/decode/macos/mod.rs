@@ -47,7 +47,7 @@ use crate::frame::{
     AccessUnit, Codec, ColorMatrix, ColorSpace, DecodedFrame, FrameSize, Nv12, Plane,
 };
 
-pub(crate) use crate::decode::host_only::{GpuCopier, GpuPicture};
+pub(crate) use crate::decode::host_only::GpuPicture;
 pub use crate::decode::host_only::{VideoContext, request_device};
 
 /// The status of success, which `OSStatus` calls `noErr` and `CVReturn` `kCVReturnSuccess`.

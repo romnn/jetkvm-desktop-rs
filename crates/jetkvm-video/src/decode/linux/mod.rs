@@ -3,7 +3,7 @@
 //! The decoder walks the enabled backends in the order it prefers them:
 //!
 //! - `vulkan`: Vulkan video on the device `wgpu` renders with, each picture copied on the
-//!   GPU into the textures the renderer samples.
+//!   GPU into images the renderer samples.
 //! - `nvdec`: NVDEC through CUDA, each picture read back to host memory.
 //! - `vaapi`: VAAPI, each picture read back to host memory.
 //!
@@ -56,12 +56,8 @@ use crate::decode::stream::{ParameterSets, UnitInfo};
 use crate::frame::{AccessUnit, Codec, DecodedFrame, Picture};
 
 pub(crate) use self::readback::HostPicture;
-pub(crate) use self::vulkan::{GpuCopier, GpuPicture};
+pub(crate) use self::vulkan::GpuPicture;
 pub use self::vulkan::{VideoContext, request_device};
-
-/// Pictures the decoder's pool must hold beyond its own references: the one waiting for
-/// the render thread, and those whose GPU copies are still running.
-const EXTRA_FRAMES: c_int = 4;
 
 /// A decoding failure.
 #[derive(Debug, thiserror::Error)]
@@ -101,6 +97,12 @@ trait Backend: Send {
     /// Returns the kind of FFmpeg hardware device the backend decodes on.
     fn device_type(&self) -> ffi::AVHWDeviceType;
 
+    /// Whether the backend can decode `codec` at all, as far as is known before FFmpeg
+    /// opens a decoder.
+    fn decodes(&self, _codec: Codec) -> bool {
+        true
+    }
+
     /// Creates the FFmpeg hardware device a decoder runs on.
     fn device(&self) -> Result<BufferRef, DecodeError>;
 
@@ -111,7 +113,7 @@ trait Backend: Send {
     }
 
     /// Turns a decoded frame into a picture for the renderer.
-    fn picture(&self, frame: Frame) -> Result<Picture, DecodeError>;
+    fn picture(&mut self, frame: Frame) -> Result<Picture, DecodeError>;
 }
 
 /// Initializes `frames`, the hardware frames FFmpeg describes for a stream, the way the
@@ -272,11 +274,11 @@ impl Decoder {
     }
 
     pub(crate) fn take_picture(&mut self) -> Result<Option<DecodedFrame>, DecodeError> {
-        let (Some(open), Some(backend)) = (self.open.as_mut(), self.backends.get(self.backend))
+        let (Some(open), Some(backend)) = (self.open.as_mut(), self.backends.get_mut(self.backend))
         else {
             return Ok(None);
         };
-        let picture = open.take_picture(backend.as_ref());
+        let picture = open.take_picture(backend.as_mut());
         if picture.is_err() {
             self.open = None;
             self.recovering = true;
@@ -318,7 +320,7 @@ impl OpenDecoder {
         };
         // SAFETY: `avcodec_find_decoder` returns a static descriptor or null.
         let decoder = unsafe { ffi::avcodec_find_decoder(codec_id) };
-        if decoder.is_null() {
+        if decoder.is_null() || !backend.decodes(codec) {
             return Err(DecodeError::Unsupported { codec });
         }
         let wanted =
@@ -351,7 +353,6 @@ impl OpenDecoder {
             // Output each picture as soon as it is decoded, without reordering delay.
             raw.flags |= ffi::AV_CODEC_FLAG_LOW_DELAY.cast_signed();
             raw.thread_count = 1;
-            raw.extra_hw_frames = EXTRA_FRAMES;
         }
         // SAFETY: the context and decoder are valid, and no options are passed.
         check("avcodec_open2", unsafe {
@@ -417,7 +418,7 @@ impl OpenDecoder {
     }
 
     /// Hands the newest picture to the renderer through `backend`.
-    fn take_picture(&mut self, backend: &dyn Backend) -> Result<Option<Picture>, DecodeError> {
+    fn take_picture(&mut self, backend: &mut dyn Backend) -> Result<Option<Picture>, DecodeError> {
         if self.newest.is_empty() {
             return Ok(None);
         }

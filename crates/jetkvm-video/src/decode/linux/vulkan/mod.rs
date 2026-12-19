@@ -1,16 +1,17 @@
 //! The `vulkan` backend: FFmpeg decodes with Vulkan video on the device `wgpu` renders
-//! with, and the render thread copies each picture on the GPU into the textures it samples.
+//! with, and the decoder thread copies each picture it hands out, on the GPU, into images
+//! the renderer samples.
 //!
 //! The copy keeps FFmpeg's decoded images, which it goes on decoding into and referencing,
-//! apart from the textures `wgpu` tracks.
+//! apart from the images `wgpu` samples, and the copy's place on the decoder thread keeps
+//! decoding from ever waiting for the render thread.
 //!
 //! Each queue of the device has one owner:
 //!
-//! - `wgpu` renders and presents on queue 0 of family 0, and the render thread records
-//!   the picture copies on the same queue, so copy, barrier and sampling are ordered on
-//!   it.
-//! - FFmpeg decodes, and prepares new frames, on one queue in each other family it needs,
-//!   and submits under the decoder-queue lock.
+//! - `wgpu` renders and presents on queue 0 of family 0.
+//! - The decoder thread decodes and prepares new frames through FFmpeg, and copies pictures
+//!   out, on one queue in each other family it needs, and submits under the decoder-queue
+//!   lock.
 //! - Work that waits for the whole device to go idle, such as configuring or dropping a
 //!   surface, holds that lock: [`VideoContext::with_decoder_queues_locked`].
 //!
@@ -19,6 +20,7 @@
 mod copy;
 mod device;
 mod hwcontext;
+mod planes;
 mod queues;
 
 use std::ffi::{CStr, c_int};
@@ -29,12 +31,13 @@ use ash::vk;
 use ffmpeg_sys_next as ffi;
 use parking_lot::Mutex;
 
+use self::copy::Copier;
+use self::planes::PlaneSet;
 use self::queues::QueuePlan;
 use super::ffmpeg::{BufferRef, Frame};
 use super::{Backend, DecodeError, FramesSetup};
-use crate::frame::{ColorSpace, FrameSize, Picture};
+use crate::frame::{Codec, ColorSpace, FrameSize, Picture, PlaneTextures};
 
-pub(crate) use self::copy::GpuCopier;
 pub use self::device::request_device;
 
 /// Handle to a Vulkan device shared between `wgpu` and FFmpeg.
@@ -83,25 +86,31 @@ struct SharedVulkan {
     device: wgpu::Device,
     /// The device's function table, valid for as long as `device` lives.
     raw: ash::Device,
-    /// `wgpu`'s queue, on which the render thread also copies pictures.
-    graphics_queue: vk::Queue,
+    /// The decoder thread's compute queue, which FFmpeg and the picture copies share.
+    compute_queue: vk::Queue,
+    /// The device's memory types, for the images pictures are copied into.
+    memory: vk::PhysicalDeviceMemoryProperties,
     instance_extensions: Vec<&'static CStr>,
     device_extensions: Vec<&'static CStr>,
     features: DeviceFeatures,
     queues: QueuePlan,
-    /// Held by FFmpeg around each submission to its queues, and by the render thread
-    /// around work that waits for the whole device.
+    /// Held by the decoder thread around each submission to its queues, and by the render
+    /// thread around work that waits for the whole device.
     decoder_queues: Mutex<()>,
 }
 
 /// Returns the `vulkan` backend when `video` shares a device with Vulkan video.
 pub(super) fn backend(video: &VideoContext) -> Option<Box<dyn Backend>> {
     let shared = Arc::clone(video.shared.as_ref()?);
-    Some(Box::new(VulkanBackend { shared }))
+    let copier = Copier::new(&shared)
+        .inspect_err(|err| tracing::warn!(%err, "preparing the picture copies failed"))
+        .ok()?;
+    Some(Box::new(VulkanBackend { shared, copier }))
 }
 
 struct VulkanBackend {
     shared: Arc<SharedVulkan>,
+    copier: Copier,
 }
 
 impl Backend for VulkanBackend {
@@ -113,6 +122,10 @@ impl Backend for VulkanBackend {
         ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN
     }
 
+    fn decodes(&self, codec: Codec) -> bool {
+        self.shared.queues.decodes(codec)
+    }
+
     fn device(&self) -> Result<BufferRef, DecodeError> {
         hwcontext::create(&self.shared)
     }
@@ -121,59 +134,27 @@ impl Backend for VulkanBackend {
         Some(hwcontext::init_frames)
     }
 
-    fn picture(&self, frame: Frame) -> Result<Picture, DecodeError> {
-        GpuPicture::new(frame, Arc::clone(&self.shared)).map(Picture::Gpu)
+    fn picture(&mut self, frame: Frame) -> Result<Picture, DecodeError> {
+        let size = picture_size(&frame)?;
+        let color_space = frame.color_space();
+        let planes = self.copier.copy(frame, size)?;
+        Ok(Picture::Gpu(GpuPicture {
+            planes,
+            size,
+            color_space,
+        }))
     }
 }
 
-/// A decoded picture still in FFmpeg's frame pool, to be copied by a [`GpuCopier`].
-///
-/// Holding it keeps FFmpeg from reusing the frame.
+/// A decoded picture in the set of images the decoder copied it into; dropping it gives the
+/// set back to the decoder.
 pub(crate) struct GpuPicture {
-    frame: Frame,
-    shared: Arc<SharedVulkan>,
+    planes: PlaneSet,
     size: FrameSize,
     color_space: ColorSpace,
 }
 
 impl GpuPicture {
-    /// Checks that `frame` is a Vulkan frame with its `AVVkFrame`, whose picture lies within
-    /// the frames of its pool; the decoder accepted only single-image NV12 pools.
-    fn new(frame: Frame, shared: Arc<SharedVulkan>) -> Result<Self, DecodeError> {
-        let raw = frame.get();
-        if raw.format != ffi::AVPixelFormat::AV_PIX_FMT_VULKAN as c_int {
-            return Err(DecodeError::PixelFormat(raw.format));
-        }
-        let (Ok(width), Ok(height)) = (u32::try_from(raw.width), u32::try_from(raw.height)) else {
-            return Err(DecodeError::PixelFormat(raw.format));
-        };
-        // SAFETY: the frame's reference keeps its frames context alive, and nothing writes
-        // the fields read here once the context is initialized.
-        let frames = unsafe { frames_context(raw)?.as_ref() };
-        let (Ok(pool_width), Ok(pool_height)) =
-            (u32::try_from(frames.width), u32::try_from(frames.height))
-        else {
-            return Err(DecodeError::PixelFormat(raw.format));
-        };
-        let fits = width > 0 && height > 0 && width <= pool_width && height <= pool_height;
-        if !fits {
-            return Err(DecodeError::PixelFormat(raw.format));
-        }
-        if raw.data.first().is_none_or(|data| data.is_null()) {
-            return Err(DecodeError::Gpu {
-                step: "vulkan_frame",
-                message: "the decoded frame has no AVVkFrame".into(),
-            });
-        }
-        let color_space = frame.color_space();
-        Ok(Self {
-            frame,
-            shared,
-            size: FrameSize { width, height },
-            color_space,
-        })
-    }
-
     pub(crate) fn size(&self) -> FrameSize {
         self.size
     }
@@ -181,6 +162,53 @@ impl GpuPicture {
     pub(crate) fn color_space(&self) -> ColorSpace {
         self.color_space
     }
+
+    /// Returns the bind group the renderer samples the picture through, which `bind` makes
+    /// from the picture's textures the first time the renderer meets its set of images.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError::Gpu`] when `device` is not the Vulkan device the picture was
+    /// decoded on.
+    pub(crate) fn bind_group(
+        &mut self,
+        device: &wgpu::Device,
+        bind: impl FnOnce(&PlaneTextures) -> wgpu::BindGroup,
+    ) -> Result<wgpu::BindGroup, DecodeError> {
+        self.planes.bind_group(device, bind)
+    }
+}
+
+/// Returns the size of the picture in `frame` after checking that it is a Vulkan frame with
+/// its `AVVkFrame`, whose picture lies within the frames of its pool; the decoder accepted
+/// only single-image NV12 pools.
+fn picture_size(frame: &Frame) -> Result<FrameSize, DecodeError> {
+    let raw = frame.get();
+    if raw.format != ffi::AVPixelFormat::AV_PIX_FMT_VULKAN as c_int {
+        return Err(DecodeError::PixelFormat(raw.format));
+    }
+    let (Ok(width), Ok(height)) = (u32::try_from(raw.width), u32::try_from(raw.height)) else {
+        return Err(DecodeError::PixelFormat(raw.format));
+    };
+    // SAFETY: the frame's reference keeps its frames context alive, and nothing writes the
+    // fields read here once the context is initialized.
+    let frames = unsafe { frames_context(raw)?.as_ref() };
+    let (Ok(pool_width), Ok(pool_height)) =
+        (u32::try_from(frames.width), u32::try_from(frames.height))
+    else {
+        return Err(DecodeError::PixelFormat(raw.format));
+    };
+    let fits = width > 0 && height > 0 && width <= pool_width && height <= pool_height;
+    if !fits {
+        return Err(DecodeError::PixelFormat(raw.format));
+    }
+    if raw.data.first().is_none_or(|data| data.is_null()) {
+        return Err(DecodeError::Gpu {
+            step: "vulkan_frame",
+            message: "the decoded frame has no AVVkFrame".into(),
+        });
+    }
+    Ok(FrameSize { width, height })
 }
 
 /// Returns the frames context of a hardware frame, which the frame's reference keeps alive.

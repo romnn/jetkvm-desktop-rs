@@ -18,7 +18,7 @@ wgpu = "30"
 [features]
 default = ["vulkan", "nvdec", "vaapi"]
 # Linux decode backends, tried in this order; a Linux build needs at least one.
-# Vulkan video, with each picture copied on the GPU into the textures the renderer samples.
+# Vulkan video, with each picture copied on the GPU into images the renderer samples.
 vulkan = ["dep:ash", "dep:parking_lot"]
 # NVDEC through CUDA, with each picture read back to host memory.
 nvdec = []

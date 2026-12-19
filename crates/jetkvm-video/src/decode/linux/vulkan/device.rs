@@ -18,7 +18,7 @@ const VIDEO_DECODE_H264: &CStr = c"VK_KHR_video_decode_h264";
 const VIDEO_DECODE_H265: &CStr = c"VK_KHR_video_decode_h265";
 const VIDEO_MAINTENANCE1: &CStr = c"VK_KHR_video_maintenance1";
 
-/// Each planned family gets one queue.
+/// `wgpu`'s family and each planned family get one queue.
 const QUEUE_PRIORITIES: [f32; 1] = [1.0];
 
 /// Creates a `wgpu` device on `adapter`, shared with FFmpeg's Vulkan video decoder when
@@ -176,6 +176,7 @@ fn open_shared(adapter: &wgpu::Adapter) -> Option<GraphicsDevice> {
     let (
         open,
         instance_extensions,
+        memory,
         VideoSupport {
             features, queues, ..
         },
@@ -190,12 +191,19 @@ fn open_shared(adapter: &wgpu::Adapter) -> Option<GraphicsDevice> {
             &limits,
             &memory_hints,
         )?;
-        let instance_extensions = hal_adapter.shared_instance().extensions().to_vec();
-        (open, instance_extensions, support)
+        let instance = hal_adapter.shared_instance();
+        // SAFETY: the instance and physical device are valid handles owned by the adapter.
+        let memory = unsafe {
+            instance
+                .raw_instance()
+                .get_physical_device_memory_properties(hal_adapter.raw_physical_device())
+        };
+        (open, instance.extensions().to_vec(), memory, support)
     };
     let device_extensions = open.device.enabled_device_extensions().to_vec();
     let raw = open.device.raw_device().clone();
-    let graphics_queue = open.device.raw_queue();
+    // SAFETY: the device was created with one queue of the compute family, as planned.
+    let compute_queue = unsafe { raw.get_device_queue(queues.compute, 0) };
 
     let descriptor = wgpu::DeviceDescriptor {
         label: Some("jetkvm"),
@@ -217,7 +225,8 @@ fn open_shared(adapter: &wgpu::Adapter) -> Option<GraphicsDevice> {
     let shared = Arc::new(SharedVulkan {
         device: device.clone(),
         raw,
-        graphics_queue,
+        compute_queue,
+        memory,
         instance_extensions,
         device_extensions,
         features,
@@ -233,8 +242,8 @@ fn open_shared(adapter: &wgpu::Adapter) -> Option<GraphicsDevice> {
     })
 }
 
-/// Opens the HAL device with the extensions, features and queues `support` lists added to
-/// `wgpu`'s own.
+/// Opens the HAL device with `wgpu`'s extensions, features and queue, the first of family 0,
+/// and those `support` lists.
 fn open_hal(
     hal_adapter: &hal::vulkan::Adapter,
     support: &VideoSupport,
@@ -255,19 +264,17 @@ fn open_hal(
         .sampler_ycbcr_conversion(features.sampler_ycbcr_conversion);
     let mut maintenance1 = vk::PhysicalDeviceVideoMaintenance1FeaturesKHR::default()
         .video_maintenance1(features.video_maintenance1);
-    let queue_infos: Vec<vk::DeviceQueueCreateInfo<'static>> = queues
-        .families
-        .iter()
-        .map(|planned| {
+    let queue_infos: Vec<vk::DeviceQueueCreateInfo<'static>> = std::iter::once(0)
+        .chain(queues.families.iter().map(|family| family.index))
+        .map(|index| {
             vk::DeviceQueueCreateInfo::default()
-                .queue_family_index(planned.caps.index)
+                .queue_family_index(index)
                 .queue_priorities(&QUEUE_PRIORITIES)
         })
         .collect();
 
     // SAFETY: every extension and feature added was found supported by `probe`, none of
-    // `wgpu`'s is removed, and the queue plan keeps family 0, on which `wgpu` takes
-    // queue 0.
+    // `wgpu`'s is removed, and family 0, on which `wgpu` takes queue 0, keeps its queue.
     unsafe {
         hal_adapter.open_with_callback(
             required_features,
