@@ -109,7 +109,7 @@ the **Machine** menu powers the target on and off.
 It sits in the menu bar on macOS, and in the panel on Linux and Windows.
 
 - **ATX extension:** <kbd>Press Power Button</kbd>, <kbd>Force Off</kbd>, which holds the button
-  for 5 seconds, and <kbd>Reset</kbd>.
+  for 5 seconds and on some machines starts one that is off, and <kbd>Reset</kbd>.
   Like the button itself, a press starts the machine, puts it to sleep or shuts it down,
   depending on its state.
 - **DC extension:** <kbd>Power On</kbd> and <kbd>Power Off</kbd> switch the supply.
@@ -132,7 +132,8 @@ jetkvm-desktop machine power-button 192.168.1.50
 jetkvm-desktop machine wake 192.168.1.50 --device nas --yes
 ```
 
-It asks on a terminal and needs `--yes` without one.
+It asks on a terminal and needs `--yes` without one; `wake` with `--yes` needs `--device`.
+A device with a password asks for it on the terminal.
 It opens a session of its own, which takes over from a window on the same device, even when the
 action is then cancelled.
 

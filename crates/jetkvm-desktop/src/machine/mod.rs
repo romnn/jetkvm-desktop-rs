@@ -26,21 +26,28 @@ use winit::event_loop::EventLoopProxy;
 
 use crate::UserEvent;
 
-pub use self::menu::MenuPick;
+pub use self::menu::{MenuPick, prepare_event_loop};
 
 /// The power controls of the current session, and what the user asked of them.
 pub struct Machine {
     /// The device's address, which names the machine in the confirmation.
     address: String,
-    /// What the device offers, `None` without a session or until it has been read.
-    power: Option<Power>,
+    /// What the device offers, empty without a session or until it has been read.
+    offers: Vec<Offer>,
     /// The extension's latest report.
     reading: Option<Reading>,
-    /// The action waiting for confirmation.
-    pending: Option<Offer>,
+    /// The action waiting for confirmation, which owns all input meanwhile.
+    pending: Option<Confirmation>,
     /// The last action sent.
     sent: Option<Sent>,
     menu: menu::Menu,
+}
+
+/// An action waiting for the user's answer.
+struct Confirmation {
+    offer: Offer,
+    /// Whether the dialog has been drawn, after which Cancel has had the focus once.
+    shown: bool,
 }
 
 /// An action sent to the device.
@@ -50,25 +57,16 @@ struct Sent {
     outcome: Option<Result<(), String>>,
 }
 
-/// An item of the Machine menu, disabled without an offer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Entry {
-    label: String,
-    offer: Option<Offer>,
-}
-
 impl Machine {
     pub fn new(address: String, proxy: &EventLoopProxy<UserEvent>) -> Self {
-        let mut machine = Self {
+        Self {
             address,
-            power: None,
+            offers: Vec::new(),
             reading: None,
             pending: None,
             sent: None,
             menu: menu::Menu::new(proxy),
-        };
-        machine.refresh_menu();
-        machine
+        }
     }
 
     /// Puts the menu in place, once the event loop runs.
@@ -76,12 +74,17 @@ impl Machine {
         self.menu.install();
     }
 
-    /// Takes what the device offers, read once in a session; a reading pushed while it was
-    /// read is newer than the one it carries.
-    pub fn set_power(&mut self, power: Power) {
-        self.reading = self.reading.or(power.reading);
-        self.power = Some(power);
-        self.refresh_menu();
+    /// Takes what the device offers, read once in a session.
+    pub fn set_power(&mut self, power: &Power) {
+        self.offers = power.offers();
+        self.menu.set_offers(&self.offers);
+        self.update_menu();
+    }
+
+    /// Takes the reading made as the session connected, unless the device pushed a newer
+    /// one first.
+    pub fn set_first_reading(&mut self, reading: Reading) {
+        self.reading.get_or_insert(reading);
     }
 
     /// Takes a reading the device pushed.
@@ -91,21 +94,31 @@ impl Machine {
 
     /// Forgets the session's controls, and closes its confirmation without sending.
     pub fn session_ended(&mut self) {
-        self.power = None;
+        self.offers.clear();
         self.reading = None;
         self.pending = None;
-        self.refresh_menu();
+        self.menu.set_offers(&self.offers);
+        self.update_menu();
     }
 
-    /// Opens the confirmation for a menu pick that is still on offer; returns whether it
-    /// opened.
-    pub fn on_menu(&mut self, pick: MenuPick) -> bool {
-        if self.pending.is_some() || self.sending() {
-            return false;
+    /// Asks for confirmation of a click on the menu bar's item, if it is still on offer.
+    pub fn on_menu(&mut self, pick: MenuPick) {
+        if let Some(offer) = self.menu.picked(pick) {
+            self.ask(offer);
         }
-        self.pending = self.menu.picked(pick);
-        self.refresh_menu();
-        self.pending.is_some()
+    }
+
+    /// Asks for confirmation of `offer`, unless a confirmation is open or a call is in
+    /// flight.
+    pub fn ask(&mut self, offer: Offer) {
+        if self.pending.is_some() || self.sending() || !self.offers.contains(&offer) {
+            return;
+        }
+        self.pending = Some(Confirmation {
+            offer,
+            shown: false,
+        });
+        self.update_menu();
     }
 
     /// Whether a confirmation is open, which keeps all input from the target.
@@ -118,13 +131,13 @@ impl Machine {
         if let Some(sent) = &mut self.sent {
             sent.outcome = Some(outcome);
         }
-        self.refresh_menu();
+        self.update_menu();
     }
 
     /// Draws the Machine part of the status panel: the menu, where the window has it, the
-    /// power state and the last action.
-    pub fn show_status(&self, ui: &mut egui::Ui) {
-        self.menu.show(ui);
+    /// power state and the last action; returns the item the user clicked.
+    pub fn show_status(&self, ui: &mut egui::Ui) -> Option<Offer> {
+        let picked = self.menu.show(ui, &self.offers, self.enabled());
         ui.label(match self.reading {
             None => "Power state unknown".into(),
             Some(Reading::Atx(AtxState {
@@ -142,40 +155,40 @@ impl Machine {
                 Some(Err(reason)) => format!("{label}: outcome unknown, {reason}"),
             });
         }
+        picked
     }
 
     /// Draws the confirmation while an action waits for it; returns the action once the
     /// user confirmed it, which consumes the confirmation.
     ///
-    /// Cancel keeps the focus, so Enter cancels as Escape does; the action needs a click,
-    /// or Tab and Enter.
+    /// Cancel takes the focus as the dialog opens, so Enter cancels as Escape does, and
+    /// cancelling wins over a confirmation in the same frame.
     pub fn show_confirmation(&mut self, context: &egui::Context) -> Option<Offer> {
-        let offer = self.pending.as_ref()?;
-        let mut confirmed = None;
+        let Confirmation { offer, shown } = self.pending.as_mut()?;
+        let mut cancel_clicked = false;
+        let mut confirm_clicked = false;
         let modal = egui::Modal::new(egui::Id::unique("power-confirmation")).show(context, |ui| {
             ui.set_max_width(360.0);
             ui.label(question(offer, &self.address));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let cancel = ui.button("Cancel");
-                if ui.memory(|memory| memory.focused().is_none()) {
+                if !*shown || ui.memory(|memory| memory.focused().is_none()) {
                     cancel.request_focus();
                 }
-                if cancel.clicked() {
-                    confirmed = Some(false);
-                }
-                if ui.button(label(offer)).clicked() {
-                    confirmed = Some(true);
-                }
+                cancel_clicked = cancel.clicked();
+                confirm_clicked = ui.button(label(offer)).clicked();
             });
         });
-        if modal.should_close() {
-            confirmed.get_or_insert(false);
+        *shown = true;
+        // Escape or a click beside the dialog cancels, whatever else this frame clicked.
+        let cancelled = cancel_clicked || modal.should_close();
+        if !cancelled && !confirm_clicked {
+            return None;
         }
-        let confirmed = confirmed?;
-        let offer = self.pending.take();
-        self.refresh_menu();
-        offer.filter(|_| confirmed)
+        let Confirmation { offer, .. } = self.pending.take()?;
+        self.update_menu();
+        (!cancelled).then_some(offer)
     }
 
     /// Sends a confirmed action once; its outcome arrives as [`UserEvent::PowerSent`].
@@ -190,7 +203,7 @@ impl Machine {
             label: label(&offer),
             outcome: None,
         });
-        self.refresh_menu();
+        self.update_menu();
         runtime.spawn({
             let session = session.clone();
             let proxy = proxy.clone();
@@ -215,30 +228,15 @@ impl Machine {
             .is_some_and(|sent| sent.outcome.is_none())
     }
 
-    /// Shows the offers in the menu, disabled while a confirmation is open or a call is in
+    /// Whether the menu takes clicks: not while a confirmation is open or a call is in
     /// flight.
-    fn refresh_menu(&mut self) {
-        let offers = self.power.as_ref().map(Power::offers).unwrap_or_default();
-        let enabled = self.pending.is_none() && !self.sending();
-        self.menu.update(&entries(&offers, enabled));
+    fn enabled(&self) -> bool {
+        self.pending.is_none() && !self.sending()
     }
-}
 
-/// The menu's items for `offers`, or one disabled item saying there are none.
-fn entries(offers: &[Offer], enabled: bool) -> Vec<Entry> {
-    if offers.is_empty() {
-        return vec![Entry {
-            label: "No power control".into(),
-            offer: None,
-        }];
+    fn update_menu(&self) {
+        self.menu.set_enabled(self.enabled());
     }
-    offers
-        .iter()
-        .map(|offer| Entry {
-            label: label(offer),
-            offer: enabled.then(|| offer.clone()),
-        })
-        .collect()
 }
 
 fn label(offer: &Offer) -> String {
@@ -261,7 +259,8 @@ fn question(offer: &Offer, address: &str) -> String {
         ),
         Action::ForceOff => format!(
             "Force off the machine at {address} by holding its power button for 5 seconds? \
-             Unsaved work on it is lost."
+             Unsaved work on it is lost. \
+             On some machines, the hold starts a machine that is off."
         ),
         Action::Reset => {
             format!("Reset the machine at {address}? Unsaved work on it is lost.")
@@ -299,40 +298,25 @@ mod tests {
                     broadcast_ip: None,
                 })
                 .collect(),
-            reading: None,
         }
     }
 
-    fn labels(entries: &[Entry]) -> Vec<&str> {
-        entries.iter().map(|entry| entry.label.as_str()).collect()
-    }
-
-    /// The menu names each action for what the hardware does, and greys every item out while
-    /// a confirmation is open or a call is in flight.
+    /// The menu names each action for what the hardware does.
     #[test]
-    fn the_menu_names_what_the_hardware_does() {
-        let atx = power(Some(Extension::Atx), &["nas"]).offers();
-        let enabled = entries(&atx, true);
+    fn labels_name_what_the_hardware_does() {
+        let labels = |power: Power| -> Vec<String> { power.offers().iter().map(label).collect() };
         assert_that!(
-            labels(&enabled),
+            labels(power(Some(Extension::Atx), &["nas"])),
             elements_are![
-                eq(&"Press Power Button"),
-                eq(&"Force Off"),
-                eq(&"Reset"),
-                eq(&"Wake nas")
+                eq("Press Power Button"),
+                eq("Force Off"),
+                eq("Reset"),
+                eq("Wake nas")
             ]
         );
-        assert_that!(enabled, each(field!(Entry.offer, some(anything()))));
-        assert_that!(entries(&atx, false), each(field!(Entry.offer, none())));
-
-        let dc = power(Some(Extension::Dc), &[]).offers();
         assert_that!(
-            labels(&entries(&dc, true)),
-            elements_are![eq(&"Power On"), eq(&"Power Off")]
-        );
-        assert_that!(
-            entries(&[], true),
-            elements_are![field!(Entry.offer, none())]
+            labels(power(Some(Extension::Dc), &[])),
+            elements_are![eq("Power On"), eq("Power Off")]
         );
     }
 
@@ -353,7 +337,8 @@ mod tests {
                 ),
                 eq(
                     "Force off the machine at 192.168.1.50 by holding its power button for 5 \
-                    seconds? Unsaved work on it is lost."
+                    seconds? Unsaved work on it is lost. On some machines, the hold starts a \
+                    machine that is off."
                 ),
                 eq("Reset the machine at 192.168.1.50? Unsaved work on it is lost."),
                 eq("Wake nas (00:11:22:33:44:55) with a Wake-on-LAN packet from 192.168.1.50?"),

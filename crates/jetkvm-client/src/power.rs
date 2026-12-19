@@ -13,15 +13,13 @@ use serde_json::{Value, json};
 use crate::session::{CallError, Session};
 
 /// What the device can power the target with, as read once per session.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Power {
     /// The active power extension, `None` for none or another extension such as the serial
     /// console.
     pub extension: Option<Extension>,
     /// The machines the device can wake, whatever its extension.
     pub wake_on_lan: Vec<WakeOnLanDevice>,
-    /// What the extension reported when it was read.
-    pub reading: Option<Reading>,
 }
 
 /// A power extension the device can have.
@@ -102,26 +100,20 @@ struct Request {
 }
 
 impl Power {
-    /// Reads the device's active extension, what that extension reports, and the
-    /// Wake-on-LAN machines in its settings.
+    /// Reads the device's active extension and the Wake-on-LAN machines in its settings.
     ///
     /// # Errors
     ///
     /// Returns [`CallError`] when a call fails or its answer is not understood.
     pub async fn fetch(session: &Session) -> Result<Self, CallError> {
         let extension: String = call(session, "getActiveExtension").await?;
-        let reading = match extension.as_str() {
-            "atx-power" => Some(Reading::Atx(call(session, "getATXState").await?)),
-            "dc-power" => Some(Reading::Dc(call(session, "getDCPowerState").await?)),
-            _ => None,
-        };
         Ok(Self {
-            extension: reading.map(|reading| match reading {
-                Reading::Atx(_) => Extension::Atx,
-                Reading::Dc(_) => Extension::Dc,
-            }),
+            extension: match extension.as_str() {
+                "atx-power" => Some(Extension::Atx),
+                "dc-power" => Some(Extension::Dc),
+                _ => None,
+            },
             wake_on_lan: call(session, "getWakeOnLanDevices").await?,
-            reading,
         })
     }
 
@@ -140,6 +132,18 @@ impl Power {
 }
 
 impl Reading {
+    /// Reads what `extension` reports now.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallError`] when the call fails or its answer is not understood.
+    pub async fn fetch(session: &Session, extension: Extension) -> Result<Self, CallError> {
+        Ok(match extension {
+            Extension::Atx => Self::Atx(call(session, "getATXState").await?),
+            Extension::Dc => Self::Dc(call(session, "getDCPowerState").await?),
+        })
+    }
+
     /// Parses an `atxState` or `dcState` event, which the device sends whenever that
     /// extension reports; returns `None` for any other event.
     ///
@@ -235,7 +239,6 @@ mod tests {
         Power {
             extension,
             wake_on_lan,
-            reading: None,
         }
     }
 
@@ -260,15 +263,11 @@ mod tests {
         Request { method, params }
     }
 
-    /// The ATX extension offers its buttons whatever its LEDs say: the short press, the
-    /// long press and reset.
+    /// The ATX extension offers its buttons, which need no reading of its LEDs: the short
+    /// press, the long press and reset.
     #[test]
-    fn atx_offers_its_buttons() -> googletest::Result<()> {
-        let mut atx = power(Some(Extension::Atx), Vec::new());
-        // A silent board with its power LED off changes nothing.
-        atx.reading = Some(Reading::Atx(serde_json::from_value(
-            json!({"power": false, "hdd": false, "responding": false}),
-        )?));
+    fn atx_offers_its_buttons() {
+        let atx = power(Some(Extension::Atx), Vec::new());
         assert_that!(
             actions(&atx),
             elements_are![
@@ -291,7 +290,6 @@ mod tests {
                 eq(&request("setATXPowerAction", json!({"action": "reset"}))),
             ]
         );
-        Ok(())
     }
 
     /// The DC extension offers both switch positions, whatever its output reads.

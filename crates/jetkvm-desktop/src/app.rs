@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use jetkvm_client::hid::{AbsoluteCoordinate, ClientMessage, Modifiers, MouseButtons};
-use jetkvm_client::power::Reading;
+use jetkvm_client::power::{Offer, Reading};
 use jetkvm_client::session::{Session, SessionEvent};
 use jetkvm_client::state::VideoState;
 use jetkvm_video::{GraphicsDevice, VideoContext, VideoRenderer, Viewport};
@@ -176,8 +176,14 @@ impl App {
         self.session.take()
     }
 
+    /// Sends a report to the target, unless a power confirmation is open, which owns all
+    /// input, releases included.
     fn send(&self, message: ClientMessage) {
-        if let Some(session) = self.session.as_ref().filter(|_| self.input_ready) {
+        if let Some(session) = self
+            .session
+            .as_ref()
+            .filter(|_| self.input_ready && !self.machine.confirming())
+        {
             session.send_hid(message);
         }
     }
@@ -403,6 +409,11 @@ impl App {
                     self.terminal = Some(TerminalPanel::open(session, &self.runtime, &self.proxy));
                 }
             }
+            Some(PanelAction::Power(offer)) => {
+                // Release what the target holds before the confirmation takes all input.
+                self.release_all();
+                self.machine.ask(offer);
+            }
             None => {}
         }
     }
@@ -434,7 +445,7 @@ impl App {
         if self
             .terminal
             .as_mut()
-            .is_some_and(|terminal| !terminal.show(context))
+            .is_some_and(|terminal| !terminal.show(context, !self.machine.confirming()))
         {
             self.terminal = None;
         }
@@ -757,6 +768,7 @@ enum PanelAction {
     Reconnect,
     LogIn(String),
     OpenTerminal,
+    Power(Offer),
 }
 
 /// Gives the connection the user's answer to what the status asks, once.
@@ -863,7 +875,9 @@ fn status_panel(context: &egui::Context, view: &StatusView<'_>) -> Option<PanelA
 
             // Machine
             ui.separator();
-            view.machine.show_status(ui);
+            if let Some(offer) = view.machine.show_status(ui) {
+                action = Some(PanelAction::Power(offer));
+            }
         });
     action
 }
@@ -1030,12 +1044,12 @@ impl ApplicationHandler<UserEvent> for App {
                     terminal.on_event(event);
                 }
             }
-            UserEvent::Power(power) => self.machine.set_power(power),
+            UserEvent::Power(power) => self.machine.set_power(&power),
+            UserEvent::PowerReading(reading) => self.machine.set_first_reading(reading),
             UserEvent::Menu(pick) => {
-                // Nothing the user holds may stay held on the target behind the confirmation.
-                if self.machine.on_menu(pick) {
-                    self.release_all();
-                }
+                // Release what the target holds before the confirmation takes all input.
+                self.release_all();
+                self.machine.on_menu(pick);
             }
             UserEvent::PowerSent(outcome) => self.machine.on_sent(outcome),
         }

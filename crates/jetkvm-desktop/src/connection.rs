@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use jetkvm_client::auth::{self, Login, LoginError};
-use jetkvm_client::power::Power;
+use jetkvm_client::power::{Power, Reading};
 use jetkvm_client::session::{
     CloseReason, ConnectError, Session, SessionEvent, SessionOptions, VideoCodecs,
 };
@@ -271,29 +271,14 @@ async fn attempt(
         session.close();
     }
 
-    // The power controls are read once input is ready, beside the events: a pushed reading
-    // that arrived before the read's last answer is forwarded first, and the read reaches
-    // the window before its session's end.
+    // The power controls are read once input is ready, beside the events, so what they
+    // report reaches the window before its session's end.
     let mut power_read = None;
     loop {
         let event = tokio::select! {
             biased;
             event = events.recv() => event,
-            power = finished(&mut power_read) => {
-                match power {
-                    Ok(power) => {
-                        tracing::debug!(?power, "read the power controls");
-                        if proxy.send_event(UserEvent::Power(power)).is_err() {
-                            session.close();
-                        }
-                    }
-                    Err(err) => tracing::warn!(
-                        reason = %error_chain(&err),
-                        "reading the power controls failed"
-                    ),
-                }
-                continue;
-            }
+            () = finished(&mut power_read) => continue,
         };
         let Some(event) = event else {
             break;
@@ -309,7 +294,7 @@ async fn attempt(
                 }
             }
             SessionEvent::InputReady => {
-                power_read.get_or_insert_with(|| Box::pin(Power::fetch(&session)));
+                power_read.get_or_insert_with(|| Box::pin(read_power(&session, proxy)));
             }
             SessionEvent::Closed(closed) => reason = closed.clone(),
             _ => {}
@@ -331,6 +316,34 @@ async fn attempt(
     }
     let stable = connected_at.is_some_and(|at| at.elapsed() >= STABLE_SESSION);
     Attempt::Ended { stable, reason }
+}
+
+/// Reads what the device offers to power the target with, then the one reading the
+/// window shows until the device pushes another, and sends each to the window.
+async fn read_power(session: &Session, proxy: &EventLoopProxy<UserEvent>) {
+    let power = match Power::fetch(session).await {
+        Ok(power) => power,
+        Err(err) => {
+            tracing::warn!(reason = %error_chain(&err), "reading the power controls failed");
+            return;
+        }
+    };
+    tracing::debug!(?power, "read the power controls");
+    let extension = power.extension;
+    if proxy.send_event(UserEvent::Power(power)).is_err() {
+        return;
+    }
+    let Some(extension) = extension else {
+        return;
+    };
+    match Reading::fetch(session, extension).await {
+        Ok(reading) => {
+            if proxy.send_event(UserEvent::PowerReading(reading)).is_err() {
+                tracing::debug!("power reading after the window closed");
+            }
+        }
+        Err(err) => tracing::warn!(reason = %error_chain(&err), "reading the power state failed"),
+    }
 }
 
 /// Completes with the output of `future` once it is running and has finished, which

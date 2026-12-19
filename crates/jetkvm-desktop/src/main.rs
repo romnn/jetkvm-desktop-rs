@@ -63,6 +63,8 @@ pub enum UserEvent {
     Terminal(TerminalEvent),
     /// What the current session's device offers to power the target with.
     Power(jetkvm_client::power::Power),
+    /// What the current session's power extension reported as the session connected.
+    PowerReading(jetkvm_client::power::Reading),
     /// The user picked an item of the Machine menu.
     Menu(MenuPick),
     /// The power action sent last ended: sent, or why its outcome is unknown.
@@ -96,7 +98,9 @@ fn main() -> eyre::Result<()> {
 
 /// Shows the device's screen in a window until it is closed.
 fn show(address: String, runtime: &tokio::runtime::Runtime) -> eyre::Result<()> {
-    let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
+    let mut event_loop = EventLoop::<UserEvent>::with_user_event();
+    machine::prepare_event_loop(&mut event_loop);
+    let event_loop = event_loop.build()?;
     let slot = Arc::new(FrameSlot::default());
     let mut app = App::new(
         runtime.handle().clone(),

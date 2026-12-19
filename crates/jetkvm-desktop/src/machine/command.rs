@@ -5,8 +5,10 @@ use std::io::{IsTerminal as _, Write as _};
 
 use clap::ValueEnum as _;
 use color_eyre::eyre::{self, WrapErr as _};
+use jetkvm_client::auth::{self, Login, LoginError};
 use jetkvm_client::power::{Action, Offer, Power};
-use jetkvm_client::session::{Session, SessionEvent, SessionOptions, VideoCodecs};
+use jetkvm_client::session::{ConnectError, Session, SessionEvent, SessionOptions, VideoCodecs};
+use tokio::sync::mpsc;
 
 use super::question;
 
@@ -22,11 +24,12 @@ pub struct MachineOptions {
     action: MachineAction,
     /// The device's address, such as `192.168.1.50` or `jetkvm.local`.
     address: String,
-    /// The machine to wake, by its name in the device's settings; needed when the device
-    /// has several.
+    /// The machine to wake, by its name in the device's settings; needed with `--yes`, or
+    /// when the device has several.
     #[arg(long)]
     device: Option<String>,
-    /// Sends without asking, which is required without a terminal.
+    /// Sends without asking, which is required without a terminal; `wake` then needs
+    /// `--device`.
     #[arg(long)]
     yes: bool,
 }
@@ -65,23 +68,66 @@ impl MachineAction {
 ///
 /// # Errors
 ///
-/// Fails when there is neither a terminal nor `--yes`, the device cannot be reached or
-/// does not offer the action, the user does not confirm, or the outcome is unknown.
+/// Fails when there is neither a terminal nor `--yes`, `--yes` would wake an unnamed
+/// machine, the device cannot be reached or does not offer the action, the user does not
+/// confirm, or the outcome is unknown.
 pub fn run(options: &MachineOptions, runtime: &tokio::runtime::Runtime) -> eyre::Result<()> {
-    if !options.yes && !std::io::stdin().is_terminal() {
+    let MachineOptions {
+        action,
+        address,
+        device,
+        yes,
+    } = options;
+    // The question goes to the terminal on stderr and the answer comes from stdin.
+    let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    if !yes && !interactive {
         eyre::bail!("there is no terminal to confirm on, pass --yes to send without asking");
     }
-    let session = runtime
-        .block_on(connect(&options.address))
-        .wrap_err_with(|| format!("connecting to {} failed", options.address))?;
+    // Unattended, the machine to wake is named, never taken from the device's settings.
+    if *yes && *action == MachineAction::Wake && device.is_none() {
+        eyre::bail!("wake with --yes needs --device to name the machine");
+    }
+    let session = open(address, interactive, runtime)
+        .wrap_err_with(|| format!("connecting to {address} failed"))?;
     let result = confirm_and_send(options, &session, runtime);
     session.close();
     runtime.block_on(session.closed());
     result
 }
 
-/// Opens a session without video and waits until it takes calls.
-async fn connect(address: &str) -> eyre::Result<Session> {
+/// Opens a session without video, logging in on the terminal to a device with a password,
+/// and waits until it takes calls.
+fn open(
+    address: &str,
+    interactive: bool,
+    runtime: &tokio::runtime::Runtime,
+) -> eyre::Result<Session> {
+    let (session, mut events) = match runtime.block_on(connect(address, None)) {
+        Err(ConnectError::PasswordRequired) => {
+            let login = log_in(address, interactive, runtime)?;
+            runtime.block_on(connect(address, login))?
+        }
+        connected => connected?,
+    };
+    runtime.block_on(async {
+        loop {
+            match events.recv().await {
+                Some(SessionEvent::InputReady) => return Ok(()),
+                Some(SessionEvent::Closed(reason)) => {
+                    eyre::bail!("the session ended: {reason:?}")
+                }
+                Some(_) => {}
+                None => eyre::bail!("the session ended"),
+            }
+        }
+    })?;
+    Ok(session)
+}
+
+async fn connect(
+    address: &str,
+    login: Option<Login>,
+) -> Result<(Session, mpsc::UnboundedReceiver<SessionEvent>), ConnectError> {
     // A closed receiver makes the session discard the video.
     let (video, _) = std::sync::mpsc::sync_channel(1);
     let options = SessionOptions {
@@ -90,16 +136,29 @@ async fn connect(address: &str) -> eyre::Result<Session> {
             h265: true,
             h264: true,
         },
-        login: None,
+        login,
     };
-    let (session, mut events) = Session::connect(options, video).await?;
-    loop {
-        match events.recv().await {
-            Some(SessionEvent::InputReady) => return Ok(session),
-            Some(SessionEvent::Closed(reason)) => eyre::bail!("the session ended: {reason:?}"),
-            Some(_) => {}
-            None => eyre::bail!("the session ended"),
-        }
+    Session::connect(options, video).await
+}
+
+/// Asks for the device's password on the terminal, without echo, and logs in with it.
+fn log_in(
+    address: &str,
+    interactive: bool,
+    runtime: &tokio::runtime::Runtime,
+) -> eyre::Result<Option<Login>> {
+    if !interactive {
+        eyre::bail!(
+            "the device requires a password, which this command asks for only on a terminal"
+        );
+    }
+    let password = rpassword::prompt_password(format!("Password for {address}: "))
+        .wrap_err("reading the password failed")?;
+    match runtime.block_on(auth::login(address, &password)) {
+        Ok(login) => Ok(Some(login)),
+        // A device whose password was removed meanwhile needs no login.
+        Err(LoginError::NoPassword) => Ok(None),
+        Err(err) => Err(err).wrap_err("logging in failed"),
     }
 }
 
@@ -189,8 +248,8 @@ fn wake_names(offers: &[Offer]) -> String {
         .join(", ")
 }
 
-/// Asks `question` on the terminal; only `y` or `yes` confirms, and anything else, an
-/// empty line or the end of input cancel.
+/// Asks `question` on stderr and reads the answer from stdin, both terminals; only `y` or
+/// `yes` confirms, and anything else, an empty line or the end of input cancel.
 fn confirmed(question: &str) -> eyre::Result<bool> {
     eprint!("{question} [y/N] ");
     std::io::stderr().flush()?;
@@ -216,7 +275,6 @@ mod tests {
                     broadcast_ip: None,
                 })
                 .collect(),
-            reading: None,
         }
         .offers()
     }
