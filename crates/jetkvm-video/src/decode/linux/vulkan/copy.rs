@@ -409,17 +409,19 @@ mod tests {
     use super::*;
     use googletest::prelude::*;
 
-    /// A frame FFmpeg cropped at the right and the bottom, with eight columns and two rows
-    /// still to crop at the left and the top, is copied from that origin, in chroma from
-    /// half of it.
+    /// A frame with eight columns and two rows to crop at the left and the top is copied
+    /// from that origin, in chroma from half of it, and stops before the right and bottom
+    /// crop.
     #[test]
     fn copy_starts_at_the_cropped_origin() -> googletest::Result<()> {
         // SAFETY: an `AVFrame` is plain data, for which all zeroes is a valid value.
         let mut frame: ffi::AVFrame = unsafe { std::mem::zeroed() };
-        frame.width = 1928;
-        frame.height = 1090;
+        frame.width = 1936;
+        frame.height = 1096;
         frame.crop_left = 8;
         frame.crop_top = 2;
+        frame.crop_right = 8;
+        frame.crop_bottom = 6;
         let visible = Visible::of(&frame)?;
 
         let luma = plane_copy(vk::ImageAspectFlags::PLANE_0, visible.luma());

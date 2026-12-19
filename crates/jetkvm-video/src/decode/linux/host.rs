@@ -263,17 +263,15 @@ mod tests {
         assert_that!(matches!(picture, Err(DecodeError::PictureLayout)), eq(true));
     }
 
-    /// A frame read back from the hardware keeps the left and top cropping FFmpeg leaves to
-    /// the caller, so its visible rows start that far in, in luma and at half that in the
-    /// interleaved chroma.
+    /// A frame keeps its cropping, so its visible rows start that far in, in luma and at
+    /// half that in the interleaved chroma, and end before the right and bottom crop.
     #[test]
-    fn readback_crop_moves_the_origin() -> googletest::Result<()> {
-        // A 10 x 8 coded picture shrunk at the right and the bottom to 8 x 6, with two
-        // columns and two rows still to crop at the left and the top.
+    fn crop_moves_the_origin() -> googletest::Result<()> {
+        // A 10 x 8 coded picture with two columns and rows to crop on every side.
         let frame = frame(
             ffi::AVPixelFormat::AV_PIX_FMT_NV12,
+            10,
             8,
-            6,
             &[
                 TestPlane {
                     row_bytes: 10,
@@ -293,6 +291,8 @@ mod tests {
             let raw = &mut *frame.as_ptr();
             raw.crop_left = 2;
             raw.crop_top = 2;
+            raw.crop_right = 2;
+            raw.crop_bottom = 2;
         }
         let picture = HostPicture::new(frame)?;
         assert_that!(

@@ -14,8 +14,11 @@ pub(super) enum Nal {
     ParameterSet(ParameterSet),
     /// The first slice of a picture.
     FirstSlice(FirstSlice),
-    /// Any other unit, such as a later slice or an SEI message, which goes with the picture
-    /// as it is.
+    /// Any other unit of a picture's coded samples, such as a later slice, which goes with
+    /// the picture as it is.
+    Slice,
+    /// A unit that holds no coded samples, such as an SEI message, which goes with the
+    /// picture as it is.
     Other,
 }
 
@@ -128,7 +131,7 @@ pub(super) fn parse(codec: Codec, unit: &[u8]) -> Option<Nal> {
                 // 7.3.3: first_mb_in_slice and slice_type come before pic_parameter_set_id.
                 kind @ (1 | 5) => {
                     if reader.unsigned_exp_golomb()? != 0 {
-                        return Some(Nal::Other);
+                        return Some(Nal::Slice);
                     }
                     reader.unsigned_exp_golomb()?;
                     Some(Nal::FirstSlice(FirstSlice {
@@ -140,6 +143,8 @@ pub(super) fn parse(codec: Codec, unit: &[u8]) -> Option<Nal> {
                         },
                     }))
                 }
+                // Table 7-1: the slice data partitions of a picture.
+                2..=4 => Some(Nal::Slice),
                 _ => Some(Nal::Other),
             }
         }
@@ -170,7 +175,7 @@ pub(super) fn parse(codec: Codec, unit: &[u8]) -> Option<Nal> {
                 // IRAP pictures, then slice_pic_parameter_set_id.
                 kind @ 0..=31 => {
                     if reader.bits(1)? == 0 {
-                        return Some(Nal::Other);
+                        return Some(Nal::Slice);
                     }
                     if (16..=23).contains(&kind) {
                         reader.skip(1)?;
@@ -421,7 +426,7 @@ mod tests {
         );
         assert_that!(
             parsed(Codec::H264, &later),
-            elements_are![some(eq(&Nal::Other))]
+            elements_are![some(eq(&Nal::Slice))]
         );
     }
 
@@ -505,6 +510,28 @@ mod tests {
         );
         assert_that!(
             parsed(Codec::H265, &later),
+            elements_are![some(eq(&Nal::Slice))]
+        );
+    }
+
+    /// Data partitions hold a picture's coded samples, and SEI messages none.
+    #[test]
+    fn tells_coded_samples_from_other_units() {
+        // H.264 slice data partition A, and an SEI message.
+        let partition = [0, 0, 1, 0x02, 0x80];
+        let h264_sei = [0, 0, 1, 0x06, 0x05];
+        // H.265 prefix SEI message.
+        let h265_sei = [0, 0, 1, 0x4e, 0x01, 0x05];
+        assert_that!(
+            parsed(Codec::H264, &partition),
+            elements_are![some(eq(&Nal::Slice))]
+        );
+        assert_that!(
+            parsed(Codec::H264, &h264_sei),
+            elements_are![some(eq(&Nal::Other))]
+        );
+        assert_that!(
+            parsed(Codec::H265, &h265_sei),
             elements_are![some(eq(&Nal::Other))]
         );
     }

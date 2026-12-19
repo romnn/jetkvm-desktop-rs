@@ -95,6 +95,9 @@ pub enum DecodeError {
     /// A NAL unit header ends early, or names an ID outside its range.
     #[error("malformed NAL unit header")]
     MalformedStream,
+    /// An access unit holds slices of a picture without its first, so the picture is lost.
+    #[error("an access unit holds slices of a picture without its first")]
+    PartialPicture,
     /// An access unit is larger than a Media Foundation buffer can hold.
     #[error("access unit of {length} bytes too large")]
     UnitTooLarge {
@@ -174,15 +177,15 @@ impl Decoder {
         // depend on what is missing, so decoding resumes at the next random-access picture;
         // the loss counts even when the unit cannot be read.
         self.recovering |= unit.after_loss;
-        // Only a unit read as parameter sets alone skips no picture; one that cannot be
-        // read may have held one.
+        // Only a unit read to hold no coded samples skips no picture; one that cannot be
+        // read may have held one, and one with slices but not the first held one.
         let taken = self.take_in(unit);
         self.recovering |= !matches!(taken, Ok(None));
         taken.map(drop)
     }
 
-    /// Takes in the parameter sets of `unit` and returns the first slice of its picture, if
-    /// it has one.
+    /// Takes in the parameter sets of `unit` and returns the first slice of its picture, or
+    /// `None` when it holds no coded samples.
     fn take_in(&mut self, unit: AccessUnit<'_>) -> Result<Option<FirstSlice>, DecodeError> {
         // Shut a session for another codec down first, so two never hold the hardware at once.
         if self

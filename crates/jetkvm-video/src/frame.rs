@@ -300,9 +300,13 @@ impl<'a> Plane<'a> {
     ///
     /// # Safety
     ///
-    /// Every row must lie within one allocation, and for as long as `'a` lasts the
-    /// `row_bytes` bytes at `first + row * stride`, for every `row` below `rows`, must be
-    /// initialized and must not be written.
+    /// For as long as `'a` lasts:
+    ///
+    /// - The span from `first` to the end of the last row, `(rows - 1) * stride + row_bytes`
+    ///   bytes, must lie within one live allocation, and its length must not exceed
+    ///   `isize::MAX`, so every row is reachable from `first`.
+    /// - The `row_bytes` bytes at `first + row * stride`, for every `row` below `rows`, must
+    ///   be initialized and must not be written.
     #[cfg_attr(
         not(any(test, target_os = "linux", target_os = "macos")),
         expect(

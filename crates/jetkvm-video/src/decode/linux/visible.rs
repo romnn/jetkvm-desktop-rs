@@ -24,13 +24,12 @@ pub(super) struct Region {
 }
 
 impl Visible {
-    /// Reads the visible part of `frame` from its size and the cropping left on it.
+    /// Reads the visible part of `frame` from its coded size and its cropping.
     ///
-    /// FFmpeg crops a picture in host memory by moving its planes, but a hardware frame only
-    /// at the right and bottom, by shrinking it, and leaves `crop_left` and `crop_top` to the
-    /// caller (`av_frame_apply_cropping` in `libavutil/frame.c`).
-    /// A hardware frame read back to host memory keeps them, as `av_frame_copy_props` copies
-    /// them, so whatever cropping a frame still carries is applied here.
+    /// The decoder leaves all cropping on the frame (`apply_cropping` off), as FFmpeg would
+    /// apply it differently per backend (`av_frame_apply_cropping` in `libavutil/frame.c`).
+    /// A hardware frame read back to host memory keeps it, as `av_frame_copy_props` copies
+    /// it, so every backend's frame is cropped here alone.
     ///
     /// # Errors
     ///
@@ -88,8 +87,7 @@ mod tests {
     use super::*;
     use googletest::prelude::*;
 
-    /// A frame as FFmpeg hands out a cropped hardware picture: shrunk at the right and the
-    /// bottom, with the left and top cropping still on it.
+    /// A frame of a coded size with the left and top cropping on it.
     fn cropped(left: usize, top: usize) -> ffi::AVFrame {
         // SAFETY: an `AVFrame` is plain data, for which all zeroes is a valid value.
         let mut frame: ffi::AVFrame = unsafe { std::mem::zeroed() };
