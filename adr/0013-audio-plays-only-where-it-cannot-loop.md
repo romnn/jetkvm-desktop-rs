@@ -53,8 +53,10 @@ older systems lack.
   output's rate, into one lock-free ring that the output's callback reads.
 - rubato's asynchronous sinc resampler converts the rate, a packet at a time, with a 64-tap filter
   that delays the audio by 2 ms for G.722 and 4 ms for PCMU.
-  Linear interpolation would leave images of the codec's band above it, 47 dB down; the filter
-  holds them more than 80 dB down.
+  Its cutoff is set to 0.94 of the codec's Nyquist frequency rather than rubato's automatic 0.79,
+  which would lose 29 dB at 7 kHz: G.722 stays within 1 dB up to 7 kHz and PCMU up to 3.4 kHz,
+  and the nearest images, at 9 and 4.6 kHz, lie about 100 dB down.
+  Linear interpolation would leave images 47 dB down.
 - That ring is the only buffer: a 40 ms reserve that grows by 20 ms when the output runs dry in a
   running stream and shrinks by 5 ms after 20 quiet seconds, between 20 ms and 100 ms.
   The resampling ratio follows the reserve by at most ±0.1% to absorb the two sample clocks'
@@ -91,8 +93,15 @@ Two independent rules, either of which stops playback, live in `audio/safety.rs`
    to be on it once it plays.
    Automatic routing, such as a new default, hotplug or the sound server's fallback, cannot move
    it.
-   Outside this rule is a program or a user that deliberately relinks the stream inside the
-   sound server, for example with `pw-link`, which could cause feedback with any player.
+   Outside this rule are two cases:
+   - a program or a user that deliberately relinks the stream inside the sound server, for
+     example with `pw-link`, which could cause feedback with any player;
+   - a client inside a virtual machine on the target, whose host routes the VM's audio into
+     the JetKVM's USB sound card, for example as the host's default output.
+     The VM's emulated sound card, such as QEMU's Intel HD Audio, looks like local PCI hardware
+     from inside, and the host's USB, the JetKVM included, is invisible to the VM.
+     Only a loop detector that recognizes the client's own output coming back would catch
+     this, which [#44](https://github.com/romnn/jetkvm-desktop-rs/issues/44) tracks.
 2. **No audio for the session while the connected JetKVM may be attached here**, a best-effort
    backstop.
    Before any output opens, the client compares the attached USB devices with the identity the

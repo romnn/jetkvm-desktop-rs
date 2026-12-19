@@ -144,6 +144,9 @@ Two rules keep it silent, with the reason in the panel:
   cannot move it.
   A program or a user that deliberately reroutes the stream inside the sound server, such as with
   `pw-link`, is outside it, as with any player.
+  So is a window inside a virtual machine on the target whose host plays the VM's audio into the
+  JetKVM: the VM's emulated sound card looks like PCI hardware, and the host's USB is invisible
+  to it.
 - **As a backstop, it stays off for the session while the JetKVM may be attached to this computer
   by USB**, or while that cannot be told, and turns off when one is plugged in.
   It can miss a device the system fails to list.

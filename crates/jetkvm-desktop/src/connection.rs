@@ -269,21 +269,19 @@ async fn attempt(
     };
     // Each attempt has its own, so no picture of one session can reach another's window.
     let output = Arc::new(DecoderOutput::default());
-    let decoder = match spawn_decoder(
+    let decoder = spawn_decoder(
         video,
         video_context.clone(),
         session.clone(),
         Arc::clone(&output),
         proxy.clone(),
         statistics,
-    ) {
-        Ok(handle) => Some(handle),
-        Err(err) => {
-            tracing::error!(%err, "failed to start the decoder thread");
-            session.close();
-            None
-        }
-    };
+    )
+    .inspect_err(|err| {
+        tracing::error!(%err, "failed to start the decoder thread");
+        session.close();
+    })
+    .ok();
     let device_feed = hud.map(|_| watch::Sender::new(Feed::Waiting));
     if proxy
         .send_event(UserEvent::Session {

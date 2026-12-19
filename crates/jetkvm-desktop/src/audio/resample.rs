@@ -2,7 +2,7 @@
 //! ratio the playback buffer trims to follow the output's clock.
 //!
 //! The filter is short, so it delays the audio by 2 ms for G.722 and 4 ms for PCMU, while it
-//! still removes the images that raising the rate leaves above the codec's band.
+//! keeps the codec's band flat and removes the images that raising the rate leaves above it.
 
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{
@@ -12,6 +12,14 @@ use rubato::{
 
 /// The length of the sinc filter, in input samples, which sets the delay.
 const SINC_LENGTH: usize = 64;
+
+/// The filter's cutoff, relative to the codec's Nyquist frequency.
+///
+/// rubato's automatic cutoff for this length, about 0.79, loses 29 dB at 7 kHz, the top of
+/// G.722's band.
+/// At 0.94 the band loses less than 1 dB, and the nearest image still lies about 100 dB down;
+/// higher cutoffs buy a few tenths of a decibel at the cost of 10 dB of image rejection each.
+const CUTOFF: f32 = 0.94;
 
 /// How far the ratio may be trimmed either way, just beyond the playback buffer's ±0.1%.
 const MAX_RELATIVE_RATIO: f64 = 1.002;
@@ -33,7 +41,8 @@ impl Resampler {
     pub fn new(input_rate: u32, output_rate: u32) -> Result<Self, ResamplerConstructionError> {
         let chunk = usize::try_from(input_rate / PACKETS_PER_SECOND).unwrap_or(usize::MAX);
         let parameters =
-            SincInterpolationParameters::new(SINC_LENGTH, WindowFunction::BlackmanHarris2);
+            SincInterpolationParameters::new(SINC_LENGTH, WindowFunction::BlackmanHarris2)
+                .f_cutoff(CUTOFF);
         let sinc = Async::new_sinc(
             f64::from(output_rate) / f64::from(input_rate),
             MAX_RELATIVE_RATIO,
@@ -111,54 +120,102 @@ mod tests {
     use googletest::prelude::*;
     use std::f64::consts::TAU;
 
-    /// The magnitude of the `frequency` component of `samples` at `rate`.
-    fn magnitude(samples: &[f32], frequency: f64, rate: f64) -> f64 {
-        let (real, imaginary) =
-            samples
-                .iter()
-                .enumerate()
-                .fold((0.0, 0.0), |(real, imaginary), (index, &sample)| {
-                    #[expect(
-                        clippy::cast_precision_loss,
-                        reason = "sample counts are far below f64's exact range"
-                    )]
-                    let phase = TAU * frequency * index as f64 / rate;
-                    (
-                        real + f64::from(sample) * phase.cos(),
-                        imaginary - f64::from(sample) * phase.sin(),
-                    )
-                });
-        real.hypot(imaginary)
+    /// The output rate of the measurements.
+    const OUTPUT_RATE: u32 = 48_000;
+
+    /// The amplitude of the `frequency` component of `samples` at [`OUTPUT_RATE`], through a
+    /// Hann window, so a tone of amplitude 1 measures 1 wherever it falls between bins.
+    fn amplitude(samples: &[f32], frequency: f64) -> f64 {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "sample counts are far below f64's exact range"
+        )]
+        let length = samples.len() as f64;
+        let (real, imaginary, weights) = samples.iter().enumerate().fold(
+            (0.0, 0.0, 0.0),
+            |(real, imaginary, weights), (index, &sample)| {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "sample counts are far below f64's exact range"
+                )]
+                let index = index as f64;
+                let weight = 0.5 - 0.5 * (TAU * index / length).cos();
+                let phase = TAU * frequency * index / f64::from(OUTPUT_RATE);
+                let sample = weight * f64::from(sample);
+                (
+                    real + sample * phase.cos(),
+                    imaginary - sample * phase.sin(),
+                    weights + weight,
+                )
+            },
+        );
+        2.0 * real.hypot(imaginary) / weights
     }
 
-    /// A 1 kHz tone raised from 16 kHz to 48 kHz keeps its images at 15 and 17 kHz more
-    /// than 80 dB below it, where interpolating linearly leaves them at about 47 dB.
+    /// How a tone comes through: its own level, and that of its nearest image.
+    struct Response {
+        /// The tone's level relative to the input, in decibels.
+        tone: f64,
+        /// The level of its image at the input rate less its frequency, in decibels.
+        image: f64,
+    }
+
+    /// Raises a second of a tone at `frequency` from `input_rate` to [`OUTPUT_RATE`] and
+    /// measures it.
+    fn response(input_rate: u32, frequency: f64) -> color_eyre::eyre::Result<Response> {
+        let mut resampler = Resampler::new(input_rate, OUTPUT_RATE)?;
+        let mut output = Vec::new();
+        let tone: Vec<f32> = (0..input_rate)
+            .map(|index| {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "a tone's samples need only f32's precision"
+                )]
+                let sample =
+                    (TAU * frequency * f64::from(index) / f64::from(input_rate)).sin() as f32;
+                sample
+            })
+            .collect();
+        resampler.process(&tone, |sample| output.push(sample));
+        // Past the filter's start
+        let steady = output.get(4_800..33_600).unwrap_or_default();
+        let level = |frequency| 20.0 * amplitude(steady, frequency).log10();
+        Ok(Response {
+            tone: level(frequency),
+            image: level(f64::from(input_rate) - frequency),
+        })
+    }
+
+    /// G.722's band comes through within 1 dB up to 6.5 kHz and within 3 dB at 7 kHz, and
+    /// PCMU's within 1 dB up to 3.4 kHz.
+    #[test]
+    fn the_codecs_band_stays_flat() -> color_eyre::eyre::Result<()> {
+        for (rate, frequency, bound) in [
+            (16_000, 300.0, 1.0),
+            (16_000, 1_000.0, 1.0),
+            (16_000, 3_000.0, 1.0),
+            (16_000, 6_000.0, 1.0),
+            (16_000, 6_500.0, 1.0),
+            (16_000, 7_000.0, 3.0),
+            (8_000, 300.0, 1.0),
+            (8_000, 1_000.0, 1.0),
+            (8_000, 3_000.0, 1.0),
+            (8_000, 3_400.0, 1.0),
+        ] {
+            let Response { tone, .. } = response(rate, frequency)?;
+            assert_that!(tone.abs(), le(bound), "{frequency} Hz from {rate} Hz");
+        }
+        Ok(())
+    }
+
+    /// The images of the band's top, the nearest ones at 9 kHz for G.722 and 4.6 kHz for
+    /// PCMU, and those of a 1 kHz tone lie more than 90 dB down, where interpolating
+    /// linearly leaves the 1 kHz tone's at about 47 dB.
     #[test]
     fn raising_the_rate_leaves_no_images() -> color_eyre::eyre::Result<()> {
-        let mut resampler = Resampler::new(16_000, 48_000)?;
-        let mut output = Vec::new();
-        for packet in 0..50 {
-            let tone: Vec<f32> = (0..320)
-                .map(|index| {
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "a tone's samples need only f32's precision"
-                    )]
-                    let sample = (TAU * 1_000.0 * f64::from(packet * 320 + index) / 16_000.0).sin()
-                        as f32
-                        * 0.5;
-                    sample
-                })
-                .collect();
-            resampler.process(&tone, |sample| output.push(sample));
-        }
-        // A whole number of the tone's periods, past the filter's start
-        let steady = output.get(4_800..4_800 + 38_400).unwrap_or_default();
-        let tone = magnitude(steady, 1_000.0, 48_000.0);
-        assert_that!(tone, gt(0.0));
-        for image in [15_000.0, 17_000.0] {
-            let decibels = 20.0 * (magnitude(steady, image, 48_000.0) / tone).log10();
-            assert_that!(decibels, lt(-80.0), "{image} Hz");
+        for (rate, frequency) in [(16_000, 7_000.0), (16_000, 1_000.0), (8_000, 3_400.0)] {
+            let Response { image, .. } = response(rate, frequency)?;
+            assert_that!(image, lt(-90.0), "{frequency} Hz from {rate} Hz");
         }
         Ok(())
     }
