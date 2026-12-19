@@ -9,6 +9,7 @@ mod calls;
 pub mod channel;
 mod input;
 mod intake;
+mod keyframe;
 mod statistics;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -46,6 +47,7 @@ pub use self::channel::{
 use self::input::{HidQueue, InputState};
 use self::intake::Arrivals;
 pub use self::intake::{Intake, LATENCY_LOG};
+use self::keyframe::KeyframePacer;
 use self::statistics::Collector;
 pub use self::statistics::{ReceiverReport, Statistics, VideoStatistics};
 
@@ -84,11 +86,6 @@ const UDP_BUFFER_BYTES: usize = 65_536;
 
 /// The interval at which held keys are kept down, from the firmware's keep-alive check.
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_millis(50);
-
-/// The shortest interval between keyframe requests; the firmware ignores faster ones.
-///
-/// [`Session::request_keyframe`] states this value in its documentation.
-const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(300);
 
 /// How often a session that collects [`Statistics`] reports them.
 const STATISTICS_INTERVAL: Duration = Duration::from_secs(1);
@@ -455,7 +452,7 @@ impl Session {
             calls: Calls::default(),
             video,
             lost: false,
-            last_keyframe_request: None,
+            keyframes: KeyframePacer::default(),
             statistics: statistics.then(|| Collector::new(published)),
             events,
         };
@@ -532,6 +529,9 @@ impl Session {
 
     /// Asks the device for a keyframe, at most once every 300 ms.
     ///
+    /// A request within 300 ms of the last one goes out when that interval ends, together
+    /// with any others that come meanwhile.
+    ///
     /// The decoder calls this while it waits for a picture it can start decoding at.
     pub fn request_keyframe(&self) {
         self.send(Command::RequestKeyframe);
@@ -607,7 +607,7 @@ struct Peer {
     video: SyncSender<EncodedFrame>,
     /// Whether frames were lost since the last one the decoder took.
     lost: bool,
-    last_keyframe_request: Option<Instant>,
+    keyframes: KeyframePacer,
     /// What the session collects for its [`Statistics`], while it does.
     statistics: Option<Collector>,
     events: mpsc::UnboundedSender<SessionEvent>,
@@ -679,11 +679,17 @@ impl Peer {
         let mut keep_alive = tokio::time::interval(KEEP_ALIVE_INTERVAL);
         keep_alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            // A keyframe request that waited for the interval to end goes out with this drain.
+            self.send_keyframe_request();
             let deadline = match self.drain(udp) {
                 Ok(deadline) => deadline,
                 Err(reason) => return reason,
             };
             let sleep_deadline = deadline.min(Instant::now() + MAX_POLL_WAIT);
+            let sleep_deadline = self
+                .keyframes
+                .due()
+                .map_or(sleep_deadline, |due| sleep_deadline.min(due));
             let setup_deadline = match &self.phase {
                 Phase::Establishing(setup) => Some(setup.deadline),
                 Phase::Ready => None,
@@ -935,22 +941,28 @@ impl Peer {
     }
 
     fn request_keyframe(&mut self) {
-        let now = Instant::now();
-        if self
-            .last_keyframe_request
-            .is_some_and(|last| now.duration_since(last) < KEYFRAME_REQUEST_INTERVAL)
-        {
+        self.keyframes.ask();
+        self.send_keyframe_request();
+    }
+
+    /// Sends the waiting keyframe request, if the pacer lets it go out now.
+    ///
+    /// One that cannot be written waits for the next interval, so it is retried, paced.
+    fn send_keyframe_request(&mut self) {
+        if !self.keyframes.take(Instant::now()) {
             return;
         }
-        let Some(mut writer) = self.rtc.writer(self.video_mid) else {
-            return;
-        };
-        match writer.request_keyframe(None, KeyframeRequestKind::Pli) {
-            Ok(()) => {
-                tracing::debug!("keyframe requested");
-                self.last_keyframe_request = Some(now);
+        let written = self
+            .rtc
+            .writer(self.video_mid)
+            .map(|mut writer| writer.request_keyframe(None, KeyframeRequestKind::Pli));
+        match written {
+            Some(Ok(())) => tracing::debug!("keyframe requested"),
+            Some(Err(err)) => {
+                tracing::debug!(%err, "keyframe request failed");
+                self.keyframes.ask();
             }
-            Err(err) => tracing::debug!(%err, "keyframe request failed"),
+            None => self.keyframes.ask(),
         }
     }
 
