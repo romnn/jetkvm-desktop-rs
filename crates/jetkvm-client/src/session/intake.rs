@@ -10,6 +10,8 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
+use super::AUDIO_PAYLOAD_TYPES;
+
 /// The tracing target of the latency log, which writes one `access unit` line at debug
 /// level where each access unit's way to the screen ends.
 ///
@@ -85,16 +87,14 @@ impl Arrivals {
 ///
 /// RFC 7983 sets RTP and RTCP apart from STUN and DTLS by a first byte of 128 to 191, and
 /// RTCP apart from RTP by packet types 192 to 223 in the second byte.
-/// H.264 and H.265 have no static payload type, so video and its retransmissions carry the
-/// dynamic types 96 to 127, while the audio codecs the client offers, PCMU and G.722, have
-/// the static types 0 and 9 (RFC 3551).
+/// Audio is told apart by the payload types the offer gives it.
 pub(super) fn video_rtp_timestamp(datagram: &[u8]) -> Option<u32> {
     let &[first, second, _, _, a, b, c, d] = datagram.get(..8)? else {
         return None;
     };
     let rtcp = (192..=223).contains(&(second | 0x80));
-    let dynamic = (96..=127).contains(&(second & 0x7f));
-    ((128..=191).contains(&first) && !rtcp && dynamic).then_some(u32::from_be_bytes([a, b, c, d]))
+    let audio = AUDIO_PAYLOAD_TYPES.contains(&(second & 0x7f));
+    ((128..=191).contains(&first) && !rtcp && !audio).then_some(u32::from_be_bytes([a, b, c, d]))
 }
 
 #[cfg(test)]
@@ -113,6 +113,14 @@ mod tests {
         // Payload type 127, the last dynamic one
         let last_dynamic = [0x80, 0x7f, 0x00, 0x01, 0x01, 0x02, 0x03, 0x04, 0, 0, 0, 1];
         assert_that!(video_rtp_timestamp(&last_dynamic), some(eq(0x0102_0304)));
+        // H.264 at payload type 35 and its retransmissions at 36, as str0m offers them
+        let h264 = [0x80, 0x23, 0x00, 0x01, 0x01, 0x02, 0x03, 0x04, 0, 0, 0, 1];
+        assert_that!(video_rtp_timestamp(&h264), some(eq(0x0102_0304)));
+        let h264_retransmission = [0x80, 0xa4, 0x00, 0x01, 0x01, 0x02, 0x03, 0x04, 0, 0, 0, 1];
+        assert_that!(
+            video_rtp_timestamp(&h264_retransmission),
+            some(eq(0x0102_0304))
+        );
 
         // G.722 (payload type 9) and PCMU (payload type 0) audio
         let g722 = [0x80, 0x09, 0x00, 0x01, 0x01, 0x02, 0x03, 0x04, 0, 0, 0, 2];

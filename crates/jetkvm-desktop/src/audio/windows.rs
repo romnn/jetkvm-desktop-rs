@@ -1,44 +1,153 @@
 //! Audio output on Windows, through WASAPI.
 //!
-//! The default endpoint is traced to its hardware by its Plug and Play container: the USB devices in
-//! the same container are the physical device it plays on.
+//! The default endpoint qualifies only when the device it belongs to is a High Definition
+//! Audio or Intel Smart Sound function, which sits on the computer's own audio controller:
+//! its instance ID starts with `HDAUDIO\` or `INTELAUDIO\`.
 //! The stream is opened on that endpoint itself, so a later change of the default cannot
-//! move it into a JetKVM.
+//! move it.
 
-use std::os::windows::ffi::OsStrExt as _;
+use std::time::Duration;
 
 use color_eyre::eyre::{self, OptionExt as _};
-use cpal::InterfaceType;
-use cpal::traits::{DeviceTrait as _, HostTrait as _};
-use nusb::DeviceInfo;
+use cpal::traits::{DeviceTrait as _, HostTrait as _, StreamTrait as _};
+use cpal::{BufferSize, FromSample, SampleFormat, SizedSample, StreamConfig, SupportedBufferSize};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_Get_DevNode_PropertyW, CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CR_SUCCESS,
+    CM_Get_Device_IDW, CM_Get_Parent, CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CR_SUCCESS,
+    MAX_DEVICE_ID_LEN,
 };
-use windows::Win32::Devices::Properties::{
-    DEVPKEY_Device_ContainerId, DEVPROP_TYPE_GUID, DEVPROPTYPE,
-};
-use windows::Win32::Foundation::PROPERTYKEY;
-use windows::Win32::System::Com::STGM_READ;
-use windows::Win32::System::Com::StructuredStorage::PropVariantToGUID;
-use windows::core::{GUID, PCWSTR};
+use windows::core::PCWSTR;
 
-pub use super::output::Stream;
 use super::playout::Feed;
 use super::safety::{Endpoint, Hardware, SafeEndpoint};
-use super::usb::Attached;
 
-/// Where a USB device sits: the Plug and Play container that groups the functions of one physical
-/// device.
-pub type UsbPlace = GUID;
+/// The instance ID prefixes of devices on the computer's own audio controller.
+const LOCAL_NOT_USB: [&str; 2] = [r"HDAUDIO\", r"INTELAUDIO\"];
+
+/// The period the output is asked for, 10 ms, within what it supports.
+const PERIOD: Duration = Duration::from_millis(10);
+
+/// How long the system may take to start the stream.
+const START_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// A stream, which plays until dropped.
+pub struct Stream {
+    #[expect(dead_code, reason = "dropping the stream stops it")]
+    stream: cpal::Stream,
+}
 
 /// An audio endpoint, pinned to itself rather than to the default.
 pub type EndpointKey = cpal::Device;
 
-/// Reads the container of `device`.
-pub fn usb_place(device: &DeviceInfo) -> Option<UsbPlace> {
-    let instance: Vec<u16> = device
-        .instance_id()
-        .encode_wide()
+/// WASAPI, through cpal.
+pub struct System {
+    host: cpal::Host,
+}
+
+impl System {
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "every platform shares this signature, and on Linux connecting can fail"
+    )]
+    pub fn connect() -> eyre::Result<Self> {
+        Ok(Self {
+            host: cpal::default_host(),
+        })
+    }
+
+    /// Returns the default endpoint, with whether it is sound hardware of this computer off
+    /// USB.
+    pub fn default_output(&self) -> eyre::Result<Option<Endpoint<EndpointKey>>> {
+        let Some(default) = self.host.default_output_device() else {
+            return Ok(None);
+        };
+        // The default device follows the system's default; the enumerated one with its ID
+        // stays on this endpoint.
+        let id = default.id()?;
+        let device = self
+            .host
+            .device_by_id(&id)
+            .ok_or_eyre("the default output went away")?;
+        let config = device.default_output_config()?;
+        let name = device.description()?.name().to_owned();
+        let hardware = match parent_instance(id.id()) {
+            Some(parent) => classify(&parent),
+            None => Hardware::Other("its device could not be found".into()),
+        };
+        Ok(Some(Endpoint {
+            key: device,
+            name,
+            rate: config.sample_rate(),
+            hardware,
+        }))
+    }
+
+    /// Plays `feed` on `endpoint`.
+    #[expect(
+        clippy::unused_self,
+        reason = "every platform shares this signature, and on Linux the connection opens it"
+    )]
+    pub fn open(&self, endpoint: &SafeEndpoint<EndpointKey>, feed: Feed) -> eyre::Result<Stream> {
+        let Endpoint {
+            key: device, rate, ..
+        } = endpoint.endpoint();
+        let supported = device.default_output_config()?;
+        let period =
+            u32::try_from(u128::from(*rate) * PERIOD.as_millis() / 1000).unwrap_or(u32::MAX);
+        let buffer_size = match supported.buffer_size() {
+            SupportedBufferSize::Range { min, max } => BufferSize::Fixed(period.clamp(*min, *max)),
+            SupportedBufferSize::Unknown => BufferSize::Default,
+        };
+        let config = StreamConfig {
+            channels: supported.channels(),
+            sample_rate: *rate,
+            buffer_size,
+        };
+        let stream = match supported.sample_format() {
+            SampleFormat::F32 => build::<f32>(device, config, feed),
+            SampleFormat::I16 => build::<i16>(device, config, feed),
+            SampleFormat::I32 => build::<i32>(device, config, feed),
+            SampleFormat::U16 => build::<u16>(device, config, feed),
+            other => eyre::bail!("the output's sample format {other} is not supported"),
+        }?;
+        stream.play()?;
+        Ok(Stream { stream })
+    }
+}
+
+fn build<T: SizedSample + FromSample<f32>>(
+    device: &cpal::Device,
+    config: StreamConfig,
+    mut feed: Feed,
+) -> Result<cpal::Stream, cpal::Error> {
+    let channels = usize::from(config.channels);
+    let shared = feed.shared();
+    device.build_output_stream(
+        config,
+        move |output: &mut [T], _| feed.fill(output, channels, T::from_sample),
+        // The player reports the failure and reopens the output.
+        move |_| shared.fail(),
+        Some(START_TIMEOUT),
+    )
+}
+
+/// Decides whether an endpoint of the device with instance ID `parent` is sound hardware of
+/// this computer off USB.
+fn classify(parent: &str) -> Hardware {
+    let upper = parent.to_ascii_uppercase();
+    if LOCAL_NOT_USB.iter().any(|prefix| upper.starts_with(prefix)) {
+        Hardware::LocalNotUsb
+    } else {
+        Hardware::Other(format!(
+            "it belongs to {parent}, not to the computer's audio controller"
+        ))
+    }
+}
+
+/// Returns the instance ID of the device the endpoint `endpoint` belongs to: the parent of
+/// its software device, `SWD\MMDEVAPI\` and the endpoint's ID.
+fn parent_instance(endpoint: &str) -> Option<String> {
+    let instance: Vec<u16> = format!(r"SWD\MMDEVAPI\{endpoint}")
+        .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
     let mut node = 0;
@@ -51,136 +160,46 @@ pub fn usb_place(device: &DeviceInfo) -> Option<UsbPlace> {
             CM_LOCATE_DEVNODE_NORMAL,
         )
     };
-    if located != CR_SUCCESS {
+    let mut parent = 0;
+    // SAFETY: `parent` is valid for the write.
+    if located != CR_SUCCESS || unsafe { CM_Get_Parent(&raw mut parent, node, 0) } != CR_SUCCESS {
         return None;
     }
-    let mut kind = DEVPROPTYPE::default();
-    let mut container = GUID::zeroed();
-    let mut size = u32::try_from(size_of::<GUID>()).ok()?;
-    // SAFETY: the buffer is a GUID of `size` bytes, which the call writes at most.
-    let read = unsafe {
-        CM_Get_DevNode_PropertyW(
-            node,
-            &DEVPKEY_Device_ContainerId,
-            &raw mut kind,
-            Some((&raw mut container).cast::<u8>()),
-            &raw mut size,
-            0,
-        )
-    };
-    (read == CR_SUCCESS && kind == DEVPROP_TYPE_GUID).then_some(container)
-}
-
-/// Returns the default endpoint, traced to its hardware among the attached `usb` devices.
-pub fn default_output(usb: &[&Attached]) -> eyre::Result<Option<Endpoint<EndpointKey>>> {
-    let host = cpal::default_host();
-    let Some(default) = host.default_output_device() else {
-        return Ok(None);
-    };
-    // The default device follows the system's default; the enumerated one with its ID
-    // stays on this endpoint.
-    let id = default.id()?;
-    let device = host
-        .device_by_id(&id)
-        .ok_or_eyre("the default output went away")?;
-    let config = device.default_output_config()?;
-    let description = device.description()?;
-    let hardware = trace(container(&device), description.interface_type(), usb);
-    Ok(Some(Endpoint {
-        key: device,
-        name: description.name().to_owned(),
-        rate: config.sample_rate(),
-        hardware,
-    }))
-}
-
-/// Plays `feed` on `endpoint`.
-pub fn open(endpoint: &SafeEndpoint<EndpointKey>, feed: Feed) -> eyre::Result<Stream> {
-    let Endpoint { key, rate, .. } = endpoint.endpoint();
-    super::output::play(key, *rate, feed)
-}
-
-/// Reads the container of the endpoint `device`.
-fn container(device: &cpal::Device) -> Option<GUID> {
-    let cpal::platform::DeviceInner::Wasapi(wasapi) = device.as_inner();
-    let endpoint = wasapi.immdevice()?;
-    let key = PROPERTYKEY {
-        fmtid: DEVPKEY_Device_ContainerId.fmtid,
-        pid: DEVPKEY_Device_ContainerId.pid,
-    };
-    // SAFETY: cpal initialized COM on this thread when it enumerated the endpoint, and the
-    // property store and its value live through the calls that read them.
-    unsafe {
-        let store = endpoint.OpenPropertyStore(STGM_READ).ok()?;
-        let value = store.GetValue(&raw const key).ok()?;
-        PropVariantToGUID(&raw const value).ok()
+    let mut buffer = [0_u16; MAX_DEVICE_ID_LEN as usize + 1];
+    // SAFETY: the call writes at most the buffer's length, NUL-terminated.
+    if unsafe { CM_Get_Device_IDW(parent, &mut buffer, 0) } != CR_SUCCESS {
+        return None;
     }
-}
-
-/// Traces an endpoint in `container`, on the bus `interface` names, to its hardware.
-fn trace(container: Option<GUID>, interface: InterfaceType, usb: &[&Attached]) -> Hardware {
-    let devices: Vec<_> = usb
-        .iter()
-        .filter(|device| device.place.is_some() && device.place == container)
-        .map(|device| device.descriptor.clone())
-        .collect();
-    if !devices.is_empty() {
-        return Hardware::Usb(devices);
-    }
-    match interface {
-        InterfaceType::Usb => {
-            Hardware::Unresolved("its USB device is not among the attached ones".into())
-        }
-        InterfaceType::BuiltIn
-        | InterfaceType::Pci
-        | InterfaceType::Hdmi
-        | InterfaceType::DisplayPort
-        | InterfaceType::Bluetooth => Hardware::OtherBus,
-        other => Hardware::Unresolved(format!("it is an output of kind {other:?}")),
-    }
+    let length = buffer.iter().position(|&unit| unit == 0)?;
+    String::from_utf16(buffer.get(..length)?).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::safety::{Descriptor, UsbIds};
     use googletest::prelude::*;
 
-    fn attached(container: u128, vendor: u16) -> Attached {
-        Attached {
-            descriptor: Descriptor {
-                ids: UsbIds {
-                    vendor,
-                    product: 0x0104,
-                },
-                manufacturer: None,
-            },
-            place: Some(GUID::from_u128(container)),
-        }
-    }
-
-    /// An endpoint is traced to the USB devices of its container, a USB endpoint without
-    /// one stays unresolved, and a built-in one is on another bus.
+    /// Endpoints of High Definition Audio and Intel Smart Sound functions qualify; USB,
+    /// Bluetooth and software ones do not.
     #[test]
-    fn endpoints_are_traced_by_their_container() {
-        let jetkvm = attached(0x1111, 0x1d6b);
-        let webcam = attached(0x2222, 0x046d);
-        let usb = [&jetkvm, &webcam];
+    fn only_the_audio_controllers_functions_qualify() {
         assert_that!(
-            trace(Some(GUID::from_u128(0x1111)), InterfaceType::Usb, &usb),
-            eq(&Hardware::Usb(vec![jetkvm.descriptor.clone()]))
+            classify(r"HDAUDIO\FUNC_01&VEN_10EC&DEV_0256&SUBSYS_1028097D&REV_1000\4&1f4d&0&0001"),
+            eq(&Hardware::LocalNotUsb)
         );
         assert_that!(
-            trace(Some(GUID::from_u128(0x3333)), InterfaceType::Usb, &usb),
-            matches_pattern!(Hardware::Unresolved(anything()))
+            classify(r"IntelAudio\FUNC_01&VEN_8086"),
+            eq(&Hardware::LocalNotUsb)
         );
-        assert_that!(
-            trace(Some(GUID::from_u128(0x3333)), InterfaceType::BuiltIn, &usb),
-            eq(&Hardware::OtherBus)
-        );
-        assert_that!(
-            trace(None, InterfaceType::Virtual, &usb),
-            matches_pattern!(Hardware::Unresolved(anything()))
-        );
+        for parent in [
+            r"USB\VID_1D6B&PID_0104&MI_03\7&2a1b&0&0003",
+            r"BTHHFENUM\{0000111e-0000-1000-8000-00805f9b34fb}",
+            r"ROOT\MEDIA\0000",
+        ] {
+            assert_that!(
+                classify(parent),
+                matches_pattern!(Hardware::Other(anything()))
+            );
+        }
     }
 }

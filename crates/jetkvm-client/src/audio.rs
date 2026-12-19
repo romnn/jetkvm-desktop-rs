@@ -65,16 +65,18 @@ pub struct EncodedAudio {
 
 /// The USB IDs the device presents to the target, as its settings configure them.
 ///
-/// A client on the target itself recognizes the device's own sound card by them.
-/// The device's serial number string is empty by default, so it does not tell one device
-/// from another and is not read.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// A client recognizes by them whether the device is attached to its own computer.
+/// The device writes them into its USB gadget's configfs, so they are read the way the
+/// kernel reads them there.
+/// Its serial number string is empty by default, so it does not tell one device from
+/// another and is not read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub struct UsbIdentity {
     /// The USB vendor ID.
-    #[serde(deserialize_with = "hex_id")]
+    #[serde(deserialize_with = "configfs_id")]
     pub vendor_id: u16,
     /// The USB product ID.
-    #[serde(deserialize_with = "hex_id")]
+    #[serde(deserialize_with = "configfs_id")]
     pub product_id: u16,
 }
 
@@ -106,15 +108,33 @@ pub async fn playback_enabled(session: &Session) -> Result<bool, CallError> {
     Ok(enabled)
 }
 
-/// Parses an ID the device writes as a hexadecimal string, such as `0x1d6b`.
-fn hex_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u16, D::Error> {
+/// Parses a USB ID from the device's settings.
+fn configfs_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u16, D::Error> {
     let text = String::deserialize(deserializer)?;
-    let digits = text
+    parse_configfs_id(&text)
+        .ok_or_else(|| serde::de::Error::custom(format!("{text:?} is not a USB ID")))
+}
+
+/// Reads `text` as the kernel's gadget configfs reads an ID: `kstrtou16` with base 0, so
+/// `0x` starts a hexadecimal number, another leading `0` an octal one, and anything else is
+/// decimal, after an optional `+` and before an optional newline.
+fn parse_configfs_id(text: &str) -> Option<u16> {
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    let text = text.strip_prefix('+').unwrap_or(text);
+    let hexadecimal = text
         .strip_prefix("0x")
         .or_else(|| text.strip_prefix("0X"))
-        .unwrap_or(&text);
-    u16::from_str_radix(digits, 16)
-        .map_err(|_| serde::de::Error::custom(format!("{text} is not a hexadecimal USB ID")))
+        .filter(|digits| digits.starts_with(|digit: char| digit.is_ascii_hexdigit()));
+    let (digits, radix) = match hexadecimal {
+        Some(digits) => (digits, 16),
+        None if text.starts_with('0') => (text, 8),
+        None => (text, 10),
+    };
+    // `from_str_radix` would take a sign of its own, which the kernel does not.
+    let valid = !digits.is_empty() && digits.chars().all(|digit| digit.is_digit(radix));
+    valid
+        .then(|| u16::from_str_radix(digits, radix).ok())
+        .flatten()
 }
 
 #[cfg(test)]
@@ -135,7 +155,7 @@ mod tests {
         }))?;
         assert_that!(
             identity,
-            eq(&UsbIdentity {
+            eq(UsbIdentity {
                 vendor_id: 0x1d6b,
                 product_id: 0x0104,
             })
@@ -143,7 +163,26 @@ mod tests {
         Ok(())
     }
 
-    /// An ID that is not hexadecimal is an answer the client does not understand.
+    /// IDs read as the kernel reads them: `0x` hexadecimal, a leading `0` octal, and
+    /// decimal otherwise.
+    #[test]
+    fn usb_ids_parse_like_configfs() {
+        assert_that!(parse_configfs_id("0x1d6b"), some(eq(0x1d6b)));
+        assert_that!(parse_configfs_id("0X1D6B\n"), some(eq(0x1d6b)));
+        assert_that!(parse_configfs_id("1234"), some(eq(1234)));
+        assert_that!(parse_configfs_id("+1234"), some(eq(1234)));
+        assert_that!(parse_configfs_id("0104"), some(eq(0o104)));
+        assert_that!(parse_configfs_id("0"), some(eq(0)));
+        // Not numbers the kernel takes
+        assert_that!(parse_configfs_id("0x"), none());
+        assert_that!(parse_configfs_id("089"), none());
+        assert_that!(parse_configfs_id("1d6b"), none());
+        assert_that!(parse_configfs_id("-1"), none());
+        assert_that!(parse_configfs_id("70000"), none());
+        assert_that!(parse_configfs_id(""), none());
+    }
+
+    /// An ID that is not a number is an answer the client does not understand.
     #[test]
     fn a_malformed_usb_id_is_rejected() {
         let parsed = serde_json::from_value::<UsbIdentity>(json!({

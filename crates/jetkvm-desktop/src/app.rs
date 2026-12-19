@@ -1033,14 +1033,9 @@ fn status_panel(context: &egui::Context, view: &StatusView<'_>) -> Option<PanelA
             if let Some(audio) = view.audio {
                 ui.separator();
                 ui.label(audio.summary());
-                if let Some(mute) = &audio.mute {
-                    if let Some(reason) = &mute.reason {
-                        ui.colored_label(ui.visuals().warn_fg_color, format!("Muted: {reason}"));
-                    }
-                    let label = if mute.muted { "Unmute" } else { "Mute" };
-                    if ui.button(label).clicked() {
-                        action = Some(PanelAction::SetMuted(!mute.muted));
-                    }
+                let label = if audio.muted { "Unmute" } else { "Mute" };
+                if ui.button(label).clicked() {
+                    action = Some(PanelAction::SetMuted(!audio.muted));
                 }
             }
 

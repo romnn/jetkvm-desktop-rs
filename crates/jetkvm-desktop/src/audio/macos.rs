@@ -1,133 +1,316 @@
-//! Audio output on macOS, through Core Audio.
+//! Audio output on macOS, through a HAL output unit of Core Audio.
 //!
-//! The default output is traced to its hardware by its transport type, and a USB output to
-//! the attached device its UID names by location or serial number, as Apple's USB audio
-//! driver builds it.
-//! The stream is opened on that device by its UID, so a later change of the default cannot
-//! move it into a JetKVM.
+//! The default output qualifies only by its transport type: built in, on PCI, or HDMI and
+//! DisplayPort from the GPU.
+//! The output unit is pinned to that device by its ID, so a later change of the default
+//! cannot move it, and is checked to be on it once it plays.
+//! It links only functions macOS has had since 10.6.
 
 use std::ffi::c_void;
-use std::ptr::{NonNull, null};
+use std::ptr::{self, NonNull, null, null_mut};
 
-use color_eyre::eyre::{self, OptionExt as _};
-use cpal::traits::{DeviceTrait as _, HostTrait as _};
-use cpal::{DeviceId, HostId};
-use nusb::DeviceInfo;
+use color_eyre::eyre;
+use objc2_audio_toolbox::{
+    AURenderCallbackStruct, AudioComponentDescription, AudioComponentFindNext,
+    AudioComponentInstanceDispose, AudioComponentInstanceNew, AudioOutputUnitStart,
+    AudioOutputUnitStop, AudioUnit, AudioUnitGetProperty, AudioUnitInitialize, AudioUnitPropertyID,
+    AudioUnitRenderActionFlags, AudioUnitScope, AudioUnitSetProperty, AudioUnitUninitialize,
+    kAudioOutputUnitProperty_CurrentDevice, kAudioUnitManufacturer_Apple,
+    kAudioUnitProperty_SetRenderCallback, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Global,
+    kAudioUnitScope_Input, kAudioUnitSubType_HALOutput, kAudioUnitType_Output,
+};
 use objc2_core_audio::{
     AudioObjectGetPropertyData, AudioObjectID, AudioObjectPropertyAddress,
-    AudioObjectPropertySelector, kAudioDevicePropertyDeviceUID, kAudioDevicePropertyTransportType,
-    kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE,
+    AudioObjectPropertySelector, kAudioDevicePropertyTransportType,
     kAudioDeviceTransportTypeBuiltIn, kAudioDeviceTransportTypeDisplayPort,
-    kAudioDeviceTransportTypeHDMI, kAudioDeviceTransportTypePCI, kAudioDeviceTransportTypeUSB,
+    kAudioDeviceTransportTypeHDMI, kAudioDeviceTransportTypePCI,
     kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyElementMain,
-    kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject,
+    kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject,
+};
+use objc2_core_audio_types::{
+    AudioBuffer, AudioBufferList, AudioStreamBasicDescription, AudioTimeStamp,
+    kAudioFormatFlagIsFloat, kAudioFormatFlagIsPacked, kAudioFormatLinearPCM,
 };
 use objc2_core_foundation::{CFRetained, CFString};
 
-pub use super::output::Stream;
 use super::playout::Feed;
 use super::safety::{Endpoint, Hardware, SafeEndpoint};
-use super::usb::Attached;
 
-/// Where a USB device sits, as Core Audio names USB outputs by it.
-#[derive(Debug, Clone)]
-pub struct UsbPlace {
-    location_id: u32,
-    serial_number: Option<String>,
-}
-
-/// An output device, pinned to itself rather than to the default.
-pub type EndpointKey = cpal::Device;
-
-/// Reads where `device` sits.
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "every platform shares this signature, and on the others reading it can fail"
-)]
-pub fn usb_place(device: &DeviceInfo) -> Option<UsbPlace> {
-    Some(UsbPlace {
-        location_id: device.location_id(),
-        serial_number: device
-            .serial_number()
-            .filter(|serial| !serial.is_empty())
-            .map(Into::into),
-    })
-}
-
-/// The transports of hardware no JetKVM attaches to.
-const OTHER_BUSES: [u32; 6] = [
+/// The transports of sound hardware of this computer off USB.
+const LOCAL_NOT_USB: [u32; 4] = [
     kAudioDeviceTransportTypeBuiltIn,
     kAudioDeviceTransportTypePCI,
     kAudioDeviceTransportTypeHDMI,
     kAudioDeviceTransportTypeDisplayPort,
-    kAudioDeviceTransportTypeBluetooth,
-    kAudioDeviceTransportTypeBluetoothLE,
 ];
 
-/// Returns the default output, traced to its hardware among the attached `usb` devices.
-pub fn default_output(usb: &[&Attached]) -> eyre::Result<Option<Endpoint<EndpointKey>>> {
-    let system = AudioObjectID::try_from(kAudioObjectSystemObject)?;
-    let Some(default) = u32_property(system, kAudioHardwarePropertyDefaultOutputDevice)
-        .filter(|&device| device != 0)
+/// The frames per second the output unit is fed, which it converts to the device's own.
+const RATE: u32 = 48_000;
+
+/// The channels the output unit is fed, which it maps onto the device's first two.
+const CHANNELS: u32 = 2;
+
+/// An output device, by its Core Audio ID.
+pub type EndpointKey = AudioObjectID;
+
+/// Core Audio, which needs no connection.
+pub struct System;
+
+impl System {
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "every platform shares this signature, and on Linux connecting can fail"
+    )]
+    pub fn connect() -> eyre::Result<Self> {
+        Ok(Self)
+    }
+
+    /// Returns the default output, with whether it is sound hardware of this computer off
+    /// USB.
+    #[expect(
+        clippy::unused_self,
+        reason = "every platform shares this signature, and on Linux the connection asks the \
+                  sound server"
+    )]
+    pub fn default_output(&self) -> eyre::Result<Option<Endpoint<EndpointKey>>> {
+        let system = AudioObjectID::try_from(kAudioObjectSystemObject)?;
+        let Some(device) = u32_property(system, kAudioHardwarePropertyDefaultOutputDevice)
+            .filter(|&device| device != 0)
+        else {
+            return Ok(None);
+        };
+        let transport = u32_property(device, kAudioDevicePropertyTransportType).unwrap_or(0);
+        Ok(Some(Endpoint {
+            key: device,
+            name: string_property(device, kAudioObjectPropertyName)
+                .unwrap_or_else(|| format!("device {device}")),
+            rate: RATE,
+            hardware: classify(transport),
+        }))
+    }
+
+    /// Plays `feed` on `endpoint`, pinned to its device.
+    ///
+    /// # Errors
+    ///
+    /// Fails, closing the unit, when it plays on another device.
+    #[expect(
+        clippy::unused_self,
+        reason = "every platform shares this signature, and on Linux the connection opens it"
+    )]
+    pub fn open(&self, endpoint: &SafeEndpoint<EndpointKey>, feed: Feed) -> eyre::Result<Stream> {
+        let device = endpoint.endpoint().key;
+        let description = AudioComponentDescription {
+            componentType: kAudioUnitType_Output,
+            componentSubType: kAudioUnitSubType_HALOutput,
+            componentManufacturer: kAudioUnitManufacturer_Apple,
+            componentFlags: 0,
+            componentFlagsMask: 0,
+        };
+        // SAFETY: the description is valid for the call.
+        let component = unsafe { AudioComponentFindNext(null_mut(), NonNull::from(&description)) };
+        eyre::ensure!(!component.is_null(), "the system has no HAL output unit");
+        let mut unit: AudioUnit = null_mut();
+        // SAFETY: the component was found above, and `unit` is valid for the write.
+        check(
+            unsafe { AudioComponentInstanceNew(component, NonNull::from(&mut unit)) },
+            "creating the output unit",
+        )?;
+        // From here on the stream owns the unit, so a failure disposes of it.
+        let mut stream = Stream { unit, render: None };
+        // SAFETY: each property is set to a value of the type it holds.
+        unsafe {
+            check(
+                set_property(
+                    unit,
+                    kAudioOutputUnitProperty_CurrentDevice,
+                    kAudioUnitScope_Global,
+                    &device,
+                ),
+                "pinning the output unit to the device",
+            )?;
+            let format = AudioStreamBasicDescription {
+                mSampleRate: f64::from(RATE),
+                mFormatID: kAudioFormatLinearPCM,
+                mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+                mBytesPerPacket: CHANNELS * 4,
+                mFramesPerPacket: 1,
+                mBytesPerFrame: CHANNELS * 4,
+                mChannelsPerFrame: CHANNELS,
+                mBitsPerChannel: 32,
+                mReserved: 0,
+            };
+            check(
+                set_property(
+                    unit,
+                    kAudioUnitProperty_StreamFormat,
+                    kAudioUnitScope_Input,
+                    &format,
+                ),
+                "setting the output unit's format",
+            )?;
+        }
+        let render = NonNull::from(Box::leak(Box::new(feed)));
+        stream.render = Some(render);
+        let callback = AURenderCallbackStruct {
+            inputProc: Some(render_callback),
+            inputProcRefCon: render.as_ptr().cast(),
+        };
+        // SAFETY: the callback's state lives until the unit is disposed of, after which no
+        // callback runs; the unit was created above.
+        unsafe {
+            check(
+                set_property(
+                    unit,
+                    kAudioUnitProperty_SetRenderCallback,
+                    kAudioUnitScope_Input,
+                    &callback,
+                ),
+                "setting the output unit's callback",
+            )?;
+            check(AudioUnitInitialize(unit), "initializing the output unit")?;
+            check(AudioOutputUnitStart(unit), "starting the output unit")?;
+        }
+        let mut current: AudioObjectID = 0;
+        // SAFETY: the property holds a device ID.
+        check(
+            unsafe {
+                get_property(
+                    unit,
+                    kAudioOutputUnitProperty_CurrentDevice,
+                    kAudioUnitScope_Global,
+                    &mut current,
+                )
+            },
+            "reading the output unit's device",
+        )?;
+        eyre::ensure!(
+            current == device,
+            "the output unit plays on device {current} instead of device {device}"
+        );
+        Ok(stream)
+    }
+}
+
+/// A playing output unit, which stops when dropped.
+pub struct Stream {
+    unit: AudioUnit,
+    /// The callback's feed, which the unit uses until it is disposed of.
+    render: Option<NonNull<Feed>>,
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        // SAFETY: the stream owns the unit, and stopping and uninitializing one that never
+        // started only fails; once it is disposed of, no callback runs, so the feed, which
+        // was leaked for it, can be taken back.
+        unsafe {
+            AudioOutputUnitStop(self.unit);
+            AudioUnitUninitialize(self.unit);
+            AudioComponentInstanceDispose(self.unit);
+            if let Some(render) = self.render {
+                drop(Box::from_raw(render.as_ptr()));
+            }
+        }
+    }
+}
+
+/// Fills the output unit's buffer from the feed it was registered with.
+unsafe extern "C-unwind" fn render_callback(
+    feed: NonNull<c_void>,
+    _flags: NonNull<AudioUnitRenderActionFlags>,
+    _time: NonNull<AudioTimeStamp>,
+    _bus: u32,
+    _frames: u32,
+    data: *mut AudioBufferList,
+) -> i32 {
+    // SAFETY: the unit passes the feed registered with the callback, which outlives it,
+    // from one thread at a time.
+    let feed = unsafe { feed.cast::<Feed>().as_mut() };
+    // SAFETY: the unit passes a buffer list valid for the call, of one buffer, as the
+    // format is interleaved.
+    let Some(AudioBufferList {
+        mBuffers:
+            [
+                AudioBuffer {
+                    mDataByteSize,
+                    mData,
+                    ..
+                },
+            ],
+        ..
+    }) = (unsafe { data.as_ref() })
     else {
-        return Ok(None);
+        return 0;
     };
-    let uid = string_property(default, kAudioDevicePropertyDeviceUID)
-        .ok_or_eyre("the default output has no UID")?;
-    let transport = u32_property(default, kAudioDevicePropertyTransportType).unwrap_or(0);
-    // The enumerated device stays on this one, unlike the default device, which cpal moves
-    // to whatever becomes the default.
-    let device = cpal::default_host()
-        .device_by_id(&DeviceId::new(HostId::CoreAudio, &uid))
-        .ok_or_eyre("the default output went away")?;
-    let config = device.default_output_config()?;
-    let name = device
-        .description()
-        .map_or_else(|_| uid.clone(), |description| description.name().to_owned());
-    Ok(Some(Endpoint {
-        key: device,
-        name,
-        rate: config.sample_rate(),
-        hardware: trace(transport, &uid, usb),
-    }))
+    let Some(samples) = NonNull::new(mData.cast::<f32>()) else {
+        return 0;
+    };
+    let length = usize::try_from(*mDataByteSize).unwrap_or(0) / size_of::<f32>();
+    // SAFETY: the buffer holds `length` samples of the format set, for this call only.
+    let samples = unsafe { std::slice::from_raw_parts_mut(samples.as_ptr(), length) };
+    feed.fill(samples, CHANNELS as usize, |sample| sample);
+    0
 }
 
-/// Plays `feed` on `endpoint`.
-pub fn open(endpoint: &SafeEndpoint<EndpointKey>, feed: Feed) -> eyre::Result<Stream> {
-    let Endpoint { key, rate, .. } = endpoint.endpoint();
-    super::output::play(key, *rate, feed)
+/// Sets the property `id` of `unit` in `scope` to `value`.
+///
+/// # Safety
+///
+/// `unit` must be a live unit, and `T` the type the property holds.
+unsafe fn set_property<T>(
+    unit: AudioUnit,
+    id: AudioUnitPropertyID,
+    scope: AudioUnitScope,
+    value: &T,
+) -> i32 {
+    let size = u32::try_from(size_of::<T>()).unwrap_or(0);
+    // SAFETY: as the caller ensures, for a value of `size` bytes.
+    unsafe { AudioUnitSetProperty(unit, id, scope, 0, ptr::from_ref(value).cast(), size) }
 }
 
-/// Traces an output of `transport` type with `uid` to its hardware.
-fn trace(transport: u32, uid: &str, usb: &[&Attached]) -> Hardware {
-    if OTHER_BUSES.contains(&transport) {
-        return Hardware::OtherBus;
+/// Reads the property `id` of `unit` in `scope` into `value`.
+///
+/// # Safety
+///
+/// As for [`set_property`].
+unsafe fn get_property<T>(
+    unit: AudioUnit,
+    id: AudioUnitPropertyID,
+    scope: AudioUnitScope,
+    value: &mut T,
+) -> i32 {
+    let mut size = u32::try_from(size_of::<T>()).unwrap_or(0);
+    // SAFETY: as the caller ensures; the unit writes at most `size` bytes.
+    unsafe {
+        AudioUnitGetProperty(
+            unit,
+            id,
+            scope,
+            0,
+            NonNull::from(value).cast(),
+            NonNull::from(&mut size),
+        )
     }
-    if transport != kAudioDeviceTransportTypeUSB {
-        return Hardware::Unresolved(format!(
-            "it is a virtual, aggregate, network or other output of transport {:?}",
+}
+
+/// Turns a Core Audio status into an error naming what failed.
+fn check(status: i32, what: &str) -> eyre::Result<()> {
+    eyre::ensure!(status == 0, "{what} failed with status {status}");
+    Ok(())
+}
+
+/// Decides whether an output of `transport` type is sound hardware of this computer off USB.
+fn classify(transport: u32) -> Hardware {
+    if LOCAL_NOT_USB.contains(&transport) {
+        Hardware::LocalNotUsb
+    } else {
+        Hardware::Other(format!(
+            "its transport is {:?}, such as USB, Bluetooth, AirPlay, an aggregate or a virtual \
+             device",
             String::from_utf8_lossy(&transport.to_be_bytes())
-        ));
+        ))
     }
-    let devices: Vec<_> = usb
-        .iter()
-        .filter(|device| device.place.as_ref().is_some_and(|place| names(uid, place)))
-        .map(|device| device.descriptor.clone())
-        .collect();
-    match devices.len() {
-        0 => Hardware::Unresolved("no attached USB device matches its UID".into()),
-        1 => Hardware::Usb(devices),
-        _ => Hardware::Unresolved("several attached USB devices match its UID".into()),
-    }
-}
-
-/// Whether a USB output's `uid` names the device at `place`: Apple's USB audio driver puts
-/// the device's serial number in it, or its location ID in hexadecimal when it has none.
-fn names(uid: &str, place: &UsbPlace) -> bool {
-    uid.split(':').any(|part| {
-        place.serial_number.as_deref() == Some(part)
-            || u32::from_str_radix(part, 16).ok() == Some(place.location_id)
-    })
 }
 
 fn address(selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
@@ -184,76 +367,31 @@ fn string_property(object: AudioObjectID, selector: AudioObjectPropertySelector)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::safety::{Descriptor, UsbIds};
     use googletest::prelude::*;
 
-    fn attached(location_id: u32, serial_number: Option<&str>, vendor: u16) -> Attached {
-        Attached {
-            descriptor: Descriptor {
-                ids: UsbIds {
-                    vendor,
-                    product: 0x0104,
-                },
-                manufacturer: None,
-            },
-            place: Some(UsbPlace {
-                location_id,
-                serial_number: serial_number.map(Into::into),
-            }),
+    /// Built-in, PCI, HDMI and DisplayPort outputs qualify; USB, Bluetooth and aggregate
+    /// ones do not.
+    #[test]
+    fn only_local_transports_off_usb_qualify() {
+        assert_that!(
+            classify(kAudioDeviceTransportTypeBuiltIn),
+            eq(&Hardware::LocalNotUsb)
+        );
+        assert_that!(
+            classify(kAudioDeviceTransportTypeHDMI),
+            eq(&Hardware::LocalNotUsb)
+        );
+        for transport in [
+            objc2_core_audio::kAudioDeviceTransportTypeUSB,
+            objc2_core_audio::kAudioDeviceTransportTypeBluetooth,
+            objc2_core_audio::kAudioDeviceTransportTypeAggregate,
+            objc2_core_audio::kAudioDeviceTransportTypeVirtual,
+            0,
+        ] {
+            assert_that!(
+                classify(transport),
+                matches_pattern!(Hardware::Other(anything()))
+            );
         }
-    }
-
-    /// A USB output is traced to the device its UID names by location or serial number,
-    /// and stays unresolved when none or several do.
-    #[test]
-    fn usb_outputs_are_traced_by_their_uid() {
-        let jetkvm = attached(0x1420_0000, None, 0x1d6b);
-        let interface = attached(0x1430_0000, Some("UR22-0042"), 0x0499);
-        let usb = [&jetkvm, &interface];
-        assert_that!(
-            trace(
-                kAudioDeviceTransportTypeUSB,
-                "AppleUSBAudioEngine:JetKVM:USB Emulation Device:14200000:2,1",
-                &usb
-            ),
-            eq(&Hardware::Usb(vec![jetkvm.descriptor.clone()]))
-        );
-        assert_that!(
-            trace(
-                kAudioDeviceTransportTypeUSB,
-                "AppleUSBAudioEngine:Yamaha:Steinberg UR22:UR22-0042:1",
-                &usb
-            ),
-            eq(&Hardware::Usb(vec![interface.descriptor.clone()]))
-        );
-        assert_that!(
-            trace(
-                kAudioDeviceTransportTypeUSB,
-                "AppleUSBAudioEngine:Other:Device:1:1",
-                &usb
-            ),
-            matches_pattern!(Hardware::Unresolved(contains_substring("no attached")))
-        );
-    }
-
-    /// Built-in outputs are on another bus, and aggregate devices are unresolved.
-    #[test]
-    fn other_transports_are_another_bus_or_unresolved() {
-        assert_that!(
-            trace(
-                kAudioDeviceTransportTypeBuiltIn,
-                "BuiltInSpeakerDevice",
-                &[]
-            ),
-            eq(&Hardware::OtherBus)
-        );
-        assert_that!(
-            trace(
-                objc2_core_audio::kAudioDeviceTransportTypeAggregate,
-                "Aggregate",
-                &[]
-            ),
-            matches_pattern!(Hardware::Unresolved(anything()))
-        );
     }
 }

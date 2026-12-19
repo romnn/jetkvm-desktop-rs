@@ -12,14 +12,25 @@ or as PCMU at 8 kHz when the offer lacks G.722, in packets of 20 ms (firmware 0.
 It sends nothing while audio is off in its settings, and after more than 100 ms of silence it moves
 its RTP clock on by the silence while its sequence numbers stay contiguous.
 
-The client often runs on the machine the JetKVM is plugged into.
-That machine sees the JetKVM as a USB sound card, so playing into that card would send the client's
-own output back to it, louder each time.
-Every JetKVM presents the same USB identity by default, the generic composite gadget `1d6b:0104`
-with the manufacturer `JetKVM` and no serial number, and its settings can change it.
+The device takes its audio only from its USB sound card, never from HDMI (`audio.go`).
+So the one loop is the client playing into a JetKVM's USB sound card, which sends the audio back,
+louder each time.
+The client often runs on the machine the JetKVM is plugged into, which sees that card as one of its
+outputs.
+
+Finding the JetKVM among the attached USB devices cannot rule the loop out alone.
+The USB library leaves out a device whose probe failed, hotplug events arrive late, and a remote or
+virtual output, such as a PipeWire tunnel to another machine's sound server, can reach the card with
+nothing attached here.
+Every JetKVM presents the generic composite gadget `1d6b:0104` with the manufacturer `JetKVM` by
+default, and its settings can change both.
+A failed reconfiguration can leave the old identity live while the settings already report the new
+one.
 
 cpal links ALSA dynamically on Linux, so a missing `libasound` would stop even a build that plays no
 audio from starting, against [ADR 6](0006-releases-link-everything-they-can-statically.md).
+cpal 0.17 and later also link the process-tap functions of macOS 14.2, which the release's SDK and
+older systems lack.
 
 ## Decision
 
@@ -29,8 +40,9 @@ audio from starting, against [ADR 6](0006-releases-link-everything-they-can-stat
   The microphone, a later change, makes it `sendrecv`.
 - str0m waits for at most 2 packets or 10 ms across a gap, instead of 15 packets or a second.
 - Packets go to the player through a bounded queue of 4, which drops the newest when full, never
-  through the unbounded event or command queues.
-  Audio stays out of video's recovery, statistics and latency log.
+  through the unbounded event or command queues; the drops are counted and logged now and then.
+  Audio stays out of video's recovery and statistics, and the latency log leaves out the payload
+  types the offer gives audio.
 - `--no-audio` leaves the audio line out, and no sound device is looked at.
 - The client only reads the device's settings, `getAudioConfig` and `getUsbConfig`; when audio is
   off there, the panel says where to turn it on.
@@ -44,36 +56,56 @@ audio from starting, against [ADR 6](0006-releases-link-everything-they-can-stat
   The resampling ratio follows the reserve by at most ±0.1% to absorb the two sample clocks'
   drift, a short loss plays as silence, and audio the output already replaced with silence, or
   that lies too far behind, is dropped instead of played late.
+- A packet that waited more than 100 ms since it arrived, as while the player stalled, is dropped
+  before decoding, and the stream starts over after it.
+- The callback skips to a frame the player names and counts what it skipped, so a skip asked for
+  against a reserve the callback has since played drops nothing newer.
 - A disconnect ends the player and its output; the next attempt gets fresh queues and decoders.
 
 ### Where audio may play
 
-One module, `audio/safety.rs`, decides, and a stream opens only on the output it passed:
+Two independent rules, either of which stops playback, live in `audio/safety.rs`:
 
-- The default output plays only when it is traced to its physical device, never by its name, and
-  that device is not a JetKVM: on Linux through its ALSA card in sysfs, on macOS through Core
-  Audio's transport type and the USB location or serial number in its UID, and on Windows through
-  its Plug and Play container.
-  An output that cannot be traced, such as a virtual, network or aggregate one, stays silent, and
-  there is no override.
-- A JetKVM is any USB device with the default IDs, the manufacturer `JetKVM`, or the IDs the
-  connected device's settings configure.
-- The stream is pinned to that device, so a later change of the default cannot move it into a
-  JetKVM, and every reopen checks again.
-- Playback starts muted while any JetKVM is attached to this machine, or while that cannot be
-  told, and a JetKVM attached later mutes it; the user may unmute.
+1. **Audio plays only on sound hardware of this computer that is not on USB**, which can never be
+   a JetKVM's sound card, whatever is attached.
+   The default output qualifies only when the platform positively identifies it:
+   - on Linux, an ALSA card whose sysfs device sits on the PCI or platform bus with no USB device
+     above it;
+   - on macOS, the transport types built-in, PCI, HDMI and DisplayPort;
+   - on Windows, an endpoint whose device's instance ID starts with `HDAUDIO\` or `INTELAUDIO\`.
+
+   Anything else, virtual, network, Bluetooth and USB outputs among it, stays silent, with the
+   reason in the panel and without an override.
+   The stream opens only on an endpoint this check passed, pinned to that device, and is checked
+   to be on it once it plays, so a later change of the default cannot move it.
+2. **No audio for the session while the connected JetKVM may be attached here.**
+   Before any output opens, the client compares the attached USB devices with the identity the
+   device's `getUsbConfig` reports, read as the kernel's configfs reads it, and with the default
+   identity and manufacturer.
+   A match, an unreadable identity or an unlistable bus ends audio for the session, without an
+   override.
+   A match among later hotplug events silences the callback at once and closes the output.
+
+The user's <kbd>Mute</kbd> is a plain mute on top of both.
 
 ### Platforms
 
 - **Linux** speaks the PulseAudio protocol in Rust to the user's sound server, PulseAudio or
-  PipeWire, with a stream that may not move, and links no audio library.
-- **macOS and Windows** play through cpal, on the enumerated device rather than the one that
-  follows the default.
+  PipeWire, and links no audio library.
+  Each attempt opens its own connection and shuts its socket down when done, which ends the
+  protocol crate's reactor thread.
+- **macOS** plays through a HAL output unit of Core Audio, pinned to the device's ID, and links
+  nothing newer than macOS 10.6.
+- **Windows** plays through cpal, on the enumerated endpoint rather than the one that follows the
+  default.
 
 ## Consequences
 
-- A JetKVM plugged into this machine starts every session muted, even when the output is safe.
-- Outputs the client cannot trace, such as an effects sink or a network output, stay silent.
+- USB and Bluetooth headsets and interfaces get no audio, in exchange for a guarantee that does not
+  depend on finding the JetKVM.
+- A session with its JetKVM attached to this computer by USB has no audio, even on a safe output.
+- A JetKVM connected to this computer by video alone, without USB, cannot be detected; the first
+  rule still keeps audio out of its sound card.
 - Echo from speakers into a room microphone is not prevented.
 - G.722 and PCMU carry speech-grade audio, up to 7 kHz.
 

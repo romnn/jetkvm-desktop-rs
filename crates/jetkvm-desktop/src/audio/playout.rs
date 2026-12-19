@@ -11,18 +11,20 @@
 //! - A packet lost in a short gap is replaced by silence as long as the gap, less the
 //!   silence the output already played while it waited.
 //! - The target grows by 20 ms when the output ran dry in a running stream, and shrinks by
-//!   5 ms after 20 seconds without that, between 20 ms or one output period and 100 ms.
+//!   5 ms after 20 seconds without that, between 20 ms and 100 ms.
 //!   The silence played while it ran dry took the place of the late audio: as much of it as
 //!   the target did not grow by is dropped as it arrives, so a burst after a stall plays
 //!   fresh audio.
 //! - The device's and the output's sample clocks differ slightly, so the resampling ratio
 //!   follows the smoothed reserve by at most ±0.1%, and audio too far behind is skipped.
+//! - A packet that waited longer than the largest reserve since it arrived, as while the
+//!   player stalled, is dropped before decoding, and the stream starts over after it.
 //!
 //! The callback only moves samples and updates atomics: it never allocates, locks, logs or
 //! waits.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use jetkvm_client::audio::EncodedAudio;
@@ -31,13 +33,17 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use super::codec::Decoder;
 use super::resample::Resampler;
 
+/// The gain of playback, about −12 dB, so the target's audio starts at a moderate volume.
+const GAIN: f32 = 0.25;
+
 /// The reserve a stream starts with.
 const START_TARGET: Duration = Duration::from_millis(40);
 
-/// The smallest reserve, unless the output's period is longer.
+/// The smallest reserve.
 const MIN_TARGET: Duration = Duration::from_millis(20);
 
-/// The largest reserve.
+/// The largest reserve, which is also the longest a packet may have waited since it
+/// arrived and still be played.
 const MAX_TARGET: Duration = Duration::from_millis(100);
 
 /// How much audio the ring holds at most.
@@ -74,34 +80,47 @@ const MAX_ADJUSTMENT: f64 = 0.001;
 const ADJUSTMENT_PER_SECOND: f64 = MAX_ADJUSTMENT / 0.010;
 
 /// What the player and the output's callback share, all of it atomic.
+///
+/// Frames are counted from the stream's start: the player writes them in order, and the
+/// callback takes them in order.
 #[derive(Debug, Default)]
 pub struct Shared {
+    /// Frames the callback took from the ring, played or skipped.
+    taken: AtomicU64,
+    /// The frame the callback is to skip to, dropping every one before it unplayed.
+    skip_to: AtomicU64,
+    /// Frames the callback skipped.
+    skipped: AtomicU64,
     /// Frames of silence the callback played because the ring was empty.
     starved: AtomicU64,
-    /// Frames the callback is to drop from the ring before it plays any.
-    discard: AtomicU64,
     /// Frames the callback was asked for, which shows that the output runs.
     played: AtomicU64,
-    /// The most frames one callback was asked for.
-    period: AtomicU32,
     /// Whether the callback plays silence instead of the audio, which it still drains.
     muted: AtomicBool,
-    /// The gain applied to the audio, as the bits of an `f32`.
-    gain: AtomicU32,
+    /// Whether the output reported a failure.
+    failed: AtomicBool,
 }
 
 impl Shared {
-    /// Creates the shared state with the output muted or not, at `gain`.
-    pub fn new(muted: bool, gain: f32) -> Self {
-        Self {
-            muted: AtomicBool::new(muted),
-            gain: AtomicU32::new(gain.to_bits()),
-            ..Self::default()
-        }
-    }
-
     pub fn set_muted(&self, muted: bool) {
         self.muted.store(muted, Ordering::Relaxed);
+    }
+
+    /// Records that the output failed, for the player to report and act on; safe to call
+    /// from the output's real-time thread.
+    #[cfg_attr(
+        not(windows),
+        expect(
+            dead_code,
+            reason = "only the Windows output reports failures by callback"
+        )
+    )]
+    pub fn fail(&self) {
+        self.failed.store(true, Ordering::Relaxed);
+    }
+
+    pub fn failed(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
     }
 
     /// Returns how many frames the output has been asked for so far.
@@ -114,9 +133,23 @@ impl Shared {
 pub struct Feed {
     samples: Consumer<f32>,
     shared: Arc<Shared>,
+    /// Frames taken from the ring, as `Shared::taken` publishes them.
+    taken: u64,
 }
 
 impl Feed {
+    /// The state this feed shares with the player.
+    #[cfg_attr(
+        not(windows),
+        expect(
+            dead_code,
+            reason = "only the Windows output reports failures by callback"
+        )
+    )]
+    pub fn shared(&self) -> Arc<Shared> {
+        Arc::clone(&self.shared)
+    }
+
     /// Fills `output`, interleaved with `channels` channels, with the next frames, each
     /// mono sample copied to every channel through `convert`; silence where the ring runs
     /// out.
@@ -124,24 +157,31 @@ impl Feed {
         let channels = channels.max(1);
         let frames = output.len() / channels;
         self.shared
-            .period
-            .fetch_max(u32::try_from(frames).unwrap_or(u32::MAX), Ordering::Relaxed);
-        self.shared
             .played
             .fetch_add(frames as u64, Ordering::Relaxed);
 
-        // Audio the player found too far behind goes first, unplayed.
-        let discard = usize::try_from(self.shared.discard.swap(0, Ordering::Relaxed))
+        // Audio the player found too far behind goes first, unplayed; the frame to skip to
+        // is absolute, so a request that comes after the callback moved on drops only what
+        // is still before it.
+        let behind = self
+            .shared
+            .skip_to
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.taken);
+        let skip = usize::try_from(behind)
             .unwrap_or(usize::MAX)
             .min(self.samples.slots());
-        if let Ok(skipped) = self.samples.read_chunk(discard) {
+        if let Ok(skipped) = self.samples.read_chunk(skip) {
             skipped.commit_all();
+            self.shared
+                .skipped
+                .fetch_add(skip as u64, Ordering::Relaxed);
         }
 
         let gain = if self.shared.muted.load(Ordering::Relaxed) {
             0.0
         } else {
-            f32::from_bits(self.shared.gain.load(Ordering::Relaxed))
+            GAIN
         };
         let available = self.samples.slots().min(frames);
         let mut samples = self
@@ -158,6 +198,8 @@ impl Feed {
             });
             frame.fill(convert(sample * gain));
         }
+        self.taken += (skip + available) as u64;
+        self.shared.taken.store(self.taken, Ordering::Relaxed);
         if starved > 0 {
             self.shared.starved.fetch_add(starved, Ordering::Relaxed);
         }
@@ -171,12 +213,15 @@ pub struct Counts {
     pub underruns: u64,
     /// Frames of silence played in place of lost packets.
     pub concealed: u64,
-    /// Frames skipped because they were too far behind.
+    /// Frames skipped because they were too far behind, or because silence had already
+    /// taken their place.
     pub skipped: u64,
     /// Packets dropped because their place on the timeline had already been played.
     pub late: u64,
-    /// Times a stream started, or resumed after the device was silent or after a long
-    /// loss.
+    /// Packets dropped because they waited too long since they arrived.
+    pub stale: u64,
+    /// Times a stream started, or resumed after the device was silent, a long loss or
+    /// stale packets.
     pub starts: u64,
     /// Frames lost because the ring was full.
     pub overflowed: u64,
@@ -197,15 +242,16 @@ enum Placement {
 /// The player's end of the ring, which keeps the reserve near its target.
 pub struct Playout {
     ring: Producer<f32>,
-    capacity: usize,
     shared: Arc<Shared>,
     /// The output's frames per second.
     rate: u32,
+    /// Frames written to the ring since the stream's start.
+    written: u64,
     decoder: Option<Decoder>,
     resampler: Resampler,
     /// Where the next packet is due on the input timeline, while a stream plays.
     next: Option<u64>,
-    /// The reserve aimed at, in output frames.
+    /// The reserve aimed at, in output frames, within the bounds.
     target: u64,
     /// The reserve as packets arrive, smoothed, in output frames.
     level: f64,
@@ -221,17 +267,18 @@ pub struct Playout {
 }
 
 impl Playout {
-    /// Creates the buffer for an output that plays `rate` frames per second, and the feed
-    /// its callback reads from.
-    pub fn new(rate: u32, shared: Arc<Shared>, now: Instant) -> (Self, Feed) {
-        let capacity = frames(RING, rate);
-        let (ring, samples) = RingBuffer::new(usize::try_from(capacity).unwrap_or(usize::MAX));
-        let capacity = ring.buffer().capacity();
+    /// Creates the buffer for an output that plays `rate` frames per second, muted or
+    /// not, and the feed its callback reads from.
+    pub fn new(rate: u32, muted: bool, now: Instant) -> (Self, Feed) {
+        let capacity = usize::try_from(frames(RING, rate)).unwrap_or(usize::MAX);
+        let (ring, samples) = RingBuffer::new(capacity);
+        let shared = Arc::new(Shared::default());
+        shared.set_muted(muted);
         let playout = Self {
             ring,
-            capacity,
             shared: Arc::clone(&shared),
             rate,
+            written: 0,
             decoder: None,
             resampler: Resampler::new(rate, rate),
             next: None,
@@ -243,11 +290,24 @@ impl Playout {
             decoded: Vec::new(),
             counts: Counts::default(),
         };
-        (playout, Feed { samples, shared })
+        let feed = Feed {
+            samples,
+            shared,
+            taken: 0,
+        };
+        (playout, feed)
+    }
+
+    /// The state the buffer shares with the output's callback.
+    pub fn shared(&self) -> &Shared {
+        &self.shared
     }
 
     pub fn counts(&self) -> Counts {
-        self.counts
+        Counts {
+            skipped: self.counts.skipped + self.shared.skipped.load(Ordering::Relaxed),
+            ..self.counts
+        }
     }
 
     /// The reserve aimed at.
@@ -271,7 +331,15 @@ impl Playout {
     pub fn push(&mut self, packet: &EncodedAudio, now: Instant) {
         // The reserve counts from the packet's arrival, so time it waited in str0m's
         // reordering window or in the queue to the player counts as reserve already used.
-        let waited = frames(now.saturating_duration_since(packet.received), self.rate);
+        let waited = now.saturating_duration_since(packet.received);
+        if waited > MAX_TARGET {
+            // Played now, it would come later than any reserve allows; what follows it
+            // starts the stream over.
+            self.counts.stale += 1;
+            self.next = None;
+            return;
+        }
+        let waited = frames(waited, self.rate);
         let starved_total = self.shared.starved.load(Ordering::Relaxed);
         let starved = starved_total.saturating_sub(self.starved_seen);
         self.starved_seen = starved_total;
@@ -326,13 +394,16 @@ impl Playout {
             ring,
             counts,
             replaced,
+            written,
             ..
         } = self;
         resampler.process(decoded, |sample| {
             if *replaced > 0 {
                 *replaced -= 1;
                 counts.skipped += 1;
-            } else if ring.push(sample).is_err() {
+            } else if ring.push(sample).is_ok() {
+                *written += 1;
+            } else {
                 counts.overflowed += 1;
             }
         });
@@ -347,7 +418,7 @@ impl Playout {
         if occupancy < aim {
             self.write_silence(aim - occupancy);
         } else {
-            self.skip(occupancy - aim);
+            self.skip_to(aim);
         }
         #[expect(
             clippy::cast_precision_loss,
@@ -360,15 +431,13 @@ impl Playout {
     /// Measures the reserve as a packet that `waited` frames since it arrived is about to be
     /// written, and trims the target, the resampling ratio and the reserve after it.
     fn regulate(&mut self, input_rate: u32, waited: u64, now: Instant) {
-        let minimum = frames(MIN_TARGET, self.rate)
-            .max(u64::from(self.shared.period.load(Ordering::Relaxed)));
         if now.duration_since(self.stable_since) >= STABLE {
             self.target = self
                 .target
-                .saturating_sub(frames(TARGET_STEP_DOWN, self.rate));
+                .saturating_sub(frames(TARGET_STEP_DOWN, self.rate))
+                .max(frames(MIN_TARGET, self.rate));
             self.stable_since = now;
         }
-        self.target = self.target.max(minimum);
 
         #[expect(
             clippy::cast_precision_loss,
@@ -382,7 +451,7 @@ impl Playout {
         self.level += (occupancy - self.level) * SMOOTHING;
         if self.level > target + margin {
             // Too far behind for the ratio to catch up soon: the oldest audio goes.
-            self.skip((self.occupancy() + waited).saturating_sub(self.target));
+            self.skip_to(self.target.saturating_sub(waited));
             self.level = target;
         }
         let distance = (self.level - target) / f64::from(self.rate);
@@ -391,24 +460,29 @@ impl Playout {
             .set_step(f64::from(input_rate) / f64::from(self.rate) * (1.0 + adjustment));
     }
 
-    /// Returns the frames the ring holds that the callback will play.
+    /// Returns the frames written that the callback will still play.
     fn occupancy(&self) -> u64 {
-        let filled = self.capacity.saturating_sub(self.ring.slots()) as u64;
-        filled.saturating_sub(self.shared.discard.load(Ordering::Relaxed))
+        let taken = self.shared.taken.load(Ordering::Relaxed);
+        let skip_to = self.shared.skip_to.load(Ordering::Relaxed);
+        self.written.saturating_sub(taken.max(skip_to))
     }
 
     fn write_silence(&mut self, frames: u64) {
         for _ in 0..frames {
-            if self.ring.push(0.0).is_err() {
+            if self.ring.push(0.0).is_ok() {
+                self.written += 1;
+            } else {
                 self.counts.overflowed += 1;
             }
         }
     }
 
-    /// Asks the callback to drop `frames` of the oldest audio.
-    fn skip(&mut self, frames: u64) {
-        self.counts.skipped += frames;
-        self.shared.discard.fetch_add(frames, Ordering::Relaxed);
+    /// Asks the callback to skip the oldest audio, leaving the newest `kept` frames written
+    /// so far.
+    fn skip_to(&self, kept: u64) {
+        self.shared
+            .skip_to
+            .fetch_max(self.written.saturating_sub(kept), Ordering::Relaxed);
     }
 }
 
@@ -451,12 +525,11 @@ mod tests {
     use super::*;
     use googletest::prelude::*;
     use jetkvm_client::audio::AudioCodec;
-    use std::collections::BTreeMap;
 
     /// The output's rate in the simulations.
     const OUTPUT_RATE: u32 = 48_000;
 
-    /// The frames each simulated callback asks for, 10 ms.
+    /// The frames a simulated callback asks for unless a test says otherwise, 10 ms.
     const PERIOD: usize = 480;
 
     /// The samples of one 20 ms PCMU packet, which is also its step on the timeline.
@@ -465,24 +538,38 @@ mod tests {
     /// What happens to the packet the device sends `index`-th, 20 ms after the one before.
     #[derive(Debug, Clone, Copy)]
     enum Fate {
-        /// It arrives after this many milliseconds on the network.
+        /// It arrives after this many milliseconds on the network, and the player takes it
+        /// at once.
         Arrives(f64),
+        /// It arrives after `network` milliseconds, and the player takes it `waiting`
+        /// milliseconds later, as when str0m or the player held it.
+        Waits { network: f64, waiting: f64 },
         /// It never arrives.
         Lost,
         /// The device sends nothing then: its audio was silent.
         Silent,
     }
 
-    /// How long after the device sent a packet it plays: its time on the network, in
-    /// str0m's window, and behind the audio in front of it.
+    /// How long after the device sent a packet it plays: its time on the network and
+    /// waiting for the player, and behind the audio in front of it.
     #[derive(Debug, Clone, Copy)]
     struct Measured {
-        /// When the packet arrived, in seconds.
+        /// When the player took the packet, in seconds.
         time: f64,
         /// The wait, in milliseconds.
         delay: f64,
-        /// The target as it arrived, in milliseconds.
+        /// The target as the player took it, in milliseconds.
         target: f64,
+    }
+
+    /// A packet as the player takes it, with its times in nanoseconds.
+    #[derive(Debug, Clone, Copy)]
+    struct Delivery {
+        sent: f64,
+        arrived: f64,
+        taken: f64,
+        position: u64,
+        contiguous: bool,
     }
 
     /// Replays a stream against a playback buffer and an output whose clock runs `drift`
@@ -491,8 +578,11 @@ mod tests {
         start: Instant,
         playout: Playout,
         feed: Feed,
-        /// Nanoseconds between callbacks, in the device's time.
-        callback_interval: f64,
+        /// The frames each callback asks for, by its count, which sets when the next comes.
+        periods: Box<dyn Fn(u64) -> usize>,
+        callbacks: u64,
+        /// Nanoseconds one frame lasts on the output's clock, in the device's time.
+        frame_time: f64,
         next_callback: f64,
         output: Vec<f32>,
         measured: Vec<Measured>,
@@ -500,16 +590,21 @@ mod tests {
 
     impl Simulation {
         fn new(drift_ppm: f64) -> Self {
+            Self::with_periods(drift_ppm, |_| PERIOD)
+        }
+
+        fn with_periods(drift_ppm: f64, periods: impl Fn(u64) -> usize + 'static) -> Self {
             let start = Instant::now();
-            let (playout, feed) =
-                Playout::new(OUTPUT_RATE, Arc::new(Shared::new(false, 1.0)), start);
+            let (playout, feed) = Playout::new(OUTPUT_RATE, false, start);
             Self {
                 start,
                 playout,
                 feed,
-                callback_interval: 10_000_000.0 / (1.0 + drift_ppm / 1_000_000.0),
+                periods: Box::new(periods),
+                callbacks: 0,
+                frame_time: 1e9 / f64::from(OUTPUT_RATE) / (1.0 + drift_ppm / 1_000_000.0),
                 next_callback: 0.0,
-                output: vec![0.0; PERIOD],
+                output: Vec::new(),
                 measured: Vec::new(),
             }
         }
@@ -517,76 +612,82 @@ mod tests {
         /// Runs the output's callbacks up to `time` nanoseconds.
         fn advance_to(&mut self, time: f64) {
             while self.next_callback <= time {
+                let frames = (self.periods)(self.callbacks);
+                self.callbacks += 1;
+                self.output.resize(frames, 0.0);
                 self.feed.fill(&mut self.output, 1, |sample| sample);
-                self.next_callback += self.callback_interval;
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "a period is far below f64's exact range"
+                )]
+                let period = frames as f64 * self.frame_time;
+                self.next_callback += period;
             }
         }
 
-        /// Sends `packets` with the fate `fate` gives each, delivering them in the order they
-        /// arrive, as str0m would after its reordering window.
+        /// Sends `packets` from timeline position `first` with the fate `fate` gives each,
+        /// and hands them to the player in the order it takes them.
         fn stream(&mut self, packets: u64, first: u64, fate: impl Fn(u64) -> Fate) {
             // The device numbers only the packets it sends, so a silent stretch skips no
             // sequence number, while its clock moves on.
-            let mut received = Vec::new();
-            let mut sequence = 0;
+            let mut deliveries = Vec::new();
+            let mut sequence = 0_u64;
             for index in 0..packets {
-                match fate(index) {
-                    Fate::Arrives(delay) => {
-                        #[expect(
-                            clippy::cast_precision_loss,
-                            reason = "packet counts are far below f64's exact range"
-                        )]
-                        let sent = index as f64 * 20_000_000.0;
-                        received.push(Received {
-                            time: sent + delay * 1_000_000.0,
-                            index,
-                            sequence,
-                        });
-                        sequence += 1;
-                    }
-                    Fate::Lost => sequence += 1,
-                    Fate::Silent => {}
-                }
-            }
-            for Delivered {
-                time,
-                arrived,
-                index,
-                contiguous,
-            } in reorder(received)
-            {
                 #[expect(
                     clippy::cast_precision_loss,
                     reason = "packet counts are far below f64's exact range"
                 )]
                 let sent = index as f64 * 20_000_000.0;
-                self.deliver(
-                    Timing {
+                let (network, waiting) = match fate(index) {
+                    Fate::Arrives(network) => (network, 0.0),
+                    Fate::Waits { network, waiting } => (network, waiting),
+                    Fate::Lost => {
+                        sequence += 1;
+                        continue;
+                    }
+                    Fate::Silent => continue,
+                };
+                let arrived = sent + network * 1e6;
+                deliveries.push((
+                    sequence,
+                    Delivery {
                         sent,
                         arrived,
-                        delivered: time,
+                        taken: arrived + waiting * 1e6,
+                        position: first + index * PACKET,
+                        contiguous: false,
                     },
-                    first + index * PACKET,
+                ));
+                sequence += 1;
+            }
+            deliveries.sort_by(|(_, left), (_, right)| left.taken.total_cmp(&right.taken));
+            let mut newest: Option<u64> = None;
+            for (sequence, delivery) in deliveries {
+                let contiguous = newest.is_none_or(|newest| sequence == newest + 1);
+                newest = Some(newest.map_or(sequence, |newest| newest.max(sequence)));
+                self.deliver(Delivery {
                     contiguous,
-                );
+                    ..delivery
+                });
             }
         }
 
-        /// Hands the buffer the packet at `position` as `timing` says.
-        fn deliver(&mut self, timing: Timing, position: u64, contiguous: bool) {
-            let Timing {
+        /// Hands the buffer one packet.
+        fn deliver(&mut self, delivery: Delivery) {
+            let Delivery {
                 sent,
                 arrived,
-                delivered: time,
-            } = timing;
-            self.advance_to(time);
+                taken,
+                position,
+                contiguous,
+            } = delivery;
+            self.advance_to(taken);
             #[expect(
                 clippy::cast_possible_truncation,
                 clippy::cast_sign_loss,
                 reason = "simulated times are positive and far below u64's range"
             )]
             let instant = |time: f64| self.start + Duration::from_nanos(time as u64);
-            let now = instant(time);
             let packet = EncodedAudio {
                 codec: AudioCodec::Pcmu,
                 data: vec![0xff; 160].into(),
@@ -594,20 +695,19 @@ mod tests {
                 contiguous,
                 received: instant(arrived),
             };
-            let occupancy = self.playout.occupancy();
-            self.playout.push(&packet, now);
+            let written = self.playout.written;
+            self.playout.push(&packet, instant(taken));
             // The packet's own 20 ms, if it was written at all, lie behind the audio in
             // front of it, concealment and priming included.
-            let written = self.playout.occupancy().saturating_sub(occupancy);
-            if written >= 950 {
+            if self.playout.written - written >= 950 {
                 #[expect(
                     clippy::cast_precision_loss,
                     reason = "frame counts are far below f64's exact range"
                 )]
                 let front = self.playout.occupancy().saturating_sub(960) as f64;
                 self.measured.push(Measured {
-                    time: time / 1e9,
-                    delay: front / 48.0 + (time - sent) / 1e6,
+                    time: taken / 1e9,
+                    delay: front / 48.0 + (taken - sent) / 1e6,
                     target: self.playout.target().as_secs_f64() * 1000.0,
                 });
             }
@@ -635,94 +735,6 @@ mod tests {
         }
     }
 
-    /// When a packet was sent, arrived from the network, and was handed over by str0m, in
-    /// nanoseconds.
-    #[derive(Debug, Clone, Copy)]
-    struct Timing {
-        sent: f64,
-        arrived: f64,
-        delivered: f64,
-    }
-
-    /// A packet as the network delivers it.
-    struct Received {
-        /// When it arrived, in nanoseconds.
-        time: f64,
-        /// Its place among the packets the device meant to send, silent ones included.
-        index: u64,
-        sequence: u64,
-    }
-
-    /// A packet as str0m hands it over.
-    struct Delivered {
-        time: f64,
-        /// When it arrived from the network, before str0m held it back.
-        arrived: f64,
-        index: u64,
-        contiguous: bool,
-    }
-
-    /// Hands `received` over the way str0m does with the session's reordering window: in
-    /// sequence order, a missing packet waited for until two later ones are held or 10 ms
-    /// have passed, and one that comes after its place was given up dropped.
-    fn reorder(mut received: Vec<Received>) -> Vec<Delivered> {
-        received.sort_by(|left, right| left.time.total_cmp(&right.time));
-        let wait = AUDIO_REORDER_TIMEOUT_NANOS;
-        let mut delivered = Vec::new();
-        let mut next: Option<u64> = None;
-        let mut held: BTreeMap<u64, Received> = BTreeMap::new();
-        let mut hand_over = |packet: Received, time: f64, next: &mut Option<u64>| {
-            let contiguous = next.is_none_or(|next| packet.sequence == next);
-            *next = Some(packet.sequence + 1);
-            delivered.push(Delivered {
-                time,
-                arrived: packet.time,
-                index: packet.index,
-                contiguous,
-            });
-        };
-        for packet in received.into_iter().map(Some).chain([None]) {
-            let now = packet.as_ref().map_or(f64::INFINITY, |packet| packet.time);
-            // A missing packet given up before this arrival
-            while let Some(entry) = held.first_entry()
-                && entry.get().time + wait <= now
-            {
-                let time = entry.get().time + wait;
-                hand_over(entry.remove(), time, &mut next);
-                while let Some(entry) = held
-                    .first_entry()
-                    .filter(|entry| Some(*entry.key()) == next)
-                {
-                    hand_over(entry.remove(), time, &mut next);
-                }
-            }
-            let Some(packet) = packet else {
-                break;
-            };
-            // str0m drops a packet whose place it gave up already.
-            if next.is_some_and(|next| packet.sequence < next) {
-                continue;
-            }
-            held.insert(packet.sequence, packet);
-            loop {
-                let in_order = held
-                    .first_key_value()
-                    .is_some_and(|(&sequence, _)| next.is_none_or(|next| sequence == next));
-                if !in_order && held.len() <= 2 {
-                    break;
-                }
-                let Some(entry) = held.first_entry() else {
-                    break;
-                };
-                hand_over(entry.remove(), now, &mut next);
-            }
-        }
-        delivered
-    }
-
-    /// The reordering window's wait, in nanoseconds, as the session configures str0m.
-    const AUDIO_REORDER_TIMEOUT_NANOS: f64 = 10_000_000.0;
-
     /// A deterministic pseudo-random number in `0.0..1.0` for packet `index`.
     fn noise(index: u64, seed: u64) -> f64 {
         let mixed = (index ^ seed)
@@ -737,16 +749,20 @@ mod tests {
         fraction
     }
 
-    /// The output callback drains the ring while muted, plays the gain otherwise, skips
+    /// Writes `frames` samples of `value` into the ring, as the player would.
+    fn write(playout: &mut Playout, frames: u64, value: f32) {
+        for _ in 0..frames {
+            assert_that!(playout.ring.push(value), ok(anything()));
+            playout.written += 1;
+        }
+    }
+
+    /// The output callback drains the ring while muted, plays at the gain otherwise, skips
     /// what it is asked to, and plays silence and counts it when the ring runs out.
     #[test]
     fn the_callback_drains_mutes_skips_and_starves() {
-        let shared = Arc::new(Shared::new(true, 0.5));
-        let (mut playout, mut feed) =
-            Playout::new(OUTPUT_RATE, Arc::clone(&shared), Instant::now());
-        for _ in 0..4 {
-            assert_that!(playout.ring.push(1.0), ok(anything()));
-        }
+        let (mut playout, mut feed) = Playout::new(OUTPUT_RATE, true, Instant::now());
+        write(&mut playout, 4, 1.0);
         let mut output = [9.0_f32; 4];
 
         // Muted: two frames of two channels play silence, and leave the ring.
@@ -755,13 +771,104 @@ mod tests {
         assert_that!(playout.occupancy(), eq(2));
 
         // Unmuted, at the gain, after one frame is skipped; the last frame starves.
-        shared.set_muted(false);
-        playout.skip(1);
+        playout.shared().set_muted(false);
+        playout.skip_to(1);
         let mut output = [9.0_f32; 4];
         feed.fill(&mut output, 2, |sample| sample);
-        assert_that!(output, eq([0.5, 0.5, 0.0, 0.0]));
-        assert_that!(shared.starved.load(Ordering::Relaxed), eq(1));
-        assert_that!(shared.played(), eq(4));
+        assert_that!(output, eq([GAIN, GAIN, 0.0, 0.0]));
+        assert_that!(playout.shared().starved.load(Ordering::Relaxed), eq(1));
+        assert_that!(playout.shared().played(), eq(4));
+        assert_that!(playout.counts().skipped, eq(1));
+    }
+
+    /// A skip the player asked for against what it last saw drops only the audio still
+    /// before the frame it named, and counts what was dropped, however much the callback
+    /// played meanwhile.
+    #[test]
+    fn a_skip_drops_only_what_is_still_behind() {
+        let (mut playout, mut feed) = Playout::new(OUTPUT_RATE, false, Instant::now());
+        write(&mut playout, 10, 1.0);
+        let mut output = [0.0_f32; 5];
+        feed.fill(&mut output, 1, |sample| sample);
+
+        // The player keeps the newest 4 of the 10 frames: 1 of them is still to be skipped.
+        playout.skip_to(4);
+        assert_that!(playout.occupancy(), eq(4));
+        let mut output = [9.0_f32; 4];
+        feed.fill(&mut output, 1, |sample| sample);
+        assert_that!(playout.counts().skipped, eq(1));
+        assert_that!(output, eq([GAIN; 4]));
+
+        // Asked for once the callback is past it, the skip drops nothing.
+        write(&mut playout, 10, 1.0);
+        let mut output = [0.0_f32; 8];
+        feed.fill(&mut output, 1, |sample| sample);
+        playout.skip_to(4);
+        assert_that!(playout.occupancy(), eq(2));
+        let mut output = [9.0_f32; 2];
+        feed.fill(&mut output, 1, |sample| sample);
+        assert_that!(output, eq([GAIN; 2]));
+        assert_that!(playout.counts().skipped, eq(1));
+    }
+
+    /// A target that a large or irregular output period pushes up stays within its bounds,
+    /// and the stream plays without the reserve running away.
+    #[test]
+    fn large_and_irregular_periods_keep_the_target_bounded() {
+        for (name, period) in [
+            // One request of 120 ms, longer than the largest target
+            (
+                "oversized",
+                Box::new(|callback: u64| if callback == 300 { 5_760 } else { PERIOD })
+                    as Box<dyn Fn(u64) -> usize>,
+            ),
+            // Requests of 5 ms, and of 35 ms every fifth time
+            (
+                "irregular",
+                Box::new(|callback: u64| 240 + 1_440 * usize::from(callback.is_multiple_of(5))),
+            ),
+        ] {
+            let mut simulation = Simulation::with_periods(0.0, period);
+            simulation.stream(1_500, 0, |_| Fate::Arrives(0.0));
+            let target = simulation.playout.target();
+            assert_that!(target, ge(MIN_TARGET), "{name}");
+            assert_that!(target, le(MAX_TARGET), "{name}");
+            assert_that!(simulation.longest_delay(10.0), le(160.0), "{name}");
+        }
+    }
+
+    /// Packets the player takes long after they arrived, as when it stalled while opening
+    /// the output, are dropped instead of played late, and the stream starts over with the
+    /// first fresh one.
+    #[test]
+    fn a_stalled_player_drops_stale_audio() {
+        let mut simulation = Simulation::new(0.0);
+        simulation.stream(1_000, 0, |index| {
+            if (300..320).contains(&index) {
+                // Held until the player came back at 6.4 s
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "packet counts are far below f64's exact range"
+                )]
+                let waiting = 400.0 - (index - 300) as f64 * 20.0;
+                Fate::Waits {
+                    network: 0.0,
+                    waiting,
+                }
+            } else {
+                Fate::Arrives(0.0)
+            }
+        });
+
+        let counts = simulation.playout.counts();
+        // The packets that waited more than 100 ms
+        assert_that!(counts.stale, eq(15));
+        assert_that!(counts.starts, eq(2));
+        // Nothing plays later than the largest target after the stall.
+        assert_that!(
+            simulation.longest_delay(6.3),
+            le(MAX_TARGET.as_secs_f64() * 1000.0 + 20.0)
+        );
     }
 
     /// A clean stream starts at the target and stays within one output period of it, as
@@ -801,17 +908,29 @@ mod tests {
         }
     }
 
-    /// Jitter of up to 30 ms, which also reorders packets, plays without gaps at a bounded
-    /// delay, with the rare packet str0m's window gives up concealed.
+    /// Jitter of up to 30 ms plays without gaps at a bounded delay.
     #[test]
     fn jitter_plays_at_a_bounded_delay() {
+        // str0m hands packets over in order, so one held up holds up those behind it.
+        let delays: Vec<f64> = (0..3_000)
+            .scan(0.0, |previous: &mut f64, index| {
+                *previous = f64::max(noise(index, 7) * 30.0, *previous - 20.0);
+                Some(*previous)
+            })
+            .collect();
         let mut simulation = Simulation::new(0.0);
-        simulation.stream(3_000, 0, |index| Fate::Arrives(noise(index, 7) * 30.0));
+        simulation.stream(3_000, 0, |index| {
+            Fate::Arrives(
+                delays
+                    .get(usize::try_from(index).unwrap_or(usize::MAX))
+                    .copied()
+                    .unwrap_or(0.0),
+            )
+        });
 
         let counts = simulation.playout.counts();
         assert_that!(counts.underruns, le(3));
-        // Less than one packet in a hundred is concealed.
-        assert_that!(counts.concealed, lt(30 * 960));
+        assert_that!(counts.concealed, eq(0));
         assert_that!(simulation.longest_delay(5.0), le(100.0));
     }
 
@@ -839,21 +958,20 @@ mod tests {
         assert_that!(above, le(10.0));
     }
 
-    /// A packet that comes after str0m's window gave it up is concealed, and the delay
-    /// stays at the target; one that comes within the window plays.
+    /// A packet the player takes after the one behind it is late, and its place is
+    /// concealed, while the delay stays at the target.
     #[test]
-    fn packets_given_up_by_the_window_are_concealed() {
+    fn packets_overtaken_on_the_way_are_concealed() {
         let mut simulation = Simulation::new(0.0);
         simulation.stream(1_500, 0, |index| match index % 100 {
-            // Overtaken by the next, but within the window
-            30 => Fate::Arrives(25.0),
-            // Overtaken by the next two, past the window
+            // Taken after the next two
             50 => Fate::Arrives(50.0),
             _ => Fate::Arrives(0.0),
         });
 
         let counts = simulation.playout.counts();
         assert_that!(counts.concealed, eq(15 * 960));
+        assert_that!(counts.late, eq(15));
         assert_that!(counts.underruns, eq(0));
         let (below, above) = simulation.distance_from_target(1.0);
         assert_that!(below, ge(-10.0));

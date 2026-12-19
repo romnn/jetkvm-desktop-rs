@@ -7,20 +7,11 @@ use nusb::hotplug::{HotplugEvent, HotplugWatch};
 use nusb::{DeviceId, DeviceInfo, MaybeFuture as _};
 
 use super::safety::{Descriptor, UsbIds};
-use super::system;
-
-/// An attached USB device, with where the platform's audio outputs place it.
-#[derive(Debug, Clone)]
-pub struct Attached {
-    pub descriptor: Descriptor,
-    /// Where it is attached, `None` when the platform could not tell.
-    pub place: Option<system::UsbPlace>,
-}
 
 /// The attached USB devices, or why they are not known.
 pub struct Usb {
     watch: Option<HotplugWatch>,
-    devices: Result<HashMap<DeviceId, Attached>, String>,
+    devices: Result<HashMap<DeviceId, Descriptor>, String>,
 }
 
 impl Usb {
@@ -31,7 +22,7 @@ impl Usb {
         let listed = nusb::list_devices().wait();
         let devices = match (&watch, listed) {
             (Ok(_), Ok(devices)) => Ok(devices
-                .map(|device| (device.id(), attached(&device)))
+                .map(|device| (device.id(), descriptor(&device)))
                 .collect()),
             (Err(err), _) => Err(format!("watching USB devices failed: {err}")),
             (_, Err(err)) => Err(format!("listing USB devices failed: {err}")),
@@ -45,15 +36,15 @@ impl Usb {
     /// Takes in the devices attached and detached since the last call, and returns the ones
     /// attached.
     pub fn poll(&mut self) -> Vec<Descriptor> {
-        let mut new = Vec::new();
+        let mut attached = Vec::new();
         let (Some(watch), Ok(devices)) = (&mut self.watch, &mut self.devices) else {
-            return new;
+            return attached;
         };
         while let Some(Some(event)) = watch.next().now_or_never() {
             match event {
                 HotplugEvent::Connected(info) => {
-                    let device = attached(&info);
-                    new.push(device.descriptor.clone());
+                    let device = descriptor(&info);
+                    attached.push(device.clone());
                     devices.insert(info.id(), device);
                 }
                 HotplugEvent::Disconnected(id) => {
@@ -61,27 +52,24 @@ impl Usb {
                 }
             }
         }
-        new
+        attached
     }
 
     /// The attached devices, or why they could not be listed.
-    pub fn devices(&self) -> Result<Vec<&Attached>, &str> {
+    pub fn devices(&self) -> Result<impl Iterator<Item = &Descriptor>, &str> {
         match &self.devices {
-            Ok(devices) => Ok(devices.values().collect()),
+            Ok(devices) => Ok(devices.values()),
             Err(reason) => Err(reason),
         }
     }
 }
 
-fn attached(device: &DeviceInfo) -> Attached {
-    Attached {
-        descriptor: Descriptor {
-            ids: UsbIds {
-                vendor: device.vendor_id(),
-                product: device.product_id(),
-            },
-            manufacturer: device.manufacturer_string().map(Into::into),
+fn descriptor(device: &DeviceInfo) -> Descriptor {
+    Descriptor {
+        ids: UsbIds {
+            vendor: device.vendor_id(),
+            product: device.product_id(),
         },
-        place: system::usb_place(device),
+        manufacturer: device.manufacturer_string().map(Into::into),
     }
 }

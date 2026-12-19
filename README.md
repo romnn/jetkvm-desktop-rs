@@ -134,20 +134,22 @@ JetKVM's web interface, under Audio & Camera; the panel says when it is off.
 It plays on this computer's default output, at a moderate volume, with a <kbd>Mute</kbd> button in
 the panel.
 
-The audio never loops back through a JetKVM, as it would when the window runs on the target itself:
+The audio never loops back through a JetKVM, as it would when the window runs on the target itself.
+Either of two rules keeps it silent, with the reason in the panel:
 
-- **It plays only on an output traced to its hardware** that is not a JetKVM, and stays on that
-  output when the default changes.
-  A virtual, network or aggregate output, or one that cannot be traced, stays silent, and the
-  panel says why.
-- **It starts muted while a JetKVM is attached to this computer by USB**, and mutes again when one
-  is plugged in; <kbd>Unmute</kbd> plays it.
+- **It plays only on this computer's own sound hardware off USB**: built-in speakers, a PCI sound
+  card, or HDMI and DisplayPort outputs.
+  USB and Bluetooth headsets and interfaces, and virtual or network outputs, get no audio, since a
+  JetKVM's sound card is one of them.
+- **It stays off for the session while the JetKVM may be attached to this computer by USB**, or
+  while that cannot be told, and turns off when one is plugged in.
 
 Limits:
 
 - **The device sends speech-grade audio**, G.722 at 16 kHz, so music sounds dull.
 - **On Linux it plays through PulseAudio or PipeWire**, and stays silent without either.
 - **Echo** from speakers into a microphone in the same room is not prevented.
+- **A JetKVM connected to this computer by video alone**, without USB, cannot be detected.
 
 ## OS Services
 

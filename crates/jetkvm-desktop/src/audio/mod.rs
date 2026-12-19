@@ -2,12 +2,11 @@
 //!
 //! Each connection attempt has a player thread of its own, fed by the session through a
 //! bounded queue of encoded packets, so nothing of one attempt's audio reaches the next.
-//! [`safety`] decides where audio may play, so it never loops back through a JetKVM.
+//! [`safety`] decides whether and where audio may play, so it never loops back through a
+//! JetKVM.
 //! See [ADR 13](../../../../adr/0013-audio-plays-only-where-it-cannot-loop.md).
 
 mod codec;
-#[cfg(any(target_os = "macos", windows))]
-mod output;
 mod player;
 mod playout;
 mod resample;
@@ -27,8 +26,7 @@ cfg_select! {
     windows => {
         #[expect(
             unsafe_code,
-            reason = "the audio endpoints' and USB devices' properties are read through COM and \
-                      the Configuration Manager"
+            reason = "the device an endpoint belongs to is read through the Configuration Manager"
         )]
         mod windows;
         use windows as system;
@@ -41,7 +39,6 @@ use std::time::Duration;
 use jetkvm_client::audio::{AudioCodec, EncodedAudio, UsbIdentity};
 use winit::event_loop::EventLoopProxy;
 
-use self::safety::Mute;
 use crate::UserEvent;
 
 /// How many encoded packets wait for the player at most, 80 ms of audio.
@@ -92,6 +89,8 @@ pub enum Output {
     Playing { name: String, buffer: Duration },
     /// Silent, for this reason; the player tries again later.
     Silent(String),
+    /// Off for the rest of the session, for this reason.
+    Off(String),
 }
 
 /// The state of a connection attempt's audio, for the status panel.
@@ -102,13 +101,16 @@ pub struct AudioStatus {
     /// The codec the device sends, once audio arrived.
     pub codec: Option<AudioCodec>,
     pub output: Output,
-    /// Whether playback is muted, once the device's settings are read.
-    pub mute: Option<Mute>,
+    /// Whether the user muted playback.
+    pub muted: bool,
 }
 
 impl AudioStatus {
     /// Describes the audio in one line.
     pub fn summary(&self) -> String {
+        if let Output::Off(reason) = &self.output {
+            return format!("Audio is off for this connection: {reason}");
+        }
         if self.enabled == Some(false) && self.codec.is_none() {
             return "Audio is off on the device: turn it on in the JetKVM web interface, under \
                     Audio & Camera"
@@ -127,7 +129,9 @@ impl AudioStatus {
                     buffer.as_millis()
                 )
             }
-            Output::Silent(reason) => format!("Audio: {codec}, silent: {reason}"),
+            Output::Silent(reason) | Output::Off(reason) => {
+                format!("Audio: {codec}, silent: {reason}")
+            }
         }
     }
 }
@@ -188,8 +192,17 @@ impl Player {
     /// output.
     pub async fn join(self) {
         let Self { thread, .. } = self;
-        if let Err(err) = tokio::task::spawn_blocking(move || thread.join()).await {
-            tracing::warn!(%err, "failed to join the audio thread");
+        match tokio::task::spawn_blocking(move || thread.join()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(panic)) => {
+                let message = panic
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("no message");
+                tracing::error!(message, "the audio thread panicked");
+            }
+            Err(err) => tracing::warn!(%err, "failed to join the audio thread"),
         }
     }
 }

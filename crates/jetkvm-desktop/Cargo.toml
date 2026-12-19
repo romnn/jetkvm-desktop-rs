@@ -41,15 +41,25 @@ tempfile = "3.27.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 pulseaudio = "0.3.2"
-
-[target.'cfg(any(target_os = "macos", windows))'.dependencies]
-cpal = "0.18.2"
+socket2 = "0.6.7"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 muda = { version = "0.22.2", default-features = false }
+objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "AUComponent",
+  "AudioComponent",
+  "AudioOutputUnit",
+  "AudioUnitProperties",
+  "objc2-core-audio-types",
+] }
 objc2-core-audio = { version = "0.3.2", default-features = false, features = [
   "std",
   "AudioHardware",
+] }
+objc2-core-audio-types = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "CoreAudioBaseTypes",
 ] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
   "std",
@@ -57,12 +67,5 @@ objc2-core-foundation = { version = "0.3.2", default-features = false, features 
 ] }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62.2", features = [
-  "Win32_Devices_DeviceAndDriverInstallation",
-  "Win32_Devices_Properties",
-  "Win32_Foundation",
-  "Win32_Media_Audio",
-  "Win32_System_Com",
-  "Win32_System_Com_StructuredStorage",
-  "Win32_UI_Shell_PropertiesSystem",
-] }
+cpal = "0.18.2"
+windows = { version = "0.62.2", features = ["Win32_Devices_DeviceAndDriverInstallation"] }

@@ -44,7 +44,17 @@ reason = "Apple's decoder frameworks stay inside the video crate's decoder modul
 [[tool.cargo.restrict]]
 crate = "objc2-core-audio"
 only = ["jetkvm-desktop"]
-reason = "Core Audio stays inside the app crate's audio module, which traces outputs to their hardware"
+reason = "Core Audio stays inside the app crate's audio module"
+
+[[tool.cargo.restrict]]
+crate = "objc2-core-audio-types"
+only = ["jetkvm-desktop"]
+reason = "Core Audio stays inside the app crate's audio module"
+
+[[tool.cargo.restrict]]
+crate = "objc2-audio-toolbox"
+only = ["jetkvm-desktop"]
+reason = "Core Audio stays inside the app crate's audio module"
 
 [[tool.cargo.restrict]]
 crate = "objc2-core-foundation"

@@ -3,25 +3,26 @@
 //!
 //! The client speaks the protocol itself, so it links no audio library, and plays through
 //! the sound server instead of taking the hardware from it.
-//! An output is traced to its hardware through its ALSA card in sysfs, and the stream is
-//! pinned to its sink, so a later change of the default cannot move it into a JetKVM.
+//! The default sink qualifies only as an ALSA card on PCI or the platform bus, with no USB
+//! device above it in sysfs, and the stream is pinned to that sink and checked after it
+//! opens.
 
 use std::ffi::CStr;
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
-use nusb::DeviceInfo;
 use pulseaudio::protocol::stream::{BufferAttr, StreamFlags};
 use pulseaudio::protocol::{ChannelMap, PlaybackStreamParams, SampleFormat, SampleSpec};
 use pulseaudio::{AsPlaybackSource as _, Client, PlaybackStream};
+use socket2::{Domain, SockAddr, Socket, Type};
 
 use super::playout::Feed;
 use super::safety::{Endpoint, Hardware, SafeEndpoint};
-use super::usb::Attached;
 
-/// How long a request to the sound server may take.
+/// How long connecting to the sound server, and each request to it, may take.
 const SERVER_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How much audio the sound server buffers for the stream, beside the playback buffer.
@@ -30,19 +31,8 @@ const SERVER_BUFFER: Duration = Duration::from_millis(20);
 /// How much the sound server asks for at least at a time.
 const SERVER_REQUEST: Duration = Duration::from_millis(5);
 
-/// Where a USB device sits: its directory in sysfs, with every link resolved.
-pub type UsbPlace = PathBuf;
-
-/// A sink, by its index on the sound server the client is connected to.
-pub struct EndpointKey {
-    client: Client,
-    index: u32,
-}
-
-/// Reads where `device` sits in sysfs.
-pub fn usb_place(device: &DeviceInfo) -> Option<UsbPlace> {
-    std::fs::canonicalize(device.sysfs_path()).ok()
-}
+/// A sink, by its index on the sound server.
+pub type EndpointKey = u32;
 
 /// A playback stream, which plays until dropped.
 pub struct Stream {
@@ -50,101 +40,138 @@ pub struct Stream {
     stream: PlaybackStream,
 }
 
-/// Returns the user's sound server's default sink, traced to its hardware among the
-/// attached `usb` devices.
-pub fn default_output(usb: &[&Attached]) -> eyre::Result<Option<Endpoint<EndpointKey>>> {
-    let client = connect()?;
-    let server = wait(client.server_info())?;
-    let Some(name) = server.default_sink_name else {
-        return Ok(None);
-    };
-    let sink = wait(client.sink_info_by_name(name))?;
-    let property = |key: &CStr| {
-        sink.props
-            .get_bytes(key)
+/// A connection to the user's sound server, which the player keeps while it runs.
+pub struct System {
+    client: Client,
+    /// The connection's socket, shared with the client's reactor thread.
+    socket: UnixStream,
+}
+
+impl Drop for System {
+    /// Shuts the socket down, which ends the client's reactor thread: it sleeps until the
+    /// socket has an event, and then reads its end and stops.
+    /// Dropping the client alone would leave it asleep for as long as the server stays
+    /// quiet.
+    fn drop(&mut self) {
+        if let Err(err) = self.socket.shutdown(Shutdown::Both) {
+            tracing::debug!(%err, "shutting the sound server connection down failed");
+        }
+    }
+}
+
+impl System {
+    /// Connects to the user's sound server.
+    pub fn connect() -> eyre::Result<Self> {
+        let path = pulseaudio::socket_path_from_env()
+            .ok_or_eyre("no PulseAudio or PipeWire sound server runs for this user")?;
+        connect_to(&path)
+    }
+
+    /// Returns the default sink, with whether it is sound hardware of this computer off USB.
+    pub fn default_output(&self) -> eyre::Result<Option<Endpoint<EndpointKey>>> {
+        let server = wait(self.client.server_info())?;
+        let Some(name) = server.default_sink_name else {
+            return Ok(None);
+        };
+        let sink = wait(self.client.sink_info_by_name(name))?;
+        let name = sink
+            .description
+            .as_deref()
+            .unwrap_or(&sink.name)
+            .to_string_lossy()
+            .into_owned();
+        let card = sink
+            .props
+            .get_bytes(c"alsa.card")
             .and_then(|value| CStr::from_bytes_until_nul(value).ok())
-            .and_then(|value| value.to_str().ok())
-    };
-    let hardware = trace(
-        property(c"alsa.card"),
-        property(c"device.bus"),
-        usb,
-        Path::new("/sys"),
-    );
-    let name = sink
-        .description
-        .as_deref()
-        .unwrap_or(&sink.name)
-        .to_string_lossy()
-        .into_owned();
-    Ok(Some(Endpoint {
-        key: EndpointKey {
-            client,
-            index: sink.index,
-        },
-        name,
-        rate: sink.sample_spec.sample_rate,
-        hardware,
-    }))
+            .and_then(|value| value.to_str().ok());
+        Ok(Some(Endpoint {
+            key: sink.index,
+            name,
+            rate: sink.sample_spec.sample_rate,
+            hardware: classify(card, Path::new("/sys")),
+        }))
+    }
+
+    /// Plays `feed` on `endpoint`, pinned to its sink.
+    ///
+    /// # Errors
+    ///
+    /// Fails, closing the stream, when the sound server put it on another sink.
+    pub fn open(
+        &self,
+        endpoint: &SafeEndpoint<EndpointKey>,
+        mut feed: Feed,
+    ) -> eyre::Result<Stream> {
+        let Endpoint { key, rate, .. } = endpoint.endpoint();
+        let bytes_per_second = rate * 4;
+        let bytes = |duration: Duration| {
+            u32::try_from(u128::from(bytes_per_second) * duration.as_millis() / 1000)
+                .unwrap_or(u32::MAX)
+        };
+        let params = PlaybackStreamParams {
+            sample_spec: SampleSpec {
+                format: SampleFormat::Float32Le,
+                channels: 1,
+                sample_rate: *rate,
+            },
+            channel_map: ChannelMap::mono(),
+            sink_index: Some(*key),
+            buffer_attr: BufferAttr {
+                target_length: bytes(SERVER_BUFFER),
+                minimum_request_length: bytes(SERVER_REQUEST),
+                ..BufferAttr::default()
+            },
+            flags: StreamFlags {
+                // The stream may not follow a later default onto another output.
+                no_move: true,
+                adjust_latency: true,
+                ..StreamFlags::default()
+            },
+            ..PlaybackStreamParams::default()
+        };
+        // The sound server's reactor thread calls this for every request, which asks for
+        // whole frames, and it must never return 0, which would end the stream.
+        let source = move |buffer: &mut [u8]| {
+            let (frames, rest) = buffer.as_chunks_mut::<4>();
+            feed.fill(frames, 1, f32::to_le_bytes);
+            rest.fill(0);
+            buffer.len()
+        };
+        let stream = wait(
+            self.client
+                .create_playback_stream(params, source.as_playback_source()),
+        )?;
+        // Dropping the stream on the way out deletes it on the server.
+        eyre::ensure!(
+            stream.sink() == *key,
+            "the sound server opened the stream on sink {} instead of sink {key}",
+            stream.sink()
+        );
+        Ok(Stream { stream })
+    }
 }
 
-/// Plays `feed` on `endpoint`, pinned to its sink.
-pub fn open(endpoint: &SafeEndpoint<EndpointKey>, mut feed: Feed) -> eyre::Result<Stream> {
-    let Endpoint {
-        key: EndpointKey { client, index },
-        rate,
-        ..
-    } = endpoint.endpoint();
-    let bytes_per_second = rate * 4;
-    let bytes = |duration: Duration| {
-        u32::try_from(u128::from(bytes_per_second) * duration.as_millis() / 1000)
-            .unwrap_or(u32::MAX)
-    };
-    let params = PlaybackStreamParams {
-        sample_spec: SampleSpec {
-            format: SampleFormat::Float32Le,
-            channels: 1,
-            sample_rate: *rate,
-        },
-        channel_map: ChannelMap::mono(),
-        sink_index: Some(*index),
-        buffer_attr: BufferAttr {
-            target_length: bytes(SERVER_BUFFER),
-            minimum_request_length: bytes(SERVER_REQUEST),
-            ..BufferAttr::default()
-        },
-        flags: StreamFlags {
-            // A stream that may not move cannot follow a new default into a JetKVM.
-            no_move: true,
-            adjust_latency: true,
-            ..StreamFlags::default()
-        },
-        ..PlaybackStreamParams::default()
-    };
-    // The sound server's reactor thread calls this for every request, which asks for whole
-    // frames, and it must never return 0, which would end the stream.
-    let source = move |buffer: &mut [u8]| {
-        let (frames, rest) = buffer.as_chunks_mut::<4>();
-        feed.fill(frames, 1, f32::to_le_bytes);
-        rest.fill(0);
-        buffer.len()
-    };
-    let stream = wait(client.create_playback_stream(params, source.as_playback_source()))?;
-    Ok(Stream { stream })
-}
-
-/// Connects to the user's sound server.
-fn connect() -> eyre::Result<Client> {
-    let path = pulseaudio::socket_path_from_env()
-        .ok_or_eyre("no PulseAudio or PipeWire sound server runs for this user")?;
-    let socket = UnixStream::connect(&path)
-        .wrap_err_with(|| format!("failed to reach the sound server at {}", path.display()))?;
+/// Connects to the sound server at `path`, within [`SERVER_TIMEOUT`] for the connection and
+/// for each step of the handshake.
+fn connect_to(path: &Path) -> eyre::Result<System> {
+    let reach = || format!("failed to reach the sound server at {}", path.display());
+    let socket = Socket::new(Domain::UNIX, Type::STREAM, None).wrap_err_with(reach)?;
+    socket
+        .connect_timeout(&SockAddr::unix(path)?, SERVER_TIMEOUT)
+        .wrap_err_with(reach)?;
+    let socket = UnixStream::from(socket);
     // The handshake blocks on the socket, so a stuck server must not hold it forever.
     socket.set_read_timeout(Some(SERVER_TIMEOUT))?;
     socket.set_write_timeout(Some(SERVER_TIMEOUT))?;
+    let shared = socket.try_clone()?;
     let cookie = pulseaudio::cookie_path_from_env().and_then(|path| std::fs::read(path).ok());
-    Client::new_unix(c"jetkvm-desktop", socket, cookie)
-        .wrap_err("the sound server refused the connection")
+    let client = Client::new_unix(c"jetkvm-desktop", socket, cookie)
+        .wrap_err("the sound server refused the connection")?;
+    Ok(System {
+        client,
+        socket: shared,
+    })
 }
 
 /// Waits for a request to the sound server, for [`SERVER_TIMEOUT`] at most, on the runtime
@@ -157,116 +184,184 @@ fn wait<T>(request: impl Future<Output = Result<T, pulseaudio::ClientError>>) ->
         .wrap_err("the sound server refused the request")
 }
 
-/// Traces a sink to its hardware: the ALSA card `card` it plays on, looked up under
-/// `sysfs`, or the bus `bus` for a sink without one.
-fn trace(card: Option<&str>, bus: Option<&str>, usb: &[&Attached], sysfs: &Path) -> Hardware {
+/// Decides whether a sink on the ALSA card `card`, looked up under `sysfs`, is sound
+/// hardware of this computer off USB: a card on PCI or the platform bus with no USB device
+/// above it.
+fn classify(card: Option<&str>, sysfs: &Path) -> Hardware {
     let Some(card) = card else {
-        return match bus {
-            Some("bluetooth") => Hardware::OtherBus,
-            _ => {
-                Hardware::Unresolved("it has no sound card, as a virtual or network output".into())
-            }
-        };
+        return Hardware::Other(
+            "it is no sound card, such as a virtual, network or Bluetooth output".into(),
+        );
     };
-    let Ok(path) = std::fs::canonicalize(sysfs.join("class/sound").join(format!("card{card}")))
-    else {
-        return Hardware::Unresolved(format!("its sound card {card} is not in sysfs"));
+    let device = sysfs.join("class/sound").join(format!("card{card}/device"));
+    let Ok(device) = std::fs::canonicalize(&device) else {
+        return Hardware::Other(format!("its sound card {card} is not in sysfs"));
     };
-    let device = usb.iter().find(|device| {
-        device
-            .place
-            .as_ref()
-            .is_some_and(|place| path.starts_with(place))
-    });
-    if let Some(device) = device {
-        return Hardware::Usb(vec![device.descriptor.clone()]);
-    }
-    // A USB device's directory holds its vendor ID; nothing above the card does for one
-    // on another bus.
-    if path
+    let subsystem = |directory: &Path| {
+        std::fs::read_link(directory.join("subsystem"))
+            .ok()
+            .and_then(|link| {
+                link.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+    };
+    if device
         .ancestors()
-        .any(|directory| directory.join("idVendor").is_file())
+        .any(|directory| subsystem(directory).as_deref() == Some("usb"))
     {
-        Hardware::Unresolved("its USB device is not among the attached ones".into())
-    } else {
-        Hardware::OtherBus
+        return Hardware::Other("it is on USB".into());
+    }
+    match subsystem(&device).as_deref() {
+        Some("pci" | "platform") => Hardware::LocalNotUsb,
+        other => Hardware::Other(format!(
+            "its sound card is on the {} bus",
+            other.unwrap_or("unknown")
+        )),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::safety::{Descriptor, UsbIds};
     use googletest::prelude::*;
+    use pulseaudio::protocol::{self, AuthReply, Command, SetClientNameReply};
+    use std::io::BufReader;
+    use std::os::unix::net::UnixListener;
+    use std::sync::mpsc;
 
-    /// Lays out a sysfs tree with a PCI card 0, a JetKVM's card 1 and a card 2 on a USB
-    /// device nusb did not list.
-    fn sysfs() -> eyre::Result<(tempfile::TempDir, Attached)> {
+    /// Lays out a sysfs tree with a PCI card 0, a platform card 1, a card 2 on a USB
+    /// interface, and a card 3 on a bus of its own.
+    fn sysfs() -> eyre::Result<tempfile::TempDir> {
         let root = tempfile::tempdir()?;
-        let devices = root.path().join("devices/pci0000:00");
-        let cards = [
-            devices.join("0000:00:1f.3/sound/card0"),
-            devices.join("usb1/1-2/1-2:1.3/sound/card1"),
-            devices.join("usb1/1-4/1-4:1.0/sound/card2"),
-        ];
-        std::fs::create_dir_all(root.path().join("class/sound"))?;
-        for (index, card) in cards.iter().enumerate() {
-            std::fs::create_dir_all(card)?;
-            std::os::unix::fs::symlink(card, root.path().join(format!("class/sound/card{index}")))?;
-        }
-        std::fs::write(devices.join("usb1/1-2/idVendor"), "1d6b\n")?;
-        std::fs::write(devices.join("usb1/1-4/idVendor"), "0499\n")?;
-        let jetkvm = Attached {
-            descriptor: Descriptor {
-                ids: UsbIds {
-                    vendor: 0x1d6b,
-                    product: 0x0104,
-                },
-                manufacturer: Some("JetKVM".into()),
-            },
-            place: Some(std::fs::canonicalize(devices.join("usb1/1-2"))?),
+        let path = root.path();
+        let bus = |name: &str| -> eyre::Result<std::path::PathBuf> {
+            let bus = path.join("bus").join(name);
+            std::fs::create_dir_all(&bus)?;
+            Ok(bus)
         };
-        Ok((root, jetkvm))
+        let device = |device: &str, subsystem: &std::path::Path| -> eyre::Result<()> {
+            let device = path.join("devices").join(device);
+            std::fs::create_dir_all(&device)?;
+            std::os::unix::fs::symlink(subsystem, device.join("subsystem"))?;
+            Ok(())
+        };
+        let (pci, platform, usb, other) =
+            (bus("pci")?, bus("platform")?, bus("usb")?, bus("acme")?);
+        device("pci0000:00/0000:00:1f.3", &pci)?;
+        device("platform/sound", &platform)?;
+        device("pci0000:00/0000:00:14.0/usb1/1-4", &usb)?;
+        device("pci0000:00/0000:00:14.0/usb1/1-4/1-4:1.0", &usb)?;
+        device("acme/sound", &other)?;
+        std::fs::create_dir_all(path.join("class/sound"))?;
+        for (card, device) in [
+            "pci0000:00/0000:00:1f.3",
+            "platform/sound",
+            "pci0000:00/0000:00:14.0/usb1/1-4/1-4:1.0",
+            "acme/sound",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let card = path.join(format!("class/sound/card{card}"));
+            std::fs::create_dir_all(&card)?;
+            std::os::unix::fs::symlink(path.join("devices").join(device), card.join("device"))?;
+        }
+        Ok(root)
     }
 
-    /// A card on a USB device is traced to that device, one on PCI to another bus, and one
-    /// on a USB device nusb did not list stays unresolved.
+    /// Cards on PCI and the platform bus qualify; one on USB, on another bus, missing from
+    /// sysfs, or no card at all does not.
     #[test]
-    fn cards_are_traced_through_sysfs() -> eyre::Result<()> {
-        let (root, jetkvm) = sysfs()?;
-        let usb = [&jetkvm];
+    fn only_cards_on_pci_or_the_platform_bus_qualify() -> eyre::Result<()> {
+        let root = sysfs()?;
+        let sysfs = root.path();
+        assert_that!(classify(Some("0"), sysfs), eq(&Hardware::LocalNotUsb));
+        assert_that!(classify(Some("1"), sysfs), eq(&Hardware::LocalNotUsb));
         assert_that!(
-            trace(Some("1"), Some("usb"), &usb, root.path()),
-            eq(&Hardware::Usb(vec![jetkvm.descriptor.clone()]))
+            classify(Some("2"), sysfs),
+            eq(&Hardware::Other("it is on USB".into()))
         );
         assert_that!(
-            trace(Some("0"), Some("pci"), &usb, root.path()),
-            eq(&Hardware::OtherBus)
+            classify(Some("3"), sysfs),
+            matches_pattern!(Hardware::Other(contains_substring("acme")))
         );
         assert_that!(
-            trace(Some("2"), Some("usb"), &usb, root.path()),
-            matches_pattern!(Hardware::Unresolved(contains_substring("not among")))
+            classify(Some("9"), sysfs),
+            matches_pattern!(Hardware::Other(contains_substring("not in sysfs")))
         );
         assert_that!(
-            trace(Some("9"), Some("usb"), &usb, root.path()),
-            matches_pattern!(Hardware::Unresolved(contains_substring("not in sysfs")))
+            classify(None, sysfs),
+            matches_pattern!(Hardware::Other(contains_substring("no sound card")))
         );
         Ok(())
     }
 
-    /// A sink without a card is a Bluetooth device or is unresolved, as a virtual sink is.
+    /// Accepts `connections` at `path` and completes each handshake, then keeps them open
+    /// without a word until `stop` is sent.
+    fn quiet_server(
+        path: &Path,
+        connections: usize,
+        stop: mpsc::Receiver<()>,
+    ) -> eyre::Result<std::thread::JoinHandle<eyre::Result<()>>> {
+        let listener = UnixListener::bind(path)?;
+        Ok(std::thread::spawn(move || {
+            let mut open = Vec::new();
+            for _ in 0..connections {
+                let (socket, _) = listener.accept()?;
+                let mut reader = BufReader::new(socket.try_clone()?);
+                let mut writer = socket.try_clone()?;
+                let version = protocol::MAX_VERSION;
+                let (seq, _) = protocol::read_command_message(&mut reader, version)?;
+                let auth = AuthReply {
+                    version,
+                    ..AuthReply::default()
+                };
+                protocol::write_reply_message(&mut writer, seq, &auth, version)?;
+                let (seq, command) = protocol::read_command_message(&mut reader, version)?;
+                let Command::SetClientName(_) = command else {
+                    eyre::bail!("the client sent no name");
+                };
+                let name = SetClientNameReply { client_id: 1 };
+                protocol::write_reply_message(&mut writer, seq, &name, version)?;
+                open.push(socket);
+            }
+            // The test ending drops the sender, which stops the server too.
+            stop.recv().ok();
+            Ok(())
+        }))
+    }
+
+    /// Counts this process's threads.
+    fn threads() -> eyre::Result<usize> {
+        Ok(std::fs::read_dir("/proc/self/task")?.count())
+    }
+
+    /// Connections dropped after the handshake leave no reactor thread behind, even with a
+    /// server that keeps them open and never speaks again.
     #[test]
-    fn sinks_without_a_card_are_bluetooth_or_unresolved() -> eyre::Result<()> {
-        let (root, jetkvm) = sysfs()?;
-        let usb = [&jetkvm];
-        assert_that!(
-            trace(None, Some("bluetooth"), &usb, root.path()),
-            eq(&Hardware::OtherBus)
-        );
-        assert_that!(
-            trace(None, None, &usb, root.path()),
-            matches_pattern!(Hardware::Unresolved(contains_substring("virtual")))
-        );
+    fn dropped_connections_leave_no_threads() -> eyre::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("native");
+        let (stop, stopped) = mpsc::channel();
+        let server = quiet_server(&path, 5, stopped)?;
+        let before = threads()?;
+        for _ in 0..5 {
+            let system = connect_to(&path)?;
+            // The reactor goes to sleep once it has nothing to do, as on a connection in use.
+            std::thread::sleep(Duration::from_millis(50));
+            // ast-grep-ignore: no-explicit-drop
+            drop(system);
+        }
+        // Each reactor ends as soon as it sees its socket shut down.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while threads()? > before && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_that!(threads()?, eq(before));
+        stop.send(())?;
+        server
+            .join()
+            .map_err(|_| eyre::eyre!("the server panicked"))??;
         Ok(())
     }
 }
