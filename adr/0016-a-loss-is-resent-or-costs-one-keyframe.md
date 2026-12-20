@@ -31,24 +31,31 @@ frozen while the browser, which never asks again while a keyframe is on its way,
 
 ## Decision
 
-- The str0m fork keeps asking for a missing packet until 1024 newer ones arrived, the packets the
-  device keeps for retransmission; str0m's limit of five requests and three round trips after the
-  last one still bounds how long a frame waits for it.
-- The session sends a keyframe request at once when the decoder asks, and drops every ask for the
-  next 2 s, the time the firmware's holdoff and a 4K keyframe's transfer take together on a slow
-  link.
-- The decoder keeps asking for as long as it waits, so a request whose keyframe was lost goes out
-  again once the 2 s have passed; no request is held back to be sent later.
+- The str0m fork remembers a missing packet, and accepts its retransmission, until 1024 newer
+  ones arrived, the packets the device keeps for retransmission, and asks for it up to five
+  times.
+- A complete frame behind a gap waits for the repair at most three round trips after it
+  arrived (300 ms until str0m has measured the round trip), and is then released after the
+  gap, as it was when the gap left the old window.
+- The decoder's thread owns the keyframe requests.
+  It asks once when the decoder starts waiting for a picture it can start at, and again each
+  time 2 s pass without one, also while no frame arrives; 2 s cover the firmware's holdoff and
+  a 4K keyframe's transfer on a slow link.
+  A decoder that recovered asks at once at its next loss.
+- The session sends each request as PLI when it is asked, holding none back.
 
 ## Consequences
 
 - A packet that is retransmitted in time costs a short wait instead of a keyframe.
-- A loss that is not costs one keyframe, and the picture resumes as soon as that keyframe arrives.
-- A lost request or keyframe costs up to 2 s before the next request goes out.
+- A loss that is not costs one keyframe request, and the picture resumes as soon as that
+  keyframe arrives.
+- A lost request or keyframe costs 2 s before the next request goes out.
+- The firmware's delta suppression described above is that of the OS Services video path; the
+  native encoder's own cooldown was not measured here.
 
 ## References
 
-- `crates/jetkvm-client/src/session/keyframe.rs`, `crates/jetkvm-desktop/src/pipeline.rs`, and
+- `crates/jetkvm-desktop/src/pipeline.rs`, `crates/jetkvm-client/src/session/mod.rs`, and
   `src/streams/register_nack.rs` of the str0m fork.
 - Firmware: <https://github.com/jetkvm/kvm/blob/release/0.5.12/video_keyframe.go>,
   <https://github.com/jetkvm/kvm/blob/release/0.5.12/internal/osservices/video.go>.

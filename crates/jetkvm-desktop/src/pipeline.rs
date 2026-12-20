@@ -5,10 +5,12 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use jetkvm_client::session::{EncodedFrame, Intake, LATENCY_LOG, Session, VideoCodec};
+use jetkvm_client::session::{
+    EncodedFrame, Intake, KEYFRAME_RETRY, LATENCY_LOG, Session, VideoCodec,
+};
 use jetkvm_video::{AccessUnit, Codec, DecodedFrame, Decoder, FrameSize, VideoContext};
 use parking_lot::Mutex;
 use winit::event_loop::EventLoopProxy;
@@ -284,8 +286,9 @@ impl<T> FrameSlot<T> {
 /// A frame that waited longer than [`MAX_UNIT_WAIT`] by then has only its parameter sets
 /// taken in, and its picture counts as lost, so a decoder slower than the stream recovers
 /// at the next random-access picture rather than fall further behind.
-/// While the decoder waits for a picture it can start at, it asks `session` for a
-/// keyframe.
+/// When the decoder starts waiting for a picture it can start at, it asks `session` for a
+/// keyframe, and again each [`KEYFRAME_RETRY`] it goes on waiting, also while no frame
+/// arrives.
 /// With `report`, each picture carries a [`PictureReport`] for the HUD.
 /// The thread ends when the session closes its video channel.
 pub fn spawn_decoder(
@@ -307,7 +310,24 @@ pub fn spawn_decoder(
             let mut queued: Vec<EncodedFrame> = Vec::with_capacity(VIDEO_QUEUE);
             // The units of one pass the decoder took, by tag.
             let mut pass: Vec<(u64, Unit)> = Vec::new();
-            while let Ok(first) = video.recv() {
+            let mut asks = KeyframeAsks::new(Instant::now());
+            loop {
+                // While the decoder waits, its wait for video ends when the next ask is due, so
+                // a keyframe that never comes is asked for again although no frame arrives.
+                let received = match asks.due(decoder.needs_keyframe()) {
+                    Some(due) => video.recv_timeout(due.saturating_duration_since(Instant::now())),
+                    None => video.recv().map_err(RecvTimeoutError::from),
+                };
+                let first = match received {
+                    Ok(first) => first,
+                    Err(RecvTimeoutError::Timeout) => {
+                        if asks.ask(decoder.needs_keyframe(), Instant::now()) {
+                            session.request_keyframe();
+                        }
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return,
+                };
                 queued.push(first);
                 queued.extend(video.try_iter().take(VIDEO_QUEUE - 1));
                 // Every queued frame goes to the decoder, which skips what it cannot use,
@@ -350,12 +370,50 @@ pub fn spawn_decoder(
                     return;
                 }
                 // Decoding, and handing the picture out, may leave the decoder waiting for a
-                // keyframe.
-                if decoder.needs_keyframe() {
+                // keyframe or end its wait.
+                if asks.ask(decoder.needs_keyframe(), Instant::now()) {
                     session.request_keyframe();
                 }
             }
         })
+}
+
+/// When a decoder thread asks its session for a keyframe.
+///
+/// A decoder that starts waiting for a picture it can start at asks at once, and again each
+/// [`KEYFRAME_RETRY`] it goes on waiting; one that recovered asks afresh at its next loss.
+#[derive(Debug)]
+struct KeyframeAsks {
+    /// When the decoder last asked while it waits.
+    asked: Option<Instant>,
+}
+
+impl KeyframeAsks {
+    /// Starts as if a keyframe was asked for at `start`, as the device sends every new session
+    /// one.
+    fn new(start: Instant) -> Self {
+        Self { asked: Some(start) }
+    }
+
+    /// When the next ask is due, if the decoder is `waiting`.
+    fn due(&self, waiting: bool) -> Option<Instant> {
+        self.asked
+            .filter(|_| waiting)
+            .map(|asked| asked + KEYFRAME_RETRY)
+    }
+
+    /// Returns whether to ask for a keyframe at `now`, with the decoder `waiting` or not.
+    fn ask(&mut self, waiting: bool, now: Instant) -> bool {
+        if !waiting {
+            self.asked = None;
+            return false;
+        }
+        if self.asked.is_some_and(|asked| now < asked + KEYFRAME_RETRY) {
+            return false;
+        }
+        self.asked = Some(now);
+        true
+    }
 }
 
 /// Hands the newest picture of `pass` out to the renderer and ends the latency log lines
@@ -510,5 +568,50 @@ mod tests {
         // A picture of no unit in the pass belongs to none of them.
         let mut pass = vec![(7, unit(50))];
         assert_that!(settle(&mut pass, Some(3)).map(|unit| unit.received), none());
+    }
+    /// The keyframe the device sends a new session gets its time; a decoder that still waits
+    /// then asks, also when no frame arrives, and asks again only after the retry interval.
+    #[test]
+    fn a_waiting_decoder_asks_once_per_retry_interval() {
+        let start = Instant::now();
+        let mut asks = KeyframeAsks::new(start);
+
+        // The session's own keyframe is on its way, so nothing is asked at first.
+        assert_that!(
+            asks.ask(true, start + Duration::from_millis(100)),
+            eq(false)
+        );
+        assert_that!(asks.due(true), some(eq(start + KEYFRAME_RETRY)));
+
+        // Silence until the retry is due: the decoder asks then, and not again before the
+        // next interval ends.
+        let retry = start + KEYFRAME_RETRY;
+        assert_that!(asks.ask(true, retry), eq(true));
+        assert_that!(
+            asks.ask(true, retry + Duration::from_millis(300)),
+            eq(false)
+        );
+        assert_that!(asks.due(true), some(eq(retry + KEYFRAME_RETRY)));
+    }
+
+    /// A decoder that recovered stops asking, and a loss right after its recovery asks at
+    /// once instead of waiting out the interval of the last request.
+    #[test]
+    fn a_fresh_loss_after_recovery_asks_at_once() {
+        let start = Instant::now();
+        let mut asks = KeyframeAsks::new(start);
+        let retry = start + KEYFRAME_RETRY;
+        assert_that!(asks.ask(true, retry), eq(true));
+
+        // The keyframe arrived and the decoder recovered.
+        let recovered = retry + Duration::from_millis(300);
+        assert_that!(asks.ask(false, recovered), eq(false));
+        assert_that!(asks.due(false), none());
+
+        // A new loss half a second later asks at once.
+        assert_that!(
+            asks.ask(true, recovered + Duration::from_millis(500)),
+            eq(true)
+        );
     }
 }

@@ -11,7 +11,6 @@ pub mod channel;
 mod cipher;
 mod input;
 mod intake;
-mod keyframe;
 mod statistics;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -52,7 +51,6 @@ pub use self::cipher::Cipher;
 use self::input::{HidQueue, InputState};
 use self::intake::Arrivals;
 pub use self::intake::{Intake, LATENCY_LOG};
-use self::keyframe::KeyframePacer;
 use self::statistics::Collector;
 pub use self::statistics::{ReceiverReport, Statistics, VideoStatistics};
 
@@ -65,6 +63,14 @@ type WebSocket =
 ///
 /// [`Session::connect`] states this value in its documentation.
 const SETUP_STEP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a decoder waits for the keyframe it asked for before it asks again.
+///
+/// Firmware 0.5.12 answers a request by dropping every picture until its next keyframe, and the
+/// OS Services encoder holds a keyframe back for up to 700 ms after the last one, so a second
+/// request while the first is answered only restarts that wait.
+/// Two seconds cover the holdoff and a 4K keyframe's transfer over a slow link.
+pub const KEYFRAME_RETRY: Duration = Duration::from_secs(2);
 
 /// The close code the device's signaling socket ends with when it no longer accepts the
 /// login: it expired, or another login replaced it.
@@ -482,7 +488,6 @@ impl Session {
             video,
             lost: false,
             audio,
-            keyframes: KeyframePacer::default(),
             statistics: statistics.then(|| Collector::new(published)),
             events,
         };
@@ -557,13 +562,10 @@ impl Session {
         }
     }
 
-    /// Asks the device for a keyframe, at most once every 2 s.
+    /// Asks the device for a keyframe at once.
     ///
-    /// A request within 2 s of the last one is dropped: the device answers the last one by
-    /// dropping pictures until its keyframe, and asking again meanwhile only restarts that.
-    ///
-    /// The decoder calls this for as long as it waits for a picture it can start decoding at,
-    /// so a request whose keyframe was lost is repeated once the interval ends.
+    /// The device answers by dropping every picture until its next keyframe, so a caller asks
+    /// again only once [`KEYFRAME_RETRY`] has passed without one.
     pub fn request_keyframe(&self) {
         self.send(Command::RequestKeyframe);
     }
@@ -693,7 +695,6 @@ struct Peer {
     /// Whether frames were lost since the last one the decoder took.
     lost: bool,
     audio: Option<AudioStream>,
-    keyframes: KeyframePacer,
     /// What the session collects for its [`Statistics`], while it does.
     statistics: Option<Collector>,
     events: mpsc::UnboundedSender<SessionEvent>,
@@ -1089,20 +1090,19 @@ impl Peer {
         }
     }
 
-    /// Asks the device for a keyframe, if the pacer lets a request go out now.
+    /// Asks the device for a keyframe with PLI.
     ///
-    /// Before the video has a source to ask, nothing is sent and the decoder's next ask tries
-    /// again; a request str0m refuses, as from a peer that never negotiated PLI, is dropped.
+    /// A request str0m refuses, before the video has a source or from a peer that never
+    /// negotiated PLI, is dropped; the decoder asks again after [`KEYFRAME_RETRY`].
     fn send_keyframe_request(&mut self) {
-        let Some(mut writer) = self.rtc.writer(self.video_mid) else {
-            return;
-        };
-        if !self.keyframes.take(Instant::now()) {
-            return;
-        }
-        match writer.request_keyframe(None, KeyframeRequestKind::Pli) {
-            Ok(()) => tracing::debug!("keyframe requested"),
-            Err(err) => tracing::debug!(%err, "keyframe request failed"),
+        let written = self
+            .rtc
+            .writer(self.video_mid)
+            .map(|mut writer| writer.request_keyframe(None, KeyframeRequestKind::Pli));
+        match written {
+            Some(Ok(())) => tracing::debug!("keyframe requested"),
+            Some(Err(err)) => tracing::debug!(%err, "keyframe request failed"),
+            None => tracing::debug!("keyframe request before the video has a source"),
         }
     }
 
@@ -1188,7 +1188,7 @@ impl Peer {
                 params,
                 reply,
             } => self.calls.admit(&method, &params, reply, Instant::now()),
-            // A request the pacer lets out goes to the device with the loop's next drain.
+            // The request goes to the device with the loop's next drain.
             Command::RequestKeyframe => self.send_keyframe_request(),
             Command::OpenChannel { label, reply } => {
                 let Some(commands) = self.commands.upgrade() else {
