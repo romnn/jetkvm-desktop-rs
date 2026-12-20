@@ -393,7 +393,14 @@ mod tests {
         let soon = start + Duration::from_millis(5);
         assert_that!(take_all(&queue, &mut delivered, soon), is_empty());
         assert_that!(queue.held_until(), some(eq(start + MOTION_INTERVAL)));
+
+        // Refused by SCTP when it is due, the held move waits for SCTP, without a wake-up of its
+        // own that would spin the session; once SCTP takes it, it goes out.
         let next = start + MOTION_INTERVAL;
+        let result: Result<bool, std::convert::Infallible> =
+            queue.flush(&mut delivered, next, |_| Ok(false));
+        assert_that!(result, ok(eq(false)));
+        assert_that!(queue.held_until(), none());
         assert_that!(
             take_all(&queue, &mut delivered, next),
             eq(&vec![pointer(0.3, 0.3, up).encode()])
@@ -409,15 +416,6 @@ mod tests {
                 pointer(0.4, 0.4, down).encode(),
             ])
         );
-        assert_that!(queue.held_until(), none());
-
-        // A due move that SCTP refuses waits for SCTP, without a wake-up of its own that would
-        // spin the session while SCTP has no room.
-        queue.admit(pointer(0.6, 0.6, down));
-        let later = next + MOTION_INTERVAL * 2;
-        let result: Result<bool, std::convert::Infallible> =
-            queue.flush(&mut delivered, later, |_| Ok(false));
-        assert_that!(result, ok(eq(false)));
         assert_that!(queue.held_until(), none());
     }
 
