@@ -63,6 +63,8 @@ milliseconds after its first packet was read, when its last packet was read, whe
 over, when the decoder took it, how long decoding took, when the decoder handed its picture out,
 after any GPU copy of it had finished, and when the renderer took it and `present` returned.
 A session times its access units only while `jetkvm_latency` is on.
+The firmware stamps a gap of over a second between the pictures it sends as one frame of RTP time,
+so drift jumps by each such gap, as after a keyframe request, without the pictures arriving late.
 Every surface reconfigure logs its reason and how long it waited for the decoder's queues;
 `jetkvm_client=debug` adds each keyframe request.
 

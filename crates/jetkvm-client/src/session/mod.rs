@@ -557,12 +557,13 @@ impl Session {
         }
     }
 
-    /// Asks the device for a keyframe, at most once every 300 ms.
+    /// Asks the device for a keyframe, at most once every 2 s.
     ///
-    /// A request within 300 ms of the last one goes out when that interval ends, together
-    /// with any others that come meanwhile.
+    /// A request within 2 s of the last one is dropped: the device answers the last one by
+    /// dropping pictures until its keyframe, and asking again meanwhile only restarts that.
     ///
-    /// The decoder calls this while it waits for a picture it can start decoding at.
+    /// The decoder calls this for as long as it waits for a picture it can start decoding at,
+    /// so a request whose keyframe was lost is repeated once the interval ends.
     pub fn request_keyframe(&self) {
         self.send(Command::RequestKeyframe);
     }
@@ -775,17 +776,11 @@ impl Peer {
         let mut keep_alive = tokio::time::interval(KEEP_ALIVE_INTERVAL);
         keep_alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            // A keyframe request that waited for the interval to end goes out with this drain.
-            self.send_keyframe_request();
             let deadline = match self.drain(udp) {
                 Ok(deadline) => deadline,
                 Err(reason) => return reason,
             };
             let sleep_deadline = deadline.min(Instant::now() + MAX_POLL_WAIT);
-            let sleep_deadline = self
-                .keyframes
-                .due()
-                .map_or(sleep_deadline, |due| sleep_deadline.min(due));
             // A waiting pointer move goes out with the drain after its interval ends.
             let sleep_deadline = self
                 .hid
@@ -1094,22 +1089,20 @@ impl Peer {
         }
     }
 
-    /// Sends the waiting keyframe request, if the pacer lets it go out now.
+    /// Asks the device for a keyframe, if the pacer lets a request go out now.
     ///
-    /// Before the video has a source to ask, the request waits for the next interval; one
-    /// str0m refuses, as from a peer that never negotiated PLI, is dropped.
+    /// Before the video has a source to ask, nothing is sent and the decoder's next ask tries
+    /// again; a request str0m refuses, as from a peer that never negotiated PLI, is dropped.
     fn send_keyframe_request(&mut self) {
+        let Some(mut writer) = self.rtc.writer(self.video_mid) else {
+            return;
+        };
         if !self.keyframes.take(Instant::now()) {
             return;
         }
-        let written = self
-            .rtc
-            .writer(self.video_mid)
-            .map(|mut writer| writer.request_keyframe(None, KeyframeRequestKind::Pli));
-        match written {
-            Some(Ok(())) => tracing::debug!("keyframe requested"),
-            Some(Err(err)) => tracing::debug!(%err, "keyframe request failed"),
-            None => self.keyframes.ask(),
+        match writer.request_keyframe(None, KeyframeRequestKind::Pli) {
+            Ok(()) => tracing::debug!("keyframe requested"),
+            Err(err) => tracing::debug!(%err, "keyframe request failed"),
         }
     }
 
@@ -1195,8 +1188,8 @@ impl Peer {
                 params,
                 reply,
             } => self.calls.admit(&method, &params, reply, Instant::now()),
-            // The loop sends it before its next drain, once the pacer lets it go.
-            Command::RequestKeyframe => self.keyframes.ask(),
+            // A request the pacer lets out goes to the device with the loop's next drain.
+            Command::RequestKeyframe => self.send_keyframe_request(),
             Command::OpenChannel { label, reply } => {
                 let Some(commands) = self.commands.upgrade() else {
                     return Err(CloseReason::Closed);

@@ -10,6 +10,9 @@
 - **The address may be the device's URL,** as the browser shows it, such as
   `http://jetkvm.local/`, and a trailing slash no longer fails to resolve.
   A malformed address, or an `https` URL, is refused at start instead of retried.
+- **A lost packet no longer freezes the picture for over a second.** The client asks for one
+  keyframe per loss instead of a second one while the first is on its way, which the device
+  answered by dropping every picture until its encoder allowed another keyframe.
 - **The target's audio plays in the window**, decoded from G.722 or PCMU with a small adaptive
   buffer, with a <kbd>Mute</kbd> button in the panel; `--no-audio` leaves it out.
   It plays only on an output traced to hardware that is not a JetKVM, and starts muted while a
