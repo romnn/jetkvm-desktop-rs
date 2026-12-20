@@ -10,6 +10,12 @@
 - **The address may be the device's URL,** as the browser shows it, such as
   `http://jetkvm.local/`, and a trailing slash no longer fails to resolve.
   A malformed address, or an `https` URL, is refused at start instead of retried.
+- **A lost packet costs far less picture.** The client accepts a lost packet's retransmission
+  until 1024 newer packets arrived instead of 100, so a loss during a 4K keyframe can still be
+  repaired rather than skipped.
+  A loss that is not repaired asks for a keyframe once, and again only every 2 s, instead of a
+  second time while the first was on its way, which the device answered by dropping every
+  picture for over a second.
 - **The target's audio plays in the window**, decoded from G.722 or PCMU with a small adaptive
   buffer, with a <kbd>Mute</kbd> button in the panel; `--no-audio` leaves it out.
   It plays only on an output traced to hardware that is not a JetKVM, and starts muted while a
