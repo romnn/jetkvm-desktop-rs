@@ -31,8 +31,12 @@ left five seconds and more of replay.
 
 - A move reaches the device up to 17 ms later, no more often than the stream's 60 frames show
   positions.
+- A key, wheel or button report behind a waiting move sends it at once, so while keys are held,
+  whose keep-alive goes every 50 ms, moves can go out more often.
 - On a device that writes fewer than 60 reports a second, as over its own Tailscale connection, the
   replay still grows, though far more slowly: ten seconds of circles left about three seconds.
+  Lowering the OS Services video to 2.5 Mbit/s at 30 fps, which left the device enough time for
+  input, removed it over a remote Tailscale connection.
 
 ## References
 

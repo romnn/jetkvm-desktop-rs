@@ -2,9 +2,11 @@
 
 ## Unreleased
 
-- **Fast pointer motion no longer replays for seconds.** The client sends at most 60 pointer moves a
-  second, the newest position each time, instead of one per mouse event, which the device queued
-  and played back late.
+- **Fast pointer motion replays far less.** The client sends at most 60 pointer moves a second,
+  the newest position each time, instead of one per mouse event, which the device queued and
+  played back late.
+  A device too busy to take 60 a second, as one sending 4K OS Services video over its own
+  Tailscale, still falls behind.
 - **The target's audio plays in the window**, decoded from G.722 or PCMU with a small adaptive
   buffer, with a <kbd>Mute</kbd> button in the panel; `--no-audio` leaves it out.
   It plays only on an output traced to hardware that is not a JetKVM, and starts muted while a

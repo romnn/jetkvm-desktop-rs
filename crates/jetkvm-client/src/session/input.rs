@@ -14,12 +14,10 @@ pub(super) const QUEUE_LIMIT: usize = 256;
 
 /// The shortest time between a pointer report and a pointer move after it, 60 moves a second.
 ///
-/// Firmware 0.5.12 writes every pointer report to its USB HID endpoint in order, through a
-/// queue that never merges them, and a full-speed host polls that endpoint about every 10 ms.
-/// Moves sent faster than the host takes them wait there and replay late, for longer the longer
-/// the pointer moves.
-/// 60 a second stays below that rate and matches the stream's frame rate, so no position the
-/// picture could show is lost.
+/// Firmware 0.5.12 writes every pointer report to USB in order, through a queue that never
+/// merges them, and it took about 43 a second while busy with its own Tailscale and 4K video,
+/// against the 110 moves a second of a fast sweep; the moves left over replayed late.
+/// 60 a second matches the stream's frame rate, so no position the picture could show is lost.
 pub(super) const MOTION_INTERVAL: Duration = Duration::from_micros(16_667);
 
 /// HID reports waiting for SCTP, in the order they were admitted.
@@ -44,6 +42,8 @@ struct Waiting {
     buttons: MouseButtons,
     /// When SCTP took the last pointer report.
     pointer_sent: Option<Instant>,
+    /// When the move the last flush held back for [`MOTION_INTERVAL`] may go out.
+    held_until: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -185,9 +185,14 @@ impl HidQueue {
     ) -> Result<bool, E> {
         let mut waiting = self.waiting.lock();
         let mut any_taken = false;
+        // Only a move held for its interval wakes the session; one SCTP refused waits for SCTP.
+        waiting.held_until = None;
         while let Some(front) = waiting.reports.front() {
-            if waiting.motion_due().is_some_and(|due| now < due) || !write(&front.message.encode())?
-            {
+            if let Some(due) = waiting.motion_due().filter(|&due| now < due) {
+                waiting.held_until = Some(due);
+                break;
+            }
+            if !write(&front.message.encode())? {
                 break;
             }
             if let Some(Queued { message, .. }) = waiting.reports.pop_front() {
@@ -201,9 +206,9 @@ impl HidQueue {
         Ok(any_taken)
     }
 
-    /// When a waiting move may go out, for the session's task to wake then.
-    pub(super) fn motion_due(&self) -> Option<Instant> {
-        self.waiting.lock().motion_due()
+    /// When the move the last flush held back may go out, for the session's task to wake then.
+    pub(super) fn held_until(&self) -> Option<Instant> {
+        self.waiting.lock().held_until
     }
 
     /// Whether reports wait for SCTP.
@@ -387,7 +392,7 @@ mod tests {
         queue.admit(pointer(0.3, 0.3, up));
         let soon = start + Duration::from_millis(5);
         assert_that!(take_all(&queue, &mut delivered, soon), is_empty());
-        assert_that!(queue.motion_due(), some(eq(start + MOTION_INTERVAL)));
+        assert_that!(queue.held_until(), some(eq(start + MOTION_INTERVAL)));
         let next = start + MOTION_INTERVAL;
         assert_that!(
             take_all(&queue, &mut delivered, next),
@@ -404,7 +409,16 @@ mod tests {
                 pointer(0.4, 0.4, down).encode(),
             ])
         );
-        assert_that!(queue.motion_due(), none());
+        assert_that!(queue.held_until(), none());
+
+        // A due move that SCTP refuses waits for SCTP, without a wake-up of its own that would
+        // spin the session while SCTP has no room.
+        queue.admit(pointer(0.6, 0.6, down));
+        let later = next + MOTION_INTERVAL * 2;
+        let result: Result<bool, std::convert::Infallible> =
+            queue.flush(&mut delivered, later, |_| Ok(false));
+        assert_that!(result, ok(eq(false)));
+        assert_that!(queue.held_until(), none());
     }
 
     /// Reports from before the HID handshake are dropped, as the device would ignore them.

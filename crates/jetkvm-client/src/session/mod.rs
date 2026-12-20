@@ -789,7 +789,7 @@ impl Peer {
             // A waiting pointer move goes out with the drain after its interval ends.
             let sleep_deadline = self
                 .hid
-                .motion_due()
+                .held_until()
                 .map_or(sleep_deadline, |due| sleep_deadline.min(due));
             let setup_deadline = match &self.phase {
                 Phase::Establishing(setup) => Some(setup.deadline),
