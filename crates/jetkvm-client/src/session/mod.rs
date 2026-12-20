@@ -786,6 +786,11 @@ impl Peer {
                 .keyframes
                 .due()
                 .map_or(sleep_deadline, |due| sleep_deadline.min(due));
+            // A waiting pointer move goes out with the drain after its interval ends.
+            let sleep_deadline = self
+                .hid
+                .held_until()
+                .map_or(sleep_deadline, |due| sleep_deadline.min(due));
             let setup_deadline = match &self.phase {
                 Phase::Establishing(setup) => Some(setup.deadline),
                 Phase::Ready => None,
@@ -1259,7 +1264,9 @@ impl Peer {
         {
             wrote |= self
                 .hid
-                .flush(&mut self.delivered, |report| channel.write(true, report))
+                .flush(&mut self.delivered, Instant::now(), |report| {
+                    channel.write(true, report)
+                })
                 .map_err(control_failed)?;
         }
         if self.open_channels.contains(&self.channels.rpc)

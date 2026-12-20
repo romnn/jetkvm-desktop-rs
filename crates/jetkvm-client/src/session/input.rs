@@ -2,6 +2,7 @@
 //! state the reports SCTP has taken leave on the target.
 
 use std::collections::{HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use tokio::sync::Notify;
@@ -10,6 +11,14 @@ use crate::hid::{AbsoluteCoordinate, ClientMessage, KeyUsage, Modifiers, MouseBu
 
 /// Reports the queue holds at most; more means the device has stopped taking input.
 pub(super) const QUEUE_LIMIT: usize = 256;
+
+/// The shortest time between a pointer report and a pointer move after it, 60 moves a second.
+///
+/// Firmware 0.5.12 writes every pointer report to USB in order, through a queue that never
+/// merges them, and it took about 43 a second while busy with its own Tailscale and 4K video,
+/// against the 110 moves a second of a fast sweep; the moves left over replayed late.
+/// 60 a second matches the stream's frame rate, so no position the picture could show is lost.
+pub(super) const MOTION_INTERVAL: Duration = Duration::from_micros(16_667);
 
 /// HID reports waiting for SCTP, in the order they were admitted.
 ///
@@ -31,6 +40,10 @@ struct Waiting {
     overflowed: bool,
     /// The buttons the last pointer report admitted leaves held.
     buttons: MouseButtons,
+    /// When SCTP took the last pointer report.
+    pointer_sent: Option<Instant>,
+    /// When the move the last flush held back for [`MOTION_INTERVAL`] may go out.
+    held_until: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -78,6 +91,17 @@ impl Waiting {
             self.reports.push_back(Queued { message, motion });
         }
         true
+    }
+
+    /// When the waiting move may go out, if a move waits alone for [`MOTION_INTERVAL`] to pass
+    /// since the last pointer report.
+    ///
+    /// A move with a report behind it goes at once, so a press or a key is never held back.
+    fn motion_due(&self) -> Option<Instant> {
+        let lone_motion = self.reports.len() == 1 && self.reports.front().is_some_and(|q| q.motion);
+        self.pointer_sent
+            .filter(|_| lone_motion)
+            .map(|sent| sent + MOTION_INTERVAL)
     }
 }
 
@@ -145,8 +169,8 @@ impl HidQueue {
         self.waiting.lock().open = false;
     }
 
-    /// Hands waiting reports to `write` in order until it refuses one, and returns whether
-    /// any was taken.
+    /// Hands waiting reports to `write` in order until it refuses one or a move must wait
+    /// for [`MOTION_INTERVAL`] to pass at `now`, and returns whether any was taken.
     ///
     /// `delivered` advances with each report `write` takes.
     ///
@@ -156,20 +180,35 @@ impl HidQueue {
     pub(super) fn flush<E>(
         &self,
         delivered: &mut InputState,
+        now: Instant,
         mut write: impl FnMut(&[u8]) -> Result<bool, E>,
     ) -> Result<bool, E> {
         let mut waiting = self.waiting.lock();
         let mut any_taken = false;
+        // Only a move held for its interval wakes the session; one SCTP refused waits for SCTP.
+        waiting.held_until = None;
         while let Some(front) = waiting.reports.front() {
+            if let Some(due) = waiting.motion_due().filter(|&due| now < due) {
+                waiting.held_until = Some(due);
+                break;
+            }
             if !write(&front.message.encode())? {
                 break;
             }
             if let Some(Queued { message, .. }) = waiting.reports.pop_front() {
+                if matches!(message, ClientMessage::Pointer { .. }) {
+                    waiting.pointer_sent = Some(now);
+                }
                 delivered.apply(&message);
             }
             any_taken = true;
         }
         Ok(any_taken)
+    }
+
+    /// When the move the last flush held back may go out, for the session's task to wake then.
+    pub(super) fn held_until(&self) -> Option<Instant> {
+        self.waiting.lock().held_until
     }
 
     /// Whether reports wait for SCTP.
@@ -274,15 +313,16 @@ mod tests {
         let queue = HidQueue::default();
         queue.push_front(ClientMessage::Handshake);
         queue.open();
-        let result: Result<bool, std::convert::Infallible> = queue.flush(delivered, |_| Ok(true));
+        let result: Result<bool, std::convert::Infallible> =
+            queue.flush(delivered, Instant::now(), |_| Ok(true));
         assert_that!(result, ok(eq(true)));
         queue
     }
 
     /// Returns every waiting report, as SCTP would take them.
-    fn take_all(queue: &HidQueue, delivered: &mut InputState) -> Vec<Vec<u8>> {
+    fn take_all(queue: &HidQueue, delivered: &mut InputState, now: Instant) -> Vec<Vec<u8>> {
         let mut sent = Vec::new();
-        let result: Result<bool, std::convert::Infallible> = queue.flush(delivered, |bytes| {
+        let result: Result<bool, std::convert::Infallible> = queue.flush(delivered, now, |bytes| {
             sent.push(bytes.to_vec());
             Ok(true)
         });
@@ -308,18 +348,75 @@ mod tests {
         queue.admit(pointer(0.4, 0.4, up));
         queue.admit(pointer(0.5, 0.5, up));
 
-        // Only the adjacent moves merged; the press and the release stayed where they were.
+        // Only the adjacent moves merged; the press and the release stayed where they were,
+        // and the drag went out at once because the release followed it.
+        let now = Instant::now();
         assert_that!(
-            take_all(&queue, &mut delivered),
+            take_all(&queue, &mut delivered, now),
             eq(&vec![
                 pointer(0.1, 0.1, down).encode(),
                 pointer(0.3, 0.3, down).encode(),
                 pointer(0.3, 0.3, up).encode(),
-                pointer(0.5, 0.5, up).encode(),
             ])
         );
-        // Nothing is left to send.
-        assert_that!(take_all(&queue, &mut delivered), is_empty());
+        // The hover waits one interval behind the release, and then nothing is left to send.
+        assert_that!(
+            take_all(&queue, &mut delivered, now + MOTION_INTERVAL),
+            eq(&vec![pointer(0.5, 0.5, up).encode()])
+        );
+        assert_that!(
+            take_all(&queue, &mut delivered, now + MOTION_INTERVAL),
+            is_empty()
+        );
+    }
+
+    /// Moves go out at most once per interval, each the newest position, while a button
+    /// change sends the waiting move and itself at once, so a click lands where it was made.
+    #[test]
+    fn moves_are_paced_and_clicks_are_not() {
+        let up = MouseButtons::default();
+        let down = up.with(MouseButtons::PRIMARY, true);
+        let mut delivered = InputState::default();
+        let queue = open_queue(&mut delivered);
+        let start = Instant::now();
+
+        // The first move goes at once.
+        queue.admit(pointer(0.1, 0.1, up));
+        assert_that!(
+            take_all(&queue, &mut delivered, start),
+            eq(&vec![pointer(0.1, 0.1, up).encode()])
+        );
+
+        // Moves inside the interval merge and wait for its end.
+        queue.admit(pointer(0.2, 0.2, up));
+        queue.admit(pointer(0.3, 0.3, up));
+        let soon = start + Duration::from_millis(5);
+        assert_that!(take_all(&queue, &mut delivered, soon), is_empty());
+        assert_that!(queue.held_until(), some(eq(start + MOTION_INTERVAL)));
+
+        // Refused by SCTP when it is due, the held move waits for SCTP, without a wake-up of its
+        // own that would spin the session; once SCTP takes it, it goes out.
+        let next = start + MOTION_INTERVAL;
+        let result: Result<bool, std::convert::Infallible> =
+            queue.flush(&mut delivered, next, |_| Ok(false));
+        assert_that!(result, ok(eq(false)));
+        assert_that!(queue.held_until(), none());
+        assert_that!(
+            take_all(&queue, &mut delivered, next),
+            eq(&vec![pointer(0.3, 0.3, up).encode()])
+        );
+
+        // A press right after a move sends both at once, in order.
+        queue.admit(pointer(0.4, 0.4, up));
+        queue.admit(pointer(0.4, 0.4, down));
+        assert_that!(
+            take_all(&queue, &mut delivered, next + Duration::from_millis(1)),
+            eq(&vec![
+                pointer(0.4, 0.4, up).encode(),
+                pointer(0.4, 0.4, down).encode(),
+            ])
+        );
+        assert_that!(queue.held_until(), none());
     }
 
     /// Reports from before the HID handshake are dropped, as the device would ignore them.
@@ -327,7 +424,10 @@ mod tests {
     fn reports_before_the_handshake_are_dropped() {
         let queue = HidQueue::default();
         queue.admit(ClientMessage::KeypressKeepAlive);
-        assert_that!(take_all(&queue, &mut InputState::default()), is_empty());
+        assert_that!(
+            take_all(&queue, &mut InputState::default(), Instant::now()),
+            is_empty()
+        );
     }
 
     /// A button the target holds is released at the last delivered position when the
@@ -346,18 +446,20 @@ mod tests {
 
         // SCTP takes only the press; the shift press stays queued.
         let mut room = 1;
-        let result: Result<bool, std::convert::Infallible> = queue.flush(&mut delivered, |_| {
-            let accepted = room > 0;
-            room -= 1;
-            Ok(accepted)
-        });
+        let now = Instant::now();
+        let result: Result<bool, std::convert::Infallible> =
+            queue.flush(&mut delivered, now, |_| {
+                let accepted = room > 0;
+                room -= 1;
+                Ok(accepted)
+            });
         assert_that!(result, ok(eq(true)));
 
         queue.close();
         queue.release_all(&delivered);
         // The undelivered shift press is gone, so only the button needs releasing.
         assert_that!(
-            take_all(&queue, &mut delivered),
+            take_all(&queue, &mut delivered, now),
             eq(&vec![pointer(0.25, 0.75, up).encode()])
         );
     }
@@ -372,12 +474,13 @@ mod tests {
             key: KeyUsage(0x04),
             pressed: true,
         });
-        let result: Result<bool, &str> = queue.flush(&mut delivered, |_| Err("broken"));
+        let now = Instant::now();
+        let result: Result<bool, &str> = queue.flush(&mut delivered, now, |_| Err("broken"));
         assert_that!(result, err(eq("broken")));
         assert_that!(delivered.keys_held(), eq(false));
 
         // The next flush sends the refused press, and only then does the target hold it.
-        let result: Result<bool, &str> = queue.flush(&mut delivered, |_| Ok(true));
+        let result: Result<bool, &str> = queue.flush(&mut delivered, now, |_| Ok(true));
         assert_that!(result, ok(eq(true)));
         assert_that!(delivered.keys_held(), eq(true));
     }
@@ -395,6 +498,9 @@ mod tests {
 
         queue.admit(ClientMessage::KeypressKeepAlive);
         assert_that!(queue.check(), err(eq(Backlog)));
-        assert_that!(take_all(&queue, &mut delivered), len(eq(QUEUE_LIMIT)));
+        assert_that!(
+            take_all(&queue, &mut delivered, Instant::now()),
+            len(eq(QUEUE_LIMIT))
+        );
     }
 }
