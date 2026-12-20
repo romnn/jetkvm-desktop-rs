@@ -142,7 +142,7 @@ async fn connect(
         login,
         statistics: false,
     };
-    Session::connect(options, video).await
+    Session::connect(options, video, None).await
 }
 
 /// Asks for the device's password on the terminal, without echo, and logs in with it.

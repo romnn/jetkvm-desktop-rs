@@ -27,14 +27,54 @@ only = ["jetkvm-video"]
 reason = "FFmpeg's unsafe interface stays inside the video crate's decoder module"
 
 [[tool.cargo.restrict]]
-crate = "objc2*"
+crate = "objc2-core-media"
 only = ["jetkvm-video"]
 reason = "Apple's decoder frameworks stay inside the video crate's decoder module"
 
 [[tool.cargo.restrict]]
-crate = "windows"
+crate = "objc2-core-video"
 only = ["jetkvm-video"]
-reason = "Media Foundation and Direct3D stay inside the video crate's decoder module"
+reason = "Apple's decoder frameworks stay inside the video crate's decoder module"
+
+[[tool.cargo.restrict]]
+crate = "objc2-video-toolbox"
+only = ["jetkvm-video"]
+reason = "Apple's decoder frameworks stay inside the video crate's decoder module"
+
+[[tool.cargo.restrict]]
+crate = "objc2-core-audio"
+only = ["jetkvm-desktop"]
+reason = "Core Audio stays inside the app crate's audio module"
+
+[[tool.cargo.restrict]]
+crate = "objc2-core-audio-types"
+only = ["jetkvm-desktop"]
+reason = "Core Audio stays inside the app crate's audio module"
+
+[[tool.cargo.restrict]]
+crate = "objc2-audio-toolbox"
+only = ["jetkvm-desktop"]
+reason = "Core Audio stays inside the app crate's audio module"
+
+[[tool.cargo.restrict]]
+crate = "objc2-core-foundation"
+only = ["jetkvm-video", "jetkvm-desktop"]
+reason = "Core Foundation's types stay inside the video crate's decoder and the app crate's audio module"
+
+[[tool.cargo.restrict]]
+crate = "windows"
+only = ["jetkvm-video", "jetkvm-desktop"]
+reason = "Windows APIs stay inside the video crate's decoder module and the app crate's audio module"
+
+[[tool.cargo.restrict]]
+crate = "cpal"
+only = ["jetkvm-desktop"]
+reason = "only the app crate plays audio"
+
+[[tool.cargo.restrict]]
+crate = "pulseaudio"
+only = ["jetkvm-desktop"]
+reason = "only the app crate plays audio"
 
 [[tool.cargo.restrict]]
 crate = "str0m"

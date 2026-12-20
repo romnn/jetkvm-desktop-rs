@@ -15,3 +15,7 @@ extend-ignore-re = [
   # Ignore everything between "spellcheck:ignore-start" and "spellcheck:ignore-end"
   "(?s)(#|//|--|<!--)\\s*spellcheck:ignore-start.*?\\n.*?(#|//|--|<!--)\\s*spellcheck:ignore-end",
 ]
+
+[default.extend-identifiers]
+# High Definition Audio, as the kernel names its sound cards
+HDA = "HDA"

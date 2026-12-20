@@ -70,3 +70,8 @@ dimpl = { git = "https://github.com/romnn/dimpl", rev = "8527a98032b76c3ccc6f455
 str0m = { git = "https://github.com/romnn/str0m", rev = "aab4db025b0a2fe3dc48d63332f5637bcced7539" }
 str0m-aws-lc-rs = { git = "https://github.com/romnn/str0m", rev = "aab4db025b0a2fe3dc48d63332f5637bcced7539" }
 str0m-proto = { git = "https://github.com/romnn/str0m", rev = "aab4db025b0a2fe3dc48d63332f5637bcced7539" }
+
+# The resampler runs its filter for every output sample: optimized, the tests that replay minutes of
+# audio through it take seconds instead of more than a minute.
+[profile.dev.package.rubato]
+opt-level = 3

@@ -3,6 +3,7 @@
 //! [`Session::connect`] opens the signaling WebSocket, exchanges the offer and answer, and
 //! spawns one task that owns the UDP socket, the str0m peer connection, the data channels,
 //! the HID queue and the pending calls.
+//! Video and audio leave the task encoded, each through a bounded queue of its own.
 //! Everything of the session ends with that task: a reconnect is a new [`Session`].
 
 mod calls;
@@ -21,10 +22,10 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use serde_json::Value;
-use str0m::change::SdpAnswer;
+use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 use str0m::channel::{ChannelConfig, ChannelData, ChannelId, Reliability};
-use str0m::format::Codec;
-use str0m::media::{Direction, KeyframeRequestKind, MediaData, MediaKind, Mid};
+use str0m::format::{Codec, FormatParams};
+use str0m::media::{Direction, Frequency, KeyframeRequestKind, MediaData, MediaKind, Mid, Pt};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 use tokio::net::UdpSocket;
@@ -33,6 +34,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::header::COOKIE;
 use tokio_tungstenite::tungstenite::{self, Message};
 
+use crate::audio::{AudioCodec, EncodedAudio};
 use crate::auth::Login;
 use crate::hid::{ClientMessage, DeviceMessage};
 use crate::rpc::{Incoming, RpcError};
@@ -91,6 +93,27 @@ const KEEP_ALIVE_INTERVAL: Duration = Duration::from_millis(50);
 
 /// How often a session that collects [`Statistics`] reports them.
 const STATISTICS_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How many later audio packets str0m waits for before it gives a missing one up.
+///
+/// str0m's default of 15 packets, and up to a second, would hold 20 ms packets back for up
+/// to 300 ms; the playback buffer conceals a packet lost this way instead.
+const AUDIO_REORDER_PACKETS: usize = 2;
+
+/// How long str0m waits for a missing audio packet at most.
+const AUDIO_REORDER_TIMEOUT: Duration = Duration::from_millis(10);
+
+/// The payload type the offer gives G.722, its static one (RFC 3551).
+const G722_PAYLOAD_TYPE: u8 = 9;
+
+/// The payload type the offer gives PCMU, its static one (RFC 3551).
+const PCMU_PAYLOAD_TYPE: u8 = 0;
+
+/// Every payload type the offer gives audio.
+const AUDIO_PAYLOAD_TYPES: [u8; 2] = [G722_PAYLOAD_TYPE, PCMU_PAYLOAD_TYPE];
+
+/// How often the session reports the audio packets dropped at the full queue, at most.
+const AUDIO_DROP_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
 /// The video codecs the client's decoder can take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -357,6 +380,10 @@ impl Session {
     /// Encoded video goes to `video` without ever blocking: when the queue is full, the
     /// session drops the frame and marks the next one it delivers as following a loss.
     ///
+    /// With `audio`, the offer asks the device for its audio, which goes to `audio` without
+    /// ever blocking either: when the queue is full, the session drops the newest packet.
+    /// Without it, the offer has no audio at all.
+    ///
     /// # Errors
     ///
     /// Returns [`ConnectError`] when the device is unreachable, needs a password, or does
@@ -364,6 +391,7 @@ impl Session {
     pub async fn connect(
         options: SessionOptions,
         video: SyncSender<EncodedFrame>,
+        audio: Option<SyncSender<EncodedAudio>>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<SessionEvent>), ConnectError> {
         let SessionOptions {
             address,
@@ -399,22 +427,18 @@ impl Session {
         let (udp, local_address) = bind_media_socket(device_ip)
             .await
             .map_err(ConnectError::Socket)?;
-        let mut rtc = peer_connection(codecs, cipher, statistics, local_address)?;
-        let mut change = rtc.sdp_api();
-        let video_mid = change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
-        let channels = Channels {
-            rpc: change.add_channel("rpc".into()),
-            hid: change.add_channel_with_config(ChannelConfig {
-                label: "hidrpc".into(),
-                ordered: true,
-                reliability: Reliability::Reliable,
-                ..ChannelConfig::default()
-            }),
-        };
-        let Some((offer, pending)) = change.apply() else {
+        let mut rtc = peer_connection(codecs, cipher, audio.is_some(), statistics, local_address)?;
+        let Some(Offer {
+            video_mid,
+            audio,
+            channels,
+            sdp,
+            pending,
+        }) = create_offer(&mut rtc, audio)
+        else {
             return Err(ConnectError::SignalingClosed);
         };
-        let offer = Message::text(signaling::encode_offer(&offer.to_sdp_string()));
+        let offer = Message::text(signaling::encode_offer(&sdp.to_sdp_string()));
         setup.step(async { Ok(socket.send(offer).await?) }).await?;
 
         // Answer; candidates that come first wait for it
@@ -457,6 +481,7 @@ impl Session {
             calls: Calls::default(),
             video,
             lost: false,
+            audio,
             keyframes: KeyframePacer::default(),
             statistics: statistics.then(|| Collector::new(published)),
             events,
@@ -579,6 +604,60 @@ struct Channels {
     hid: ChannelId,
 }
 
+/// The audio line of the offer and where its packets go.
+struct AudioStream {
+    mid: Mid,
+    packets: SyncSender<EncodedAudio>,
+    /// Whether packets were dropped at the full queue since the last one it took.
+    lost: bool,
+    /// The packets dropped at the full queue so far, and how many of them were reported.
+    dropped: u64,
+    reported: u64,
+    /// When the drops were last reported.
+    reported_at: Instant,
+}
+
+/// What the offer asks for, and what the answer completes.
+struct Offer {
+    video_mid: Mid,
+    audio: Option<AudioStream>,
+    channels: Channels,
+    sdp: SdpOffer,
+    pending: SdpPendingOffer,
+}
+
+/// Adds the media lines and the control channels to `rtc`, the audio line only with
+/// `audio`, and creates the offer.
+fn create_offer(rtc: &mut Rtc, audio: Option<SyncSender<EncodedAudio>>) -> Option<Offer> {
+    let mut change = rtc.sdp_api();
+    let video_mid = change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+    let audio = audio.map(|packets| AudioStream {
+        mid: change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None),
+        packets,
+        lost: false,
+        dropped: 0,
+        reported: 0,
+        reported_at: Instant::now(),
+    });
+    let channels = Channels {
+        rpc: change.add_channel("rpc".into()),
+        hid: change.add_channel_with_config(ChannelConfig {
+            label: "hidrpc".into(),
+            ordered: true,
+            reliability: Reliability::Reliable,
+            ..ChannelConfig::default()
+        }),
+    };
+    let (sdp, pending) = change.apply()?;
+    Some(Offer {
+        video_mid,
+        audio,
+        channels,
+        sdp,
+        pending,
+    })
+}
+
 /// How far the session is set up.
 enum Phase {
     /// Steps remain before input is ready, the current one bounded by its deadline.
@@ -612,6 +691,7 @@ struct Peer {
     video: SyncSender<EncodedFrame>,
     /// Whether frames were lost since the last one the decoder took.
     lost: bool,
+    audio: Option<AudioStream>,
     keyframes: KeyframePacer,
     /// What the session collects for its [`Statistics`], while it does.
     statistics: Option<Collector>,
@@ -645,6 +725,17 @@ impl Peer {
         udp: UdpSocket,
         mut commands: mpsc::UnboundedReceiver<Command>,
     ) {
+        if let Some(media) = self
+            .audio
+            .as_ref()
+            .and_then(|audio| self.rtc.media(audio.mid))
+        {
+            tracing::info!(
+                payload_types = ?media.remote_pts(),
+                disabled = media.disabled(),
+                "audio line negotiated"
+            );
+        }
         let mut buffer = vec![0; UDP_BUFFER_BYTES];
         let reason = self
             .drive(&mut socket, &udp, &mut commands, &mut buffer)
@@ -754,7 +845,7 @@ impl Peer {
         };
         let now = Instant::now();
         if self.latency_log
-            && let Some(rtp_time) = intake::rtp_timestamp(contents)
+            && let Some(rtp_time) = intake::video_rtp_timestamp(contents)
         {
             self.arrivals.record(rtp_time, now);
         }
@@ -846,7 +937,8 @@ impl Peer {
             Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
                 return Err(CloseReason::Disconnected("ice disconnected".into()));
             }
-            Event::MediaData(media) => self.on_video(media),
+            Event::MediaData(media) if media.mid == self.video_mid => self.on_video(media),
+            Event::MediaData(media) => self.on_audio(media),
             Event::ChannelOpen(id, label) => {
                 tracing::debug!(%label, "data channel open");
                 self.open_channels.insert(id);
@@ -942,6 +1034,58 @@ impl Peer {
             // A decoder that went away takes no more video, which the session does not
             // need to act on: its owner is closing it.
             Err(TrySendError::Disconnected(_)) => {}
+        }
+    }
+
+    fn on_audio(&mut self, media: MediaData) {
+        let Some(audio) = self.audio.as_mut().filter(|audio| audio.mid == media.mid) else {
+            return;
+        };
+        // The position counts the codec's samples, which for G.722 are 16 kHz while its RTP
+        // clock runs at 8 kHz.
+        let (codec, rate) = match media.params.spec().codec {
+            Codec::G722 => (AudioCodec::G722, Frequency::SIXTEEN_KHZ),
+            Codec::PCMU => (AudioCodec::Pcmu, Frequency::EIGHT_KHZ),
+            other => {
+                tracing::warn!(?other, "ignored audio in an unexpected codec");
+                return;
+            }
+        };
+        // spellcheck:ignore-next-line
+        let position = media.time.rebase(rate).numer();
+        let packet = EncodedAudio {
+            codec,
+            data: media.data,
+            position,
+            // A packet dropped here leaves a gap the player must not take for silence.
+            contiguous: media.contiguous && !audio.lost,
+            received: media.network_time,
+        };
+        // A stalled player catches up from the packets it already has, which keep its
+        // decoder's input contiguous; dropping those instead would not play the newest
+        // sooner, as the player discards what came too late anyway.
+        // A player that went away takes no more audio, which needs no action: its owner is
+        // closing it.
+        match audio.packets.try_send(packet) {
+            Ok(()) => audio.lost = false,
+            Err(TrySendError::Full(_)) => {
+                audio.lost = true;
+                audio.dropped += 1;
+            }
+            Err(TrySendError::Disconnected(_)) => return,
+        }
+        // Drops are counted and reported now and then, so a stalled player cannot flood
+        // the log from the network thread.
+        let now = Instant::now();
+        if audio.dropped > audio.reported
+            && now.duration_since(audio.reported_at) >= AUDIO_DROP_REPORT_INTERVAL
+        {
+            tracing::debug!(
+                dropped = audio.dropped - audio.reported,
+                "audio player behind; dropped packets"
+            );
+            audio.reported = audio.dropped;
+            audio.reported_at = now;
         }
     }
 
@@ -1180,22 +1324,46 @@ impl Peer {
     }
 }
 
-/// Builds the peer connection for `codecs`, asking for `cipher` first, collecting statistics
-/// when `statistics` is set, with its one host candidate at `local_address`.
+/// Builds the peer connection for `codecs`, and for audio when `audio` is set, asking for
+/// `cipher` first, collecting statistics when `statistics` is set, with its one host
+/// candidate at `local_address`.
+///
+/// The device sends G.722 whenever the offer lists it, and PCMU otherwise.
 fn peer_connection(
     codecs: VideoCodecs,
     cipher: Cipher,
+    audio: bool,
     statistics: bool,
     local_address: SocketAddr,
 ) -> Result<Rtc, ConnectError> {
-    let mut rtc = Rtc::builder()
+    let mut config = Rtc::builder()
         .set_sctp_max_buffered_amount(SCTP_BUFFER_BYTES)
         .set_stats_interval(statistics.then_some(STATISTICS_INTERVAL))
+        .set_reordering_size_audio(AUDIO_REORDER_PACKETS)
+        .set_reordering_timeout_audio(Some(AUDIO_REORDER_TIMEOUT))
         .clear_codecs()
         .enable_h265(codecs.h265)
         .enable_h264(codecs.h264)
-        .set_srtp_profiles(&cipher.preference())
-        .build(Instant::now());
+        .set_srtp_profiles(&cipher.preference());
+    if audio {
+        // The payload types are set here rather than by str0m's defaults, which are the same,
+        // because the latency log tells audio from video by them.
+        let audio_codecs = [
+            (G722_PAYLOAD_TYPE, Codec::G722, Frequency::SIXTEEN_KHZ),
+            (PCMU_PAYLOAD_TYPE, Codec::PCMU, Frequency::EIGHT_KHZ),
+        ];
+        for (payload_type, codec, rate) in audio_codecs {
+            config.codec_config().add_config(
+                Pt::from(payload_type),
+                None,
+                codec,
+                rate,
+                None,
+                FormatParams::default(),
+            );
+        }
+    }
+    let mut rtc = config.build(Instant::now());
     rtc.add_local_candidate(Candidate::host(local_address, "udp")?);
     Ok(rtc)
 }

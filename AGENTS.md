@@ -42,7 +42,8 @@ on every pull request.
 ## Testing against a device
 
 - `cargo run --example probe -p jetkvm-client -- <address>` connects, records a few seconds of
-  video and prints the device's video state.
+  video, counts the audio packets beside it without playing them, and prints the device's video
+  state.
 - `cargo run --example guest -p jetkvm-client -- <address>` exercises OS Services end to end.
   It replaces the target's clipboard for a moment, runs a command in a terminal, and saves a test
   file of 8.7 MB in the target's Downloads folder.
