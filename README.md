@@ -88,9 +88,10 @@ jetkvm-desktop 192.168.1.50
 
 The address is a host name or IP address with an optional port, or the URL of the device's web
 page as the browser shows it, such as `http://jetkvm.local/`.
-On macOS, a device on the local network is reachable only once the terminal the client runs in
-may reach it: if connecting fails with "No route to host", allow the terminal under
-**System Settings → Privacy & Security → Local Network**.
+On macOS, the client reaches a device on the local network only with the Local Network permission
+of the app it runs in, under **System Settings → Privacy & Security → Local Network**.
+Inside a tmux server that was started outside that app, macOS holds tmux responsible, which that
+list cannot allow, and connecting fails with "No route to host"; run the client outside tmux.
 
 - **Keyboard and mouse** go to the target while the window has focus.
   On a Mac, <kbd>Command</kbd> acts as the target's <kbd>Ctrl</kbd>, and <kbd>Control</kbd> as its

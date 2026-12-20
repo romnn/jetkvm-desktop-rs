@@ -4,8 +4,7 @@ use std::fmt;
 use std::net::Ipv6Addr;
 use std::str::FromStr;
 
-use tokio_tungstenite::tungstenite::http::Uri;
-use tokio_tungstenite::tungstenite::http::uri::InvalidUri;
+use url::Url;
 
 /// The port of a device's web server when the address names none.
 const HTTP_PORT: u16 = 80;
@@ -17,7 +16,7 @@ const HTTP_PORT: u16 = 80;
 /// `http://jetkvm.local/`, whose path it ignores.
 ///
 /// It displays as a URL authority: the host, with the port only when it is not 80.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct DeviceAddress {
     /// The host name or IP address, an IPv6 address in brackets.
     host: String,
@@ -46,35 +45,34 @@ impl FromStr for DeviceAddress {
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let text = text.trim();
-        // A URL writes an IPv6 address in brackets, which a bare address leaves out.
-        let url = match text.parse::<Ipv6Addr>() {
-            Ok(ip) => format!("http://[{ip}]"),
-            Err(_) if text.contains("://") => text.to_owned(),
-            Err(_) => format!("http://{text}"),
-        };
-        let uri = url
-            .parse::<Uri>()
-            .map_err(|source| AddressError::Malformed {
-                address: text.to_owned(),
-                source,
-            })?;
-        if let Some(scheme) = uri.scheme_str()
-            && scheme != "http"
-        {
-            return Err(AddressError::Scheme {
-                address: text.to_owned(),
-                scheme: scheme.to_owned(),
-            });
+        // A URL names its scheme before `://`; the text before it holds no `/`, `?` or `#`,
+        // which a `://` inside a pasted path or query would have.
+        let has_scheme = text.split_once("://").is_some_and(|(scheme, _)| {
+            !scheme.is_empty()
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        });
+        let url = if has_scheme {
+            Url::parse(text)
+        } else if text.parse::<Ipv6Addr>().is_ok() {
+            // A URL writes an IPv6 address in brackets, which a bare address leaves out.
+            Url::parse(&format!("http://[{text}]"))
+        } else {
+            Url::parse(&format!("http://{text}"))
+        }?;
+        if url.scheme() != "http" {
+            return Err(AddressError::Scheme(url.scheme().to_owned()));
         }
-        match uri.authority() {
-            Some(authority) if !authority.host().is_empty() => Ok(Self {
-                host: authority.host().to_owned(),
-                port: authority.port_u16().unwrap_or(HTTP_PORT),
-            }),
-            _ => Err(AddressError::NoHost {
-                address: text.to_owned(),
-            }),
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(AddressError::Login);
         }
+        // An http URL always has a host and a port, its own or the default.
+        let host = url.host_str().ok_or(url::ParseError::EmptyHost)?;
+        Ok(Self {
+            host: host.to_owned(),
+            port: url.port().unwrap_or(HTTP_PORT),
+        })
     }
 }
 
@@ -82,28 +80,14 @@ impl FromStr for DeviceAddress {
 #[derive(Debug, thiserror::Error)]
 pub enum AddressError {
     /// The text is neither a host with an optional port nor a URL.
-    #[error("{address} is not a host name, IP address or URL")]
-    Malformed {
-        /// The text as given.
-        address: String,
-        /// Why it does not parse.
-        #[source]
-        source: InvalidUri,
-    },
+    #[error("not a host name, IP address or URL")]
+    Malformed(#[from] url::ParseError),
     /// The URL names a scheme other than `http`, the only one the client speaks.
-    #[error("{address} uses {scheme}, but the client reaches devices over http")]
-    Scheme {
-        /// The text as given.
-        address: String,
-        /// The URL's scheme.
-        scheme: String,
-    },
-    /// The URL names no host.
-    #[error("{address} names no host")]
-    NoHost {
-        /// The text as given.
-        address: String,
-    },
+    #[error("the client reaches devices over http, not {0}")]
+    Scheme(String),
+    /// The URL carries a user name or password, which the device does not take there.
+    #[error("the device takes its password when the client logs in, not in the address")]
+    Login,
 }
 
 #[cfg(test)]
@@ -111,8 +95,8 @@ mod tests {
     use super::*;
     use googletest::prelude::*;
 
-    /// Whatever form an address is typed or pasted in, it resolves at the same host and
-    /// port and reads back as a URL authority.
+    /// Whatever form an address is typed or pasted in, it names the same host and port and
+    /// reads back as a URL authority.
     #[test]
     fn parses_hosts_and_urls() -> googletest::Result<()> {
         for (input, host_and_port, display) in [
@@ -126,13 +110,18 @@ mod tests {
             ("jetkvm.local", "jetkvm.local:80", "jetkvm.local"),
             ("jetkvm.local/", "jetkvm.local:80", "jetkvm.local"),
             (" jetkvm.local\n", "jetkvm.local:80", "jetkvm.local"),
+            (
+                "jetkvm.local/?next=http://other",
+                "jetkvm.local:80",
+                "jetkvm.local",
+            ),
             // IPv6
             ("::1", "[::1]:80", "[::1]"),
             ("[::1]", "[::1]:80", "[::1]"),
             ("[::1]:8080", "[::1]:8080", "[::1]:8080"),
             // URLs of the device's web page
             ("http://192.168.1.50", "192.168.1.50:80", "192.168.1.50"),
-            ("http://jetkvm.local/", "jetkvm.local:80", "jetkvm.local"),
+            ("HTTP://JetKVM.local/", "jetkvm.local:80", "jetkvm.local"),
             ("http://jetkvm.local:80/", "jetkvm.local:80", "jetkvm.local"),
             (
                 "http://jetkvm.local:8080/settings?tab=1",
@@ -148,23 +137,22 @@ mod tests {
         Ok(())
     }
 
-    /// A URL the client cannot speak to, or text that names no host, is refused before
-    /// any connection is tried.
+    /// Text the client cannot reach a device at is refused before any connection is tried,
+    /// rather than read as something else, such as a mistyped port as port 80.
     #[test]
     fn refuses_what_is_no_device_address() {
-        assert_that!(
-            "https://jetkvm.local".parse::<DeviceAddress>(),
-            err(matches_pattern!(AddressError::Scheme {
-                scheme: eq("https"),
-                ..
-            }))
-        );
-        for input in ["", "http://", "http://:8080/"] {
+        for input in [
+            "",
+            "http://",
+            "jetkvm local",
+            "https://jetkvm.local",
+            "jetkvm.local:808O",
+            "http://jetkvm.local:65536/",
+            "http://[::1]typo/",
+            "fe80::1%3",
+            "admin:secret@jetkvm.local",
+        ] {
             assert_that!(input.parse::<DeviceAddress>(), err(anything()), "{input:?}");
         }
-        assert_that!(
-            "jetkvm local".parse::<DeviceAddress>(),
-            err(matches_pattern!(AddressError::Malformed { .. }))
-        );
     }
 }
