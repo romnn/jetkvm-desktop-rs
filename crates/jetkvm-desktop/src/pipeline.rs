@@ -344,6 +344,11 @@ pub fn spawn_decoder(
                     } else {
                         decoder.decode(unit)
                     };
+                    // A unit that ends the wait ends its asks too, so a loss later in this
+                    // pass asks at once rather than wait out the last request's interval.
+                    if !decoder.needs_keyframe() {
+                        asks.recovered();
+                    }
                     let unit = Unit {
                         received: encoded.received,
                         codec: encoded.codec,
@@ -402,10 +407,15 @@ impl KeyframeAsks {
             .map(|asked| asked + KEYFRAME_RETRY)
     }
 
+    /// Notes that the decoder took a picture it can start at, ending its wait.
+    fn recovered(&mut self) {
+        self.asked = None;
+    }
+
     /// Returns whether to ask for a keyframe at `now`, with the decoder `waiting` or not.
     fn ask(&mut self, waiting: bool, now: Instant) -> bool {
         if !waiting {
-            self.asked = None;
+            self.recovered();
             return false;
         }
         if self.asked.is_some_and(|asked| now < asked + KEYFRAME_RETRY) {
@@ -613,5 +623,20 @@ mod tests {
             asks.ask(true, recovered + Duration::from_millis(500)),
             eq(true)
         );
+    }
+
+    /// A pass that ends the wait and then loses a unit again asks at once after the pass,
+    /// since the unit that ended the wait ended the asks of the last request.
+    #[test]
+    fn a_loss_within_the_pass_that_recovered_asks_at_once() {
+        let start = Instant::now();
+        let mut asks = KeyframeAsks::new(start);
+        let retry = start + KEYFRAME_RETRY;
+        assert_that!(asks.ask(true, retry), eq(true));
+
+        // Within one pass: a keyframe ends the wait, and a later unit after a loss starts
+        // another.
+        asks.recovered();
+        assert_that!(asks.ask(true, retry + Duration::from_millis(100)), eq(true));
     }
 }

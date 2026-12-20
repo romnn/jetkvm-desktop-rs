@@ -32,11 +32,9 @@ frozen while the browser, which never asks again while a keyframe is on its way,
 ## Decision
 
 - The str0m fork remembers a missing packet, and accepts its retransmission, until 1024 newer
-  ones arrived, the packets the device keeps for retransmission, and asks for it up to five
-  times.
-- A complete frame behind a gap waits for the repair at most three round trips after it
-  arrived (300 ms until str0m has measured the round trip), and is then released after the
-  gap, as it was when the gap left the old window.
+  ones arrived, the packets the device keeps for retransmission.
+  str0m's own limit of five requests and three round trips after the last one still bounds how
+  long the frames behind the gap wait for it.
 - The decoder's thread owns the keyframe requests.
   It asks once when the decoder starts waiting for a picture it can start at, and again each
   time 2 s pass without one, also while no frame arrives; 2 s cover the firmware's holdoff and
@@ -46,10 +44,11 @@ frozen while the browser, which never asks again while a keyframe is on its way,
 
 ## Consequences
 
-- A packet that is retransmitted in time costs a short wait instead of a keyframe.
-- A loss that is not costs one keyframe request, and the picture resumes as soon as that
-  keyframe arrives.
-- A lost request or keyframe costs 2 s before the next request goes out.
+- A packet whose retransmission arrives in time costs a short wait instead of a keyframe.
+- A gap that is never repaired holds the frames behind it through five requests and three round
+  trips, about 0.8 s with str0m's default round trip, where leaving the old window let them go
+  after about 0.3 s; it then costs a keyframe request.
+- A request or keyframe that is lost costs 2 s before the next request goes out.
 - The firmware's delta suppression described above is that of the OS Services video path; the
   native encoder's own cooldown was not measured here.
 
