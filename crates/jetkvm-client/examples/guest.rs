@@ -22,7 +22,8 @@ async fn main() -> eyre::Result<()> {
         .init();
     let address = std::env::args()
         .nth(1)
-        .ok_or_eyre("usage: guest <address>")?;
+        .ok_or_eyre("usage: guest <address>")?
+        .parse()?;
 
     // Video is not needed; a closed receiver makes the session discard it.
     let (video, _) = std::sync::mpsc::sync_channel(1);

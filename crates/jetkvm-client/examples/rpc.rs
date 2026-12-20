@@ -20,7 +20,7 @@ async fn main() -> eyre::Result<()> {
         .init();
     let usage = "usage: rpc <address> <method> [params as JSON]";
     let mut args = std::env::args().skip(1);
-    let address = args.next().ok_or_eyre(usage)?;
+    let address = args.next().ok_or_eyre(usage)?.parse()?;
     let method = args.next().ok_or_eyre(usage)?;
     let params = match args.next() {
         Some(text) => serde_json::from_str(&text).wrap_err("the parameters are not JSON")?,

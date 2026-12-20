@@ -5,6 +5,7 @@ use std::io::{IsTerminal as _, Write as _};
 
 use clap::ValueEnum as _;
 use color_eyre::eyre::{self, WrapErr as _};
+use jetkvm_client::address::DeviceAddress;
 use jetkvm_client::auth::{self, Login, LoginError};
 use jetkvm_client::power::{Action, Offer, Power};
 use jetkvm_client::session::{
@@ -24,8 +25,9 @@ pub struct MachineOptions {
     /// machine, puts it to sleep or shuts it down), `force-off` (holding the power button)
     /// and `reset`, the DC extension's `dc-on` and `dc-off`, or a Wake-on-LAN `wake`.
     action: MachineAction,
-    /// The device's address, such as `192.168.1.50` or `jetkvm.local`.
-    address: String,
+    /// The device's address, such as `192.168.1.50`, `jetkvm.local:8080` or the URL of its web
+    /// page, `http://jetkvm.local/`.
+    address: DeviceAddress,
     /// The machine to wake, by its name in the device's settings; needed with `--yes`, or
     /// when the device has several.
     #[arg(long)]
@@ -100,7 +102,7 @@ pub fn run(options: &MachineOptions, runtime: &tokio::runtime::Runtime) -> eyre:
 /// Opens a session without video, logging in on the terminal to a device with a password,
 /// and waits until it takes calls.
 fn open(
-    address: &str,
+    address: &DeviceAddress,
     interactive: bool,
     runtime: &tokio::runtime::Runtime,
 ) -> eyre::Result<Session> {
@@ -127,14 +129,14 @@ fn open(
 }
 
 async fn connect(
-    address: &str,
+    address: &DeviceAddress,
     login: Option<Login>,
 ) -> Result<(Session, mpsc::UnboundedReceiver<SessionEvent>), ConnectError> {
     // A closed receiver makes the session discard the video.
     let (video, _) = std::sync::mpsc::sync_channel(1);
     let options = SessionOptions {
         cipher: Cipher::default(),
-        address: address.into(),
+        address: address.clone(),
         codecs: VideoCodecs {
             h265: true,
             h264: true,
@@ -147,7 +149,7 @@ async fn connect(
 
 /// Asks for the device's password on the terminal, without echo, and logs in with it.
 fn log_in(
-    address: &str,
+    address: &DeviceAddress,
     interactive: bool,
     runtime: &tokio::runtime::Runtime,
 ) -> eyre::Result<Option<Login>> {

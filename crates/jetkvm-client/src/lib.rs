@@ -6,6 +6,7 @@
 //! It knows nothing about windows, rendering or decoding: video leaves it as encoded
 //! access units, and audio as encoded packets.
 
+pub mod address;
 pub mod audio;
 pub mod auth;
 pub mod guest;
