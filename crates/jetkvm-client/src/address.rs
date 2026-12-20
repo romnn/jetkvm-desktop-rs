@@ -4,7 +4,8 @@ use std::fmt;
 use std::net::Ipv6Addr;
 use std::str::FromStr;
 
-use url::Url;
+use tokio_tungstenite::tungstenite::http::uri::Authority;
+use url::{ParseError, Url};
 
 /// The port of a device's web server when the address names none.
 const HTTP_PORT: u16 = 80;
@@ -45,34 +46,53 @@ impl FromStr for DeviceAddress {
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let text = text.trim();
-        // A URL names its scheme before `://`; the text before it holds no `/`, `?` or `#`,
-        // which a `://` inside a pasted path or query would have.
-        let has_scheme = text.split_once("://").is_some_and(|(scheme, _)| {
-            !scheme.is_empty()
-                && scheme
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-        });
-        let url = if has_scheme {
-            Url::parse(text)
-        } else if text.parse::<Ipv6Addr>().is_ok() {
-            // A URL writes an IPv6 address in brackets, which a bare address leaves out.
-            Url::parse(&format!("http://[{text}]"))
-        } else {
-            Url::parse(&format!("http://{text}"))
-        }?;
-        if url.scheme() != "http" {
-            return Err(AddressError::Scheme(url.scheme().to_owned()));
+        // A URL names its scheme before `://`; a `://` inside a pasted path or query has a `/`,
+        // `?` or `#` before it, which a scheme cannot hold.
+        let (scheme, rest) = match text.split_once("://") {
+            Some((scheme, rest))
+                if !scheme.is_empty()
+                    && scheme
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) =>
+            {
+                (scheme.to_ascii_lowercase(), rest)
+            }
+            _ => ("http".to_owned(), text),
+        };
+        if scheme != "http" {
+            return Err(AddressError::Scheme(scheme));
         }
+        // The authority ends where the path, query or fragment starts; only it is parsed, so
+        // nothing of a path becomes the host and no line break inside it is skipped.
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if authority.is_empty() {
+            return Err(ParseError::EmptyHost.into());
+        }
+        if authority.chars().any(char::is_whitespace) {
+            return Err(ParseError::InvalidDomainCharacter.into());
+        }
+        // A URL writes an IPv6 address in brackets, which a bare one leaves out.
+        let url = if authority.parse::<Ipv6Addr>().is_ok() {
+            Url::parse(&format!("http://[{authority}]"))
+        } else {
+            Url::parse(&format!("http://{authority}"))
+        }?;
         if !url.username().is_empty() || url.password().is_some() {
             return Err(AddressError::Login);
         }
         // An http URL always has a host and a port, its own or the default.
-        let host = url.host_str().ok_or(url::ParseError::EmptyHost)?;
-        Ok(Self {
+        let host = url.host_str().ok_or(ParseError::EmptyHost)?;
+        let address = Self {
             host: host.to_owned(),
             port: url.port().unwrap_or(HTTP_PORT),
-        })
+        };
+        // The url crate lets a host hold a few characters, such as `"`, that the requests to
+        // the device cannot carry.
+        address
+            .to_string()
+            .parse::<Authority>()
+            .map_err(|_| ParseError::InvalidDomainCharacter)?;
+        Ok(address)
     }
 }
 
@@ -81,7 +101,7 @@ impl FromStr for DeviceAddress {
 pub enum AddressError {
     /// The text is neither a host with an optional port nor a URL.
     #[error("not a host name, IP address or URL")]
-    Malformed(#[from] url::ParseError),
+    Malformed(#[from] ParseError),
     /// The URL names a scheme other than `http`, the only one the client speaks.
     #[error("the client reaches devices over http, not {0}")]
     Scheme(String),
@@ -117,6 +137,7 @@ mod tests {
             ),
             // IPv6
             ("::1", "[::1]:80", "[::1]"),
+            ("2001:db8::1/", "[2001:db8::1]:80", "[2001:db8::1]"),
             ("[::1]", "[::1]:80", "[::1]"),
             ("[::1]:8080", "[::1]:8080", "[::1]:8080"),
             // URLs of the device's web page
@@ -151,6 +172,9 @@ mod tests {
             "http://[::1]typo/",
             "fe80::1%3",
             "admin:secret@jetkvm.local",
+            "/settings",
+            "jetkvm.local:80\n80",
+            "jetkvm.local\"",
         ] {
             assert_that!(input.parse::<DeviceAddress>(), err(anything()), "{input:?}");
         }
