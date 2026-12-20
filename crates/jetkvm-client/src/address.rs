@@ -63,20 +63,24 @@ impl FromStr for DeviceAddress {
             return Err(AddressError::Scheme(scheme));
         }
         // The authority ends where the path, query or fragment starts; only it is parsed, so
-        // nothing of a path becomes the host and no line break inside it is skipped.
+        // nothing of a path becomes the host.
         let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
         if authority.is_empty() {
             return Err(ParseError::EmptyHost.into());
         }
-        if authority.chars().any(char::is_whitespace) {
-            return Err(ParseError::InvalidDomainCharacter.into());
-        }
         // A URL writes an IPv6 address in brackets, which a bare one leaves out.
-        let url = if authority.parse::<Ipv6Addr>().is_ok() {
-            Url::parse(&format!("http://[{authority}]"))
+        let authority = if authority.parse::<Ipv6Addr>().is_ok() {
+            format!("[{authority}]")
         } else {
-            Url::parse(&format!("http://{authority}"))
-        }?;
+            authority.to_owned()
+        };
+        // The url crate repairs text the way a browser does, skipping line breaks and control
+        // characters and reading a backslash as a slash, so the authority must first hold only
+        // what RFC 3986 allows, which none of those are.
+        authority
+            .parse::<Authority>()
+            .map_err(|_| ParseError::InvalidDomainCharacter)?;
+        let url = Url::parse(&format!("http://{authority}"))?;
         if !url.username().is_empty() || url.password().is_some() {
             return Err(AddressError::Login);
         }
@@ -86,8 +90,8 @@ impl FromStr for DeviceAddress {
             host: host.to_owned(),
             port: url.port().unwrap_or(HTTP_PORT),
         };
-        // The url crate lets a host hold a few characters, such as `"`, that the requests to
-        // the device cannot carry.
+        // The url crate decodes a percent-encoded host, which can bring back a character, such
+        // as `"`, that the requests to the device cannot carry.
         address
             .to_string()
             .parse::<Authority>()
@@ -175,6 +179,9 @@ mod tests {
             "/settings",
             "jetkvm.local:80\t80",
             r#"jetkvm.local""#,
+            r"jetkvm.local\:8080",
+            "http://jetkvm.local:\u{1b}/",
+            "jetkvm%22.local",
         ] {
             assert_that!(input.parse::<DeviceAddress>(), err(anything()), "{input:?}");
         }
