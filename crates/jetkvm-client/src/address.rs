@@ -173,8 +173,8 @@ mod tests {
             "fe80::1%3",
             "admin:secret@jetkvm.local",
             "/settings",
-            "jetkvm.local:80\n80",
-            "jetkvm.local\"",
+            "jetkvm.local:80\t80",
+            r#"jetkvm.local""#,
         ] {
             assert_that!(input.parse::<DeviceAddress>(), err(anything()), "{input:?}");
         }
