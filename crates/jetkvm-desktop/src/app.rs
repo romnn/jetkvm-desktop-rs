@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use jetkvm_client::address::DeviceAddress;
 use jetkvm_client::hid::{AbsoluteCoordinate, ClientMessage, Modifiers, MouseButtons};
 use jetkvm_client::power::{Offer, Reading};
 use jetkvm_client::session::{Cipher, Session, SessionEvent};
@@ -46,7 +47,7 @@ const SURFACE_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 pub struct App {
     runtime: tokio::runtime::Handle,
     proxy: EventLoopProxy<UserEvent>,
-    address: String,
+    address: DeviceAddress,
     /// What the current session's decoder hands over.
     output: Arc<DecoderOutput>,
     view: Option<View>,
@@ -194,7 +195,7 @@ impl App {
     pub fn new(
         runtime: tokio::runtime::Handle,
         proxy: EventLoopProxy<UserEvent>,
-        address: String,
+        address: DeviceAddress,
         hud: Option<HudConfig>,
         playback: Playback,
         scaling: Scaling,
@@ -907,7 +908,7 @@ impl View {
 }
 
 struct StatusView<'a> {
-    address: &'a str,
+    address: &'a DeviceAddress,
     status: &'a Status,
     input_ready: bool,
     video_state: &'a VideoState,

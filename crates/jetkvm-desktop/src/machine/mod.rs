@@ -20,6 +20,7 @@ cfg_select! {
     }
 }
 
+use jetkvm_client::address::DeviceAddress;
 use jetkvm_client::power::{Action, AtxState, DcState, Offer, Power, Reading};
 use jetkvm_client::session::Session;
 use winit::event_loop::EventLoopProxy;
@@ -31,7 +32,7 @@ pub use self::menu::{MenuPick, prepare_event_loop};
 /// The power controls of the current session, and what the user asked of them.
 pub struct Machine {
     /// The device's address, which names the machine in the confirmation.
-    address: String,
+    address: DeviceAddress,
     /// What the device offers, empty without a session or until it has been read.
     offers: Vec<Offer>,
     /// The extension's latest report.
@@ -58,7 +59,7 @@ struct Sent {
 }
 
 impl Machine {
-    pub fn new(address: String, proxy: &EventLoopProxy<UserEvent>) -> Self {
+    pub fn new(address: DeviceAddress, proxy: &EventLoopProxy<UserEvent>) -> Self {
         Self {
             address,
             offers: Vec::new(),
@@ -258,7 +259,7 @@ fn label(offer: &Offer) -> String {
 }
 
 /// The confirmation question for `offer`, naming the machine by the device's `address`.
-fn question(offer: &Offer, address: &str) -> String {
+fn question(offer: &Offer, address: &DeviceAddress) -> String {
     match offer.action() {
         Action::PowerButton => format!(
             "Press the power button of the machine at {address}? \
@@ -329,11 +330,12 @@ mod tests {
 
     /// The questions name the device and say what the action risks.
     #[test]
-    fn questions_name_the_device_and_the_risk() {
+    fn questions_name_the_device_and_the_risk() -> googletest::Result<()> {
+        let address = "http://192.168.1.50/".parse()?;
         let questions: Vec<String> = power(Some(Extension::Atx), &["nas"])
             .offers()
             .iter()
-            .map(|offer| question(offer, "192.168.1.50"))
+            .map(|offer| question(offer, &address))
             .collect();
         assert_that!(
             questions,
@@ -351,5 +353,6 @@ mod tests {
                 eq("Wake nas (00:11:22:33:44:55) with a Wake-on-LAN packet from 192.168.1.50?"),
             ]
         );
+        Ok(())
     }
 }

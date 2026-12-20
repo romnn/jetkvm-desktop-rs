@@ -34,6 +34,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::header::COOKIE;
 use tokio_tungstenite::tungstenite::{self, Message};
 
+use crate::address::DeviceAddress;
 use crate::audio::{AudioCodec, EncodedAudio};
 use crate::auth::Login;
 use crate::hid::{ClientMessage, DeviceMessage};
@@ -127,8 +128,8 @@ pub struct VideoCodecs {
 /// What [`Session::connect`] needs to reach a device.
 #[derive(Debug, Clone)]
 pub struct SessionOptions {
-    /// The device's address: a host name or IP address, with an optional port.
-    pub address: String,
+    /// The device's address.
+    pub address: DeviceAddress,
     /// The codecs to offer.
     pub codecs: VideoCodecs,
     /// The SRTP protection profile to ask for first.
@@ -238,8 +239,8 @@ pub enum ConnectError {
     /// The device's address did not resolve.
     #[error("failed to resolve {address}")]
     Resolve {
-        /// The address as given.
-        address: String,
+        /// The address.
+        address: DeviceAddress,
         /// The cause.
         #[source]
         source: std::io::Error,
@@ -401,14 +402,13 @@ impl Session {
             statistics,
         } = options;
         let mut setup = Setup::start();
-        let authority = format_authority(&address);
-        let device_ip = setup.step(resolve(&address, &authority)).await?;
+        let device_ip = setup.step(resolve(&address)).await?;
 
         // Signaling: the device speaks first.
         // The WebSocket handshake's future is large and runs once, so it lives on the heap
         // instead of in every caller's future.
         let mut socket = setup
-            .step(Box::pin(open_signaling(&authority, login.as_ref())))
+            .step(Box::pin(open_signaling(&address, login.as_ref())))
             .await?;
         let device_version = setup
             .step(async {
@@ -1376,8 +1376,11 @@ fn peer_connection(
 }
 
 /// Opens the signaling WebSocket, with the login's cookie for a device with a password.
-async fn open_signaling(authority: &str, login: Option<&Login>) -> Result<WebSocket, ConnectError> {
-    let mut request = format!("ws://{authority}/webrtc/signaling/client").into_client_request()?;
+async fn open_signaling(
+    address: &DeviceAddress,
+    login: Option<&Login>,
+) -> Result<WebSocket, ConnectError> {
+    let mut request = format!("ws://{address}/webrtc/signaling/client").into_client_request()?;
     if let Some(login) = login {
         request.headers_mut().insert(COOKIE, login.cookie.clone());
     }
@@ -1423,43 +1426,18 @@ async fn bind_media_socket(device_ip: IpAddr) -> std::io::Result<(UdpSocket, Soc
     Ok((udp, local_address))
 }
 
-/// Formats `address` as a URL authority (`host`, `host:port`, `[ipv6]`, or `[ipv6]:port`).
-pub(crate) fn format_authority(address: &str) -> String {
-    if address.parse::<std::net::Ipv6Addr>().is_ok() {
-        format!("[{address}]")
-    } else {
-        address.to_owned()
-    }
-}
-
-/// Ensures `authority` carries a port so `tokio::net::lookup_host` can resolve it.
-pub(crate) fn host_with_default_port(authority: &str) -> String {
-    if let Some(rest) = authority.strip_prefix('[') {
-        if rest.contains("]:") {
-            authority.to_owned()
-        } else {
-            format!("{authority}:80")
-        }
-    } else if authority.contains(':') {
-        authority.to_owned()
-    } else {
-        format!("{authority}:80")
-    }
-}
-
-async fn resolve(address: &str, authority: &str) -> Result<IpAddr, ConnectError> {
-    let with_port = host_with_default_port(authority);
-    let resolved = tokio::net::lookup_host(&with_port)
+async fn resolve(address: &DeviceAddress) -> Result<IpAddr, ConnectError> {
+    let resolved = tokio::net::lookup_host(address.host_and_port())
         .await
         .map_err(|source| ConnectError::Resolve {
-            address: address.into(),
+            address: address.clone(),
             source,
         })?
         .next();
     resolved
         .map(|socket_address| socket_address.ip())
         .ok_or_else(|| ConnectError::Resolve {
-            address: address.into(),
+            address: address.clone(),
             source: std::io::Error::new(std::io::ErrorKind::NotFound, "no addresses"),
         })
 }
@@ -1497,7 +1475,10 @@ mod tests {
         close_code: u16,
     ) -> googletest::Result<(Result<DeviceSignal, ConnectError>, Option<HeaderValue>)> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let authority = listener.local_addr()?.to_string();
+        let address = listener
+            .local_addr()?
+            .to_string()
+            .parse::<DeviceAddress>()?;
         let device = tokio::spawn(async move {
             let (stream, _) = listener.accept().await?;
             let mut cookie = None;
@@ -1521,7 +1502,7 @@ mod tests {
         let login = Login {
             cookie: HeaderValue::from_static("authToken=7d2e"),
         };
-        let signal = match open_signaling(&authority, Some(&login)).await {
+        let signal = match open_signaling(&address, Some(&login)).await {
             Ok(mut socket) => next_signal(&mut socket).await,
             Err(err) => Err(err),
         };
@@ -1565,26 +1546,5 @@ mod tests {
         let (signal, _) = signal_through_stand_in(Ok, 1000).await?;
         assert_that!(signal, err(matches_pattern!(ConnectError::SignalingClosed)));
         Ok(())
-    }
-
-    /// IPv4, hostnames, bare IPv6 and bracketed IPv6 all format cleanly for URLs and DNS.
-    #[test]
-    fn address_authority_and_default_port_handle_ipv6() {
-        for (input, expected_authority, expected_host_port) in [
-            ("192.168.1.50", "192.168.1.50", "192.168.1.50:80"),
-            (
-                "192.168.1.50:8080",
-                "192.168.1.50:8080",
-                "192.168.1.50:8080",
-            ),
-            ("jetkvm.local", "jetkvm.local", "jetkvm.local:80"),
-            ("::1", "[::1]", "[::1]:80"),
-            ("[::1]", "[::1]", "[::1]:80"),
-            ("[::1]:8080", "[::1]:8080", "[::1]:8080"),
-        ] {
-            let authority = format_authority(input);
-            assert_that!(authority, eq(expected_authority));
-            assert_that!(host_with_default_port(&authority), eq(expected_host_port));
-        }
     }
 }

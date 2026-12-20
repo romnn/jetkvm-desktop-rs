@@ -5,6 +5,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use jetkvm_client::address::DeviceAddress;
 use jetkvm_client::audio::{self, UsbIdentity};
 use jetkvm_client::auth::{self, Login, LoginError};
 use jetkvm_client::power::{Power, Reading};
@@ -78,7 +79,7 @@ enum Next {
 /// device's state on that broker.
 /// With `audio`, every session asks for the target's audio and plays it.
 pub async fn run(
-    address: String,
+    address: DeviceAddress,
     cipher: Cipher,
     video_context: VideoContext,
     proxy: EventLoopProxy<UserEvent>,
@@ -164,7 +165,7 @@ pub async fn run(
 ///
 /// It stays empty when the device turns out to have no password any more.
 async fn log_in(
-    address: &str,
+    address: &DeviceAddress,
     mut reason: Option<String>,
     proxy: &EventLoopProxy<UserEvent>,
     login: &mut Option<Login>,
@@ -240,7 +241,7 @@ enum Attempt {
 }
 
 async fn attempt(
-    address: &str,
+    address: &DeviceAddress,
     cipher: Cipher,
     login: Option<Login>,
     video_context: &VideoContext,
@@ -252,7 +253,7 @@ async fn attempt(
     let (video_sender, video) = std::sync::mpsc::sync_channel(VIDEO_QUEUE);
     let (audio_sender, audio_queues) = audio.then(crate::audio::queues).unzip();
     let options = SessionOptions {
-        address: address.into(),
+        address: address.clone(),
         codecs: VideoCodecs {
             h265: true,
             h264: true,

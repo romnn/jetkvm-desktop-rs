@@ -25,7 +25,8 @@ async fn main() -> eyre::Result<()> {
     let mut arguments = std::env::args().skip(1);
     let address = arguments
         .next()
-        .ok_or_eyre("usage: probe <address> [seconds] [output]")?;
+        .ok_or_eyre("usage: probe <address> [seconds] [output]")?
+        .parse()?;
     let seconds: u64 = arguments.next().map_or(Ok(5), |value| value.parse())?;
     let output = arguments.next();
 

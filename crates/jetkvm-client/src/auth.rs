@@ -15,7 +15,7 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::http::{self, HeaderValue};
 
-use crate::session::{format_authority, host_with_default_port};
+use crate::address::DeviceAddress;
 
 /// How long a login may take, from connecting to the device's answer.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -87,22 +87,21 @@ pub enum LoginError {
 /// Returns [`LoginError::WrongPassword`] for a wrong password, [`LoginError::LockedOut`]
 /// while the device refuses logins after failed attempts, and [`LoginError::NoPassword`]
 /// when the device has no password to log in with.
-pub async fn login(address: &str, password: &str) -> Result<Login, LoginError> {
+pub async fn login(address: &DeviceAddress, password: &str) -> Result<Login, LoginError> {
     tokio::time::timeout(LOGIN_TIMEOUT, exchange(address, password))
         .await
         .map_err(|_| LoginError::Timeout)?
 }
 
-async fn exchange(address: &str, password: &str) -> Result<Login, LoginError> {
-    let authority = format_authority(address);
-    let stream = TcpStream::connect(host_with_default_port(&authority))
+async fn exchange(address: &DeviceAddress, password: &str) -> Result<Login, LoginError> {
+    let stream = TcpStream::connect(address.host_and_port())
         .await
         .map_err(LoginError::Connect)?;
     let (mut sender, connection) =
         hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
     let body = serde_json::json!({ "password": password }).to_string();
     let request = Request::post("/auth/login-local")
-        .header(HOST, &authority)
+        .header(HOST, address.to_string())
         .header(CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from(body)))
         .map_err(LoginError::Address)?;
@@ -166,9 +165,9 @@ mod tests {
 
     /// Starts a device stand-in that answers one request with the response made of `lines`
     /// and returns its address and the request it received.
-    async fn device(lines: &[&str]) -> std::io::Result<(String, JoinHandle<String>)> {
+    async fn device(lines: &[&str]) -> googletest::Result<(DeviceAddress, JoinHandle<String>)> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let address = listener.local_addr()?.to_string();
+        let address = listener.local_addr()?.to_string().parse()?;
         let response = format!("{}\r\n\r\n", lines.join("\r\n"));
         let received = tokio::spawn(async move {
             let Ok((mut stream, _)) = listener.accept().await else {

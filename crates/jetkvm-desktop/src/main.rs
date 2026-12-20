@@ -18,7 +18,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser as _;
-use color_eyre::eyre;
+use color_eyre::eyre::{self, WrapErr as _};
+use jetkvm_client::address::DeviceAddress;
 use jetkvm_client::session::{Cipher, Session, SessionEvent};
 use jetkvm_client::system_state::{Broker, Feed, Login};
 use jetkvm_video::{Acceleration, Scaling};
@@ -40,7 +41,8 @@ use crate::terminal::TerminalEvent;
 struct Options {
     #[command(subcommand)]
     command: Option<Command>,
-    /// The device's address, such as `192.168.1.50` or `jetkvm.local`.
+    /// The device's address, such as `192.168.1.50`, `jetkvm.local:8080` or the URL of its web
+    /// page, `http://jetkvm.local/`.
     #[arg(env = "JETKVM_ADDRESS")]
     address: Option<String>,
     /// Shows a heads-up display of the stream's frame rates, latency and network
@@ -149,8 +151,11 @@ fn main() -> eyre::Result<()> {
         .build()?;
     let result = match (command, address) {
         (Some(Command::Machine(options)), _) => machine::command::run(&options, &runtime),
+        // Parsed only here, so a `JETKVM_ADDRESS` set for the window cannot fail a subcommand.
         (None, Some(address)) => show(
-            address,
+            address
+                .parse::<DeviceAddress>()
+                .wrap_err_with(|| format!("{address:?} is no device address"))?,
             hud,
             Playback {
                 acceleration,
@@ -229,7 +234,7 @@ pub struct Playback {
 /// set, playing media as `playback` says and scaling with `scaling` until the user picks
 /// another.
 fn show(
-    address: String,
+    address: DeviceAddress,
     hud: Option<HudConfig>,
     playback: Playback,
     scaling: Scaling,
