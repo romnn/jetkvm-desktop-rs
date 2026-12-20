@@ -1,11 +1,19 @@
-# 16. One keyframe request waits for its answer
+# 16. A lost packet is resent, or costs one keyframe
 
 **Status:** proposed · **Date:** 2026-12-20
 
 Supersedes the sentence of [ADR 10](0010-recovery-and-input-have-one-owner-each.md) that has the
-session send keyframe requests at most every 300 ms.
+session send keyframe requests at most every 300 ms, and adds a change to the str0m fork of
+[ADR 14](0014-str0m-and-dimpl-come-from-forks.md).
 
 ## Context
+
+str0m asks for a missing packet again (NACK) until 100 newer ones arrived, then forgets it and
+refuses its retransmission.
+A 4K keyframe has several hundred packets, so on a network that delays packets, as Wi-Fi does, a
+packet lost before or inside one was given up before its retransmission came back, although the
+device keeps the last 1024 packets for that (pion's NACK responder).
+The decoder then needed a new keyframe.
 
 The decoder asks its session for a keyframe after every pass while it waits for one, and the
 session sent a request at most every 300 ms, holding an ask that came sooner until the interval
@@ -23,6 +31,9 @@ frozen while the browser, which never asks again while a keyframe is on its way,
 
 ## Decision
 
+- The str0m fork keeps asking for a missing packet until 1024 newer ones arrived, the packets the
+  device keeps for retransmission; str0m's limit of five requests and three round trips after the
+  last one still bounds how long a frame waits for it.
 - The session sends a keyframe request at once when the decoder asks, and drops every ask for the
   next 2 s, the time the firmware's holdoff and a 4K keyframe's transfer take together on a slow
   link.
@@ -31,12 +42,14 @@ frozen while the browser, which never asks again while a keyframe is on its way,
 
 ## Consequences
 
-- One loss costs one keyframe, and the picture resumes as soon as that keyframe arrives.
+- A packet that is retransmitted in time costs a short wait instead of a keyframe.
+- A loss that is not costs one keyframe, and the picture resumes as soon as that keyframe arrives.
 - A lost request or keyframe costs up to 2 s before the next request goes out.
 
 ## References
 
-- `crates/jetkvm-client/src/session/keyframe.rs`, `crates/jetkvm-desktop/src/pipeline.rs`.
+- `crates/jetkvm-client/src/session/keyframe.rs`, `crates/jetkvm-desktop/src/pipeline.rs`, and
+  `src/streams/register_nack.rs` of the str0m fork.
 - Firmware: <https://github.com/jetkvm/kvm/blob/release/0.5.12/video_keyframe.go>,
   <https://github.com/jetkvm/kvm/blob/release/0.5.12/internal/osservices/video.go>.
 - libwebrtc's receiver, which does not ask again while a keyframe is on its way:

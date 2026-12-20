@@ -1984,7 +1984,7 @@ dependencies = [
 [[package]]
 name = "is"
 version = "0.12.1"
-source = "git+https://github.com/romnn/str0m?rev=aab4db025b0a2fe3dc48d63332f5637bcced7539#aab4db025b0a2fe3dc48d63332f5637bcced7539"
+source = "git+https://github.com/romnn/str0m?rev=f8c6cdb9d25c4d64f8defd4f004a64e5ec376e52#f8c6cdb9d25c4d64f8defd4f004a64e5ec376e52"
 dependencies = [
  "crc",
  "serde",
@@ -4046,7 +4046,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 [[package]]
 name = "str0m"
 version = "0.26.0"
-source = "git+https://github.com/romnn/str0m?rev=aab4db025b0a2fe3dc48d63332f5637bcced7539#aab4db025b0a2fe3dc48d63332f5637bcced7539"
+source = "git+https://github.com/romnn/str0m?rev=f8c6cdb9d25c4d64f8defd4f004a64e5ec376e52#f8c6cdb9d25c4d64f8defd4f004a64e5ec376e52"
 dependencies = [
  "arrayvec",
  "base64ct",
@@ -4066,7 +4066,7 @@ dependencies = [
 [[package]]
 name = "str0m-aws-lc-rs"
 version = "0.7.0"
-source = "git+https://github.com/romnn/str0m?rev=aab4db025b0a2fe3dc48d63332f5637bcced7539#aab4db025b0a2fe3dc48d63332f5637bcced7539"
+source = "git+https://github.com/romnn/str0m?rev=f8c6cdb9d25c4d64f8defd4f004a64e5ec376e52#f8c6cdb9d25c4d64f8defd4f004a64e5ec376e52"
 dependencies = [
  "aws-lc-rs",
  "dimpl",
@@ -4077,7 +4077,7 @@ dependencies = [
 [[package]]
 name = "str0m-proto"
 version = "0.8.0"
-source = "git+https://github.com/romnn/str0m?rev=aab4db025b0a2fe3dc48d63332f5637bcced7539#aab4db025b0a2fe3dc48d63332f5637bcced7539"
+source = "git+https://github.com/romnn/str0m?rev=f8c6cdb9d25c4d64f8defd4f004a64e5ec376e52#f8c6cdb9d25c4d64f8defd4f004a64e5ec376e52"
 dependencies = [
  "base64ct",
  "dimpl",

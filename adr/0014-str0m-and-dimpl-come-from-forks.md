@@ -1,6 +1,6 @@
 # 14. str0m and dimpl come from forks, for the cheapest cipher and linear depacketizing
 
-**Status:** proposed · **Date:** 2026-12-19
+**Status:** proposed, extended by [ADR 16](0016-a-loss-is-resent-or-costs-one-keyframe.md) · **Date:** 2026-12-19
 
 ## Context
 

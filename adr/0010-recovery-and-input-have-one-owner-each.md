@@ -1,6 +1,6 @@
 # 10. Video recovery belongs to the decoder, delivered input to the session
 
-**Status:** proposed, partly superseded by [ADR 16](0016-one-keyframe-request-waits-for-its-answer.md), extended by [ADR 17](0017-pointer-moves-go-out-at-most-60-a-second.md) · **Date:** 2026-12-18
+**Status:** proposed, partly superseded by [ADR 16](0016-a-loss-is-resent-or-costs-one-keyframe.md), extended by [ADR 17](0017-pointer-moves-go-out-at-most-60-a-second.md) · **Date:** 2026-12-18
 
 Supersedes the video recovery and pointer-collapsing parts of
 [ADR 4](0004-str0m-carries-webrtc.md), the full-queue part of
