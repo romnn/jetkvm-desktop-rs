@@ -3,7 +3,7 @@
 
 [[tool.cargo.forbid]]
 root = "jetkvm-client"
-crates = ["winit", "wgpu", "egui", "egui-*", "ffmpeg-*", "objc2*", "arboard", "vt100"]
+crates = ["winit", "wgpu", "egui", "egui-*", "jetkvm-desktop-ffmpeg-sys", "objc2*", "arboard", "vt100"]
 reason = "the client speaks the device's protocol and knows no window, renderer, decoder or UI"
 
 [[tool.cargo.forbid]]
@@ -22,7 +22,7 @@ only = ["jetkvm-desktop"]
 reason = "only the app crate knows the UI library"
 
 [[tool.cargo.restrict]]
-crate = "ffmpeg-*"
+crate = "jetkvm-desktop-ffmpeg-sys"
 only = ["jetkvm-video"]
 reason = "FFmpeg's unsafe interface stays inside the video crate's decoder module"
 

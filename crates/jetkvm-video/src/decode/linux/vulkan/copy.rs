@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ash::vk::{self, Handle as _};
-use ffmpeg_sys_next as ffi;
+use jetkvm_desktop_ffmpeg_sys as ffi;
 
 use super::planes::{PlanePool, PlaneSet};
 use super::{SharedVulkan, frames_context, vulkan_error};
@@ -261,7 +261,7 @@ impl SourceImage {
         let [value, ..] = frame.sem_value;
         Self {
             image: vk::Image::from_raw(image),
-            layout: vk::ImageLayout::from_raw(layout),
+            layout: vk::ImageLayout::from_raw(layout.cast_signed()),
             semaphore: vk::Semaphore::from_raw(semaphore),
             value,
         }
@@ -270,11 +270,11 @@ impl SourceImage {
     /// Records in `frame` the state the copy leaves the image in.
     fn publish(&self, frame: &mut ffi::AVVkFrame) {
         let [layout, ..] = &mut frame.layout;
-        *layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL.as_raw();
-        // FFmpeg 7 and 8 store `VkAccessFlags` here and FFmpeg 9 `VkAccessFlags2`, in which
-        // the transfer-read bit has the same value.
+        *layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+            .as_raw()
+            .cast_unsigned();
         let [access, ..] = &mut frame.access;
-        *access = TryFrom::try_from(vk::AccessFlags::TRANSFER_READ.as_raw()).unwrap_or(0);
+        *access = vk::AccessFlags2::TRANSFER_READ.as_raw();
         let [value, ..] = &mut frame.sem_value;
         *value = self.value + 1;
     }

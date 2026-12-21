@@ -1,0 +1,200 @@
+#!/bin/sh
+# Builds the static FFmpeg that every Linux build links into a new prefix; the crate's `build.rs`
+# runs it once for each version of this recipe, target and C compiler.
+#
+# It holds only `libavcodec` and `libavutil` with the H.264 and H.265 decoders, their x86 and ARM
+# SIMD, NVDEC, Vulkan video and VAAPI.
+# None of the three adds a library the binary needs to start: FFmpeg loads the CUDA driver and the
+# Vulkan loader when it runs, and its calls into libva go through stubs that find libva's
+# functions only once `jetkvm-video` has loaded the system's libva.
+# The prefix also holds the Vulkan headers that the bindings need, and the FFmpeg source it was
+# built from, for the release to attach.
+#
+# It needs make, curl, pkg-config and python3, which runs the stub generator, and the commands
+# that CC, AR and RANLIB give for the target, and HOST_CC for the machine it runs on, each a
+# program with its arguments.
+#
+# Usage: build-ffmpeg.sh <x86_64 | aarch64> <new prefix>
+set -eu
+
+arch=$1
+prefix=$2
+
+ffmpeg_version=9.1
+ffmpeg_sha256=1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
+nvcodec_version=n13.1.15.0
+nvcodec_sha256=2255bc74d038b95aa4be30f5f66322c2176acbdb90ada1851db6993536fbeaf7
+# 1.4.370 dropped a macro that FFmpeg 9.1 uses.
+vulkan_headers_version=1.4.369
+vulkan_headers_sha256=a63c6efc6f611e46aa83d65947398d548a718d3a32075e7b2238a930b3a42ced
+nasm_version=2.16.03
+nasm_sha256=1412a1c760bbd05db026b6c0d1657affd6631cd0a63cddb6f73cc6d4aa616148
+# The first libva.so.2, whose headers declare VA-API 1.0.0.
+libva_version=2.0.0
+libva_api_version=1.0.0
+libva_sha256=dce5e21ffe6083a230814493e806f9e622d11570d633d48ca2f6bd103f6afe3e
+implib_commit=a3e167cf978a5b8a38ec0f710d8c4331e8dcdd9a
+implib_sha256=c4fdcae8a6a7db45eb636e5b862be3da914e666d66a803944aedbeeefe0c70aa
+
+case "$arch" in
+x86_64 | aarch64) ;;
+*)
+    echo "build-ffmpeg.sh: builds for x86_64 or aarch64, not $arch" >&2
+    exit 1
+    ;;
+esac
+
+# Each run builds in a work directory of its own, removed when the run ends, and the prefix
+# appears only once complete, so builds of the same prefix that run at once never see each other's
+# halves.
+mkdir -p "$(dirname "$prefix")"
+prefix=$(cd "$(dirname "$prefix")" && pwd)/$(basename "$prefix")
+work=$(mktemp -d "$prefix.build.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+deps="$work/deps"
+mkdir -p "$deps/include/va" "$deps/lib/pkgconfig"
+
+fetch() {
+    curl -sSfL --retry 5 -o "$work/$2" "$1"
+    echo "$3  $work/$2" | sha256sum -c --quiet
+    tar -xf "$work/$2" -C "$work"
+}
+fetch "https://ffmpeg.org/releases/ffmpeg-$ffmpeg_version.tar.xz" \
+    "ffmpeg-$ffmpeg_version.tar.xz" "$ffmpeg_sha256"
+fetch "https://github.com/FFmpeg/nv-codec-headers/archive/refs/tags/$nvcodec_version.tar.gz" \
+    nvcodec.tar.gz "$nvcodec_sha256"
+fetch "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v$vulkan_headers_version.tar.gz" \
+    vulkan-headers.tar.gz "$vulkan_headers_sha256"
+fetch "https://github.com/intel/libva/archive/refs/tags/$libva_version.tar.gz" \
+    libva.tar.gz "$libva_sha256"
+fetch "https://github.com/yugr/Implib.so/archive/$implib_commit.tar.gz" \
+    implib.tar.gz "$implib_sha256"
+
+make -C "$work/nv-codec-headers-$nvcodec_version" PREFIX="$deps" install
+cp -R "$work/Vulkan-Headers-$vulkan_headers_version/include/." "$deps/include/"
+
+# NASM assembles the x86 SIMD; it runs on the build machine, so it is built for that.
+x86asm=
+if [ "$arch" = x86_64 ]; then
+    fetch "https://www.nasm.us/pub/nasm/releasebuilds/$nasm_version/nasm-$nasm_version.tar.xz" \
+        nasm.tar.xz "$nasm_sha256"
+    # NASM's own build stamps the date, which clang's warnings forbid.
+    (cd "$work/nasm-$nasm_version" &&
+        CC="$HOST_CC" CFLAGS="-O2 -Wno-date-time" ./configure >/dev/null && make nasm >/dev/null)
+    x86asm="--x86asmexe=$work/nasm-$nasm_version/nasm"
+fi
+
+# libva has to be the system's, the one its drivers were built for, so FFmpeg is built against
+# libva's headers and links stubs in place of the library.
+# Implib.so generates the stubs: with --no-dlopen, each looks its function up with dlsym in the
+# libraries already loaded, the first time it is called, and aborts if it is missing.
+# FFmpeg calls them only on a device `jetkvm-video` opened after loading libva and libva-drm.
+# The headers are the oldest libva.so.2's, so FFmpeg can call only functions that every libva.so.2
+# has: a call to a newer one is either gated on the headers' version or fails to compile.
+libva="$work/libva-$libva_version"
+cp "$libva"/va/*.h "$libva/va/drm/va_drm.h" "$deps/include/va/"
+major=${libva_api_version%%.*}
+minor=${libva_api_version#*.}
+minor=${minor%.*}
+micro=${libva_api_version##*.}
+sed -e "s/@VA_API_MAJOR_VERSION@/$major/" -e "s/@VA_API_MINOR_VERSION@/$minor/" \
+    -e "s/@VA_API_MICRO_VERSION@/$micro/" -e "s/@VA_API_VERSION@/$libva_api_version/" \
+    "$libva/va/va_version.h.in" >"$deps/include/va/va_version.h"
+# Every libva and libva-drm function FFmpeg's H.264 and H.265 decoding references; a missing one
+# fails the final link.
+cat >"$work/va.def" <<'EOF'
+LIBRARY libva.so.2
+EXPORTS
+    vaBeginPicture
+    vaCreateBuffer
+    vaCreateConfig
+    vaCreateContext
+    vaCreateImage
+    vaCreateSurfaces
+    vaDeriveImage
+    vaDestroyBuffer
+    vaDestroyConfig
+    vaDestroyContext
+    vaDestroyImage
+    vaDestroySurfaces
+    vaEndPicture
+    vaErrorStr
+    vaGetDisplayDRM
+    vaGetImage
+    vaInitialize
+    vaMapBuffer
+    vaMaxNumImageFormats
+    vaMaxNumProfiles
+    vaPutImage
+    vaQueryConfigProfiles
+    vaQueryImageFormats
+    vaQuerySurfaceAttributes
+    vaQueryVendorString
+    vaRenderPicture
+    vaSetDriverName
+    vaSetErrorCallback
+    vaSetInfoCallback
+    vaSyncSurface
+    vaTerminate
+    vaUnmapBuffer
+EOF
+python3 "$work/Implib.so-$implib_commit/implib-gen.py" --quiet --no-dlopen \
+    --target "$arch-linux-gnu" --outdir "$work/stubs" "$work/va.def"
+$CC -O2 -fPIC -c "$work/stubs/va.tramp.S" -o "$work/stubs/va-tramp.o"
+$CC -O2 -fPIC -c "$work/stubs/va.init.c" -o "$work/stubs/va-init.o"
+$AR rcs "$deps/lib/libva.a" "$work/stubs/va-tramp.o" "$work/stubs/va-init.o"
+# configure finds libva and libva-drm through pkg-config and links a test against each.
+cat >"$deps/lib/pkgconfig/libva.pc" <<EOF
+Name: libva
+Description: stubs for libva's functions
+Version: $libva_api_version
+Cflags: -I$deps/include
+Libs: -L$deps/lib -lva -ldl
+EOF
+cat >"$deps/lib/pkgconfig/libva-drm.pc" <<EOF
+Name: libva-drm
+Description: stubs for libva-drm's functions
+Version: $libva_api_version
+Requires: libva
+EOF
+
+# The target's compiler is the one Cargo uses for its C code, which for a release is
+# cargo-zigbuild's zig, so FFmpeg is built for the same glibc as the binary.
+cd "$work/ffmpeg-$ffmpeg_version"
+PKG_CONFIG_PATH="$deps/lib/pkgconfig" ./configure \
+    --prefix="$work/prefix" \
+    --enable-cross-compile --arch="$arch" --target-os=linux \
+    --cc="$CC" --ar="$AR" --ranlib="$RANLIB" --host-cc="$HOST_CC" ${x86asm:+"$x86asm"} \
+    --extra-cflags="-I$deps/include" \
+    --enable-static --disable-shared --enable-pic \
+    --disable-autodetect --disable-everything --disable-programs --disable-doc \
+    --disable-avdevice --disable-avformat --disable-avfilter --disable-swscale \
+    --disable-swresample --disable-network \
+    --enable-decoder=h264,hevc \
+    --enable-ffnvcodec --enable-nvdec --enable-vulkan --enable-vaapi --enable-pthreads \
+    --enable-hwaccel=h264_nvdec,hevc_nvdec,h264_vulkan,hevc_vulkan,h264_vaapi,hevc_vaapi
+# configure drops a hardware decoder whose dependencies it does not find, and only warns.
+for define in CONFIG_H264_NVDEC_HWACCEL CONFIG_HEVC_NVDEC_HWACCEL \
+    CONFIG_H264_VULKAN_HWACCEL CONFIG_HEVC_VULKAN_HWACCEL \
+    CONFIG_H264_VAAPI_HWACCEL CONFIG_HEVC_VAAPI_HWACCEL HAVE_VAAPI_DRM; do
+    if ! grep -q "^#define $define 1$" config.h config_components.h; then
+        echo "build-ffmpeg.sh: configure left out $define" >&2
+        exit 1
+    fi
+done
+# zig's glibc 2.30 still exports sysctl, which glibc 2.32 removed with its header, so configure
+# finds the function but the build cannot include the header.
+sed -i 's/^#define HAVE_SYSCTL 1$/#define HAVE_SYSCTL 0/' config.h
+make
+make install
+
+# `build.rs` links the stubs after libavcodec and libavutil, and generates the bindings with the
+# Vulkan headers beside FFmpeg's.
+cp "$deps/lib/libva.a" "$work/prefix/lib/libva_stubs.a"
+cp -R "$deps/include/vulkan" "$deps/include/vk_video" "$work/prefix/include/"
+# FFmpeg's pkg-config files name the work directory and libva; `build.rs` reads the prefix itself.
+rm -r "$work/prefix/lib/pkgconfig"
+
+mv "$work/ffmpeg-$ffmpeg_version.tar.xz" "$work/prefix/"
+# A run that finished first has published the same prefix already.
+mv -T "$work/prefix" "$prefix" || [ -d "$prefix" ]

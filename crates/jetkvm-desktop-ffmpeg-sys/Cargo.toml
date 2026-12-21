@@ -1,0 +1,19 @@
+[package]
+name = "jetkvm-desktop-ffmpeg-sys"
+description = "Builds the pinned static FFmpeg that Linux builds link, and binds its decoder"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+publish = false
+links = "ffmpeg"
+
+[lints]
+workspace = true
+
+[build-dependencies]
+bindgen = { version = "0.73.2", default-features = false, features = ["runtime"] }
+cc = "1.14.0"
+color-eyre = { version = "0.6.5", default-features = false }

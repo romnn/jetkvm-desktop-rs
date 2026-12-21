@@ -1,7 +1,7 @@
 //! The visible part of a decoded 4:2:0 picture, which every backend reads from FFmpeg's frame
 //! the same way.
 
-use ffmpeg_sys_next as ffi;
+use jetkvm_desktop_ffmpeg_sys as ffi;
 
 use super::DecodeError;
 use crate::frame::FrameSize;

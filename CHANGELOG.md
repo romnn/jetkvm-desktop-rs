@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Building from source on Linux needs no FFmpeg from the distribution.** The build compiles the
+  release's static FFmpeg itself, the first time, so every Linux build decodes with the release's
+  backends, VAAPI included, which loads the system's libva only when it opens.
 - **Fast pointer motion replays far less.** The client sends a pointer move at most every 1/60 s,
   the newest position each time, instead of one per mouse event, which the device queued and
   played back late; a key, wheel or button report right after a move sends it at once.

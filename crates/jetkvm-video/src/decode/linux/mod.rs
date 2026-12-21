@@ -48,7 +48,7 @@ use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use ffmpeg_sys_next as ffi;
+use jetkvm_desktop_ffmpeg_sys as ffi;
 
 use self::ffmpeg::{BufferRef, CodecContext, Frame, Packet, check, ffmpeg_error};
 use crate::decode::Acceleration;
@@ -76,6 +76,14 @@ pub enum DecodeError {
         /// The FFmpeg call.
         step: &'static str,
         /// FFmpeg's description of the error.
+        message: String,
+    },
+    /// A system library the backend loads when it opens is missing or does not load.
+    #[error("{library} did not load: {message}")]
+    Library {
+        /// The library's file name.
+        library: String,
+        /// The dynamic loader's description of the error.
         message: String,
     },
     /// A GPU call failed while handing a picture to the renderer.
@@ -569,7 +577,7 @@ fn hardware_format(
     decoder: *const ffi::AVCodec,
     device_type: ffi::AVHWDeviceType,
 ) -> Option<ffi::AVPixelFormat> {
-    let method = ffi::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX as c_int;
+    let method = ffi::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX.cast_signed();
     (0..)
         .map_while(|index| {
             // SAFETY: `decoder` is valid; the call returns null past the last configuration.

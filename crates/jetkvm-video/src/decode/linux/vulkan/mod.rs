@@ -28,7 +28,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 use ash::vk;
-use ffmpeg_sys_next as ffi;
+use jetkvm_desktop_ffmpeg_sys as ffi;
 use parking_lot::Mutex;
 
 use self::copy::Copier;

@@ -1,6 +1,6 @@
 # 6. Releases link everything they can statically, and load only what the host must provide
 
-**Status:** proposed · **Date:** 2026-12-18
+**Status:** proposed, partly superseded by [ADR 19](0019-every-linux-build-links-one-static-ffmpeg.md) · **Date:** 2026-12-18
 
 ## Context
 

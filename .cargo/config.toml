@@ -3,6 +3,9 @@ CARGO_WORKSPACE_DIR = { value = "", relative = true }
 # str0m's crypto, aws-lc, assembles with NASM on x86-64 Windows, which neither GitHub's runners
 # nor most developers have; this uses the objects the crate ships, assembled by its authors.
 AWS_LC_SYS_PREBUILT_NASM = "1"
+# Where jetkvm-desktop-ffmpeg-sys keeps the static FFmpeg it builds, once for each version of its
+# recipe, target and C compiler, so `cargo clean` removes it and every build profile shares it.
+JETKVM_DESKTOP_FFMPEG_CACHE = { value = "target/ffmpeg", relative = true }
 
 [alias]
 c = "check --workspace --all-targets"

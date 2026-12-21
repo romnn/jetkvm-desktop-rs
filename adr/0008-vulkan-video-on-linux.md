@@ -1,6 +1,6 @@
 # 8. Linux decode backends, led by Vulkan video on `wgpu`'s device
 
-**Status:** proposed · **Date:** 2026-12-18
+**Status:** proposed, partly superseded by [ADR 19](0019-every-linux-build-links-one-static-ffmpeg.md) · **Date:** 2026-12-18
 
 ## Context
 
