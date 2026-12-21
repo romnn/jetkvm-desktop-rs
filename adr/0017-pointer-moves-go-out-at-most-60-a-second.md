@@ -40,6 +40,6 @@ left five seconds and more of replay.
 
 ## References
 
-- `crates/jetkvm-client/src/session/input.rs`.
+- `crates/jetkvm-desktop-client/src/session/input.rs`.
 - Firmware: <https://github.com/jetkvm/kvm/blob/release/0.5.12/webrtc.go>,
   <https://github.com/jetkvm/kvm/blob/release/0.5.12/internal/usbgadget/hid_mouse_absolute.go>.

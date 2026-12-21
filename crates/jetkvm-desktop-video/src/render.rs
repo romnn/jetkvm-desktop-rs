@@ -685,7 +685,7 @@ fn conversion_for(color_space: ColorSpace) -> Conversion {
 mod tests {
     use super::*;
     use googletest::prelude::*;
-    use offscreen::{Gpu, Target};
+    use jetkvm_desktop_offscreen::{Gpu, Target};
 
     fn apply(conversion: &Conversion, sample: [f32; 3]) -> [f32; 3] {
         let [luma, blue, red] = sample;

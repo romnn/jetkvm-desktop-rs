@@ -7,7 +7,7 @@
 //! settings object it read, edited.
 
 use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
-use jetkvm_client::session::{Cipher, Session, SessionEvent, SessionOptions, VideoCodecs};
+use jetkvm_desktop_client::session::{Cipher, Session, SessionEvent, SessionOptions, VideoCodecs};
 use serde_json::Value;
 
 #[tokio::main]

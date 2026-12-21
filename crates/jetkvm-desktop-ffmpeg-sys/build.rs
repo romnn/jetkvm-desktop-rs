@@ -120,8 +120,8 @@ fn generate_bindings(manifest: &Path, prefix: &Path, out: &Path) -> eyre::Result
         // have the pointers' layout.
         .clang_arg("-DVK_USE_64_BIT_PTR_DEFINES=0")
         .allowlist_item("av_.*|avcodec_.*|AV.*|FF_.*")
-        // Only the enums `jetkvm-video` matches on become Rust enums, which is sound because the
-        // pinned FFmpeg writes only the values its headers declare.
+        // Only the enums `jetkvm-desktop-video` matches on become Rust enums, which is sound
+        // because the pinned FFmpeg writes only the values its headers declare.
         // Every other enum stays an integer, as flag sets such as Vulkan's must.
         .rustified_enum(
             "AVChromaLocation|AVCodecID|AVColorRange|AVColorSpace|AVHWDeviceType|AVPixelFormat",

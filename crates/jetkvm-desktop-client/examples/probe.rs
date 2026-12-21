@@ -8,8 +8,8 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre::{self, OptionExt as _};
-use jetkvm_client::audio::EncodedAudio;
-use jetkvm_client::session::{Cipher, Session, SessionEvent, SessionOptions, VideoCodecs};
+use jetkvm_desktop_client::audio::EncodedAudio;
+use jetkvm_desktop_client::session::{Cipher, Session, SessionEvent, SessionOptions, VideoCodecs};
 use serde_json::json;
 
 #[tokio::main]
@@ -18,7 +18,7 @@ async fn main() -> eyre::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,jetkvm_client=debug".into()),
+                .unwrap_or_else(|_| "info,jetkvm_desktop_client=debug".into()),
         )
         .init();
 

@@ -1,5 +1,5 @@
 [package]
-name = "offscreen"
+name = "jetkvm-desktop-offscreen"
 description = "Draws with wgpu into an offscreen target and reads it back, for tests and benchmarks"
 version.workspace = true
 edition.workspace = true

@@ -6,7 +6,7 @@
 # SIMD, NVDEC, Vulkan video and VAAPI.
 # None of the three adds a library the binary needs to start: FFmpeg loads the CUDA driver and the
 # Vulkan loader when it runs, and its calls into libva go through stubs that find libva's
-# functions only once `jetkvm-video` has loaded the system's libva.
+# functions only once `jetkvm-desktop-video` has loaded the system's libva.
 # The prefix also holds the Vulkan headers that the bindings need, and the FFmpeg source it was
 # built from, for the release to attach.
 #
@@ -88,7 +88,8 @@ fi
 # libva's headers and links stubs in place of the library.
 # Implib.so generates the stubs: with --no-dlopen, each looks its function up with dlsym in the
 # libraries already loaded, the first time it is called, and aborts if it is missing.
-# FFmpeg calls them only on a device `jetkvm-video` opened after loading libva and libva-drm.
+# FFmpeg calls them only on a device `jetkvm-desktop-video` opened after loading libva and
+# libva-drm.
 # The headers are the oldest libva.so.2's, so FFmpeg can call only functions that every libva.so.2
 # has: a call to a newer one is either gated on the headers' version or fails to compile.
 libva="$work/libva-$libva_version"

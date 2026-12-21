@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use jetkvm_client::audio::EncodedAudio;
+use jetkvm_desktop_client::audio::EncodedAudio;
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use super::codec::Decoder;
@@ -539,7 +539,7 @@ fn duration(frames: u64, rate: u32) -> Duration {
 mod tests {
     use super::*;
     use googletest::prelude::*;
-    use jetkvm_client::audio::AudioCodec;
+    use jetkvm_desktop_client::audio::AudioCodec;
 
     /// The output's rate in the simulations.
     const OUTPUT_RATE: u32 = 48_000;

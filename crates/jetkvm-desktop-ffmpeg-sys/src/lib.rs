@@ -1,5 +1,5 @@
 //! FFmpeg's `libavcodec` and `libavutil`, built statically from the pinned recipe in
-//! `build-ffmpeg.sh` and bound by bindgen, for the Linux decoder of `jetkvm-video`.
+//! `build-ffmpeg.sh` and bound by bindgen, for the Linux decoder of `jetkvm-desktop-video`.
 //!
 //! The crate is empty on other platforms, which decode without FFmpeg.
 

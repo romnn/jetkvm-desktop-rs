@@ -9,8 +9,8 @@
 use std::time::Duration;
 
 use color_eyre::eyre::{self, OptionExt as _};
-use jetkvm_client::guest::{self, Terminal, TerminalOutput};
-use jetkvm_client::session::{Cipher, Session, SessionEvent, SessionOptions, VideoCodecs};
+use jetkvm_desktop_client::guest::{self, Terminal, TerminalOutput};
+use jetkvm_desktop_client::session::{Cipher, Session, SessionEvent, SessionOptions, VideoCodecs};
 
 #[tokio::main]
 async fn main() -> eyre::Result<()> {

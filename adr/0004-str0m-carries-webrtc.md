@@ -17,7 +17,7 @@ The device treats every offer as a new session and retires the previous one (fir
 
 ### Transport
 
-- `jetkvm-client` uses str0m and drives it from one tokio task per session that owns the WebSocket, the UDP socket, the `Rtc`, the data channels and the pending RPC requests.
+- `jetkvm-desktop-client` uses str0m and drives it from one tokio task per session that owns the WebSocket, the UDP socket, the `Rtc`, the data channels and the pending RPC requests.
   Decoding and rendering never run on it, so a slow decoder cannot stall input.
 - The offer has one recvonly video m-line with H.265 and H.264, the data channels, and no audio.
   The firmware picks H.265 whenever the offer mentions it, so the client offers H.265 only when its decoder can take it.
@@ -51,5 +51,5 @@ The session owns the single recovery path: when a frame arrives incomplete, the 
 
 ## References
 
-- `crates/jetkvm-client/src/session.rs`.
+- `crates/jetkvm-desktop-client/src/session.rs`.
 - str0m: <https://github.com/algesten/str0m>

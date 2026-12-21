@@ -6,7 +6,7 @@
 //! reads its own counters and formats the HUD's text, so the HUD never asks for a redraw
 //! and costs nothing per frame but painting.
 //! The device's own state comes over MQTT, from the session's follower of
-//! [`jetkvm_client::system_state`], and is read at the same samples.
+//! [`jetkvm_desktop_client::system_state`], and is read at the same samples.
 //! It is painted below every panel and takes part in no hit testing, so input goes to the
 //! target as without it.
 
@@ -14,10 +14,10 @@ use std::time::{Duration, Instant};
 
 use egui::text::LayoutJob;
 use egui::{Color32, FontId, Id, LayerId, Order, Pos2, Rect, Vec2};
-use jetkvm_client::session::{Statistics, VideoCodec, VideoStatistics};
-use jetkvm_client::state::VideoState;
-use jetkvm_client::system_state::{self, Feed, SystemState};
-use jetkvm_video::Scaling;
+use jetkvm_desktop_client::session::{Statistics, VideoCodec, VideoStatistics};
+use jetkvm_desktop_client::state::VideoState;
+use jetkvm_desktop_client::system_state::{self, Feed, SystemState};
+use jetkvm_desktop_video::Scaling;
 use tokio::sync::watch;
 
 use crate::pipeline::PictureReport;
@@ -376,8 +376,8 @@ fn milliseconds(duration: Duration) -> f64 {
 }
 
 /// The rectangle of the video in points, from where the renderer draws it in pixels.
-pub fn video_rect(viewport: jetkvm_video::Viewport, pixels_per_point: f32) -> Rect {
-    let jetkvm_video::Viewport {
+pub fn video_rect(viewport: jetkvm_desktop_video::Viewport, pixels_per_point: f32) -> Rect {
+    let jetkvm_desktop_video::Viewport {
         x,
         y,
         width,

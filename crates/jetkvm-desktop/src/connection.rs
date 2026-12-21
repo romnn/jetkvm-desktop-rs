@@ -5,15 +5,15 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use jetkvm_client::address::DeviceAddress;
-use jetkvm_client::audio::{self, UsbIdentity};
-use jetkvm_client::auth::{self, Login, LoginError};
-use jetkvm_client::power::{Power, Reading};
-use jetkvm_client::session::{
+use jetkvm_desktop_client::address::DeviceAddress;
+use jetkvm_desktop_client::audio::{self, UsbIdentity};
+use jetkvm_desktop_client::auth::{self, Login, LoginError};
+use jetkvm_desktop_client::power::{Power, Reading};
+use jetkvm_desktop_client::session::{
     Cipher, CloseReason, ConnectError, Session, SessionEvent, SessionOptions, VideoCodecs,
 };
-use jetkvm_client::system_state::{self, Broker, Feed};
-use jetkvm_video::VideoContext;
+use jetkvm_desktop_client::system_state::{self, Broker, Feed};
+use jetkvm_desktop_video::VideoContext;
 use tokio::sync::{oneshot, watch};
 use winit::event_loop::EventLoopProxy;
 

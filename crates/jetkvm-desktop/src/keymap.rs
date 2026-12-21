@@ -3,7 +3,7 @@
 //! Physical keys name positions on the keyboard, not characters, so the target's own
 //! keyboard layout decides what each key types, as with a real USB keyboard.
 
-use jetkvm_client::hid::KeyUsage;
+use jetkvm_desktop_client::hid::KeyUsage;
 use winit::keyboard::KeyCode;
 
 /// Whether the host's Command key stands for the target's Control key, and Control for

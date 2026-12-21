@@ -2,8 +2,8 @@
 
 use std::num::NonZeroU16;
 
-use jetkvm_client::guest::{Terminal, TerminalOutput};
-use jetkvm_client::session::Session;
+use jetkvm_desktop_client::guest::{Terminal, TerminalOutput};
+use jetkvm_desktop_client::session::Session;
 use tokio::sync::mpsc;
 use winit::event_loop::EventLoopProxy;
 

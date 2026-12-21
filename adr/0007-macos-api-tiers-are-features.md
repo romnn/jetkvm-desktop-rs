@@ -10,7 +10,7 @@ Choosing between them at runtime would keep two code paths in every build, and t
 
 ## Decision
 
-The macOS code targets a minimum macOS release, chosen by one Cargo feature of `jetkvm-video` per tier, such as `macos-11` or `macos-14`:
+The macOS code targets a minimum macOS release, chosen by one Cargo feature of `jetkvm-desktop-video` per tier, such as `macos-11` or `macos-14`:
 
 - The tiers are mutually exclusive.
   A `compile_error!` refuses a build that enables more than one, and the cargo-fc metadata lists them as `mutually_exclusive_features`.

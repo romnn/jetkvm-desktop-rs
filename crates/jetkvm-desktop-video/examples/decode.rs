@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use jetkvm_video::{Acceleration, AccessUnit, Decoder, VideoContext};
+use jetkvm_desktop_video::{Acceleration, AccessUnit, Decoder, VideoContext};
 
 mod common;
 
@@ -84,7 +84,7 @@ fn hardware_context() -> Result<VideoContext, Box<dyn std::error::Error>> {
     let instance = wgpu::Instance::default();
     let adapter =
         runtime.block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))?;
-    let graphics = runtime.block_on(jetkvm_video::request_device(
+    let graphics = runtime.block_on(jetkvm_desktop_video::request_device(
         &adapter,
         Acceleration::Hardware,
     ))?;

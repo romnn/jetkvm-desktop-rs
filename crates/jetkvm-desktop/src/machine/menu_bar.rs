@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use jetkvm_client::power::Offer;
+use jetkvm_desktop_client::power::Offer;
 use muda::{MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use winit::event_loop::{EventLoopBuilder, EventLoopProxy};
 use winit::platform::macos::EventLoopBuilderExtMacOS as _;

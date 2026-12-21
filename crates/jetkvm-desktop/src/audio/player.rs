@@ -4,7 +4,7 @@
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use jetkvm_client::audio::{AudioCodec, EncodedAudio};
+use jetkvm_desktop_client::audio::{AudioCodec, EncodedAudio};
 use winit::event_loop::EventLoopProxy;
 
 use super::playout::Playout;

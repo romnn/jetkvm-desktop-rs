@@ -28,8 +28,8 @@ pedantic = true
 maximal_features = true
 
 [workspace.dependencies]
-jetkvm-client = { path = "crates/jetkvm-client" }
-jetkvm-video = { path = "crates/jetkvm-video" }
+jetkvm-desktop-client = { path = "crates/jetkvm-desktop-client" }
+jetkvm-desktop-video = { path = "crates/jetkvm-desktop-video" }
 jetkvm-desktop-ffmpeg-sys = { path = "crates/jetkvm-desktop-ffmpeg-sys" }
 
 [workspace.lints.rust]

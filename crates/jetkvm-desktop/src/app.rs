@@ -9,13 +9,15 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use jetkvm_client::address::DeviceAddress;
-use jetkvm_client::hid::{AbsoluteCoordinate, ClientMessage, Modifiers, MouseButtons};
-use jetkvm_client::power::{Offer, Reading};
-use jetkvm_client::session::{Cipher, Session, SessionEvent};
-use jetkvm_client::state::VideoState;
-use jetkvm_client::system_state::Broker;
-use jetkvm_video::{Acceleration, GraphicsDevice, Scaling, VideoContext, VideoRenderer, Viewport};
+use jetkvm_desktop_client::address::DeviceAddress;
+use jetkvm_desktop_client::hid::{AbsoluteCoordinate, ClientMessage, Modifiers, MouseButtons};
+use jetkvm_desktop_client::power::{Offer, Reading};
+use jetkvm_desktop_client::session::{Cipher, Session, SessionEvent};
+use jetkvm_desktop_client::state::VideoState;
+use jetkvm_desktop_client::system_state::Broker;
+use jetkvm_desktop_video::{
+    Acceleration, GraphicsDevice, Scaling, VideoContext, VideoRenderer, Viewport,
+};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
 use winit::event::{
@@ -623,7 +625,7 @@ impl View {
             device,
             queue,
             video: video_context,
-        } = runtime.block_on(jetkvm_video::request_device(&adapter, acceleration))?;
+        } = runtime.block_on(jetkvm_desktop_video::request_device(&adapter, acceleration))?;
         let capabilities = surface.get_capabilities(&adapter);
         // Decoded video is gamma-encoded already, so the surface must not encode it again.
         let format = capabilities
@@ -694,7 +696,7 @@ impl View {
     }
 
     /// Makes `frame` the picture to draw, and returns whether it is.
-    fn install(&mut self, frame: jetkvm_video::DecodedFrame) -> bool {
+    fn install(&mut self, frame: jetkvm_desktop_video::DecodedFrame) -> bool {
         match self.video.upload(&self.device, &self.queue, frame) {
             Ok(true) => true,
             // A size the renderer cannot take would repeat with every picture of the stream,

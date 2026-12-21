@@ -173,7 +173,8 @@ since no input may be sent to the machine the device is attached to.
 
 ## References
 
-- `crates/jetkvm-video/src/decode/linux/software.rs`, `crates/jetkvm-video/src/decode/linux/host.rs`
-- `crates/jetkvm-video/src/decode/fallback.rs`
-- `crates/jetkvm-video/examples/decode.rs`
+- `crates/jetkvm-desktop-video/src/decode/linux/software.rs`
+- `crates/jetkvm-desktop-video/src/decode/linux/host.rs`
+- `crates/jetkvm-desktop-video/src/decode/fallback.rs`
+- `crates/jetkvm-desktop-video/examples/decode.rs`
 - `MAX_UNIT_WAIT` in `crates/jetkvm-desktop/src/pipeline.rs`
