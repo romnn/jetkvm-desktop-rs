@@ -190,12 +190,14 @@ impl Player {
         let now = Instant::now();
         match &mut self.state {
             State::Closed { retry_at, reason } => {
-                let allowed = matches!(self.allowed, Some(Ok(_)));
-                if !allowed || self.codec.is_none() || now < *retry_at {
+                let Some(Ok(identities)) = self.allowed else {
+                    return;
+                };
+                if self.codec.is_none() || now < *retry_at {
                     return;
                 }
                 let previous = reason.take();
-                match self.open(now) {
+                match self.open(now, identities) {
                     Ok(open) => {
                         tracing::info!(output = %open.name, "audio output opened");
                         self.retry.reset();
@@ -249,12 +251,13 @@ impl Player {
         }
     }
 
-    /// Finds the default output, checks that it is safe, and starts playing on it; returns
-    /// why the audio stays silent otherwise.
-    fn open(&self, now: Instant) -> Result<Open, String> {
+    /// Finds the default output, checks that it is safe and no device with one of the
+    /// connected JetKVM's `identities`, and starts playing on it; returns why the audio stays
+    /// silent otherwise.
+    fn open(&self, now: Instant, identities: Identities) -> Result<Open, String> {
         let system = System::connect().map_err(|err| format!("{err:#}"))?;
         let default = system.default_output().map_err(|err| format!("{err:#}"))?;
-        let endpoint = safety::select(default)?;
+        let endpoint = safety::select(default, identities)?;
         let (playout, feed) = Playout::new(endpoint.endpoint().rate, self.muted, now);
         let stream = system
             .open(&endpoint, feed)

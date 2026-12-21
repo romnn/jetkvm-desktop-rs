@@ -1,9 +1,11 @@
 //! Audio output on Windows, through WASAPI.
 //!
 //! The default endpoint qualifies only when the device it belongs to is a codec on the
-//! computer's High Definition Audio link, onboard or the GPU's HDMI and DisplayPort: its
-//! instance ID starts with `HDAUDIO\`.
-//! Intel Smart Sound devices, `INTELAUDIO\`, do not, as they include USB audio.
+//! computer's High Definition Audio link, onboard or the GPU's HDMI and DisplayPort, whose
+//! instance ID starts with `HDAUDIO\`, or a USB device, whose instance ID starts with `USB\`
+//! and names its vendor and product IDs.
+//! Intel Smart Sound devices, `INTELAUDIO\`, do not, as they include USB audio that cannot be
+//! told apart.
 //! The stream is opened on that endpoint itself, so a later change of the default cannot
 //! move it.
 
@@ -19,10 +21,13 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
 use windows::core::PCWSTR;
 
 use super::playout::Feed;
-use super::safety::{Endpoint, Hardware, SafeEndpoint};
+use super::safety::{Descriptor, Endpoint, Hardware, SafeEndpoint, UsbIds, usb_id};
 
-/// The instance ID prefixes of devices on the computer's own audio controller.
+/// The instance ID prefix of devices on the computer's own audio controller.
 const LOCAL_NOT_USB: &str = r"HDAUDIO\";
+
+/// The instance ID prefix of USB devices and their interfaces.
+const USB: &str = r"USB\";
 
 /// The period the output is asked for, 10 ms, within what it supports.
 const PERIOD: Duration = Duration::from_millis(10);
@@ -55,8 +60,7 @@ impl System {
         })
     }
 
-    /// Returns the default endpoint, with whether it is sound hardware of this computer off
-    /// USB.
+    /// Returns the default endpoint, with the sound hardware of this computer it plays on.
     pub fn default_output(&self) -> eyre::Result<Option<Endpoint<EndpointKey>>> {
         let Some(default) = self.host.default_output_device() else {
             return Ok(None);
@@ -131,17 +135,40 @@ fn build<T: SizedSample + FromSample<f32>>(
     )
 }
 
-/// Decides whether an endpoint of the device with instance ID `parent` is sound hardware of
-/// this computer off USB.
+/// Decides what sound hardware of this computer an endpoint of the device with instance ID
+/// `parent` plays on.
 fn classify(parent: &str) -> Hardware {
     let upper = parent.to_ascii_uppercase();
     if upper.starts_with(LOCAL_NOT_USB) {
-        Hardware::LocalNotUsb
-    } else {
-        Hardware::Other(format!(
-            "it belongs to {parent}, not to the computer's audio controller"
-        ))
+        return Hardware::LocalNotUsb;
     }
+    if let Some(device) = upper.strip_prefix(USB) {
+        // Windows keeps no manufacturer string of a USB device.
+        return usb_ids(device).map_or_else(
+            || Hardware::Other(format!("its USB device {parent} names no IDs")),
+            |ids| {
+                Hardware::LocalUsb(Descriptor {
+                    ids,
+                    manufacturer: None,
+                })
+            },
+        );
+    }
+    Hardware::Other(format!(
+        "it belongs to {parent}, neither the computer's audio controller nor USB"
+    ))
+}
+
+/// Reads the vendor and product IDs that lead the device part of a USB instance ID after its
+/// `USB\`, such as `VID_1D6B&PID_0104&MI_03\7&2A1B&0&0003`.
+fn usb_ids(device: &str) -> Option<UsbIds> {
+    let (device, _) = device.split_once('\\')?;
+    let mut parts = device.split('&');
+    let id = |part: Option<&str>, prefix: &str| usb_id(part?.strip_prefix(prefix)?);
+    Some(UsbIds {
+        vendor: id(parts.next(), "VID_")?,
+        product: id(parts.next(), "PID_")?,
+    })
 }
 
 /// Returns the instance ID of the device the endpoint `endpoint` belongs to: the parent of
@@ -180,19 +207,39 @@ mod tests {
     use super::*;
     use googletest::prelude::*;
 
-    /// Endpoints of High Definition Audio codecs qualify; Intel Smart Sound, USB, Bluetooth
-    /// and software ones do not.
+    /// Endpoints of High Definition Audio codecs are hardware off USB, and those of USB
+    /// devices are those devices; Intel Smart Sound, Bluetooth and software ones, and USB ones
+    /// without IDs, are neither.
     #[test]
-    fn only_the_audio_controllers_functions_qualify() {
+    fn audio_controller_and_usb_endpoints_are_this_computers_hardware() {
         assert_that!(
             classify(r"HDAUDIO\FUNC_01&VEN_10EC&DEV_0256&SUBSYS_1028097D&REV_1000\4&1f4d&0&0001"),
             eq(&Hardware::LocalNotUsb)
         );
+        let usb = |vendor, product| {
+            Hardware::LocalUsb(Descriptor {
+                ids: UsbIds { vendor, product },
+                manufacturer: None,
+            })
+        };
+
+        // An interface of a composite device, and a device with a single function
+        assert_that!(
+            classify(r"USB\VID_1D6B&PID_0104&MI_03\7&2a1b&0&0003"),
+            eq(&usb(0x1d6b, 0x0104))
+        );
+        assert_that!(
+            classify(r"usb\vid_2717&pid_5086\20190808"),
+            eq(&usb(0x2717, 0x5086))
+        );
+
         for parent in [
             r"INTELAUDIO\CTLR_DEV_51C8&LINKTYPE_06&DEVTYPE_06&VEN_8086&DEV_AE50\5&2b5a&0&0600",
-            r"USB\VID_1D6B&PID_0104&MI_03\7&2a1b&0&0003",
             r"BTHHFENUM\{0000111e-0000-1000-8000-00805f9b34fb}",
             r"ROOT\MEDIA\0000",
+            r"USB\ROOT_HUB30\4&1b8d&0&0",
+            r"USB\VID_1D6B&PID_+104\1",
+            r"USB\VID_1D6B&PID_0104",
         ] {
             assert_that!(
                 classify(parent),

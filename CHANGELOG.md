@@ -18,8 +18,9 @@
   picture for over a second.
 - **The target's audio plays in the window**, decoded from G.722 or PCMU with a small adaptive
   buffer, with a <kbd>Mute</kbd> button in the panel; `--no-audio` leaves it out.
-  It plays only on an output traced to hardware that is not a JetKVM, and starts muted while a
-  JetKVM is attached to this computer, so it cannot loop back through the device.
+  It plays on this computer's own sound hardware, USB speakers and headsets included, unless the
+  output presents a JetKVM's USB identity, and stays off while a JetKVM is attached to this
+  computer, to keep it from looping back through the device.
 - **A native window that shows a JetKVM's screen.** H.265 and H.264 are decoded on the GPU through
   Vulkan video on Linux without a round trip through main memory, falling back to NVDEC or VAAPI;
   source builds choose the backends with the `vulkan`, `nvdec` and `vaapi` features.

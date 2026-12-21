@@ -1,6 +1,6 @@
 # 13. Audio plays the target's sound, only where it cannot loop back
 
-**Status:** proposed · **Date:** 2026-12-19
+**Status:** proposed, partly superseded by [ADR 18](0018-audio-plays-on-any-sound-hardware-but-a-jetkvms.md) · **Date:** 2026-12-19
 
 Supersedes the sentence of [ADR 4](0004-str0m-carries-webrtc.md) that the offer has no audio, and
 its consequence that audio is out of scope.
