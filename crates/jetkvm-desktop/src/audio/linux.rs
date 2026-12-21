@@ -3,9 +3,8 @@
 //!
 //! The client speaks the protocol itself, so it links no audio library, and plays through
 //! the sound server instead of taking the hardware from it.
-//! The default sink qualifies only as an ALSA card of this computer on PCI, with no USB
-//! device above it in sysfs, and the stream is pinned to that sink and checked after it
-//! opens.
+//! The default sink qualifies only as an ALSA card of this computer on PCI, or on a USB device
+//! whose identity sysfs gives, and the stream is pinned to that sink and checked after it opens.
 //! The sound server may run on another computer, behind a forwarded socket, so its card
 //! numbers count only when the card's long name, which the kernel writes with the card's
 //! bus address, matches this computer's card of that number.
@@ -23,7 +22,7 @@ use pulseaudio::{AsPlaybackSource as _, Client, PlaybackStream};
 use socket2::{Domain, SockAddr, Socket, Type};
 
 use super::playout::Feed;
-use super::safety::{Endpoint, Hardware, SafeEndpoint};
+use super::safety::{Descriptor, Endpoint, Hardware, SafeEndpoint, UsbIds, usb_id};
 
 /// How long connecting to the sound server, and each request to it, may take.
 const SERVER_TIMEOUT: Duration = Duration::from_secs(2);
@@ -70,7 +69,7 @@ impl System {
         connect_to(&path)
     }
 
-    /// Returns the default sink, with whether it is sound hardware of this computer off USB.
+    /// Returns the default sink, with the sound hardware of this computer it plays on.
     pub fn default_output(&self) -> eyre::Result<Option<Endpoint<EndpointKey>>> {
         let server = wait(self.client.server_info())?;
         let Some(name) = server.default_sink_name else {
@@ -201,9 +200,9 @@ struct SinkCard<'a> {
     long_name: &'a str,
 }
 
-/// Decides whether a sink on `card` is sound hardware of this computer off USB: a card that
+/// Decides what sound hardware of this computer a sink on `card` plays on: a card that
 /// `cards`, this computer's `/proc/asound/cards`, lists under the same number and long name,
-/// and whose device under `sysfs` is on PCI with no USB device above it.
+/// and whose device under `sysfs` is on PCI, or on a USB device, which identifies it.
 fn classify(card: Option<SinkCard<'_>>, sysfs: &Path, cards: &str) -> Hardware {
     let Some(SinkCard {
         number: card,
@@ -232,11 +231,20 @@ fn classify(card: Option<SinkCard<'_>>, sysfs: &Path, cards: &str) -> Hardware {
                     .map(|name| name.to_string_lossy().into_owned())
             })
     };
-    if device
-        .ancestors()
-        .any(|directory| subsystem(directory).as_deref() == Some("usb"))
-    {
-        return Hardware::Other("it is on USB".into());
+    let on_usb = |directory: &Path| subsystem(directory).as_deref() == Some("usb");
+    if device.ancestors().any(on_usb) {
+        // A USB sound card is an interface of the device it belongs to, such as `1-4:1.0` of
+        // `1-4`, whose IDs identify it.
+        // A card on USB in any other place is not identified, so no hub can stand in for it.
+        let interface = on_usb(&device)
+            && device
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().contains(':'));
+        let owner = device.parent().filter(|owner| interface && on_usb(owner));
+        return owner.and_then(usb_descriptor).map_or_else(
+            || Hardware::Other("its USB device could not be identified".into()),
+            Hardware::LocalUsb,
+        );
     }
     // Platform devices include virtual cards, such as a loopback card.
     match subsystem(&device).as_deref() {
@@ -246,6 +254,19 @@ fn classify(card: Option<SinkCard<'_>>, sysfs: &Path, cards: &str) -> Hardware {
             other.unwrap_or("unknown")
         )),
     }
+}
+
+/// Reads how the USB device at `device` in sysfs describes itself.
+fn usb_descriptor(device: &Path) -> Option<Descriptor> {
+    let read = |name: &str| std::fs::read_to_string(device.join(name)).ok();
+    let id = |name: &str| read(name).and_then(|id| usb_id(id.trim()));
+    Some(Descriptor {
+        ids: UsbIds {
+            vendor: id("idVendor")?,
+            product: id("idProduct")?,
+        },
+        manufacturer: read("manufacturer").map(|manufacturer| manufacturer.trim().to_owned()),
+    })
 }
 
 /// Returns the long name `cards`, the text of `/proc/asound/cards`, gives card `card`: the
@@ -279,6 +300,8 @@ mod tests {
                               JetKVM USB Emulation Device at usb-0000:00:14.0-4, high speed
          3 [Acme           ]: Acme - Acme
                               Acme 1
+         4 [Speaker        ]: USB-Audio - Desktop Speaker
+                              Acme Desktop Speaker at usb-0000:00:14.0-6.2, full speed
         10 [NVidia         ]: HDA-Intel - HDA NVidia
                               HDA NVidia at 0x98080000 irq 185
     "};
@@ -292,8 +315,9 @@ mod tests {
         }
     }
 
-    /// Lays out a sysfs tree with a PCI card 0, a platform card 1, a card 2 on a USB
-    /// interface, and a card 3 on a bus of its own.
+    /// Lays out a sysfs tree with a PCI card 0, a platform card 1, a card 2 on an interface of
+    /// a JetKVM, a card 3 on a bus of its own, and a card 4 on an interface of a speaker
+    /// behind a hub.
     fn sysfs() -> eyre::Result<tempfile::TempDir> {
         let root = tempfile::tempdir()?;
         let path = root.path();
@@ -308,19 +332,51 @@ mod tests {
             std::os::unix::fs::symlink(subsystem, device.join("subsystem"))?;
             Ok(())
         };
+        // A USB device's identity, as the kernel writes it with a trailing newline
+        let usb_device = |device: &str, ids: [&str; 3]| -> eyre::Result<()> {
+            let device = path.join("devices").join(device);
+            for (name, value) in ["idVendor", "idProduct", "manufacturer"]
+                .into_iter()
+                .zip(ids)
+            {
+                std::fs::write(device.join(name), format!("{value}\n"))?;
+            }
+            Ok(())
+        };
         let (pci, platform, usb, other) =
             (bus("pci")?, bus("platform")?, bus("usb")?, bus("acme")?);
         device("pci0000:00/0000:00:1f.3", &pci)?;
         device("platform/sound", &platform)?;
+        device("pci0000:00/0000:00:14.0/usb1", &usb)?;
+        usb_device(
+            "pci0000:00/0000:00:14.0/usb1",
+            ["1d6b", "0003", "Linux xhci-hcd"],
+        )?;
         device("pci0000:00/0000:00:14.0/usb1/1-4", &usb)?;
+        usb_device(
+            "pci0000:00/0000:00:14.0/usb1/1-4",
+            ["1d6b", "0104", "JetKVM"],
+        )?;
         device("pci0000:00/0000:00:14.0/usb1/1-4/1-4:1.0", &usb)?;
         device("acme/sound", &other)?;
+        device("pci0000:00/0000:00:14.0/usb1/1-6", &usb)?;
+        usb_device(
+            "pci0000:00/0000:00:14.0/usb1/1-6",
+            ["05e3", "0610", "GenesysLogic"],
+        )?;
+        device("pci0000:00/0000:00:14.0/usb1/1-6/1-6.2", &usb)?;
+        usb_device(
+            "pci0000:00/0000:00:14.0/usb1/1-6/1-6.2",
+            ["2717", "5086", "Acme"],
+        )?;
+        device("pci0000:00/0000:00:14.0/usb1/1-6/1-6.2/1-6.2:1.0", &usb)?;
         std::fs::create_dir_all(path.join("class/sound"))?;
         for (card, device) in [
             "pci0000:00/0000:00:1f.3",
             "platform/sound",
             "pci0000:00/0000:00:14.0/usb1/1-4/1-4:1.0",
             "acme/sound",
+            "pci0000:00/0000:00:14.0/usb1/1-6/1-6.2/1-6.2:1.0",
         ]
         .into_iter()
         .enumerate()
@@ -332,12 +388,19 @@ mod tests {
         Ok(root)
     }
 
-    /// Only a card on PCI qualifies; one on the platform bus, such as a loopback card, on
-    /// USB, on another bus, missing from sysfs, or no card at all does not.
+    /// A card on PCI is hardware off USB, and a card on USB is the USB device its interface
+    /// belongs to; one on the platform bus, such as a loopback card, on another bus, missing
+    /// from sysfs, or no card at all is neither.
     #[test]
-    fn only_cards_on_pci_qualify() -> eyre::Result<()> {
+    fn cards_on_pci_or_usb_are_this_computers_hardware() -> eyre::Result<()> {
         let root = sysfs()?;
         let sysfs = root.path();
+        let usb = |vendor, product, manufacturer: &str| {
+            Hardware::LocalUsb(Descriptor {
+                ids: UsbIds { vendor, product },
+                manufacturer: Some(manufacturer.into()),
+            })
+        };
         assert_that!(
             classify(Some(local("0")), sysfs, CARDS),
             eq(&Hardware::LocalNotUsb)
@@ -346,10 +409,26 @@ mod tests {
             classify(Some(local("1")), sysfs, CARDS),
             matches_pattern!(Hardware::Other(contains_substring("platform")))
         );
+
+        // The JetKVM on the root hub, and the speaker behind a hub, not the hub
         assert_that!(
             classify(Some(local("2")), sysfs, CARDS),
-            eq(&Hardware::Other("it is on USB".into()))
+            eq(&usb(0x1d6b, 0x0104, "JetKVM"))
         );
+        assert_that!(
+            classify(Some(local("4")), sysfs, CARDS),
+            eq(&usb(0x2717, 0x5086, "Acme"))
+        );
+
+        // A speaker that cannot be read, or not seen on USB, is not taken for the hub above it
+        let speaker = sysfs.join("devices/pci0000:00/0000:00:14.0/usb1/1-6/1-6.2");
+        let unidentified = Hardware::Other("its USB device could not be identified".into());
+        std::fs::rename(speaker.join("idVendor"), speaker.join("idVendor.hidden"))?;
+        assert_that!(classify(Some(local("4")), sysfs, CARDS), eq(&unidentified));
+        std::fs::rename(speaker.join("idVendor.hidden"), speaker.join("idVendor"))?;
+        std::fs::remove_file(speaker.join("subsystem"))?;
+        assert_that!(classify(Some(local("4")), sysfs, CARDS), eq(&unidentified));
+
         assert_that!(
             classify(Some(local("3")), sysfs, CARDS),
             matches_pattern!(Hardware::Other(contains_substring("acme")))
@@ -396,7 +475,7 @@ mod tests {
             local_long_name(CARDS, "10"),
             some(eq("HDA NVidia at 0x98080000 irq 185"))
         );
-        assert_that!(local_long_name(CARDS, "4"), none());
+        assert_that!(local_long_name(CARDS, "5"), none());
     }
 
     /// Accepts `connections` at `path` and completes each handshake, then keeps them open

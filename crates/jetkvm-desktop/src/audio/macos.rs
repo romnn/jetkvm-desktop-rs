@@ -1,7 +1,7 @@
 //! Audio output on macOS, through a HAL output unit of Core Audio.
 //!
 //! The default output qualifies only by its transport type: built in, on PCI, or HDMI and
-//! DisplayPort from the GPU.
+//! DisplayPort from the GPU, or USB, with the vendor and product IDs its model UID ends in.
 //! The output unit is pinned to that device by its ID, so a later change of the default
 //! cannot move it, and is checked to be on it once it plays.
 //! It links only functions macOS has had since 10.6.
@@ -22,11 +22,12 @@ use objc2_audio_toolbox::{
 };
 use objc2_core_audio::{
     AudioObjectGetPropertyData, AudioObjectID, AudioObjectPropertyAddress,
-    AudioObjectPropertySelector, kAudioDevicePropertyTransportType,
+    AudioObjectPropertySelector, kAudioDevicePropertyModelUID, kAudioDevicePropertyTransportType,
     kAudioDeviceTransportTypeBuiltIn, kAudioDeviceTransportTypeDisplayPort,
-    kAudioDeviceTransportTypeHDMI, kAudioDeviceTransportTypePCI,
+    kAudioDeviceTransportTypeHDMI, kAudioDeviceTransportTypePCI, kAudioDeviceTransportTypeUSB,
     kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyElementMain,
-    kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject,
+    kAudioObjectPropertyManufacturer, kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal,
+    kAudioObjectSystemObject,
 };
 use objc2_core_audio_types::{
     AudioBuffer, AudioBufferList, AudioStreamBasicDescription, AudioTimeStamp,
@@ -35,7 +36,7 @@ use objc2_core_audio_types::{
 use objc2_core_foundation::{CFRetained, CFString};
 
 use super::playout::Feed;
-use super::safety::{Endpoint, Hardware, SafeEndpoint};
+use super::safety::{Descriptor, Endpoint, Hardware, SafeEndpoint, UsbIds, usb_id};
 
 /// The transports of sound hardware of this computer off USB.
 const LOCAL_NOT_USB: [u32; 4] = [
@@ -66,8 +67,7 @@ impl System {
         Ok(Self)
     }
 
-    /// Returns the default output, with whether it is sound hardware of this computer off
-    /// USB.
+    /// Returns the default output, with the sound hardware of this computer it plays on.
     #[expect(
         clippy::unused_self,
         reason = "every platform shares this signature, and on Linux the connection asks the \
@@ -81,12 +81,20 @@ impl System {
             return Ok(None);
         };
         let transport = u32_property(device, kAudioDevicePropertyTransportType).unwrap_or(0);
+        let hardware = if transport == kAudioDeviceTransportTypeUSB {
+            classify_usb(
+                string_property(device, kAudioDevicePropertyModelUID).as_deref(),
+                string_property(device, kAudioObjectPropertyManufacturer),
+            )
+        } else {
+            classify(transport)
+        };
         Ok(Some(Endpoint {
             key: device,
             name: string_property(device, kAudioObjectPropertyName)
                 .unwrap_or_else(|| format!("device {device}")),
             rate: RATE,
-            hardware: classify(transport),
+            hardware,
         }))
     }
 
@@ -302,16 +310,35 @@ fn check(status: i32, what: &str) -> eyre::Result<()> {
     Ok(())
 }
 
-/// Decides whether an output of `transport` type is sound hardware of this computer off USB.
+/// Decides whether an output of `transport` type other than USB is sound hardware of this
+/// computer off USB.
 fn classify(transport: u32) -> Hardware {
     if LOCAL_NOT_USB.contains(&transport) {
         Hardware::LocalNotUsb
     } else {
         Hardware::Other(format!(
-            "its transport is {:?}, such as USB, Bluetooth, AirPlay, an aggregate or a virtual \
-             device",
+            "its transport is {:?}, such as Bluetooth, AirPlay, an aggregate or a virtual device",
             String::from_utf8_lossy(&transport.to_be_bytes())
         ))
+    }
+}
+
+/// Identifies a USB output by the vendor and product IDs its `model` UID ends in, as
+/// `USB Audio:1d6b:0104`, which Apple's USB audio driver writes and Chromium reads, and by its
+/// `manufacturer`.
+fn classify_usb(model: Option<&str>, manufacturer: Option<String>) -> Hardware {
+    let ids = model.and_then(|model| {
+        let (rest, product) = model.rsplit_once(':')?;
+        let (name, vendor) = rest.rsplit_once(':')?;
+        let (vendor, product) = (usb_id(vendor)?, usb_id(product)?);
+        (!name.is_empty()).then_some(UsbIds { vendor, product })
+    });
+    match ids {
+        Some(ids) => Hardware::LocalUsb(Descriptor { ids, manufacturer }),
+        None => Hardware::Other(format!(
+            "its USB model UID, {}, names no IDs",
+            model.unwrap_or("missing")
+        )),
     }
 }
 
@@ -371,10 +398,10 @@ mod tests {
     use super::*;
     use googletest::prelude::*;
 
-    /// Built-in, PCI, HDMI and DisplayPort outputs qualify; USB, Bluetooth and aggregate
-    /// ones do not.
+    /// Built-in, PCI, HDMI and DisplayPort outputs are hardware off USB; Bluetooth, aggregate
+    /// and virtual ones are not.
     #[test]
-    fn only_local_transports_off_usb_qualify() {
+    fn only_local_transports_are_hardware_off_usb() {
         assert_that!(
             classify(kAudioDeviceTransportTypeBuiltIn),
             eq(&Hardware::LocalNotUsb)
@@ -384,7 +411,6 @@ mod tests {
             eq(&Hardware::LocalNotUsb)
         );
         for transport in [
-            objc2_core_audio::kAudioDeviceTransportTypeUSB,
             objc2_core_audio::kAudioDeviceTransportTypeBluetooth,
             objc2_core_audio::kAudioDeviceTransportTypeAggregate,
             objc2_core_audio::kAudioDeviceTransportTypeVirtual,
@@ -393,6 +419,42 @@ mod tests {
             assert_that!(
                 classify(transport),
                 matches_pattern!(Hardware::Other(anything()))
+            );
+        }
+    }
+
+    /// A USB output is the device whose IDs its model UID ends in, after a name that may hold a
+    /// colon itself; a model UID without a name, or without four hex digits for each ID,
+    /// identifies nothing.
+    #[test]
+    fn usb_outputs_are_the_device_their_model_uid_names() {
+        for (model, vendor, product) in [
+            ("USB Emulation Device:1d6b:0104", 0x1d6b, 0x0104),
+            ("Desktop Speaker: Mk II:2717:5086", 0x2717, 0x5086),
+            ("Headset:046D:0A44", 0x046d, 0x0a44),
+        ] {
+            assert_that!(
+                classify_usb(Some(model), Some("Acme".into())),
+                eq(&Hardware::LocalUsb(Descriptor {
+                    ids: UsbIds { vendor, product },
+                    manufacturer: Some("Acme".into()),
+                })),
+                "{model}"
+            );
+        }
+        for model in [
+            None,
+            Some("Speaker"),
+            Some("1d6b:0104"),
+            Some(":1d6b:0104"),
+            Some("Speaker:1d6b:104"),
+            Some("Speaker:2717:+508"),
+            Some("Speaker:2717:15086"),
+        ] {
+            assert_that!(
+                classify_usb(model, None),
+                matches_pattern!(Hardware::Other(contains_substring("names no IDs"))),
+                "{model:?}"
             );
         }
     }

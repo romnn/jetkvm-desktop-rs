@@ -9,10 +9,12 @@
 //! So:
 //!
 //! - [`select`] plays only on an output the platform positively identified as this
-//!   computer's own PCI or High Definition Audio hardware, which can never be a JetKVM's
-//!   sound card; this rule carries the guarantee.
-//!   Anything else gets no audio, without an override; USB, Bluetooth and Intel Smart Sound
-//!   outputs among it.
+//!   computer's own sound hardware, judged by the device the output belongs to rather than
+//!   by a list of the attached devices.
+//!   PCI and High Definition Audio hardware can never be a JetKVM's sound card.
+//!   A USB device plays unless its own identity may be the connected JetKVM's.
+//!   Anything else gets no audio, without an override; Bluetooth, virtual, remote and Intel
+//!   Smart Sound outputs among it.
 //! - [`Identities::check`], a best-effort backstop, gives no audio for the session while the
 //!   connected JetKVM may be attached to this computer, or while that cannot be told.
 //!
@@ -38,6 +40,13 @@ pub const ATTACHED: &str = "a JetKVM may be attached to this computer by USB";
 pub struct UsbIds {
     pub vendor: u16,
     pub product: u16,
+}
+
+/// Parses a USB vendor or product ID written as four hex digits, as every platform writes
+/// them, without the sign that [`u16::from_str_radix`] alone would take.
+pub fn usb_id(digits: &str) -> Option<u16> {
+    let hex = digits.len() == 4 && digits.bytes().all(|digit| digit.is_ascii_hexdigit());
+    hex.then(|| u16::from_str_radix(digits, 16).ok()).flatten()
 }
 
 /// What a USB device attached to this machine says about itself.
@@ -100,6 +109,9 @@ pub enum Hardware {
     /// This computer's own PCI or High Definition Audio hardware, which is never on USB:
     /// built in, a PCI card, or HDMI and DisplayPort from the GPU.
     LocalNotUsb,
+    /// A sound device attached to this computer by USB, as the USB device the output belongs
+    /// to describes itself.
+    LocalUsb(Descriptor),
     /// Anything else, or anything not identified, for this reason.
     Other(String),
 }
@@ -126,15 +138,22 @@ impl<K> SafeEndpoint<K> {
     }
 }
 
-/// Decides whether to play on the system's default output; returns why not otherwise.
-pub fn select<K>(default: Option<Endpoint<K>>) -> Result<SafeEndpoint<K>, String> {
+/// Decides whether to play on the system's default output, which must not be a device with
+/// one of the connected JetKVM's `identities`; returns why not otherwise.
+pub fn select<K>(
+    default: Option<Endpoint<K>>,
+    identities: Identities,
+) -> Result<SafeEndpoint<K>, String> {
     let Some(endpoint) = default else {
         return Err("there is no default output".into());
     };
     match &endpoint.hardware {
-        Hardware::LocalNotUsb => Ok(SafeEndpoint(endpoint)),
+        Hardware::LocalUsb(device) if identities.matches(device) => {
+            Err("the default output may be a JetKVM's sound card".into())
+        }
+        Hardware::LocalNotUsb | Hardware::LocalUsb(_) => Ok(SafeEndpoint(endpoint)),
         Hardware::Other(reason) => Err(format!(
-            "the default output is not sound hardware of this computer off USB: {reason}"
+            "cannot tell whether the default output is a JetKVM's sound card: {reason}"
         )),
     }
 }
@@ -157,21 +176,52 @@ mod tests {
         product_id: 0xc31c,
     };
 
-    /// Only local hardware off USB plays; everything else, or no output, stays silent.
+    /// Local hardware off USB plays, and so does a USB device that is no JetKVM; one that
+    /// may be the connected JetKVM, anything unidentified, or no output stays silent.
     #[test]
-    fn only_local_hardware_off_usb_plays() {
+    fn local_hardware_plays_unless_it_may_be_the_jetkvm() -> color_eyre::eyre::Result<()> {
+        let identities = Identities::check(Some(CUSTOM), Ok(&[] as &[Descriptor]))
+            .map_err(|reason| color_eyre::eyre::eyre!(reason))?;
         let output = |hardware| Endpoint {
             key: 7,
             name: "Speakers".into(),
             rate: 48_000,
             hardware,
         };
-        let built_in = select(Some(output(Hardware::LocalNotUsb)));
-        assert_that!(built_in.map(|safe| safe.endpoint().key), ok(eq(&7)));
-        let usb = select(Some(output(Hardware::Other("it is on USB".into()))));
-        assert_that!(usb, err(contains_substring("it is on USB")));
-        let none = select::<u32>(None);
-        assert_that!(none, err(eq("there is no default output")));
+        let key =
+            |selected: Result<SafeEndpoint<u32>, String>| selected.map(|safe| safe.endpoint().key);
+
+        // This computer's own hardware, and a USB speaker
+        let built_in = select(Some(output(Hardware::LocalNotUsb)), identities);
+        assert_that!(key(built_in), ok(eq(&7)));
+        let speaker = Hardware::LocalUsb(device(0x2717, 0x5086, Some("MV-SILICON")));
+        assert_that!(key(select(Some(output(speaker)), identities)), ok(eq(&7)));
+
+        // A USB device with any identity of the connected JetKVM
+        for jetkvm in [
+            device(0x046d, 0xc31c, None),
+            device(0x1d6b, 0x0104, None),
+            device(0x1234, 0x5678, Some("JetKVM")),
+        ] {
+            let selected = select(Some(output(Hardware::LocalUsb(jetkvm.clone()))), identities);
+            assert_that!(
+                key(selected),
+                err(contains_substring("JetKVM's sound card")),
+                "{jetkvm:?}"
+            );
+        }
+
+        // Anything unidentified, or no output
+        let other = select(
+            Some(output(Hardware::Other("it is no sound card".into()))),
+            identities,
+        );
+        assert_that!(key(other), err(contains_substring("it is no sound card")));
+        assert_that!(
+            key(select(None, identities)),
+            err(eq("there is no default output"))
+        );
+        Ok(())
     }
 
     /// The session has audio only with the device's identity known, the USB devices listed,

@@ -141,24 +141,28 @@ JetKVM's web interface, under Audio & Camera; the panel says when it is off.
 It plays on this computer's default output, at a moderate volume, with a <kbd>Mute</kbd> button in
 the panel.
 
-The audio never loops back through a JetKVM, as it would when the window runs on the target itself.
+The window keeps the audio from looping back through a JetKVM, as it would when the window runs
+on the target itself and plays into the JetKVM's sound card.
 Two rules keep it silent, with the reason in the panel:
 
-- **It plays only on this computer's own PCI or HD Audio hardware**: built-in speakers, a PCI
-  sound card, or the graphics card's HDMI and DisplayPort outputs.
-  This is the guarantee, since a JetKVM's sound card is on USB.
+- **It plays only on this computer's own sound hardware, unless that may be a JetKVM's sound
+  card**: built-in speakers, a PCI sound card, the graphics card's HDMI and DisplayPort outputs,
+  or a USB speaker, headset or DAC.
+  Hardware off USB can never be a JetKVM's sound card.
+  A USB device plays unless it presents the connected JetKVM's USB identity, the one set in its
+  settings, or a JetKVM's default one.
   The output is pinned, so a new default, a plugged-in device or the sound server's fallback
   cannot move it.
   A program or a user that deliberately reroutes the stream inside the sound server, such as with
   `pw-link`, is outside it, as with any player.
-  So is a window inside a virtual machine on the target whose host plays the VM's audio into the
-  JetKVM: the VM's emulated sound card looks like PCI hardware, and the host's USB is invisible
-  to it.
+  So is a window inside a virtual machine whose host plays the VM's audio into the JetKVM: the
+  VM's emulated sound card, on PCI or USB, does not show where the host sends its audio.
 - **As a backstop, it stays off for the session while the JetKVM may be attached to this computer
   by USB**, or while that cannot be told, and turns off when one is plugged in.
   It can miss a device the system fails to list.
 
-USB, Bluetooth and Intel Smart Sound outputs, and on Linux platform audio, get no audio.
+Bluetooth, AirPlay, virtual and network outputs, Intel Smart Sound devices on Windows, and platform
+audio on Linux get no audio.
 
 Limits:
 
@@ -166,6 +170,9 @@ Limits:
 - **On Linux it plays through PulseAudio or PipeWire**, and stays silent without either.
 - **Echo** from speakers into a microphone in the same room is not prevented.
 - **A JetKVM connected to this computer by video alone**, without USB, cannot be detected.
+- **A JetKVM attached to this computer whose live USB identity differs from the one it reported
+  when the connection started**, after a change of its identity that failed or came later, can
+  escape both rules, and the audio could then loop back through it.
 
 ## OS Services
 
