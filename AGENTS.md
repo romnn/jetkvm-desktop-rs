@@ -33,8 +33,10 @@ Run these before calling a change done:
 - `task test`
 - `task typos`
 
-The Linux build needs FFmpeg 7.1 or newer with its development files, and libclang;
-`task deps:linux` installs them.
+Every Linux build links the static FFmpeg that `crates/jetkvm-desktop-ffmpeg-sys` builds from its
+pinned recipe, `build-ffmpeg.sh`, into `target/ffmpeg` the first time and after the recipe changes
+([ADR 19](adr/0019-every-linux-build-links-one-static-ffmpeg.md)); `task deps:linux` installs the
+packages that needs, libclang included.
 `task build:goreleaser` cross-builds every release target in a container, the static FFmpeg of
 [ADR 6](adr/0006-releases-link-everything-they-can-statically.md) included; the `build` workflow runs it
 on every pull request.

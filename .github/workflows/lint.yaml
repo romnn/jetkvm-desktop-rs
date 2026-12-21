@@ -17,7 +17,6 @@ env:
 
 jobs:
     lint:
-        # The Vulkan decoder needs FFmpeg 7.1 or newer, which the latest Ubuntu ships.
         runs-on: ubuntu-latest
         timeout-minutes: 60
         steps:
@@ -32,6 +31,12 @@ jobs:
                   mise install task zig github:romnn/cargo-feature-combinations
                   aqua:rustsec/rustsec/cargo-audit github:est31/cargo-udeps
                   github:rust-cross/cargo-zigbuild ast-grep github:romnn/depfence
+            # The static FFmpeg that jetkvm-desktop-ffmpeg-sys builds, rebuilt only when its recipe
+            # changes.
+            - uses: actions/cache@v6
+              with:
+                  path: target/ffmpeg
+                  key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/jetkvm-desktop-ffmpeg-sys/build-ffmpeg.sh') }}
             - name: Install system libraries
               run: task deps:linux
             - name: Install Rust nightly
@@ -40,8 +45,8 @@ jobs:
               uses: dtolnay/rust-toolchain@stable
               with:
                   components: clippy
-            # The cache holds bindings generated from the image's system headers, such as FFmpeg's,
-            # which their build scripts never regenerate, so every runner image gets its own cache.
+            # The cache holds bindings generated with the image's libclang and system headers, which
+            # their build scripts never regenerate, so every runner image gets its own cache.
             - name: Name the runner image
               shell: bash
               run: echo "RUNNER_IMAGE=$ImageOS" >> "$GITHUB_ENV"

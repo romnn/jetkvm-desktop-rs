@@ -11,13 +11,13 @@ tasks:
             - task --list
 
     deps:linux:
-        desc: "install the system libraries the Linux build needs: FFmpeg's decoder and libclang for its bindings"
+        desc: "install the system packages the Linux build needs, which also builds the static FFmpeg it links"
         platforms: [linux]
         cmds:
             - sudo apt-get update
             - >-
-                sudo apt-get install -y --no-install-recommends libavcodec-dev libavutil-dev
-                pkg-config libclang-dev
+                sudo apt-get install -y --no-install-recommends build-essential curl python3
+                xz-utils pkg-config libclang-dev
 
     format:
         desc: "format the workspace"

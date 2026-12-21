@@ -3,7 +3,7 @@
 //!
 //! It serves NVIDIA drivers without Vulkan video.
 
-use ffmpeg_sys_next as ffi;
+use jetkvm_desktop_ffmpeg_sys as ffi;
 
 use super::readback::HostReadback;
 

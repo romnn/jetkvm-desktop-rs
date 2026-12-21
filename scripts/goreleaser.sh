@@ -34,10 +34,6 @@ esac
 rustup toolchain install stable --profile minimal --no-self-update
 rustup default stable
 
-# NASM assembles FFmpeg's x86 SIMD for the Linux releases.
-apt-get update -qq
-apt-get install -y -qq --no-install-recommends nasm
-
 # The image ships zig and cargo-zigbuild, but not goreleaser.
 curl -sSfL "https://github.com/goreleaser/goreleaser/releases/download/v$GORELEASER_VERSION/goreleaser_Linux_$arch.tar.gz" |
     tar -xz -C /usr/local/bin goreleaser

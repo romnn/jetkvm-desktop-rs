@@ -30,6 +30,7 @@ maximal_features = true
 [workspace.dependencies]
 jetkvm-client = { path = "crates/jetkvm-client" }
 jetkvm-video = { path = "crates/jetkvm-video" }
+jetkvm-desktop-ffmpeg-sys = { path = "crates/jetkvm-desktop-ffmpeg-sys" }
 
 [workspace.lints.rust]
 warnings = { level = "warn", priority = -1 }

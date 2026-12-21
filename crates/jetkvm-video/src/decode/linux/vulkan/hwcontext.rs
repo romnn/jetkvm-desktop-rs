@@ -4,7 +4,7 @@ use std::ffi::{c_char, c_int, c_void};
 use std::sync::Arc;
 
 use ash::vk::{self, Handle as _};
-use ffmpeg_sys_next as ffi;
+use jetkvm_desktop_ffmpeg_sys as ffi;
 use wgpu::hal;
 
 use super::SharedVulkan;
@@ -90,7 +90,9 @@ pub(super) fn create(shared: &Arc<SharedVulkan>) -> Result<BufferRef, DecodeErro
         vulkan.phys_dev = usize::try_from(raw_physical).unwrap_or(0) as ffi::VkPhysicalDevice;
         vulkan.act_dev = usize::try_from(raw_device).unwrap_or(0) as ffi::VkDevice;
         let mut device_features: ffi::VkPhysicalDeviceFeatures2 = std::mem::zeroed();
-        device_features.sType = vk::StructureType::PHYSICAL_DEVICE_FEATURES_2.as_raw();
+        device_features.sType = vk::StructureType::PHYSICAL_DEVICE_FEATURES_2
+            .as_raw()
+            .cast_unsigned();
         device_features.pNext = features;
         vulkan.device_features = device_features;
         vulkan.enabled_inst_extensions = data.instance_extensions.as_ptr();
@@ -136,9 +138,7 @@ pub(super) unsafe fn init_frames(frames: *mut ffi::AVBufferRef) -> Result<(), De
     let wanted = vk::ImageUsageFlags::TRANSFER_SRC
         | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
         | vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR;
-    vulkan.usage = (vk::ImageUsageFlags::from_raw(vulkan.usage.cast_unsigned()) & wanted)
-        .as_raw()
-        .cast_signed();
+    vulkan.usage = (vk::ImageUsageFlags::from_raw(vulkan.usage) & wanted).as_raw();
     // SAFETY: the frames context is fully described.
     check("av_hwframe_ctx_init", unsafe {
         ffi::av_hwframe_ctx_init(frames)
@@ -168,11 +168,9 @@ fn describe_queues(shared: &SharedVulkan, vulkan: &mut ffi::AVVulkanDeviceContex
         slot.idx = family.index.cast_signed();
         slot.num = 1;
         slot.flags = family.flags.as_raw();
-        slot.video_caps = family.video_ops.as_raw().cast_signed();
+        slot.video_caps = family.video_ops.as_raw();
         listed += 1;
     }
-    // FFmpeg 7 and 8 also read the deprecated per-purpose queue fields, which FFmpeg 9
-    // removed; left zero, they name no queues and FFmpeg takes the table alone.
     vulkan.nb_qf = listed;
 }
 

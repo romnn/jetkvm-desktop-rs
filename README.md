@@ -59,8 +59,8 @@ Prebuilt archives for Linux, macOS and Windows are attached to every
 It needs:
 
 - **Linux** with glibc 2.30 or newer.
-  A GPU that decodes the video through Vulkan video, or an NVIDIA GPU through NVDEC, decodes it in
-  hardware; a build from source also decodes through VAAPI on Intel and AMD GPUs.
+  A GPU that decodes the video through Vulkan video, an NVIDIA GPU through NVDEC, or an Intel or
+  AMD GPU through VAAPI with the system's libva, decodes it in hardware.
   Without one, the CPU decodes it, which for a 4K stream at 60 frames per second takes a fast core
   (see [ADR 11](adr/0011-software-decoding-is-the-last-backend.md)).
 - **macOS**, which decodes the video through VideoToolbox, in hardware where it can.
@@ -71,11 +71,12 @@ It needs:
   the device ends it, or a login in a browser replaces it.
   The password travels unencrypted, as it does to the web interface over HTTP.
 
-Building from source on Linux also needs FFmpeg 7.1 or newer with its decoder library, and libclang,
-which Debian 13 and Ubuntu 25.04 or newer install with:
+Building from source on Linux also builds the static FFmpeg it links, from pinned sources it
+downloads, which takes a few minutes more the first time and needs these packages on Debian and
+Ubuntu:
 
 ```bash
-sudo apt install libavcodec-dev libavutil-dev pkg-config libclang-dev
+sudo apt install build-essential curl python3 xz-utils pkg-config libclang-dev
 ```
 
 ## Usage

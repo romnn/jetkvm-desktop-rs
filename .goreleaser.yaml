@@ -4,11 +4,9 @@ dist: goreleaser-dist
 
 before:
     hooks:
-        # The Linux binaries link a static FFmpeg, built for each target into a directory of this
-        # run's own, after the previous run's is removed.
-        - rm -rf target/ffmpeg
-        - sh scripts/build-ffmpeg.sh x86_64-unknown-linux-gnu.2.30 target/ffmpeg/{{ .Now.Unix }}/x86_64-unknown-linux-gnu.2.30
-        - sh scripts/build-ffmpeg.sh aarch64-unknown-linux-gnu.2.30 target/ffmpeg/{{ .Now.Unix }}/aarch64-unknown-linux-gnu.2.30
+        # The Linux binaries link a static FFmpeg that jetkvm-desktop-ffmpeg-sys builds for each
+        # target; every run builds it anew, into a directory the previous run's is removed from.
+        - rm -rf target/ffmpeg/release
 
 builds:
     - id: &bin jetkvm-desktop
@@ -28,13 +26,11 @@ builds:
           - aarch64-pc-windows-gnullvm
       env:
           # Read on Linux only; FFmpeg is a Linux dependency.
-          - FFMPEG_DIR={{ .Env.PWD }}/target/ffmpeg/{{ .Now.Unix }}/{{ .Target }}
+          - JETKVM_DESKTOP_FFMPEG_CACHE={{ .Env.PWD }}/target/ffmpeg/release
       flags:
           - --release
           - --locked
           - --package=jetkvm-desktop
-          # Links the FFmpeg in FFMPEG_DIR statically; inert where FFmpeg is no dependency.
-          - --features=jetkvm-video/static-ffmpeg
 
 archives:
     - id: *bin
@@ -86,4 +82,4 @@ release:
     draft: false
     extra_files:
         # The FFmpeg source the Linux binaries were built from, as its licence asks.
-        - glob: target/ffmpeg/{{ .Now.Unix }}/x86_64-unknown-linux-gnu.2.30/ffmpeg-*.tar.xz
+        - glob: target/ffmpeg/release/x86_64-unknown-linux-gnu/*/ffmpeg-*.tar.xz
