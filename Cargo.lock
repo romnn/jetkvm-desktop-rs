@@ -2001,32 +2001,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
-name = "jetkvm-client"
-version = "0.1.0"
-dependencies = [
- "base64",
- "color-eyre",
- "futures-util",
- "googletest",
- "http-body-util",
- "hyper",
- "hyper-util",
- "parking_lot 0.13.0",
- "rumqttc",
- "serde",
- "serde_json",
- "str0m",
- "strum",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-tungstenite",
- "tracing",
- "tracing-subscriber",
- "url",
-]
-
-[[package]]
 name = "jetkvm-desktop"
 version = "0.1.0"
 dependencies = [
@@ -2040,8 +2014,8 @@ dependencies = [
  "futures-util",
  "googletest",
  "indoc",
- "jetkvm-client",
- "jetkvm-video",
+ "jetkvm-desktop-client",
+ "jetkvm-desktop-video",
  "muda",
  "nanoaudio-g722",
  "nusb",
@@ -2067,6 +2041,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "jetkvm-desktop-client"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "color-eyre",
+ "futures-util",
+ "googletest",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "parking_lot 0.13.0",
+ "rumqttc",
+ "serde",
+ "serde_json",
+ "str0m",
+ "strum",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
 name = "jetkvm-desktop-ffmpeg-sys"
 version = "0.1.0"
 dependencies = [
@@ -2076,19 +2076,28 @@ dependencies = [
 ]
 
 [[package]]
-name = "jetkvm-video"
+name = "jetkvm-desktop-offscreen"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+ "tokio",
+ "wgpu",
+]
+
+[[package]]
+name = "jetkvm-desktop-video"
 version = "0.1.0"
 dependencies = [
  "ash",
  "bytemuck",
  "googletest",
  "jetkvm-desktop-ffmpeg-sys",
+ "jetkvm-desktop-offscreen",
  "libc",
  "objc2-core-foundation",
  "objc2-core-media",
  "objc2-core-video",
  "objc2-video-toolbox",
- "offscreen",
  "parking_lot 0.13.0",
  "strum",
  "thiserror 2.0.21",
@@ -3029,15 +3038,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dd229a0361b9d0d4396176e02d65897f487eebeab7caa6d443855ee152ca0b9c"
 dependencies = [
  "memchr",
-]
-
-[[package]]
-name = "offscreen"
-version = "0.1.0"
-dependencies = [
- "thiserror 2.0.21",
- "tokio",
- "wgpu",
 ]
 
 [[package]]

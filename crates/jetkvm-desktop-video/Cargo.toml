@@ -1,5 +1,5 @@
 [package]
-name = "jetkvm-video"
+name = "jetkvm-desktop-video"
 description = "Decodes JetKVM video, in hardware where it can, and draws it with wgpu"
 version.workspace = true
 edition.workspace = true
@@ -87,6 +87,6 @@ windows = { version = "0.62.2", features = [
 
 [dev-dependencies]
 googletest = "0.14.4"
-offscreen = { path = "../offscreen" }
+jetkvm-desktop-offscreen = { path = "../jetkvm-desktop-offscreen" }
 tokio = { version = "1.54.1", features = ["rt"] }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

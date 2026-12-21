@@ -17,8 +17,8 @@ egui = { version = "0.38.0", features = ["default_fonts"] }
 egui-wgpu = "0.38.0"
 egui-winit = "0.38.0"
 futures-util = "0.3.34"
-jetkvm-client.workspace = true
-jetkvm-video.workspace = true
+jetkvm-desktop-client.workspace = true
+jetkvm-desktop-video.workspace = true
 nanoaudio-g722 = "0.1.1"
 nusb = "0.2.9"
 parking_lot = "0.13.0"

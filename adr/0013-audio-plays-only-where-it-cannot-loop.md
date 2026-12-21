@@ -139,6 +139,6 @@ The user's <kbd>Mute</kbd> is a plain mute on top of both.
 
 ## References
 
-- `crates/jetkvm-client/src/audio.rs`, `crates/jetkvm-desktop/src/audio/`
+- `crates/jetkvm-desktop-client/src/audio.rs`, `crates/jetkvm-desktop/src/audio/`
 - [Firmware 0.5.12](https://github.com/jetkvm/kvm/tree/release/0.5.12): `webrtc.go`, `audio.go`,
   `internal/rtpclock/rtpclock.go`, `config.go`

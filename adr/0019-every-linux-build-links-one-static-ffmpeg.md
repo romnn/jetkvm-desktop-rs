@@ -78,7 +78,7 @@ a call to a newer function is either left out by FFmpeg's version checks or does
 
 ## References
 
-- `crates/jetkvm-desktop-ffmpeg-sys/`, `crates/jetkvm-video/src/decode/linux/vaapi.rs`,
+- `crates/jetkvm-desktop-ffmpeg-sys/`, `crates/jetkvm-desktop-video/src/decode/linux/vaapi.rs`,
   `.cargo/config.toml`, `.goreleaser.yaml`, `licenses/NOTICE.md`
 - [Implib.so](https://github.com/yugr/Implib.so)
 - [ADR 8](0008-vulkan-video-on-linux.md) for the order of the Linux backends

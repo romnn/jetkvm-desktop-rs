@@ -19,10 +19,10 @@ use std::time::Duration;
 
 use clap::Parser as _;
 use color_eyre::eyre::{self, WrapErr as _};
-use jetkvm_client::address::DeviceAddress;
-use jetkvm_client::session::{Cipher, Session, SessionEvent};
-use jetkvm_client::system_state::{Broker, Feed, Login};
-use jetkvm_video::{Acceleration, Scaling};
+use jetkvm_desktop_client::address::DeviceAddress;
+use jetkvm_desktop_client::session::{Cipher, Session, SessionEvent};
+use jetkvm_desktop_client::system_state::{Broker, Feed, Login};
+use jetkvm_desktop_video::{Acceleration, Scaling};
 use tokio::sync::watch;
 use winit::event_loop::EventLoop;
 
@@ -111,9 +111,9 @@ pub enum UserEvent {
     /// The guest terminal sent output or ended.
     Terminal(TerminalEvent),
     /// What the current session's device offers to power the target with.
-    Power(jetkvm_client::power::Power),
+    Power(jetkvm_desktop_client::power::Power),
     /// What the current session's power extension reported as the session connected.
-    PowerReading(jetkvm_client::power::Reading),
+    PowerReading(jetkvm_desktop_client::power::Reading),
     /// The user picked an item of the Machine menu.
     Menu(MenuPick),
     /// The power action sent last ended: sent, or why its outcome is unknown.

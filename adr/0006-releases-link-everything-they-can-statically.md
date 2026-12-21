@@ -35,7 +35,7 @@ They link FFmpeg statically, built by `scripts/build-ffmpeg.sh` from pinned, che
   Neither links a library into the binary, so it needs no more than glibc's `libc`, `libm`, `libpthread` and `libdl` and the dynamic loader.
 - No VAAPI: FFmpeg links libva rather than loading it, and libva cannot be linked statically here.
 
-`FFMPEG_DIR` names the prefix for `ffmpeg-sys-next`, and the `static-ffmpeg` feature of `jetkvm-video` makes it link that prefix statically.
+`FFMPEG_DIR` names the prefix for `ffmpeg-sys-next`, and the `static-ffmpeg` feature of `jetkvm-desktop-video` makes it link that prefix statically.
 Development builds and CI link the system's FFmpeg without the feature, so building from source needs only the distribution's development packages.
 
 macOS and Windows link no FFmpeg (ADR 3).
@@ -52,5 +52,5 @@ Every archive carries the LGPL text and a notice, and every release attaches the
 
 ## References
 
-- `scripts/build-ffmpeg.sh`, `.goreleaser.yaml`, `crates/jetkvm-video/Cargo.toml`, `licenses/NOTICE.md`
+- `scripts/build-ffmpeg.sh`, `.goreleaser.yaml`, `crates/jetkvm-desktop-video/Cargo.toml`, `licenses/NOTICE.md`
 - [ADR 3](0003-hardware-decoding-per-platform.md) for the decoders per platform

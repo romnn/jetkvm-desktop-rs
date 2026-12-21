@@ -14,17 +14,17 @@ The workspace has three crates:
 
 | Crate | Owns | May not depend on |
 |---|---|---|
-| `jetkvm-client` | HTTP login, WebSocket signaling, the WebRTC session, JSON-RPC, the binary HID protocol, the OS Services channels | any graphics, window, UI or decoder crate |
-| `jetkvm-video` | hardware decoding and the wgpu pass that draws a decoded frame | winit, egui |
+| `jetkvm-desktop-client` | HTTP login, WebSocket signaling, the WebRTC session, JSON-RPC, the binary HID protocol, the OS Services channels | any graphics, window, UI or decoder crate |
+| `jetkvm-desktop-video` | hardware decoding and the wgpu pass that draws a decoded frame | winit, egui |
 | `jetkvm-desktop` | the window, input mapping, panels, and the threads that connect the other two | (nothing) |
 
-`jetkvm-video` does not depend on `jetkvm-client` either: the app hands it encoded access units, so the decoder knows nothing about WebRTC.
+`jetkvm-desktop-video` does not depend on `jetkvm-desktop-client` either: the app hands it encoded access units, so the decoder knows nothing about WebRTC.
 
 `depfence check` enforces these boundaries in the lint workflow (`depfence.toml`).
 
 ## Consequences
 
-- Mapping winit key codes to USB HID usages lives in the app, because it needs winit; the HID usages themselves are protocol and live in `jetkvm-client`.
+- Mapping winit key codes to USB HID usages lives in the app, because it needs winit; the HID usages themselves are protocol and live in `jetkvm-desktop-client`.
 - The wgpu device is created by the app, which owns the window and the surface, and is lent to the renderer.
 
 ## References

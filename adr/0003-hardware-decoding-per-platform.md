@@ -30,7 +30,7 @@ Each platform has one best decoder, and each delivers its frames in a different 
 
 ### The decoded frame owns its storage
 
-`jetkvm-video` hands out one opaque `DecodedFrame` with private platform storage: owned host planes on Linux and Windows, a retained and locked CoreVideo buffer on macOS.
+`jetkvm-desktop-video` hands out one opaque `DecodedFrame` with private platform storage: owned host planes on Linux and Windows, a retained and locked CoreVideo buffer on macOS.
 The frame carries its size, crop and colour metadata, which drive the texture size and the conversion shader.
 The renderer keeps whatever backs a frame alive until the GPU has finished the submission that samples it, so replacing the newest frame can never free an image in use.
 
@@ -64,6 +64,6 @@ Only the modules that wrap FFmpeg, VideoToolbox, CoreVideo, Media Foundation or 
 
 ## References
 
-- `crates/jetkvm-video/src/decode`, `crates/jetkvm-video/src/frame.rs`.
+- `crates/jetkvm-desktop-video/src/decode`, `crates/jetkvm-desktop-video/src/frame.rs`.
 - FFmpeg licensing: <https://ffmpeg.org/legal.html>
 - Direct3D 11 video decoding in Media Foundation: <https://learn.microsoft.com/windows/win32/medfound/supporting-direct3d-11-video-decoding-in-media-foundation>

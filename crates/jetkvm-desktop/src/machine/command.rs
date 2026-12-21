@@ -5,10 +5,10 @@ use std::io::{IsTerminal as _, Write as _};
 
 use clap::ValueEnum as _;
 use color_eyre::eyre::{self, WrapErr as _};
-use jetkvm_client::address::DeviceAddress;
-use jetkvm_client::auth::{self, Login, LoginError};
-use jetkvm_client::power::{Action, Offer, Power};
-use jetkvm_client::session::{
+use jetkvm_desktop_client::address::DeviceAddress;
+use jetkvm_desktop_client::auth::{self, Login, LoginError};
+use jetkvm_desktop_client::power::{Action, Offer, Power};
+use jetkvm_desktop_client::session::{
     Cipher, ConnectError, Session, SessionEvent, SessionOptions, VideoCodecs,
 };
 use tokio::sync::mpsc;
@@ -268,7 +268,7 @@ fn confirmed(question: &str) -> eyre::Result<bool> {
 mod tests {
     use super::*;
     use googletest::prelude::*;
-    use jetkvm_client::power::{Extension, WakeOnLanDevice};
+    use jetkvm_desktop_client::power::{Extension, WakeOnLanDevice};
 
     fn offers(extension: Option<Extension>, names: &[&str]) -> Vec<Offer> {
         Power {

@@ -36,7 +36,7 @@ cfg_select! {
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::time::Duration;
 
-use jetkvm_client::audio::{AudioCodec, EncodedAudio, UsbIdentity};
+use jetkvm_desktop_client::audio::{AudioCodec, EncodedAudio, UsbIdentity};
 use winit::event_loop::EventLoopProxy;
 
 use crate::UserEvent;

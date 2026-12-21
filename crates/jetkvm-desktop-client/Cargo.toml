@@ -1,5 +1,5 @@
 [package]
-name = "jetkvm-client"
+name = "jetkvm-desktop-client"
 description = "Connects to a JetKVM device: login, WebRTC signaling, JSON-RPC, HID input and OS Services channels"
 version.workspace = true
 edition.workspace = true

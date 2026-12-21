@@ -2,7 +2,7 @@
 
 use std::sync::LazyLock;
 
-use jetkvm_client::audio::AudioCodec;
+use jetkvm_desktop_client::audio::AudioCodec;
 use nanoaudio_g722::G722Decoder;
 
 /// The decoder of one stream; G.722 keeps state from packet to packet.

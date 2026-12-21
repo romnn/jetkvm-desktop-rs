@@ -72,8 +72,8 @@ makes unnecessary.
 ## Measurements
 
 GPU time of the video pass alone, per draw, from timestamp queries, with
-`cargo run --release -p jetkvm-video --example scaling -- [--nv12] <file.h265> [dir]`, drawing a
-4K picture of a desktop; median / p99 in ms over 100 draws.
+`cargo run --release -p jetkvm-desktop-video --example scaling -- [--nv12] <file.h265> [dir]`,
+drawing a 4K picture of a desktop; median / p99 in ms over 100 draws.
 With `--nv12` the example draws a hardware decoder's picture read back to host memory: it shares
 no Vulkan device with a decoder, so it never draws the Vulkan decoder's pictures kept on the GPU,
 which the app samples where they are.
@@ -164,6 +164,6 @@ spilling out of registers.
 
 ## References
 
-- `crates/jetkvm-video/src/video.wgsl`, `crates/jetkvm-video/src/render.rs`
-- `crates/jetkvm-video/examples/scaling.rs`
+- `crates/jetkvm-desktop-video/src/video.wgsl`, `crates/jetkvm-desktop-video/src/render.rs`
+- `crates/jetkvm-desktop-video/examples/scaling.rs`
 - Chroma siting: FFmpeg's `AVChromaLocation`, Vulkan's `VkChromaLocation`

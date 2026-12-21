@@ -31,6 +31,6 @@ The video is drawn by our own shader, which also converts the decoder's YUV plan
 
 ## References
 
-- `crates/jetkvm-desktop` (the app), `crates/jetkvm-video/src/render.rs` (the video pass).
+- `crates/jetkvm-desktop` (the app), `crates/jetkvm-desktop-video/src/render.rs` (the video pass).
 - GPUI external surfaces on Windows: <https://github.com/zed-industries/zed/discussions/64849>
 - iced `Shader` widget: <https://docs.iced.rs/iced/widget/shader/index.html>

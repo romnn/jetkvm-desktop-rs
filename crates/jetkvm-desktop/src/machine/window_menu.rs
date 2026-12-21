@@ -1,6 +1,6 @@
 //! The Machine menu in the status panel, where the window has no menu bar of its own.
 
-use jetkvm_client::power::Offer;
+use jetkvm_desktop_client::power::Offer;
 use winit::event_loop::{EventLoopBuilder, EventLoopProxy};
 
 use super::label;

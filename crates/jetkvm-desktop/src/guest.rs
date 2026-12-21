@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use jetkvm_client::guest::{self, CLIPBOARD_MAX_BYTES, ClipboardStatus};
-use jetkvm_client::session::Session;
+use jetkvm_desktop_client::guest::{self, CLIPBOARD_MAX_BYTES, ClipboardStatus};
+use jetkvm_desktop_client::session::Session;
 use tokio::sync::Semaphore;
 use winit::event_loop::EventLoopProxy;
 

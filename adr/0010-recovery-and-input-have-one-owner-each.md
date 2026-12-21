@@ -73,5 +73,5 @@ lost on a write error while the session went on.
 
 ## References
 
-- `crates/jetkvm-client/src/session/`, `crates/jetkvm-video/src/decode/store.rs`,
-  `crates/jetkvm-video/src/decode/stream.rs`, `crates/jetkvm-desktop/src/pipeline.rs`.
+- `crates/jetkvm-desktop-client/src/session/`, `crates/jetkvm-desktop-video/src/decode/store.rs`,
+  `crates/jetkvm-desktop-video/src/decode/stream.rs`, `crates/jetkvm-desktop/src/pipeline.rs`.

@@ -8,10 +8,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use jetkvm_client::session::{
+use jetkvm_desktop_client::session::{
     EncodedFrame, Intake, KEYFRAME_RETRY, LATENCY_LOG, Session, VideoCodec,
 };
-use jetkvm_video::{AccessUnit, Codec, DecodedFrame, Decoder, FrameSize, VideoContext};
+use jetkvm_desktop_video::{AccessUnit, Codec, DecodedFrame, Decoder, FrameSize, VideoContext};
 use parking_lot::Mutex;
 use winit::event_loop::EventLoopProxy;
 

@@ -54,7 +54,7 @@ frozen while the browser, which never asks again while a keyframe is on its way,
 
 ## References
 
-- `crates/jetkvm-desktop/src/pipeline.rs`, `crates/jetkvm-client/src/session/mod.rs`, and
+- `crates/jetkvm-desktop/src/pipeline.rs`, `crates/jetkvm-desktop-client/src/session/mod.rs`, and
   `src/streams/register_nack.rs` of the str0m fork.
 - Firmware: <https://github.com/jetkvm/kvm/blob/release/0.5.12/video_keyframe.go>,
   <https://github.com/jetkvm/kvm/blob/release/0.5.12/internal/osservices/video.go>.

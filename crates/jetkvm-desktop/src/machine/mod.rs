@@ -20,9 +20,9 @@ cfg_select! {
     }
 }
 
-use jetkvm_client::address::DeviceAddress;
-use jetkvm_client::power::{Action, AtxState, DcState, Offer, Power, Reading};
-use jetkvm_client::session::Session;
+use jetkvm_desktop_client::address::DeviceAddress;
+use jetkvm_desktop_client::power::{Action, AtxState, DcState, Offer, Power, Reading};
+use jetkvm_desktop_client::session::Session;
 use winit::event_loop::EventLoopProxy;
 
 use crate::UserEvent;
@@ -293,7 +293,7 @@ fn on_off(lit: bool) -> &'static str {
 mod tests {
     use super::*;
     use googletest::prelude::*;
-    use jetkvm_client::power::{Extension, WakeOnLanDevice};
+    use jetkvm_desktop_client::power::{Extension, WakeOnLanDevice};
 
     fn power(extension: Option<Extension>, names: &[&str]) -> Power {
         Power {

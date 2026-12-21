@@ -2,13 +2,13 @@
 # behind their crates, so any of them can be swapped without touching the others.
 
 [[tool.cargo.forbid]]
-root = "jetkvm-client"
+root = "jetkvm-desktop-client"
 crates = ["winit", "wgpu", "egui", "egui-*", "jetkvm-desktop-ffmpeg-sys", "objc2*", "arboard", "vt100"]
 reason = "the client speaks the device's protocol and knows no window, renderer, decoder or UI"
 
 [[tool.cargo.forbid]]
-root = "jetkvm-video"
-crates = ["winit", "egui", "egui-*", "jetkvm-client", "str0m"]
+root = "jetkvm-desktop-video"
+crates = ["winit", "egui", "egui-*", "jetkvm-desktop-client", "str0m"]
 reason = "the video crate decodes and draws frames and knows no window toolkit, UI or connection"
 
 [[tool.cargo.restrict]]
@@ -23,22 +23,22 @@ reason = "only the app crate knows the UI library"
 
 [[tool.cargo.restrict]]
 crate = "jetkvm-desktop-ffmpeg-sys"
-only = ["jetkvm-video"]
+only = ["jetkvm-desktop-video"]
 reason = "FFmpeg's unsafe interface stays inside the video crate's decoder module"
 
 [[tool.cargo.restrict]]
 crate = "objc2-core-media"
-only = ["jetkvm-video"]
+only = ["jetkvm-desktop-video"]
 reason = "Apple's decoder frameworks stay inside the video crate's decoder module"
 
 [[tool.cargo.restrict]]
 crate = "objc2-core-video"
-only = ["jetkvm-video"]
+only = ["jetkvm-desktop-video"]
 reason = "Apple's decoder frameworks stay inside the video crate's decoder module"
 
 [[tool.cargo.restrict]]
 crate = "objc2-video-toolbox"
-only = ["jetkvm-video"]
+only = ["jetkvm-desktop-video"]
 reason = "Apple's decoder frameworks stay inside the video crate's decoder module"
 
 [[tool.cargo.restrict]]
@@ -58,12 +58,12 @@ reason = "Core Audio stays inside the app crate's audio module"
 
 [[tool.cargo.restrict]]
 crate = "objc2-core-foundation"
-only = ["jetkvm-video", "jetkvm-desktop"]
+only = ["jetkvm-desktop-video", "jetkvm-desktop"]
 reason = "Core Foundation's types stay inside the video crate's decoder and the app crate's audio module"
 
 [[tool.cargo.restrict]]
 crate = "windows"
-only = ["jetkvm-video", "jetkvm-desktop"]
+only = ["jetkvm-desktop-video", "jetkvm-desktop"]
 reason = "Windows APIs stay inside the video crate's decoder module and the app crate's audio module"
 
 [[tool.cargo.restrict]]
@@ -78,5 +78,5 @@ reason = "only the app crate plays audio"
 
 [[tool.cargo.restrict]]
 crate = "str0m"
-only = ["jetkvm-client"]
+only = ["jetkvm-desktop-client"]
 reason = "only the client speaks WebRTC"

@@ -20,7 +20,7 @@
 //!
 //! A stream opens only on a [`SafeEndpoint`], which only [`select`] makes.
 
-use jetkvm_client::audio::UsbIdentity;
+use jetkvm_desktop_client::audio::UsbIdentity;
 
 /// The USB IDs every JetKVM presents by default: the Linux Foundation's multifunction
 /// composite gadget, which other Linux gadgets may share.

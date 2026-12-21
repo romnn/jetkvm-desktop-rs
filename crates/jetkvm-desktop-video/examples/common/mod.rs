@@ -1,6 +1,6 @@
 //! What the examples share: reading Annex B files.
 
-use jetkvm_video::Codec;
+use jetkvm_desktop_video::Codec;
 
 /// Returns the codec of the Annex B file at `path` from its extension: H.264 for `.h264`,
 /// H.265 otherwise.

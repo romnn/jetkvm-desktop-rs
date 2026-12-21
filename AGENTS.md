@@ -1,13 +1,16 @@
 # Agent instructions
 
-`jetkvm-desktop` is a native desktop client for JetKVM devices, in three crates:
+`jetkvm-desktop` is a native desktop client for JetKVM devices, in these crates, each named with the
+`jetkvm-desktop` prefix:
 
-- `crates/jetkvm-client`: the device protocol, from login and WebRTC to HID input and the OS
-  Services channels.
-- `crates/jetkvm-video`: hardware decoding per platform, and drawing frames with wgpu.
+- `crates/jetkvm-desktop-client`: the device protocol, from login and WebRTC to HID input and the
+  OS Services channels.
+- `crates/jetkvm-desktop-video`: hardware decoding per platform, and drawing frames with wgpu.
+- `crates/jetkvm-desktop-ffmpeg-sys`: the static FFmpeg that the Linux decoder links, built from a
+  pinned recipe, and its bindings.
 - `crates/jetkvm-desktop`: the window, input and panels, the only crate that knows winit and egui.
-- `crates/offscreen`: draws with wgpu into an offscreen target and reads it back, for the
-  renderer's GPU tests and its scaling benchmark only.
+- `crates/jetkvm-desktop-offscreen`: draws with wgpu into an offscreen target and reads it back,
+  for the renderer's GPU tests and its scaling benchmark only.
 
 ## Decisions
 
@@ -43,10 +46,11 @@ on every pull request.
 
 ## Testing against a device
 
-- `cargo run --example probe -p jetkvm-client -- <address>` connects, records a few seconds of
-  video, counts the audio packets beside it without playing them, and prints the device's video
-  state.
-- `cargo run --example guest -p jetkvm-client -- <address>` exercises OS Services end to end.
+- `cargo run --example probe -p jetkvm-desktop-client -- <address>` connects, records a few
+  seconds of video, counts the audio packets beside it without playing them, and prints the
+  device's video state.
+- `cargo run --example guest -p jetkvm-desktop-client -- <address>` exercises OS Services end to
+  end.
   It replaces the target's clipboard for a moment, runs a command in a terminal, and saves a test
   file of 8.7 MB in the target's Downloads folder.
 
@@ -55,6 +59,8 @@ Both take over the device from any other client while they run.
 With `RUST_LOG=info,jetkvm_desktop=debug`, the app logs once a second the frames drawn per second,
 the time from a frame's first packet to the decoder handing it out, and the time to its submission
 for display.
+A filter matches targets by prefix, so `jetkvm_desktop` takes in the debug lines of
+`jetkvm_desktop_client` and `jetkvm_desktop_video` too.
 With `--hud`, it also logs each text the HUD shows.
 With `jetkvm_latency=debug` too, it logs an `access unit` line where each access unit's way ends:
 `dropped` at the full decoder queue, `expired` when it waited too long for the decoder,
@@ -67,22 +73,23 @@ after any GPU copy of it had finished, and when the renderer took it and `presen
 A session times its access units only while `jetkvm_latency` is on.
 The firmware stamps a gap of over a second between the pictures it sends as one frame of RTP time,
 so drift jumps by each such gap, as after a keyframe request, without the pictures arriving late.
-Every surface reconfigure logs its reason and how long it waited for the decoder's queues;
-`jetkvm_client=debug` adds each keyframe request.
+Every surface reconfigure logs its reason and how long it waited for the decoder's queues, and every
+keyframe request is logged.
 
 To measure the GPU time of each scaling algorithm, run
-`cargo run --release -p jetkvm-video --example scaling -- clip.h265 [dir]`, which also writes what
-each draws at 800x450 to `dir`; `--nv12` draws a hardware decoder's NV12 picture, read back to
-host memory, instead of a software one's planar picture, and the example prints the backend and
-layout it got.
+`cargo run --release -p jetkvm-desktop-video --example scaling -- clip.h265 [dir]`, which also
+writes what each draws at 800x450 to `dir`; `--nv12` draws a hardware decoder's NV12 picture, read
+back to host memory, instead of a software one's planar picture, and the example prints the
+backend and layout it got.
 It shares no Vulkan device with a decoder, so it never draws pictures kept on the GPU.
 `WGPU_ADAPTER_NAME=llvmpipe` measures on lavapipe, on the CPU, where `--draws 20` keeps it short.
 The renderer's checks that draw on a GPU are ignored by default:
-`cargo nextest run -p jetkvm-video --run-ignored all render::` runs them where an adapter is.
+`cargo nextest run -p jetkvm-desktop-video --run-ignored all render::` runs them where an adapter
+is.
 
 To measure whether a CPU keeps up in software, decode an Annex B file with
-`cargo run --release -p jetkvm-video --example decode -- clip.h265`, under `taskset` to limit the
-cores; `--hardware` decodes through the hardware backends instead.
+`cargo run --release -p jetkvm-desktop-video --example decode -- clip.h265`, under `taskset` to
+limit the cores; `--hardware` decodes through the hardware backends instead.
 
 ## Releases and the changelog
 

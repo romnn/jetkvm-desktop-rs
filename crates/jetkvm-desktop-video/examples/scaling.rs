@@ -2,7 +2,7 @@
 //! into targets from a single pixel to beyond its size, and writes what each draws at 800x450
 //! to PPM files to compare.
 //!
-//! Usage: `cargo run --release -p jetkvm-video --example scaling -- [--nv12] [--draws <n>]
+//! Usage: `cargo run --release -p jetkvm-desktop-video --example scaling -- [--nv12] [--draws <n>]
 //! <file.h265> [dir]`
 //!
 //! The picture is the file's 30th, decoded in software, or with `--nv12` by a hardware
@@ -18,10 +18,10 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use jetkvm_video::{
+use jetkvm_desktop_offscreen::{Gpu, Target};
+use jetkvm_desktop_video::{
     AccessUnit, DecodedFrame, Decoder, Scaling, VideoContext, VideoRenderer, Viewport,
 };
-use offscreen::{Gpu, Target};
 
 mod common;
 
@@ -159,7 +159,11 @@ struct Decoded {
 
 /// Prints a table of the median and 99th percentile GPU time of `draws` draws per algorithm
 /// and target size.
-fn table(gpu: &Gpu, renderer: &VideoRenderer, draws: u32) -> Result<(), offscreen::Error> {
+fn table(
+    gpu: &Gpu,
+    renderer: &VideoRenderer,
+    draws: u32,
+) -> Result<(), jetkvm_desktop_offscreen::Error> {
     println!("GPU time per draw, median / p99, in ms, over {draws} draws:");
     print!("{:>11}", "");
     for &scaling in Scaling::all() {
@@ -220,7 +224,7 @@ fn time(
     size: [u32; 2],
     scaling: Scaling,
     draws: u32,
-) -> Result<Vec<f64>, offscreen::Error> {
+) -> Result<Vec<f64>, jetkvm_desktop_offscreen::Error> {
     let [width, height] = size;
     let target = Target::new(gpu, width, height, FORMAT);
     let queries = gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
