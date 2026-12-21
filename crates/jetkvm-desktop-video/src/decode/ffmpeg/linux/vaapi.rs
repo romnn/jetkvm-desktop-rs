@@ -11,9 +11,9 @@ use std::ffi::{CStr, c_char};
 
 use jetkvm_desktop_ffmpeg_sys as ffi;
 
-use super::ffmpeg::Frame;
-use super::readback::HostReadback;
-use super::{Backend, DecodeError, Hardware};
+use crate::decode::ffmpeg::owned::Frame;
+use crate::decode::ffmpeg::readback::HostReadback;
+use crate::decode::ffmpeg::{Backend, DecodeError, Hardware};
 use crate::frame::Picture;
 
 /// The libraries FFmpeg's VAAPI calls go to, in the order they load: libva-drm needs libva.

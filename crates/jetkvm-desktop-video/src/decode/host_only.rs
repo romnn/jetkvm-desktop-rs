@@ -20,14 +20,6 @@ impl VideoContext {
         }
     }
 
-    #[cfg_attr(
-        windows,
-        expect(
-            dead_code,
-            reason = "Windows has no software decoder yet, so it decodes in hardware whatever \
-                      is asked"
-        )
-    )]
     pub(crate) fn acceleration(&self) -> Acceleration {
         self.acceleration
     }

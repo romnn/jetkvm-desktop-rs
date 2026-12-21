@@ -1,0 +1,3 @@
+# The FFmpeg recipe runs under a POSIX shell, on Windows too, which reads a carriage return as
+# part of each line.
+*.sh text eol=lf

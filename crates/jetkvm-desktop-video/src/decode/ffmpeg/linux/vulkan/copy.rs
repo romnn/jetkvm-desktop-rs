@@ -15,9 +15,9 @@ use jetkvm_desktop_ffmpeg_sys as ffi;
 
 use super::planes::{PlanePool, PlaneSet};
 use super::{SharedVulkan, frames_context, vulkan_error};
-use crate::decode::linux::DecodeError;
-use crate::decode::linux::ffmpeg::Frame;
-use crate::decode::linux::visible::{Region, Visible};
+use crate::decode::ffmpeg::DecodeError;
+use crate::decode::ffmpeg::owned::Frame;
+use crate::decode::ffmpeg::visible::{Region, Visible};
 use crate::frame::FrameSize;
 
 /// How long the decoder thread waits for a copy, far beyond the milliseconds a decode and a

@@ -6,8 +6,8 @@
 - `crates/jetkvm-desktop-client`: the device protocol, from login and WebRTC to HID input and the
   OS Services channels.
 - `crates/jetkvm-desktop-video`: hardware decoding per platform, and drawing frames with wgpu.
-- `crates/jetkvm-desktop-ffmpeg-sys`: the static FFmpeg that the Linux decoder links, built from a
-  pinned recipe, and its bindings.
+- `crates/jetkvm-desktop-ffmpeg-sys`: the static FFmpeg that the Linux and Windows decoder links,
+  built from a pinned recipe, and its bindings.
 - `crates/jetkvm-desktop`: the window, input and panels, the only crate that knows winit and egui.
 - `crates/jetkvm-desktop-offscreen`: draws with wgpu into an offscreen target and reads it back,
   for the renderer's GPU tests and its scaling benchmark only.
@@ -36,10 +36,12 @@ Run these before calling a change done:
 - `task test`
 - `task typos`
 
-Every Linux build links the static FFmpeg that `crates/jetkvm-desktop-ffmpeg-sys` builds from its
-pinned recipe, `build-ffmpeg.sh`, into `target/ffmpeg` the first time and after the recipe changes
-([ADR 19](adr/0019-every-linux-build-links-one-static-ffmpeg.md)); `task deps:linux` installs the
+Every Linux and Windows build links the static FFmpeg that `crates/jetkvm-desktop-ffmpeg-sys`
+builds from its pinned recipe, `build-ffmpeg.sh`, into `target/ffmpeg` the first time and after the
+recipe changes ([ADR 19](adr/0019-every-linux-build-links-one-static-ffmpeg.md),
+[ADR 20](adr/0020-windows-decodes-through-the-same-ffmpeg.md)); `task deps:linux` installs the
 packages that needs, libclang included.
+On Windows, build with Rust's GNU toolchain in an MSYS2 MINGW64 shell, as the README describes.
 `task build:goreleaser` cross-builds every release target in a container, the static FFmpeg of
 [ADR 6](adr/0006-releases-link-everything-they-can-statically.md) included; the `build` workflow runs it
 on every pull request.

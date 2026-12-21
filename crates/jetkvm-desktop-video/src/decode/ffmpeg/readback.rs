@@ -1,12 +1,12 @@
 //! Decoding on an FFmpeg hardware device whose pictures are read back to host memory, which
-//! the `nvdec` and `vaapi` backends share.
+//! Linux's `nvdec` and `vaapi` backends and Windows' `d3d11va` share.
 
 use std::ptr;
 
 use jetkvm_desktop_ffmpeg_sys as ffi;
 
-use super::ffmpeg::{BufferRef, Frame, check};
 use super::host::HostPicture;
+use super::owned::{BufferRef, Frame, check};
 use super::{Backend, DecodeError, Hardware};
 use crate::frame::Picture;
 

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Windows decodes on the CPU where the GPU cannot.** Windows decodes through the same FFmpeg as
+  Linux, in hardware through Direct3D 11 and otherwise in software, so a GPU without a usable
+  decoder no longer shows no video, and H.265 no longer needs the HEVC Video Extensions from the
+  Microsoft Store.
+  After a lost packet it starts afresh at the next keyframe, as Linux does.
+- **Breaking:** building from source on Windows needs Rust's GNU toolchain in MSYS2; the MSVC
+  toolchain is no longer supported.
 - **Building from source on Linux needs no FFmpeg from the distribution.** The build compiles the
   release's static FFmpeg itself, the first time, so every Linux build decodes with the release's
   backends, VAAPI included, which loads the system's libva only when it opens.

@@ -34,10 +34,10 @@ use parking_lot::Mutex;
 use self::copy::Copier;
 use self::planes::PlaneSet;
 use self::queues::QueuePlan;
-use super::ffmpeg::Frame;
-use super::visible::Visible;
-use super::{Backend, DecodeError, Hardware};
 use crate::decode::Acceleration;
+use crate::decode::ffmpeg::owned::Frame;
+use crate::decode::ffmpeg::visible::Visible;
+use crate::decode::ffmpeg::{Backend, DecodeError, Hardware};
 use crate::frame::{Codec, ColorSpace, FrameSize, Picture, PlaneTextures};
 
 pub use self::device::request_device;

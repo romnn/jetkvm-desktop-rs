@@ -9,10 +9,13 @@ use std::sync::atomic::AtomicU64;
 use crate::frame::{AccessUnit, DecodedFrame};
 
 cfg_select! {
-    target_os = "linux" => {
-        #[expect(unsafe_code, reason = "FFmpeg and Vulkan are C libraries reached through raw FFI")]
-        pub(crate) mod linux;
-        pub(crate) use linux as platform;
+    any(target_os = "linux", windows) => {
+        #[expect(
+            unsafe_code,
+            reason = "FFmpeg, and Vulkan on Linux, are C libraries reached through raw FFI"
+        )]
+        pub(crate) mod ffmpeg;
+        pub(crate) use ffmpeg as platform;
     }
     target_os = "macos" => {
         #[expect(
@@ -22,14 +25,6 @@ cfg_select! {
         )]
         pub(crate) mod macos;
         pub(crate) use macos as platform;
-    }
-    windows => {
-        #[expect(
-            unsafe_code,
-            reason = "Media Foundation and Direct3D 11 are COM interfaces reached through raw FFI"
-        )]
-        pub(crate) mod windows;
-        pub(crate) use windows as platform;
     }
     _ => {
         pub(crate) mod unsupported;
@@ -47,7 +42,7 @@ mod annex_b;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod store;
 // The decoders that try several backends in turn.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod fallback;
 // The decoders that are sent whole Annex B pictures, with the parameter sets they lack.
 #[cfg(any(target_os = "linux", windows))]

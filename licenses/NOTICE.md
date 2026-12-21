@@ -1,7 +1,7 @@
 # Third-party notice
 
-The Linux binaries of `jetkvm-desktop` contain [FFmpeg](https://ffmpeg.org) 9.1, linked statically
-and licensed under the GNU Lesser General Public License version 2.1 or later, whose text is in
+The Linux and Windows binaries of `jetkvm-desktop` contain [FFmpeg](https://ffmpeg.org) 9.1,
+linked statically and licensed under the GNU Lesser General Public License version 2.1 or later, whose text is in
 [`LGPL-2.1.txt`](LGPL-2.1.txt).
 
 - **FFmpeg's source:** each release attaches the `ffmpeg-9.1.tar.xz` it was built from, unmodified.

@@ -1,6 +1,6 @@
 # 19. Every Linux build links one pinned static FFmpeg, which reaches libva only when VAAPI opens
 
-**Status:** proposed · **Date:** 2026-12-21
+**Status:** proposed, extended to Windows by [ADR 20](0020-windows-decodes-through-the-same-ffmpeg.md) · **Date:** 2026-12-21
 
 Supersedes how [ADR 6](0006-releases-link-everything-they-can-statically.md) builds and links
 FFmpeg: the rule that development builds and CI link the system's FFmpeg, the release's "No VAAPI",
@@ -78,7 +78,8 @@ a call to a newer function is either left out by FFmpeg's version checks or does
 
 ## References
 
-- `crates/jetkvm-desktop-ffmpeg-sys/`, `crates/jetkvm-desktop-video/src/decode/linux/vaapi.rs`,
+- `crates/jetkvm-desktop-ffmpeg-sys/`,
+  `crates/jetkvm-desktop-video/src/decode/ffmpeg/linux/vaapi.rs`,
   `.cargo/config.toml`, `.goreleaser.yaml`, `licenses/NOTICE.md`
 - [Implib.so](https://github.com/yugr/Implib.so)
 - [ADR 8](0008-vulkan-video-on-linux.md) for the order of the Linux backends

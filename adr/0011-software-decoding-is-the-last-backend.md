@@ -1,6 +1,6 @@
 # 11. Software decoding is the last backend
 
-**Status:** proposed · **Date:** 2026-12-19
+**Status:** proposed, partly superseded by [ADR 20](0020-windows-decodes-through-the-same-ffmpeg.md) · **Date:** 2026-12-19
 
 Supersedes the sentence of [ADR 3](0003-hardware-decoding-per-platform.md) that there is no
 software decoder, and refines "No frame is lost" in
@@ -173,8 +173,8 @@ since no input may be sent to the machine the device is attached to.
 
 ## References
 
-- `crates/jetkvm-desktop-video/src/decode/linux/software.rs`
-- `crates/jetkvm-desktop-video/src/decode/linux/host.rs`
+- `crates/jetkvm-desktop-video/src/decode/ffmpeg/software.rs`
+- `crates/jetkvm-desktop-video/src/decode/ffmpeg/host.rs`
 - `crates/jetkvm-desktop-video/src/decode/fallback.rs`
 - `crates/jetkvm-desktop-video/examples/decode.rs`
 - `MAX_UNIT_WAIT` in `crates/jetkvm-desktop/src/pipeline.rs`

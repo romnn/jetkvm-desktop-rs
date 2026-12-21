@@ -63,8 +63,8 @@ reason = "Core Foundation's types stay inside the video crate's decoder and the 
 
 [[tool.cargo.restrict]]
 crate = "windows"
-only = ["jetkvm-desktop-video", "jetkvm-desktop"]
-reason = "Windows APIs stay inside the video crate's decoder module and the app crate's audio module"
+only = ["jetkvm-desktop"]
+reason = "Windows APIs stay inside the app crate's audio module"
 
 [[tool.cargo.restrict]]
 crate = "cpal"

@@ -178,13 +178,6 @@ pub(super) enum Chain<'a> {
 
 impl<'a> Chain<'a> {
     /// Returns the sequence parameter set, which says which sequence the picture belongs to.
-    #[cfg_attr(
-        windows,
-        expect(
-            dead_code,
-            reason = "Windows has one decoder, so no backend choice is kept per sequence"
-        )
-    )]
     pub(super) fn sequence(self) -> &'a [u8] {
         let (Self::H264 { sequence, .. } | Self::H265 { sequence, .. }) = self;
         sequence

@@ -1,6 +1,6 @@
 [package]
 name = "jetkvm-desktop-ffmpeg-sys"
-description = "Builds the pinned static FFmpeg that Linux builds link, and binds its decoder"
+description = "Builds the pinned static FFmpeg for Linux and Windows, and binds its decoder"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
