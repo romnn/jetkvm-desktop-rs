@@ -29,8 +29,8 @@ track.
    It serves NVIDIA drivers without Vulkan video.
 3. `vaapi`: VAAPI, each picture read back to host memory.
 
-Each lives in its own module under `decode/linux/`; the packet, codec and recovery loop is shared and
-has no feature gates.
+Each lives in its own module under `decode/ffmpeg/linux/`; the packet, codec and recovery loop is
+shared and has no feature gates.
 A Linux build without any backend fails to compile.
 
 A backend stays once it is built, as its own feature, whatever it measures today, because drivers
@@ -131,10 +131,10 @@ It refuses frames that keep their two planes in separate images, which the copy 
   as naming no queue, and FFmpeg 9 deprecates `lock_queue` for
   `VK_KHR_internally_synchronized_queues`, which the backend must adopt before FFmpeg drops it.
 - `ash` and `parking_lot` are dependencies of the `vulkan` feature only.
-- All `unsafe` Vulkan and FFmpeg code stays in `crates/jetkvm-desktop-video/src/decode/linux/`.
+- All `unsafe` Vulkan and FFmpeg code stays in `crates/jetkvm-desktop-video/src/decode/ffmpeg/`.
 
 ## References
 
 - [ADR 3](0003-hardware-decoding-per-platform.md), which this record extends for Linux.
-- `crates/jetkvm-desktop-video/src/decode/linux/`, `crates/jetkvm-desktop-video/src/render.rs`.
+- `crates/jetkvm-desktop-video/src/decode/ffmpeg/`, `crates/jetkvm-desktop-video/src/render.rs`.
 - FFmpeg's `AVVkFrame` and `AVVulkanDeviceContext`: `libavutil/hwcontext_vulkan.h`.

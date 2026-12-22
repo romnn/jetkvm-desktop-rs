@@ -24,7 +24,16 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                os: [ubuntu-latest, macos-latest, windows-latest]
+                os: [ubuntu-latest, macos-latest]
+                shell: [bash]
+                include:
+                    # Windows builds with Rust's GNU toolchain in MSYS2, whose shell runs the FFmpeg
+                    # recipe with the MinGW compiler.
+                    - os: windows-latest
+                      shell: msys2 {0}
+        defaults:
+            run:
+                shell: ${{ matrix.shell }}
         steps:
             - uses: actions/checkout@v7
             # Temporary files go on D:, the runner's work disk, instead of C:'s user temp directory.
@@ -34,6 +43,13 @@ jobs:
               run: |
                   "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
                   "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+            - uses: msys2/setup-msys2@v2
+              if: runner.os == 'Windows'
+              with:
+                  msystem: MINGW64
+                  path-type: inherit
+                  install: >-
+                      make diffutils mingw-w64-x86_64-gcc mingw-w64-x86_64-clang
             - uses: jdx/mise-action@v5
               with:
                   auto_update: true
@@ -46,14 +62,16 @@ jobs:
             # The static FFmpeg that jetkvm-desktop-ffmpeg-sys builds, rebuilt only when its recipe
             # changes.
             - uses: actions/cache@v6
-              if: runner.os == 'Linux'
+              if: runner.os != 'macOS'
               with:
                   path: target/ffmpeg
                   key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/jetkvm-desktop-ffmpeg-sys/build-ffmpeg.sh') }}
             - name: Install system libraries
               if: runner.os == 'Linux'
               run: task deps:linux
-            - uses: dtolnay/rust-toolchain@stable
+            - uses: dtolnay/rust-toolchain@master
+              with:
+                  toolchain: ${{ runner.os == 'Windows' && 'stable-x86_64-pc-windows-gnu' || 'stable' }}
             # The cache holds bindings generated with the image's libclang and system headers, which
             # their build scripts never regenerate, so every runner image gets its own cache.
             - name: Name the runner image

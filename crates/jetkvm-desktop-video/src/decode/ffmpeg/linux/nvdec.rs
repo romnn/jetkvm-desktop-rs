@@ -5,7 +5,7 @@
 
 use jetkvm_desktop_ffmpeg_sys as ffi;
 
-use super::readback::HostReadback;
+use crate::decode::ffmpeg::readback::HostReadback;
 
 pub(super) fn backend() -> HostReadback {
     HostReadback {

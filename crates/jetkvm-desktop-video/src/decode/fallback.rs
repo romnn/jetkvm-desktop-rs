@@ -1,5 +1,5 @@
 //! Which backend decodes a stream, the decoder open on it, and when the next backend takes
-//! over: the one owner of failover, which the Linux and macOS decoders share.
+//! over: the one owner of failover, which the FFmpeg and macOS decoders share.
 //!
 //! Neither the timing nor the code of a decoder's error says whose fault it is, so only
 //! progress decides: a backend that keeps failing to get past the picture it restarted at

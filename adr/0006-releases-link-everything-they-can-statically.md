@@ -1,6 +1,6 @@
 # 6. Releases link everything they can statically, and load only what the host must provide
 
-**Status:** proposed, partly superseded by [ADR 19](0019-every-linux-build-links-one-static-ffmpeg.md) · **Date:** 2026-12-18
+**Status:** proposed, partly superseded by [ADR 19](0019-every-linux-build-links-one-static-ffmpeg.md) and [ADR 20](0020-windows-decodes-through-the-same-ffmpeg.md) · **Date:** 2026-12-18
 
 ## Context
 

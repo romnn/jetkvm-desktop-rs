@@ -237,7 +237,7 @@ impl<T> Planes<T> {
     /// Returns the planes of the same layout, each made from this one's by `plane`, or the
     /// first error `plane` returns.
     #[cfg_attr(
-        not(target_os = "linux"),
+        not(any(target_os = "linux", windows)),
         expect(
             dead_code,
             reason = "only FFmpeg's host pictures check their planes one by one"
@@ -279,10 +279,7 @@ pub(crate) struct Plane<'a> {
 impl<'a> Plane<'a> {
     /// Returns the plane whose rows of `row_bytes` bytes lie back to back in `bytes`; a
     /// partial row at the end is left out.
-    #[cfg_attr(
-        not(any(test, windows)),
-        expect(dead_code, reason = "only Windows packs its planes")
-    )]
+    #[cfg(test)]
     pub(crate) fn packed(bytes: &'a [u8], row_bytes: u32) -> Self {
         let rows = bytes.len().checked_div(row_bytes as usize).unwrap_or(0);
         Self {
@@ -308,7 +305,7 @@ impl<'a> Plane<'a> {
     /// - The `row_bytes` bytes at `first + row * stride`, for every `row` below `rows`, must
     ///   be initialized and must not be written.
     #[cfg_attr(
-        not(any(test, target_os = "linux", target_os = "macos")),
+        not(any(test, target_os = "linux", target_os = "macos", windows)),
         expect(
             dead_code,
             reason = "only FFmpeg's and CoreVideo's buffers hold strided planes"

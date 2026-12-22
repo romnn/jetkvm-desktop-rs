@@ -64,19 +64,27 @@ It needs:
   Without one, the CPU decodes it, which for a 4K stream at 60 frames per second takes a fast core
   (see [ADR 11](adr/0011-software-decoding-is-the-last-backend.md)).
 - **macOS**, which decodes the video through VideoToolbox, in hardware where it can.
-- **Windows** with a GPU that decodes through DXVA.
-  H.265 also needs Microsoft's HEVC Video Extensions from the Microsoft Store.
+- **Windows**, which decodes the video through Direct3D 11 where the GPU can, and on the CPU
+  otherwise, like Linux.
 - **The device's web interface over plain HTTP**, which it serves by default.
   For a device with a password, the window asks for it and logs in once; the login lasts until
   the device ends it, or a login in a browser replaces it.
   The password travels unencrypted, as it does to the web interface over HTTP.
 
-Building from source on Linux also builds the static FFmpeg it links, from pinned sources it
-downloads, which takes a few minutes more the first time and needs these packages on Debian and
-Ubuntu:
+Building from source on Linux and Windows also builds the static FFmpeg it links, from pinned
+sources it downloads, which takes a few minutes more the first time.
+On Debian and Ubuntu it needs these packages:
 
 ```bash
 sudo apt install build-essential curl python3 xz-utils pkg-config libclang-dev
+```
+
+On Windows it builds with Rust's GNU toolchain in an [MSYS2](https://www.msys2.org/) MINGW64
+shell, which provides the shell tools and the MinGW compiler, in a path without spaces:
+
+```bash
+pacman -S make diffutils mingw-w64-x86_64-gcc mingw-w64-x86_64-clang
+rustup default stable-x86_64-pc-windows-gnu
 ```
 
 ## Usage

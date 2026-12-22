@@ -8,7 +8,7 @@ use std::ptr::NonNull;
 use jetkvm_desktop_ffmpeg_sys as ffi;
 
 use super::DecodeError;
-use super::ffmpeg::Frame;
+use super::owned::Frame;
 use super::visible::{Region, Visible};
 use crate::frame::{ColorSpace, FrameSize, HostPlanes, Layout, Plane, Planes};
 

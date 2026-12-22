@@ -8,8 +8,8 @@ use jetkvm_desktop_ffmpeg_sys as ffi;
 use wgpu::hal;
 
 use super::SharedVulkan;
-use crate::decode::linux::DecodeError;
-use crate::decode::linux::ffmpeg::{BufferRef, check};
+use crate::decode::ffmpeg::DecodeError;
+use crate::decode::ffmpeg::owned::{BufferRef, check};
 
 /// What FFmpeg's device context points at, owned through its `user_opaque` until FFmpeg
 /// frees the context.

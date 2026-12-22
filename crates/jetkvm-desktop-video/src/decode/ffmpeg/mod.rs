@@ -1,14 +1,9 @@
-//! Decoding on Linux through FFmpeg: in hardware with one backend per Cargo feature, and in
-//! software, which every build has.
+//! Decoding on Linux and Windows through FFmpeg: in hardware with the platform's backends, and
+//! in software, which every build has.
 //!
-//! The decoder walks the backends in the order it prefers them:
-//!
-//! - `vulkan`: Vulkan video on the device `wgpu` renders with, each picture copied on the
-//!   GPU into images the renderer samples.
-//! - `nvdec`: NVDEC through CUDA, each picture read back to host memory.
-//! - `vaapi`: VAAPI, each picture read back to host memory.
-//! - `software`: FFmpeg's own decoders on the CPU, each picture in host memory.
-//!
+//! The decoder walks the backends in the order it prefers them: the platform's hardware
+//! backends, those of `linux` or `windows`, then `software`, FFmpeg's own decoders on the
+//! CPU, each picture in host memory.
 //! The hardware backends are skipped when the context allows no hardware.
 //! [`Fallback`] decides when the next backend takes over: at once when a backend does not
 //! open or cannot take the stream's format, and after three failed restarts in a row
@@ -21,27 +16,25 @@
 //! Every picture goes to FFmpeg with the chain of parameter sets it uses whenever FFmpeg
 //! was not sent that chain last.
 
-mod ffmpeg;
 mod host;
+mod owned;
 mod software;
 mod visible;
 
+// The backends that read each picture back to host memory.
+#[cfg(any(windows, feature = "nvdec", feature = "vaapi"))]
+mod readback;
+
 cfg_select! {
-    feature = "vulkan" => {
-        mod vulkan;
+    target_os = "linux" => {
+        mod linux;
+        use linux as system;
     }
-    _ => {
-        mod vulkan_disabled;
-        use vulkan_disabled as vulkan;
+    windows => {
+        mod windows;
+        use windows as system;
     }
 }
-
-#[cfg(feature = "nvdec")]
-mod nvdec;
-#[cfg(any(feature = "nvdec", feature = "vaapi"))]
-mod readback;
-#[cfg(feature = "vaapi")]
-mod vaapi;
 
 use std::ffi::c_int;
 use std::ptr;
@@ -50,7 +43,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use jetkvm_desktop_ffmpeg_sys as ffi;
 
-use self::ffmpeg::{BufferRef, CodecContext, Frame, Packet, check, ffmpeg_error};
+use self::owned::{BufferRef, CodecContext, Frame, Packet, check, ffmpeg_error};
 use crate::decode::Acceleration;
 use crate::decode::annex_b::FirstSlice;
 use crate::decode::fallback::{Active, Fallback};
@@ -58,8 +51,8 @@ use crate::decode::stream::Feed;
 use crate::frame::{AccessUnit, Codec, DecodedFrame, Picture};
 
 pub(crate) use self::host::HostPicture;
-pub(crate) use self::vulkan::GpuPicture;
-pub use self::vulkan::{VideoContext, request_device};
+pub(crate) use self::system::GpuPicture;
+pub use self::system::{VideoContext, request_device};
 
 /// A decoding failure.
 #[derive(Debug, thiserror::Error)]
@@ -153,15 +146,11 @@ struct Hardware {
 type FramesSetup = unsafe fn(frames: *mut ffi::AVBufferRef) -> Result<(), DecodeError>;
 
 /// Returns the backends that can run here, in the order the decoder prefers them: the
-/// enabled hardware backends, unless `video` allows no hardware, then software.
+/// platform's hardware backends, unless `video` allows no hardware, then software.
 fn backends(video: &VideoContext) -> Vec<Box<dyn Backend>> {
-    let mut backends: Vec<Box<dyn Backend>> = Vec::new();
+    let mut backends = Vec::new();
     if video.acceleration() == Acceleration::Hardware {
-        backends.extend(vulkan::backend(video));
-        #[cfg(feature = "nvdec")]
-        backends.push(Box::new(nvdec::backend()));
-        #[cfg(feature = "vaapi")]
-        backends.push(Box::new(vaapi::backend()));
+        backends = system::hardware_backends(video);
     }
     backends.push(Box::new(software::Software));
     backends
@@ -504,7 +493,7 @@ impl OpenDecoder {
         // SAFETY: the codec context and packet are valid and exclusively owned here.
         let sent =
             unsafe { ffi::avcodec_send_packet(self.codec_context.as_ptr(), self.packet.as_ptr()) };
-        if sent == ffi::AVERROR(libc::EAGAIN) {
+        if sent == ffi::AVERROR(ffi::EAGAIN) {
             self.drain_frames(pictures)?;
             // SAFETY: as above.
             let retry = unsafe {
@@ -525,7 +514,7 @@ impl OpenDecoder {
             let received = unsafe {
                 ffi::avcodec_receive_frame(self.codec_context.as_ptr(), self.received.as_ptr())
             };
-            if received == ffi::AVERROR(libc::EAGAIN) || received == ffi::AVERROR_EOF {
+            if received == ffi::AVERROR(ffi::EAGAIN) || received == ffi::AVERROR_EOF {
                 return Ok(());
             }
             if received < 0 {

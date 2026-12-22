@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 use wgpu::hal;
 
 use super::{SharedVulkan, vulkan_error};
-use crate::decode::linux::DecodeError;
+use crate::decode::ffmpeg::DecodeError;
 use crate::frame::{FrameSize, PlaneTextures};
 
 /// How a plane of a picture is stored.

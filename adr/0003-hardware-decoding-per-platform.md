@@ -1,6 +1,6 @@
 # 3. Hardware decoding per platform, behind one owned frame type
 
-**Status:** proposed · **Date:** 2026-12-18
+**Status:** proposed, partly superseded by [ADR 20](0020-windows-decodes-through-the-same-ffmpeg.md) · **Date:** 2026-12-18
 
 ## Context
 

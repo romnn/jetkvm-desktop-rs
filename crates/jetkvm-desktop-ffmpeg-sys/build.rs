@@ -4,7 +4,7 @@
 //! A built FFmpeg is kept under `$JETKVM_DESKTOP_FFMPEG_CACHE/<target>/<key>`, which
 //! `.cargo/config.toml` points into `target/ffmpeg`, or under `OUT_DIR` without the variable.
 //! The key hashes the recipe, the target and the target's C compiler, so a changed recipe or a
-//! compiler for another glibc gets a prefix of its own, and a prefix never changes once built.
+//! compiler for another C library gets a prefix of its own, and a prefix never changes once built.
 
 use std::env;
 use std::ffi::OsString;
@@ -24,8 +24,9 @@ fn main() -> eyre::Result<()> {
     println!("cargo::rerun-if-changed=build-ffmpeg.sh");
     println!("cargo::rerun-if-changed=wrapper.h");
     println!("cargo::rerun-if-env-changed={CACHE}");
-    // FFmpeg is a dependency on Linux alone; elsewhere the crate is empty.
-    if env::var("CARGO_CFG_TARGET_OS")? != "linux" {
+    // FFmpeg is a dependency on Linux and Windows alone; elsewhere the crate is empty.
+    let os = env::var("CARGO_CFG_TARGET_OS")?;
+    if os != "linux" && os != "windows" {
         return Ok(());
     }
 
@@ -59,38 +60,55 @@ fn main() -> eyre::Result<()> {
     let prefix = cache.join(&target).join(key);
 
     if !prefix.is_dir() {
-        let mut recipe_run = Command::new("sh");
-        recipe_run
-            .arg(&recipe)
+        let status = Command::new("sh")
+            .arg(shell_path(&recipe))
+            .arg(&os)
             .arg(env::var("CARGO_CFG_TARGET_ARCH")?)
-            .arg(&prefix)
+            .arg(shell_path(&prefix))
             .env("CC", &compiler)
             .env("AR", &archiver)
             .env("RANLIB", &ranlib)
             .env("HOST_CC", &host_compiler)
+            // As many jobs as Cargo runs at once: Cargo's jobserver is a named semaphore on
+            // Windows, which the POSIX make of MSYS2 cannot take part in.
+            .env("MAKEFLAGS", format!("-j{}", env::var("NUM_JOBS")?))
             // The recipe's output goes to stderr, so no line of it is read as a Cargo directive.
-            .stdout(Stdio::from(io::stderr()));
-        // make takes its jobs from Cargo's, so the build stays within `cargo build -j`.
-        if let Some(flags) = env::var_os("CARGO_MAKEFLAGS") {
-            recipe_run.env("MAKEFLAGS", flags);
-        }
-        let status = recipe_run.status().wrap_err("running build-ffmpeg.sh")?;
+            .stdout(Stdio::from(io::stderr()))
+            .status()
+            .wrap_err("running build-ffmpeg.sh")?;
         eyre::ensure!(status.success(), "build-ffmpeg.sh failed: {status}");
     }
     // A prefix never changes once built, but it may be removed, which has to build it anew.
     println!("cargo::rerun-if-changed={}", prefix.display());
 
-    generate_bindings(&manifest, &prefix, &out)?;
+    generate_bindings(&manifest, &prefix, &out, &os)?;
 
-    // The stubs come after FFmpeg, whose calls into libva they resolve.
     println!(
         "cargo::rustc-link-search=native={}",
         prefix.join("lib").display()
     );
     println!("cargo::rustc-link-lib=static=avcodec");
     println!("cargo::rustc-link-lib=static=avutil");
-    println!("cargo::rustc-link-lib=static=va_stubs");
+    if os == "linux" {
+        // The stubs come after FFmpeg, whose calls into libva they resolve.
+        println!("cargo::rustc-link-lib=static=va_stubs");
+    } else {
+        // FFmpeg's random seed comes from bcrypt; its other Windows calls are kernel32's, which
+        // every Windows binary links.
+        println!("cargo::rustc-link-lib=bcrypt");
+    }
     Ok(())
+}
+
+/// Returns `path` as the recipe's shell takes it: on a Windows machine MSYS2's, which reads a
+/// backslash as an escape.
+fn shell_path(path: &Path) -> String {
+    let path = path.display().to_string();
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path
+    }
 }
 
 /// Returns the command line `command` runs, which the recipe and FFmpeg's `configure` split into
@@ -109,17 +127,27 @@ fn command_line(command: &Command) -> OsString {
 
 /// Writes the bindings for `wrapper.h` against the FFmpeg in `prefix` to `out/bindings.rs`.
 ///
-/// For a cross target, bindgen passes `TARGET` to clang, and cargo-zigbuild adds its libc's
-/// headers through `BINDGEN_EXTRA_CLANG_ARGS_<target>`, which bindgen's Cargo callbacks
-/// make the build script rerun on.
-fn generate_bindings(manifest: &Path, prefix: &Path, out: &Path) -> eyre::Result<()> {
+/// For a cross target, bindgen passes `TARGET` to clang, or for Windows clang's name of the
+/// MinGW target, and cargo-zigbuild adds its libc's headers through
+/// `BINDGEN_EXTRA_CLANG_ARGS_<target>`, which bindgen's Cargo callbacks make the build script
+/// rerun on.
+fn generate_bindings(manifest: &Path, prefix: &Path, out: &Path, os: &str) -> eyre::Result<()> {
+    let target = if os == "windows" {
+        // Clang's name for a MinGW target, which knows no `gnullvm` that Rust's names carry.
+        format!(
+            "--target={}-w64-mingw32",
+            env::var("CARGO_CFG_TARGET_ARCH")?
+        )
+    } else {
+        // Vulkan's non-dispatchable handles as the `u64`s `ash` takes, which on 64-bit targets
+        // have the pointers' layout.
+        "-DVK_USE_64_BIT_PTR_DEFINES=0".to_owned()
+    };
     bindgen::Builder::default()
         .header(manifest.join("wrapper.h").display().to_string())
         .clang_arg(format!("-I{}", prefix.join("include").display()))
-        // Vulkan's non-dispatchable handles as the `u64`s `ash` takes, which on 64-bit targets
-        // have the pointers' layout.
-        .clang_arg("-DVK_USE_64_BIT_PTR_DEFINES=0")
-        .allowlist_item("av_.*|avcodec_.*|AV.*|FF_.*")
+        .clang_arg(target)
+        .allowlist_item("av_.*|avcodec_.*|AV.*|FF_.*|EAGAIN")
         // Only the enums `jetkvm-desktop-video` matches on become Rust enums, which is sound
         // because the pinned FFmpeg writes only the values its headers declare.
         // Every other enum stays an integer, as flag sets such as Vulkan's must.
