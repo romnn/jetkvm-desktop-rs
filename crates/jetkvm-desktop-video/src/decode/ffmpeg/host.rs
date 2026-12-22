@@ -255,6 +255,8 @@ mod tests {
     #[test]
     fn visible_samples_are_found_in_the_buffer() {
         const STRIDE: usize = 8;
+        // Ends with the last visible sample.
+        const SIZE: usize = 4 + 2 * STRIDE + 5;
         let extent = Extent {
             index: 0,
             region: Region {
@@ -267,8 +269,7 @@ mod tests {
             },
             bytes_per_sample: 1,
         };
-        // The plane starts 4 bytes into the buffer, and its last visible sample ends it.
-        const SIZE: usize = 4 + 2 * STRIDE + 5;
+        // The plane starts 4 bytes into the buffer.
         let mut buffer = [MaybeUninit::<u8>::uninit(); SIZE];
         for (row, sample) in (1..3).flat_map(|row| (0..3).map(move |sample| (row, sample))) {
             let value = u8::try_from(row * 10 + sample).expect("a small number");
