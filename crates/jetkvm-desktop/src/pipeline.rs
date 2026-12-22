@@ -45,8 +45,8 @@ pub struct ReadyFrame {
     pub handed_out: Instant,
     /// The access unit the picture was decoded from, unless the hardware did not say which.
     pub unit: Option<Unit>,
-    /// What the picture is, while the HUD is on.
-    pub report: Option<PictureReport>,
+    /// What the picture is.
+    pub report: PictureReport,
 }
 
 /// What a picture is, as the decoder handed it out.
@@ -89,6 +89,8 @@ impl std::fmt::Debug for DecoderOutput {
 pub struct Unit {
     /// When the session read its first packet.
     pub received: Instant,
+    /// When the session queued it for the decoder, complete.
+    pub handed_over: Instant,
     codec: VideoCodec,
     /// How it fared so far, while the latency log is on.
     times: Option<FrameTimes>,
@@ -98,7 +100,7 @@ impl Unit {
     /// Ends the unit's line of the latency log, while the log is on.
     pub fn log(&self, fate: Fate) {
         if let Some(times) = &self.times {
-            times.log(self.received, fate);
+            times.log(self.received, self.handed_over, fate);
         }
     }
 }
@@ -109,8 +111,6 @@ struct FrameTimes {
     intake: Intake,
     keyframe: bool,
     bytes: usize,
-    /// When the session queued it for the decoder, complete.
-    handed_over: Instant,
     /// How much later than its RTP time says, measured from the session's first access
     /// unit, its first packet was read; growth means video queues up on its way in.
     drift_ms: f64,
@@ -152,7 +152,7 @@ pub enum Fate {
 impl FrameTimes {
     /// Writes the access unit's line of the latency log, with each time in milliseconds
     /// after `received`, when its first packet was read.
-    fn log(&self, received: Instant, fate: Fate) {
+    fn log(&self, received: Instant, handed_over: Instant, fate: Fate) {
         let Intake {
             rtp_time,
             last_read,
@@ -188,7 +188,7 @@ impl FrameTimes {
             packets,
             bytes = self.bytes,
             last_read_ms = %after(last_read),
-            handed_over_ms = %after(self.handed_over),
+            handed_over_ms = %after(handed_over),
             dequeued_ms = %after(self.dequeued),
             decode_ms = %Millis(Some(self.decoded.saturating_duration_since(self.dequeued))),
             handed_out_ms = %handed_out,
@@ -371,7 +371,7 @@ impl<T> NextAttempt<T> {
 
 impl DecoderWorker {
     /// Starts the thread, which decodes for `video_context` and wakes `proxy` for each
-    /// picture; with `report`, each picture carries a [`PictureReport`] for the HUD.
+    /// picture.
     ///
     /// # Errors
     ///
@@ -379,7 +379,6 @@ impl DecoderWorker {
     pub fn spawn(
         video_context: VideoContext,
         proxy: EventLoopProxy<UserEvent>,
-        report: bool,
     ) -> std::io::Result<Self> {
         let next: Arc<NextAttempt<DecoderAttempt>> = Arc::default();
         std::thread::Builder::new().name("decoder".into()).spawn({
@@ -393,7 +392,7 @@ impl DecoderWorker {
                     }
                     // A panic costs its attempt, not the thread, as a thread of its own did.
                     let decoded = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                        decode(attempt, &video_context, &proxy, report)
+                        decode(attempt, &video_context, &proxy)
                     }));
                     let window_open = decoded.unwrap_or_else(|_| {
                         tracing::error!("the decoder panicked");
@@ -454,7 +453,6 @@ fn decode(
     attempt: DecoderAttempt,
     video_context: &VideoContext,
     proxy: &EventLoopProxy<UserEvent>,
-    report: bool,
 ) -> bool {
     let DecoderAttempt {
         video,
@@ -522,12 +520,12 @@ fn decode(
             }
             let unit = Unit {
                 received: encoded.received,
+                handed_over: encoded.handed_over,
                 codec: encoded.codec,
                 times: dequeued.map(|(intake, dequeued)| FrameTimes {
                     intake,
                     keyframe: encoded.keyframe,
                     bytes: encoded.data.len(),
-                    handed_over: encoded.handed_over,
                     drift_ms: clock.drift_ms(encoded.received, intake.rtp_time),
                     dequeued,
                     decoded: Instant::now(),
@@ -546,7 +544,7 @@ fn decode(
             settle(&mut pass, None);
             return true;
         }
-        if !pass.is_empty() && !hand_out(&mut decoder, &mut pass, &output, proxy, report) {
+        if !pass.is_empty() && !hand_out(&mut decoder, &mut pass, &output, proxy) {
             return false;
         }
         // Decoding, and handing the picture out, may leave the decoder waiting for a
@@ -607,7 +605,6 @@ fn hand_out(
     pass: &mut Vec<(u64, Unit)>,
     output: &DecoderOutput,
     proxy: &EventLoopProxy<UserEvent>,
-    report: bool,
 ) -> bool {
     match decoder.take_picture() {
         Ok(Some(frame)) => {
@@ -616,11 +613,11 @@ fn hand_out(
             let unit = settle(pass, frame.tag());
             let ready = ReadyFrame {
                 handed_out,
-                report: report.then(|| PictureReport {
+                report: PictureReport {
                     codec: unit.as_ref().map(|unit| unit.codec),
                     backend: decoder.backend(),
                     size: frame.size(),
-                }),
+                },
                 unit,
                 frame,
             };
@@ -765,6 +762,7 @@ mod tests {
         let start = Instant::now();
         let unit = |millis| Unit {
             received: start + std::time::Duration::from_millis(millis),
+            handed_over: start + std::time::Duration::from_millis(millis),
             codec: VideoCodec::H265,
             times: None,
         };

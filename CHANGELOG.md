@@ -7,6 +7,10 @@
   On a Mac, <kbd>Command</kbd>+<kbd>C</kbd> copies on the target, since <kbd>Command</kbd> acts as
   Control, and <kbd>Control</kbd> becomes the target's Super key.
   The address may be the device's URL as the browser shows it, such as `http://jetkvm.local/`.
+- **A side window with live metrics, power control and settings.** It shows the latency and which
+  part of it comes from the network and from this computer, with graphs of the last 30 seconds, and
+  what is in trouble turns red.
+  The viewer keeps nothing but the picture.
 - **H.265 and H.264 decoded on the GPU:** on Linux through Vulkan video, without a round trip
   through main memory, or else NVDEC or VAAPI, on Windows through Direct3D 11, and on macOS through
   VideoToolbox.
@@ -20,22 +24,22 @@
   does not queue fast motion and play it back late; a key, wheel or button goes out at once.
   A device too busy to take that many, as one sending 4K OS Services video over its own Tailscale,
   still falls behind.
-- **The target's audio plays in the window**, with a <kbd>Mute</kbd> button in the panel;
+- **The target's audio plays in the window**, unless you mute it in the settings;
   `--no-audio` leaves it out.
   It plays on this computer's own sound hardware, USB speakers and headsets included, unless the
   output presents a JetKVM's USB identity, and stays off while a JetKVM is attached to this
   computer, to keep it from looping back through the device.
-- **The clipboard, dropped files and a terminal on targets that run IP-KVM OS Services.** Under
-  _Guest video_, the panel also sets the bitrate and frame rate of their video, where a lower rate
-  can keep the picture and the input from falling behind over a slow path.
+- **The clipboard and dropped files on targets that run IP-KVM OS Services,** and their shell in
+  your own terminal with `jetkvm-desktop machine terminal`.
+  The settings also set the bitrate and frame rate of their video, where a lower rate can keep the picture and the input from falling behind over a slow path.
   That rate is the device's own setting and stays until it is changed again.
 - **Power the target on and off** through the ATX or DC power extension or Wake-on-LAN, from the
-  Machine menu or `jetkvm-desktop machine`, each action confirmed first.
+  side window, the menu bar on macOS or `jetkvm-desktop machine`, each action confirmed first.
 - **Reconnecting on its own** after the network fails, and at the press of a button after another
   client took the device over.
 - **Devices with a password.** The window asks for it, logs in, and asks again when the device
   ends the login.
-- **Scaling algorithms to choose from,** in the panel or with `--scaling`: `bilinear`, the
+- **Scaling algorithms to choose from,** in the settings or with `--scaling`: `bilinear`, the
   default, `area`, `bicubic` and `lanczos`, so a 4K picture in a small window need not alias.
 - **The device encrypts media with its cheapest cipher,** AES-128 in counter mode, which cost it
   about 13% less CPU per megabit than AES-256-GCM and 10% less than AES-128-GCM; `--cipher`
@@ -43,8 +47,8 @@
 - **A heads-up display with `--hud`:** the frames received, decoded and shown per second, the
   latency from a frame's first packet, the bitrate, ICE round trip, jitter, loss, and the NACKs
   and PLIs sent.
-  With MQTT on in the device's settings, it also shows the device's temperature, load and memory,
-  from the reports the device publishes every 15 seconds.
+- **The JetKVM's own temperature, load and memory,** from the reports it publishes every 15 seconds
+  once MQTT is on in its settings.
   Plain MQTT only; a login from `JETKVM_MQTT_USERNAME` and `JETKVM_MQTT_PASSWORD` goes only to a
   broker named with `--mqtt-broker` or `JETKVM_MQTT_BROKER`, in cleartext.
 - **Prebuilt binaries for Linux, macOS and Windows, and a Homebrew cask.** Building from source on

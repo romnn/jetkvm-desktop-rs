@@ -1,0 +1,242 @@
+//! Draws the side window in its states to image files, to look at without a device.
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use color_eyre::eyre;
+use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
+use jetkvm_desktop_client::guest::VideoRate;
+use jetkvm_desktop_client::power::{Extension, Power, WakeOnLanDevice};
+use jetkvm_desktop_offscreen::{Gpu, Target};
+use jetkvm_desktop_video::Scaling;
+
+use super::history::{History, Values};
+use super::snapshot::{Absence, Picture, Snapshot, Stream};
+use super::theme;
+use super::view::View;
+use crate::audio::{AudioStatus, Output};
+use crate::guest::Services;
+use crate::machine::{Controls, Question, QuestionId};
+
+const SIZE: egui::Vec2 = vec2(312.0, 790.0);
+const SCALE: f32 = 2.0;
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// How long the measurements shown go back.
+const HISTORY: Duration = Duration::from_secs(36);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    Normal,
+    SlowNetwork,
+    Overheating,
+    SlowClient,
+    Disconnected,
+}
+
+/// Half a minute of measurements from `start` on, the last half of them in `state`.
+fn history(state: State, start: Instant) -> History {
+    let mut history = History::default();
+    for second in 1..=36_u32 {
+        let age = 36 - second;
+        // Something moves on the target's screen now and then.
+        let busy = (f64::from(age) * 0.7).sin().max(0.0) * (f64::from(age) * 0.23).cos().abs();
+        let state = if age < 16 { state } else { State::Normal };
+        let slow_network = f64::from(u8::from(state == State::SlowNetwork));
+        let slow_client = f64::from(u8::from(state == State::SlowClient));
+        let hot = f64::from(u8::from(state == State::Overheating));
+        let round_trip = 1.8 + busy + slow_network * (30.0 + 22.0 * busy);
+        let values = Values {
+            network: Some(round_trip / 2.0 + 2.2 + busy + slow_network * 18.0),
+            decode: Some(8.0 + 2.5 * busy + slow_client * 26.0),
+            bitrate: Some((18.0 + 26.0 * busy) * (1.0 - 0.5 * slow_network)),
+            round_trip: Some(round_trip),
+            jitter: Some(0.6 + 0.5 * busy + slow_network * (9.0 + 9.0 * busy)),
+            loss: Some(slow_network * (1.4 + 2.0 * busy)),
+            load: Some(38.0 + 20.0 * busy + 30.0 * hot),
+            temperature: Some(52.0 + busy + hot * 31.0),
+            memory: Some(56.0),
+            cpu: Some(5.0 + 3.0 * busy + slow_client * 60.0),
+            dropped: Some(slow_client * 24.0),
+            shown: Some(60.0 - 14.0 * slow_network - 26.0 * slow_client),
+            sent: Some(60.0),
+        };
+        let values = if state == State::Disconnected {
+            Values::default()
+        } else {
+            values
+        };
+        history.push(start + Duration::from_secs(second.into()), values);
+    }
+    history
+}
+
+fn snapshot(state: State, start: Instant) -> Snapshot {
+    let offers = Power {
+        extension: Some(Extension::Atx),
+        wake_on_lan: vec![WakeOnLanDevice {
+            name: "nas".into(),
+            mac_address: "00:11:22:33:44:55".into(),
+            broadcast_ip: None,
+        }],
+    }
+    .offers();
+    let connected = state != State::Disconnected;
+    Snapshot {
+        history: history(state, start),
+        stream: if connected {
+            Stream::Picture(Picture {
+                from_hdmi: state == State::Overheating,
+                name: if state == State::Overheating {
+                    "1080p via HDMI".into()
+                } else {
+                    "4K via OS Services".into()
+                },
+                format: "3840 × 2160, 60 Hz, H.265".into(),
+            })
+        } else {
+            Stream::Absent(Absence {
+                headline: "Disconnected",
+                text: "Another client took over the device.".into(),
+            })
+        },
+        machine: Controls {
+            offers: connected.then_some(offers),
+            enabled: true,
+            question: None,
+            power: Some(true),
+            state: "Power LED on",
+            last: None,
+        },
+        services: connected.then_some(Services::Connected),
+        video_rate: Some(VideoRate::Automatic),
+        audio: Some(AudioStatus {
+            enabled: Some(true),
+            codec: None,
+            output: Output::Waiting,
+            muted: false,
+        }),
+        scaling: Scaling::Bilinear,
+        decoder: Some("vulkan"),
+        address: "192.168.1.50".into(),
+        device_problem: None,
+        on_top: Some(false),
+    }
+}
+
+/// Draws two seconds of the window, clicking at `clicks` on the way, and writes its last frame
+/// to `file`.
+fn draw(
+    gpu: &Gpu,
+    file: &Path,
+    theme: egui::Theme,
+    clicks: &[Pos2],
+    start: Instant,
+    snapshot: &Snapshot,
+) -> eyre::Result<()> {
+    let context = egui::Context::default();
+    context.set_fonts(theme::fonts());
+    context.set_theme(theme);
+    let mut renderer =
+        egui_wgpu::Renderer::new(&gpu.device, FORMAT, egui_wgpu::RendererOptions::default());
+    let (width, height) = (624, 1580);
+    let target = Target::new(gpu, width, height, FORMAT);
+    let mut view = View::new();
+    let mut clicks = clicks.iter();
+    for frame in 0..120_u32 {
+        let elapsed = frame * Duration::from_micros(16_667);
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)),
+            time: Some(elapsed.as_secs_f64()),
+            focused: true,
+            ..RawInput::default()
+        };
+        if let Some(viewport) = input.viewports.get_mut(&egui::ViewportId::ROOT) {
+            viewport.native_pixels_per_point = Some(SCALE);
+        }
+        if frame % 10 == 5
+            && let Some(&position) = clicks.next()
+        {
+            input.events.push(Event::PointerMoved(position));
+            for pressed in [true, false] {
+                input.events.push(Event::PointerButton {
+                    pos: position,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+        }
+        let output = context.run_ui(input, |ui| {
+            view.show(ui, snapshot, start + HISTORY + elapsed);
+        });
+        let jobs = context.tessellate(output.shapes, output.pixels_per_point);
+        let mut textures_delta = output.textures_delta;
+        for (id, deltas) in &textures_delta.set {
+            for delta in deltas {
+                renderer.update_texture(&gpu.device, &gpu.queue, *id, delta);
+            }
+        }
+        textures_delta.clear();
+        if frame < 119 {
+            continue;
+        }
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [width, height],
+            pixels_per_point: output.pixels_per_point,
+        };
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let commands =
+            renderer.update_buffers(&gpu.device, &gpu.queue, &mut encoder, &jobs, &screen);
+        gpu.queue.submit(commands);
+        renderer.render(
+            &mut target.pass(&mut encoder, None).forget_lifetime(),
+            &jobs,
+            &screen,
+        );
+        let pixels = target.pixels(gpu, encoder)?;
+        let mut image = format!("P6 {width} {height} 255\n").into_bytes();
+        for [red, green, blue, _] in pixels {
+            image.extend([red, green, blue]);
+        }
+        std::fs::write(file, image)?;
+    }
+    Ok(())
+}
+
+/// Writes every state and tab, light and dark, to `target/side-window`.
+#[test]
+#[ignore = "draws on a GPU, for a person to look at"]
+fn draw_the_side_window() -> eyre::Result<()> {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/side-window");
+    std::fs::create_dir_all(&directory)?;
+    let gpu = Gpu::new(wgpu::Features::empty())?;
+    let start = Instant::now();
+    let power = pos2(156.0, 22.0);
+    let settings = pos2(250.0, 22.0);
+    let normal = snapshot(State::Normal, start);
+    let mut asking = normal.clone();
+    asking.machine.question = Some(Question {
+        id: QuestionId::default(),
+        title: "Force off the machine at 192.168.1.50?".into(),
+        text: "This holds its power button for 5 seconds. Unsaved work on it is lost.".into(),
+        verb: "Force Off".into(),
+    });
+    for (theme, name) in [(egui::Theme::Light, "light"), (egui::Theme::Dark, "dark")] {
+        let write = |what: &str, clicks: &[Pos2], snapshot: &Snapshot| {
+            let file = directory.join(format!("{name}-{what}.ppm"));
+            draw(&gpu, &file, theme, clicks, start, snapshot)
+        };
+        write("normal", &[], &normal)?;
+        write("slow-network", &[], &snapshot(State::SlowNetwork, start))?;
+        write("overheating", &[], &snapshot(State::Overheating, start))?;
+        write("slow-client", &[], &snapshot(State::SlowClient, start))?;
+        write("disconnected", &[], &snapshot(State::Disconnected, start))?;
+        write("power", &[power], &normal)?;
+        write("settings", &[settings], &normal)?;
+        write("confirmation", &[], &asking)?;
+    }
+    Ok(())
+}

@@ -1,0 +1,177 @@
+//! The side window's colors and type.
+
+use std::sync::Arc;
+
+use egui::epaint::text::VariationCoords;
+use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId, TextFormat, Theme};
+
+const ICONS: &str = "icons";
+
+/// Icons of `Icons.ttf`, a subset of Phosphor's light weight.
+pub const POWER: &str = "\u{e3da}";
+pub const RESET: &str = "\u{e036}";
+pub const FORCE_OFF: &str = "\u{e2e0}";
+pub const CHOICES: &str = "\u{e140}";
+
+/// The colors of one theme.
+///
+/// In both, any two of `device`, `network`, `client` and `trouble` stay apart with each kind
+/// of color blindness, as a part of the latency turns from its own color to `trouble`.
+#[derive(Debug, Clone, Copy)]
+pub struct Palette {
+    pub surface: Color32,
+    pub raised: Color32,
+    pub hovered: Color32,
+    pub selected: Color32,
+    /// What floats above the window, such as a menu.
+    pub floating: Color32,
+    pub ink: Color32,
+    pub quiet: Color32,
+    pub line: Color32,
+    pub device: Color32,
+    pub network: Color32,
+    pub client: Color32,
+    pub trouble: Color32,
+    /// `trouble` for text, which needs more contrast than an area.
+    pub trouble_ink: Color32,
+    /// For controls, dark or light enough for `on_accent` text.
+    pub accent: Color32,
+    pub on_accent: Color32,
+    /// The power button while the target's power LED is lit.
+    pub lit: Color32,
+}
+
+const LIGHT: Palette = Palette {
+    surface: Color32::WHITE,
+    raised: Color32::from_rgb(0xf4, 0xf4, 0xf5),
+    hovered: Color32::from_rgb(0xea, 0xea, 0xec),
+    selected: Color32::WHITE,
+    floating: Color32::WHITE,
+    ink: Color32::from_rgb(0x1d, 0x1d, 0x1f),
+    quiet: Color32::from_rgb(0x6e, 0x6e, 0x73),
+    line: Color32::from_rgba_premultiplied(0, 0, 0, 20),
+    device: Color32::from_rgb(0xea, 0xa8, 0x43),
+    network: Color32::from_rgb(0xa7, 0x87, 0x91),
+    client: Color32::from_rgb(0x8a, 0x5a, 0xd1),
+    trouble: Color32::from_rgb(0xe5, 0x3e, 0x44),
+    trouble_ink: Color32::from_rgb(0xd0, 0x3f, 0x4f),
+    accent: Color32::from_rgb(0x8a, 0x5a, 0xd1),
+    on_accent: Color32::WHITE,
+    lit: Color32::from_rgb(0x28, 0xa9, 0x4a),
+};
+
+const DARK: Palette = Palette {
+    surface: Color32::from_rgb(0x1a, 0x1a, 0x1b),
+    raised: Color32::from_rgb(0x26, 0x26, 0x28),
+    hovered: Color32::from_rgb(0x32, 0x32, 0x34),
+    selected: Color32::from_rgb(0x3d, 0x3d, 0x40),
+    floating: Color32::from_rgb(0x32, 0x32, 0x34),
+    ink: Color32::from_rgb(0xf5, 0xf5, 0xf7),
+    quiet: Color32::from_rgb(0x98, 0x98, 0x9d),
+    line: Color32::from_rgba_premultiplied(20, 20, 20, 20),
+    device: Color32::from_rgb(0xec, 0xc1, 0x6c),
+    network: Color32::from_rgb(0xc2, 0x8f, 0x9a),
+    client: Color32::from_rgb(0x8b, 0x6f, 0xde),
+    trouble: Color32::from_rgb(0xf8, 0x3b, 0x4c),
+    trouble_ink: Color32::from_rgb(0xff, 0x80, 0x88),
+    accent: Color32::from_rgb(0x8b, 0x6f, 0xde),
+    on_accent: Color32::from_rgb(0x1a, 0x1a, 0x1b),
+    lit: Color32::from_rgb(0x32, 0xd1, 0x5a),
+};
+
+impl Palette {
+    pub fn of(theme: Theme) -> Self {
+        match theme {
+            Theme::Light => LIGHT,
+            Theme::Dark => DARK,
+        }
+    }
+
+    /// The colors for controls on what floats, each a step from its background.
+    pub fn on_floating(&self) -> Self {
+        Self {
+            raised: mix(self.floating, self.ink, 0.06),
+            hovered: mix(self.floating, self.ink, 0.12),
+            ..*self
+        }
+    }
+}
+
+/// A text style of the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Face {
+    Regular,
+    Medium,
+    Semibold,
+    /// Digits, each as wide as the others, so a number stands still while it counts.
+    Number,
+    /// The large number at the top.
+    Headline,
+    Icon,
+}
+
+impl Face {
+    pub fn format(self, size: f32, color: Color32) -> TextFormat {
+        let (family, weight) = match self {
+            Self::Regular => (FontFamily::Proportional, 400.0),
+            Self::Medium => (FontFamily::Proportional, 500.0),
+            Self::Semibold => (FontFamily::Proportional, 600.0),
+            Self::Number => (FontFamily::Monospace, 400.0),
+            Self::Headline => (FontFamily::Monospace, 500.0),
+            Self::Icon => (FontFamily::Name(ICONS.into()), 300.0),
+        };
+        let mut format = TextFormat::simple(FontId::new(size, family), color);
+        if self != Self::Icon {
+            format.coords = VariationCoords::new([(b"wght", weight)]);
+        }
+        if self == Self::Headline {
+            format.extra_letter_spacing = -0.045 * size;
+        }
+        format
+    }
+}
+
+/// Geist for text, Geist Mono for numbers, and the icons, each subset to what the window
+/// writes; every other character comes from egui's own fonts.
+pub fn fonts() -> FontDefinitions {
+    let mut fonts = FontDefinitions::default();
+    let embedded: [(&str, &'static [u8]); 3] = [
+        ("Geist", include_bytes!("../../assets/fonts/Geist.ttf")),
+        (
+            "Geist Mono",
+            include_bytes!("../../assets/fonts/GeistMono.ttf"),
+        ),
+        (ICONS, include_bytes!("../../assets/fonts/Icons.ttf")),
+    ];
+    for (name, bytes) in embedded {
+        fonts
+            .font_data
+            .insert(name.to_owned(), Arc::new(FontData::from_static(bytes)));
+    }
+    let mut prefer = |family: FontFamily, name: &str| {
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .insert(0, name.to_owned());
+    };
+    prefer(FontFamily::Proportional, "Geist");
+    prefer(FontFamily::Monospace, "Geist Mono");
+    prefer(FontFamily::Name(ICONS.into()), ICONS);
+    fonts
+}
+
+/// `from` moved towards `to` by `share`, from 0 to 1.
+pub fn mix(from: Color32, to: Color32, share: f32) -> Color32 {
+    from.lerp_to_gamma(to, share)
+}
+
+/// Near-black or white, whichever reads better on `color`.
+pub fn ink_on(color: Color32) -> Color32 {
+    let [red, green, blue, _] = color.to_array().map(f32::from);
+    if 0.299 * red + 0.587 * green + 0.114 * blue > 125.0 {
+        Color32::from_rgb(0x1a, 0x1a, 0x1b)
+    } else {
+        Color32::WHITE
+    }
+}

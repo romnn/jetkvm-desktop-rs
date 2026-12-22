@@ -74,23 +74,22 @@ enum Next {
 
 /// Runs the connection on the current tokio runtime until the event loop goes away.
 ///
-/// Every session asks the device to encrypt its media with `cipher` first.
+/// Every session asks the device to encrypt its media with `cipher` first, and follows the
+/// device's state on `broker`.
 /// The login lives only here, in memory, and is used again for every reconnect until the
 /// device refuses it.
-/// With `hud`, every session collects the statistics the HUD shows and follows the
-/// device's state on that broker.
 /// With `audio`, every session asks for the target's audio and plays it.
 pub async fn run(
     address: DeviceAddress,
     cipher: Cipher,
     video_context: VideoContext,
     proxy: EventLoopProxy<UserEvent>,
-    hud: Option<Broker>,
+    broker: Broker,
     audio: bool,
 ) {
     // One decoder thread serves every attempt, so a decoder stuck in a driver call never
     // keeps the connection from reconnecting.
-    let decoder = match DecoderWorker::spawn(video_context, proxy.clone(), hud.is_some()) {
+    let decoder = match DecoderWorker::spawn(video_context, proxy.clone()) {
         Ok(decoder) => decoder,
         Err(err) => {
             tracing::error!(%err, "failed to start the decoder thread");
@@ -110,7 +109,7 @@ pub async fn run(
         decoder,
         proxy: proxy.clone(),
         device_state_waiting: Arc::default(),
-        hud,
+        broker,
         audio,
     };
     let mut retry = FIRST_RETRY;
@@ -269,15 +268,13 @@ struct Connector {
     /// Whether a [`UserEvent::DeviceState`] waits for the window, of which every session
     /// together queues one at most.
     device_state_waiting: Arc<AtomicBool>,
-    hud: Option<Broker>,
+    broker: Broker,
     audio: bool,
 }
 
 /// Runs one session, from connecting until it ends.
 async fn attempt(connector: &Connector, login: Option<Login>) -> Attempt {
     let proxy = &connector.proxy;
-    let hud = connector.hud.as_ref();
-    let statistics = hud.is_some();
     let (video_sender, video) = std::sync::mpsc::sync_channel(VIDEO_QUEUE);
     let (audio_sender, audio_queues) = connector.audio.then(crate::audio::queues).unzip();
     let options = SessionOptions {
@@ -288,7 +285,7 @@ async fn attempt(connector: &Connector, login: Option<Login>) -> Attempt {
         },
         cipher: connector.cipher,
         login,
-        statistics,
+        statistics: true,
     };
     let mut connected_at: Option<Instant> = None;
     let mut reason = CloseReason::Closed;
@@ -301,12 +298,12 @@ async fn attempt(connector: &Connector, login: Option<Login>) -> Attempt {
     // The decoder takes the attempt once the session connected, which the device marks with a
     // keyframe that the decoder's first wait is measured from.
     let mut video = Some(video);
-    let device_feed = hud.map(|_| watch::Sender::new(Feed::Waiting));
+    let device_feed = watch::Sender::new(Feed::Waiting);
     if proxy
         .send_event(UserEvent::Session {
             session: session.clone(),
             output: Arc::clone(&output),
-            device: device_feed.as_ref().map(watch::Sender::subscribe),
+            device: device_feed.subscribe(),
             audio: audio_queues.as_ref().map(|queues| queues.control.clone()),
         })
         .is_err()
@@ -319,10 +316,11 @@ async fn attempt(connector: &Connector, login: Option<Login>) -> Attempt {
 
     // The power controls and the audio settings are read once input is ready, beside the
     // events, so what they report reaches the window before its session's end.
-    // The device's state is followed from then on for the HUD, until the session ends.
+    // The device's state is followed from then on, until the session ends.
     let mut settings_read = None;
     let mut device_follow = None;
     let mut device_state = Some(Box::pin(announce_device_state(connector, &session)));
+    let mut statistics = Some(Box::pin(forward_statistics(proxy, &session)));
     loop {
         let event = tokio::select! {
             biased;
@@ -330,6 +328,7 @@ async fn attempt(connector: &Connector, login: Option<Login>) -> Attempt {
             () = finished(&mut settings_read) => continue,
             () = finished(&mut device_follow) => continue,
             () = finished(&mut device_state) => continue,
+            () = finished(&mut statistics) => continue,
         };
         let Some(event) = event else {
             break;
@@ -356,11 +355,13 @@ async fn attempt(connector: &Connector, login: Option<Login>) -> Attempt {
                 let audio = player.as_ref().map(|player| player.control.clone());
                 settings_read
                     .get_or_insert_with(|| Box::pin(read_settings(&session, proxy, audio)));
-                if let Some((broker, feed)) = hud.zip(device_feed.as_ref()) {
-                    device_follow.get_or_insert_with(|| {
-                        Box::pin(system_state::follow(&session, broker.clone(), feed))
-                    });
-                }
+                device_follow.get_or_insert_with(|| {
+                    Box::pin(system_state::follow(
+                        &session,
+                        connector.broker.clone(),
+                        &device_feed,
+                    ))
+                });
             }
             SessionEvent::Closed(closed) => reason = closed.clone(),
         }
@@ -393,6 +394,19 @@ async fn announce_device_state(connector: &Connector, session: &Session) {
         }
         let event = UserEvent::DeviceState(Arc::clone(waiting));
         if connector.proxy.send_event(event).is_err() {
+            return;
+        }
+    }
+}
+
+/// Sends the window every new statistics of the session, about one a second.
+async fn forward_statistics(proxy: &EventLoopProxy<UserEvent>, session: &Session) {
+    let mut cell = session.statistics();
+    while cell.changed().await.is_ok() {
+        let newest = *cell.borrow_and_update();
+        if let Some(statistics) = newest
+            && proxy.send_event(UserEvent::Statistics(statistics)).is_err()
+        {
             return;
         }
     }

@@ -1,6 +1,6 @@
 # 1. The app owns its render loop: winit, wgpu and egui rather than a UI framework
 
-**Status:** proposed · **Date:** 2026-12-18
+**Status:** proposed, partly superseded by [ADR 21](0021-a-viewer-and-a-side-window.md) · **Date:** 2026-12-18
 
 ## Context
 
