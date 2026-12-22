@@ -28,7 +28,7 @@ use str0m::media::{Direction, Frequency, KeyframeRequestKind, MediaData, MediaKi
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 use tokio::net::UdpSocket;
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::header::COOKIE;
 use tokio_tungstenite::tungstenite::{self, Message};
@@ -39,6 +39,7 @@ use crate::auth::Login;
 use crate::hid::{ClientMessage, DeviceMessage};
 use crate::rpc::{Incoming, RpcError};
 use crate::signaling::{self, DeviceSignal};
+use crate::state::DeviceState;
 
 use self::calls::{Calls, Reply};
 pub(crate) use self::channel::InboxShare;
@@ -81,6 +82,11 @@ const LOGIN_EXPIRED: u16 = 4003;
 
 /// How long a JSON-RPC call may wait for an answer from the device.
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The calls waiting for an answer and the channels open at once, at most.
+///
+/// The app makes a handful at a time, so more means the device has stopped answering.
+const MAX_REQUESTS: usize = 32;
 
 /// The largest data channel message str0m sends when the answer advertises no limit,
 /// which the device's does not.
@@ -213,22 +219,16 @@ impl EncodedFrame {
     }
 }
 
-/// Something that happened in a session.
+/// A step of a session's life, each of which happens at most once.
+///
+/// What the device reports meanwhile is state, whose newest value
+/// [`Session::device_state`] holds.
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
     /// The peer connection is up; video and channels follow.
     Connected,
     /// The HID handshake completed, so input reaches the target from now on.
     InputReady,
-    /// A HID message from the device, such as the keyboard LEDs.
-    Device(DeviceMessage),
-    /// A JSON-RPC event from the device, such as `videoInputState`.
-    Rpc {
-        /// The event name.
-        method: String,
-        /// The event payload.
-        params: Value,
-    },
     /// The session ended; nothing more follows.
     Closed(CloseReason),
 }
@@ -300,6 +300,10 @@ pub enum CallError {
     /// The device did not answer in time; a request not yet sent by then never is.
     #[error("the device did not answer within {RPC_TIMEOUT:?}")]
     Timeout,
+    /// The session's calls and channels are all in use, because the device is not keeping up;
+    /// the request was not sent.
+    #[error("{MAX_REQUESTS} calls and channels are already waiting for the device")]
+    Busy,
     /// The request does not fit one data channel message.
     #[error("the request of {bytes} bytes exceeds the {MAX_MESSAGE_BYTES} bytes of one message")]
     TooLarge {
@@ -311,23 +315,35 @@ pub enum CallError {
     Answer(#[source] serde_json::Error),
 }
 
+/// What the session's handles ask of its task, in order.
+///
+/// The queue needs no bound of its own, as whatever enters it was admitted elsewhere: calls and
+/// channels by a permit of the [`MAX_REQUESTS`], a channel's messages by its [`OUTBOX_BYTES`],
+/// and its close by its one handle.
 enum Command {
     Call {
         method: String,
         params: Value,
         reply: Reply,
+        permit: OwnedSemaphorePermit,
     },
-    RequestKeyframe,
     OpenChannel {
         label: String,
         reply: oneshot::Sender<DataChannel>,
+        permit: OwnedSemaphorePermit,
     },
     ChannelSend {
         id: ChannelId,
         message: Outgoing,
     },
     CloseChannel(ChannelId),
-    Close,
+}
+
+/// What the session's handles ask of its task that needs doing once however often it is asked.
+#[derive(Debug, Default)]
+struct Signals {
+    keyframe: Notify,
+    close: Notify,
 }
 
 /// A handle to a running session.
@@ -336,20 +352,22 @@ enum Command {
 #[derive(Debug, Clone)]
 pub struct Session {
     commands: mpsc::UnboundedSender<Command>,
+    signals: Arc<Signals>,
+    /// The calls and channels that may still be started, of [`MAX_REQUESTS`].
+    requests: Arc<Semaphore>,
     hid: Arc<HidQueue>,
     /// The newest statistics, while the session collects them.
     statistics: watch::Receiver<Option<Statistics>>,
+    device_state: watch::Receiver<DeviceState>,
 }
 
 impl std::fmt::Debug for Command {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Call { method, .. } => write!(formatter, "Call({method})"),
-            Self::RequestKeyframe => write!(formatter, "RequestKeyframe"),
             Self::OpenChannel { label, .. } => write!(formatter, "OpenChannel({label})"),
             Self::ChannelSend { id, .. } => write!(formatter, "ChannelSend({id:?})"),
             Self::CloseChannel(id) => write!(formatter, "CloseChannel({id:?})"),
-            Self::Close => write!(formatter, "Close"),
         }
     }
 }
@@ -454,32 +472,19 @@ impl Session {
         let offer = Message::text(signaling::encode_offer(&sdp.to_sdp_string()));
         setup.step(async { Ok(socket.send(offer).await?) }).await?;
 
-        // Answer; candidates that come first wait for it
-        let mut early_candidates = Vec::new();
-        let answer = setup
-            .step(async {
-                loop {
-                    match next_signal(&mut socket).await? {
-                        DeviceSignal::Answer { sdp } => {
-                            break Ok(SdpAnswer::from_sdp_string(&sdp)?);
-                        }
-                        DeviceSignal::Candidate(candidate) => early_candidates.push(candidate),
-                        DeviceSignal::Metadata { .. } | DeviceSignal::Ignored => {}
-                    }
-                }
-            })
+        setup
+            .step(accept_answer(&mut socket, &mut rtc, pending))
             .await?;
-        rtc.sdp_api().accept_answer(pending, answer)?;
-        for candidate in early_candidates {
-            add_remote_candidate(&mut rtc, &candidate.candidate);
-        }
 
         let (commands, command_receiver) = mpsc::unbounded_channel();
         let (events, event_receiver) = mpsc::unbounded_channel();
+        let signals = Arc::new(Signals::default());
         let hid = Arc::new(HidQueue::default());
         let (published, statistics_cell) = watch::channel(None);
+        let (device_state, device_state_cell) = watch::channel(DeviceState::default());
         let peer = Peer {
             commands: commands.downgrade(),
+            signals: Arc::clone(&signals),
             opened: HashMap::new(),
             inbox: Arc::new(Semaphore::new(SESSION_INBOX_BYTES)),
             rtc,
@@ -497,14 +502,18 @@ impl Session {
             lost: false,
             audio,
             statistics: statistics.then(|| Collector::new(published)),
+            device_state,
             events,
         };
         tokio::spawn(peer.run(socket, udp, command_receiver));
         Ok((
             Self {
                 commands,
+                signals,
+                requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
                 hid,
                 statistics: statistics_cell,
+                device_state: device_state_cell,
             },
             event_receiver,
         ))
@@ -526,14 +535,17 @@ impl Session {
     ///
     /// Returns [`CallError::Rpc`] when the device rejects the call,
     /// [`CallError::Timeout`] when the device does not answer in time,
+    /// [`CallError::Busy`] when too many calls and channels wait for it already,
     /// [`CallError::TooLarge`] when the request does not fit one message, and
     /// [`CallError::SessionClosed`] when the session ends first.
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, CallError> {
+        let permit = self.admit()?;
         let (reply, answer) = oneshot::channel();
         self.send(Command::Call {
             method: method.into(),
             params,
             reply,
+            permit,
         });
         answer.await.map_err(|_| CallError::SessionClosed)?
     }
@@ -545,14 +557,25 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// Returns [`CallError::SessionClosed`] when the session has ended.
+    /// Returns [`CallError::SessionClosed`] when the session has ended, and
+    /// [`CallError::Busy`] when too many calls and channels wait for the device already.
     pub async fn open_channel(&self, label: &str) -> Result<DataChannel, CallError> {
+        let permit = self.admit()?;
         let (reply, channel) = oneshot::channel();
         self.send(Command::OpenChannel {
             label: label.into(),
             reply,
+            permit,
         });
         channel.await.map_err(|_| CallError::SessionClosed)
+    }
+
+    /// Admits a call until it is answered or expires, or a channel until it closes, whether or
+    /// not its caller still waits.
+    fn admit(&self) -> Result<OwnedSemaphorePermit, CallError> {
+        Arc::clone(&self.requests)
+            .try_acquire_owned()
+            .map_err(|_| CallError::Busy)
     }
 
     /// Returns the session's newest [`Statistics`] when they changed since this handle last
@@ -570,19 +593,28 @@ impl Session {
         }
     }
 
+    /// Returns the cell of what the device last reported, which marks only changes.
+    ///
+    /// The device cannot be made to wait, so a reader that falls behind finds the newest state
+    /// rather than every one in between.
+    #[must_use]
+    pub fn device_state(&self) -> watch::Receiver<DeviceState> {
+        self.device_state.clone()
+    }
+
     /// Asks the device for a keyframe at once.
     ///
     /// The device answers by dropping every picture until its next keyframe, so a caller asks
     /// again only once [`KEYFRAME_RETRY`] has passed without one.
     pub fn request_keyframe(&self) {
-        self.send(Command::RequestKeyframe);
+        self.signals.keyframe.notify_one();
     }
 
     /// Ends the session, first releasing every key and button the target holds.
     ///
     /// [`Session::closed`] completes once the session has ended.
     pub fn close(&self) {
-        self.send(Command::Close);
+        self.signals.close.notify_one();
     }
 
     /// Completes once the session's task has ended, after a graceful close has sent its
@@ -602,10 +634,14 @@ impl Session {
     pub(crate) fn closed_for_test() -> Self {
         let (commands, _) = mpsc::unbounded_channel();
         let (_, statistics) = watch::channel(None);
+        let (_, device_state) = watch::channel(DeviceState::default());
         Self {
             commands,
+            signals: Arc::default(),
+            requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
             hid: Arc::default(),
             statistics,
+            device_state,
         }
     }
 }
@@ -681,6 +717,8 @@ struct Peer {
     /// A sender for the handles of opened channels; weak, so the session still ends when
     /// every [`Session`] handle is gone.
     commands: mpsc::WeakUnboundedSender<Command>,
+    /// Shared with the session's handles.
+    signals: Arc<Signals>,
     /// The channels opened with [`Session::open_channel`].
     opened: HashMap<ChannelId, OpenedChannel>,
     /// The received bytes the readers of all of them hold, bounded by
@@ -708,6 +746,8 @@ struct Peer {
     audio: Option<AudioStream>,
     /// What the session collects for its [`Statistics`], while it does.
     statistics: Option<Collector>,
+    /// What the device last reported.
+    device_state: watch::Sender<DeviceState>,
     events: mpsc::UnboundedSender<SessionEvent>,
 }
 
@@ -718,6 +758,11 @@ struct OpenedChannel {
     outbox: VecDeque<Outgoing>,
     budget: Arc<Semaphore>,
     open: bool,
+    #[expect(
+        dead_code,
+        reason = "held, never read: the closed channel makes room for another request"
+    )]
+    permit: OwnedSemaphorePermit,
 }
 
 impl OpenedChannel {
@@ -795,6 +840,7 @@ impl Peer {
         let mut keep_alive = tokio::time::interval(KEEP_ALIVE_INTERVAL);
         keep_alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let hid = Arc::clone(&self.hid);
+        let signals = Arc::clone(&self.signals);
         loop {
             let deadline = match self.drain(udp) {
                 Ok(deadline) => deadline,
@@ -845,6 +891,12 @@ impl Peer {
                     // Every handle is gone.
                     None => Err(CloseReason::Closed),
                 },
+                () = signals.close.notified() => Err(CloseReason::Closed),
+                // The request goes to the device with the loop's next drain.
+                () = signals.keyframe.notified() => {
+                    self.send_keyframe_request();
+                    Ok(())
+                }
                 // Admitted reports go out with the next flush, which follows this.
                 () = hid.admitted() => hid
                     .check()
@@ -1159,11 +1211,10 @@ impl Peer {
                 Ok(Incoming::Response { id, outcome }) => self.calls.answer(id, outcome),
                 Ok(Incoming::Event { method, params }) => {
                     // The device serves one session and has handed this one's to another.
-                    let taken_over = method == "otherSessionConnected";
-                    self.emit(SessionEvent::Rpc { method, params });
-                    if taken_over {
+                    if method == "otherSessionConnected" {
                         return Err(CloseReason::TakenOver);
                     }
+                    self.on_notification(&method, params);
                 }
                 Err(err) => tracing::warn!(%err, "ignored rpc message"),
             }
@@ -1171,15 +1222,33 @@ impl Peer {
             match DeviceMessage::decode(&data.data) {
                 Ok(DeviceMessage::Handshake { version }) => {
                     tracing::debug!(version, "hid handshake complete");
-                    self.phase = Phase::Ready;
-                    self.hid.open();
-                    self.emit(SessionEvent::InputReady);
+                    if matches!(self.phase, Phase::Establishing(_)) {
+                        self.phase = Phase::Ready;
+                        self.hid.open();
+                        self.emit(SessionEvent::InputReady);
+                    }
                 }
-                Ok(message) => self.emit(SessionEvent::Device(message)),
+                // The window shows neither the target's LEDs nor the keys it holds.
+                Ok(_) => {}
                 Err(err) => tracing::warn!(%err, "ignored hid message"),
             }
         }
         Ok(())
+    }
+
+    /// Publishes the device's state if the notification `method` changes it.
+    fn on_notification(&self, method: &str, params: Value) {
+        let state = self.device_state.borrow().clone();
+        match state.after(method, params) {
+            Ok(state) => {
+                self.device_state.send_if_modified(|published| {
+                    let changed = *published != state;
+                    *published = state;
+                    changed
+                });
+            }
+            Err(err) => tracing::warn!(%err, %method, "unexpected device notification"),
+        }
     }
 
     /// Processes a signaling frame.
@@ -1221,10 +1290,15 @@ impl Peer {
                 method,
                 params,
                 reply,
-            } => self.calls.admit(&method, &params, reply, Instant::now()),
-            // The request goes to the device with the loop's next drain.
-            Command::RequestKeyframe => self.send_keyframe_request(),
-            Command::OpenChannel { label, reply } => {
+                permit,
+            } => self
+                .calls
+                .admit(&method, &params, reply, permit, Instant::now()),
+            Command::OpenChannel {
+                label,
+                reply,
+                permit,
+            } => {
                 let Some(commands) = self.commands.upgrade() else {
                     return Err(CloseReason::Closed);
                 };
@@ -1242,6 +1316,7 @@ impl Peer {
                         outbox: VecDeque::new(),
                         budget: Arc::clone(&budget),
                         open: false,
+                        permit,
                     },
                 );
                 let channel = DataChannel {
@@ -1268,7 +1343,6 @@ impl Peer {
                     self.rtc.direct_api().close_data_channel(id);
                 }
             }
-            Command::Close => return Err(CloseReason::Closed),
         }
         Ok(())
     }
@@ -1452,6 +1526,27 @@ fn add_remote_candidate(rtc: &mut Rtc, line: &str) {
         Ok(candidate) => rtc.add_remote_candidate(candidate),
         Err(err) => tracing::debug!(%err, "ignored a remote candidate"),
     }
+}
+
+/// Waits for the device's answer and applies it, then the candidates that came before it.
+async fn accept_answer(
+    socket: &mut WebSocket,
+    rtc: &mut Rtc,
+    pending: SdpPendingOffer,
+) -> Result<(), ConnectError> {
+    let mut early_candidates = Vec::new();
+    let answer = loop {
+        match next_signal(socket).await? {
+            DeviceSignal::Answer { sdp } => break SdpAnswer::from_sdp_string(&sdp)?,
+            DeviceSignal::Candidate(candidate) => early_candidates.push(candidate),
+            DeviceSignal::Metadata { .. } | DeviceSignal::Ignored => {}
+        }
+    };
+    rtc.sdp_api().accept_answer(pending, answer)?;
+    for candidate in early_candidates {
+        add_remote_candidate(rtc, &candidate.candidate);
+    }
+    Ok(())
 }
 
 /// Binds the UDP socket the peer connection uses, and returns it with the address the

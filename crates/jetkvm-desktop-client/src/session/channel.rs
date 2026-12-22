@@ -282,32 +282,30 @@ mod tests {
         let message = |bytes: usize| ChannelMessage::Binary(vec![0; bytes]);
 
         // Four of the largest messages fill the inbox, and a fifth finds no room.
-        let held: Vec<Delivery> = (0..4)
-            .filter_map(|_| Delivery::charge(message(INBOX_BYTES / 4), &inbox, &session))
-            .collect();
-        assert_that!(held.len(), eq(4));
-        assert_that!(inbox.available_permits(), eq(0));
-        assert_that!(
-            Delivery::charge(message(1), &inbox, &session).is_none(),
-            eq(true)
-        );
+        {
+            let held: Vec<Delivery> = (0..4)
+                .filter_map(|_| Delivery::charge(message(INBOX_BYTES / 4), &inbox, &session))
+                .collect();
+            assert_that!(held, len(eq(4)));
+            assert_that!(inbox.available_permits(), eq(0));
+            assert_that!(
+                Delivery::charge(message(1), &inbox, &session).is_none(),
+                eq(true)
+            );
+        }
 
-        // Letting go of them makes room again, for a small message at the floor's cost.
-        drop(held);
-        let small = Delivery::charge(message(1), &inbox, &session);
-        assert_that!(
-            inbox.available_permits(),
-            eq(INBOX_BYTES - INBOX_MESSAGE_FLOOR)
-        );
+        // Letting go of them makes room again, for a small message at the floor's cost; a
+        // change of state takes no share.
+        {
+            let _small = Delivery::charge(message(1), &inbox, &session);
+            let _open = Delivery::state(ChannelMessage::Open);
+            assert_that!(
+                inbox.available_permits(),
+                eq(INBOX_BYTES - INBOX_MESSAGE_FLOOR)
+            );
+        }
 
-        // A change of state takes no share, and a message longer than the whole inbox never
-        // fits, even once nothing else is held.
-        let _open = Delivery::state(ChannelMessage::Open);
-        assert_that!(
-            inbox.available_permits(),
-            eq(INBOX_BYTES - INBOX_MESSAGE_FLOOR)
-        );
-        drop(small);
+        // A message longer than the whole inbox never fits, even once nothing else is held.
         assert_that!(
             Delivery::charge(message(INBOX_BYTES + 1), &inbox, &session).is_none(),
             eq(true)
@@ -322,21 +320,22 @@ mod tests {
         let session = Arc::new(Semaphore::new(SESSION_INBOX_BYTES));
         let message = || ChannelMessage::Binary(vec![0; INBOX_BYTES]);
 
-        // Channels that each fill their own inbox fill the session's.
-        let full: Vec<Delivery> = (0..4)
-            .filter_map(|_| {
-                Delivery::charge(message(), &Arc::new(Semaphore::new(INBOX_BYTES)), &session)
-            })
-            .collect();
-        assert_that!(full.len(), eq(4));
-
-        // Another channel, with its own inbox empty, finds no room until they let go.
         let other = Arc::new(Semaphore::new(INBOX_BYTES));
-        assert_that!(
-            Delivery::charge(message(), &other, &session).is_none(),
-            eq(true)
-        );
-        drop(full);
+        {
+            // Channels that each fill their own inbox fill the session's.
+            let full: Vec<Delivery> = (0..4)
+                .filter_map(|_| {
+                    Delivery::charge(message(), &Arc::new(Semaphore::new(INBOX_BYTES)), &session)
+                })
+                .collect();
+            assert_that!(full, len(eq(4)));
+
+            // Another channel, with its own inbox empty, finds no room until they let go.
+            assert_that!(
+                Delivery::charge(message(), &other, &session).is_none(),
+                eq(true)
+            );
+        }
         assert_that!(
             Delivery::charge(message(), &other, &session).is_some(),
             eq(true)
