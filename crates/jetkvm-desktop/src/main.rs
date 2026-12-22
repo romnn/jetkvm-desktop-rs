@@ -21,6 +21,7 @@ use std::time::Duration;
 use clap::Parser as _;
 use color_eyre::eyre::{self, WrapErr as _};
 use jetkvm_desktop_client::address::DeviceAddress;
+use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_client::session::{Cipher, Session, SessionEvent};
 use jetkvm_desktop_client::system_state::{Broker, Feed, Login};
 use jetkvm_desktop_video::{Acceleration, Scaling};
@@ -110,6 +111,8 @@ pub enum UserEvent {
     Status(Status),
     /// The target's clipboard text, read when the window lost focus.
     GuestClipboard(String),
+    /// The rate the device asks the target's video at.
+    GuestVideoRate(VideoRate),
     /// A file drop progressed or ended.
     Transfer(TransferUpdate),
     /// The guest terminal has output, or its end, waiting for the panel.

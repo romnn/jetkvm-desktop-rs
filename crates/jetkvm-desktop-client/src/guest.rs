@@ -88,6 +88,80 @@ pub async fn clipboard_set(session: &Session, text: &str) -> Result<ClipboardSta
     Ok(status)
 }
 
+/// The rate OS Services encodes the target's video at.
+///
+/// It is a setting of the device, which keeps it for every client until it is changed again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoRate {
+    /// The target chooses, by the picture's size and the network.
+    Automatic,
+    /// The target aims at this rate, which full-screen motion can exceed.
+    Fixed {
+        /// The bitrate in kbit/s.
+        kilobits_per_second: u32,
+        /// The most frames a second.
+        frames_per_second: u32,
+    },
+}
+
+impl VideoRate {
+    /// Reads the device's `adaptation` setting, which is `fixed:<kbit/s>:<fps>`, or anything
+    /// else for no fixed rate.
+    fn from_setting(setting: &str) -> Self {
+        let fixed = || {
+            let (bitrate, frames) = setting.strip_prefix("fixed:")?.split_once(':')?;
+            Some(Self::Fixed {
+                kilobits_per_second: bitrate.parse().ok()?,
+                frames_per_second: frames.parse().ok()?,
+            })
+        };
+        fixed().unwrap_or(Self::Automatic)
+    }
+
+    fn setting(self) -> String {
+        match self {
+            Self::Automatic => "auto".into(),
+            Self::Fixed {
+                kilobits_per_second,
+                frames_per_second,
+            } => format!("fixed:{kilobits_per_second}:{frames_per_second}"),
+        }
+    }
+}
+
+/// The part of the device's OS Services settings that holds the [`VideoRate`].
+#[derive(Deserialize)]
+struct VideoSettings {
+    /// Left out while it was never set.
+    #[serde(default)]
+    adaptation: String,
+}
+
+/// Reads the rate the device asks the target's video at.
+///
+/// # Errors
+///
+/// Returns [`CallError`] when the device has no OS Services or the session ends.
+pub async fn video_rate(session: &Session) -> Result<VideoRate, CallError> {
+    let settings = session.call("getOsServicesSettings", json!({})).await?;
+    let VideoSettings { adaptation } =
+        serde_json::from_value(settings).map_err(CallError::Answer)?;
+    Ok(VideoRate::from_setting(&adaptation))
+}
+
+/// Sets the rate the device asks the target's video at, and leaves its other settings alone.
+///
+/// # Errors
+///
+/// Returns [`CallError`] when the device refuses the rate, does not answer in time, or the
+/// session ends; which rate the device then has is unknown.
+pub async fn set_video_rate(session: &Session, rate: VideoRate) -> Result<(), CallError> {
+    // The device keeps every setting the request leaves out.
+    let settings = json!({"settings": {"adaptation": rate.setting()}});
+    session.call("setOsServicesSettings", settings).await?;
+    Ok(())
+}
+
 /// A shell on the target, as the desktop user, in an `xterm-256color` terminal.
 #[derive(Debug)]
 pub struct Terminal {
@@ -463,6 +537,26 @@ mod tests {
             err(matches_pattern!(FileDropError::ChannelClosed))
         );
         Ok(())
+    }
+
+    /// A fixed rate is written the way the device reads it, and every other setting, the empty
+    /// one of a device that never had it set included, is the automatic rate.
+    #[test]
+    fn video_rates_match_the_device_setting() {
+        let fixed = VideoRate::Fixed {
+            kilobits_per_second: 2500,
+            frames_per_second: 30,
+        };
+        assert_that!(fixed.setting(), eq("fixed:2500:30"));
+        assert_that!(VideoRate::from_setting("fixed:2500:30"), eq(fixed));
+        assert_that!(VideoRate::Automatic.setting(), eq("auto"));
+        for setting in ["", "auto", "off", "fixed:2500"] {
+            assert_that!(
+                VideoRate::from_setting(setting),
+                eq(VideoRate::Automatic),
+                "{setting:?}"
+            );
+        }
     }
 
     /// Dropping a directory is rejected locally before touching the session.

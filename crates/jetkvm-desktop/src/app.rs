@@ -10,6 +10,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use jetkvm_desktop_client::address::DeviceAddress;
+use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_client::hid::{AbsoluteCoordinate, ClientMessage, Modifiers, MouseButtons};
 use jetkvm_desktop_client::power::Offer;
 use jetkvm_desktop_client::session::{Cipher, Session, SessionEvent};
@@ -30,7 +31,7 @@ use winit::window::{Window, WindowId};
 
 use crate::audio::{AudioControl, AudioStatus, Control};
 use crate::connection::{Answer, Status};
-use crate::guest::{ClipboardSync, Transfer};
+use crate::guest::{self, ClipboardSync, Transfer};
 use crate::hud::{Hud, Local, Timing};
 use crate::input::ScrollAccumulator;
 use crate::keymap;
@@ -63,6 +64,8 @@ pub struct App {
     device_state: Option<watch::Receiver<DeviceState>>,
     /// What the device last reported of its video, as the window took it from there.
     video_state: VideoState,
+    /// The rate the device asks the target's video at, while it is known and not being changed.
+    video_rate: Option<VideoRate>,
     stats: Stats,
     pointer: Pointer,
     scroll: ScrollAccumulator,
@@ -220,6 +223,7 @@ impl App {
             password: String::new(),
             device_state: None,
             video_state: VideoState::default(),
+            video_rate: None,
             stats: Stats::default(),
             pointer: Pointer::default(),
             scroll: ScrollAccumulator::default(),
@@ -247,6 +251,7 @@ impl App {
         self.scroll.reset();
         self.device_state = None;
         self.video_state = VideoState::default();
+        self.video_rate = None;
         self.stats = Stats::default();
         self.audio = None;
         self.audio_status = None;
@@ -546,6 +551,14 @@ impl App {
                 self.release_all();
                 self.machine.ask(offer);
             }
+            PanelAction::SetVideoRate(rate) => {
+                if let Some(session) = &self.session {
+                    // Unknown until the device answers, so the panel offers no second change
+                    // meanwhile.
+                    self.video_rate = None;
+                    guest::set_video_rate(rate, session, &self.runtime, &self.proxy);
+                }
+            }
             PanelAction::SetMuted(muted) => {
                 if let Some(audio) = &self.audio {
                     audio.send(Control::SetMuted(muted));
@@ -568,6 +581,7 @@ impl App {
                 input_ready: self.input_ready,
                 decoder_started: self.output.started.load(Ordering::Relaxed),
                 video_state: &self.video_state,
+                video_rate: self.video_rate,
                 stats: &self.stats,
                 slot: &self.output.slot,
                 terminal_open: self.terminal.is_some(),
@@ -942,6 +956,7 @@ struct StatusView<'a> {
     input_ready: bool,
     decoder_started: bool,
     video_state: &'a VideoState,
+    video_rate: Option<VideoRate>,
     stats: &'a Stats,
     slot: &'a FrameSlot<ReadyFrame>,
     terminal_open: bool,
@@ -957,6 +972,7 @@ enum PanelAction {
     OpenTerminal,
     Power(Offer),
     Scale(Scaling),
+    SetVideoRate(VideoRate),
     SetMuted(bool),
 }
 
@@ -1078,6 +1094,14 @@ fn status_panel(context: &egui::Context, view: &StatusView<'_>) -> Option<PanelA
             // OS Services
             ui.separator();
             ui.label(os_services_summary(state));
+            if state
+                .os_services
+                .as_ref()
+                .is_some_and(|services| services.connected)
+                && let Some(rate) = video_rate_choice(ui, view.video_rate)
+            {
+                action = Some(PanelAction::SetVideoRate(rate));
+            }
             let terminal = ui.add_enabled(
                 state.guest_terminal && !view.terminal_open,
                 egui::Button::new("Open terminal"),
@@ -1093,6 +1117,24 @@ fn status_panel(context: &egui::Context, view: &StatusView<'_>) -> Option<PanelA
             }
         });
     action
+}
+
+/// Offers the rates of the target's video, unless the device's is unknown, and returns the one
+/// the user picked.
+fn video_rate_choice(ui: &mut egui::Ui, current: Option<VideoRate>) -> Option<VideoRate> {
+    let mut picked = current;
+    ui.add_enabled_ui(current.is_some(), |ui| {
+        egui::ComboBox::from_label("Guest video")
+            .selected_text(current.map_or_else(|| "...".into(), guest::video_rate_name))
+            .show_ui(ui, |ui| {
+                for rate in guest::VIDEO_RATES {
+                    ui.selectable_value(&mut picked, Some(rate), guest::video_rate_name(rate));
+                }
+            })
+            .response
+            .on_hover_text("A setting of the device, which keeps it for every client.");
+    });
+    picked.filter(|_| picked != current)
 }
 
 /// Describes what OS Services on the target offers.
@@ -1266,6 +1308,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::GuestClipboard(text) => self.clipboard.accept(text),
+            UserEvent::GuestVideoRate(rate) => self.video_rate = Some(rate),
             UserEvent::Transfer(update) => {
                 if let Some(transfer) = self
                     .transfers

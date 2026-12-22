@@ -192,6 +192,10 @@ When the target runs IP-KVM OS Services and has allowed the device, the window a
   the target comes back when the window loses it.
 - **Copies dropped files** onto the target, into its Downloads folder.
 - **Opens a terminal** on the target, from the panel's <kbd>Open terminal</kbd> button.
+- **Sets the rate of the target's video** under <kbd>Guest video</kbd> in the panel.
+  Over a slow path, such as the device's own Tailscale, a lower rate keeps the picture and the
+  input from falling behind.
+  It is the device's own setting, so it stays until it is changed again, for the web interface too.
 
 ## Power control
 
