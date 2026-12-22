@@ -180,6 +180,19 @@ pub async fn set_video_rate(session: &Session, rate: &VideoRate) -> Result<(), C
     Ok(())
 }
 
+/// Asks the device to stop capturing and encoding video until the session ends, for one that
+/// shows none.
+///
+/// # Errors
+///
+/// Returns [`CallError`] when the device does not know the call, does not answer in time, or the
+/// session ends.
+pub async fn pause_video(session: &Session) -> Result<(), CallError> {
+    let parameters = json!({"paused": true, "hiddenTab": false});
+    session.call("setVideoStreamPaused", parameters).await?;
+    Ok(())
+}
+
 /// A shell on the target, as the desktop user, in an `xterm-256color` terminal.
 #[derive(Debug)]
 pub struct Terminal {
