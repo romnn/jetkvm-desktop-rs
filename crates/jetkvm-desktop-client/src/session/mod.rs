@@ -318,8 +318,9 @@ pub enum CallError {
 /// What the session's handles ask of its task, in order.
 ///
 /// The queue needs no bound of its own, as whatever enters it was admitted elsewhere: calls and
-/// channels by a permit of the [`MAX_REQUESTS`], a channel's messages by its [`OUTBOX_BYTES`],
-/// and its close by its one handle.
+/// channels by a permit of the [`MAX_REQUESTS`], which a channel keeps until its close was
+/// taken, and a channel's messages by its [`OUTBOX_BYTES`].
+/// The session itself is closed only a few times, as it ends.
 enum Command {
     Call {
         method: String,
@@ -336,14 +337,15 @@ enum Command {
         id: ChannelId,
         message: Outgoing,
     },
-    CloseChannel(ChannelId),
-}
-
-/// What the session's handles ask of its task that needs doing once however often it is asked.
-#[derive(Debug, Default)]
-struct Signals {
-    keyframe: Notify,
-    close: Notify,
+    CloseChannel {
+        id: ChannelId,
+        #[expect(
+            dead_code,
+            reason = "held, never read: the closed channel makes room for another request"
+        )]
+        permit: Option<OwnedSemaphorePermit>,
+    },
+    Close,
 }
 
 /// A handle to a running session.
@@ -352,7 +354,8 @@ struct Signals {
 #[derive(Debug, Clone)]
 pub struct Session {
     commands: mpsc::UnboundedSender<Command>,
-    signals: Arc<Signals>,
+    /// Asks for a keyframe, once however often it is asked before the task sends the request.
+    keyframe: Arc<Notify>,
     /// The calls and channels that may still be started, of [`MAX_REQUESTS`].
     requests: Arc<Semaphore>,
     hid: Arc<HidQueue>,
@@ -367,7 +370,8 @@ impl std::fmt::Debug for Command {
             Self::Call { method, .. } => write!(formatter, "Call({method})"),
             Self::OpenChannel { label, .. } => write!(formatter, "OpenChannel({label})"),
             Self::ChannelSend { id, .. } => write!(formatter, "ChannelSend({id:?})"),
-            Self::CloseChannel(id) => write!(formatter, "CloseChannel({id:?})"),
+            Self::CloseChannel { id, .. } => write!(formatter, "CloseChannel({id:?})"),
+            Self::Close => write!(formatter, "Close"),
         }
     }
 }
@@ -478,13 +482,13 @@ impl Session {
 
         let (commands, command_receiver) = mpsc::unbounded_channel();
         let (events, event_receiver) = mpsc::unbounded_channel();
-        let signals = Arc::new(Signals::default());
+        let keyframe = Arc::new(Notify::new());
         let hid = Arc::new(HidQueue::default());
         let (published, statistics_cell) = watch::channel(None);
         let (device_state, device_state_cell) = watch::channel(DeviceState::default());
         let peer = Peer {
             commands: commands.downgrade(),
-            signals: Arc::clone(&signals),
+            keyframe: Arc::clone(&keyframe),
             opened: HashMap::new(),
             inbox: Arc::new(Semaphore::new(SESSION_INBOX_BYTES)),
             rtc,
@@ -509,7 +513,7 @@ impl Session {
         Ok((
             Self {
                 commands,
-                signals,
+                keyframe,
                 requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
                 hid,
                 statistics: statistics_cell,
@@ -570,8 +574,8 @@ impl Session {
         channel.await.map_err(|_| CallError::SessionClosed)
     }
 
-    /// Admits a call until it is answered or expires, or a channel until it closes, whether or
-    /// not its caller still waits.
+    /// Admits a call until it is answered or expires, whether or not its caller still waits, or
+    /// a channel until its handle is dropped.
     fn admit(&self) -> Result<OwnedSemaphorePermit, CallError> {
         Arc::clone(&self.requests)
             .try_acquire_owned()
@@ -607,14 +611,14 @@ impl Session {
     /// The device answers by dropping every picture until its next keyframe, so a caller asks
     /// again only once [`KEYFRAME_RETRY`] has passed without one.
     pub fn request_keyframe(&self) {
-        self.signals.keyframe.notify_one();
+        self.keyframe.notify_one();
     }
 
     /// Ends the session, first releasing every key and button the target holds.
     ///
     /// [`Session::closed`] completes once the session has ended.
     pub fn close(&self) {
-        self.signals.close.notify_one();
+        self.send(Command::Close);
     }
 
     /// Completes once the session's task has ended, after a graceful close has sent its
@@ -637,7 +641,7 @@ impl Session {
         let (_, device_state) = watch::channel(DeviceState::default());
         Self {
             commands,
-            signals: Arc::default(),
+            keyframe: Arc::default(),
             requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
             hid: Arc::default(),
             statistics,
@@ -718,7 +722,7 @@ struct Peer {
     /// every [`Session`] handle is gone.
     commands: mpsc::WeakUnboundedSender<Command>,
     /// Shared with the session's handles.
-    signals: Arc<Signals>,
+    keyframe: Arc<Notify>,
     /// The channels opened with [`Session::open_channel`].
     opened: HashMap<ChannelId, OpenedChannel>,
     /// The received bytes the readers of all of them hold, bounded by
@@ -758,11 +762,6 @@ struct OpenedChannel {
     outbox: VecDeque<Outgoing>,
     budget: Arc<Semaphore>,
     open: bool,
-    #[expect(
-        dead_code,
-        reason = "held, never read: the closed channel makes room for another request"
-    )]
-    permit: OwnedSemaphorePermit,
 }
 
 impl OpenedChannel {
@@ -840,7 +839,7 @@ impl Peer {
         let mut keep_alive = tokio::time::interval(KEEP_ALIVE_INTERVAL);
         keep_alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let hid = Arc::clone(&self.hid);
-        let signals = Arc::clone(&self.signals);
+        let keyframe = Arc::clone(&self.keyframe);
         loop {
             let deadline = match self.drain(udp) {
                 Ok(deadline) => deadline,
@@ -891,9 +890,8 @@ impl Peer {
                     // Every handle is gone.
                     None => Err(CloseReason::Closed),
                 },
-                () = signals.close.notified() => Err(CloseReason::Closed),
                 // The request goes to the device with the loop's next drain.
-                () = signals.keyframe.notified() => {
+                () = keyframe.notified() => {
                     self.send_keyframe_request();
                     Ok(())
                 }
@@ -1316,7 +1314,6 @@ impl Peer {
                         outbox: VecDeque::new(),
                         budget: Arc::clone(&budget),
                         open: false,
-                        permit,
                     },
                 );
                 let channel = DataChannel {
@@ -1326,6 +1323,7 @@ impl Peer {
                         budget,
                     },
                     receiver: ChannelReceiver { incoming },
+                    permit: Some(permit),
                 };
                 // A caller that stopped waiting drops the handle, which closes the channel.
                 if reply.send(channel).is_err() {
@@ -1337,12 +1335,13 @@ impl Peer {
                     opened.outbox.push_back(message);
                 }
             }
-            Command::CloseChannel(id) => {
+            Command::CloseChannel { id, .. } => {
                 if let Some(opened) = self.opened.remove(&id) {
                     opened.end(ChannelEnd::Closed);
                     self.rtc.direct_api().close_data_channel(id);
                 }
             }
+            Command::Close => return Err(CloseReason::Closed),
         }
         Ok(())
     }

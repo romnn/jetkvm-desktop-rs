@@ -82,15 +82,11 @@ async fn main() -> eyre::Result<()> {
     // Count audio on a plain thread, as a player would, playing nothing.
     let listener = std::thread::spawn(move || count_audio(&audio));
 
-    let mut device_state = session.device_state();
     let deadline = tokio::time::sleep(Duration::from_secs(seconds));
     tokio::pin!(deadline);
     loop {
         tokio::select! {
             () = &mut deadline => break,
-            Ok(()) = device_state.changed() => {
-                println!("reported: {:?}", *device_state.borrow_and_update());
-            }
             event = events.recv() => {
                 let Some(event) = event else { break };
                 match event {

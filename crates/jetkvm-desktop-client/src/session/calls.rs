@@ -192,6 +192,7 @@ mod tests {
         // An answered call
         let (reply, _answer) = oneshot::channel();
         calls.admit("answered", &json!({}), reply, permit_of(&requests), start);
+        assert_that!(calls.flush(taken), ok(eq(true)));
         assert_that!(requests.available_permits(), eq(0));
         calls.answer(RequestId(2), Ok(Value::Null));
         assert_that!(requests.available_permits(), eq(1));

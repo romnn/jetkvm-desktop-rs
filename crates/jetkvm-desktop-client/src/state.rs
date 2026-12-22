@@ -150,12 +150,13 @@ mod tests {
         Ok(())
     }
 
-    /// Each notification replaces its own part of the state, and one the client has no use for,
-    /// or cannot read, changes nothing.
+    /// Each notification replaces its own part of the state, one the client has no use for
+    /// changes nothing, and one it cannot read is an error.
     #[test]
     fn notifications_replace_their_part_of_the_state() -> googletest::Result<()> {
         let state = DeviceState::default()
             .after("videoInputState", serde_json::json!({"ready": true}))?
+            .after("dcState", serde_json::json!({"isOn": false}))?
             .after("dcState", serde_json::json!({"isOn": true}))?;
         assert_that!(state.video.ready, eq(true));
         assert_that!(state.power, some(eq(Reading::Dc(DcState { is_on: true }))));

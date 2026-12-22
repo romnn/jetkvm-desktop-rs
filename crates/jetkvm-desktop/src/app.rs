@@ -1246,8 +1246,8 @@ impl ApplicationHandler<UserEvent> for App {
                     self.session = None;
                     self.forget_session();
                 }
-                // The connection's status says so.
-                SessionEvent::Connected => {}
+                // The connection's status, which came first, shows it.
+                SessionEvent::Connected => return,
             },
             UserEvent::DeviceState(waiting) => {
                 // Swapped before the state is read, so a report that found the flag still set is

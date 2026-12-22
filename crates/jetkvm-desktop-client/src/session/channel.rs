@@ -160,6 +160,8 @@ pub(super) struct Outgoing {
 pub struct DataChannel {
     pub(super) sender: ChannelSender,
     pub(super) receiver: ChannelReceiver,
+    /// The channel's share of the session's requests, which goes along with its close.
+    pub(super) permit: Option<OwnedSemaphorePermit>,
 }
 
 /// The sending half of a [`DataChannel`].
@@ -260,7 +262,10 @@ impl Drop for DataChannel {
         if self
             .sender
             .commands
-            .send(Command::CloseChannel(self.sender.id))
+            .send(Command::CloseChannel {
+                id: self.sender.id,
+                permit: self.permit.take(),
+            })
             .is_err()
         {
             tracing::debug!("channel dropped after its session ended");
