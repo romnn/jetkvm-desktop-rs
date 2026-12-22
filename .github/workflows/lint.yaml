@@ -14,6 +14,9 @@ env:
     MISE_GITHUB_TOKEN: ${{ github.token }}
     MISE_AUTO_INSTALL: "0"
     MISE_HTTP_RETRIES: "12"
+    # The static FFmpeg that jetkvm-desktop-ffmpeg-sys builds lives outside `target/`, whose
+    # rest rust-cache prunes before actions/cache would save it.
+    JETKVM_DESKTOP_FFMPEG_CACHE: ${{ github.workspace }}/.ffmpeg
 
 jobs:
     lint:
@@ -31,11 +34,10 @@ jobs:
                   mise install task zig github:romnn/cargo-feature-combinations
                   aqua:rustsec/rustsec/cargo-audit github:est31/cargo-udeps
                   github:rust-cross/cargo-zigbuild ast-grep github:romnn/depfence
-            # The static FFmpeg that jetkvm-desktop-ffmpeg-sys builds, rebuilt only when its recipe
-            # changes.
+            # The static FFmpeg, rebuilt only when its recipe changes.
             - uses: actions/cache@v6
               with:
-                  path: target/ffmpeg
+                  path: .ffmpeg
                   key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/jetkvm-desktop-ffmpeg-sys/build-ffmpeg.sh') }}
             - name: Install system libraries
               run: task deps:linux

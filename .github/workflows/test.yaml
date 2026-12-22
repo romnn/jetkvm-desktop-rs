@@ -15,6 +15,9 @@ env:
     MISE_GITHUB_TOKEN: ${{ github.token }}
     MISE_AUTO_INSTALL: "0"
     MISE_HTTP_RETRIES: "12"
+    # The static FFmpeg that jetkvm-desktop-ffmpeg-sys builds lives outside `target/`, whose
+    # rest rust-cache prunes before actions/cache would save it.
+    JETKVM_DESKTOP_FFMPEG_CACHE: ${{ github.workspace }}/.ffmpeg
 
 jobs:
     test:
@@ -59,12 +62,11 @@ jobs:
             - run: >-
                   mise install task aqua:nextest-rs/nextest/cargo-nextest
                   github:romnn/cargo-feature-combinations
-            # The static FFmpeg that jetkvm-desktop-ffmpeg-sys builds, rebuilt only when its recipe
-            # changes.
+            # The static FFmpeg, rebuilt only when its recipe changes.
             - uses: actions/cache@v6
               if: runner.os != 'macOS'
               with:
-                  path: target/ffmpeg
+                  path: .ffmpeg
                   key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/jetkvm-desktop-ffmpeg-sys/build-ffmpeg.sh') }}
             - name: Install system libraries
               if: runner.os == 'Linux'
