@@ -170,37 +170,32 @@ impl TerminalPanel {
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, BACKGROUND);
         let screen = self.parser.screen();
-        let (rows, columns) = screen.size();
+        let (rows, _) = screen.size();
+        let paint_run = |run: Run, row: u16| {
+            let min = egui::pos2(
+                rect.left() + f32::from(run.start) * cell_width,
+                rect.top() + f32::from(row) * cell_height,
+            );
+            if run.background != BACKGROUND {
+                let size = egui::vec2(f32::from(run.cells) * cell_width, cell_height);
+                painter.rect_filled(egui::Rect::from_min_size(min, size), 0.0, run.background);
+            }
+            // Only the blank cells a run gathered are trimmed, never a character of a cell
+            // of its own, such as another kind of space.
+            let text = run.text.trim_end_matches(' ');
+            if !text.is_empty() {
+                painter.text(
+                    min,
+                    egui::Align2::LEFT_TOP,
+                    text,
+                    font.clone(),
+                    run.foreground,
+                );
+            }
+        };
         for row in 0..rows.get() {
-            let top = rect.top() + f32::from(row) * cell_height;
-            for column in 0..columns.get() {
-                let Some(cell) = screen.cell(row, column) else {
-                    continue;
-                };
-                let (mut foreground, mut background) = (
-                    color(cell.fgcolor(), FOREGROUND),
-                    color(cell.bgcolor(), BACKGROUND),
-                );
-                if cell.inverse() {
-                    std::mem::swap(&mut foreground, &mut background);
-                }
-                let left = rect.left() + f32::from(column) * cell_width;
-                let cell_rect = egui::Rect::from_min_size(
-                    egui::pos2(left, top),
-                    egui::vec2(cell_width, cell_height),
-                );
-                if background != BACKGROUND {
-                    painter.rect_filled(cell_rect, 0.0, background);
-                }
-                if cell.has_contents() {
-                    painter.text(
-                        cell_rect.min,
-                        egui::Align2::LEFT_TOP,
-                        cell.contents(),
-                        font.clone(),
-                        foreground,
-                    );
-                }
+            for run in row_runs(screen, row) {
+                paint_run(run, row);
             }
         }
         if focused && !screen.hide_cursor() {
@@ -246,6 +241,68 @@ const BASIC_COLORS: [[u8; 3]; 16] = [
     [0, 255, 255],
     [255, 255, 255],
 ];
+
+/// Cells of one row that share their colors, painted as one rectangle and one text.
+struct Run {
+    /// The column of the first cell.
+    start: u16,
+    cells: u16,
+    foreground: egui::Color32,
+    background: egui::Color32,
+    /// The cells' characters, which start at the first cell.
+    text: String,
+    /// Whether every character is ASCII, one cell wide in the monospace font, so the next
+    /// such cell may join the run and still line up with the grid.
+    narrow: bool,
+}
+
+/// Groups the cells of `row` into runs, in order: neighbours of the same colors whose
+/// characters are ASCII share a run, and any other character, as wide or fallback glyphs
+/// are, has a run of its own at its cell.
+fn row_runs(screen: &vt100::Screen, row: u16) -> Vec<Run> {
+    let (_, columns) = screen.size();
+    let mut runs: Vec<Run> = Vec::new();
+    for column in 0..columns.get() {
+        let Some(cell) = screen.cell(row, column) else {
+            continue;
+        };
+        let (mut foreground, mut background) = (
+            color(cell.fgcolor(), FOREGROUND),
+            color(cell.bgcolor(), BACKGROUND),
+        );
+        if cell.inverse() {
+            std::mem::swap(&mut foreground, &mut background);
+        }
+        let contents = cell.contents();
+        let narrow = contents.len() <= 1 && contents.is_ascii();
+        let character = contents.chars().next().unwrap_or(' ');
+        match runs.last_mut() {
+            Some(run)
+                if narrow
+                    && run.narrow
+                    && run.start + run.cells == column
+                    && run.foreground == foreground
+                    && run.background == background =>
+            {
+                run.cells += 1;
+                run.text.push(character);
+            }
+            _ => runs.push(Run {
+                start: column,
+                cells: 1,
+                foreground,
+                background,
+                text: if narrow {
+                    character.to_string()
+                } else {
+                    contents.to_owned()
+                },
+                narrow,
+            }),
+        }
+    }
+    runs
+}
 
 /// Returns the colour of a cell attribute, with `default` for the terminal's own.
 fn color(color: vt100::Color, default: egui::Color32) -> egui::Color32 {
@@ -372,6 +429,33 @@ async fn run(
 mod tests {
     use super::*;
     use googletest::prelude::*;
+
+    /// Same-colored ASCII cells share a run, a color change starts one, and a wide character
+    /// keeps a run of its own, so the cells after it start at their own column.
+    #[test]
+    fn cells_group_into_runs_that_line_up_with_the_grid() {
+        let mut parser = vt100::Parser::new(NonZeroU16::MIN, NonZeroU16::MIN.saturating_add(9), 0);
+        parser.process("ab\x1b[31mcd\x1b[0m\u{4e2d}e".as_bytes());
+        let red = color(vt100::Color::Idx(1), FOREGROUND);
+
+        let runs = row_runs(parser.screen(), 0);
+        let summary: Vec<_> = runs
+            .iter()
+            .map(|run| (run.start, run.cells, run.text.as_str(), run.foreground))
+            .collect();
+
+        // The wide character takes columns 4 and 5; its continuation cell starts the next
+        // run, which `e` and the blank cells after it join.
+        assert_that!(
+            summary,
+            elements_are![
+                eq(&(0, 2, "ab", FOREGROUND)),
+                eq(&(2, 2, "cd", red)),
+                eq(&(4, 1, "\u{4e2d}", FOREGROUND)),
+                eq(&(5, 5, " e   ", FOREGROUND)),
+            ]
+        );
+    }
 
     /// Keys without text map to the sequences an xterm sends.
     #[test]

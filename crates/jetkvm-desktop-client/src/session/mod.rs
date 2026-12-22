@@ -89,6 +89,10 @@ const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
 /// How long closing waits for the signaling WebSocket's close frame to flush.
 const WS_CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// The receive buffer the media socket asks for, so the system keeps a keyframe's burst of
+/// datagrams, around 1 MB, while the session task is busy; the system may grant less.
+const MEDIA_RECEIVE_BUFFER_BYTES: usize = 2 << 20;
+
 /// Ceiling for sleeping on str0m's next timeout, guarding against far-future sentinels.
 const MAX_POLL_WAIT: Duration = Duration::from_secs(60);
 
@@ -776,6 +780,7 @@ impl Peer {
     ) -> CloseReason {
         let mut keep_alive = tokio::time::interval(KEEP_ALIVE_INTERVAL);
         keep_alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let hid = Arc::clone(&self.hid);
         loop {
             let deadline = match self.drain(udp) {
                 Ok(deadline) => deadline,
@@ -791,9 +796,12 @@ impl Peer {
                 Phase::Establishing(setup) => Some(setup.deadline),
                 Phase::Ready => None,
             };
-            let call_deadline = self.calls.next_deadline();
+            // One timer for every deadline.
+            let wake = [setup_deadline, self.calls.next_deadline()]
+                .into_iter()
+                .flatten()
+                .fold(sleep_deadline, Instant::min);
             let keys_held = self.delivered.keys_held();
-            let hid = Arc::clone(&self.hid);
             let result = tokio::select! {
                 received = udp.recv_from(buffer) => match received {
                     Ok((length, source)) => {
@@ -802,22 +810,20 @@ impl Peer {
                     }
                     Err(err) => Err(CloseReason::Disconnected(err.to_string())),
                 },
-                () = tokio::time::sleep_until(sleep_deadline.into()) => self
-                    .rtc
-                    .handle_input(Input::Timeout(Instant::now()))
-                    .map_err(|err| CloseReason::Disconnected(err.to_string())),
-                () = tokio::time::sleep_until(setup_deadline.unwrap_or(sleep_deadline).into()),
-                    if setup_deadline.is_some() =>
-                {
-                    Err(CloseReason::Disconnected(format!(
-                        "the session setup stalled for {SETUP_STEP_TIMEOUT:?}"
-                    )))
-                }
-                () = tokio::time::sleep_until(call_deadline.unwrap_or(sleep_deadline).into()),
-                    if call_deadline.is_some() =>
-                {
-                    self.calls.expire(Instant::now());
-                    Ok(())
+                () = tokio::time::sleep_until(wake.into()) => {
+                    let now = Instant::now();
+                    if setup_deadline.is_some_and(|deadline| deadline <= now) {
+                        Err(CloseReason::Disconnected(format!(
+                            "the session setup stalled for {SETUP_STEP_TIMEOUT:?}"
+                        )))
+                    } else if sleep_deadline <= now {
+                        self.rtc
+                            .handle_input(Input::Timeout(now))
+                            .map_err(|err| CloseReason::Disconnected(err.to_string()))
+                    } else {
+                        // A call's deadline, which the drain that follows answers.
+                        Ok(())
+                    }
                 }
                 message = socket.next() => self.on_signaling(message),
                 command = commands.recv() => match command {
@@ -1271,7 +1277,15 @@ impl Peer {
                 .map_err(control_failed)?;
         }
 
-        // Bulk channels take only what leaves the control reserve free.
+        // Bulk channels take only what leaves the control reserve free, which is worth
+        // measuring only while one of them has a message waiting.
+        let waiting = self
+            .opened
+            .values()
+            .any(|opened| opened.open && !opened.outbox.is_empty());
+        if !waiting {
+            return Ok(wrote);
+        }
         let mut buffered = self.buffered_bytes();
         for (&id, opened) in self.opened.iter_mut().filter(|(_, opened)| opened.open) {
             let Some(mut channel) = self.rtc.channel(id) else {
@@ -1415,6 +1429,11 @@ fn add_remote_candidate(rtc: &mut Rtc, line: &str) {
 /// device reaches it at.
 async fn bind_media_socket(device_ip: IpAddr) -> std::io::Result<(UdpSocket, SocketAddr)> {
     let udp = UdpSocket::bind(SocketAddr::new(unspecified(device_ip), 0)).await?;
+    // A smaller buffer only drops more of a burst, which loss recovery covers.
+    if let Err(err) = socket2::SockRef::from(&udp).set_recv_buffer_size(MEDIA_RECEIVE_BUFFER_BYTES)
+    {
+        tracing::debug!(%err, "kept the media socket's receive buffer");
+    }
     let local_address = SocketAddr::new(route_to(device_ip)?, udp.local_addr()?.port());
     Ok((udp, local_address))
 }

@@ -102,9 +102,10 @@ impl<'a> Iterator for NalUnits<'a> {
 /// The bytes in front of every NAL unit.
 pub(super) const START_CODE: [u8; 3] = [0, 0, 1];
 
+/// Returns where the first start code in `data` begins, found with memchr's vectorized
+/// search, since a keyframe is a megabyte to scan.
 fn find_start_code(data: &[u8]) -> Option<usize> {
-    data.windows(START_CODE.len())
-        .position(|window| window == START_CODE)
+    memchr::memmem::find(data, &START_CODE)
 }
 
 /// Reads what the non-empty NAL unit `unit` of `codec` means, or returns `None` when a

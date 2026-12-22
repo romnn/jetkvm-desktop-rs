@@ -186,7 +186,7 @@ impl Stats {
                 fps = format_args!("{frames_per_second:.1}"),
                 // A field without a timing sample is left out rather than printed as `None`.
                 decoded_ms = self.timing.map(|timing| timing.handed_out.as_millis()),
-                on_screen_ms = self.timing.map(|timing| timing.submitted.as_millis()),
+                submitted_ms = self.timing.map(|timing| timing.submitted.as_millis()),
                 "video"
             );
         }
@@ -470,7 +470,10 @@ impl App {
             action = self.panels(context, viewport);
         });
         if let Some(view) = self.view.as_mut() {
-            view.draw(surface_texture, output, viewport, self.scaling);
+            // After a full draw the timer serves egui alone, which may want the next redraw
+            // at once, after a delay, as for a blinking cursor, or never.
+            let repaint_delay = view.draw(surface_texture, output, viewport, self.scaling);
+            redraw_after(event_loop, repaint_delay);
             if let Some((unit, handed_out, taken)) = timing {
                 let presented = Instant::now();
                 let received = unit.as_ref().map(|unit| unit.received);
@@ -807,14 +810,14 @@ impl View {
     }
 
     /// Draws the uploaded video, scaled with `scaling`, with the panels over it and presents
-    /// the result.
+    /// the result; returns how long egui wants the next redraw to wait.
     fn draw(
         &mut self,
         surface_texture: wgpu::SurfaceTexture,
         output: egui::FullOutput,
         viewport: Option<Viewport>,
         scaling: Scaling,
-    ) {
+    ) -> Duration {
         self.egui_input
             .handle_platform_output(&self.window, output.platform_output);
         let jobs = self.egui.tessellate(output.shapes, output.pixels_per_point);
@@ -878,13 +881,12 @@ impl View {
         }
         // Every change is applied, which egui requires to be acknowledged.
         textures_delta.clear();
-        let repaint_now = output
+        output
             .viewport_output
             .values()
-            .any(|viewport| viewport.repaint_delay.is_zero());
-        if repaint_now {
-            self.window.request_redraw();
-        }
+            .map(|viewport| viewport.repaint_delay)
+            .min()
+            .unwrap_or(Duration::MAX)
     }
 
     /// Returns where the picture is drawn, once a picture exists.
@@ -1134,9 +1136,14 @@ fn files_panel(context: &egui::Context, transfers: &[Transfer]) -> bool {
     clear
 }
 
-/// Asks for a redraw once `delay` has passed, on the event loop's one timer.
+/// Asks for a redraw once `delay` has passed, on the event loop's one timer, which a delay
+/// too long to reach, such as egui's `Duration::MAX` for none, stops.
 fn redraw_after(event_loop: &ActiveEventLoop, delay: Duration) {
-    event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + delay));
+    event_loop.set_control_flow(
+        Instant::now()
+            .checked_add(delay)
+            .map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
+    );
 }
 
 impl ApplicationHandler<UserEvent> for App {
@@ -1179,6 +1186,8 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
+            // A redraw since the wake-up may have taken the picture already.
+            UserEvent::FrameReady if !self.output.slot.is_waiting() => return,
             UserEvent::FrameReady => {}
             UserEvent::Session {
                 session,
@@ -1254,6 +1263,11 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        // egui answers every redraw with a request for the next, so the redraws stay the app's.
+        if matches!(event, WindowEvent::RedrawRequested) {
+            self.redraw(event_loop);
+            return;
+        }
         let Some(view) = self.view.as_mut() else {
             return;
         };
@@ -1286,7 +1300,6 @@ impl ApplicationHandler<UserEvent> for App {
                 view.resize(size.width, size.height);
                 view.window.request_redraw();
             }
-            WindowEvent::RedrawRequested => self.redraw(event_loop),
             WindowEvent::Focused(focused) => {
                 if !focused {
                     self.release_all();
