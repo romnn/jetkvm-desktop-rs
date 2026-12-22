@@ -10,6 +10,9 @@
   show.
   A paste that does not fit beside the input the shell has yet to take, up to 1 MiB, is refused
   rather than queued.
+- **A decoder stuck in a graphics driver no longer keeps the client from reconnecting.**
+  Reconnecting no longer waits for the old decoder to end; the new session's video starts once
+  the driver lets the old decoder go, and until then the status panel says the video waits for it.
 - **Windows decodes on the CPU where the GPU cannot.** Windows decodes through the same FFmpeg as
   Linux, in hardware through Direct3D 11 and otherwise in software, so a GPU without a usable
   decoder no longer shows no video, and H.265 no longer needs the HEVC Video Extensions from the
