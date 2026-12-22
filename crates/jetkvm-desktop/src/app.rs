@@ -1265,7 +1265,10 @@ impl ApplicationHandler<UserEvent> for App {
                     self.audio_status = Some(status);
                 }
             }
-            UserEvent::ClipboardShared(text) => self.clipboard.confirm(text),
+            UserEvent::ClipboardNotShared(text) => {
+                self.clipboard.not_shared(&text);
+                return;
+            }
             UserEvent::GuestClipboard(text) => self.clipboard.accept(text),
             UserEvent::Transfer(update) => {
                 if let Some(transfer) = self

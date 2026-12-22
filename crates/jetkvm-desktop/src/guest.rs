@@ -36,8 +36,10 @@ impl ClipboardSync {
         }
     }
 
-    /// Sends the local clipboard to the target, if it changed since it was last shared; the
-    /// target's confirmation arrives as [`UserEvent::ClipboardShared`].
+    /// Sends the local clipboard to the target, if it changed since it was last shared.
+    ///
+    /// It counts as shared from then on, until [`UserEvent::ClipboardNotShared`] says that the
+    /// target did not take it.
     pub fn push(
         &mut self,
         session: &Session,
@@ -50,18 +52,24 @@ impl ClipboardSync {
         if self.shared.as_ref() == Some(&text) || text.len() > CLIPBOARD_MAX_BYTES {
             return;
         }
+        self.shared = Some(text.clone());
         runtime.spawn({
             let session = session.clone();
             let proxy = proxy.clone();
             async move {
                 match guest::clipboard_set(&session, &text).await {
                     Ok(ClipboardStatus::Ok) => {
-                        if proxy.send_event(UserEvent::ClipboardShared(text)).is_err() {
-                            tracing::debug!("clipboard shared after the window closed");
-                        }
+                        tracing::debug!("clipboard sent to the target");
+                        return;
                     }
                     Ok(status) => tracing::info!(?status, "the target did not take the clipboard"),
                     Err(err) => tracing::warn!(%err, "sending the clipboard failed"),
+                }
+                if proxy
+                    .send_event(UserEvent::ClipboardNotShared(text))
+                    .is_err()
+                {
+                    tracing::debug!("the window closed before the clipboard failed");
                 }
             }
         });
@@ -94,9 +102,10 @@ impl ClipboardSync {
         });
     }
 
-    /// Notes that the target took `text`.
-    pub fn confirm(&mut self, text: String) {
-        self.shared = Some(text);
+    /// Forgets that `text` was shared, so the next focus sends it again; text shared since
+    /// then stays.
+    pub fn not_shared(&mut self, text: &str) {
+        self.shared.take_if(|shared| shared == text);
     }
 
     /// Puts text from the target on the local clipboard.
@@ -201,5 +210,25 @@ pub fn start_transfer(
         size,
         sent: 0,
         outcome: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+
+    /// Text the target did not take is sent again, unless other text was shared meanwhile, whose
+    /// place the late failure must not take.
+    #[test]
+    fn a_failed_push_forgets_only_its_own_text() {
+        let mut clipboard = ClipboardSync {
+            local: None,
+            shared: Some("newer".into()),
+        };
+        clipboard.not_shared("older");
+        assert_that!(clipboard.shared, some(eq("newer")));
+        clipboard.not_shared("newer");
+        assert_that!(clipboard.shared, none());
     }
 }
