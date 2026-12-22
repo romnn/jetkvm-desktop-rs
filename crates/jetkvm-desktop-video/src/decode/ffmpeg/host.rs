@@ -3,7 +3,6 @@
 //! uploads.
 
 use std::ffi::c_int;
-use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 
 use jetkvm_desktop_ffmpeg_sys as ffi;
@@ -127,18 +126,15 @@ fn samples_of(frame: &Frame, extent: Extent) -> Option<Samples> {
     let plane = c_int::try_from(extent.index).ok()?;
     // SAFETY: the frame is valid; FFmpeg returns the buffer holding `data[index]`, or null.
     let buffer = unsafe { ffi::av_frame_get_plane_buffer(frame.as_ptr(), plane).as_ref() }?;
-    let start = NonNull::new(buffer.data)?.cast::<MaybeUninit<u8>>();
-    // SAFETY: FFmpeg allocated `size` bytes at `data` for the buffer, which `frame` keeps alive
-    // and nothing writes once the picture is decoded.
-    let buffer = unsafe { std::slice::from_raw_parts(start.as_ptr(), buffer.size) };
-    samples_in(buffer, data, stride, extent)
+    samples_in(buffer.data, buffer.size, data, stride, extent)
 }
 
 /// Returns where the samples `extent` describes are in a plane whose rows start at `data`,
-/// `stride` bytes apart, when every row of them lies within `buffer`; the last row need not have
-/// a full stride after it.
+/// `stride` bytes apart, when every row of them lies within the `size` bytes at `buffer`; the
+/// last row need not have a full stride after it.
 fn samples_in(
-    buffer: &[MaybeUninit<u8>],
+    buffer: *mut u8,
+    size: usize,
     data: *const u8,
     stride: usize,
     extent: Extent,
@@ -165,11 +161,14 @@ fn samples_in(
         .checked_add(row_bytes as usize)?;
     let first = data
         .addr()
-        .checked_sub(buffer.as_ptr().addr())?
+        .checked_sub(buffer.addr())?
         .checked_add(offset)?;
-    let samples = buffer.get(first..first.checked_add(length)?)?;
+    if first.checked_add(length)? > size {
+        return None;
+    }
     Some(Samples {
-        first: NonNull::from(samples).cast(),
+        // Offset from the buffer rather than from `data`, so it may reach the whole buffer.
+        first: NonNull::new(buffer.wrapping_add(first))?,
         stride,
         row_bytes,
         rows: height,
@@ -180,6 +179,7 @@ fn samples_in(
 mod tests {
     use super::*;
     use googletest::prelude::*;
+    use std::mem::MaybeUninit;
 
     /// One plane of a test frame: `rows` rows of `row_bytes` bytes, `stride` bytes apart.
     struct TestPlane {
@@ -268,19 +268,21 @@ mod tests {
             bytes_per_sample: 1,
         };
         // The plane starts 4 bytes into the buffer, and its last visible sample ends it.
-        let mut buffer = [MaybeUninit::<u8>::uninit(); 4 + 2 * STRIDE + 5];
+        const SIZE: usize = 4 + 2 * STRIDE + 5;
+        let mut buffer = [MaybeUninit::<u8>::uninit(); SIZE];
         for (row, sample) in (1..3).flat_map(|row| (0..3).map(move |sample| (row, sample))) {
             let value = u8::try_from(row * 10 + sample).expect("a small number");
             buffer[4 + row * STRIDE + 2 + sample].write(value);
         }
-        let data = buffer[4..].as_ptr().cast::<u8>();
+        let start = buffer.as_mut_ptr().cast::<u8>();
+        let data = start.wrapping_add(4);
 
         let Samples {
             first,
             stride,
             row_bytes,
             rows,
-        } = samples_in(&buffer, data, STRIDE, extent).expect("the buffer holds the plane");
+        } = samples_in(start, SIZE, data, STRIDE, extent).expect("the buffer holds the plane");
         // SAFETY: the buffer outlives the plane, its visible samples were written above, and
         // nothing writes it while the plane lives.
         let plane = unsafe { Plane::strided(first, stride, row_bytes, rows) };
@@ -289,8 +291,8 @@ mod tests {
             elements_are![eq(&[10, 11, 12]), eq(&[20, 21, 22])]
         );
 
-        let short = &buffer[..buffer.len() - 1];
-        assert_that!(samples_in(short, data, STRIDE, extent).is_none(), eq(true));
+        let short = samples_in(start, SIZE - 1, data, STRIDE, extent);
+        assert_that!(short.is_none(), eq(true));
     }
 
     /// A plane whose stride exceeds its rows is exposed row by row, each row its samples
