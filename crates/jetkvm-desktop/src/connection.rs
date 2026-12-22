@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::audio::{self, UsbIdentity};
 use jetkvm_desktop_client::auth::{self, Login, LoginError};
+use jetkvm_desktop_client::guest;
 use jetkvm_desktop_client::power::{Power, Reading};
 use jetkvm_desktop_client::session::{
     Cipher, CloseReason, ConnectError, Session, SessionEvent, SessionOptions, VideoCodecs,
@@ -425,8 +426,8 @@ async fn read_power(session: &Session, proxy: &EventLoopProxy<UserEvent>) {
     }
 }
 
-/// Reads the power controls for the window and the audio settings for the player, if
-/// there is one, side by side.
+/// Reads the power controls and the rate of the target's video for the window, and the audio
+/// settings for the player, if there is one, side by side.
 async fn read_settings(
     session: &Session,
     proxy: &EventLoopProxy<UserEvent>,
@@ -437,7 +438,16 @@ async fn read_settings(
             read_audio_settings(session, control).await;
         }
     };
-    tokio::join!(read_power(session, proxy), audio);
+    let video_rate = async {
+        // A device without OS Services has none, and the panel then offers no choice.
+        if let Err(err) = guest::read_video_rate(session).await {
+            tracing::debug!(
+                reason = %error_chain(&err),
+                "reading the rate of the target's video failed"
+            );
+        }
+    };
+    tokio::join!(read_power(session, proxy), audio, video_rate);
 }
 
 /// Reads the device's audio settings and hands them to the player.

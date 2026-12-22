@@ -39,7 +39,8 @@ Good for:
 
 Not for:
 
-- **Changing the device's settings**, which stays with the JetKVM's web interface.
+- **Changing the device's settings**, which stays with the JetKVM's web interface, apart from the
+  rate of [OS Services](#os-services) video.
 
 ## Install
 
@@ -192,6 +193,10 @@ When the target runs IP-KVM OS Services and has allowed the device, the window a
   the target comes back when the window loses it.
 - **Copies dropped files** onto the target, into its Downloads folder.
 - **Opens a terminal** on the target, from the panel's <kbd>Open terminal</kbd> button.
+- **Sets the rate of the target's video** under <kbd>Guest video</kbd> in the panel.
+  Over a slow path, such as the device's own Tailscale, the lower rate can keep the picture and
+  the input from falling behind.
+  It is the device's own setting, so it stays until it is changed again, for the web interface too.
 
 ## Power control
 

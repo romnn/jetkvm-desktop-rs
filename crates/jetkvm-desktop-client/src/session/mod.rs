@@ -36,6 +36,7 @@ use tokio_tungstenite::tungstenite::{self, Message};
 use crate::address::DeviceAddress;
 use crate::audio::{AudioCodec, EncodedAudio};
 use crate::auth::Login;
+use crate::guest::VideoRate;
 use crate::hid::{ClientMessage, DeviceMessage};
 use crate::rpc::{Incoming, RpcError};
 use crate::signaling::{self, DeviceSignal};
@@ -361,7 +362,7 @@ pub struct Session {
     hid: Arc<HidQueue>,
     /// The newest statistics, while the session collects them.
     statistics: watch::Receiver<Option<Statistics>>,
-    device_state: watch::Receiver<DeviceState>,
+    device_state: watch::Sender<DeviceState>,
 }
 
 impl std::fmt::Debug for Command {
@@ -485,7 +486,7 @@ impl Session {
         let keyframe = Arc::new(Notify::new());
         let hid = Arc::new(HidQueue::default());
         let (published, statistics_cell) = watch::channel(None);
-        let (device_state, device_state_cell) = watch::channel(DeviceState::default());
+        let device_state = watch::Sender::new(DeviceState::default());
         let peer = Peer {
             commands: commands.downgrade(),
             keyframe: Arc::clone(&keyframe),
@@ -506,7 +507,7 @@ impl Session {
             lost: false,
             audio,
             statistics: statistics.then(|| Collector::new(published)),
-            device_state,
+            device_state: device_state.clone(),
             events,
         };
         tokio::spawn(peer.run(socket, udp, command_receiver));
@@ -517,7 +518,7 @@ impl Session {
                 requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
                 hid,
                 statistics: statistics_cell,
-                device_state: device_state_cell,
+                device_state,
             },
             event_receiver,
         ))
@@ -597,13 +598,26 @@ impl Session {
         }
     }
 
-    /// Returns the cell of what the device last reported, which marks only changes.
+    /// Returns the cell of what the device last reported, which marks only changes, and starts
+    /// with what it reported before as one.
     ///
     /// The device cannot be made to wait, so a reader that falls behind finds the newest state
     /// rather than every one in between.
     #[must_use]
     pub fn device_state(&self) -> watch::Receiver<DeviceState> {
-        self.device_state.clone()
+        let mut state = self.device_state.subscribe();
+        state.mark_changed();
+        state
+    }
+
+    /// Takes the rate of the target's video as the session starts, unless the device reported a
+    /// newer one first.
+    pub(crate) fn set_first_video_rate(&self, rate: VideoRate) {
+        self.device_state.send_if_modified(|state| {
+            let unknown = state.video_rate.is_none();
+            state.video_rate.get_or_insert(rate);
+            unknown
+        });
     }
 
     /// Asks the device for a keyframe at once.
@@ -638,14 +652,13 @@ impl Session {
     pub(crate) fn closed_for_test() -> Self {
         let (commands, _) = mpsc::unbounded_channel();
         let (_, statistics) = watch::channel(None);
-        let (_, device_state) = watch::channel(DeviceState::default());
         Self {
             commands,
             keyframe: Arc::default(),
             requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
             hid: Arc::default(),
             statistics,
-            device_state,
+            device_state: watch::Sender::default(),
         }
     }
 }
@@ -1236,16 +1249,13 @@ impl Peer {
 
     /// Publishes the device's state if the notification `method` changes it.
     fn on_notification(&self, method: &str, params: Value) {
-        let state = self.device_state.borrow().clone();
-        match state.after(method, params) {
-            Ok(state) => {
-                self.device_state.send_if_modified(|published| {
-                    let changed = *published != state;
-                    *published = state;
-                    changed
-                });
-            }
-            Err(err) => tracing::warn!(%err, %method, "unexpected device notification"),
+        let mut applied = Ok(false);
+        self.device_state.send_if_modified(|state| {
+            applied = state.apply(method, params);
+            matches!(applied, Ok(true))
+        });
+        if let Err(err) = applied {
+            tracing::warn!(%err, %method, "unexpected device notification");
         }
     }
 
@@ -1601,6 +1611,21 @@ mod tests {
     use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
     use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
     use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+
+    /// A reader that comes after the device's first report still finds it, and the rate read as
+    /// the session starts never replaces one the device reported meanwhile.
+    #[test]
+    fn device_state_keeps_reports_from_before_its_readers() {
+        let session = Session::closed_for_test();
+        let reported = VideoRate::Other("reported".into());
+        session.set_first_video_rate(reported.clone());
+        session.set_first_video_rate(VideoRate::Automatic);
+
+        let mut state = session.device_state();
+        assert_that!(state.has_changed(), ok(eq(&true)));
+        assert_that!(state.borrow_and_update().video_rate, some(eq(&reported)));
+        assert_that!(state.has_changed(), ok(eq(&false)));
+    }
 
     /// Opens signaling with a login to a device stand-in that answers the upgrade with
     /// `answer`, and returns the outcome of reading the device's first signal together with
