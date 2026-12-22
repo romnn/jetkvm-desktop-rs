@@ -362,7 +362,7 @@ pub struct Session {
     hid: Arc<HidQueue>,
     /// The newest statistics, while the session collects them.
     statistics: watch::Receiver<Option<Statistics>>,
-    device_state: Arc<watch::Sender<DeviceState>>,
+    device_state: watch::Sender<DeviceState>,
 }
 
 impl std::fmt::Debug for Command {
@@ -486,7 +486,7 @@ impl Session {
         let keyframe = Arc::new(Notify::new());
         let hid = Arc::new(HidQueue::default());
         let (published, statistics_cell) = watch::channel(None);
-        let device_state = Arc::new(watch::Sender::new(DeviceState::default()));
+        let device_state = watch::Sender::new(DeviceState::default());
         let peer = Peer {
             commands: commands.downgrade(),
             keyframe: Arc::clone(&keyframe),
@@ -507,7 +507,7 @@ impl Session {
             lost: false,
             audio,
             statistics: statistics.then(|| Collector::new(published)),
-            device_state: Arc::clone(&device_state),
+            device_state: device_state.clone(),
             events,
         };
         tokio::spawn(peer.run(socket, udp, command_receiver));
@@ -658,7 +658,7 @@ impl Session {
             requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
             hid: Arc::default(),
             statistics,
-            device_state: Arc::default(),
+            device_state: watch::Sender::default(),
         }
     }
 }
@@ -764,7 +764,7 @@ struct Peer {
     /// What the session collects for its [`Statistics`], while it does.
     statistics: Option<Collector>,
     /// What the device last reported.
-    device_state: Arc<watch::Sender<DeviceState>>,
+    device_state: watch::Sender<DeviceState>,
     events: mpsc::UnboundedSender<SessionEvent>,
 }
 

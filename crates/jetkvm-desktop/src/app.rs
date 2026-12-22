@@ -1125,18 +1125,22 @@ fn status_panel(context: &egui::Context, view: &StatusView<'_>) -> Option<PanelA
 /// Offers the rates of the target's video beside the `current` one, and returns the one the user
 /// picked.
 fn video_rate_choice(ui: &mut egui::Ui, current: &VideoRate) -> Option<VideoRate> {
-    let mut picked = current.clone();
+    let mut picked = None;
     egui::ComboBox::from_label("Guest video")
         .selected_text(guest::video_rate_name(current))
         .show_ui(ui, |ui| {
             for rate in [VideoRate::Automatic, guest::LOW_VIDEO_RATE] {
                 let name = guest::video_rate_name(&rate);
-                ui.selectable_value(&mut picked, rate, name);
+                // The current rate can be picked too, which takes back a change the device has
+                // not reported yet.
+                if ui.selectable_label(rate == *current, name).clicked() {
+                    picked = Some(rate);
+                }
             }
         })
         .response
         .on_hover_text("A setting of the device, which keeps it for every client.");
-    (picked != *current).then_some(picked)
+    picked
 }
 
 /// Describes what OS Services on the target offers.
