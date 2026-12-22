@@ -67,8 +67,8 @@ pub struct DecoderOutput {
     pub slot: FrameSlot<ReadyFrame>,
     /// The pictures the hardware completed, as [`Decoder::with_context`] counts them.
     pub decoded: Arc<AtomicU64>,
-    /// The access units that gave no picture to show although they arrived: they waited too
-    /// long, a later one took their place, or decoding them failed.
+    /// The access units that arrived and gave no picture to show: they waited too long, a
+    /// later one took their place, they followed a loss, or decoding or drawing them failed.
     pub skipped: AtomicU64,
     /// Whether the attempt ended, which retires it from the worker at the next access unit,
     /// or before it starts.
@@ -77,7 +77,7 @@ pub struct DecoderOutput {
 
 impl DecoderOutput {
     /// Counts `unit` as skipped, and ends its line of the latency log with `fate`.
-    fn skip(&self, unit: &Unit, fate: Fate) {
+    pub fn skip(&self, unit: &Unit, fate: Fate) {
         self.skipped.fetch_add(1, Ordering::Relaxed);
         unit.log(fate);
     }
@@ -536,6 +536,8 @@ fn decode(
             };
             match result {
                 Ok(()) if expired => output.skip(&unit, Fate::Expired),
+                // After a loss, no picture can be shown before one that decoding can start at.
+                Ok(()) if decoder.needs_keyframe() => output.skip(&unit, Fate::NoPicture),
                 Ok(()) => pass.push((tag, unit)),
                 Err(err) => {
                     tracing::warn!(%err, "decoding failed");

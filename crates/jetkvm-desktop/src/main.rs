@@ -110,8 +110,6 @@ pub enum UserEvent {
     DeviceState(Arc<AtomicBool>),
     /// The connection's state changed.
     Status(Status),
-    /// The target's clipboard text, read when the window lost focus.
-    GuestClipboard(String),
     /// A file drop progressed or ended.
     Transfer(TransferUpdate),
     /// What the current session's device offers to power the target with.

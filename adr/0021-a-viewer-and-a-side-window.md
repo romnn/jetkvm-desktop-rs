@@ -35,7 +35,9 @@ On the thread or the device of the picture, each of these waits would delay the 
   their way from one value to the next.
 - **One slot leads to the drawing thread**, with the newest snapshot and size, and the input since
   its last frame.
-  Pointer moves collapse, and input beyond a limit is dropped as a whole rather than replayed late.
+  Pointer moves collapse, and a frame ends with each press and release: `egui` decides what was
+  clicked by where the pointer is at the end of a frame, so a click on _Cancel_ followed by a move
+  could otherwise power the target off.
 - **The main thread creates the window and its surface**, as macOS requires, and drops the window
   only after the drawing thread has let go of the surface.
   It never blocks on that thread: quitting closes the side window first, and ends the event loop

@@ -117,8 +117,8 @@ impl History {
         }
     }
 
-    /// The average of `metric` over the time the graphs show, or `None` without a value in it.
-    pub fn average(&self, metric: Metric, now: Instant) -> Option<f64> {
+    /// The average of `value` over the time the graphs show, or `None` without one in it.
+    pub fn average(&self, now: Instant, value: impl Fn(&Values) -> Option<f64>) -> Option<f64> {
         mean(
             self.samples
                 .iter()
@@ -126,7 +126,7 @@ impl History {
                     let age = now.saturating_duration_since(sample.taken);
                     (LAG..=LAG + SPAN).contains(&age)
                 })
-                .filter_map(|sample| sample.values.get(metric)),
+                .filter_map(|sample| value(&sample.values)),
         )
     }
 
@@ -190,16 +190,14 @@ impl History {
 /// Returns the uniform cubic B-spline that `measured` controls, from its first to its last
 /// point.
 fn smooth(measured: &[Point], steps: u32) -> Vec<Point> {
-    let at = |index: usize| measured.get(index).or(measured.last()).copied();
+    let (Some(&first), Some(&last)) = (measured.first(), measured.last()) else {
+        return Vec::new();
+    };
+    // A control point that stands three times is one the curve passes.
+    let controls = [&[first; 2], measured, &[last; 2]].concat();
     let mut curve = Vec::new();
-    for index in 0..measured.len() {
-        let neighbors = (
-            at(index.saturating_sub(1)),
-            at(index),
-            at(index + 1),
-            at(index + 2),
-        );
-        let (Some(before), Some(from), Some(to), Some(after)) = neighbors else {
+    for segment in controls.windows(4) {
+        let &[before, from, to, after] = segment else {
             continue;
         };
         for step in 0..steps {
@@ -217,6 +215,7 @@ fn smooth(measured: &[Point], steps: u32) -> Vec<Point> {
             });
         }
     }
+    curve.push(last);
     curve
 }
 
@@ -286,9 +285,12 @@ mod tests {
     #[gtest]
     fn the_average_covers_what_the_graphs_show() {
         let (measured, now) = history(&[Some(10.0), Some(10.0), Some(90.0), Some(90.0)]);
-        expect_that!(measured.average(Metric::Jitter, now), none());
+        expect_that!(measured.average(now, |values| values.jitter), none());
         let shown = now + Duration::from_millis(1300);
-        expect_that!(measured.average(Metric::Jitter, shown), some(eq(10.0)));
+        expect_that!(
+            measured.average(shown, |values| values.jitter),
+            some(eq(10.0))
+        );
         expect_true!(measured.moves(now + SPAN));
         expect_false!(measured.moves(now + SPAN + LAG + Duration::from_millis(1)));
     }
@@ -328,5 +330,15 @@ mod tests {
         for point in curves.iter().flatten() {
             expect_that!(point.value, all![ge(5.0 - 1e-9), le(50.0 + 1e-9)]);
         }
+        // Each starts at its first measurement and ends at its last.
+        let ends = |curve: &Vec<Point>| Some((curve.first()?.age, curve.last()?.age));
+        let ends: Vec<_> = curves.iter().filter_map(ends).collect();
+        expect_that!(
+            ends,
+            elements_are![
+                (near(3.0, 1e-9), near(1.5, 1e-9)),
+                (near(0.5, 1e-9), near(0.0, 1e-9)),
+            ]
+        );
     }
 }

@@ -50,6 +50,18 @@ struct Part {
     trouble: &'static str,
 }
 
+impl Part {
+    /// Its value in `values`, unless another part is missing there: only the whole latency is
+    /// stacked and split.
+    fn stacked(&self, values: &Values) -> Option<f64> {
+        PARTS
+            .iter()
+            .all(|part| values.get(part.metric).is_some())
+            .then(|| values.get(self.metric))
+            .flatten()
+    }
+}
+
 /// In the order a frame goes through them; they add up to the latency.
 const PARTS: [Part; 2] = [
     Part {
@@ -262,7 +274,7 @@ impl Metrics {
                 .numbers
                 .entry(Number::Average(part.metric))
                 .or_default();
-            counter.follow(history.average(part.metric, now), now);
+            counter.follow(history.average(now, |values| part.stacked(values)), now);
             counter.step(now);
         }
 
@@ -390,7 +402,7 @@ impl Metrics {
             pos2(rect.left() + MARGIN - 6.0, rect.top() + 18.0),
             vec2(rect.width() - 2.0 * (MARGIN - 6.0), 22.0),
         );
-        let averages = PARTS.map(|part| history.average(part.metric, *now));
+        let averages = PARTS.map(|part| history.average(*now, |values| part.stacked(values)));
         let Some(whole) = averages.iter().copied().sum::<Option<f64>>() else {
             return;
         };
@@ -585,9 +597,8 @@ fn latency_graph(frame: &Frame<'_>, rect: Rect, parts: &[Color32]) {
         PARTS
             .iter()
             .skip(from)
-            .map(|part| values.get(part.metric))
+            .map(|part| part.stacked(values))
             .sum::<Option<f64>>()
-            .filter(|_| PARTS.iter().all(|part| values.get(part.metric).is_some()))
     };
     let highest = PARTS
         .iter()

@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use jetkvm_desktop_client::guest::{self, CLIPBOARD_MAX_BYTES, ClipboardStatus, VideoRate};
 use jetkvm_desktop_client::session::Session;
 use jetkvm_desktop_client::state::VideoState;
-use parking_lot::Mutex;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, mpsc};
+use tokio::task::block_in_place;
 use winit::event_loop::EventLoopProxy;
 
 use crate::UserEvent;
@@ -49,108 +49,108 @@ impl Services {
 /// How often a running transfer reports progress.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Shares the clipboard between this computer and the target.
+/// The exchanges that may wait for a slow clipboard, of which each change of focus starts one.
+const CLIPBOARD_QUEUE: usize = 8;
+
+/// Shares the clipboard between this computer and the target, one exchange after the other in
+/// the order of the changes of focus.
 ///
-/// Using the local clipboard waits for the app that owns it, for seconds if that hangs, so it
-/// happens on a thread of the runtime that may block, never on the one that draws.
+/// The local clipboard waits for the app that owns it, for seconds if that hangs, so a task of
+/// the runtime owns it, never the thread that draws.
 pub struct ClipboardSync {
-    local: Arc<Mutex<LocalClipboard>>,
+    exchanges: mpsc::Sender<Exchange>,
 }
 
-struct LocalClipboard {
-    clipboard: Option<arboard::Clipboard>,
-    /// The text both sides last held, so an unchanged clipboard is not sent again.
-    shared: Option<String>,
-}
-
-impl LocalClipboard {
-    /// Returns the clipboard's text if it changed since it was last shared, and counts it as
-    /// shared.
-    fn take_changed(&mut self) -> Option<String> {
-        let text = self.clipboard.as_mut()?.get_text().ok()?;
-        if self.shared.as_ref() == Some(&text) || text.len() > CLIPBOARD_MAX_BYTES {
-            return None;
-        }
-        self.shared = Some(text.clone());
-        Some(text)
-    }
-
-    fn accept(&mut self, text: String) {
-        if text.is_empty() || self.shared.as_ref() == Some(&text) {
-            return;
-        }
-        let Some(clipboard) = self.clipboard.as_mut() else {
-            return;
-        };
-        match clipboard.set_text(text.clone()) {
-            Ok(()) => self.shared = Some(text),
-            Err(err) => tracing::warn!(%err, "setting the local clipboard failed"),
-        }
-    }
+enum Exchange {
+    /// Sends the local clipboard to the target, if it changed since it was last shared.
+    Push(Session),
+    /// Puts the target's clipboard on the local one.
+    Pull(Session),
 }
 
 impl ClipboardSync {
-    pub fn new() -> Self {
-        let clipboard = arboard::Clipboard::new()
-            .inspect_err(|err| tracing::warn!(%err, "no local clipboard; sharing is off"))
-            .ok();
-        Self {
-            local: Arc::new(Mutex::new(LocalClipboard {
-                clipboard,
-                shared: None,
-            })),
+    pub fn new(runtime: &tokio::runtime::Handle) -> Self {
+        let (exchanges, waiting) = mpsc::channel(CLIPBOARD_QUEUE);
+        match arboard::Clipboard::new() {
+            Ok(local) => {
+                runtime.spawn(share_clipboard(local, waiting));
+            }
+            Err(err) => tracing::warn!(%err, "no local clipboard; sharing is off"),
+        }
+        Self { exchanges }
+    }
+
+    pub fn push(&self, session: Session) {
+        self.start(Exchange::Push(session));
+    }
+
+    pub fn pull(&self, session: Session) {
+        self.start(Exchange::Pull(session));
+    }
+
+    fn start(&self, exchange: Exchange) {
+        if self.exchanges.try_send(exchange).is_err() {
+            tracing::debug!("the clipboard is not shared, or still busy");
         }
     }
+}
 
-    /// Sends the local clipboard to the target, if it changed since it was last shared.
-    pub fn push(&self, session: &Session, runtime: &tokio::runtime::Handle) {
-        let local = Arc::clone(&self.local);
-        let session = session.clone();
-        runtime.spawn(async move {
-            let changed = tokio::task::spawn_blocking(move || local.lock().take_changed()).await;
-            let Ok(Some(text)) = changed else {
-                return;
-            };
-            match guest::clipboard_set(&session, &text).await {
-                Ok(ClipboardStatus::Ok) => tracing::debug!("clipboard sent to the target"),
-                Ok(status) => tracing::info!(?status, "the target did not take the clipboard"),
-                Err(err) => tracing::warn!(%err, "sending the clipboard failed"),
-            }
-        });
+async fn share_clipboard(mut local: arboard::Clipboard, mut exchanges: mpsc::Receiver<Exchange>) {
+    // The text both sides last held, so an unchanged clipboard is not sent again.
+    let mut shared = String::new();
+    while let Some(exchange) = exchanges.recv().await {
+        let text = match exchange {
+            Exchange::Push(session) => push_clipboard(&mut local, &session, &shared).await,
+            Exchange::Pull(session) => pull_clipboard(&mut local, &session, &shared).await,
+        };
+        if let Some(text) = text {
+            shared = text;
+        }
     }
+}
 
-    /// Asks the target for its clipboard; the answer arrives as
-    /// [`UserEvent::GuestClipboard`].
-    pub fn pull(
-        session: &Session,
-        runtime: &tokio::runtime::Handle,
-        proxy: &EventLoopProxy<UserEvent>,
-    ) {
-        runtime.spawn({
-            let session = session.clone();
-            let proxy = proxy.clone();
-            async move {
-                match guest::clipboard_get(&session).await {
-                    Ok(content) if content.status == ClipboardStatus::Ok => {
-                        if proxy
-                            .send_event(UserEvent::GuestClipboard(content.text))
-                            .is_err()
-                        {
-                            tracing::debug!("clipboard arrived after the window closed");
-                        }
-                    }
-                    Ok(content) => tracing::debug!(status = ?content.status, "no clipboard text"),
-                    Err(err) => tracing::warn!(%err, "reading the target's clipboard failed"),
-                }
-            }
-        });
+/// Returns the text the target took, unless it is the `shared` one.
+async fn push_clipboard(
+    local: &mut arboard::Clipboard,
+    session: &Session,
+    shared: &str,
+) -> Option<String> {
+    let text = block_in_place(|| local.get_text()).ok()?;
+    if text == shared || text.len() > CLIPBOARD_MAX_BYTES {
+        return None;
     }
+    match guest::clipboard_set(session, &text).await {
+        Ok(ClipboardStatus::Ok) => {
+            tracing::debug!("clipboard sent to the target");
+            return Some(text);
+        }
+        Ok(status) => tracing::info!(?status, "the target did not take the clipboard"),
+        Err(err) => tracing::warn!(%err, "sending the clipboard failed"),
+    }
+    None
+}
 
-    /// Puts text from the target on the local clipboard.
-    pub fn accept(&self, text: String, runtime: &tokio::runtime::Handle) {
-        let local = Arc::clone(&self.local);
-        runtime.spawn_blocking(move || local.lock().accept(text));
+/// Returns the text the local clipboard took, unless it is the `shared` one.
+async fn pull_clipboard(
+    local: &mut arboard::Clipboard,
+    session: &Session,
+    shared: &str,
+) -> Option<String> {
+    let content = guest::clipboard_get(session)
+        .await
+        .inspect_err(|err| tracing::warn!(%err, "reading the target's clipboard failed"))
+        .ok()?;
+    if content.status != ClipboardStatus::Ok {
+        tracing::debug!(status = ?content.status, "no clipboard text");
+        return None;
     }
+    if content.text.is_empty() || content.text == shared {
+        return None;
+    }
+    block_in_place(|| local.set_text(content.text.clone()))
+        .inspect_err(|err| tracing::warn!(%err, "setting the local clipboard failed"))
+        .ok()?;
+    Some(content.text)
 }
 
 /// The fixed rate the settings offer for the target's video, over a path too slow for the

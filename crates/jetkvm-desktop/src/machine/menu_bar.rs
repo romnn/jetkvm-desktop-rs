@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use jetkvm_desktop_client::power::Offer;
+use muda::accelerator::{Accelerator, Code, Modifiers};
 use muda::{MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use winit::event_loop::{EventLoopBuilder, EventLoopProxy};
 use winit::platform::macos::EventLoopBuilderExtMacOS as _;
@@ -24,6 +25,7 @@ pub struct Menu {
     bar: muda::Menu,
     machine: Submenu,
     side_window: MenuItem,
+    quit: MenuItem,
     /// The session's offers, which keep their items while the session lasts.
     items: Vec<Item>,
 }
@@ -53,6 +55,9 @@ impl Menu {
         let machine = Submenu::new("Machine", false);
         let view = Submenu::new("View", true);
         let side_window = MenuItem::new("Statistics", true, None);
+        // The predefined item ends the process without the app closing its windows first.
+        let command_q = Accelerator::new(Modifiers::META, Code::KeyQ);
+        let quit = MenuItem::new("Quit JetKVM", true, Some(command_q));
         let built = app
             .append_items(&[
                 &PredefinedMenuItem::about(None, None),
@@ -63,7 +68,7 @@ impl Menu {
                 &PredefinedMenuItem::hide_others(None),
                 &PredefinedMenuItem::show_all(None),
                 &PredefinedMenuItem::separator(),
-                &PredefinedMenuItem::quit(None),
+                &quit,
             ])
             .and_then(|()| view.append(&side_window))
             .and_then(|()| bar.append_items(&[&app, &machine, &view]));
@@ -74,6 +79,7 @@ impl Menu {
             bar,
             machine,
             side_window,
+            quit,
             items: Vec::new(),
         }
     }
@@ -121,6 +127,9 @@ impl Menu {
         let MenuPick(id) = pick;
         if id == *self.side_window.id() {
             return Some(Picked::SideWindow);
+        }
+        if id == *self.quit.id() {
+            return Some(Picked::Quit);
         }
         let item = self.items.iter().find(|item| item.item.id() == &id)?;
         Some(Picked::Offer(item.offer.clone()))

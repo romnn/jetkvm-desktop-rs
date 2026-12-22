@@ -40,6 +40,7 @@ pub use self::menu::{MenuPick, prepare_event_loop};
 pub enum Picked {
     Offer(Offer),
     SideWindow,
+    Quit,
 }
 
 /// The power controls of the current session, and what the user asked of them.
@@ -67,7 +68,7 @@ struct Confirmation {
 
 /// Names one confirmation, so an answer never reaches another one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct QuestionId(u64);
+pub struct QuestionId(pub u64);
 
 /// The confirmation of an action, as the user reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]

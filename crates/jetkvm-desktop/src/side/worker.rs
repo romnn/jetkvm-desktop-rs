@@ -24,10 +24,6 @@ use crate::UserEvent;
 /// before it tries again.
 const RETRY: Duration = Duration::from_millis(100);
 
-/// The input events that may wait for the thread; past them the window forgets what was
-/// going on in it rather than replay it late.
-const MAX_EVENTS: usize = 512;
-
 /// What waits for the drawing thread: the newest snapshot and size, and the input since its
 /// last frame.
 pub struct Inbox {
@@ -104,15 +100,26 @@ impl Inbox {
         (!waiting.close).then_some(waiting.size)
     }
 
-    /// Takes the input since the last frame, with the snapshot to show.
+    /// Takes the input for the next frame, with the snapshot to show.
+    ///
+    /// egui decides what was pressed by where the pointer is at the end of a frame, so what
+    /// follows a press or a release waits for the frame after.
     fn take(&self) -> (Arc<Snapshot>, RawInput) {
         let mut waiting = self.waiting.lock();
-        (Arc::clone(&waiting.snapshot), waiting.input.take())
+        let mut input = waiting.input.take();
+        let button = input
+            .events
+            .iter()
+            .position(|event| matches!(event, egui::Event::PointerButton { .. }));
+        if let Some(button) = button {
+            waiting.input.events = input.events.split_off(button + 1);
+            waiting.changed |= !waiting.input.events.is_empty();
+        }
+        (Arc::clone(&waiting.snapshot), input)
     }
 }
 
-/// Keeps only the last of the pointer moves in a row, and past [`MAX_EVENTS`] nothing but the
-/// pointer having left, so no press is replayed without its release.
+/// Keeps only the last of the pointer moves in a row.
 fn drop_stale_moves(events: &mut Vec<egui::Event>) {
     events.dedup_by(|later, earlier| {
         let moves = matches!(
@@ -124,10 +131,6 @@ fn drop_stale_moves(events: &mut Vec<egui::Event>) {
         }
         moves
     });
-    if events.len() > MAX_EVENTS {
-        events.clear();
-        events.push(egui::Event::PointerGone);
-    }
 }
 
 /// What the thread needs to draw a window.
@@ -375,7 +378,9 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::super::preview;
+    use super::super::snapshot::Action;
     use super::*;
+    use crate::machine::{Question, QuestionId};
     use egui::{Event, Modifiers, PointerButton, pos2};
     use googletest::prelude::*;
 
@@ -386,20 +391,22 @@ mod tests {
         )
     }
 
-    fn press(pressed: bool) -> Event {
+    fn button(pos: egui::Pos2, pressed: bool) -> Event {
         Event::PointerButton {
-            pos: pos2(1.0, 1.0),
+            pos,
             button: PointerButton::Primary,
             pressed,
             modifiers: Modifiers::NONE,
         }
     }
 
-    /// Moves in a row collapse into the newest one, and a click between them keeps its place.
+    /// Moves in a row collapse into the newest one, and each press and release ends a frame, so
+    /// egui finds it under the pointer where it happened.
     #[gtest]
-    fn only_the_newest_move_waits() {
+    fn a_frame_ends_with_each_press_and_release() {
         let inbox = inbox();
         let moved = |x| Event::PointerMoved(pos2(x, 0.0));
+        let press = |pressed| button(pos2(2.0, 0.0), pressed);
         for event in [
             moved(1.0),
             moved(2.0),
@@ -413,27 +420,131 @@ mod tests {
                 ..RawInput::default()
             });
         }
-        let (_, input) = inbox.take();
+        let frames: Vec<_> = (0..4).map(|_| inbox.take().1.events).collect();
         expect_that!(
-            input.events,
-            eq(&vec![moved(2.0), press(true), press(false), moved(4.0)])
+            frames,
+            elements_are![
+                eq(&vec![moved(2.0), press(true)]),
+                eq(&vec![press(false)]),
+                eq(&vec![moved(4.0)]),
+                is_empty(),
+            ]
         );
-        let (_, input) = inbox.take();
-        expect_that!(input.events, is_empty());
     }
 
-    /// A window that stopped drawing forgets the input that piled up, rather than click on
-    /// something else once it draws again.
-    #[gtest]
-    fn input_that_piled_up_is_forgotten() {
-        let inbox = inbox();
-        for index in 0..=MAX_EVENTS {
-            inbox.put_input(RawInput {
-                events: vec![press(index % 2 == 0)],
+    /// The window as the thread draws it, without a display.
+    struct Drawn {
+        inbox: Inbox,
+        context: egui::Context,
+        view: View,
+    }
+
+    impl Drawn {
+        fn new() -> Self {
+            let context = egui::Context::default();
+            context.set_fonts(theme::fonts());
+            Self {
+                inbox: inbox(),
+                context,
+                view: View::new(),
+            }
+        }
+
+        fn ask(&self, id: u64) {
+            let mut snapshot = preview::snapshot(preview::State::Normal, Instant::now());
+            snapshot.machine.question = Some(Question {
+                id: QuestionId(id),
+                title: "Force off the machine?".into(),
+                text: "Unsaved work on it is lost.".into(),
+                verb: "Force Off".into(),
+            });
+            self.inbox.put_snapshot(snapshot);
+        }
+
+        /// Draws until all input was used, and returns the answers given.
+        fn answers(&mut self) -> Vec<(u64, bool)> {
+            let mut answers = Vec::new();
+            for _ in 0..8 {
+                let (snapshot, mut input) = self.inbox.take();
+                input.screen_rect = Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(312.0, 790.0),
+                ));
+                let mut actions = Vec::new();
+                let mut output = self.context.run_ui(input, |ui| {
+                    actions = self.view.show(ui, &snapshot, Instant::now());
+                });
+                output.textures_delta.clear();
+                for action in actions {
+                    if let Action::Answer { question, send } = action {
+                        answers.push((question.0, send));
+                    }
+                }
+            }
+            answers
+        }
+
+        fn place(&self, name: &str, id: u64) -> Option<egui::Pos2> {
+            let id = egui::Id::unique((name, QuestionId(id)));
+            Some(self.context.read_response(id)?.rect.center())
+        }
+
+        fn input(&self, events: Vec<Event>) {
+            self.inbox.put_input(RawInput {
+                events,
                 ..RawInput::default()
             });
         }
-        let (_, input) = inbox.take();
-        expect_that!(input.events, elements_are![eq(&Event::PointerGone)]);
+    }
+
+    /// A click counts for the button it was made on, wherever the pointer went before the next
+    /// frame was drawn.
+    #[gtest]
+    fn a_click_counts_where_it_was_made() {
+        for (clicked, other, send) in [("cancel", "send", false), ("send", "cancel", true)] {
+            let mut drawn = Drawn::new();
+            drawn.ask(1);
+            assert_that!(drawn.answers(), is_empty());
+            let (Some(clicked), Some(other)) = (drawn.place(clicked, 1), drawn.place(other, 1))
+            else {
+                panic!("the question has two buttons");
+            };
+            drawn.input(vec![
+                Event::PointerMoved(clicked),
+                button(clicked, true),
+                button(clicked, false),
+                Event::PointerMoved(other),
+            ]);
+            expect_that!(drawn.answers(), elements_are![eq(&(1, send))]);
+        }
+    }
+
+    /// Only a click made on a question that was there to read approves it.
+    #[gtest]
+    fn a_click_never_reaches_the_next_question() {
+        let mut drawn = Drawn::new();
+        drawn.ask(1);
+        assert_that!(drawn.answers(), is_empty());
+        let Some(send) = drawn.place("send", 1) else {
+            panic!("the question has a button that sends");
+        };
+        drawn.input(vec![Event::PointerMoved(send), button(send, true)]);
+        assert_that!(drawn.answers(), is_empty());
+        drawn.ask(2);
+        drawn.input(vec![button(send, false)]);
+        expect_that!(drawn.answers(), is_empty());
+
+        // The same place, clicked just before the question appeared there.
+        let mut drawn = Drawn::new();
+        assert_that!(drawn.answers(), is_empty());
+        drawn.input(vec![
+            Event::PointerMoved(send),
+            button(send, true),
+            button(send, false),
+        ]);
+        drawn.ask(3);
+        expect_that!(drawn.answers(), is_empty());
+        drawn.input(vec![button(send, true), button(send, false)]);
+        expect_that!(drawn.answers(), elements_are![eq(&(3, true))]);
     }
 }

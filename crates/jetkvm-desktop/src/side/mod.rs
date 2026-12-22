@@ -21,8 +21,9 @@ use std::sync::Arc;
 
 use color_eyre::eyre;
 use winit::dpi::{LogicalSize, PhysicalPosition};
-use winit::event::WindowEvent;
+use winit::event::{MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
+use winit::keyboard::{Key, NamedKey};
 use winit::window::{UserAttentionType, Window, WindowId, WindowLevel};
 
 use self::snapshot::Snapshot;
@@ -36,6 +37,27 @@ const LEAST_SIZE: LogicalSize<f64> = LogicalSize::new(312.0, 420.0);
 pub struct Graphics<'a> {
     pub instance: &'a wgpu::Instance,
     pub adapter: &'a wgpu::Adapter,
+}
+
+/// Where the one side window there is at a time stands.
+#[derive(Default)]
+pub enum Side {
+    #[default]
+    Closed,
+    Open(SideWindow),
+    /// Its thread has not let go of its surface yet.
+    Closing {
+        side: SideWindow,
+        next: Next,
+    },
+}
+
+/// What follows once a closing side window is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Next {
+    Nothing,
+    Open,
+    Quit,
 }
 
 /// The side window, from opening it until its thread has let go of its surface.
@@ -132,8 +154,15 @@ impl SideWindow {
     pub fn on_event(&mut self, event: &WindowEvent) {
         match event {
             WindowEvent::Resized(size) => self.inbox.put_size(*size),
-            // The thread that draws asks for no redraws.
-            WindowEvent::RedrawRequested => return,
+            // The thread that draws asks for no redraws, and the viewer takes the files.
+            WindowEvent::RedrawRequested
+            | WindowEvent::HoveredFile(_)
+            | WindowEvent::HoveredFileCancelled
+            | WindowEvent::DroppedFile(_) => return,
+            // The window has no use for the other buttons and keys, some of which make
+            // egui-winit wait for the clipboard to paste it.
+            WindowEvent::MouseInput { button, .. } if *button != MouseButton::Left => return,
+            WindowEvent::KeyboardInput { event, .. } if !operates(&event.logical_key) => return,
             _ => {}
         }
         if self.input.on_window_event(&self.window, event).repaint {
@@ -145,6 +174,14 @@ impl SideWindow {
         self.inbox
             .put_input(self.input.take_egui_input(&self.window));
     }
+}
+
+/// Whether `key` moves between the window's controls or uses one.
+fn operates(key: &Key) -> bool {
+    matches!(
+        key,
+        Key::Named(NamedKey::Tab | NamedKey::Enter | NamedKey::Space | NamedKey::Escape)
+    )
 }
 
 /// Where the side window stands to the right of the `viewer`, if the platform tells where that
