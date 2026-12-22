@@ -41,11 +41,14 @@ use crate::rpc::{Incoming, RpcError};
 use crate::signaling::{self, DeviceSignal};
 
 use self::calls::{Calls, Reply};
+pub(crate) use self::channel::InboxShare;
 use self::channel::{
-    CHANNEL_WINDOW_BYTES, CONTROL_RESERVE_BYTES, OUTBOX_BYTES, Outgoing, SCTP_BUFFER_BYTES,
+    CHANNEL_WINDOW_BYTES, CONTROL_RESERVE_BYTES, INBOX_BYTES, OUTBOX_BYTES, Outgoing,
+    SCTP_BUFFER_BYTES, SESSION_INBOX_BYTES,
 };
 pub use self::channel::{
-    ChannelClosed, ChannelMessage, ChannelReceiver, ChannelSender, DataChannel,
+    ChannelClosed, ChannelEnd, ChannelMessage, ChannelReceiver, ChannelSender, DataChannel,
+    Delivery,
 };
 pub use self::cipher::Cipher;
 use self::input::{HidQueue, InputState};
@@ -478,6 +481,7 @@ impl Session {
         let peer = Peer {
             commands: commands.downgrade(),
             opened: HashMap::new(),
+            inbox: Arc::new(Semaphore::new(SESSION_INBOX_BYTES)),
             rtc,
             phase: Phase::Establishing(setup),
             local_address,
@@ -679,6 +683,9 @@ struct Peer {
     commands: mpsc::WeakUnboundedSender<Command>,
     /// The channels opened with [`Session::open_channel`].
     opened: HashMap<ChannelId, OpenedChannel>,
+    /// The received bytes the readers of all of them hold, bounded by
+    /// [`SESSION_INBOX_BYTES`].
+    inbox: Arc<Semaphore>,
     rtc: Rtc,
     phase: Phase,
     local_address: SocketAddr,
@@ -705,18 +712,25 @@ struct Peer {
 }
 
 struct OpenedChannel {
-    incoming: mpsc::UnboundedSender<ChannelMessage>,
+    incoming: mpsc::UnboundedSender<Delivery>,
+    /// The received bytes the handle's reader holds, bounded by [`INBOX_BYTES`].
+    inbox: Arc<Semaphore>,
     outbox: VecDeque<Outgoing>,
     budget: Arc<Semaphore>,
     open: bool,
 }
 
 impl OpenedChannel {
-    /// Tells the handle the channel is gone and wakes any sender waiting for budget.
-    fn end(&self) {
+    /// Tells the handle the channel is gone, behind the messages it already holds, and
+    /// wakes any sender waiting for budget.
+    fn end(&self, end: ChannelEnd) {
         self.budget.close();
         // A handle that is gone needs no notice.
-        if self.incoming.send(ChannelMessage::Closed).is_err() {
+        if self
+            .incoming
+            .send(Delivery::state(ChannelMessage::Closed(end)))
+            .is_err()
+        {
             tracing::debug!("channel closed after its handle");
         }
     }
@@ -759,7 +773,7 @@ impl Peer {
         // the WebSocket, so a stalled TCP teardown cannot hang callers or reconnection.
         drop(std::mem::take(&mut self.calls));
         for (_, opened) in self.opened.drain() {
-            opened.end();
+            opened.end(ChannelEnd::Closed);
         }
         self.emit(SessionEvent::Closed(reason));
         match tokio::time::timeout(WS_CLOSE_TIMEOUT, socket.close(None)).await {
@@ -951,7 +965,11 @@ impl Peer {
                 self.open_channels.insert(id);
                 if let Some(opened) = self.opened.get_mut(&id) {
                     opened.open = true;
-                    if opened.incoming.send(ChannelMessage::Open).is_err() {
+                    if opened
+                        .incoming
+                        .send(Delivery::state(ChannelMessage::Open))
+                        .is_err()
+                    {
                         tracing::debug!(%label, "channel opened after its handle was dropped");
                     }
                 }
@@ -974,7 +992,7 @@ impl Peer {
             Event::ChannelClose(id) => {
                 self.open_channels.remove(&id);
                 if let Some(opened) = self.opened.remove(&id) {
-                    opened.end();
+                    opened.end(ChannelEnd::Closed);
                 } else if id == self.channels.rpc || id == self.channels.hid {
                     return Err(CloseReason::Disconnected("control channel closed".into()));
                 }
@@ -1119,8 +1137,18 @@ impl Peer {
             } else {
                 ChannelMessage::Text(String::from_utf8_lossy(&data.data).into_owned())
             };
-            if opened.incoming.send(message).is_err() {
-                tracing::debug!("message for a dropped channel handle");
+            // Charged on what the reader holds, which lossy text can make longer than the
+            // datagram.
+            if let Some(delivery) = Delivery::charge(message, &opened.inbox, &self.inbox) {
+                if opened.incoming.send(delivery).is_err() {
+                    tracing::debug!("message for a dropped channel handle");
+                }
+            } else if let Some(opened) = self.opened.remove(&data.id) {
+                // The device cannot be made to wait, so a reader that fell this far behind
+                // loses the channel, after what it already holds.
+                tracing::warn!("closed a data channel whose reader fell behind");
+                opened.end(ChannelEnd::Overflowed);
+                self.rtc.direct_api().close_data_channel(data.id);
             }
         } else if data.id == self.channels.rpc {
             let Ok(text) = std::str::from_utf8(&data.data) else {
@@ -1210,6 +1238,7 @@ impl Peer {
                     id,
                     OpenedChannel {
                         incoming: incoming_sender,
+                        inbox: Arc::new(Semaphore::new(INBOX_BYTES)),
                         outbox: VecDeque::new(),
                         budget: Arc::clone(&budget),
                         open: false,
@@ -1235,7 +1264,7 @@ impl Peer {
             }
             Command::CloseChannel(id) => {
                 if let Some(opened) = self.opened.remove(&id) {
-                    opened.end();
+                    opened.end(ChannelEnd::Closed);
                     self.rtc.direct_api().close_data_channel(id);
                 }
             }

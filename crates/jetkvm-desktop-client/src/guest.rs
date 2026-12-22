@@ -11,7 +11,10 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::io::AsyncReadExt as _;
 
-use crate::session::{CallError, ChannelClosed, ChannelMessage, DataChannel, Session};
+use crate::session::{
+    CallError, ChannelClosed, ChannelEnd, ChannelMessage, ChannelReceiver, ChannelSender,
+    DataChannel, InboxShare, Session,
+};
 
 /// The largest clipboard text the device relays, in bytes of UTF-8.
 pub const CLIPBOARD_MAX_BYTES: usize = 65_528;
@@ -89,15 +92,51 @@ pub async fn clipboard_set(session: &Session, text: &str) -> Result<ClipboardSta
 #[derive(Debug)]
 pub struct Terminal {
     channel: DataChannel,
+    /// The device's last text line, which is its reason when it closes the terminal; kept
+    /// here so a read that is cancelled midway loses none of it.
+    reason: String,
 }
 
 /// Something the terminal sent.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum TerminalOutput {
     /// Bytes for the terminal emulator.
-    Bytes(Vec<u8>),
+    Bytes(TerminalBytes),
     /// The terminal ended, with the device's reason if it gave one.
     Closed(String),
+}
+
+/// Bytes for the terminal emulator, which hold their share of the channel's inbox until
+/// they are dropped, so the terminal takes no more than its reader keeps up with.
+#[derive(Debug)]
+pub struct TerminalBytes {
+    bytes: Vec<u8>,
+    #[expect(
+        dead_code,
+        reason = "held, never read: dropping the bytes returns them to the channel's inbox"
+    )]
+    share: InboxShare,
+}
+
+impl TerminalBytes {
+    /// Returns the bytes.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// The half of a [`Terminal`] that sends input and size changes.
+#[derive(Debug)]
+pub struct TerminalWriter<'a> {
+    sender: &'a ChannelSender,
+}
+
+/// The half of a [`Terminal`] that receives its output.
+#[derive(Debug)]
+pub struct TerminalReader<'a> {
+    receiver: &'a mut ChannelReceiver,
+    reason: &'a mut String,
 }
 
 impl Terminal {
@@ -107,17 +146,34 @@ impl Terminal {
     ///
     /// Returns [`CallError::SessionClosed`] when the session has ended.
     pub async fn open(session: &Session, rows: u16, columns: u16) -> Result<Self, CallError> {
-        let terminal = Self {
+        let mut terminal = Self {
             channel: session.open_channel(TERMINAL_LABEL).await?,
+            reason: String::new(),
         };
         // The device opens the shell at 0 by 0 and waits for the first size.
-        terminal
+        let (writer, _) = terminal.split();
+        writer
             .resize(rows, columns)
             .await
             .map_err(|ChannelClosed| CallError::SessionClosed)?;
         Ok(terminal)
     }
 
+    /// Borrows the two halves apart, so input waiting for send budget never holds up
+    /// reading the output.
+    pub fn split(&mut self) -> (TerminalWriter<'_>, TerminalReader<'_>) {
+        let (sender, receiver) = self.channel.split();
+        (
+            TerminalWriter { sender },
+            TerminalReader {
+                receiver,
+                reason: &mut self.reason,
+            },
+        )
+    }
+}
+
+impl TerminalWriter<'_> {
     /// Sends keyboard input, such as typed or pasted text.
     ///
     /// # Errors
@@ -127,7 +183,7 @@ impl Terminal {
         // A terminal takes its input as a byte stream, so a long paste can go in pieces
         // small enough to share the channel with what follows.
         for piece in input.chunks(TERMINAL_CHUNK_BYTES) {
-            self.channel.send_binary(piece.to_vec()).await?;
+            self.sender.send_binary(piece.to_vec()).await?;
         }
         Ok(())
     }
@@ -138,20 +194,31 @@ impl Terminal {
     ///
     /// Returns [`ChannelClosed`] when the terminal has ended.
     pub async fn resize(&self, rows: u16, columns: u16) -> Result<(), ChannelClosed> {
-        self.channel
+        self.sender
             .send_text(json!({"rows": rows, "cols": columns}).to_string())
             .await
     }
+}
 
+impl TerminalReader<'_> {
     /// Returns the next output, or `None` after [`TerminalOutput::Closed`].
     pub async fn recv(&mut self) -> Option<TerminalOutput> {
-        // The device sends a refusal or exit reason as one text line before closing.
-        let mut reason = String::new();
         loop {
-            match self.channel.recv().await? {
-                ChannelMessage::Binary(bytes) => return Some(TerminalOutput::Bytes(bytes)),
-                ChannelMessage::Text(text) => reason = text.trim().to_owned(),
-                ChannelMessage::Closed => return Some(TerminalOutput::Closed(reason)),
+            let (message, share) = self.receiver.recv().await?.into_parts();
+            match message {
+                ChannelMessage::Binary(bytes) => {
+                    return Some(TerminalOutput::Bytes(TerminalBytes { bytes, share }));
+                }
+                // The device sends a refusal or exit reason as one text line before closing.
+                ChannelMessage::Text(text) => *self.reason = text.trim().to_owned(),
+                ChannelMessage::Closed(ChannelEnd::Closed) => {
+                    return Some(TerminalOutput::Closed(std::mem::take(self.reason)));
+                }
+                ChannelMessage::Closed(ChannelEnd::Overflowed) => {
+                    return Some(TerminalOutput::Closed(
+                        "the terminal's output came faster than it was shown".into(),
+                    ));
+                }
                 ChannelMessage::Open => {}
             }
         }
@@ -256,11 +323,7 @@ pub async fn drop_file(
     loop {
         // Nothing to send: wait for credit or the outcome
         while credit == 0 || sent == size {
-            let message = tokio::time::timeout(FILE_IDLE_TIMEOUT, receiver.recv())
-                .await
-                .map_err(|_| FileDropError::Timeout)?
-                .ok_or(FileDropError::ChannelClosed)?;
-            if let Some(outcome) = on_file_message(message, &mut credit)? {
+            if let Some(outcome) = next_file_message(receiver, &mut credit).await? {
                 return Ok(outcome);
             }
         }
@@ -278,12 +341,20 @@ pub async fn drop_file(
                 biased;
                 message = receiver.recv() => {
                     let message = message.ok_or(FileDropError::ChannelClosed)?;
-                    if let Some(outcome) = on_file_message(message, &mut credit)? {
+                    if let Some(outcome) = on_file_message(message.message(), &mut credit)? {
                         return Ok(outcome);
                     }
                 }
                 result = &mut chunk => {
-                    result.map_err(|ChannelClosed| FileDropError::ChannelClosed)?;
+                    if result.is_err() {
+                        // The channel closed, perhaps after the target's outcome: what it
+                        // already sent decides, and its end follows that.
+                        loop {
+                            if let Some(outcome) = next_file_message(receiver, &mut credit).await? {
+                                return Ok(outcome);
+                            }
+                        }
+                    }
                     break;
                 }
                 () = tokio::time::sleep(FILE_IDLE_TIMEOUT) => return Err(FileDropError::Timeout),
@@ -295,20 +366,33 @@ pub async fn drop_file(
     }
 }
 
+/// Waits for the next message of the file channel and applies it; returns the outcome once
+/// the target reports it.
+async fn next_file_message(
+    receiver: &mut ChannelReceiver,
+    credit: &mut u64,
+) -> Result<Option<FileOutcome>, FileDropError> {
+    let delivery = tokio::time::timeout(FILE_IDLE_TIMEOUT, receiver.recv())
+        .await
+        .map_err(|_| FileDropError::Timeout)?
+        .ok_or(FileDropError::ChannelClosed)?;
+    on_file_message(delivery.message(), credit)
+}
+
 /// Applies a message of the file channel; returns the outcome once the target reports it.
 fn on_file_message(
-    message: ChannelMessage,
+    message: &ChannelMessage,
     credit: &mut u64,
 ) -> Result<Option<FileOutcome>, FileDropError> {
     match message {
-        ChannelMessage::Text(text) => match FileMessage::parse(&text) {
+        ChannelMessage::Text(text) => match FileMessage::parse(text) {
             Some(FileMessage::Credit { bytes }) => *credit = credit.saturating_add(bytes),
             Some(FileMessage::Done { status, path }) => {
                 return Ok(Some(FileOutcome { status, path }));
             }
             None => tracing::debug!(%text, "ignored file channel message"),
         },
-        ChannelMessage::Closed => return Err(FileDropError::ChannelClosed),
+        ChannelMessage::Closed(_) => return Err(FileDropError::ChannelClosed),
         ChannelMessage::Open | ChannelMessage::Binary(_) => {}
     }
     Ok(None)
@@ -356,14 +440,14 @@ mod tests {
     fn file_channel_messages_saturate_and_terminate() -> googletest::Result<()> {
         let mut credit = u64::MAX - 10;
         let outcome = on_file_message(
-            ChannelMessage::Text(r#"{"type":"credit","bytes":100}"#.into()),
+            &ChannelMessage::Text(r#"{"type":"credit","bytes":100}"#.into()),
             &mut credit,
         )?;
         assert_that!(outcome, none());
         assert_that!(credit, eq(u64::MAX));
 
         let outcome = on_file_message(
-            ChannelMessage::Text(r#"{"type":"done","status":"ok","path":"/tmp/a.txt"}"#.into()),
+            &ChannelMessage::Text(r#"{"type":"done","status":"ok","path":"/tmp/a.txt"}"#.into()),
             &mut credit,
         )?;
         assert_that!(
@@ -375,7 +459,7 @@ mod tests {
         );
 
         assert_that!(
-            on_file_message(ChannelMessage::Closed, &mut credit),
+            on_file_message(&ChannelMessage::Closed(ChannelEnd::Closed), &mut credit),
             err(matches_pattern!(FileDropError::ChannelClosed))
         );
         Ok(())
