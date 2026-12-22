@@ -1,7 +1,7 @@
 //! `jetkvm-desktop machine terminal`: the target's shell, through OS Services, in the local
 //! terminal.
 
-use std::io::{IsTerminal as _, Read as _, Write as _};
+use std::io::{IsTerminal as _, Write as _};
 use std::time::Duration;
 
 use color_eyre::eyre::{self, WrapErr as _};
@@ -13,7 +13,7 @@ use jetkvm_desktop_client::session::Session;
 use tokio::sync::mpsc;
 
 use super::command;
-use super::console::RawConsole;
+use super::console::{self, RawConsole};
 use crate::guest::Services;
 
 /// How long the device may take to say that the target offers a terminal.
@@ -68,6 +68,10 @@ async fn attach(session: &Session) -> eyre::Result<String> {
     tokio::select! {
         reason = show_output(reader) => reason,
         () = send_input(&writer, input, size) => Ok(String::new()),
+        told = console::told_to_end() => {
+            told.wrap_err("waiting for the end of the command failed")?;
+            Ok(String::new())
+        }
     }
 }
 
@@ -116,19 +120,16 @@ fn read_input() -> eyre::Result<mpsc::Receiver<Vec<u8>>> {
     std::thread::Builder::new()
         .name("terminal input".into())
         .spawn(move || {
-            let mut stdin = std::io::stdin().lock();
-            let mut buffer = [0; 4096];
             loop {
-                let read = match stdin.read(&mut buffer) {
-                    Ok(read) => read,
+                let typed = match console::read() {
+                    Ok(typed) => typed,
                     Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(err) => {
                         tracing::debug!(%err, "reading the terminal failed");
                         return;
                     }
                 };
-                let bytes = buffer.get(..read).unwrap_or_default();
-                if bytes.is_empty() || sender.blocking_send(bytes.to_vec()).is_err() {
+                if typed.is_empty() || sender.blocking_send(typed).is_err() {
                     return;
                 }
             }
@@ -173,7 +174,8 @@ async fn send_input(
 
 /// Writes the shell's output to the local terminal until the shell ends, and returns why.
 async fn show_output(mut reader: TerminalReader<'_>) -> eyre::Result<String> {
-    let mut stdout = std::io::stdout().lock();
+    // Not locked between two outputs, as the log goes there too.
+    let mut stdout = std::io::stdout();
     while let Some(output) = reader.recv().await {
         match output {
             TerminalOutput::Bytes(bytes) => stdout

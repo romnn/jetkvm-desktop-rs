@@ -66,7 +66,6 @@ struct ActionOptions {
 
 /// A power action, as the command line names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(test, derive(strum::EnumIter))]
 enum MachineAction {
     PowerButton,
     ForceOff,
@@ -370,11 +369,18 @@ mod tests {
         let parses = |arguments: &[&str]| {
             <Cli as clap::Parser>::try_parse_from([&["machine"], arguments].concat()).is_ok()
         };
-        for action in <MachineAction as strum::IntoEnumIterator>::iter() {
-            expect_true!(parses(&[action.name(), "192.168.1.50", "--yes"]));
+        for action in [
+            "power-button",
+            "force-off",
+            "reset",
+            "dc-on",
+            "dc-off",
+            "wake",
+        ] {
+            expect_true!(parses(&[action, "192.168.1.50", "--yes"]));
             expect_that!(
-                parses(&[action.name(), "192.168.1.50", "--device", "nas"]),
-                eq(action == MachineAction::Wake)
+                parses(&[action, "192.168.1.50", "--device", "nas"]),
+                eq(action == "wake")
             );
         }
         expect_true!(parses(&["terminal", "192.168.1.50"]));

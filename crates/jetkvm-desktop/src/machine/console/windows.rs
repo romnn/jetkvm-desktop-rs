@@ -1,6 +1,8 @@
 use std::io;
 
 use crossterm_winapi::{ConsoleMode, Handle};
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::Console::ReadConsoleW;
 
 const ENABLE_PROCESSED_INPUT: u32 = 0x0001;
 const ENABLE_LINE_INPUT: u32 = 0x0002;
@@ -11,11 +13,11 @@ const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
 
 /// The console in raw mode, with escape sequences both ways, until this is dropped.
 pub struct RawConsole {
-    input: SavedMode,
-    output: SavedMode,
+    _output: SavedMode,
+    _input: SavedMode,
 }
 
-/// A console handle's mode, and what it was before.
+/// A console handle in another mode, until this is dropped.
 struct SavedMode {
     mode: ConsoleMode,
     before: u32,
@@ -28,8 +30,10 @@ impl SavedMode {
         mode.set_mode(change(before))?;
         Ok(Self { mode, before })
     }
+}
 
-    fn restore(&self) {
+impl Drop for SavedMode {
+    fn drop(&mut self) {
         if let Err(err) = self.mode.set_mode(self.before) {
             tracing::warn!(%err, "restoring the console failed");
         }
@@ -44,15 +48,51 @@ impl RawConsole {
         })?;
         let output = SavedMode::change(Handle::current_out_handle()?, |mode| {
             mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING
+        })?;
+        Ok(Self {
+            _output: output,
+            _input: input,
         })
-        .inspect_err(|_| input.restore())?;
-        Ok(Self { input, output })
     }
 }
 
-impl Drop for RawConsole {
-    fn drop(&mut self) {
-        self.output.restore();
-        self.input.restore();
+/// Waits for what is typed next and returns it as UTF-8.
+///
+/// The standard library's stdin takes Ctrl+Z for the end of the input, which here belongs to
+/// the shell.
+#[expect(
+    unsafe_code,
+    reason = "only the raw Win32 call reads the console without that rule"
+)]
+pub fn read() -> io::Result<Vec<u8>> {
+    let console = Handle::current_in_handle()?;
+    let mut typed = Vec::new();
+    // A character outside the basic plane is two units, which two reads may split.
+    while matches!(typed.last(), None | Some(0xd800..=0xdbff)) {
+        let mut units = [0_u16; 1024];
+        let mut length = 0;
+        // SAFETY: `console` is open until the end of this function, `units` has room for the
+        // 1024 units asked for, and it and `length` outlive the call.
+        unsafe {
+            ReadConsoleW(
+                HANDLE((*console).cast()),
+                units.as_mut_ptr().cast(),
+                1024,
+                &raw mut length,
+                None,
+            )
+        }?;
+        typed.extend(
+            units
+                .iter()
+                .take(usize::try_from(length).unwrap_or_default()),
+        );
     }
+    Ok(String::from_utf16_lossy(&typed).into_bytes())
+}
+
+/// Waits for Ctrl+Break, which ends a process even in raw mode and would leave the console so.
+pub async fn told_to_end() -> io::Result<()> {
+    tokio::signal::windows::ctrl_break()?.recv().await;
+    Ok(())
 }
