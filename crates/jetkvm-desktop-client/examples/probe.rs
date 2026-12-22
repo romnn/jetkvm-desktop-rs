@@ -95,12 +95,11 @@ async fn main() -> eyre::Result<()> {
                         let state = session.call("getVideoState", json!({})).await?;
                         println!("video state: {state}");
                     }
-                    SessionEvent::Rpc { method, .. } => println!("event: {method}"),
                     SessionEvent::Closed(reason) => {
                         println!("closed: {reason:?}");
                         break;
                     }
-                    other => println!("{other:?} after {:?}", started.elapsed()),
+                    SessionEvent::Connected => println!("connected after {:?}", started.elapsed()),
                 }
             }
         }

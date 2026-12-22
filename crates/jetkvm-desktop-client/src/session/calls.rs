@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::time::Instant;
 
 use serde_json::Value;
-use tokio::sync::oneshot;
+use tokio::sync::{OwnedSemaphorePermit, oneshot};
 
 use super::{CallError, MAX_MESSAGE_BYTES, RPC_TIMEOUT};
 use crate::rpc::{self, RequestId, RpcError};
@@ -27,6 +27,11 @@ struct PendingCall {
     /// The encoded request until SCTP takes it.
     unsent: Option<String>,
     reply: Reply,
+    #[expect(
+        dead_code,
+        reason = "held, never read: the finished call makes room for another request"
+    )]
+    permit: OwnedSemaphorePermit,
 }
 
 impl Default for Calls {
@@ -40,11 +45,19 @@ impl Default for Calls {
 }
 
 impl Calls {
-    /// Starts a call of `method` made at `now`.
+    /// Starts a call of `method` made at `now`, which holds `permit` until it is answered or
+    /// expires.
     ///
     /// A request larger than one data channel message is answered with
     /// [`CallError::TooLarge`] at once, so it never holds up the calls behind it.
-    pub(super) fn admit(&mut self, method: &str, params: &Value, reply: Reply, now: Instant) {
+    pub(super) fn admit(
+        &mut self,
+        method: &str,
+        params: &Value,
+        reply: Reply,
+        permit: OwnedSemaphorePermit,
+        now: Instant,
+    ) {
         let id = self.next_id;
         self.next_id += 1;
         let request = rpc::encode_request(RequestId(id), method, params);
@@ -62,6 +75,7 @@ impl Calls {
             deadline: now + RPC_TIMEOUT,
             unsent: Some(request),
             reply,
+            permit,
         });
     }
 
@@ -141,6 +155,56 @@ mod tests {
     use super::*;
     use googletest::prelude::*;
     use serde_json::json;
+    use std::sync::Arc;
+    use tokio::sync::Semaphore;
+
+    /// The one permit of `requests`.
+    fn permit_of(requests: &Arc<Semaphore>) -> OwnedSemaphorePermit {
+        Arc::clone(requests)
+            .try_acquire_owned()
+            .expect("the semaphore has a permit")
+    }
+
+    fn permit() -> OwnedSemaphorePermit {
+        permit_of(&Arc::new(Semaphore::new(1)))
+    }
+
+    /// A call makes room for another only once the device answered it or its deadline passed,
+    /// even when its caller stopped waiting after SCTP took it.
+    #[test]
+    fn calls_hold_their_permit_until_they_finish() {
+        let requests = Arc::new(Semaphore::new(1));
+        let mut calls = Calls::default();
+        let start = Instant::now();
+        let taken = |_: &[u8]| Ok::<_, std::convert::Infallible>(true);
+
+        // A caller that leaves after SCTP took its request
+        {
+            let (reply, _answer) = oneshot::channel();
+            calls.admit("dropped", &json!({}), reply, permit_of(&requests), start);
+            assert_that!(calls.flush(taken), ok(eq(true)));
+        }
+        calls.expire(start);
+        assert_that!(requests.available_permits(), eq(0));
+        calls.expire(start + RPC_TIMEOUT);
+        assert_that!(requests.available_permits(), eq(1));
+
+        // An answered call
+        let (reply, _answer) = oneshot::channel();
+        calls.admit("answered", &json!({}), reply, permit_of(&requests), start);
+        assert_that!(calls.flush(taken), ok(eq(true)));
+        assert_that!(requests.available_permits(), eq(0));
+        calls.answer(RequestId(2), Ok(Value::Null));
+        assert_that!(requests.available_permits(), eq(1));
+
+        // A caller that leaves before SCTP took its request
+        {
+            let (reply, _answer) = oneshot::channel();
+            calls.admit("unsent", &json!({}), reply, permit_of(&requests), start);
+        }
+        calls.expire(start);
+        assert_that!(requests.available_permits(), eq(1));
+    }
 
     /// A call that expires before SCTP takes it is answered with a timeout and never
     /// written, so a late clipboard write cannot take effect after its caller gave up.
@@ -153,6 +217,7 @@ mod tests {
             "guestClipboardSet",
             &json!({"text": "secret"}),
             reply,
+            permit(),
             start,
         );
 
@@ -176,7 +241,7 @@ mod tests {
         let mut calls = Calls::default();
         let start = Instant::now();
         let (reply, mut answer) = oneshot::channel();
-        calls.admit("getVideoState", &json!({}), reply, start);
+        calls.admit("getVideoState", &json!({}), reply, permit(), start);
         calls.expire(start + RPC_TIMEOUT / 2);
         assert_that!(calls.next_deadline(), some(eq(start + RPC_TIMEOUT)));
 
@@ -193,11 +258,12 @@ mod tests {
         let start = Instant::now();
         let (sent_reply, mut sent_answer) = oneshot::channel();
         let (queued_reply, mut queued_answer) = oneshot::channel();
-        calls.admit("getVideoState", &json!({}), sent_reply, start);
+        calls.admit("getVideoState", &json!({}), sent_reply, permit(), start);
         calls.admit(
             "setATXPowerAction",
             &json!({"action": "reset"}),
             queued_reply,
+            permit(),
             start,
         );
 
@@ -238,6 +304,7 @@ mod tests {
             "guestClipboardSet",
             &json!({ "text": text }),
             reply,
+            permit(),
             Instant::now(),
         );
         assert_that!(

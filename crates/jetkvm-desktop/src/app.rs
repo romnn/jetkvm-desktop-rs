@@ -11,13 +11,14 @@ use std::time::{Duration, Instant};
 
 use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::hid::{AbsoluteCoordinate, ClientMessage, Modifiers, MouseButtons};
-use jetkvm_desktop_client::power::{Offer, Reading};
+use jetkvm_desktop_client::power::Offer;
 use jetkvm_desktop_client::session::{Cipher, Session, SessionEvent};
-use jetkvm_desktop_client::state::VideoState;
+use jetkvm_desktop_client::state::{DeviceState, VideoState};
 use jetkvm_desktop_client::system_state::Broker;
 use jetkvm_desktop_video::{
     Acceleration, GraphicsDevice, Scaling, VideoContext, VideoRenderer, Viewport,
 };
+use tokio::sync::watch;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
 use winit::event::{
@@ -58,6 +59,9 @@ pub struct App {
     status: Status,
     /// What the password prompt holds until the user submits it.
     password: String,
+    /// What the current session's device reports, until its session ends.
+    device_state: Option<watch::Receiver<DeviceState>>,
+    /// What the device last reported of its video, as the window took it from there.
     video_state: VideoState,
     stats: Stats,
     pointer: Pointer,
@@ -214,6 +218,7 @@ impl App {
             input_ready: false,
             status: Status::Connecting,
             password: String::new(),
+            device_state: None,
             video_state: VideoState::default(),
             stats: Stats::default(),
             pointer: Pointer::default(),
@@ -240,6 +245,7 @@ impl App {
         self.input_ready = false;
         self.pointer.buttons = MouseButtons::default();
         self.scroll.reset();
+        self.device_state = None;
         self.video_state = VideoState::default();
         self.stats = Stats::default();
         self.audio = None;
@@ -250,6 +256,24 @@ impl App {
         if let Some(hud) = &mut self.hud {
             hud.reset(None);
         }
+    }
+
+    /// Takes what the current session's device reported since the window last did, and returns
+    /// whether there was anything.
+    fn take_device_state(&mut self) -> bool {
+        let Some(states) = self
+            .device_state
+            .as_mut()
+            .filter(|states| states.has_changed().unwrap_or(false))
+        else {
+            return false;
+        };
+        let DeviceState { video, power } = states.borrow_and_update().clone();
+        self.video_state = video;
+        if let Some(reading) = power {
+            self.machine.set_reading(reading);
+        }
+        true
     }
 
     /// Takes the session to close it as the app exits.
@@ -1205,7 +1229,10 @@ impl ApplicationHandler<UserEvent> for App {
                 audio,
             } => {
                 self.forget_session();
+                self.device_state = Some(session.device_state());
                 self.session = Some(session);
+                // A wake-up still queued from the last session stands in for this one's first.
+                self.take_device_state();
                 self.output = output;
                 self.audio = audio;
                 if let Some(hud) = &mut self.hud {
@@ -1214,26 +1241,22 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::SessionEvent(event) => match event {
                 SessionEvent::InputReady => self.input_ready = true,
-                SessionEvent::Rpc { method, params } if method == "videoInputState" => {
-                    match VideoState::parse(params) {
-                        Ok(state) => self.video_state = state,
-                        Err(err) => tracing::warn!(%err, "unexpected video state"),
-                    }
-                }
-                SessionEvent::Rpc { method, params } => {
-                    match Reading::from_event(&method, params) {
-                        Some(Ok(reading)) => self.machine.set_reading(reading),
-                        Some(Err(err)) => tracing::warn!(%err, %method, "unexpected power reading"),
-                        None => {}
-                    }
-                }
                 SessionEvent::Closed(_) => {
                     self.machine.session_ended();
                     self.session = None;
                     self.forget_session();
                 }
-                _ => {}
+                // The connection's status, which came first, shows it.
+                SessionEvent::Connected => return,
             },
+            UserEvent::DeviceState(waiting) => {
+                // Swapped before the state is read, so a report that found the flag still set is
+                // seen here, and a later one wakes the window again.
+                waiting.swap(false, Ordering::AcqRel);
+                if !self.take_device_state() {
+                    return;
+                }
+            }
             UserEvent::Status(status) => self.status = status,
             // Only the current session's player is running: the connection joins each before
             // the next attempt starts.

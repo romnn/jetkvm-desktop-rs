@@ -1,7 +1,37 @@
-//! The device's `videoInputState` event: what the device shows and what OS Services offers.
+//! The state the device reports on its own: what it shows, what OS Services offers and what its
+//! power extension reads.
 
 use serde::Deserialize;
 use serde_json::Value;
+
+use crate::power::Reading;
+
+/// What the device last reported in a session, each part as of its newest notification.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DeviceState {
+    /// The video source and the OS Services features, from `videoInputState`.
+    pub video: VideoState,
+    /// The power extension's reading, from `atxState` or `dcState`; `None` until the
+    /// extension reports.
+    pub power: Option<Reading>,
+}
+
+impl DeviceState {
+    /// Returns the state after the notification `method` with its `params`, which is the same
+    /// for a notification the client has no use for.
+    ///
+    /// # Errors
+    ///
+    /// Returns the parse error when the payload does not have the expected shape.
+    pub(crate) fn after(mut self, method: &str, params: Value) -> Result<Self, serde_json::Error> {
+        if method == "videoInputState" {
+            self.video = VideoState::parse(params)?;
+        } else if let Some(reading) = Reading::from_event(method, params) {
+            self.power = Some(reading?);
+        }
+        Ok(self)
+    }
+}
 
 /// The video source and the OS Services features of the target.
 ///
@@ -54,8 +84,6 @@ pub struct OsServices {
 pub struct Sender {
     /// Its version.
     pub version: String,
-    /// The names of its displays.
-    pub displays: Vec<String>,
 }
 
 /// What the target's clipboard allows.
@@ -90,6 +118,7 @@ impl VideoState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::power::DcState;
     use googletest::prelude::*;
 
     /// A state reported by a device whose target runs OS Services 0.4.6.
@@ -117,6 +146,28 @@ mod tests {
                 OsServices.fingerprint,
                 eq("12:34:56:78:9A:BC:DE:F0")
             ))
+        );
+        Ok(())
+    }
+
+    /// Each notification replaces its own part of the state, one the client has no use for
+    /// changes nothing, and one it cannot read is an error.
+    #[test]
+    fn notifications_replace_their_part_of_the_state() -> googletest::Result<()> {
+        let state = DeviceState::default()
+            .after("videoInputState", serde_json::json!({"ready": true}))?
+            .after("dcState", serde_json::json!({"isOn": false}))?
+            .after("dcState", serde_json::json!({"isOn": true}))?;
+        assert_that!(state.video.ready, eq(true));
+        assert_that!(state.power, some(eq(Reading::Dc(DcState { is_on: true }))));
+
+        let ignored = state
+            .clone()
+            .after("usbState", serde_json::json!("configured"))?;
+        assert_that!(ignored, eq(&state));
+        assert_that!(
+            state.after("dcState", serde_json::json!("on")),
+            err(anything())
         );
         Ok(())
     }

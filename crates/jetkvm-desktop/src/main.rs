@@ -15,6 +15,7 @@ mod pipeline;
 mod terminal;
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use clap::Parser as _;
@@ -100,8 +101,11 @@ pub enum UserEvent {
     },
     /// The current session's audio changed.
     Audio(AudioStatus),
-    /// The current session reported something.
+    /// The current session went a step further.
     SessionEvent(SessionEvent),
+    /// The current session's device reported something new, which the session holds; clearing
+    /// the flag before reading it asks for the next wake-up.
+    DeviceState(Arc<AtomicBool>),
     /// The connection's state changed.
     Status(Status),
     /// The target's clipboard text, read when the window lost focus.

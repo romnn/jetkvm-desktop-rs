@@ -3,6 +3,7 @@
 
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use jetkvm_desktop_client::address::DeviceAddress;
@@ -102,6 +103,15 @@ pub async fn run(
             return;
         }
     };
+    let connector = Connector {
+        address,
+        cipher,
+        decoder,
+        proxy: proxy.clone(),
+        device_state_waiting: Arc::default(),
+        hud,
+        audio,
+    };
     let mut retry = FIRST_RETRY;
     let mut login: Option<Login> = None;
     loop {
@@ -111,17 +121,7 @@ pub async fn run(
         {
             return;
         }
-        let attempted = attempt(
-            &address,
-            cipher,
-            login.clone(),
-            &decoder,
-            &proxy,
-            hud.as_ref(),
-            audio,
-        )
-        .await;
-        let (next, stable) = match attempted {
+        let (next, stable) = match attempt(&connector, login.clone()).await {
             Attempt::Ended { stable, reason } => (next_after(reason), stable),
             // A login the device refuses expired, or a login elsewhere replaced it; either
             // way only a new password helps.
@@ -167,7 +167,10 @@ pub async fn run(
                 retry = FIRST_RETRY;
             }
             Next::LogIn(reason) => {
-                if log_in(&address, reason, &proxy, &mut login).await.is_err() {
+                if log_in(&connector.address, reason, &proxy, &mut login)
+                    .await
+                    .is_err()
+                {
                     return;
                 }
                 retry = FIRST_RETRY;
@@ -256,25 +259,33 @@ enum Attempt {
     Failed(ConnectError),
 }
 
-async fn attempt(
-    address: &DeviceAddress,
+/// What every connection attempt shares.
+struct Connector {
+    address: DeviceAddress,
     cipher: Cipher,
-    login: Option<Login>,
-    decoder: &DecoderWorker,
-    proxy: &EventLoopProxy<UserEvent>,
-    hud: Option<&Broker>,
+    decoder: DecoderWorker,
+    proxy: EventLoopProxy<UserEvent>,
+    /// Whether a [`UserEvent::DeviceState`] waits for the window, of which every session
+    /// together queues one at most.
+    device_state_waiting: Arc<AtomicBool>,
+    hud: Option<Broker>,
     audio: bool,
-) -> Attempt {
+}
+
+/// Runs one session, from connecting until it ends.
+async fn attempt(connector: &Connector, login: Option<Login>) -> Attempt {
+    let proxy = &connector.proxy;
+    let hud = connector.hud.as_ref();
     let statistics = hud.is_some();
     let (video_sender, video) = std::sync::mpsc::sync_channel(VIDEO_QUEUE);
-    let (audio_sender, audio_queues) = audio.then(crate::audio::queues).unzip();
+    let (audio_sender, audio_queues) = connector.audio.then(crate::audio::queues).unzip();
     let options = SessionOptions {
-        address: address.clone(),
+        address: connector.address.clone(),
         codecs: VideoCodecs {
             h265: true,
             h264: true,
         },
-        cipher,
+        cipher: connector.cipher,
         login,
         statistics,
     };
@@ -310,12 +321,14 @@ async fn attempt(
     // The device's state is followed from then on for the HUD, until the session ends.
     let mut settings_read = None;
     let mut device_follow = None;
+    let mut device_state = Some(Box::pin(announce_device_state(connector, &session)));
     loop {
         let event = tokio::select! {
             biased;
             event = events.recv() => event,
             () = finished(&mut settings_read) => continue,
             () = finished(&mut device_follow) => continue,
+            () = finished(&mut device_state) => continue,
         };
         let Some(event) = event else {
             break;
@@ -324,7 +337,7 @@ async fn attempt(
             SessionEvent::Connected => {
                 let connected = *connected_at.get_or_insert_with(Instant::now);
                 if let Some(video) = video.take() {
-                    decoder.attach(DecoderAttempt {
+                    connector.decoder.attach(DecoderAttempt {
                         video,
                         session: session.clone(),
                         output: Arc::clone(&output),
@@ -349,7 +362,6 @@ async fn attempt(
                 }
             }
             SessionEvent::Closed(closed) => reason = closed.clone(),
-            _ => {}
         }
         let closed = matches!(event, SessionEvent::Closed(_));
         if proxy.send_event(UserEvent::SessionEvent(event)).is_err() {
@@ -360,13 +372,29 @@ async fn attempt(
         }
     }
     // The decoder stops this attempt's work at its next step, or never starts it.
-    decoder.end(&output);
+    connector.decoder.end(&output);
     // Joining the player keeps two from overlapping across reconnects.
     if let Some(player) = player {
         player.join().await;
     }
     let stable = connected_at.is_some_and(|at| at.elapsed() >= STABLE_SESSION);
     Attempt::Ended { stable, reason }
+}
+
+/// Wakes the window whenever the device reports something new, unless a wake-up it has not
+/// handled yet already lets it find the newest state.
+async fn announce_device_state(connector: &Connector, session: &Session) {
+    let waiting = &connector.device_state_waiting;
+    let mut states = session.device_state();
+    while states.changed().await.is_ok() {
+        if waiting.swap(true, Ordering::AcqRel) {
+            continue;
+        }
+        let event = UserEvent::DeviceState(Arc::clone(waiting));
+        if connector.proxy.send_event(event).is_err() {
+            return;
+        }
+    }
 }
 
 /// Reads what the device offers to power the target with, then the one reading the
