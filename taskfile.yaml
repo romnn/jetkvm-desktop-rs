@@ -4,6 +4,8 @@ version: "3"
 vars:
     ZIGBUILD_IMAGE: ghcr.io/rust-cross/cargo-zigbuild:latest
     GORELEASER_VERSION: "2.17.0"
+    # Pinned, since a newer nightly can lack Miri or report differently with no change here.
+    MIRI_TOOLCHAIN: nightly-2026-09-05
 
 tasks:
     default:
@@ -53,6 +55,16 @@ tasks:
         desc: "run the doc-tests, which nextest cannot run"
         cmds:
             - cargo test --doc --workspace {{.CLI_ARGS}}
+
+    test:miri:
+        desc: "check the video crate's unsafe code for undefined behavior with Miri"
+        env:
+            MIRIFLAGS: "-Zmiri-strict-provenance"
+        cmds:
+            # The only other unsafe code is the app's audio on macOS and Windows, which Miri on
+            # Linux does not build.
+            - rustup toolchain install {{.MIRI_TOOLCHAIN}} --profile minimal --component miri,rust-src --no-self-update
+            - cargo +{{.MIRI_TOOLCHAIN}} miri test -p jetkvm-desktop-video --lib {{.CLI_ARGS}}
 
     lint:
         desc: "lint the workspace with clippy, ast-grep and depfence"

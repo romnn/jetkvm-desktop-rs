@@ -87,3 +87,25 @@ jobs:
               run: task test:fc
             - name: Doc-tests
               run: task test:doc
+
+    miri:
+        runs-on: ubuntu-latest
+        timeout-minutes: 30
+        steps:
+            - uses: actions/checkout@v7
+            - uses: jdx/mise-action@v5
+              with:
+                  auto_update: true
+                  install: false
+                  cache: true
+                  env: false
+            - run: mise install task
+            # Shared with the other jobs, since Cargo builds the static FFmpeg for Miri too.
+            - uses: actions/cache@v6
+              with:
+                  path: .ffmpeg
+                  key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/jetkvm-desktop-ffmpeg-sys/build-ffmpeg.sh') }}
+            - name: Install system libraries
+              run: task deps:linux
+            - name: Miri
+              run: task test:miri
