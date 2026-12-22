@@ -534,8 +534,9 @@ mod tests {
             // ast-grep-ignore: no-explicit-drop
             drop(system);
         }
-        // Each reactor ends as soon as it sees its socket shut down.
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        // Each reactor ends as soon as it sees its socket shut down; the deadline only bounds
+        // a failing run, so it allows for a runner too busy to schedule the reactors soon.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while threads()? > before && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
