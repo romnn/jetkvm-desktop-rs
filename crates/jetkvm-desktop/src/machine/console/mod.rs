@@ -4,10 +4,10 @@
 cfg_select! {
     windows => {
         mod windows;
-        pub use windows::{RawConsole, read, told_to_end};
+        pub use windows::{Ending, RawConsole, read};
     }
     _ => {
         mod unix;
-        pub use unix::{RawConsole, read, told_to_end};
+        pub use unix::{Ending, RawConsole, read};
     }
 }

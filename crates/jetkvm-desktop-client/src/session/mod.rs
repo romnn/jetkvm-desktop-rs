@@ -82,7 +82,7 @@ pub const KEYFRAME_RETRY: Duration = Duration::from_secs(2);
 const LOGIN_EXPIRED: u16 = 4003;
 
 /// How long a JSON-RPC call may wait for an answer from the device.
-const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The calls waiting for an answer and the channels open at once, at most.
 ///

@@ -1,6 +1,7 @@
 use std::io;
 
 use crossterm_winapi::{ConsoleMode, Handle};
+use tokio::signal::windows::{CtrlBreak, ctrl_break};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Console::ReadConsoleW;
 
@@ -91,8 +92,16 @@ pub fn read() -> io::Result<Vec<u8>> {
     Ok(String::from_utf16_lossy(&typed).into_bytes())
 }
 
-/// Waits for Ctrl+Break, which ends a process even in raw mode and would leave the console so.
-pub async fn told_to_end() -> io::Result<()> {
-    tokio::signal::windows::ctrl_break()?.recv().await;
-    Ok(())
+/// Ctrl+Break, which ends a process even in raw mode and would leave the console so.
+pub struct Ending(CtrlBreak);
+
+impl Ending {
+    pub fn listen() -> io::Result<Self> {
+        Ok(Self(ctrl_break()?))
+    }
+
+    pub async fn wait(&mut self) {
+        let Self(ctrl_break) = self;
+        ctrl_break.recv().await;
+    }
 }

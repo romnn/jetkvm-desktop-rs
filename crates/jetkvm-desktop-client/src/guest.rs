@@ -14,7 +14,7 @@ use tokio::io::AsyncReadExt as _;
 
 use crate::session::{
     CallError, ChannelClosed, ChannelEnd, ChannelMessage, ChannelReceiver, ChannelSender,
-    DataChannel, InboxShare, Session,
+    DataChannel, Delivery, InboxShare, RPC_TIMEOUT, Session,
 };
 
 /// The largest clipboard text the device relays, in bytes of UTF-8.
@@ -249,19 +249,26 @@ impl Terminal {
     ///
     /// # Errors
     ///
-    /// Returns [`CallError::SessionClosed`] when the session has ended.
+    /// Returns [`CallError::Timeout`] when the device does not open the terminal in time, and
+    /// [`CallError::SessionClosed`] when the session has ended or the device refused.
     pub async fn open(session: &Session, rows: u16, columns: u16) -> Result<Self, CallError> {
         let mut terminal = Self {
             channel: session.open_channel(TERMINAL_LABEL).await?,
             reason: String::new(),
         };
         // The device opens the shell at 0 by 0 and waits for the first size.
-        let (writer, _) = terminal.split();
+        let (writer, reader) = terminal.split();
         writer
             .resize(rows, columns)
             .await
             .map_err(|ChannelClosed| CallError::SessionClosed)?;
-        Ok(terminal)
+        let first = tokio::time::timeout(RPC_TIMEOUT, reader.receiver.recv())
+            .await
+            .map_err(|_| CallError::Timeout)?;
+        match first.map(Delivery::into_parts) {
+            Some((ChannelMessage::Open, _)) => Ok(terminal),
+            _ => Err(CallError::SessionClosed),
+        }
     }
 
     /// Borrows the two halves apart, so input waiting for send budget never holds up

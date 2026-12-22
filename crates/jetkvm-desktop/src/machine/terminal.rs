@@ -13,7 +13,7 @@ use jetkvm_desktop_client::session::Session;
 use tokio::sync::mpsc;
 
 use super::command;
-use super::console::{self, RawConsole};
+use super::console::{self, Ending, RawConsole};
 use crate::guest::Services;
 
 /// How long the device may take to say that the target offers a terminal.
@@ -60,6 +60,7 @@ async fn attach(session: &Session) -> eyre::Result<String> {
     let mut terminal = Terminal::open(session, size.rows, size.columns)
         .await
         .wrap_err("opening the target's shell failed")?;
+    let mut ending = Ending::listen().wrap_err("listening for signals failed")?;
     // From here on the shell reads every key, and the local terminal is restored however this
     // ends.
     let _raw = RawConsole::enter().wrap_err("preparing the terminal failed")?;
@@ -67,11 +68,8 @@ async fn attach(session: &Session) -> eyre::Result<String> {
     let (writer, reader) = terminal.split();
     tokio::select! {
         reason = show_output(reader) => reason,
-        () = send_input(&writer, input, size) => Ok(String::new()),
-        told = console::told_to_end() => {
-            told.wrap_err("waiting for the end of the command failed")?;
-            Ok(String::new())
-        }
+        sent = send_input(&writer, input, size) => sent.map(|()| String::new()),
+        () = ending.wait() => Ok(String::new()),
     }
 }
 
@@ -115,21 +113,15 @@ impl Size {
 
 /// Reads the local terminal on a thread of its own, as such a read cannot be cancelled; the
 /// thread ends with the process.
-fn read_input() -> eyre::Result<mpsc::Receiver<Vec<u8>>> {
+fn read_input() -> eyre::Result<mpsc::Receiver<std::io::Result<Vec<u8>>>> {
     let (sender, input) = mpsc::channel(INPUT_QUEUE);
     std::thread::Builder::new()
         .name("terminal input".into())
         .spawn(move || {
             loop {
-                let typed = match console::read() {
-                    Ok(typed) => typed,
-                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(err) => {
-                        tracing::debug!(%err, "reading the terminal failed");
-                        return;
-                    }
-                };
-                if typed.is_empty() || sender.blocking_send(typed).is_err() {
+                let typed = console::read();
+                let more = typed.as_ref().is_ok_and(|typed| !typed.is_empty());
+                if sender.blocking_send(typed).is_err() || !more {
                     return;
                 }
             }
@@ -142,16 +134,17 @@ fn read_input() -> eyre::Result<mpsc::Receiver<Vec<u8>>> {
 /// away.
 async fn send_input(
     writer: &TerminalWriter<'_>,
-    mut input: mpsc::Receiver<Vec<u8>>,
+    mut input: mpsc::Receiver<std::io::Result<Vec<u8>>>,
     mut size: Size,
-) {
+) -> eyre::Result<()> {
     let mut resize = tokio::time::interval(RESIZE_INTERVAL);
     loop {
         let sent = tokio::select! {
             bytes = input.recv() => {
                 let Some(bytes) = bytes else {
-                    return;
+                    return Ok(());
                 };
+                let bytes = bytes.wrap_err("reading the terminal failed")?;
                 writer.write(&bytes).await
             }
             _ = resize.tick() => {
