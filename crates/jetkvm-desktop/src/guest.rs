@@ -36,20 +36,30 @@ impl ClipboardSync {
         }
     }
 
-    /// Sends the local clipboard to the target, if it changed since it was last shared.
-    pub fn push(&mut self, session: &Session, runtime: &tokio::runtime::Handle) {
+    /// Sends the local clipboard to the target, if it changed since it was last shared; the
+    /// target's confirmation arrives as [`UserEvent::ClipboardShared`].
+    pub fn push(
+        &mut self,
+        session: &Session,
+        runtime: &tokio::runtime::Handle,
+        proxy: &EventLoopProxy<UserEvent>,
+    ) {
         let Some(text) = self.local.as_mut().and_then(|local| local.get_text().ok()) else {
             return;
         };
         if self.shared.as_ref() == Some(&text) || text.len() > CLIPBOARD_MAX_BYTES {
             return;
         }
-        self.shared = Some(text.clone());
         runtime.spawn({
             let session = session.clone();
+            let proxy = proxy.clone();
             async move {
                 match guest::clipboard_set(&session, &text).await {
-                    Ok(ClipboardStatus::Ok) => tracing::debug!("clipboard sent to the target"),
+                    Ok(ClipboardStatus::Ok) => {
+                        if proxy.send_event(UserEvent::ClipboardShared(text)).is_err() {
+                            tracing::debug!("clipboard shared after the window closed");
+                        }
+                    }
                     Ok(status) => tracing::info!(?status, "the target did not take the clipboard"),
                     Err(err) => tracing::warn!(%err, "sending the clipboard failed"),
                 }
@@ -82,6 +92,11 @@ impl ClipboardSync {
                 }
             }
         });
+    }
+
+    /// Notes that the target took `text`.
+    pub fn confirm(&mut self, text: String) {
+        self.shared = Some(text);
     }
 
     /// Puts text from the target on the local clipboard.

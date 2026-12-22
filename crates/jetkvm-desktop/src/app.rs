@@ -340,7 +340,7 @@ impl App {
         };
         let clipboard = self.video_state.guest_clipboard.unwrap_or_default();
         if focused && clipboard.write {
-            self.clipboard.push(session, &self.runtime);
+            self.clipboard.push(session, &self.runtime, &self.proxy);
         } else if !focused && clipboard.read {
             ClipboardSync::pull(session, &self.runtime, &self.proxy);
         }
@@ -1265,6 +1265,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.audio_status = Some(status);
                 }
             }
+            UserEvent::ClipboardShared(text) => self.clipboard.confirm(text),
             UserEvent::GuestClipboard(text) => self.clipboard.accept(text),
             UserEvent::Transfer(update) => {
                 if let Some(transfer) = self
