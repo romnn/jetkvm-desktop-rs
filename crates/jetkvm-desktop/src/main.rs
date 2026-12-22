@@ -33,7 +33,6 @@ use crate::guest::TransferUpdate;
 use crate::machine::MenuPick;
 use crate::machine::command::MachineOptions;
 use crate::pipeline::DecoderOutput;
-use crate::terminal::TerminalEvent;
 
 /// Connects to a JetKVM and shows its screen.
 #[derive(Debug, clap::Parser)]
@@ -107,8 +106,8 @@ pub enum UserEvent {
     GuestClipboard(String),
     /// A file drop progressed or ended.
     Transfer(TransferUpdate),
-    /// The guest terminal sent output or ended.
-    Terminal(TerminalEvent),
+    /// The guest terminal has output, or its end, waiting for the panel.
+    TerminalOutput,
     /// What the current session's device offers to power the target with.
     Power(jetkvm_desktop_client::power::Power),
     /// What the current session's power extension reported as the session connected.

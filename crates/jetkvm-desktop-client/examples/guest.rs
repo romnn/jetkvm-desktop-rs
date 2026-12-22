@@ -63,15 +63,16 @@ async fn main() -> eyre::Result<()> {
     // Terminal, closed at the end of its block
     {
         let mut terminal = Terminal::open(&session, 24, 80).await?;
-        terminal.write(b"echo terminal-says-$((6*7))\n").await?;
+        let (writer, mut reader) = terminal.split();
+        writer.write(b"echo terminal-says-$((6*7))\n").await?;
         let mut output = Vec::new();
         let deadline = tokio::time::sleep(Duration::from_secs(3));
         tokio::pin!(deadline);
         loop {
             tokio::select! {
                 () = &mut deadline => break,
-                received = terminal.recv() => match received {
-                    Some(TerminalOutput::Bytes(bytes)) => output.extend(bytes),
+                received = reader.recv() => match received {
+                    Some(TerminalOutput::Bytes(bytes)) => output.extend(bytes.bytes()),
                     Some(TerminalOutput::Closed(reason)) => {
                         println!("terminal closed: {reason}");
                         break;

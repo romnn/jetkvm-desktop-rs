@@ -1188,7 +1188,8 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             // A redraw since the wake-up may have taken the picture already.
             UserEvent::FrameReady if !self.output.slot.is_waiting() => return,
-            UserEvent::FrameReady => {}
+            // The redraw takes the picture, or the terminal's output, that waits.
+            UserEvent::FrameReady | UserEvent::TerminalOutput => {}
             UserEvent::Session {
                 session,
                 output,
@@ -1241,11 +1242,6 @@ impl ApplicationHandler<UserEvent> for App {
                     .find(|transfer| transfer.id == update.id)
                 {
                     transfer.apply(update);
-                }
-            }
-            UserEvent::Terminal(event) => {
-                if let Some(terminal) = &mut self.terminal {
-                    terminal.on_event(event);
                 }
             }
             UserEvent::Power(power) => self.machine.set_power(&power),

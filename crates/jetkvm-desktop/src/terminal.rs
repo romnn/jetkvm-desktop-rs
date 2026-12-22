@@ -1,10 +1,14 @@
 //! The guest terminal panel: the target's shell, emulated with vt100 and drawn with egui.
 
+use std::collections::VecDeque;
 use std::num::NonZeroU16;
+use std::sync::Arc;
 
-use jetkvm_desktop_client::guest::{Terminal, TerminalOutput};
+use jetkvm_desktop_client::guest::{Terminal, TerminalOutput, TerminalWriter};
 use jetkvm_desktop_client::session::Session;
-use tokio::sync::mpsc;
+use parking_lot::Mutex;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::task::AbortHandle;
 use winit::event_loop::EventLoopProxy;
 
 use crate::UserEvent;
@@ -14,71 +18,134 @@ const SCROLLBACK_LINES: usize = 2000;
 
 const FONT_SIZE: f32 = 13.0;
 
-/// What the panel sends to the terminal task.
-enum TerminalInput {
+/// The input the panel may have on its way to the shell; a paste longer than what is left
+/// is refused whole.
+const INPUT_BYTES: usize = 1024 * 1024;
+
+/// The outputs one redraw feeds the emulator, so a flood of output leaves the window
+/// drawing; the rest waits for the next redraw.
+const OUTPUTS_PER_REDRAW: usize = 64;
+
+/// What the panel sends to the terminal task, holding its share of [`INPUT_BYTES`] until
+/// the task has sent it.
+struct Input {
+    kind: InputKind,
+    #[expect(
+        dead_code,
+        reason = "held, never read: dropping the input returns its bytes to the budget"
+    )]
+    budget: OwnedSemaphorePermit,
+}
+
+enum InputKind {
     Bytes(Vec<u8>),
     Resize { rows: u16, columns: u16 },
 }
 
-/// What the terminal task sends to the window.
-#[derive(Debug)]
-pub enum TerminalEvent {
-    Bytes(Vec<u8>),
-    Closed(String),
+/// The outputs the terminal task hands the panel, in order, and whether the window has
+/// been woken for them.
+///
+/// Each output holds its share of the terminal channel's inbox until the panel has fed it to
+/// the emulator, so what waits here is bounded by the channel.
+#[derive(Default)]
+struct Outputs {
+    queue: VecDeque<TerminalOutput>,
+    woken: bool,
+}
+
+impl Outputs {
+    /// Queues `output`; returns whether the window needs waking for it, which it does only
+    /// once until it takes what waits.
+    fn push(&mut self, output: TerminalOutput) -> bool {
+        self.queue.push_back(output);
+        !std::mem::replace(&mut self.woken, true)
+    }
+
+    /// Takes at most `max` outputs, in order, and says whether more wait.
+    fn take(&mut self, max: usize) -> (Vec<TerminalOutput>, bool) {
+        self.woken = false;
+        let count = self.queue.len().min(max);
+        (self.queue.drain(..count).collect(), !self.queue.is_empty())
+    }
 }
 
 /// An open guest terminal and its window.
 pub struct TerminalPanel {
     parser: vt100::Parser,
-    input: mpsc::UnboundedSender<TerminalInput>,
+    /// The terminal task, which the panel ends when it closes, closing the terminal's channel
+    /// and letting go of the output that waits.
+    task: AbortHandle,
+    input: mpsc::UnboundedSender<Input>,
+    input_budget: Arc<Semaphore>,
+    outputs: Arc<Mutex<Outputs>>,
     /// Why the terminal ended, once it has.
     closed: Option<String>,
+    /// Why the last paste was refused, until the next input goes through.
+    refused: Option<&'static str>,
 }
 
 impl TerminalPanel {
-    /// Opens a terminal on the target; its output arrives as [`UserEvent::Terminal`].
+    /// Opens a terminal on the target; [`UserEvent::TerminalOutput`] says when it has
+    /// output for the panel.
     pub fn open(
         session: &Session,
         runtime: &tokio::runtime::Handle,
         proxy: &EventLoopProxy<UserEvent>,
     ) -> Self {
         let (input, input_receiver) = mpsc::unbounded_channel();
+        let outputs = Arc::new(Mutex::new(Outputs::default()));
         let parser = vt100::Parser::new(
             NonZeroU16::MIN.saturating_add(23),
             NonZeroU16::MIN.saturating_add(79),
             SCROLLBACK_LINES,
         );
         let (rows, columns) = parser.screen().size();
-        runtime.spawn(run(
-            session.clone(),
-            rows.get(),
-            columns.get(),
-            input_receiver,
-            proxy.clone(),
-        ));
+        let task = runtime
+            .spawn(run(
+                session.clone(),
+                rows.get(),
+                columns.get(),
+                input_receiver,
+                Arc::clone(&outputs),
+                proxy.clone(),
+            ))
+            .abort_handle();
         Self {
             parser,
+            task,
             input,
+            input_budget: Arc::new(Semaphore::new(INPUT_BYTES)),
+            outputs,
             closed: None,
+            refused: None,
         }
     }
 
-    pub fn on_event(&mut self, event: TerminalEvent) {
-        match event {
-            TerminalEvent::Bytes(bytes) => self.parser.process(&bytes),
-            TerminalEvent::Closed(reason) => {
-                self.closed = Some(if reason.is_empty() {
-                    "the terminal ended".into()
-                } else {
-                    reason
-                });
+    /// Feeds the emulator the outputs that waited, at most [`OUTPUTS_PER_REDRAW`], and asks
+    /// for another redraw while more wait.
+    fn take_outputs(&mut self, context: &egui::Context) {
+        let (taken, more) = self.outputs.lock().take(OUTPUTS_PER_REDRAW);
+        for output in taken {
+            match output {
+                TerminalOutput::Bytes(bytes) => self.parser.process(bytes.bytes()),
+                TerminalOutput::Closed(reason) => {
+                    self.closed = Some(if reason.is_empty() {
+                        "the terminal ended".into()
+                    } else {
+                        reason
+                    });
+                }
             }
+        }
+        if more {
+            context.request_repaint();
         }
     }
 
     /// Draws the panel, which sends keys to the shell only while `takes_input` and it has
     /// the focus; returns `false` once the user closed it.
     pub fn show(&mut self, context: &egui::Context, takes_input: bool) -> bool {
+        self.take_outputs(context);
         let mut open = true;
         egui::Window::new("Terminal")
             .open(&mut open)
@@ -90,6 +157,8 @@ impl TerminalPanel {
     fn contents(&mut self, ui: &mut egui::Ui, takes_input: bool) {
         if let Some(reason) = &self.closed {
             ui.label(reason.as_str());
+        } else if let Some(refused) = self.refused {
+            ui.label(refused);
         }
         let font = egui::FontId::monospace(FONT_SIZE);
         let (cell_width, cell_height) =
@@ -120,8 +189,23 @@ impl TerminalPanel {
             });
             let events = ui.input(|input| input.events.clone());
             for event in events {
-                if let Some(bytes) = encode_event(&event) {
-                    self.send(TerminalInput::Bytes(bytes));
+                let Some(bytes) = encode_event(&event) else {
+                    continue;
+                };
+                if self.send(InputKind::Bytes(bytes)) {
+                    self.refused = None;
+                } else if matches!(event, egui::Event::Paste(_)) {
+                    // A paste is queued whole or not at all, so a refused one sends the shell
+                    // none of it.
+                    self.refused = Some(
+                        "the paste was refused: the terminal holds at most 1 MiB of input that \
+                         the shell has yet to take",
+                    );
+                } else {
+                    // A key lost before a later Enter would run another command than the one
+                    // typed, so the terminal ends instead, and takes none of the keys after it.
+                    self.end("the terminal ended: the shell stopped taking input");
+                    break;
                 }
             }
         }
@@ -149,12 +233,14 @@ impl TerminalPanel {
         let (Some(rows), Some(columns)) = (NonZeroU16::new(rows), NonZeroU16::new(columns)) else {
             return;
         };
-        if self.parser.screen().size() != (rows, columns) {
-            self.parser.set_size(rows, columns);
-            self.send(TerminalInput::Resize {
+        // Resized here only once the shell gets the size too; the next redraw tries again.
+        if self.parser.screen().size() != (rows, columns)
+            && self.send(InputKind::Resize {
                 rows: rows.get(),
                 columns: columns.get(),
-            });
+            })
+        {
+            self.parser.set_size(rows, columns);
         }
     }
 
@@ -211,11 +297,34 @@ impl TerminalPanel {
         }
     }
 
-    fn send(&self, input: TerminalInput) {
-        // A terminal that ended takes no more input; the panel shows why it ended.
-        if self.input.send(input).is_err() {
-            tracing::debug!("input for an ended terminal");
+    /// Queues `kind` for the shell; returns `false` when what is already on its way leaves
+    /// no room for it, or the terminal ended.
+    fn send(&self, kind: InputKind) -> bool {
+        if self.closed.is_some() {
+            return false;
         }
+        let bytes = match &kind {
+            InputKind::Bytes(bytes) => bytes.len(),
+            InputKind::Resize { .. } => 0,
+        };
+        let cost = u32::try_from(bytes.max(1)).unwrap_or(u32::MAX);
+        let Ok(budget) = Arc::clone(&self.input_budget).try_acquire_many_owned(cost) else {
+            return false;
+        };
+        // A terminal that ended takes no more input; the panel shows why it ended.
+        self.input.send(Input { kind, budget }).is_ok()
+    }
+
+    /// Ends the terminal for `reason`.
+    fn end(&mut self, reason: &str) {
+        self.task.abort();
+        self.closed.get_or_insert_with(|| reason.to_owned());
+    }
+}
+
+impl Drop for TerminalPanel {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
@@ -379,49 +488,59 @@ async fn run(
     session: Session,
     rows: u16,
     columns: u16,
-    mut input: mpsc::UnboundedReceiver<TerminalInput>,
+    mut input: mpsc::UnboundedReceiver<Input>,
+    outputs: Arc<Mutex<Outputs>>,
     proxy: EventLoopProxy<UserEvent>,
 ) {
-    let send = |event| {
-        if proxy.send_event(UserEvent::Terminal(event)).is_err() {
+    let push = |output| {
+        let wake = outputs.lock().push(output);
+        if wake && proxy.send_event(UserEvent::TerminalOutput).is_err() {
             tracing::debug!("terminal output after the window closed");
         }
     };
     let mut terminal = match Terminal::open(&session, rows, columns).await {
         Ok(terminal) => terminal,
         Err(err) => {
-            send(TerminalEvent::Closed(format!(
+            push(TerminalOutput::Closed(format!(
                 "the terminal did not open: {err}"
             )));
             return;
         }
     };
-    loop {
-        tokio::select! {
-            message = input.recv() => {
-                // The panel closed; dropping the terminal closes its channel.
-                let Some(message) = message else { return };
-                let written = match message {
-                    TerminalInput::Bytes(bytes) => terminal.write(&bytes).await,
-                    TerminalInput::Resize { rows, columns } => terminal.resize(rows, columns).await,
-                };
-                if written.is_err() {
-                    send(TerminalEvent::Closed(String::new()));
-                    return;
-                }
+    let (writer, mut reader) = terminal.split();
+    let read = async {
+        loop {
+            match reader.recv().await {
+                Some(TerminalOutput::Bytes(bytes)) => push(TerminalOutput::Bytes(bytes)),
+                Some(closed @ TerminalOutput::Closed(_)) => return push(closed),
+                None => return push(TerminalOutput::Closed(String::new())),
             }
-            output = terminal.recv() => match output {
-                Some(TerminalOutput::Bytes(bytes)) => send(TerminalEvent::Bytes(bytes)),
-                Some(TerminalOutput::Closed(reason)) => {
-                    send(TerminalEvent::Closed(reason));
-                    return;
-                }
-                None => {
-                    send(TerminalEvent::Closed(String::new()));
-                    return;
-                }
-            },
         }
+    };
+    // Input that cannot be sent once the terminal ended is let go, while the reader reports
+    // how it ended.
+    let write = async {
+        while let Some(input) = input.recv().await {
+            if write(&writer, &input).await.is_err() {
+                tracing::debug!("input for an ended terminal");
+            }
+        }
+    };
+    // The task ends with the terminal's output; the panel ends it sooner when it closes.
+    tokio::select! {
+        () = read => {}
+        () = write => {}
+    }
+}
+
+/// Sends `input` to the shell, which holds its share of the budget until sent.
+async fn write(
+    writer: &TerminalWriter<'_>,
+    input: &Input,
+) -> Result<(), jetkvm_desktop_client::session::ChannelClosed> {
+    match &input.kind {
+        InputKind::Bytes(bytes) => writer.write(bytes).await,
+        InputKind::Resize { rows, columns } => writer.resize(*rows, *columns).await,
     }
 }
 
@@ -429,6 +548,38 @@ async fn run(
 mod tests {
     use super::*;
     use googletest::prelude::*;
+
+    /// The window is woken once for any number of outputs until it takes them, takes at most
+    /// a redraw's worth in order, and is woken again for an output that comes after.
+    #[test]
+    fn outputs_wake_the_window_once_and_go_in_batches() {
+        let mut outputs = Outputs::default();
+        let ended = |index: usize| TerminalOutput::Closed(index.to_string());
+        let reasons = |taken: Vec<TerminalOutput>| -> Vec<String> {
+            taken
+                .into_iter()
+                .filter_map(|output| match output {
+                    TerminalOutput::Closed(reason) => Some(reason),
+                    TerminalOutput::Bytes(_) => None,
+                })
+                .collect()
+        };
+
+        // Only the first of three outputs wakes the window.
+        let wakes: Vec<bool> = (0..3).map(|index| outputs.push(ended(index))).collect();
+        assert_that!(wakes, elements_are![eq(&true), eq(&false), eq(&false)]);
+
+        // A batch of two leaves one waiting, which the next redraw takes.
+        let (taken, more) = outputs.take(2);
+        assert_that!(reasons(taken), elements_are![eq("0"), eq("1")]);
+        assert_that!(more, eq(true));
+        let (taken, more) = outputs.take(2);
+        assert_that!(reasons(taken), elements_are![eq("2")]);
+        assert_that!(more, eq(false));
+
+        // Taking cleared the wake, so the next output wakes the window again.
+        assert_that!(outputs.push(ended(3)), eq(true));
+    }
 
     /// Same-colored ASCII cells share a run, a color change starts one, and a wide character
     /// keeps a run of its own, so the cells after it start at their own column.

@@ -5,6 +5,11 @@
 - **The window redraws only when something changed.** It redrew at the display's refresh rate
   whether or not a new picture or input had arrived, which kept a core and the GPU busy even
   while the video stood still.
+- **A terminal that prints without pause no longer freezes the window.** The window shows the
+  output as fast as it draws, and the terminal ends rather than queue more output than it can
+  show.
+  A paste that does not fit beside the input the shell has yet to take, up to 1 MiB, is refused
+  rather than queued.
 - **Windows decodes on the CPU where the GPU cannot.** Windows decodes through the same FFmpeg as
   Linux, in hardware through Direct3D 11 and otherwise in software, so a GPU without a usable
   decoder no longer shows no video, and H.265 no longer needs the HEVC Video Extensions from the
