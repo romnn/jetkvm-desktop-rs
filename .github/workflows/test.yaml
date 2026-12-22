@@ -87,3 +87,37 @@ jobs:
               run: task test:fc
             - name: Doc-tests
               run: task test:doc
+
+    miri:
+        runs-on: ubuntu-latest
+        timeout-minutes: 30
+        steps:
+            - uses: actions/checkout@v7
+            - uses: jdx/mise-action@v5
+              with:
+                  auto_update: true
+                  install: false
+                  cache: true
+                  env: false
+            - run: mise install task aqua:nextest-rs/nextest/cargo-nextest
+            # The static FFmpeg, rebuilt only when its recipe changes.
+            - uses: actions/cache@v6
+              with:
+                  path: .ffmpeg
+                  key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/jetkvm-desktop-ffmpeg-sys/build-ffmpeg.sh') }}
+            - name: Install system libraries
+              run: task deps:linux
+            - uses: dtolnay/rust-toolchain@nightly
+              with:
+                  components: miri, rust-src
+            # The cache holds bindings generated with the image's libclang and system headers, which
+            # their build scripts never regenerate, so every runner image gets its own cache.
+            - name: Name the runner image
+              shell: bash
+              run: echo "RUNNER_IMAGE=$ImageOS" >> "$GITHUB_ENV"
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  key: ${{ env.RUNNER_IMAGE }}
+                  cache-on-failure: true
+            - name: Miri
+              run: task test:miri

@@ -54,6 +54,15 @@ tasks:
         cmds:
             - cargo test --doc --workspace {{.CLI_ARGS}}
 
+    test:miri:
+        desc: "check the video crate's unsafe code for undefined behavior with Miri"
+        env:
+            MIRIFLAGS: "-Zmiri-strict-provenance"
+        cmds:
+            # The only other unsafe code is the app's audio on macOS and Windows, which Miri on
+            # Linux does not build.
+            - cargo +nightly miri nextest run -P default -p jetkvm-desktop-video --lib {{.CLI_ARGS}}
+
     lint:
         desc: "lint the workspace with clippy, ast-grep and depfence"
         cmds:

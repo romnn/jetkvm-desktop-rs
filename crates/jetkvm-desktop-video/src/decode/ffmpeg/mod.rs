@@ -666,7 +666,8 @@ unsafe fn accept_frames(
     Ok(())
 }
 
-#[cfg(test)]
+// These tests decode with FFmpeg, which Miri cannot call.
+#[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
     use googletest::prelude::*;

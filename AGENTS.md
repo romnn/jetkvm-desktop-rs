@@ -35,6 +35,7 @@ Run these before calling a change done:
 - `task lint`, and `task lint:fc` for every configured target
 - `task test`
 - `task typos`
+- `task test:miri`, after changing unsafe code in the video crate
 
 Every Linux and Windows build links the static FFmpeg that `crates/jetkvm-desktop-ffmpeg-sys`
 builds from its pinned recipe, `build-ffmpeg.sh`, into `target/ffmpeg` the first time and after the
