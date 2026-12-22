@@ -4,11 +4,12 @@
 //! They need IP-KVM OS Services running on the target; the `videoInputState` event says
 //! which of them it offers.
 
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::time::Duration;
 
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::io::AsyncReadExt as _;
 
 use crate::session::{
@@ -88,74 +89,91 @@ pub async fn clipboard_set(session: &Session, text: &str) -> Result<ClipboardSta
     Ok(status)
 }
 
-/// The rate OS Services encodes the target's video at.
+/// The rate the device asks OS Services to encode the target's video at.
 ///
 /// It is a setting of the device, which keeps it for every client until it is changed again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VideoRate {
-    /// The target chooses, by the picture's size and the network.
+    /// The device chooses by the picture's size and the network.
     Automatic,
-    /// The target aims at this rate, which full-screen motion can exceed.
+    /// A target, which full-screen motion can exceed.
     Fixed {
         /// The bitrate in kbit/s.
-        kilobits_per_second: u32,
+        kilobits_per_second: NonZeroU32,
         /// The most frames a second.
-        frames_per_second: u32,
+        frames_per_second: NonZeroU32,
     },
+    /// Another value of the setting, as the device spells it.
+    Other(String),
 }
 
 impl VideoRate {
-    /// Reads the device's `adaptation` setting, which is `fixed:<kbit/s>:<fps>`, or anything
-    /// else for no fixed rate.
-    fn from_setting(setting: &str) -> Self {
-        let fixed = || {
-            let (bitrate, frames) = setting.strip_prefix("fixed:")?.split_once(':')?;
-            Some(Self::Fixed {
-                kilobits_per_second: bitrate.parse().ok()?,
-                frames_per_second: frames.parse().ok()?,
-            })
-        };
-        fixed().unwrap_or(Self::Automatic)
+    /// Reads the device's `adaptation` setting, as firmware 0.5.12 spells it in
+    /// `os_services_settings.go`.
+    fn from_setting(setting: String) -> Self {
+        if matches!(setting.as_str(), "" | "off" | "auto") {
+            return Self::Automatic;
+        }
+        let fixed = setting
+            .strip_prefix("fixed:")
+            .and_then(|rate| rate.split_once(':'))
+            .and_then(|(bitrate, frames)| Some((bitrate.parse().ok()?, frames.parse().ok()?)));
+        match fixed {
+            Some((kilobits_per_second, frames_per_second)) => Self::Fixed {
+                kilobits_per_second,
+                frames_per_second,
+            },
+            None => Self::Other(setting),
+        }
     }
 
-    fn setting(self) -> String {
+    fn setting(&self) -> String {
         match self {
             Self::Automatic => "auto".into(),
             Self::Fixed {
                 kilobits_per_second,
                 frames_per_second,
             } => format!("fixed:{kilobits_per_second}:{frames_per_second}"),
+            Self::Other(setting) => setting.clone(),
         }
+    }
+
+    /// Reads the rate from the device's OS Services settings.
+    pub(crate) fn from_settings(settings: Value) -> Result<Self, serde_json::Error> {
+        #[derive(Deserialize)]
+        struct Settings {
+            /// Left out while it was never set.
+            #[serde(default)]
+            adaptation: String,
+        }
+        let Settings { adaptation } = serde_json::from_value(settings)?;
+        Ok(Self::from_setting(adaptation))
     }
 }
 
-/// The part of the device's OS Services settings that holds the [`VideoRate`].
-#[derive(Deserialize)]
-struct VideoSettings {
-    /// Left out while it was never set.
-    #[serde(default)]
-    adaptation: String,
-}
-
-/// Reads the rate the device asks the target's video at.
+/// Reads the rate of the target's video into the session's
+/// [`DeviceState`](crate::state::DeviceState), where the device's reports of every later change
+/// follow it.
 ///
 /// # Errors
 ///
 /// Returns [`CallError`] when the device has no OS Services or the session ends.
-pub async fn video_rate(session: &Session) -> Result<VideoRate, CallError> {
+pub async fn read_video_rate(session: &Session) -> Result<(), CallError> {
     let settings = session.call("getOsServicesSettings", json!({})).await?;
-    let VideoSettings { adaptation } =
-        serde_json::from_value(settings).map_err(CallError::Answer)?;
-    Ok(VideoRate::from_setting(&adaptation))
+    let rate = VideoRate::from_settings(settings).map_err(CallError::Answer)?;
+    session.set_first_video_rate(rate);
+    Ok(())
 }
 
-/// Sets the rate the device asks the target's video at, and leaves its other settings alone.
+/// Asks the device to set the rate of the target's video, and to leave its other settings alone.
+///
+/// The device reports the new rate as part of its [`DeviceState`](crate::state::DeviceState).
 ///
 /// # Errors
 ///
 /// Returns [`CallError`] when the device refuses the rate, does not answer in time, or the
-/// session ends; which rate the device then has is unknown.
-pub async fn set_video_rate(session: &Session, rate: VideoRate) -> Result<(), CallError> {
+/// session ends; without an answer, the device may still set it.
+pub async fn set_video_rate(session: &Session, rate: &VideoRate) -> Result<(), CallError> {
     // The device keeps every setting the request leaves out.
     let settings = json!({"settings": {"adaptation": rate.setting()}});
     session.call("setOsServicesSettings", settings).await?;
@@ -539,24 +557,32 @@ mod tests {
         Ok(())
     }
 
-    /// A fixed rate is written the way the device reads it, and every other setting, the empty
-    /// one of a device that never had it set included, is the automatic rate.
+    /// Every value of the device's setting reads as the rate it means, and is written back the
+    /// way the device spells it; one the client does not understand stays as it is.
     #[test]
-    fn video_rates_match_the_device_setting() {
+    fn video_rates_match_the_device_setting() -> googletest::Result<()> {
         let fixed = VideoRate::Fixed {
-            kilobits_per_second: 2500,
-            frames_per_second: 30,
+            kilobits_per_second: 2500.try_into()?,
+            frames_per_second: 30.try_into()?,
         };
         assert_that!(fixed.setting(), eq("fixed:2500:30"));
-        assert_that!(VideoRate::from_setting("fixed:2500:30"), eq(fixed));
-        assert_that!(VideoRate::Automatic.setting(), eq("auto"));
-        for setting in ["", "auto", "off", "fixed:2500"] {
-            assert_that!(
-                VideoRate::from_setting(setting),
-                eq(VideoRate::Automatic),
-                "{setting:?}"
-            );
-        }
+        assert_that!(VideoRate::from_setting("fixed:2500:30".into()), eq(&fixed));
+
+        // The device never spells out a setting it has not been given.
+        assert_that!(
+            VideoRate::from_settings(json!({"enabled": true}))?,
+            eq(&VideoRate::Automatic)
+        );
+        assert_that!(
+            VideoRate::from_setting("auto".into()),
+            eq(&VideoRate::Automatic)
+        );
+
+        // A zero leaves that half to the device, which the panel cannot name.
+        let partial = VideoRate::from_setting("fixed:2500:0".into());
+        assert_that!(partial, eq(&VideoRate::Other("fixed:2500:0".into())));
+        assert_that!(partial.setting(), eq("fixed:2500:0"));
+        Ok(())
     }
 
     /// Dropping a directory is rejected locally before touching the session.

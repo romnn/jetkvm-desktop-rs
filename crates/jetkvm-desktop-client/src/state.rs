@@ -4,6 +4,7 @@
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::guest::VideoRate;
 use crate::power::Reading;
 
 /// What the device last reported in a session, each part as of its newest notification.
@@ -14,23 +15,46 @@ pub struct DeviceState {
     /// The power extension's reading, from `atxState` or `dcState`; `None` until the
     /// extension reports.
     pub power: Option<Reading>,
+    /// The rate of the target's video, from `osServicesSettings`; `None` until it was read or
+    /// changed.
+    pub video_rate: Option<VideoRate>,
 }
 
 impl DeviceState {
-    /// Returns the state after the notification `method` with its `params`, which is the same
-    /// for a notification the client has no use for.
+    /// Takes the notification `method` with its `params`, and returns whether it changed
+    /// anything, which one the client has no use for never does.
     ///
     /// # Errors
     ///
-    /// Returns the parse error when the payload does not have the expected shape.
-    pub(crate) fn after(mut self, method: &str, params: Value) -> Result<Self, serde_json::Error> {
-        if method == "videoInputState" {
-            self.video = VideoState::parse(params)?;
-        } else if let Some(reading) = Reading::from_event(method, params) {
-            self.power = Some(reading?);
+    /// Returns the parse error when the payload does not have the expected shape, which changes
+    /// nothing.
+    pub(crate) fn apply(&mut self, method: &str, params: Value) -> Result<bool, serde_json::Error> {
+        #[derive(Deserialize)]
+        struct SettingsChange {
+            settings: Value,
         }
-        Ok(self)
+        Ok(match method {
+            "videoInputState" => replace(&mut self.video, VideoState::parse(params)?),
+            "osServicesSettings" => {
+                let SettingsChange { settings } = serde_json::from_value(params)?;
+                replace(
+                    &mut self.video_rate,
+                    Some(VideoRate::from_settings(settings)?),
+                )
+            }
+            _ => match Reading::from_event(method, params) {
+                Some(reading) => replace(&mut self.power, Some(reading?)),
+                None => false,
+            },
+        })
     }
+}
+
+/// Puts `new` in place of `current`, and returns whether they differed.
+fn replace<T: PartialEq>(current: &mut T, new: T) -> bool {
+    let changed = *current != new;
+    *current = new;
+    changed
 }
 
 /// The video source and the OS Services features of the target.
@@ -120,11 +144,12 @@ mod tests {
     use super::*;
     use crate::power::DcState;
     use googletest::prelude::*;
+    use serde_json::json;
 
     /// A state reported by a device whose target runs OS Services 0.4.6.
     #[test]
     fn parses_a_device_report() -> googletest::Result<()> {
-        let report = serde_json::json!({
+        let report = json!({
             "fps": 60, "height": 2160, "width": 3840, "ready": true, "source": "guest",
             "streaming": 0, "guestTerminal": true, "guestFile": {"receive": true},
             "guestClipboard": {"os": "linux", "primary": true, "read": true, "write": true},
@@ -150,32 +175,41 @@ mod tests {
         Ok(())
     }
 
-    /// Each notification replaces its own part of the state, one the client has no use for
-    /// changes nothing, and one it cannot read is an error.
+    /// Each notification replaces its own part of the state and says whether that changed it; one
+    /// the client has no use for, or cannot read, changes nothing.
     #[test]
     fn notifications_replace_their_part_of_the_state() -> googletest::Result<()> {
-        let state = DeviceState::default()
-            .after("videoInputState", serde_json::json!({"ready": true}))?
-            .after("dcState", serde_json::json!({"isOn": false}))?
-            .after("dcState", serde_json::json!({"isOn": true}))?;
-        assert_that!(state.video.ready, eq(true));
-        assert_that!(state.power, some(eq(Reading::Dc(DcState { is_on: true }))));
-
-        let ignored = state
-            .clone()
-            .after("usbState", serde_json::json!("configured"))?;
-        assert_that!(ignored, eq(&state));
+        let mut state = DeviceState::default();
+        let settings = json!({"sequence": 1, "settings": {"adaptation": "auto"}});
         assert_that!(
-            state.after("dcState", serde_json::json!("on")),
-            err(anything())
+            state.apply("videoInputState", json!({"ready": true}))?,
+            eq(true)
         );
+        assert_that!(state.apply("osServicesSettings", settings)?, eq(true));
+        assert_that!(state.apply("dcState", json!({"isOn": false}))?, eq(true));
+        assert_that!(state.apply("dcState", json!({"isOn": true}))?, eq(true));
+        let expected = DeviceState {
+            video: VideoState {
+                ready: true,
+                ..VideoState::default()
+            },
+            power: Some(Reading::Dc(DcState { is_on: true })),
+            video_rate: Some(VideoRate::Automatic),
+        };
+        assert_that!(state, eq(&expected));
+
+        // Repeated, unused and unreadable reports
+        assert_that!(state.apply("dcState", json!({"isOn": true}))?, eq(false));
+        assert_that!(state.apply("usbState", json!("configured"))?, eq(false));
+        assert_that!(state.apply("dcState", json!("on")), err(anything()));
+        assert_that!(state, eq(&expected));
         Ok(())
     }
 
     /// A device without OS Services reports only the capture fields.
     #[test]
     fn parses_a_report_without_os_services() -> googletest::Result<()> {
-        let state = VideoState::parse(serde_json::json!({"ready": false, "error": "no_signal"}))?;
+        let state = VideoState::parse(json!({"ready": false, "error": "no_signal"}))?;
         assert_that!(state.error, some(eq("no_signal")));
         assert_that!(state.os_services, none());
         Ok(())

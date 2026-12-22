@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::audio::{self, UsbIdentity};
 use jetkvm_desktop_client::auth::{self, Login, LoginError};
+use jetkvm_desktop_client::guest;
 use jetkvm_desktop_client::power::{Power, Reading};
 use jetkvm_desktop_client::session::{
     Cipher, CloseReason, ConnectError, Session, SessionEvent, SessionOptions, VideoCodecs,
@@ -437,7 +438,15 @@ async fn read_settings(
             read_audio_settings(session, control).await;
         }
     };
-    let video_rate = crate::guest::read_video_rate(session, proxy);
+    let video_rate = async {
+        // A device without OS Services has none, and the panel then offers no choice.
+        if let Err(err) = guest::read_video_rate(session).await {
+            tracing::debug!(
+                reason = %error_chain(&err),
+                "reading the rate of the target's video failed"
+            );
+        }
+    };
     tokio::join!(read_power(session, proxy), audio, video_rate);
 }
 

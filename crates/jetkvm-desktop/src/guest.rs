@@ -4,6 +4,7 @@
 //! goes to the target when the window gains focus, and the target's comes back when the
 //! window loses it, so each side pastes with its own shortcut.
 
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -99,24 +100,18 @@ impl ClipboardSync {
     }
 }
 
-/// The rates of the target's video the panel offers.
+/// The fixed rate the panel offers for the target's video, over a path too slow for the
+/// automatic one.
 ///
-/// The device's own sending runs out of CPU near 13 Mbit/s, which full-screen motion reaches at
-/// the automatic rate, and sooner over its own VPN, where 2.5 Mbit/s at 30 fps kept up.
-pub const VIDEO_RATES: [VideoRate; 3] = [
-    VideoRate::Automatic,
-    VideoRate::Fixed {
-        kilobits_per_second: 5000,
-        frames_per_second: 30,
-    },
-    VideoRate::Fixed {
-        kilobits_per_second: 2500,
-        frames_per_second: 30,
-    },
-];
+/// At 2.5 Mbit/s and 30 fps, a device sending 4K video over its own Tailscale kept up with the
+/// pointer, which it did not at its automatic rate.
+pub const LOW_VIDEO_RATE: VideoRate = VideoRate::Fixed {
+    kilobits_per_second: NonZeroU32::new(2500).unwrap(),
+    frames_per_second: NonZeroU32::new(30).unwrap(),
+};
 
 /// Names `rate` for the panel.
-pub fn video_rate_name(rate: VideoRate) -> String {
+pub fn video_rate_name(rate: &VideoRate) -> String {
     match rate {
         VideoRate::Automatic => "automatic".into(),
         VideoRate::Fixed {
@@ -124,47 +119,23 @@ pub fn video_rate_name(rate: VideoRate) -> String {
             frames_per_second,
         } => format!(
             "{} Mbit/s, {frames_per_second} fps",
-            f64::from(kilobits_per_second) / 1000.0
+            f64::from(kilobits_per_second.get()) / 1000.0
         ),
+        VideoRate::Other(setting) => setting.clone(),
     }
 }
 
-/// Reads the rate of the target's video from the device and tells the window.
-///
-/// A device without OS Services has none, and the window then offers no choice.
-pub async fn read_video_rate(session: &Session, proxy: &EventLoopProxy<UserEvent>) {
-    match guest::video_rate(session).await {
-        Ok(rate) => {
-            if proxy.send_event(UserEvent::GuestVideoRate(rate)).is_err() {
-                tracing::debug!("video rate read after the window closed");
-            }
-        }
-        Err(err) => tracing::debug!(
-            reason = %crate::connection::error_chain(&err),
-            "reading the rate of the target's video failed"
-        ),
-    }
-}
-
-/// Sets the rate of the target's video, then tells the window the one the device has, which is
-/// the old one when it refused.
-pub fn set_video_rate(
-    rate: VideoRate,
-    session: &Session,
-    runtime: &tokio::runtime::Handle,
-    proxy: &EventLoopProxy<UserEvent>,
-) {
+/// Asks the device for `rate`, which the panel shows once the device reports it.
+pub fn set_video_rate(rate: VideoRate, session: &Session, runtime: &tokio::runtime::Handle) {
     runtime.spawn({
         let session = session.clone();
-        let proxy = proxy.clone();
         async move {
-            if let Err(err) = guest::set_video_rate(&session, rate).await {
+            if let Err(err) = guest::set_video_rate(&session, &rate).await {
                 tracing::warn!(
                     reason = %crate::connection::error_chain(&err),
                     "setting the rate of the target's video failed"
                 );
             }
-            read_video_rate(&session, &proxy).await;
         }
     });
 }

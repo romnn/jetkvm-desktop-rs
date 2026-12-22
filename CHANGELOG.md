@@ -3,8 +3,8 @@
 ## Unreleased
 
 - **The panel sets the bitrate and frame rate of OS Services video.** Under _Guest video_, a lower
-  rate keeps the picture and the input from falling behind over a slow path, such as the device's
-  own Tailscale.
+  rate can keep the picture and the input from falling behind over a slow path, such as the
+  device's own Tailscale.
   The device keeps the setting until it is changed again.
 - **The window redraws only when something changed.** It redrew at the display's refresh rate
   whether or not a new picture or input had arrived, which kept a core and the GPU busy even
