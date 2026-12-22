@@ -11,10 +11,39 @@ use std::time::{Duration, Instant};
 
 use jetkvm_desktop_client::guest::{self, CLIPBOARD_MAX_BYTES, ClipboardStatus, VideoRate};
 use jetkvm_desktop_client::session::Session;
+use jetkvm_desktop_client::state::VideoState;
 use tokio::sync::Semaphore;
 use winit::event_loop::EventLoopProxy;
 
 use crate::UserEvent;
+
+/// How far OS Services on the target can be used, as the device reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Services {
+    /// Off in the device's settings, or not part of its firmware.
+    Off,
+    /// Waiting for the target's user to allow the device with this fingerprint.
+    AwaitingApproval {
+        fingerprint: String,
+    },
+    NotConnected,
+    Connected,
+}
+
+impl Services {
+    pub fn of(state: &VideoState) -> Self {
+        match &state.os_services {
+            Some(services) if services.enabled && services.approval_pending => {
+                Self::AwaitingApproval {
+                    fingerprint: services.fingerprint.clone(),
+                }
+            }
+            Some(services) if services.enabled && services.connected => Self::Connected,
+            Some(services) if services.enabled => Self::NotConnected,
+            _ => Self::Off,
+        }
+    }
+}
 
 /// How often a running transfer reports progress.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);

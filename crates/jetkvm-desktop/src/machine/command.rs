@@ -1,9 +1,8 @@
 //! `jetkvm-desktop machine`: one power action from the command line, confirmed on a
-//! terminal or by `--yes`.
+//! terminal or by `--yes`, or the target's shell in the local terminal.
 
 use std::io::{IsTerminal as _, Write as _};
 
-use clap::ValueEnum as _;
 use color_eyre::eyre::{self, WrapErr as _};
 use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::auth::{self, Login, LoginError};
@@ -13,32 +12,61 @@ use jetkvm_desktop_client::session::{
 };
 use tokio::sync::mpsc;
 
-use super::question;
+use super::{question, terminal};
 
-/// Sends one power action to the machine behind a device, after confirmation.
+/// Powers the machine behind a device, or opens its shell.
 ///
-/// Connecting takes over from a window connected to the same device, even when the action
-/// is then cancelled.
+/// Connecting takes over from a window connected to the same device, even when a power
+/// action is then cancelled.
 #[derive(Debug, clap::Args)]
 pub struct MachineOptions {
-    /// The action: the ATX extension's `power-button` (a short press, which starts the
-    /// machine, puts it to sleep or shuts it down), `force-off` (holding the power button)
-    /// and `reset`, the DC extension's `dc-on` and `dc-off`, or a Wake-on-LAN `wake`.
-    action: MachineAction,
+    #[command(subcommand)]
+    command: MachineCommand,
+}
+
+#[derive(Debug, clap::Subcommand)]
+enum MachineCommand {
+    /// Presses the ATX extension's power button briefly, which starts the machine, puts it to
+    /// sleep or shuts it down.
+    PowerButton(ActionOptions),
+    /// Holds the ATX extension's power button for 5 seconds, which cuts the machine's power.
+    ForceOff(ActionOptions),
+    /// Presses the ATX extension's reset button.
+    Reset(ActionOptions),
+    /// Switches the DC extension's supply on.
+    DcOn(ActionOptions),
+    /// Switches the DC extension's supply off.
+    DcOff(ActionOptions),
+    /// Sends a Wake-on-LAN packet to a machine in the device's settings.
+    Wake {
+        #[command(flatten)]
+        options: ActionOptions,
+        /// The machine to wake, by its name in the device's settings; needed with `--yes`, or
+        /// when the device has several.
+        #[arg(long)]
+        device: Option<String>,
+    },
+    /// Opens the target's shell in this terminal, which needs OS Services on the target.
+    Terminal {
+        /// The device's address, such as `192.168.1.50`, `jetkvm.local:8080` or the URL of its
+        /// web page, `http://jetkvm.local/`.
+        address: DeviceAddress,
+    },
+}
+
+#[derive(Debug, clap::Args)]
+struct ActionOptions {
     /// The device's address, such as `192.168.1.50`, `jetkvm.local:8080` or the URL of its web
     /// page, `http://jetkvm.local/`.
     address: DeviceAddress,
-    /// The machine to wake, by its name in the device's settings; needed with `--yes`, or
-    /// when the device has several.
-    #[arg(long)]
-    device: Option<String>,
-    /// Sends without asking, which is required without a terminal; `wake` then needs
-    /// `--device`.
+    /// Sends without asking, which is required without a terminal.
     #[arg(long)]
     yes: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+/// A power action, as the command line names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(strum::EnumIter))]
 enum MachineAction {
     PowerButton,
     ForceOff,
@@ -60,12 +88,38 @@ impl MachineAction {
         }
     }
 
-    /// The name it has on the command line.
-    fn name(self) -> String {
-        self.to_possible_value()
-            .map(|value| value.get_name().to_owned())
-            .unwrap_or_default()
+    /// The name of its subcommand.
+    fn name(self) -> &'static str {
+        match self {
+            Self::PowerButton => "power-button",
+            Self::ForceOff => "force-off",
+            Self::Reset => "reset",
+            Self::DcOn => "dc-on",
+            Self::DcOff => "dc-off",
+            Self::Wake => "wake",
+        }
     }
+}
+
+/// Runs the subcommand on `runtime`.
+///
+/// # Errors
+///
+/// Fails when the power action was not sent for certain, or the shell could not be opened.
+pub fn run(options: &MachineOptions, runtime: &tokio::runtime::Runtime) -> eyre::Result<()> {
+    let MachineOptions { command } = options;
+    let (action, options, device) = match command {
+        MachineCommand::PowerButton(options) => (MachineAction::PowerButton, options, None),
+        MachineCommand::ForceOff(options) => (MachineAction::ForceOff, options, None),
+        MachineCommand::Reset(options) => (MachineAction::Reset, options, None),
+        MachineCommand::DcOn(options) => (MachineAction::DcOn, options, None),
+        MachineCommand::DcOff(options) => (MachineAction::DcOff, options, None),
+        MachineCommand::Wake { options, device } => {
+            (MachineAction::Wake, options, device.as_deref())
+        }
+        MachineCommand::Terminal { address } => return terminal::run(address, runtime),
+    };
+    act(action, options, device, runtime)
 }
 
 /// Connects, asks, and sends the action once, on `runtime`.
@@ -75,25 +129,25 @@ impl MachineAction {
 /// Fails when there is neither a terminal nor `--yes`, `--yes` would wake an unnamed
 /// machine, the device cannot be reached or does not offer the action, the user does not
 /// confirm, or the outcome is unknown.
-pub fn run(options: &MachineOptions, runtime: &tokio::runtime::Runtime) -> eyre::Result<()> {
-    let MachineOptions {
-        action,
-        address,
-        device,
-        yes,
-    } = options;
+fn act(
+    action: MachineAction,
+    options: &ActionOptions,
+    device: Option<&str>,
+    runtime: &tokio::runtime::Runtime,
+) -> eyre::Result<()> {
+    let ActionOptions { address, yes } = options;
     // The question goes to the terminal on stderr and the answer comes from stdin.
     let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     if !yes && !interactive {
         eyre::bail!("there is no terminal to confirm on, pass --yes to send without asking");
     }
     // Unattended, the machine to wake is named, never taken from the device's settings.
-    if *yes && *action == MachineAction::Wake && device.is_none() {
+    if *yes && action == MachineAction::Wake && device.is_none() {
         eyre::bail!("wake with --yes needs --device to name the machine");
     }
     let session = open(address, interactive, runtime)
         .wrap_err_with(|| format!("connecting to {address} failed"))?;
-    let result = confirm_and_send(options, &session, runtime);
+    let result = confirm_and_send(action, options, device, &session, runtime);
     session.close();
     runtime.block_on(session.closed());
     result
@@ -101,7 +155,7 @@ pub fn run(options: &MachineOptions, runtime: &tokio::runtime::Runtime) -> eyre:
 
 /// Opens a session without video, logging in on the terminal to a device with a password,
 /// and waits until it takes calls.
-fn open(
+pub(super) fn open(
     address: &DeviceAddress,
     interactive: bool,
     runtime: &tokio::runtime::Runtime,
@@ -169,21 +223,19 @@ fn log_in(
 }
 
 fn confirm_and_send(
-    options: &MachineOptions,
+    action: MachineAction,
+    options: &ActionOptions,
+    device: Option<&str>,
     session: &Session,
     runtime: &tokio::runtime::Runtime,
 ) -> eyre::Result<()> {
-    let MachineOptions {
-        action,
-        address,
-        device,
-        yes,
-    } = options;
+    let ActionOptions { address, yes } = options;
     let power = runtime
         .block_on(Power::fetch(session))
         .wrap_err("reading the device's power controls failed")?;
-    let offer = choose(&power.offers(), *action, device.as_deref())?;
-    if !yes && !confirmed(&question(&offer, address))? {
+    let offer = choose(&power.offers(), action, device)?;
+    let (title, text) = question(&offer, address);
+    if !yes && !confirmed(&format!("{title} {text}"))? {
         eyre::bail!("cancelled, nothing was sent");
     }
     runtime.block_on(offer.take(session)).wrap_err(
@@ -197,9 +249,6 @@ fn confirm_and_send(
 /// Picks the offer of `action`, and for `wake` the machine named `device`, which may be
 /// left out when the device wakes only one.
 fn choose(offers: &[Offer], action: MachineAction, device: Option<&str>) -> eyre::Result<Offer> {
-    if device.is_some() && action != MachineAction::Wake {
-        eyre::bail!("--device names the machine to wake, and only goes with wake");
-    }
     let matching: Vec<&Offer> = offers
         .iter()
         .filter(|offer| MachineAction::of(offer.action()) == action)
@@ -229,7 +278,7 @@ fn choose(offers: &[Offer], action: MachineAction, device: Option<&str>) -> eyre
 
 /// The command-line names of the offered actions.
 fn offered(offers: &[Offer]) -> String {
-    let mut names: Vec<String> = Vec::new();
+    let mut names = Vec::new();
     for offer in offers {
         let name = MachineAction::of(offer.action()).name();
         if !names.contains(&name) {
@@ -307,10 +356,29 @@ mod tests {
                 "the device does not offer reset, only: nothing"
             )))
         );
-        assert_that!(
-            choose(&atx, MachineAction::Reset, Some("nas")),
-            err(displays_as(contains_substring("only goes with wake")))
-        );
+    }
+
+    /// The command line takes each action under the name the messages use, `--device` only to
+    /// wake, and the terminal without either flag.
+    #[gtest]
+    fn every_action_is_a_subcommand() {
+        #[derive(Debug, clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            options: MachineOptions,
+        }
+        let parses = |arguments: &[&str]| {
+            <Cli as clap::Parser>::try_parse_from([&["machine"], arguments].concat()).is_ok()
+        };
+        for action in <MachineAction as strum::IntoEnumIterator>::iter() {
+            expect_true!(parses(&[action.name(), "192.168.1.50", "--yes"]));
+            expect_that!(
+                parses(&[action.name(), "192.168.1.50", "--device", "nas"]),
+                eq(action == MachineAction::Wake)
+            );
+        }
+        expect_true!(parses(&["terminal", "192.168.1.50"]));
+        expect_false!(parses(&["terminal", "192.168.1.50", "--yes"]));
     }
 
     /// One machine to wake needs no name; of several, `--device` picks one, and a name two
