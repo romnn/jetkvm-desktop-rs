@@ -542,6 +542,7 @@ impl App {
                 address: &self.address,
                 status: &self.status,
                 input_ready: self.input_ready,
+                decoder_started: self.output.started.load(Ordering::Relaxed),
                 video_state: &self.video_state,
                 stats: &self.stats,
                 slot: &self.output.slot,
@@ -915,6 +916,7 @@ struct StatusView<'a> {
     address: &'a DeviceAddress,
     status: &'a Status,
     input_ready: bool,
+    decoder_started: bool,
     video_state: &'a VideoState,
     stats: &'a Stats,
     slot: &'a FrameSlot<ReadyFrame>,
@@ -993,6 +995,11 @@ fn status_panel(context: &egui::Context, view: &StatusView<'_>) -> Option<PanelA
         .show(context, |ui| {
             let status = match view.status {
                 Status::Connecting => "connecting".to_owned(),
+                // The decoder thread is still in the previous session's decoder, which the
+                // driver has not let go of.
+                Status::Connected if !view.decoder_started => {
+                    "connected, video waits for the previous decoder to finish".to_owned()
+                }
                 Status::Connected if view.input_ready => "connected".to_owned(),
                 Status::Connected => "connected, waiting for input".to_owned(),
                 Status::Retrying { after, reason } => format!("retrying in {after:?}: {reason}"),
@@ -1188,8 +1195,9 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             // A redraw since the wake-up may have taken the picture already.
             UserEvent::FrameReady if !self.output.slot.is_waiting() => return,
-            // The redraw takes the picture, or the terminal's output, that waits.
-            UserEvent::FrameReady | UserEvent::TerminalOutput => {}
+            // The redraw takes the picture, or the terminal's output, that waits, and shows that
+            // the decoder started.
+            UserEvent::FrameReady | UserEvent::TerminalOutput | UserEvent::DecoderStarted => {}
             UserEvent::Session {
                 session,
                 output,

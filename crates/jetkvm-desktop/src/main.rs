@@ -85,6 +85,8 @@ enum Command {
 pub enum UserEvent {
     /// A decoded frame is waiting in the current session's slot.
     FrameReady,
+    /// The decoder thread took the current session's video.
+    DecoderStarted,
     /// A new session is connected.
     Session {
         /// Input goes to it from now on.

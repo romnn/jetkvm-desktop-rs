@@ -3,8 +3,9 @@
 //!
 //! See [ADR 5](../../../adr/0005-the-newest-frame-wins.md).
 
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,7 @@ use jetkvm_desktop_client::session::{
     EncodedFrame, Intake, KEYFRAME_RETRY, LATENCY_LOG, Session, VideoCodec,
 };
 use jetkvm_desktop_video::{AccessUnit, Codec, DecodedFrame, Decoder, FrameSize, VideoContext};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use winit::event_loop::EventLoopProxy;
 
 use crate::UserEvent;
@@ -59,13 +60,19 @@ pub struct PictureReport {
     pub size: FrameSize,
 }
 
-/// What one session's decoder thread shares with the render thread.
+/// What the decoder thread shares with the render thread for one connection attempt.
 #[derive(Default)]
 pub struct DecoderOutput {
     /// The newest picture.
     pub slot: FrameSlot<ReadyFrame>,
     /// The pictures the hardware completed, as [`Decoder::with_context`] counts them.
     pub decoded: Arc<AtomicU64>,
+    /// Whether the [`DecoderWorker`] took the attempt, rather than still finishing an earlier
+    /// one.
+    pub started: AtomicBool,
+    /// Whether the attempt ended, which retires it from the worker at the next access unit,
+    /// or before it starts.
+    pub ended: AtomicBool,
 }
 
 impl std::fmt::Debug for DecoderOutput {
@@ -278,109 +285,276 @@ impl<T> FrameSlot<T> {
     }
 }
 
-/// Starts a decoder thread for one session's video.
+/// The thread that decodes each connection attempt's video in turn.
 ///
-/// The thread decodes the frames that have arrived when a pass starts, at most
-/// [`VIDEO_QUEUE`], then hands out only the newest picture, so a burst of frames costs one
-/// transfer rather than one per frame.
+/// A decoder stuck in a driver call holds only this thread, never the connection, which
+/// reconnects meanwhile: the newest attempt waits for the thread in place of any attempt
+/// that waited before it, so at most one decoder exists however often the connection
+/// retries, and one stuck for good costs this one thread.
+/// Dropping the worker ends the thread once its attempt returns.
+pub struct DecoderWorker {
+    next: Arc<NextAttempt<DecoderAttempt>>,
+}
+
+/// One connection attempt's video, for the [`DecoderWorker`].
+pub struct DecoderAttempt {
+    /// The session's access units.
+    pub video: Receiver<EncodedFrame>,
+    /// The session, which the decoder asks for keyframes.
+    pub session: Session,
+    /// Where the attempt's pictures go.
+    pub output: Arc<DecoderOutput>,
+    /// When the session connected, which the device marks by sending a keyframe.
+    pub connected: Instant,
+}
+
+/// The attempt that waits for the worker, and whether the worker is to end.
+struct NextAttempt<T> {
+    state: Mutex<Waiting<T>>,
+    changed: Condvar,
+}
+
+struct Waiting<T> {
+    attempt: Option<T>,
+    closed: bool,
+}
+
+impl<T> Default for NextAttempt<T> {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(Waiting {
+                attempt: None,
+                closed: false,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+}
+
+impl<T> NextAttempt<T> {
+    /// Puts `attempt` in place of one that still waits.
+    fn put(&self, attempt: T) {
+        self.state.lock().attempt = Some(attempt);
+        self.changed.notify_one();
+    }
+
+    /// Drops the attempt that waits if `ended` says it is one that ended.
+    fn remove_if(&self, ended: impl FnOnce(&T) -> bool) {
+        let mut waiting = self.state.lock();
+        if waiting.attempt.as_ref().is_some_and(ended) {
+            waiting.attempt = None;
+        }
+    }
+
+    /// Ends the worker once its current attempt returns, dropping an attempt that waits.
+    fn close(&self) {
+        let mut waiting = self.state.lock();
+        waiting.closed = true;
+        waiting.attempt = None;
+        self.changed.notify_one();
+    }
+
+    /// Waits for the next attempt, or returns `None` once the worker is to end.
+    fn take(&self) -> Option<T> {
+        let mut waiting = self.state.lock();
+        loop {
+            if waiting.closed {
+                return None;
+            }
+            if let Some(attempt) = waiting.attempt.take() {
+                return Some(attempt);
+            }
+            self.changed.wait(&mut waiting);
+        }
+    }
+}
+
+impl DecoderWorker {
+    /// Starts the thread, which decodes for `video_context` and wakes `proxy` for each
+    /// picture; with `report`, each picture carries a [`PictureReport`] for the HUD.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of starting the thread.
+    pub fn spawn(
+        video_context: VideoContext,
+        proxy: EventLoopProxy<UserEvent>,
+        report: bool,
+    ) -> std::io::Result<Self> {
+        let next: Arc<NextAttempt<DecoderAttempt>> = Arc::default();
+        std::thread::Builder::new().name("decoder".into()).spawn({
+            let next = Arc::clone(&next);
+            move || {
+                while let Some(attempt) = next.take() {
+                    let output = Arc::clone(&attempt.output);
+                    // An attempt that ended while it waited opens no decoder.
+                    if output.ended.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    // A panic costs its attempt, not the thread, as a thread of its own did.
+                    let decoded = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                        decode(attempt, &video_context, &proxy, report)
+                    }));
+                    let window_open = decoded.unwrap_or_else(|_| {
+                        tracing::error!("the decoder panicked");
+                        true
+                    });
+                    // The attempt has ended, so a picture still waiting in its slot is its
+                    // last, and its access unit's way ends here.
+                    if let Some(ReadyFrame {
+                        unit: Some(unit),
+                        handed_out,
+                        ..
+                    }) = output.slot.take()
+                    {
+                        unit.log(Fate::Discarded { handed_out });
+                    }
+                    if !window_open {
+                        return;
+                    }
+                }
+            }
+        })?;
+        Ok(Self { next })
+    }
+
+    /// Hands `attempt` to the thread, in place of an attempt still waiting for it.
+    pub fn attach(&self, attempt: DecoderAttempt) {
+        self.next.put(attempt);
+    }
+
+    /// Ends the attempt whose pictures go to `output`: the thread stops its work at the next
+    /// access unit, and an attempt still waiting goes with what it holds.
+    pub fn end(&self, output: &Arc<DecoderOutput>) {
+        output.ended.store(true, Ordering::Relaxed);
+        self.next
+            .remove_if(|attempt| Arc::ptr_eq(&attempt.output, output));
+    }
+}
+
+impl Drop for DecoderWorker {
+    fn drop(&mut self) {
+        self.next.close();
+    }
+}
+
+/// Decodes `attempt`'s video until its session closes the video channel or the attempt
+/// ends; returns `false` once the window is gone.
+///
+/// Each pass decodes the frames that have arrived when it starts, at most [`VIDEO_QUEUE`],
+/// then hands out only the newest picture, so a burst of frames costs one transfer rather
+/// than one per frame.
 /// A frame that waited longer than [`MAX_UNIT_WAIT`] by then has only its parameter sets
 /// taken in, and its picture counts as lost, so a decoder slower than the stream recovers
 /// at the next random-access picture rather than fall further behind.
-/// When the decoder starts waiting for a picture it can start at, it asks `session` for a
+/// When the decoder starts waiting for a picture it can start at, it asks the session for a
 /// keyframe, and again each [`KEYFRAME_RETRY`] it goes on waiting, also while no frame
 /// arrives.
-/// With `report`, each picture carries a [`PictureReport`] for the HUD.
-/// The thread ends when the session closes its video channel.
-pub fn spawn_decoder(
-    video: Receiver<EncodedFrame>,
-    video_context: VideoContext,
-    session: Session,
-    output: Arc<DecoderOutput>,
-    proxy: EventLoopProxy<UserEvent>,
+fn decode(
+    attempt: DecoderAttempt,
+    video_context: &VideoContext,
+    proxy: &EventLoopProxy<UserEvent>,
     report: bool,
-) -> std::io::Result<std::thread::JoinHandle<()>> {
-    std::thread::Builder::new()
-        .name("decoder".into())
-        .spawn(move || {
-            let mut decoder = Decoder::with_context(&video_context, Arc::clone(&output.decoded));
-            let mut clock = SessionClock::default();
-            let mut next_tag: u64 = 0;
-            // The frames a pass takes: at most as many as the queue holds, so that a stream
-            // faster than the decoder cannot keep a pass from ever ending.
-            let mut queued: Vec<EncodedFrame> = Vec::with_capacity(VIDEO_QUEUE);
-            // The units of one pass the decoder took, by tag.
-            let mut pass: Vec<(u64, Unit)> = Vec::new();
-            let mut asks = KeyframeAsks::new(Instant::now());
-            loop {
-                // While the decoder waits, its wait for video ends when the next ask is due, so
-                // a keyframe that never comes is asked for again although no frame arrives.
-                let received = match asks.due(decoder.needs_keyframe()) {
-                    Some(due) => video.recv_timeout(due.saturating_duration_since(Instant::now())),
-                    None => video.recv().map_err(RecvTimeoutError::from),
-                };
-                let first = match received {
-                    Ok(first) => first,
-                    Err(RecvTimeoutError::Timeout) => {
-                        if asks.ask(decoder.needs_keyframe(), Instant::now()) {
-                            session.request_keyframe();
-                        }
-                        continue;
-                    }
-                    Err(RecvTimeoutError::Disconnected) => return,
-                };
-                queued.push(first);
-                queued.extend(video.try_iter().take(VIDEO_QUEUE - 1));
-                // Every queued frame goes to the decoder, which skips what it cannot use,
-                // and only the parameter sets of a frame that waited too long.
-                for encoded in queued.drain(..) {
-                    let tag = next_tag;
-                    // Tags grow without wrapping, as the decoder orders pictures by them.
-                    next_tag += 1;
-                    let dequeued = encoded.intake.map(|intake| (intake, Instant::now()));
-                    let expired = encoded.handed_over.elapsed() > MAX_UNIT_WAIT;
-                    let unit = access_unit(&encoded, tag);
-                    let result = if expired {
-                        decoder.skip(unit)
-                    } else {
-                        decoder.decode(unit)
-                    };
-                    // A unit that ends the wait ends its asks too, so a loss later in this
-                    // pass asks at once rather than wait out the last request's interval.
-                    if !decoder.needs_keyframe() {
-                        asks.recovered();
-                    }
-                    let unit = Unit {
-                        received: encoded.received,
-                        codec: encoded.codec,
-                        times: dequeued.map(|(intake, dequeued)| FrameTimes {
-                            intake,
-                            keyframe: encoded.keyframe,
-                            bytes: encoded.data.len(),
-                            handed_over: encoded.handed_over,
-                            drift_ms: clock.drift_ms(encoded.received, intake.rtp_time),
-                            dequeued,
-                            decoded: Instant::now(),
-                        }),
-                    };
-                    match result {
-                        Ok(()) if expired => unit.log(Fate::Expired),
-                        Ok(()) => pass.push((tag, unit)),
-                        Err(err) => {
-                            tracing::warn!(%err, "decoding failed");
-                            unit.log(Fate::Failed);
-                        }
-                    }
-                }
-                if !pass.is_empty() && !hand_out(&mut decoder, &mut pass, &output, &proxy, report) {
-                    return;
-                }
-                // Decoding, and handing the picture out, may leave the decoder waiting for a
-                // keyframe or end its wait.
+) -> bool {
+    let DecoderAttempt {
+        video,
+        session,
+        output,
+        connected,
+    } = attempt;
+    output.started.store(true, Ordering::Relaxed);
+    // The status panel says while the video waits for the thread, and is drawn anew now.
+    if proxy.send_event(UserEvent::DecoderStarted).is_err() {
+        return false;
+    }
+    let mut decoder = Decoder::with_context(video_context, Arc::clone(&output.decoded));
+    let mut clock = SessionClock::default();
+    let mut next_tag: u64 = 0;
+    // The frames a pass takes: at most as many as the queue holds, so that a stream
+    // faster than the decoder cannot keep a pass from ever ending.
+    let mut queued: Vec<EncodedFrame> = Vec::with_capacity(VIDEO_QUEUE);
+    // The units of one pass the decoder took, by tag.
+    let mut pass: Vec<(u64, Unit)> = Vec::new();
+    // The device sent its first keyframe when the session connected, so an attempt that
+    // waited for the thread longer than a retry asks for a fresh one at once.
+    let mut asks = KeyframeAsks::new(connected);
+    loop {
+        // While the decoder waits, its wait for video ends when the next ask is due, so
+        // a keyframe that never comes is asked for again although no frame arrives.
+        let received = match asks.due(decoder.needs_keyframe()) {
+            Some(due) => video.recv_timeout(due.saturating_duration_since(Instant::now())),
+            None => video.recv().map_err(RecvTimeoutError::from),
+        };
+        let first = match received {
+            Ok(first) => first,
+            Err(RecvTimeoutError::Timeout) => {
                 if asks.ask(decoder.needs_keyframe(), Instant::now()) {
                     session.request_keyframe();
                 }
+                continue;
             }
-        })
+            Err(RecvTimeoutError::Disconnected) => return true,
+        };
+        queued.push(first);
+        queued.extend(video.try_iter().take(VIDEO_QUEUE - 1));
+        // Every queued frame goes to the decoder, which skips what it cannot use,
+        // and only the parameter sets of a frame that waited too long.
+        for encoded in queued.drain(..) {
+            // A driver call that returned after its attempt ended starts no more work for it.
+            if output.ended.load(Ordering::Relaxed) {
+                break;
+            }
+            let tag = next_tag;
+            // Tags grow without wrapping, as the decoder orders pictures by them.
+            next_tag += 1;
+            let dequeued = encoded.intake.map(|intake| (intake, Instant::now()));
+            let expired = encoded.handed_over.elapsed() > MAX_UNIT_WAIT;
+            let unit = access_unit(&encoded, tag);
+            let result = if expired {
+                decoder.skip(unit)
+            } else {
+                decoder.decode(unit)
+            };
+            // A unit that ends the wait ends its asks too, so a loss later in this
+            // pass asks at once rather than wait out the last request's interval.
+            if !decoder.needs_keyframe() {
+                asks.recovered();
+            }
+            let unit = Unit {
+                received: encoded.received,
+                codec: encoded.codec,
+                times: dequeued.map(|(intake, dequeued)| FrameTimes {
+                    intake,
+                    keyframe: encoded.keyframe,
+                    bytes: encoded.data.len(),
+                    handed_over: encoded.handed_over,
+                    drift_ms: clock.drift_ms(encoded.received, intake.rtp_time),
+                    dequeued,
+                    decoded: Instant::now(),
+                }),
+            };
+            match result {
+                Ok(()) if expired => unit.log(Fate::Expired),
+                Ok(()) => pass.push((tag, unit)),
+                Err(err) => {
+                    tracing::warn!(%err, "decoding failed");
+                    unit.log(Fate::Failed);
+                }
+            }
+        }
+        if output.ended.load(Ordering::Relaxed) {
+            settle(&mut pass, None);
+            return true;
+        }
+        if !pass.is_empty() && !hand_out(&mut decoder, &mut pass, &output, proxy, report) {
+            return false;
+        }
+        // Decoding, and handing the picture out, may leave the decoder waiting for a
+        // keyframe or end its wait.
+        if asks.ask(decoder.needs_keyframe(), Instant::now()) {
+            session.request_keyframe();
+        }
+    }
 }
 
 /// When a decoder thread asks its session for a keyframe.
@@ -530,6 +704,33 @@ fn access_unit(encoded: &EncodedFrame, tag: u64) -> AccessUnit<'_> {
 mod tests {
     use super::*;
     use googletest::prelude::*;
+
+    /// Only the newest attempt waits for a busy worker; one that was replaced or ended, and
+    /// any at closing, is let go of at once rather than held until the worker comes to it.
+    #[test]
+    fn the_newest_attempt_waits_in_place_of_older_ones() {
+        let next = NextAttempt::default();
+        let (first, second, third) = (Arc::new(1), Arc::new(2), Arc::new(3));
+
+        // Two reconnects while the worker is busy leave only the second waiting.
+        next.put(Arc::clone(&first));
+        next.put(Arc::clone(&second));
+        assert_that!(Arc::strong_count(&first), eq(1));
+        assert_that!(next.take().as_deref(), some(eq(&2)));
+
+        // Ending another attempt keeps the one that waits; ending it lets go of it.
+        next.put(Arc::clone(&third));
+        next.remove_if(|attempt| Arc::ptr_eq(attempt, &first));
+        assert_that!(Arc::strong_count(&third), eq(2));
+        next.remove_if(|attempt| Arc::ptr_eq(attempt, &third));
+        assert_that!(Arc::strong_count(&third), eq(1));
+
+        // Closing ends the worker and lets go of the attempt that still waits.
+        next.put(Arc::clone(&third));
+        next.close();
+        assert_that!(Arc::strong_count(&third), eq(1));
+        assert_that!(next.take(), none());
+    }
 
     /// Wake-ups coalesce while a redraw is pending, and a redraw that acknowledged the
     /// wake-up without taking the frame, as one whose surface acquire timed out does,

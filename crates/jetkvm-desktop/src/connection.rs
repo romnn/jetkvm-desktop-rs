@@ -19,7 +19,7 @@ use winit::event_loop::EventLoopProxy;
 
 use crate::UserEvent;
 use crate::audio::{AudioControl, Control, DeviceSettings};
-use crate::pipeline::{DecoderOutput, Fate, ReadyFrame, VIDEO_QUEUE, spawn_decoder};
+use crate::pipeline::{DecoderAttempt, DecoderOutput, DecoderWorker, VIDEO_QUEUE};
 
 const FIRST_RETRY: Duration = Duration::from_millis(500);
 const LAST_RETRY: Duration = Duration::from_secs(10);
@@ -86,6 +86,22 @@ pub async fn run(
     hud: Option<Broker>,
     audio: bool,
 ) {
+    // One decoder thread serves every attempt, so a decoder stuck in a driver call never
+    // keeps the connection from reconnecting.
+    let decoder = match DecoderWorker::spawn(video_context, proxy.clone(), hud.is_some()) {
+        Ok(decoder) => decoder,
+        Err(err) => {
+            tracing::error!(%err, "failed to start the decoder thread");
+            let status = Status::Stopped {
+                reason: format!("the decoder thread did not start: {err}"),
+                reconnect: None,
+            };
+            if proxy.send_event(UserEvent::Status(status)).is_err() {
+                tracing::debug!("the window closed before the decoder failed");
+            }
+            return;
+        }
+    };
     let mut retry = FIRST_RETRY;
     let mut login: Option<Login> = None;
     loop {
@@ -99,7 +115,7 @@ pub async fn run(
             &address,
             cipher,
             login.clone(),
-            &video_context,
+            &decoder,
             &proxy,
             hud.as_ref(),
             audio,
@@ -244,7 +260,7 @@ async fn attempt(
     address: &DeviceAddress,
     cipher: Cipher,
     login: Option<Login>,
-    video_context: &VideoContext,
+    decoder: &DecoderWorker,
     proxy: &EventLoopProxy<UserEvent>,
     hud: Option<&Broker>,
     audio: bool,
@@ -270,19 +286,9 @@ async fn attempt(
     };
     // Each attempt has its own, so no picture of one session can reach another's window.
     let output = Arc::new(DecoderOutput::default());
-    let decoder = spawn_decoder(
-        video,
-        video_context.clone(),
-        session.clone(),
-        Arc::clone(&output),
-        proxy.clone(),
-        statistics,
-    )
-    .inspect_err(|err| {
-        tracing::error!(%err, "failed to start the decoder thread");
-        session.close();
-    })
-    .ok();
+    // The decoder takes the attempt once the session connected, which the device marks with a
+    // keyframe that the decoder's first wait is measured from.
+    let mut video = Some(video);
     let device_feed = hud.map(|_| watch::Sender::new(Feed::Waiting));
     if proxy
         .send_event(UserEvent::Session {
@@ -316,7 +322,15 @@ async fn attempt(
         };
         match &event {
             SessionEvent::Connected => {
-                connected_at.get_or_insert_with(Instant::now);
+                let connected = *connected_at.get_or_insert_with(Instant::now);
+                if let Some(video) = video.take() {
+                    decoder.attach(DecoderAttempt {
+                        video,
+                        session: session.clone(),
+                        output: Arc::clone(&output),
+                        connected,
+                    });
+                }
                 if proxy
                     .send_event(UserEvent::Status(Status::Connected))
                     .is_err()
@@ -345,35 +359,14 @@ async fn attempt(
             break;
         }
     }
-    if let Some(handle) = decoder {
-        end_decoder(handle, &output).await;
-    }
+    // The decoder stops this attempt's work at its next step, or never starts it.
+    decoder.end(&output);
     // Joining the player keeps two from overlapping across reconnects.
     if let Some(player) = player {
         player.join().await;
     }
     let stable = connected_at.is_some_and(|at| at.elapsed() >= STABLE_SESSION);
     Attempt::Ended { stable, reason }
-}
-
-/// Waits for the ended session's decoder thread, and ends the way of the picture it left
-/// in `output`.
-async fn end_decoder(handle: std::thread::JoinHandle<()>, output: &DecoderOutput) {
-    // The ended session's task drops the video channel, which ends the decoder thread;
-    // joining it here keeps two decoders from overlapping across reconnects.
-    if let Err(err) = tokio::task::spawn_blocking(move || handle.join()).await {
-        tracing::warn!(%err, "failed to join the decoder thread");
-    }
-    // The decoder has ended, so a picture still waiting in its slot is its last, and its
-    // access unit's way ends here.
-    if let Some(ReadyFrame {
-        unit: Some(unit),
-        handed_out,
-        ..
-    }) = output.slot.take()
-    {
-        unit.log(Fate::Discarded { handed_out });
-    }
 }
 
 /// Reads what the device offers to power the target with, then the one reading the
