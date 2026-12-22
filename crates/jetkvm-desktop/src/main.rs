@@ -24,7 +24,7 @@ use jetkvm_desktop_client::session::{Cipher, Session, SessionEvent};
 use jetkvm_desktop_client::system_state::{Broker, Feed, Login};
 use jetkvm_desktop_video::{Acceleration, Scaling};
 use tokio::sync::watch;
-use winit::event_loop::EventLoop;
+use winit::event_loop::{DeviceEvents, EventLoop};
 
 use crate::app::App;
 use crate::audio::{AudioControl, AudioStatus};
@@ -57,7 +57,6 @@ struct Options {
     mqtt_broker: Option<String>,
     /// Decodes video only in software, without opening the GPU's video decoder: the way
     /// around a hardware decoder or driver that fails.
-    /// Applies on Linux and macOS.
     #[arg(long)]
     software_decoding: bool,
     /// How the video is scaled to the window, from the cheapest to the sharpest: `bilinear`,
@@ -244,6 +243,10 @@ fn show(
     let mut event_loop = EventLoop::<UserEvent>::with_user_event();
     machine::prepare_event_loop(&mut event_loop);
     let event_loop = event_loop.build()?;
+    // Input comes from the window's own events; raw device input, which winit otherwise
+    // delivers on Windows and X11 while the window has focus, would wake the loop a second
+    // time for every mouse movement.
+    event_loop.listen_device_events(DeviceEvents::Never);
     let mut app = App::new(
         runtime.handle().clone(),
         event_loop.create_proxy(),

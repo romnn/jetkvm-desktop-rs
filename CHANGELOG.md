@@ -2,11 +2,15 @@
 
 ## Unreleased
 
+- **The window redraws only when something changed.** It redrew at the display's refresh rate
+  whether or not a new picture or input had arrived, which kept a core and the GPU busy even
+  while the video stood still.
 - **Windows decodes on the CPU where the GPU cannot.** Windows decodes through the same FFmpeg as
   Linux, in hardware through Direct3D 11 and otherwise in software, so a GPU without a usable
   decoder no longer shows no video, and H.265 no longer needs the HEVC Video Extensions from the
   Microsoft Store.
-  After a lost packet it starts afresh at the next keyframe, as Linux does.
+  After a lost packet it starts afresh at the next keyframe, as Linux does, and
+  `--software-decoding` applies there too.
 - **Breaking:** building from source on Windows needs Rust's GNU toolchain in MSYS2; the MSVC
   toolchain is no longer supported.
 - **Building from source on Linux needs no FFmpeg from the distribution.** The build compiles the

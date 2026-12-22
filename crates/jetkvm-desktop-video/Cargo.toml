@@ -11,6 +11,7 @@ publish = false
 
 [dependencies]
 bytemuck = { version = "1.25.2", features = ["derive"] }
+memchr = "2.8.4"
 strum = { version = "0.28.0", features = ["derive"] }
 thiserror = "2.0.21"
 tracing = "0.1.44"

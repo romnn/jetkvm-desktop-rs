@@ -132,7 +132,7 @@ list cannot allow, and connecting fails with "No route to host"; run the client 
 - **`--no-audio`** leaves the target's audio out.
   Otherwise the window plays it, as described under [Audio](#audio).
 - **`--software-decoding`** decodes the video on the CPU, without opening the GPU's video
-  decoder, on Linux and macOS.
+  decoder.
   It works around a hardware decoder or driver that fails or shows a broken picture; the HUD
   then names the backend `software`, or `videotoolbox (software)` on macOS.
 - **`--cipher`** names the SRTP cipher the client prefers for the media: `aes128-cm`, the
