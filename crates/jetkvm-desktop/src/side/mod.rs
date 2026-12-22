@@ -18,8 +18,6 @@ mod view;
 mod worker;
 
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::time::Duration;
 
 use color_eyre::eyre;
 use winit::dpi::{LogicalSize, PhysicalPosition};
@@ -28,16 +26,11 @@ use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::window::{UserAttentionType, Window, WindowId, WindowLevel};
 
 use self::snapshot::Snapshot;
-pub use self::worker::Ended;
 use self::worker::{Inbox, Worker};
 use crate::UserEvent;
 
 const SIZE: LogicalSize<f64> = LogicalSize::new(312.0, 790.0);
 const LEAST_SIZE: LogicalSize<f64> = LogicalSize::new(312.0, 420.0);
-
-/// How long quitting waits for the thread that draws, which its display may hold up for about
-/// a second.
-const FINISH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// What the side window is drawn with, shared with the viewer.
 pub struct Graphics<'a> {
@@ -45,13 +38,11 @@ pub struct Graphics<'a> {
     pub adapter: &'a wgpu::Adapter,
 }
 
-/// The side window while it is open.
+/// The side window, from opening it until its thread has let go of its surface.
 pub struct SideWindow {
     window: Arc<Window>,
     input: egui_winit::State,
     inbox: Arc<Inbox>,
-    /// Disconnects once the thread that draws has let go of the window.
-    running: Receiver<()>,
 }
 
 impl SideWindow {
@@ -88,25 +79,20 @@ impl SideWindow {
             window.theme(),
             None,
         );
-        let inbox = Arc::new(Inbox::default());
-        inbox.put_snapshot(snapshot);
-        let (alive, running) = std::sync::mpsc::channel();
+        let inbox = Arc::new(Inbox::new(snapshot, window.inner_size()));
         // The surface is created here, as macOS allows it on the main thread only.
         Worker {
             inbox: Arc::clone(&inbox),
             surface: graphics.instance.create_surface(Arc::clone(&window))?,
             adapter: graphics.adapter.clone(),
-            size: window.inner_size(),
             runtime: runtime.clone(),
             proxy: proxy.clone(),
-            window: window.id(),
         }
-        .spawn(alive)?;
+        .spawn()?;
         let mut side = Self {
             window,
             input,
             inbox,
-            running,
         };
         side.hand_over_input();
         Ok(side)
@@ -140,14 +126,6 @@ impl SideWindow {
     pub fn close(&self) {
         self.window.set_visible(false);
         self.inbox.close();
-    }
-
-    /// Closes the window for good and waits until its thread has let go of it, as the app quits.
-    pub fn finish(self) {
-        self.inbox.close();
-        if self.running.recv_timeout(FINISH_TIMEOUT) == Err(RecvTimeoutError::Timeout) {
-            tracing::warn!("the side window still waits for its display");
-        }
     }
 
     /// Hands `event` to the thread that draws.

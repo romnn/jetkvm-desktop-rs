@@ -6,6 +6,12 @@ use std::time::{Duration, Instant};
 /// The time every graph and the bar cover.
 pub const SPAN: Duration = Duration::from_secs(30);
 
+/// How far behind the newest measurement the right edge of the graphs is.
+///
+/// A curve is settled only once two measurements after it are known, of which one arrives
+/// about every second.
+pub const LAG: Duration = Duration::from_millis(2300);
+
 /// A live number is the average over this time, and rests as long before a small correction.
 pub const CALM: Duration = Duration::from_secs(4);
 
@@ -111,20 +117,37 @@ impl History {
         }
     }
 
-    /// The average of `metric` over the last `length`, or `None` without a value in it.
-    pub fn average(&self, metric: Metric, now: Instant, length: Duration) -> Option<f64> {
+    /// The average of `metric` over the time the graphs show, or `None` without a value in it.
+    pub fn average(&self, metric: Metric, now: Instant) -> Option<f64> {
         mean(
             self.samples
                 .iter()
-                .filter(|sample| now.saturating_duration_since(sample.taken) <= length)
+                .filter(|sample| {
+                    let age = now.saturating_duration_since(sample.taken);
+                    (LAG..=LAG + SPAN).contains(&age)
+                })
                 .filter_map(|sample| sample.values.get(metric)),
         )
     }
 
-    /// What `metric` is now: a short average, or `None` once the newest measurement has none.
+    /// What `metric` is now: a short average since its last gap, or `None` once the newest
+    /// measurement has none.
     pub fn recent(&self, metric: Metric, now: Instant) -> Option<f64> {
-        self.samples.back()?.values.get(metric)?;
-        self.average(metric, now, CALM)
+        mean(
+            self.samples
+                .iter()
+                .rev()
+                .take_while(|sample| now.saturating_duration_since(sample.taken) <= CALM)
+                .map_while(|sample| sample.values.get(metric)),
+        )
+    }
+
+    /// Whether the graphs still show a measurement, and so move.
+    pub fn moves(&self, now: Instant) -> bool {
+        self.samples.iter().any(|sample| {
+            now.saturating_duration_since(sample.taken) <= LAG + SPAN
+                && sample.values != Values::default()
+        })
     }
 
     /// The highest value of `metric` that the graphs still show.
@@ -249,6 +272,25 @@ mod tests {
             none()
         );
         expect_that!(measured.recent(Metric::Loss, now), none());
+    }
+
+    /// After a gap, a live number starts afresh instead of averaging across it.
+    #[gtest]
+    fn a_live_number_does_not_reach_across_a_gap() {
+        let (measured, now) = history(&[Some(100.0), Some(100.0), None, Some(10.0)]);
+        expect_that!(measured.recent(Metric::Jitter, now), some(eq(10.0)));
+    }
+
+    /// The average covers what the graphs show, not the newest measurements still on their way
+    /// into them, and the graphs stand still once nothing is left in them.
+    #[gtest]
+    fn the_average_covers_what_the_graphs_show() {
+        let (measured, now) = history(&[Some(10.0), Some(10.0), Some(90.0), Some(90.0)]);
+        expect_that!(measured.average(Metric::Jitter, now), none());
+        let shown = now + Duration::from_millis(1300);
+        expect_that!(measured.average(Metric::Jitter, shown), some(eq(10.0)));
+        expect_true!(measured.moves(now + SPAN));
+        expect_false!(measured.moves(now + SPAN + LAG + Duration::from_millis(1)));
     }
 
     /// Only what the graphs can still show is kept.

@@ -23,12 +23,11 @@ use std::time::Duration;
 use clap::Parser as _;
 use color_eyre::eyre::{self, WrapErr as _};
 use jetkvm_desktop_client::address::DeviceAddress;
-use jetkvm_desktop_client::session::{Cipher, Session, SessionEvent, Statistics};
+use jetkvm_desktop_client::session::{Cipher, Session, SessionEvent};
 use jetkvm_desktop_client::system_state::{Broker, Feed, Login};
 use jetkvm_desktop_video::{Acceleration, Scaling};
 use tokio::sync::watch;
 use winit::event_loop::{DeviceEvents, EventLoop};
-use winit::window::WindowId;
 
 use crate::app::App;
 use crate::audio::{AudioControl, AudioStatus};
@@ -63,7 +62,7 @@ struct Options {
     #[arg(long)]
     software_decoding: bool,
     /// How the video is scaled to the window, from the cheapest to the sharpest: `bilinear`,
-    /// `area`, `bicubic` or `lanczos`; the status panel changes it while the window is
+    /// `area`, `bicubic` or `lanczos`; the settings change it while the window is
     /// open.
     #[arg(long, default_value_t)]
     scaling: Scaling,
@@ -89,8 +88,6 @@ enum Command {
 pub enum UserEvent {
     /// A decoded frame is waiting in the current session's slot.
     FrameReady,
-    /// The decoder thread took the current session's video.
-    DecoderStarted,
     /// A new session is connected.
     Session {
         /// Input goes to it from now on.
@@ -104,8 +101,8 @@ pub enum UserEvent {
     },
     /// The current session's audio changed.
     Audio(AudioStatus),
-    /// The current session's newest statistics.
-    Statistics(Statistics),
+    /// The current session has new statistics, which it holds.
+    Statistics,
     /// The current session went a step further.
     SessionEvent(SessionEvent),
     /// The current session's device reported something new, which the session holds; clearing
@@ -127,13 +124,13 @@ pub enum UserEvent {
     PowerSent(Result<(), String>),
     /// The user did something in the side window.
     Side(crate::side::snapshot::Action),
-    /// The side window's thread ended, and let go of the window.
+    /// The side window's thread ended, and let go of the window's surface.
     SideEnded {
-        /// The window.
-        window: WindowId,
-        /// Why the thread ended.
-        ended: crate::side::Ended,
+        /// Whether it could not draw the window.
+        failed: bool,
     },
+    /// Quitting has waited long enough for the side window.
+    Quit,
 }
 
 fn main() -> eyre::Result<()> {

@@ -3,13 +3,7 @@
 use egui::epaint::Mesh;
 use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, pos2};
 
-use super::history::{Point, SPAN};
-
-/// How far behind the newest measurement the right edge of a graph is, in seconds.
-///
-/// A curve is settled only once two measurements after it are known, of which one arrives
-/// about every second.
-const LAG: f64 = 2.3;
+use super::history::{LAG, Point, SPAN};
 
 /// How wide an area fades out at its edge, in points.
 const FEATHER: f32 = 0.75;
@@ -19,7 +13,7 @@ pub fn place(curve: &[Point], rect: Rect, floor: f64, top: f64) -> Vec<Pos2> {
     curve
         .iter()
         .map(|point| {
-            let left = 1.0 - (point.age - LAG) / SPAN.as_secs_f64();
+            let left = 1.0 - (point.age - LAG.as_secs_f64()) / SPAN.as_secs_f64();
             let up = (point.value - floor) / (top - floor);
             pos2(
                 egui::lerp(rect.x_range(), narrow(left)),

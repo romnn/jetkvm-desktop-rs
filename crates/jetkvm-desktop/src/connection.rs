@@ -320,7 +320,7 @@ async fn attempt(connector: &Connector, login: Option<Login>) -> Attempt {
     let mut settings_read = None;
     let mut device_follow = None;
     let mut device_state = Some(Box::pin(announce_device_state(connector, &session)));
-    let mut statistics = Some(Box::pin(forward_statistics(proxy, &session)));
+    let mut statistics = Some(Box::pin(announce_statistics(proxy, &session)));
     loop {
         let event = tokio::select! {
             biased;
@@ -399,14 +399,11 @@ async fn announce_device_state(connector: &Connector, session: &Session) {
     }
 }
 
-/// Sends the window every new statistics of the session, about one a second.
-async fn forward_statistics(proxy: &EventLoopProxy<UserEvent>, session: &Session) {
-    let mut cell = session.statistics();
-    while cell.changed().await.is_ok() {
-        let newest = *cell.borrow_and_update();
-        if let Some(statistics) = newest
-            && proxy.send_event(UserEvent::Statistics(statistics)).is_err()
-        {
+/// Wakes the window for every new statistics of the session, about one a second.
+async fn announce_statistics(proxy: &EventLoopProxy<UserEvent>, session: &Session) {
+    let mut statistics = session.statistics();
+    while statistics.changed().await.is_ok() {
+        if proxy.send_event(UserEvent::Statistics).is_err() {
             return;
         }
     }
@@ -453,7 +450,7 @@ async fn read_settings(
         }
     };
     let video_rate = async {
-        // A device without OS Services has none, and the panel then offers no choice.
+        // A device without OS Services has none, and the settings then offer no choice.
         if let Err(err) = guest::read_video_rate(session).await {
             tracing::debug!(
                 reason = %error_chain(&err),

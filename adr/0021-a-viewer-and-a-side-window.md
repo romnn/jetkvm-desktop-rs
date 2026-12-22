@@ -38,8 +38,10 @@ On the thread or the device of the picture, each of these waits would delay the 
   Pointer moves collapse, and input beyond a limit is dropped as a whole rather than replayed late.
 - **The main thread creates the window and its surface**, as macOS requires, and drops the window
   only after the drawing thread has let go of the surface.
-  It never waits for that thread but as the app quits, and then for two seconds at most.
+  It never blocks on that thread: quitting closes the side window first, and ends the event loop
+  once the thread has let go, or after two seconds.
 - **The side window is closed and opened again, never hidden**, as Wayland cannot hide a window.
+  There is one at a time, so one asked for while the last is still closing follows it.
   The View menu opens it on macOS; elsewhere the viewer offers it while the pointer is at the top
   edge, since every key belongs to the target.
 - **The side window asks for the confirmation of a power action.**
@@ -55,6 +57,9 @@ On the thread or the device of the picture, each of these waits would delay the 
 - A second device costs some tens of megabytes, and both devices still share one GPU.
 - Every session collects statistics once a second and follows the device's state over MQTT, not only
   with `--hud`.
+- On macOS, `wgpu` asks AppKit on the drawing thread whether the window is covered, although AppKit
+  wants such calls on the main thread.
+  The window outlives its surface, so it is always there to answer.
 - The side window lags the newest measurement by about two seconds, which its smooth curves need.
 
 ## References

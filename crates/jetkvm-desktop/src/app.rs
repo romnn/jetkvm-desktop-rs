@@ -40,7 +40,7 @@ use crate::measure::{Counts, Latency, Meter, Shown, Timing, milliseconds};
 use crate::pipeline::{DecoderOutput, Fate, PictureReport, ReadyFrame};
 use crate::side::history::{History, Values};
 use crate::side::snapshot::{Action, Snapshot, Stream, device_problem};
-use crate::side::{Ended, Graphics, SideWindow};
+use crate::side::{Graphics, SideWindow};
 use crate::{Playback, Preferences, UserEvent, prompts};
 
 /// How long a redraw that has to wait for the GPU lets pass before it looks again.
@@ -49,6 +49,10 @@ const GPU_POLL_INTERVAL: Duration = Duration::from_millis(1);
 /// How long a redraw that could not create the lost surface again lets pass before it
 /// tries again.
 const SURFACE_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How long quitting waits for the side window's thread, which its display may hold up for
+/// about a second.
+const QUIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The application state across the windows' lifetime.
 pub struct App {
@@ -65,6 +69,8 @@ pub struct App {
     password: String,
     /// What the current session's device reports, until its session ends.
     device_state: Option<watch::Receiver<DeviceState>>,
+    /// The current session's statistics.
+    statistics: Option<watch::Receiver<Option<Statistics>>>,
     /// What the device last reported of its video, as the window took it from there.
     video_state: VideoState,
     /// The rate of the target's video, as the device last reported it.
@@ -79,9 +85,11 @@ pub struct App {
     latency: Option<Latency>,
     /// What the side window's graphs show, across its closing and opening again.
     history: History,
+    /// Whether the user wants the side window open; one that ends meanwhile is opened again.
+    side_wanted: bool,
     side: Option<SideWindow>,
-    /// The side windows the user closed, until their threads let go of them.
-    closing_sides: Vec<SideWindow>,
+    /// Whether the app quits as soon as the side window's thread has let go of it.
+    quitting: bool,
     /// Whether the side window stays above other windows.
     side_on_top: bool,
     /// Whether the viewer offers to open the side window again.
@@ -215,6 +223,7 @@ impl App {
             status: Status::Connecting,
             password: String::new(),
             device_state: None,
+            statistics: None,
             video_state: VideoState::default(),
             video_rate: None,
             stats: Stats::default(),
@@ -223,8 +232,9 @@ impl App {
             meter: Meter::default(),
             latency: None,
             history: History::default(),
+            side_wanted: true,
             side: None,
-            closing_sides: Vec::new(),
+            quitting: false,
             side_on_top: false,
             side_offered: false,
             pointer: Pointer::default(),
@@ -251,6 +261,7 @@ impl App {
         self.pointer.buttons = MouseButtons::default();
         self.scroll.reset();
         self.device_state = None;
+        self.statistics = None;
         self.video_state = VideoState::default();
         self.video_rate = None;
         self.stats = Stats::default();
@@ -300,6 +311,7 @@ impl App {
             Counts {
                 shown: self.stats.shown,
                 replaced: self.output.slot.replaced(),
+                skipped: self.output.skipped.load(Ordering::Relaxed),
                 decoded: self.output.decoded.load(Ordering::Relaxed),
             },
         );
@@ -317,6 +329,11 @@ impl App {
         let latency = self.latency.filter(|_| self.video_state.ready);
         let report = statistics.video.and_then(|video| video.receiver_report);
         let round_trip = statistics.ice_round_trip.map(milliseconds);
+        // Packets take about half a round trip; no clock both sides share says how long exactly.
+        let parts = latency.zip(round_trip).map(|(latency, round_trip)| {
+            let network = round_trip / 2.0 + milliseconds(latency.arrival);
+            (network, milliseconds(latency.display))
+        });
         let rates = &measurement.rates;
         let state = feed
             .as_ref()
@@ -324,12 +341,8 @@ impl App {
         self.history.push(
             measurement.taken,
             Values {
-                // Packets take about half a round trip; no clock both sides share says how long
-                // exactly.
-                network: latency
-                    .zip(round_trip)
-                    .map(|(latency, round_trip)| round_trip / 2.0 + milliseconds(latency.arrival)),
-                decode: latency.map(|latency| milliseconds(latency.display)),
+                network: parts.map(|(network, _)| network),
+                decode: parts.map(|(_, decode)| decode),
                 bitrate: rates.bits.map(|bits| bits / 1e6),
                 round_trip,
                 jitter: report.map(|report| milliseconds(report.jitter)),
@@ -340,10 +353,9 @@ impl App {
                     .and_then(SystemState::memory)
                     .map(|memory| memory.share() * 100.0),
                 cpu: measurement.cpu.map(|share| share * 100.0),
-                dropped: rates
-                    .dropped
-                    .zip(rates.replaced)
-                    .map(|(dropped, replaced)| dropped + replaced),
+                dropped: [rates.dropped, rates.skipped, rates.replaced]
+                    .into_iter()
+                    .sum(),
                 shown: rates.shown.filter(|_| self.video_state.ready),
                 sent: self.video_state.ready.then_some(self.video_state.fps),
             },
@@ -389,8 +401,10 @@ impl App {
         }
     }
 
-    /// Opens the side window, or brings it to the front.
+    /// Opens the side window, or brings it to the front; one that is still closing opens again
+    /// once it ended.
     fn show_side(&mut self, event_loop: &ActiveEventLoop, focus: bool) {
+        self.side_wanted = true;
         if self.side.is_none()
             && let Some(view) = &self.view
         {
@@ -411,7 +425,10 @@ impl App {
                     side.keep_on_top(self.side_on_top);
                     self.side = Some(side);
                 }
-                Err(err) => tracing::error!(%err, "opening the side window failed"),
+                Err(err) => {
+                    tracing::error!(%err, "opening the side window failed");
+                    self.close_side();
+                }
             }
         }
         if focus && let Some(side) = &self.side {
@@ -421,11 +438,29 @@ impl App {
 
     /// Closes the side window, and with it a confirmation that waits there.
     fn close_side(&mut self) {
-        if let Some(side) = self.side.take() {
+        self.side_wanted = false;
+        if let Some(side) = &self.side {
             side.close();
-            self.closing_sides.push(side);
         }
         self.machine.cancel();
+    }
+
+    /// Quits once the side window's thread has let go of its surface, which lives on the
+    /// connection to the display that ends with the event loop.
+    fn quit(&mut self, event_loop: &ActiveEventLoop) {
+        self.close_side();
+        if self.side.is_none() {
+            event_loop.exit();
+            return;
+        }
+        self.quitting = true;
+        let proxy = self.proxy.clone();
+        self.runtime.spawn(async move {
+            tokio::time::sleep(QUIT_TIMEOUT).await;
+            if proxy.send_event(UserEvent::Quit).is_err() {
+                tracing::debug!("the app quit in time");
+            }
+        });
     }
 
     /// Asks in the side window whether to power the target as `offer` says.
@@ -1027,7 +1062,7 @@ impl View {
         });
     }
 
-    /// Draws the uploaded video, scaled with `scaling`, with the panels over it and presents
+    /// Draws the uploaded video, scaled with `scaling`, with what lies over it and presents
     /// the result; returns how long egui wants the next redraw to wait.
     fn draw(
         &mut self,
@@ -1165,10 +1200,7 @@ impl ApplicationHandler<UserEvent> for App {
     /// Takes the windows down while the event loop still has its connection to the display,
     /// which they, their surfaces and their clipboards use to the end.
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        self.close_side();
-        for side in self.closing_sides.drain(..) {
-            side.finish();
-        }
+        self.side = None;
         if let Some(view) = self.view.take() {
             view.close();
         }
@@ -1214,13 +1246,18 @@ impl ApplicationHandler<UserEvent> for App {
                 return;
             }
             // Only the HUD and the side window show it, neither of which redraws the viewer.
-            UserEvent::Statistics(statistics) => {
-                self.measure(statistics);
-                self.update_side();
+            UserEvent::Statistics => {
+                let newest = self
+                    .statistics
+                    .as_mut()
+                    .filter(|statistics| statistics.has_changed().unwrap_or(false))
+                    .and_then(|statistics| *statistics.borrow_and_update());
+                if let Some(statistics) = newest {
+                    self.measure(statistics);
+                    self.update_side();
+                }
                 return;
             }
-            // The redraw takes the picture that waits.
-            UserEvent::DecoderStarted => {}
             UserEvent::Session {
                 session,
                 output,
@@ -1229,6 +1266,7 @@ impl ApplicationHandler<UserEvent> for App {
             } => {
                 self.forget_session();
                 self.device_state = Some(session.device_state());
+                self.statistics = Some(session.statistics());
                 self.session = Some(session);
                 // A wake-up still queued from the last session stands in for this one's first.
                 self.take_device_state();
@@ -1262,7 +1300,10 @@ impl ApplicationHandler<UserEvent> for App {
                     self.audio_status = Some(status);
                 }
             }
-            UserEvent::GuestClipboard(text) => self.clipboard.accept(text),
+            UserEvent::GuestClipboard(text) => {
+                self.clipboard.accept(text, &self.runtime);
+                return;
+            }
             UserEvent::Transfer(update) => {
                 if let Some(transfer) = self
                     .transfers
@@ -1279,17 +1320,24 @@ impl ApplicationHandler<UserEvent> for App {
                 Some(Picked::SideWindow) => self.show_side(event_loop, true),
                 None => return,
             },
-            UserEvent::Side(action) => self.act_on_side(event_loop, action),
-            UserEvent::SideEnded { window, ended } => {
-                self.closing_sides.retain(|side| side.id() != window);
-                if self.side.take_if(|side| side.id() == window).is_some() {
-                    if ended == Ended::SurfaceLost {
-                        self.show_side(event_loop, false);
-                    } else {
-                        self.machine.cancel();
-                    }
+            // What the user did just before closing the window is not carried out after it.
+            UserEvent::Side(action) => {
+                if self.side_wanted {
+                    self.act_on_side(event_loop, action);
                 }
             }
+            UserEvent::SideEnded { failed } => {
+                self.side = None;
+                if failed {
+                    self.close_side();
+                }
+                if self.quitting {
+                    event_loop.exit();
+                } else if self.side_wanted {
+                    self.show_side(event_loop, false);
+                }
+            }
+            UserEvent::Quit => event_loop.exit(),
             UserEvent::PowerSent(outcome) => self.machine.on_sent(outcome),
         }
         self.update_side();
@@ -1301,7 +1349,9 @@ impl ApplicationHandler<UserEvent> for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         if self.view.as_ref().is_none_or(|view| view.window.id() != id) {
             // A window that is closing takes no more events.
-            if let Some(side) = self.side.as_mut().filter(|side| side.id() == id) {
+            if self.side_wanted
+                && let Some(side) = self.side.as_mut().filter(|side| side.id() == id)
+            {
                 if matches!(event, WindowEvent::CloseRequested) {
                     self.close_side();
                 } else {
@@ -1334,7 +1384,7 @@ impl ApplicationHandler<UserEvent> for App {
         let scale_factor = view.window.scale_factor();
         match event {
             // The session closes as the app exits, releasing what the target holds.
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => self.quit(event_loop),
             WindowEvent::Occluded(occluded) => {
                 self.occluded = occluded;
                 if !occluded {

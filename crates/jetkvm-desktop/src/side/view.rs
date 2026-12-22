@@ -6,10 +6,10 @@ use egui::text::LayoutJob;
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Response, Sense, Ui, pos2, vec2};
 
 use super::metrics::Metrics;
-use super::snapshot::{Action, Snapshot, Stream};
+use super::snapshot::{Action, Snapshot};
 use super::theme::{Face, Palette, mix};
 use super::{power, settings};
-use crate::machine::{Question, QuestionId};
+use crate::machine::Question;
 
 /// The space between the window's edge and its text, in points.
 pub const MARGIN: f32 = 22.0;
@@ -33,9 +33,6 @@ enum Tab {
 pub struct View {
     tab: Tab,
     metrics: Metrics,
-    /// The question drawn in the frame before, which alone takes an approval: input that
-    /// arrived before it was drawn cannot approve it.
-    asked: Option<QuestionId>,
 }
 
 impl View {
@@ -43,7 +40,6 @@ impl View {
         Self {
             tab: Tab::Metrics,
             metrics: Metrics::default(),
-            asked: None,
         }
     }
 
@@ -76,26 +72,18 @@ impl View {
                     Tab::Settings => settings::show(ui, snapshot, &palette, &mut actions),
                 });
         });
-        if self.tab == Tab::Metrics && matches!(snapshot.stream, Stream::Picture(_)) {
-            // The graphs move all the time.
+        if self.tab == Tab::Metrics && snapshot.history.moves(now) {
             ui.ctx().request_repaint();
         }
 
-        let asked = snapshot
-            .machine
-            .question
-            .as_ref()
-            .map(|question| question.id);
-        if let Some(question) = &snapshot.machine.question {
-            let approvable = self.asked == asked;
-            if let Some(send) = confirmation(ui.ctx(), question, approvable, &palette) {
-                actions.push(Action::Answer {
-                    question: question.id,
-                    send,
-                });
-            }
+        if let Some(question) = &snapshot.machine.question
+            && let Some(send) = confirmation(ui.ctx(), question, &palette)
+        {
+            actions.push(Action::Answer {
+                question: question.id,
+                send,
+            });
         }
-        self.asked = asked;
         actions
     }
 
@@ -149,11 +137,8 @@ pub fn write(
     size: f32,
     color: Color32,
 ) -> Rect {
-    ui.painter().text_job(
-        position,
-        anchor,
-        LayoutJob::single_section(text.to_owned(), face.format(size, color)),
-    )
+    let job = LayoutJob::single_section(text.to_owned(), face.format(size, color));
+    write_job(ui, position, anchor, job)
 }
 
 /// Writes a number in digits that stand still, then its unit.
@@ -168,20 +153,14 @@ pub fn write_number(
     let mut job = LayoutJob::default();
     job.append(&number, 0.0, Face::Number.format(size, color));
     job.append(unit, 0.0, Face::Regular.format(size, color));
-    ui.painter().text_job(position, anchor, job)
+    write_job(ui, position, anchor, job)
 }
 
-trait PaintJob {
-    fn text_job(&self, position: egui::Pos2, anchor: Align2, job: LayoutJob) -> Rect;
-}
-
-impl PaintJob for egui::Painter {
-    fn text_job(&self, position: egui::Pos2, anchor: Align2, job: LayoutJob) -> Rect {
-        let galley = self.layout_job(job);
-        let rect = anchor.anchor_size(position, galley.size());
-        self.galley(rect.min, galley, Color32::PLACEHOLDER);
-        rect
-    }
+fn write_job(ui: &Ui, position: egui::Pos2, anchor: Align2, job: LayoutJob) -> Rect {
+    let galley = ui.painter().layout_job(job);
+    let rect = anchor.anchor_size(position, galley.size());
+    ui.painter().galley(rect.min, galley, Color32::PLACEHOLDER);
+    rect
 }
 
 /// A filled button in `rect`, faded and dead unless `enabled`.
@@ -245,12 +224,7 @@ pub fn floating(palette: &Palette) -> egui::Frame {
 ///
 /// Cancel has the focus, so Enter cancels as Escape and a click beside the dialog do, and
 /// cancelling wins over an approval in the same frame.
-fn confirmation(
-    context: &egui::Context,
-    question: &Question,
-    approvable: bool,
-    palette: &Palette,
-) -> Option<bool> {
+fn confirmation(context: &egui::Context, question: &Question, palette: &Palette) -> Option<bool> {
     let mut cancelled = false;
     let mut approved = false;
     let modal = egui::Modal::new(Id::unique("confirmation"))
@@ -276,8 +250,10 @@ fn confirmation(
             let cancel = send.translate(vec2(width + 8.0, 0.0));
 
             let on_floating = palette.on_floating();
-            let response = button(ui, send, Id::unique("send"), 7, approvable, &on_floating);
-            approved = approvable && response.clicked();
+            // The IDs are the question's own, so no click on another one's button counts here.
+            let send_id = Id::unique(("send", question.id));
+            let cancel_id = Id::unique(("cancel", question.id));
+            approved = button(ui, send, send_id, 7, true, &on_floating).clicked();
             write(
                 ui,
                 send.center(),
@@ -288,8 +264,9 @@ fn confirmation(
                 palette.ink,
             );
 
-            let response = ui.interact(cancel, Id::unique("cancel"), Sense::click());
-            if !approvable || ui.memory(|memory| memory.focused().is_none()) {
+            let response = ui.interact(cancel, cancel_id, Sense::click());
+            let focused = ui.memory(egui::Memory::focused);
+            if focused != Some(send_id) && focused != Some(cancel_id) {
                 response.request_focus();
             }
             cancelled = response.clicked();
@@ -311,4 +288,65 @@ fn confirmation(
         return Some(false);
     }
     approved.then_some(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::preview;
+    use super::*;
+    use crate::machine::QuestionId;
+    use egui::{Event, Modifiers, PointerButton, RawInput};
+    use googletest::prelude::*;
+
+    /// A click made before the question was drawn never approves it, even where its button
+    /// then appears; the same click afterwards does.
+    #[gtest]
+    fn only_a_question_already_drawn_is_approved() {
+        let start = Instant::now();
+        let mut snapshot = preview::snapshot(preview::State::Normal, start);
+        let context = egui::Context::default();
+        context.set_fonts(super::super::theme::fonts());
+        let mut view = View::new();
+        let mut frame = |snapshot: &Snapshot, events: Vec<Event>| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(312.0, 790.0))),
+                events,
+                ..RawInput::default()
+            };
+            let mut actions = Vec::new();
+            let mut output = context.run_ui(input, |ui| {
+                actions = view.show(ui, snapshot, start);
+            });
+            output.textures_delta.clear();
+            actions
+        };
+        let approve = pos2(97.0, 434.0);
+        let click = || {
+            let press = |pressed| Event::PointerButton {
+                pos: approve,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            vec![Event::PointerMoved(approve), press(true), press(false)]
+        };
+        frame(&snapshot, Vec::new());
+        let question = QuestionId::default();
+        snapshot.machine.question = Some(Question {
+            id: question,
+            title: "Force off the machine at 192.168.1.50?".into(),
+            text: "This holds its power button for 5 seconds. Unsaved work on it is lost.".into(),
+            verb: "Force Off".into(),
+        });
+        expect_that!(frame(&snapshot, click()), is_empty());
+        // The dialog finds its size in its first frame.
+        expect_that!(frame(&snapshot, Vec::new()), is_empty());
+        expect_that!(
+            frame(&snapshot, click()),
+            elements_are![matches_pattern!(Action::Answer {
+                question: eq(&question),
+                send: eq(&true),
+            })]
+        );
+    }
 }

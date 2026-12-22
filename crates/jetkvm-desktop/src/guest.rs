@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use jetkvm_desktop_client::guest::{self, CLIPBOARD_MAX_BYTES, ClipboardStatus, VideoRate};
 use jetkvm_desktop_client::session::Session;
 use jetkvm_desktop_client::state::VideoState;
+use parking_lot::Mutex;
 use tokio::sync::Semaphore;
 use winit::event_loop::EventLoopProxy;
 
@@ -49,40 +50,71 @@ impl Services {
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Shares the clipboard between this computer and the target.
+///
+/// Using the local clipboard waits for the app that owns it, for seconds if that hangs, so it
+/// happens on a thread of the runtime that may block, never on the one that draws.
 pub struct ClipboardSync {
-    local: Option<arboard::Clipboard>,
+    local: Arc<Mutex<LocalClipboard>>,
+}
+
+struct LocalClipboard {
+    clipboard: Option<arboard::Clipboard>,
     /// The text both sides last held, so an unchanged clipboard is not sent again.
     shared: Option<String>,
 }
 
+impl LocalClipboard {
+    /// Returns the clipboard's text if it changed since it was last shared, and counts it as
+    /// shared.
+    fn take_changed(&mut self) -> Option<String> {
+        let text = self.clipboard.as_mut()?.get_text().ok()?;
+        if self.shared.as_ref() == Some(&text) || text.len() > CLIPBOARD_MAX_BYTES {
+            return None;
+        }
+        self.shared = Some(text.clone());
+        Some(text)
+    }
+
+    fn accept(&mut self, text: String) {
+        if text.is_empty() || self.shared.as_ref() == Some(&text) {
+            return;
+        }
+        let Some(clipboard) = self.clipboard.as_mut() else {
+            return;
+        };
+        match clipboard.set_text(text.clone()) {
+            Ok(()) => self.shared = Some(text),
+            Err(err) => tracing::warn!(%err, "setting the local clipboard failed"),
+        }
+    }
+}
+
 impl ClipboardSync {
     pub fn new() -> Self {
-        let local = arboard::Clipboard::new()
+        let clipboard = arboard::Clipboard::new()
             .inspect_err(|err| tracing::warn!(%err, "no local clipboard; sharing is off"))
             .ok();
         Self {
-            local,
-            shared: None,
+            local: Arc::new(Mutex::new(LocalClipboard {
+                clipboard,
+                shared: None,
+            })),
         }
     }
 
     /// Sends the local clipboard to the target, if it changed since it was last shared.
-    pub fn push(&mut self, session: &Session, runtime: &tokio::runtime::Handle) {
-        let Some(text) = self.local.as_mut().and_then(|local| local.get_text().ok()) else {
-            return;
-        };
-        if self.shared.as_ref() == Some(&text) || text.len() > CLIPBOARD_MAX_BYTES {
-            return;
-        }
-        self.shared = Some(text.clone());
-        runtime.spawn({
-            let session = session.clone();
-            async move {
-                match guest::clipboard_set(&session, &text).await {
-                    Ok(ClipboardStatus::Ok) => tracing::debug!("clipboard sent to the target"),
-                    Ok(status) => tracing::info!(?status, "the target did not take the clipboard"),
-                    Err(err) => tracing::warn!(%err, "sending the clipboard failed"),
-                }
+    pub fn push(&self, session: &Session, runtime: &tokio::runtime::Handle) {
+        let local = Arc::clone(&self.local);
+        let session = session.clone();
+        runtime.spawn(async move {
+            let changed = tokio::task::spawn_blocking(move || local.lock().take_changed()).await;
+            let Ok(Some(text)) = changed else {
+                return;
+            };
+            match guest::clipboard_set(&session, &text).await {
+                Ok(ClipboardStatus::Ok) => tracing::debug!("clipboard sent to the target"),
+                Ok(status) => tracing::info!(?status, "the target did not take the clipboard"),
+                Err(err) => tracing::warn!(%err, "sending the clipboard failed"),
             }
         });
     }
@@ -115,21 +147,13 @@ impl ClipboardSync {
     }
 
     /// Puts text from the target on the local clipboard.
-    pub fn accept(&mut self, text: String) {
-        if text.is_empty() || self.shared.as_ref() == Some(&text) {
-            return;
-        }
-        let Some(local) = self.local.as_mut() else {
-            return;
-        };
-        match local.set_text(text.clone()) {
-            Ok(()) => self.shared = Some(text),
-            Err(err) => tracing::warn!(%err, "setting the local clipboard failed"),
-        }
+    pub fn accept(&self, text: String, runtime: &tokio::runtime::Handle) {
+        let local = Arc::clone(&self.local);
+        runtime.spawn_blocking(move || local.lock().accept(text));
     }
 }
 
-/// The fixed rate the panel offers for the target's video, over a path too slow for the
+/// The fixed rate the settings offer for the target's video, over a path too slow for the
 /// automatic one.
 ///
 /// At 2.5 Mbit/s and 30 fps, a device sending 4K video over its own Tailscale kept up with the
@@ -139,7 +163,7 @@ pub const LOW_VIDEO_RATE: VideoRate = VideoRate::Fixed {
     frames_per_second: NonZeroU32::new(30).unwrap(),
 };
 
-/// Names `rate` for the panel.
+/// Names `rate` for the settings.
 pub fn video_rate_name(rate: &VideoRate) -> String {
     match rate {
         VideoRate::Automatic => "automatic".into(),
@@ -154,7 +178,7 @@ pub fn video_rate_name(rate: &VideoRate) -> String {
     }
 }
 
-/// Asks the device for `rate`, which the panel shows once the device reports it.
+/// Asks the device for `rate`, which the settings show once the device reports it.
 pub fn set_video_rate(rate: VideoRate, session: &Session, runtime: &tokio::runtime::Handle) {
     runtime.spawn({
         let session = session.clone();
@@ -169,7 +193,7 @@ pub fn set_video_rate(rate: VideoRate, session: &Session, runtime: &tokio::runti
     });
 }
 
-/// A file on its way to the target, as the status panel shows it.
+/// A file on its way to the target, as the viewer shows it.
 pub struct Transfer {
     pub id: u64,
     pub name: String,
@@ -196,7 +220,7 @@ impl Transfer {
     }
 }
 
-/// Starts copying the file at `path` to the target and returns its entry for the panel.
+/// Starts copying the file at `path` to the target and returns its entry for the viewer.
 ///
 /// Files go one at a time, in the order of their permits from `turns`, a one-permit
 /// semaphore: the device writes them over one USB link, and each running transfer holds

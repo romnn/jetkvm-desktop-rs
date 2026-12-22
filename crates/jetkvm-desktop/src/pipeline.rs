@@ -67,12 +67,20 @@ pub struct DecoderOutput {
     pub slot: FrameSlot<ReadyFrame>,
     /// The pictures the hardware completed, as [`Decoder::with_context`] counts them.
     pub decoded: Arc<AtomicU64>,
-    /// Whether the [`DecoderWorker`] took the attempt, rather than still finishing an earlier
-    /// one.
-    pub started: AtomicBool,
+    /// The access units that gave no picture to show although they arrived: they waited too
+    /// long, a later one took their place, or decoding them failed.
+    pub skipped: AtomicU64,
     /// Whether the attempt ended, which retires it from the worker at the next access unit,
     /// or before it starts.
     pub ended: AtomicBool,
+}
+
+impl DecoderOutput {
+    /// Counts `unit` as skipped, and ends its line of the latency log with `fate`.
+    fn skip(&self, unit: &Unit, fate: Fate) {
+        self.skipped.fetch_add(1, Ordering::Relaxed);
+        unit.log(fate);
+    }
 }
 
 impl std::fmt::Debug for DecoderOutput {
@@ -460,11 +468,6 @@ fn decode(
         output,
         connected,
     } = attempt;
-    output.started.store(true, Ordering::Relaxed);
-    // The status panel says while the video waits for the thread, and is drawn anew now.
-    if proxy.send_event(UserEvent::DecoderStarted).is_err() {
-        return false;
-    }
     let mut decoder = Decoder::with_context(video_context, Arc::clone(&output.decoded));
     let mut clock = SessionClock::default();
     let mut next_tag: u64 = 0;
@@ -532,16 +535,16 @@ fn decode(
                 }),
             };
             match result {
-                Ok(()) if expired => unit.log(Fate::Expired),
+                Ok(()) if expired => output.skip(&unit, Fate::Expired),
                 Ok(()) => pass.push((tag, unit)),
                 Err(err) => {
                     tracing::warn!(%err, "decoding failed");
-                    unit.log(Fate::Failed);
+                    output.skip(&unit, Fate::Failed);
                 }
             }
         }
         if output.ended.load(Ordering::Relaxed) {
-            settle(&mut pass, None);
+            settle(&mut pass, None, &output);
             return true;
         }
         if !pass.is_empty() && !hand_out(&mut decoder, &mut pass, &output, proxy) {
@@ -610,7 +613,7 @@ fn hand_out(
         Ok(Some(frame)) => {
             // Settling logs the superseded units, which the hand-out time leaves out.
             let handed_out = Instant::now();
-            let unit = settle(pass, frame.tag());
+            let unit = settle(pass, frame.tag(), output);
             let ready = ReadyFrame {
                 handed_out,
                 report: PictureReport {
@@ -645,7 +648,7 @@ fn hand_out(
         Err(err) => {
             tracing::warn!(%err, "handing out the decoded picture failed");
             for (_, unit) in pass.drain(..) {
-                unit.log(Fate::Failed);
+                output.skip(&unit, Fate::Failed);
             }
         }
     }
@@ -654,11 +657,15 @@ fn hand_out(
 
 /// Empties `pass`, ending the lines of its units but the one tagged `picture`, whose
 /// picture the decoder handed out, and returns that one.
-fn settle(pass: &mut Vec<(u64, Unit)>, picture: Option<u64>) -> Option<Unit> {
+fn settle(
+    pass: &mut Vec<(u64, Unit)>,
+    picture: Option<u64>,
+    output: &DecoderOutput,
+) -> Option<Unit> {
     let mut source = None;
     for (tag, unit) in pass.drain(..) {
         match picture.map(|picture| tag.cmp(&picture)) {
-            Some(std::cmp::Ordering::Less) => unit.log(Fate::Superseded),
+            Some(std::cmp::Ordering::Less) => output.skip(&unit, Fate::Superseded),
             Some(std::cmp::Ordering::Equal) => source = Some(unit),
             Some(std::cmp::Ordering::Greater) | None => unit.log(Fate::NoPicture),
         }
@@ -766,17 +773,23 @@ mod tests {
             codec: VideoCodec::H265,
             times: None,
         };
+        let output = DecoderOutput::default();
         let mut pass = vec![(4, unit(0)), (5, unit(16)), (6, unit(33))];
-        let source = settle(&mut pass, Some(5));
+        let source = settle(&mut pass, Some(5), &output);
         assert_that!(
             source.map(|unit| unit.received),
             some(eq(start + std::time::Duration::from_millis(16)))
         );
         assert_that!(pass, is_empty());
+        // The one before it is never shown; the one after may still give a picture.
+        assert_that!(output.skipped.load(Ordering::Relaxed), eq(1));
 
         // A picture of no unit in the pass belongs to none of them.
         let mut pass = vec![(7, unit(50))];
-        assert_that!(settle(&mut pass, Some(3)).map(|unit| unit.received), none());
+        assert_that!(
+            settle(&mut pass, Some(3), &output).map(|unit| unit.received),
+            none()
+        );
     }
     /// The keyframe the device sends a new session gets its time; a decoder that still waits
     /// then asks, also when no frame arrives, and asks again only after the retry interval.

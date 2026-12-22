@@ -93,7 +93,7 @@ pub enum Output {
     Off(String),
 }
 
-/// The state of a connection attempt's audio, for the status panel.
+/// The state of a connection attempt's audio, for the settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioStatus {
     /// Whether the device sends audio, as its settings say.

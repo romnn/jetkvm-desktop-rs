@@ -48,6 +48,8 @@ pub struct Counts {
     pub shown: Shown,
     /// Pictures a newer one replaced before the renderer took them.
     pub replaced: u64,
+    /// Access units the decoder thread took that gave no picture to show.
+    pub skipped: u64,
     /// Pictures the hardware decoded.
     pub decoded: u64,
 }
@@ -83,6 +85,7 @@ pub struct Rates {
     pub shown: Option<f64>,
     pub dropped: Option<f64>,
     pub replaced: Option<f64>,
+    pub skipped: Option<f64>,
     pub bits: Option<f64>,
     pub nacks_sent: Option<f64>,
     pub plis_sent: Option<f64>,
@@ -120,7 +123,11 @@ impl Meter {
             statistics,
             counts,
             rates: before.map_or_else(Rates::default, |before| Rates::between(&before, &current)),
-            latency: before.and_then(|before| Latency::between(&before.counts, &counts)),
+            // A session starts with no frames, so its first measurement has a latency already.
+            latency: Latency::between(
+                &before.map_or_else(Counts::default, |before| before.counts),
+                &counts,
+            ),
             cpu: before.and_then(|before| cpu_between(&before, &current)),
         }
     }
@@ -174,6 +181,7 @@ impl Rates {
             shown: local_rate(|counts| counts.shown.frames),
             dropped: video_rate(|video| video.dropped),
             replaced: local_rate(|counts| counts.replaced),
+            skipped: local_rate(|counts| counts.skipped),
             bits: video_rate(|video| video.bytes).map(|bytes| bytes * 8.0),
             nacks_sent: video_rate(|video| video.nacks_sent),
             plis_sent: video_rate(|video| video.plis_sent),
@@ -242,6 +250,7 @@ mod tests {
             Counts {
                 shown: shown(10),
                 replaced: 0,
+                skipped: 0,
                 decoded: 50,
             },
         );
@@ -255,6 +264,7 @@ mod tests {
             Counts {
                 shown: shown(30),
                 replaced: 4,
+                skipped: 8,
                 decoded: 90,
             },
         );
@@ -263,6 +273,7 @@ mod tests {
         assert_that!(rates.bits, some(eq(8_000_000.0)));
         assert_that!(rates.shown, some(eq(5.0)));
         assert_that!(rates.replaced, some(eq(1.0)));
+        assert_that!(rates.skipped, some(eq(2.0)));
         assert_that!(rates.decoded, some(eq(10.0)));
     }
 

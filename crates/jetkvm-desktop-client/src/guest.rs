@@ -591,7 +591,7 @@ mod tests {
             eq(&VideoRate::Automatic)
         );
 
-        // A zero leaves that half to the device, which the panel cannot name.
+        // A zero leaves that half to the device, which `VideoRate::Fixed` cannot name.
         let partial = VideoRate::from_setting("fixed:2500:0".into());
         assert_that!(partial, eq(&VideoRate::Other("fixed:2500:0".into())));
         assert_that!(partial.setting(), eq("fixed:2500:0"));

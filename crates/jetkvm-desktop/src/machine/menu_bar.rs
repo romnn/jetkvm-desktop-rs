@@ -65,13 +65,7 @@ impl Menu {
                 &PredefinedMenuItem::separator(),
                 &PredefinedMenuItem::quit(None),
             ])
-            .and_then(|()| {
-                view.append_items(&[
-                    &side_window,
-                    &PredefinedMenuItem::separator(),
-                    &PredefinedMenuItem::fullscreen(None),
-                ])
-            })
+            .and_then(|()| view.append(&side_window))
             .and_then(|()| bar.append_items(&[&app, &machine, &view]));
         if let Err(err) = built {
             tracing::error!(%err, "building the menu bar failed");

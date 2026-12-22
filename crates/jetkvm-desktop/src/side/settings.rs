@@ -26,11 +26,14 @@ enum Value<'a> {
         on: bool,
         change: fn(bool) -> Action,
     },
-    /// The current choice, and every one on offer with what picking it does.
-    Choice {
-        current: String,
-        choices: Vec<(String, Action)>,
-    },
+    Choice(Vec<Choice>),
+}
+
+/// One of several values on offer, and what picking it does.
+struct Choice {
+    name: String,
+    current: bool,
+    action: Action,
 }
 
 pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut Vec<Action>) {
@@ -80,13 +83,16 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
     }
     stream.push(Row {
         name: "Scaling",
-        value: Value::Choice {
-            current: capitalized(snapshot.scaling.name()),
-            choices: Scaling::all()
+        value: Value::Choice(
+            Scaling::all()
                 .iter()
-                .map(|&scaling| (capitalized(scaling.name()), Action::Scale(scaling)))
+                .map(|&scaling| Choice {
+                    name: capitalized(scaling.name()),
+                    current: scaling == snapshot.scaling,
+                    action: Action::Scale(scaling),
+                })
                 .collect(),
-        },
+        ),
     });
     let decoder = snapshot.decoder.map_or_else(|| "–".to_owned(), capitalized);
     stream.push(Row {
@@ -123,18 +129,16 @@ fn video_rate(current: &VideoRate) -> Value<'static> {
     if !rates.contains(current) {
         rates.push(current.clone());
     }
-    Value::Choice {
-        current: capitalized(&video_rate_name(current)),
-        choices: rates
+    Value::Choice(
+        rates
             .into_iter()
-            .map(|rate| {
-                (
-                    capitalized(&video_rate_name(&rate)),
-                    Action::SetVideoRate(rate),
-                )
+            .map(|rate| Choice {
+                name: capitalized(&video_rate_name(&rate)),
+                current: rate == *current,
+                action: Action::SetVideoRate(rate),
             })
             .collect(),
-    }
+    )
 }
 
 fn capitalized(text: &str) -> String {
@@ -209,9 +213,7 @@ fn group(
                     actions.push(change(!on));
                 }
             }
-            Value::Choice { current, choices } => {
-                choice(ui, row, name, &current, choices, palette, actions);
-            }
+            Value::Choice(choices) => choose(ui, row, name, choices, palette, actions),
         }
     }
 }
@@ -235,12 +237,11 @@ fn switch(ui: &Ui, row: Rect, id: Id, on: bool, palette: &Palette) -> bool {
 }
 
 /// Draws the current choice at the right edge of `row`, which opens the others.
-fn choice(
+fn choose(
     ui: &Ui,
     row: Rect,
     name: &str,
-    current: &str,
-    choices: Vec<(String, Action)>,
+    choices: Vec<Choice>,
     palette: &Palette,
     actions: &mut Vec<Action>,
 ) {
@@ -259,28 +260,30 @@ fn choice(
         TEXT,
         ink,
     );
-    write(
-        ui,
-        pos2(icon.left() - 4.0, row.center().y),
-        Align2::RIGHT_CENTER,
-        current,
-        Face::Regular,
-        TEXT,
-        ink,
-    );
+    if let Some(current) = choices.iter().find(|choice| choice.current) {
+        write(
+            ui,
+            pos2(icon.left() - 4.0, row.center().y),
+            Align2::RIGHT_CENTER,
+            &current.name,
+            Face::Regular,
+            TEXT,
+            ink,
+        );
+    }
     egui::Popup::menu(&response)
         .align(egui::RectAlign::BOTTOM_END)
         .frame(floating(palette).corner_radius(10).inner_margin(5))
         .show(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            for (text, action) in choices {
-                let selected = text == current;
-                let (face, ink) = if selected {
+            for choice in choices {
+                let (face, ink) = if choice.current {
                     (Face::Medium, palette.accent)
                 } else {
                     (Face::Regular, palette.ink)
                 };
-                let job = egui::text::LayoutJob::single_section(text, face.format(TEXT, ink));
+                let job =
+                    egui::text::LayoutJob::single_section(choice.name, face.format(TEXT, ink));
                 let galley = ui.painter().layout_job(job);
                 let size = vec2(galley.size().x.max(CHOICE_MIN_WIDTH) + 20.0, 28.0);
                 let (row, response) = ui.allocate_at_least(size, Sense::click());
@@ -293,8 +296,8 @@ fn choice(
                 }
                 let left = row.left_center() + vec2(10.0, -galley.size().y / 2.0);
                 ui.painter().galley(left, galley, ink);
-                if response.clicked() && !selected {
-                    actions.push(action);
+                if response.clicked() && !choice.current {
+                    actions.push(choice.action);
                 }
             }
         });

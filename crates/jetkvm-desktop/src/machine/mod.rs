@@ -66,7 +66,7 @@ struct Confirmation {
 }
 
 /// Names one confirmation, so an answer never reaches another one.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct QuestionId(u64);
 
 /// The confirmation of an action, as the user reads it.

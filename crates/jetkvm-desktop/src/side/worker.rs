@@ -5,8 +5,8 @@
 //! ever holds up the video.
 //! See [ADR 21](../../../../adr/0021-a-viewer-and-a-side-window.md).
 
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre;
@@ -14,7 +14,6 @@ use egui::RawInput;
 use parking_lot::{Condvar, Mutex};
 use winit::dpi::PhysicalSize;
 use winit::event_loop::EventLoopProxy;
-use winit::window::WindowId;
 
 use super::snapshot::Snapshot;
 use super::theme;
@@ -31,55 +30,68 @@ const MAX_EVENTS: usize = 512;
 
 /// What waits for the drawing thread: the newest snapshot and size, and the input since its
 /// last frame.
-#[derive(Default)]
 pub struct Inbox {
     waiting: Mutex<Waiting>,
     changed: Condvar,
 }
 
-#[derive(Default)]
 struct Waiting {
-    snapshot: Option<Snapshot>,
-    size: Option<PhysicalSize<u32>>,
-    input: Option<RawInput>,
+    snapshot: Arc<Snapshot>,
+    size: PhysicalSize<u32>,
+    input: RawInput,
+    /// Whether anything changed since the thread last looked.
+    changed: bool,
     close: bool,
 }
 
 impl Inbox {
+    pub fn new(snapshot: Snapshot, size: PhysicalSize<u32>) -> Self {
+        Self {
+            waiting: Mutex::new(Waiting {
+                snapshot: Arc::new(snapshot),
+                size,
+                input: RawInput::default(),
+                changed: true,
+                close: false,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
     pub fn put_snapshot(&self, snapshot: Snapshot) {
-        self.waiting.lock().snapshot = Some(snapshot);
-        self.changed.notify_one();
+        self.change(|waiting| waiting.snapshot = Arc::new(snapshot));
     }
 
     pub fn put_size(&self, size: PhysicalSize<u32>) {
-        self.waiting.lock().size = Some(size);
-        self.changed.notify_one();
+        self.change(|waiting| waiting.size = size);
     }
 
     pub fn put_input(&self, newer: RawInput) {
-        {
-            let mut waiting = self.waiting.lock();
-            let input = waiting.input.get_or_insert_default();
-            input.append(newer);
-            drop_stale_moves(&mut input.events);
-        }
-        self.changed.notify_one();
+        self.change(|waiting| {
+            waiting.input.append(newer);
+            drop_stale_moves(&mut waiting.input.events);
+        });
     }
 
     /// Ends the thread at its next step.
     pub fn close(&self) {
-        self.waiting.lock().close = true;
+        self.change(|waiting| waiting.close = true);
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Waiting)) {
+        {
+            let mut waiting = self.waiting.lock();
+            change(&mut waiting);
+            waiting.changed = true;
+        }
         self.changed.notify_one();
     }
 
-    /// Takes what waits, once something does or `patience` has passed.
-    fn take(&self, patience: Duration) -> Waiting {
+    /// Waits until something changes or `patience` has passed; returns the window's size, or
+    /// `None` once the thread shall end.
+    fn wait(&self, patience: Duration) -> Option<PhysicalSize<u32>> {
         let mut waiting = self.waiting.lock();
-        let idle = waiting.snapshot.is_none()
-            && waiting.size.is_none()
-            && waiting.input.is_none()
-            && !waiting.close;
-        if idle && !patience.is_zero() {
+        if !waiting.changed {
             // An endless wait has no deadline to compute.
             match Instant::now().checked_add(patience) {
                 Some(deadline) => {
@@ -88,7 +100,14 @@ impl Inbox {
                 None => self.changed.wait(&mut waiting),
             }
         }
-        std::mem::take(&mut *waiting)
+        waiting.changed = false;
+        (!waiting.close).then_some(waiting.size)
+    }
+
+    /// Takes the input since the last frame, with the snapshot to show.
+    fn take(&self) -> (Arc<Snapshot>, RawInput) {
+        let mut waiting = self.waiting.lock();
+        (Arc::clone(&waiting.snapshot), waiting.input.take())
     }
 }
 
@@ -111,87 +130,60 @@ fn drop_stale_moves(events: &mut Vec<egui::Event>) {
     }
 }
 
-/// How the thread ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Ended {
-    /// It was told to, or could not draw at all.
-    Closed,
-    /// The surface was lost, which only a new window gets back.
-    SurfaceLost,
-}
-
 /// What the thread needs to draw a window.
 pub struct Worker {
     pub inbox: Arc<Inbox>,
     pub surface: wgpu::Surface<'static>,
     pub adapter: wgpu::Adapter,
-    pub size: PhysicalSize<u32>,
     pub runtime: tokio::runtime::Handle,
     pub proxy: EventLoopProxy<UserEvent>,
-    /// Names the window as the thread reports its end.
-    pub window: WindowId,
 }
 
 impl Worker {
-    /// Starts the thread, which reports its end as [`UserEvent::SideEnded`] and holds `alive`
-    /// until it has let go of the window.
-    pub fn spawn(self, alive: Sender<()>) -> std::io::Result<()> {
+    /// Starts the thread, which says with [`UserEvent::SideEnded`] that it has let go of the
+    /// window's surface.
+    pub fn spawn(self) -> std::io::Result<()> {
         std::thread::Builder::new()
             .name("side window".into())
             .spawn(move || {
                 let proxy = self.proxy.clone();
-                let window = self.window;
-                let ended = self.run().unwrap_or_else(|err| {
-                    tracing::error!(%err, "drawing the side window failed");
-                    Ended::Closed
-                });
-                // By now the surface is gone, so the window may go too.
-                // ast-grep-ignore: no-explicit-drop
-                drop(alive);
-                if proxy
-                    .send_event(UserEvent::SideEnded { window, ended })
-                    .is_err()
-                {
+                // wgpu panics on some failures, such as a surface it cannot configure.
+                let drawn = std::panic::catch_unwind(AssertUnwindSafe(|| self.run()));
+                let failed = match drawn {
+                    Ok(Ok(())) => false,
+                    Ok(Err(err)) => {
+                        tracing::error!(%err, "drawing the side window failed");
+                        true
+                    }
+                    Err(_) => true,
+                };
+                if proxy.send_event(UserEvent::SideEnded { failed }).is_err() {
                     tracing::debug!("the side window ended after the event loop");
                 }
             })?;
         Ok(())
     }
 
-    fn run(self) -> eyre::Result<Ended> {
+    /// Draws until the window closes or loses its surface, which only a new window gets back.
+    fn run(self) -> eyre::Result<()> {
         let Self {
             inbox,
             surface,
             adapter,
-            size,
             runtime,
             proxy,
-            window: _,
         } = self;
+        let Some(size) = inbox.wait(Duration::ZERO) else {
+            return Ok(());
+        };
         let mut canvas = Canvas::create(surface, &adapter, size, &runtime)?;
         let context = egui::Context::default();
         context.set_fonts(theme::fonts());
         let started = Instant::now();
         let mut view = View::new();
-        let mut snapshot: Option<Snapshot> = None;
-        let mut input = RawInput::default();
         let mut patience = Duration::ZERO;
-        loop {
-            let waiting = inbox.take(patience);
-            if waiting.close {
-                return Ok(Ended::Closed);
-            }
-            if let Some(size) = waiting.size {
-                canvas.resize(size);
-            }
-            if let Some(newer) = waiting.input {
-                input.append(newer);
-            }
-            snapshot = waiting.snapshot.or(snapshot);
-            let Some(snapshot) = &snapshot else {
-                patience = Duration::MAX;
-                continue;
-            };
+        while let Some(size) = inbox.wait(patience) {
+            canvas.resize(size);
             // Waiting for the display here is what paces the animation.
             let texture = match canvas.acquire() {
                 Acquired::Texture(texture) => texture,
@@ -199,25 +191,22 @@ impl Worker {
                     patience = RETRY;
                     continue;
                 }
-                Acquired::Lost => return Ok(Ended::SurfaceLost),
+                Acquired::Lost => return Ok(()),
             };
+            let (snapshot, mut input) = inbox.take();
             input.time = Some(started.elapsed().as_secs_f64());
-            let events = std::mem::take(&mut input.events);
-            let frame_input = RawInput {
-                events,
-                ..input.clone()
-            };
             let mut actions = Vec::new();
-            let output = context.run_ui(frame_input, |ui| {
-                actions = view.show(ui, snapshot, Instant::now());
+            let output = context.run_ui(input, |ui| {
+                actions = view.show(ui, &snapshot, Instant::now());
             });
             patience = canvas.draw(texture, &context, output);
             for action in actions {
                 if proxy.send_event(UserEvent::Side(action)).is_err() {
-                    return Ok(Ended::Closed);
+                    return Ok(());
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -385,9 +374,17 @@ impl Canvas {
 
 #[cfg(test)]
 mod tests {
+    use super::super::preview;
     use super::*;
     use egui::{Event, Modifiers, PointerButton, pos2};
     use googletest::prelude::*;
+
+    fn inbox() -> Inbox {
+        Inbox::new(
+            preview::snapshot(preview::State::Normal, Instant::now()),
+            PhysicalSize::new(312, 790),
+        )
+    }
 
     fn press(pressed: bool) -> Event {
         Event::PointerButton {
@@ -401,7 +398,7 @@ mod tests {
     /// Moves in a row collapse into the newest one, and a click between them keeps its place.
     #[gtest]
     fn only_the_newest_move_waits() {
-        let inbox = Inbox::default();
+        let inbox = inbox();
         let moved = |x| Event::PointerMoved(pos2(x, 0.0));
         for event in [
             moved(1.0),
@@ -416,26 +413,27 @@ mod tests {
                 ..RawInput::default()
             });
         }
-        let events = inbox.take(Duration::ZERO).input.map(|input| input.events);
+        let (_, input) = inbox.take();
         expect_that!(
-            events,
-            some(eq(&vec![moved(2.0), press(true), press(false), moved(4.0)]))
+            input.events,
+            eq(&vec![moved(2.0), press(true), press(false), moved(4.0)])
         );
-        expect_that!(inbox.take(Duration::ZERO).input.is_none(), eq(true));
+        let (_, input) = inbox.take();
+        expect_that!(input.events, is_empty());
     }
 
     /// A window that stopped drawing forgets the input that piled up, rather than click on
     /// something else once it draws again.
     #[gtest]
     fn input_that_piled_up_is_forgotten() {
-        let inbox = Inbox::default();
+        let inbox = inbox();
         for index in 0..=MAX_EVENTS {
             inbox.put_input(RawInput {
                 events: vec![press(index % 2 == 0)],
                 ..RawInput::default()
             });
         }
-        let events = inbox.take(Duration::ZERO).input.map(|input| input.events);
-        expect_that!(events, some(elements_are![eq(&Event::PointerGone)]));
+        let (_, input) = inbox.take();
+        expect_that!(input.events, elements_are![eq(&Event::PointerGone)]);
     }
 }

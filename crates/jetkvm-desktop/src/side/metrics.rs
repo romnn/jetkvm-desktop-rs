@@ -8,7 +8,7 @@ use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Ui, pos2, vec2};
 
 use super::counter::Counter;
 use super::graph;
-use super::history::{History, Metric, SPAN, Values};
+use super::history::{History, Metric, Values};
 use super::snapshot::{Snapshot, Stream};
 use super::theme::{Face, Palette, ink_on, mix};
 use super::view::{MARGIN, SMALL, TEXT, write, write_number};
@@ -262,7 +262,7 @@ impl Metrics {
                 .numbers
                 .entry(Number::Average(part.metric))
                 .or_default();
-            counter.follow(history.average(part.metric, now, SPAN), now);
+            counter.follow(history.average(part.metric, now), now);
             counter.step(now);
         }
 
@@ -390,7 +390,7 @@ impl Metrics {
             pos2(rect.left() + MARGIN - 6.0, rect.top() + 18.0),
             vec2(rect.width() - 2.0 * (MARGIN - 6.0), 22.0),
         );
-        let averages = PARTS.map(|part| history.average(part.metric, *now, SPAN));
+        let averages = PARTS.map(|part| history.average(part.metric, *now));
         let Some(whole) = averages.iter().copied().sum::<Option<f64>>() else {
             return;
         };

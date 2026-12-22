@@ -26,7 +26,7 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const HISTORY: Duration = Duration::from_secs(36);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum State {
+pub enum State {
     Normal,
     SlowNetwork,
     Overheating,
@@ -71,7 +71,7 @@ fn history(state: State, start: Instant) -> History {
     history
 }
 
-fn snapshot(state: State, start: Instant) -> Snapshot {
+pub fn snapshot(state: State, start: Instant) -> Snapshot {
     let offers = Power {
         extension: Some(Extension::Atx),
         wake_on_lan: vec![WakeOnLanDevice {
@@ -170,7 +170,6 @@ fn draw(
         let output = context.run_ui(input, |ui| {
             view.show(ui, snapshot, start + HISTORY + elapsed);
         });
-        let jobs = context.tessellate(output.shapes, output.pixels_per_point);
         let mut textures_delta = output.textures_delta;
         for (id, deltas) in &textures_delta.set {
             for delta in deltas {
@@ -181,6 +180,7 @@ fn draw(
         if frame < 119 {
             continue;
         }
+        let jobs = context.tessellate(output.shapes, output.pixels_per_point);
         let screen = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [width, height],
             pixels_per_point: output.pixels_per_point,

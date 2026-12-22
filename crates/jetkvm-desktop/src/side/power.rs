@@ -90,9 +90,8 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
         PowerAction::Wake(device) => Some((offer, device)),
         _ => None,
     });
-    let mut first = true;
-    for (offer, device) in machines {
-        if std::mem::take(&mut first) {
+    for (index, (offer, device)) in machines.enumerate() {
+        if index == 0 {
             ui.add_space(22.0);
             heading(ui, "Wake-on-LAN", "", palette);
         }
@@ -109,7 +108,7 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
             palette.quiet,
         );
         let wake = Rect::from_min_max(pos2(row.right() - 55.0, row.top()), row.max);
-        let id = Id::unique(("wake", &device.mac_address));
+        let id = Id::unique(("wake", index));
         if button(ui, wake, id, 7, controls.enabled, palette).clicked() {
             actions.push(Action::Ask(offer.clone()));
         }
