@@ -133,9 +133,6 @@ struct View {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    /// The decoder's side of the device, whose queues must be held while `wgpu` waits for
-    /// the whole device.
-    video_context: VideoContext,
     config: wgpu::SurfaceConfiguration,
     /// What the surface needs before the next draw, if anything.
     repair: Option<SurfaceRepair>,
@@ -660,9 +657,9 @@ impl App {
         // Acknowledge the frame-ready wake-up before anything can skip this redraw, so a
         // skipped redraw cannot leave `FrameSlot` permanently muted.
         self.output.slot.clear_notified();
-        // Configuring the surface waits for the whole device while the decoder's queues are
-        // held, and replacing a picture in the decoder's images gives them back to the
-        // decoder to write, so both wait until the GPU has finished every draw.
+        // Configuring the surface would block this thread until the GPU has finished every
+        // draw, and replacing a picture in the decoder's images gives them back to the
+        // decoder to write, so both wait for that here.
         // Until then this thread submits nothing and looks again shortly.
         let waits_for_gpu =
             (view.repair.is_some() || view.video.draws_decoder_images()) && !view.draws_finished();
@@ -963,7 +960,7 @@ impl View {
             view_formats: Vec::new(),
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
-        video_context.with_decoder_queues_locked(|| surface.configure(&device, &config));
+        surface.configure(&device, &config);
 
         let video = VideoRenderer::new(&device, format);
         let egui = egui::Context::default();
@@ -991,7 +988,6 @@ impl View {
                 surface,
                 device,
                 queue,
-                video_context: video_context.clone(),
                 config,
                 repair: None,
                 reconfigures: 0,
@@ -1069,7 +1065,7 @@ impl View {
     }
 
     /// Configures the surface again, after creating it again when it was lost, and logs how
-    /// long that held the decoder up; returns whether there is a surface to draw on.
+    /// long that took; returns whether there is a surface to draw on.
     fn repair_surface(&mut self, repair: SurfaceRepair) -> bool {
         let replacement = match repair {
             SurfaceRepair::Resized | SurfaceRepair::Outdated => None,
@@ -1083,44 +1079,18 @@ impl View {
             },
         };
         self.reconfigures += 1;
-        let requested = Instant::now();
-        let locked = self.video_context.with_decoder_queues_locked(|| {
-            let locked = Instant::now();
-            if let Some(surface) = replacement {
-                // Replacing the lost surface releases its swapchain, which also waits for
-                // the whole device.
-                self.surface = surface;
-            }
-            self.surface.configure(&self.device, &self.config);
-            locked
-        });
+        let started = Instant::now();
+        if let Some(surface) = replacement {
+            self.surface = surface;
+        }
+        self.surface.configure(&self.device, &self.config);
         tracing::debug!(
             ?repair,
             count = self.reconfigures,
-            lock_wait_ms = format_args!(
-                "{:.1}",
-                locked.duration_since(requested).as_secs_f64() * 1000.0
-            ),
-            configure_ms = format_args!("{:.1}", locked.elapsed().as_secs_f64() * 1000.0),
+            configure_ms = format_args!("{:.1}", started.elapsed().as_secs_f64() * 1000.0),
             "surface reconfigured"
         );
         true
-    }
-
-    /// Tears the window down, dropping the surface while the decoder's queues are held, as
-    /// `wgpu` waits for the whole device when it releases the swapchain.
-    fn close(self) {
-        let Self {
-            surface,
-            video_context,
-            ..
-        } = self;
-        video_context.with_decoder_queues_locked(|| {
-            // Dropping the surface releases its swapchain, which is the operation the lock
-            // guards.
-            // ast-grep-ignore: no-explicit-drop
-            drop(surface);
-        });
     }
 
     /// Draws the uploaded video, scaled with `scaling`, with what lies over it and presents
@@ -1262,9 +1232,7 @@ impl ApplicationHandler<UserEvent> for App {
     /// which they, their surfaces and their clipboards use to the end.
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.side = Side::Closed;
-        if let Some(view) = self.view.take() {
-            view.close();
-        }
+        self.view = None;
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {

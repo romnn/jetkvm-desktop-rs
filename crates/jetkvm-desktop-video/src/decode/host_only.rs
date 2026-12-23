@@ -23,15 +23,6 @@ impl VideoContext {
     pub(crate) fn acceleration(&self) -> Acceleration {
         self.acceleration
     }
-
-    /// Runs `operation` while the decoder cannot submit GPU work.
-    ///
-    /// `wgpu` waits for the whole device to go idle when it configures or drops a surface,
-    /// which Vulkan allows only while no other thread submits to any of the device's
-    /// queues; run such calls through this.
-    pub fn with_decoder_queues_locked<R>(&self, operation: impl FnOnce() -> R) -> R {
-        operation()
-    }
 }
 
 /// Opens an ordinary `wgpu` device, beside which the decoder decodes as `acceleration`

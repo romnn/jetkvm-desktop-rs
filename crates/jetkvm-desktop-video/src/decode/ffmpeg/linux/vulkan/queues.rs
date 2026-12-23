@@ -11,6 +11,9 @@ use ash::vk;
 
 use crate::frame::Codec;
 
+/// The family `wgpu` renders and presents on, on its queue 0.
+pub(super) const WGPU_FAMILY: u32 = 0;
+
 /// What a queue family can do, as the device reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct FamilyCaps {
@@ -63,9 +66,11 @@ impl QueuePlan {
     ) -> Result<Self, MissingFamily> {
         families
             .first()
-            .filter(|family| family.index == 0 && family.flags.contains(vk::QueueFlags::GRAPHICS))
+            .filter(|family| {
+                family.index == WGPU_FAMILY && family.flags.contains(vk::QueueFlags::GRAPHICS)
+            })
             .ok_or(MissingFamily::Graphics)?;
-        let candidates = families.iter().filter(|family| family.index != 0);
+        let candidates = families.iter().filter(|family| family.index != WGPU_FAMILY);
         let first_with = |flag: vk::QueueFlags| {
             candidates
                 .clone()

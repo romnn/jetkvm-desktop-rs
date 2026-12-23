@@ -11,15 +11,17 @@
 //! - `wgpu` renders and presents on queue 0 of family 0.
 //! - The decoder thread decodes and prepares new frames through FFmpeg, and copies pictures
 //!   out, on one queue in each other family it needs, and submits under the decoder-queue
-//!   lock.
-//! - Work that waits for the whole device to go idle, such as configuring or dropping a
-//!   surface, holds that lock: [`VideoContext::with_decoder_queues_locked`].
+//!   lock, as every decoder of a [`VideoContext`] uses the same queues.
+//!
+//! Neither waits for the other's queues: where `wgpu` would wait for the whole device to go
+//! idle, it waits for its own queue alone, as [`own_queue`] has it.
 //!
 //! See [ADR 8](../../../../../../adr/0008-vulkan-video-on-linux.md).
 
 mod copy;
 mod device;
 mod hwcontext;
+mod own_queue;
 mod planes;
 mod queues;
 
@@ -65,19 +67,6 @@ impl VideoContext {
     pub(crate) fn acceleration(&self) -> Acceleration {
         self.acceleration
     }
-
-    /// Runs `operation` while the decoder cannot submit GPU work.
-    ///
-    /// `wgpu` waits for the whole device to go idle when it configures or drops a surface,
-    /// which Vulkan allows only while no other thread submits to any of the device's
-    /// queues; run such calls through this.
-    pub fn with_decoder_queues_locked<R>(&self, operation: impl FnOnce() -> R) -> R {
-        let _queues = self
-            .shared
-            .as_ref()
-            .map(|shared| shared.decoder_queues.lock());
-        operation()
-    }
 }
 
 impl std::fmt::Debug for VideoContext {
@@ -111,8 +100,8 @@ struct SharedVulkan {
     device_extensions: Vec<&'static CStr>,
     features: DeviceFeatures,
     queues: QueuePlan,
-    /// Held by the decoder thread around each submission to its queues, and by the render
-    /// thread around work that waits for the whole device.
+    /// Held around each submission to the decoder's queues, which every decoder of the
+    /// context uses.
     decoder_queues: Mutex<()>,
 }
 

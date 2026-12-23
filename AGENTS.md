@@ -60,6 +60,10 @@ on every pull request.
 
 Both take over the device from any other client while they run.
 
+Without a device, `cargo run --example device -p jetkvm-desktop-client -- <clip.h265>` stands in for
+one that sends a video file in a loop, for the app to connect to at `127.0.0.1:8080`.
+It ignores input and refuses every call, and its own documentation has the command that makes a clip.
+
 With `RUST_LOG=info,jetkvm_desktop=debug`, the app logs once a second the frames drawn per second,
 the time from a frame's first packet to the decoder handing it out, and the time to its submission
 for display.
@@ -77,8 +81,7 @@ after any GPU copy of it had finished, and when the renderer took it and `presen
 A session times its access units only while `jetkvm_latency` is on.
 The firmware stamps a gap of over a second between the pictures it sends as one frame of RTP time,
 so drift jumps by each such gap, as after a keyframe request, without the pictures arriving late.
-Every surface reconfigure logs its reason and how long it waited for the decoder's queues, and every
-keyframe request is logged.
+Every surface reconfigure logs its reason and how long it took, and every keyframe request is logged.
 
 To see the side window without a device, run
 `cargo nextest run -p jetkvm-desktop --run-ignored only side::preview`, which draws each of its tabs
