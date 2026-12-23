@@ -5,7 +5,6 @@ use std::io::{IsTerminal as _, Write as _};
 use std::time::Duration;
 
 use color_eyre::eyre::{self, WrapErr as _};
-use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::guest::{
     Terminal, TerminalOutput, TerminalReader, TerminalWriter, pause_video,
 };
@@ -14,6 +13,7 @@ use tokio::sync::mpsc;
 
 use super::command;
 use super::console::{self, Ending, RawConsole};
+use crate::config::Target;
 use crate::guest::Services;
 
 /// How long the device may take to say that the target offers a terminal.
@@ -26,18 +26,18 @@ const RESIZE_INTERVAL: Duration = Duration::from_millis(250);
 /// further.
 const INPUT_QUEUE: usize = 16;
 
-/// Runs the shell of the target at `address` in the local terminal until it ends.
+/// Runs the shell of the machine behind the device `target` in the local terminal until it ends.
 ///
 /// # Errors
 ///
 /// Fails without a terminal on stdin and stdout, when the device cannot be reached, or when the
 /// target offers no shell.
-pub fn run(address: &DeviceAddress, runtime: &tokio::runtime::Runtime) -> eyre::Result<()> {
+pub fn run(target: &Target, runtime: &tokio::runtime::Runtime) -> eyre::Result<()> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         eyre::bail!("the target's shell needs a terminal on stdin and stdout");
     }
-    let session = command::open(address, true, runtime)
-        .wrap_err_with(|| format!("connecting to {address} failed"))?;
+    let session = command::open(target, true, runtime)
+        .wrap_err_with(|| format!("connecting to {} failed", target.address))?;
     let result = runtime.block_on(attach(&session));
     session.close();
     runtime.block_on(session.closed());

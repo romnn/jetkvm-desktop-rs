@@ -5,6 +5,7 @@
 
 mod app;
 mod audio;
+mod config;
 mod connection;
 mod guest;
 mod hud;
@@ -16,35 +17,44 @@ mod pipeline;
 mod prompts;
 mod side;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use clap::Parser as _;
-use color_eyre::eyre::{self, WrapErr as _};
+use color_eyre::eyre;
 use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::session::{Cipher, Session, SessionEvent};
 use jetkvm_desktop_client::system_state::{Broker, Feed, Login};
 use jetkvm_desktop_video::{Acceleration, Scaling};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use winit::event_loop::{DeviceEvents, EventLoop};
 
 use crate::app::App;
 use crate::audio::{AudioControl, AudioStatus};
+use crate::config::{Config, Place, Settings, Target};
 use crate::connection::Status;
 use crate::guest::TransferUpdate;
 use crate::machine::MenuPick;
 use crate::machine::command::MachineOptions;
 use crate::pipeline::DecoderOutput;
 
+/// How long quitting waits for work that has not ended.
+const QUIT_PATIENCE: Duration = Duration::from_millis(200);
+
 /// Connects to a JetKVM and shows its screen.
 #[derive(Debug, clap::Parser)]
-#[command(version, args_conflicts_with_subcommands = true)]
+#[command(version)]
 struct Options {
     #[command(subcommand)]
     command: Option<Command>,
-    /// The device's address, such as `192.168.1.50`, `jetkvm.local:8080` or the URL of its web
-    /// page, `http://jetkvm.local/`.
+    /// Reads the settings from this file, instead of `jetkvm-desktop.toml` in the working
+    /// directory or the user's own `jetkvm-desktop/config.toml`.
+    #[arg(short, long, global = true, value_name = "FILE")]
+    config: Option<PathBuf>,
+    /// The name of a connection in the settings file, or the device's address, such as
+    /// `192.168.1.50`, `jetkvm.local:8080` or the URL of its web page, `http://jetkvm.local/`.
     #[arg(env = "JETKVM_ADDRESS")]
     address: Option<String>,
     /// Shows a heads-up display of the stream's frame rates, latency and network
@@ -53,8 +63,9 @@ struct Options {
     #[arg(long)]
     hud: bool,
     /// Reads the device's temperature, load and memory from this MQTT broker, as
-    /// `host[:port]`, instead of the one in the device's settings; only a broker named here
-    /// gets the login in `JETKVM_MQTT_USERNAME` and `JETKVM_MQTT_PASSWORD`, in cleartext.
+    /// `host[:port]`, instead of the one in the device's settings; only a broker named here or
+    /// in your own settings file gets the login in `JETKVM_MQTT_USERNAME` and
+    /// `JETKVM_MQTT_PASSWORD`, in cleartext.
     #[arg(long, env = "JETKVM_MQTT_BROKER")]
     mqtt_broker: Option<String>,
     /// Decodes video only in software, without opening the GPU's video decoder: the way
@@ -62,16 +73,15 @@ struct Options {
     #[arg(long)]
     software_decoding: bool,
     /// How the video is scaled to the window, from the cheapest to the sharpest: `bilinear`,
-    /// `area`, `bicubic` or `lanczos`; the settings change it while the window is
-    /// open.
-    #[arg(long, default_value_t)]
-    scaling: Scaling,
-    /// The SRTP cipher to prefer for the media: `aes128-cm`, the cheapest for the device,
-    /// `aes128-gcm` or `aes256-gcm`.
+    /// `area`, `bicubic` or `lanczos`; `bilinear` unless the settings say otherwise.
+    #[arg(long)]
+    scaling: Option<Scaling>,
+    /// The SRTP cipher to prefer for the media: `aes128-cm`, the default and the cheapest for
+    /// the device, `aes128-gcm` or `aes256-gcm`.
     /// The DTLS server chooses among all three, which with the device's firmware is this
     /// client, so the preference holds there.
-    #[arg(long, default_value_t)]
-    cipher: Cipher,
+    #[arg(long)]
+    cipher: Option<Cipher>,
     /// Leaves the target's audio out: the client asks the device for none, and looks at
     /// no sound device.
     #[arg(long)]
@@ -141,6 +151,7 @@ fn main() -> eyre::Result<()> {
     tracing_subscriber::fmt().with_env_filter(filter).init();
     let Options {
         command,
+        config,
         address,
         hud,
         mqtt_broker,
@@ -149,40 +160,66 @@ fn main() -> eyre::Result<()> {
         cipher,
         no_audio,
     } = Options::parse();
-    let acceleration = if software_decoding {
-        Acceleration::Off
-    } else {
-        Acceleration::Hardware
-    };
+    let config = Config::read(config)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .thread_name("network")
         .enable_all()
         .build()?;
     let result = match (command, address) {
-        (Some(Command::Machine(options)), _) => machine::command::run(&options, &runtime),
-        // Parsed only here, so a `JETKVM_ADDRESS` set for the window cannot fail a subcommand.
-        (None, Some(address)) => show(
-            address
-                .parse::<DeviceAddress>()
-                .wrap_err_with(|| format!("{address:?} is no device address"))?,
-            Preferences {
-                hud,
-                state_source: state_source(mqtt_broker)?,
-                playback: Playback {
-                    acceleration,
-                    audio: !no_audio,
-                },
+        (Some(Command::Machine(options)), _) => machine::command::run(&options, &config, &runtime),
+        // Looked up only here, so a `JETKVM_ADDRESS` set for the window cannot fail a subcommand.
+        (None, Some(address)) => {
+            let Target {
+                address,
+                settings,
+                place,
+            } = config.find(&address)?;
+            let login_allowed = mqtt_broker.is_some() || !config.found_locally;
+            let chosen = Settings {
                 scaling,
+                software_decoding: software_decoding.then_some(true),
                 cipher,
-            },
-            &runtime,
-        ),
+                mqtt_broker,
+                ..Settings::default()
+            };
+            let Settings {
+                scaling,
+                audio,
+                software_decoding,
+                cipher,
+                mqtt_broker,
+                always_on_top,
+                side_window,
+            } = chosen.or(settings);
+            show(
+                address,
+                Preferences {
+                    hud,
+                    state_source: state_source(mqtt_broker, login_allowed)?,
+                    playback: Playback {
+                        acceleration: if software_decoding.unwrap_or(false) {
+                            Acceleration::Off
+                        } else {
+                            Acceleration::Hardware
+                        },
+                        audio: !no_audio,
+                    },
+                    muted: !audio.unwrap_or(true),
+                    scaling: scaling.unwrap_or_default(),
+                    cipher: cipher.unwrap_or_default(),
+                    always_on_top: always_on_top.unwrap_or(false),
+                    side_window: side_window.unwrap_or(true),
+                },
+                place,
+                &runtime,
+            )
+        }
         (None, None) => Err(eyre::eyre!(
-            "pass the device's address, or set JETKVM_ADDRESS"
+            "pass the device's address or the name of a connection, or set JETKVM_ADDRESS"
         )),
     };
-    runtime.shutdown_timeout(Duration::from_millis(200));
+    runtime.shutdown_timeout(QUIT_PATIENCE);
     result
 }
 
@@ -197,8 +234,9 @@ pub struct StateSource {
 /// Reads the device's state from `broker`, or the one in the device's settings.
 ///
 /// The login comes only from the environment, never the command line, where other users
-/// can read it, and goes only to a broker the user named.
-fn state_source(broker: Option<String>) -> eyre::Result<StateSource> {
+/// can read it, and goes only to a broker the user named, not to one from a file that may be
+/// someone else's, for which `login_allowed` is false.
+fn state_source(broker: Option<String>, login_allowed: bool) -> eyre::Result<StateSource> {
     // An empty username is no username: the broker would get a password without one.
     let username = environment("JETKVM_MQTT_USERNAME")?.filter(|name| !name.is_empty());
     let login = match (username, environment("JETKVM_MQTT_PASSWORD")?) {
@@ -206,21 +244,21 @@ fn state_source(broker: Option<String>) -> eyre::Result<StateSource> {
         (None, Some(_)) => eyre::bail!("JETKVM_MQTT_PASSWORD needs JETKVM_MQTT_USERNAME"),
         (None, None) => None,
     };
-    if let Some(address) = broker {
-        return Ok(StateSource {
-            broker: Broker::named(&address, login).map_err(|reason| eyre::eyre!(reason))?,
-            login_ignored: false,
-        });
-    }
-    let login_ignored = login.is_some();
+    let login_allowed = login_allowed && broker.is_some();
+    let login_ignored = login.is_some() && !login_allowed;
     if login_ignored {
         tracing::warn!(
-            "the MQTT login goes only to a broker named with JETKVM_MQTT_BROKER; connecting \
-             to the device's broker without it"
+            "the MQTT login goes only to a broker named with JETKVM_MQTT_BROKER or in your own \
+             settings file; connecting without it"
         );
     }
+    let login = login.filter(|_| login_allowed);
+    let broker = match broker {
+        Some(address) => Broker::named(&address, login).map_err(|reason| eyre::eyre!(reason))?,
+        None => Broker::Device,
+    };
     Ok(StateSource {
-        broker: Broker::Device,
+        broker,
         login_ignored,
     })
 }
@@ -239,11 +277,11 @@ fn environment(name: &str) -> eyre::Result<Option<String>> {
 pub struct Playback {
     /// How far video may be decoded in hardware.
     pub acceleration: Acceleration,
-    /// Whether the target's audio plays.
+    /// Whether to ask the device for the target's audio.
     pub audio: bool,
 }
 
-/// What the command line chose for the windows.
+/// What the user chose for the windows, on the command line or in the settings file.
 pub struct Preferences {
     /// Whether the HUD shows over the video.
     pub hud: bool,
@@ -251,17 +289,24 @@ pub struct Preferences {
     pub state_source: StateSource,
     /// How media plays.
     pub playback: Playback,
+    /// Whether the audio starts muted.
+    pub muted: bool,
     /// How the video is scaled, until the user picks another way.
     pub scaling: Scaling,
     /// The SRTP cipher to ask the device for first.
     pub cipher: Cipher,
+    /// Whether the side window stays above other windows, until the user changes it.
+    pub always_on_top: bool,
+    /// Whether the side window opens with the viewer.
+    pub side_window: bool,
 }
 
 /// Shows the device's screen in the viewer, with the side window beside it, until the viewer is
-/// closed.
+/// closed, and saves the settings the user changes in `place`.
 fn show(
     address: DeviceAddress,
     preferences: Preferences,
+    place: Place,
     runtime: &tokio::runtime::Runtime,
 ) -> eyre::Result<()> {
     let mut event_loop = EventLoop::<UserEvent>::with_user_event();
@@ -271,11 +316,14 @@ fn show(
     // delivers on Windows and X11 while the window has focus, would wake the loop a second
     // time for every mouse movement.
     event_loop.listen_device_events(DeviceEvents::Never);
+    let (changes, to_save) = mpsc::unbounded_channel();
+    let saving = runtime.spawn(place.save_all(to_save));
     let mut app = App::new(
         runtime.handle().clone(),
         event_loop.create_proxy(),
         address,
         preferences,
+        changes,
     );
     event_loop.run_app(&mut app)?;
     // Closing releases every key and button the target holds, which stopping the runtime
@@ -284,5 +332,32 @@ fn show(
         session.close();
         runtime.block_on(session.closed());
     }
+    // Without the app nothing changes any more, so the saving ends with the last change.
+    drop(app);
+    let saved = runtime.block_on(async { tokio::time::timeout(QUIT_PATIENCE, saving).await });
+    if saved.is_err() {
+        tracing::warn!("the last change of the settings was not saved in time");
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+
+    /// The settings file can be named before a subcommand as well as after it.
+    #[gtest]
+    fn the_settings_file_goes_with_every_command() -> eyre::Result<()> {
+        for arguments in [
+            ["-c", "file.toml", "office"].as_slice(),
+            &["office", "--config", "file.toml"],
+            &["-c", "file.toml", "machine", "terminal", "office"],
+            &["machine", "terminal", "office", "-c", "file.toml"],
+        ] {
+            let options = Options::try_parse_from([&["jetkvm-desktop"], arguments].concat())?;
+            expect_that!(options.config, some(eq("file.toml")), "{arguments:?}");
+        }
+        Ok(())
+    }
 }

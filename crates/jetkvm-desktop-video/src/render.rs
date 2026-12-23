@@ -77,8 +77,11 @@ impl Viewport {
     strum::EnumString,
     strum::IntoStaticStr,
     strum::VariantArray,
+    serde::Deserialize,
+    serde::Serialize,
 )]
 #[strum(serialize_all = "lowercase")]
+#[serde(rename_all = "lowercase")]
 pub enum Scaling {
     /// One bilinear sample per pixel: the cheapest, which aliases when it shrinks the
     /// picture much.

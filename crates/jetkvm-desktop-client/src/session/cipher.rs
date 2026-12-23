@@ -20,17 +20,18 @@ use str0m::crypto::dtls::SrtpProfile;
     strum::Display,
     strum::EnumString,
     strum::VariantArray,
+    serde::Deserialize,
+    serde::Serialize,
 )]
+#[strum(serialize_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 pub enum Cipher {
     /// `SRTP_AES128_CM_HMAC_SHA1_80`: AES-128 in counter mode with an 80-bit HMAC-SHA1 tag.
     #[default]
-    #[strum(serialize = "aes128-cm")]
     Aes128Cm,
     /// `AEAD_AES_128_GCM`: AES-128 in Galois/counter mode.
-    #[strum(serialize = "aes128-gcm")]
     Aes128Gcm,
     /// `AEAD_AES_256_GCM`: AES-256 in Galois/counter mode.
-    #[strum(serialize = "aes256-gcm")]
     Aes256Gcm,
 }
 

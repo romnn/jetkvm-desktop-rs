@@ -19,7 +19,7 @@ use jetkvm_desktop_client::system_state::{self, Broker, Feed, SystemState};
 use jetkvm_desktop_video::{
     Acceleration, GraphicsDevice, Scaling, VideoContext, VideoRenderer, Viewport,
 };
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
 use winit::event::{
@@ -30,6 +30,7 @@ use winit::keyboard::PhysicalKey;
 use winit::window::{Window, WindowId};
 
 use crate::audio::{AudioControl, AudioStatus, Control};
+use crate::config::Settings;
 use crate::connection::{Answer, Status};
 use crate::guest::{self, ClipboardSync, Services, Transfer};
 use crate::hud::Hud;
@@ -86,6 +87,8 @@ pub struct App {
     /// What the side window's graphs show, across its closing and opening again.
     history: History,
     side: Side,
+    /// Whether the side window opens with the viewer.
+    side_at_start: bool,
     /// Whether the side window stays above other windows.
     side_on_top: bool,
     /// Whether the viewer offers to open the side window again.
@@ -93,6 +96,8 @@ pub struct App {
     pointer: Pointer,
     scroll: ScrollAccumulator,
     clipboard: ClipboardSync,
+    /// Takes the settings the user changed, to save them.
+    changes: mpsc::UnboundedSender<Settings>,
     transfers: Vec<Transfer>,
     next_transfer: u64,
     transfer_turns: Arc<tokio::sync::Semaphore>,
@@ -106,6 +111,8 @@ pub struct App {
     /// How media plays; whether video may be decoded in hardware decides the graphics
     /// device too.
     playback: Playback,
+    /// Whether the user muted the audio, across sessions.
+    muted: bool,
     /// How the video is scaled to the window.
     scaling: Scaling,
     /// The SRTP cipher every session asks the device for first.
@@ -199,17 +206,22 @@ impl App {
         proxy: EventLoopProxy<UserEvent>,
         address: DeviceAddress,
         preferences: Preferences,
+        changes: mpsc::UnboundedSender<Settings>,
     ) -> Self {
         let Preferences {
             hud,
             state_source,
             playback,
+            muted,
             scaling,
             cipher,
+            always_on_top,
+            side_window,
         } = preferences;
         Self {
             machine: Machine::new(address.clone(), &proxy),
             clipboard: ClipboardSync::new(&runtime),
+            changes,
             runtime,
             proxy,
             address,
@@ -230,7 +242,8 @@ impl App {
             latency: None,
             history: History::default(),
             side: Side::Closed,
-            side_on_top: false,
+            side_at_start: side_window,
+            side_on_top: always_on_top,
             side_offered: false,
             pointer: Pointer::default(),
             scroll: ScrollAccumulator::default(),
@@ -241,6 +254,7 @@ impl App {
             hud: hud.then(|| Hud::new(state_source.login_ignored)),
             broker: Some(state_source.broker),
             playback,
+            muted,
             scaling,
             cipher,
             audio: None,
@@ -752,25 +766,47 @@ impl App {
         self.update_side();
     }
 
+    /// Has `change` written to the settings file.
+    fn save(&self, change: Settings) {
+        if self.changes.send(change).is_err() {
+            tracing::warn!("the settings are no longer saved");
+        }
+    }
+
     /// Carries out what the user did in the side window.
     fn act_on_side(&mut self, event_loop: &ActiveEventLoop, action: Action) {
         match action {
-            Action::Scale(scaling) => self.scaling = scaling,
+            Action::Scale(scaling) => {
+                self.scaling = scaling;
+                self.save(Settings {
+                    scaling: Some(scaling),
+                    ..Settings::default()
+                });
+            }
             Action::SetVideoRate(rate) => {
                 if let Some(session) = &self.session {
                     guest::set_video_rate(rate, session, &self.runtime);
                 }
             }
             Action::SetMuted(muted) => {
+                self.muted = muted;
                 if let Some(audio) = &self.audio {
                     audio.send(Control::SetMuted(muted));
                 }
+                self.save(Settings {
+                    audio: Some(!muted),
+                    ..Settings::default()
+                });
             }
             Action::KeepOnTop(on_top) => {
                 self.side_on_top = on_top;
                 if let Side::Open(side) = &self.side {
                     side.keep_on_top(on_top);
                 }
+                self.save(Settings {
+                    always_on_top: Some(on_top),
+                    ..Settings::default()
+                });
             }
             Action::Ask(offer) => self.ask(event_loop, offer),
             Action::Answer { question, send } => {
@@ -1250,7 +1286,9 @@ impl ApplicationHandler<UserEvent> for App {
                     broker,
                     self.playback.audio,
                 ));
-                self.show_side(event_loop, false);
+                if self.side_at_start {
+                    self.show_side(event_loop, false);
+                }
             }
             Err(err) => {
                 tracing::error!(%err, "failed to create the window");
@@ -1298,6 +1336,9 @@ impl ApplicationHandler<UserEvent> for App {
                 self.output = output;
                 self.device = Some(device);
                 self.audio = audio;
+                if let Some(audio) = &self.audio {
+                    audio.send(Control::SetMuted(self.muted));
+                }
             }
             UserEvent::SessionEvent(event) => match event {
                 SessionEvent::InputReady => self.input_ready = true,

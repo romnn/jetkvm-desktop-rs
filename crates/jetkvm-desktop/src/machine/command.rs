@@ -8,11 +8,12 @@ use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::auth::{self, Login, LoginError};
 use jetkvm_desktop_client::power::{Action, Offer, Power};
 use jetkvm_desktop_client::session::{
-    Cipher, ConnectError, Session, SessionEvent, SessionOptions, VideoCodecs,
+    ConnectError, Session, SessionEvent, SessionOptions, VideoCodecs,
 };
 use tokio::sync::mpsc;
 
 use super::{question, terminal};
+use crate::config::{Config, Target};
 
 /// Powers the machine behind a device, or opens its shell.
 ///
@@ -48,17 +49,18 @@ enum MachineCommand {
     },
     /// Opens the target's shell in this terminal, which needs OS Services on the target.
     Terminal {
-        /// The device's address, such as `192.168.1.50`, `jetkvm.local:8080` or the URL of its
-        /// web page, `http://jetkvm.local/`.
-        address: DeviceAddress,
+        /// The name of a connection in the settings file, or the device's address, such as
+        /// `192.168.1.50`, `jetkvm.local:8080` or the URL of its web page,
+        /// `http://jetkvm.local/`.
+        address: String,
     },
 }
 
 #[derive(Debug, clap::Args)]
 struct ActionOptions {
-    /// The device's address, such as `192.168.1.50`, `jetkvm.local:8080` or the URL of its web
-    /// page, `http://jetkvm.local/`.
-    address: DeviceAddress,
+    /// The name of a connection in the settings file, or the device's address, such as
+    /// `192.168.1.50`, `jetkvm.local:8080` or the URL of its web page, `http://jetkvm.local/`.
+    address: String,
     /// Sends without asking, which is required without a terminal.
     #[arg(long)]
     yes: bool,
@@ -100,12 +102,16 @@ impl MachineAction {
     }
 }
 
-/// Runs the subcommand on `runtime`.
+/// Runs the subcommand on `runtime`, on a device `config` names or one at an address.
 ///
 /// # Errors
 ///
 /// Fails when the power action was not sent for certain, or the shell could not be opened.
-pub fn run(options: &MachineOptions, runtime: &tokio::runtime::Runtime) -> eyre::Result<()> {
+pub fn run(
+    options: &MachineOptions,
+    config: &Config,
+    runtime: &tokio::runtime::Runtime,
+) -> eyre::Result<()> {
     let MachineOptions { command } = options;
     let (action, options, device) = match command {
         MachineCommand::PowerButton(options) => (MachineAction::PowerButton, options, None),
@@ -116,9 +122,12 @@ pub fn run(options: &MachineOptions, runtime: &tokio::runtime::Runtime) -> eyre:
         MachineCommand::Wake { options, device } => {
             (MachineAction::Wake, options, device.as_deref())
         }
-        MachineCommand::Terminal { address } => return terminal::run(address, runtime),
+        MachineCommand::Terminal { address } => {
+            return terminal::run(&config.find(address)?, runtime);
+        }
     };
-    act(action, options, device, runtime)
+    let ActionOptions { address, yes } = options;
+    act(action, &config.find(address)?, *yes, device, runtime)
 }
 
 /// Connects, asks, and sends the action once, on `runtime`.
@@ -130,23 +139,23 @@ pub fn run(options: &MachineOptions, runtime: &tokio::runtime::Runtime) -> eyre:
 /// confirm, or the outcome is unknown.
 fn act(
     action: MachineAction,
-    options: &ActionOptions,
+    target: &Target,
+    yes: bool,
     device: Option<&str>,
     runtime: &tokio::runtime::Runtime,
 ) -> eyre::Result<()> {
-    let ActionOptions { address, yes } = options;
     // The question goes to the terminal on stderr and the answer comes from stdin.
     let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     if !yes && !interactive {
         eyre::bail!("there is no terminal to confirm on, pass --yes to send without asking");
     }
     // Unattended, the machine to wake is named, never taken from the device's settings.
-    if *yes && action == MachineAction::Wake && device.is_none() {
+    if yes && action == MachineAction::Wake && device.is_none() {
         eyre::bail!("wake with --yes needs --device to name the machine");
     }
-    let session = open(address, interactive, runtime)
-        .wrap_err_with(|| format!("connecting to {address} failed"))?;
-    let result = confirm_and_send(action, options, device, &session, runtime);
+    let session = open(target, interactive, runtime)
+        .wrap_err_with(|| format!("connecting to {} failed", target.address))?;
+    let result = confirm_and_send(action, &target.address, yes, device, &session, runtime);
     session.close();
     runtime.block_on(session.closed());
     result
@@ -155,14 +164,14 @@ fn act(
 /// Opens a session without video, logging in on the terminal to a device with a password,
 /// and waits until it takes calls.
 pub(super) fn open(
-    address: &DeviceAddress,
+    target: &Target,
     interactive: bool,
     runtime: &tokio::runtime::Runtime,
 ) -> eyre::Result<Session> {
-    let (session, mut events) = match runtime.block_on(connect(address, None)) {
+    let (session, mut events) = match runtime.block_on(connect(target, None)) {
         Err(ConnectError::PasswordRequired) => {
-            let login = log_in(address, interactive, runtime)?;
-            runtime.block_on(connect(address, login))?
+            let login = log_in(&target.address, interactive, runtime)?;
+            runtime.block_on(connect(target, login))?
         }
         connected => connected?,
     };
@@ -182,14 +191,14 @@ pub(super) fn open(
 }
 
 async fn connect(
-    address: &DeviceAddress,
+    target: &Target,
     login: Option<Login>,
 ) -> Result<(Session, mpsc::UnboundedReceiver<SessionEvent>), ConnectError> {
     // A closed receiver makes the session discard the video.
     let (video, _) = std::sync::mpsc::sync_channel(1);
     let options = SessionOptions {
-        cipher: Cipher::default(),
-        address: address.clone(),
+        cipher: target.settings.cipher.unwrap_or_default(),
+        address: target.address.clone(),
         codecs: VideoCodecs {
             h265: true,
             h264: true,
@@ -223,12 +232,12 @@ fn log_in(
 
 fn confirm_and_send(
     action: MachineAction,
-    options: &ActionOptions,
+    address: &DeviceAddress,
+    yes: bool,
     device: Option<&str>,
     session: &Session,
     runtime: &tokio::runtime::Runtime,
 ) -> eyre::Result<()> {
-    let ActionOptions { address, yes } = options;
     let power = runtime
         .block_on(Power::fetch(session))
         .wrap_err("reading the device's power controls failed")?;

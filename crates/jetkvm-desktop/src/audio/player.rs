@@ -111,7 +111,8 @@ pub fn run(
         usb: Usb::open(),
         settings: None,
         allowed: None,
-        muted: false,
+        // The window says so with every session, and nothing may be heard before.
+        muted: true,
         codec: None,
         state: State::Closed {
             retry_at: Instant::now(),
