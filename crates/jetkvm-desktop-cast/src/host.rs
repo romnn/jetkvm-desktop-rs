@@ -1,23 +1,28 @@
-//! What the thread knows of the TVs: the identity and the paired ones, and while it is switched
-//! on the pairing, the launch and the stream underway.
+//! What the thread knows of the TVs while it is switched on: the identity and the paired ones,
+//! and the pairing, the launch and the stream underway.
 //!
-//! All of it lies behind one lock, and every change to it goes through [`Host::change`], which
-//! reports the status whenever a change gave it another value.
+//! A new one begins each time the TVs are to be served, so nothing of them is left when that
+//! ends.
+//! Every change that shows goes through [`Host::change`], which reports the status whenever a
+//! change gave it another value.
 
+use std::cell::RefCell;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
-use crate::identity::{Certificate, Identity, IdentityError};
+use crate::identity::{Certificate, Identity};
 use crate::pairing::{Pairing, PairingError};
 use crate::stream::Stream;
 use crate::{Codec, Event, PinRequest, Status};
 
 /// How long a TV may take to set up what it launched.
 const SETUP: Duration = Duration::from_secs(30);
+
+/// The number of the next request for a PIN, which no other one gets.
+static REQUESTS: AtomicU64 = AtomicU64::new(1);
 
 /// A pairing underway.
 struct Asking {
@@ -70,18 +75,15 @@ impl Pending {
 }
 
 struct State {
-    /// The identity as the thread knows it, which goes before what its file says.
     identity: Identity,
     /// The codec of the newest picture.
     codec: Option<Codec>,
-    /// How many TVs have asked for a PIN.
-    requests: u64,
     pairing: Option<Asking>,
     launch: Option<Pending>,
     /// The address of the TV that plays.
     playing: Option<IpAddr>,
-    /// The status as it was reported last.
-    reported: Status,
+    /// The status as it was reported last, once it was.
+    reported: Option<Status>,
 }
 
 impl State {
@@ -96,74 +98,62 @@ impl State {
     }
 }
 
-/// The state the servers and the stream share.
-pub(crate) struct Host {
-    pub(crate) name: String,
-    state: Mutex<State>,
-    events: Arc<dyn Fn(Event) + Send + Sync>,
+/// The state the servers and the stream share, which all run in one task.
+pub(crate) struct Host<'a> {
+    pub(crate) name: &'a str,
+    state: RefCell<State>,
+    events: &'a dyn Fn(Event),
 }
 
-impl Host {
+impl<'a> Host<'a> {
     pub(crate) fn new(
-        name: String,
+        name: &'a str,
         identity: Identity,
-        events: Arc<dyn Fn(Event) + Send + Sync>,
+        codec: Option<Codec>,
+        events: &'a dyn Fn(Event),
     ) -> Self {
         let state = State {
             identity,
-            codec: None,
-            requests: 0,
+            codec,
             pairing: None,
             launch: None,
             playing: None,
-            reported: Status::default(),
+            reported: None,
         };
         Self {
             name,
-            state: Mutex::new(state),
+            state: RefCell::new(state),
             events,
         }
     }
 
     /// Changes the state, and reports the status if that is another one now.
     fn change<R>(&self, change: impl FnOnce(&mut State) -> R) -> R {
-        let mut state = self.state.lock();
+        let mut state = self.state.borrow_mut();
         let result = change(&mut state);
         let status = state.status();
-        if status != state.reported {
-            state.reported = status.clone();
+        if state.reported.as_ref() != Some(&status) {
+            state.reported = Some(status.clone());
             (self.events)(Event::On(status));
         }
         result
     }
 
-    /// Begins a time of being switched on, with no TV doing anything yet, and reports it.
-    pub(crate) fn switch_on(&self) {
-        let mut state = self.state.lock();
-        (state.pairing, state.launch) = (None, None);
-        state.reported = state.status();
-        (self.events)(Event::On(state.reported.clone()));
-    }
-
-    /// Writes the identity and the paired TVs to their file.
-    pub(crate) fn save(&self) -> Result<(), IdentityError> {
-        self.state.lock().identity.save()
+    /// Reports that the TVs are served, with none of them doing anything yet.
+    pub(crate) fn report(&self) {
+        self.change(|_| ());
     }
 
     pub(crate) fn id(&self) -> String {
-        self.state.lock().identity.id()
+        self.state.borrow().identity.id()
     }
 
     pub(crate) fn certificate(&self) -> Certificate {
-        self.state.lock().identity.certificate().clone()
-    }
-
-    pub(crate) fn key_der(&self) -> Vec<u8> {
-        self.state.lock().identity.key_der().to_vec()
+        self.state.borrow().identity.certificate().clone()
     }
 
     pub(crate) fn is_paired(&self, certificate: &[u8]) -> bool {
-        self.state.lock().identity.is_paired(certificate)
+        self.state.borrow().identity.is_paired(certificate)
     }
 
     pub(crate) fn want_keyframe(&self) {
@@ -179,10 +169,9 @@ impl Host {
             if state.pairing.as_ref().is_some_and(waits) {
                 return None;
             }
-            state.requests += 1;
             let request = PinRequest {
                 tv,
-                number: state.requests,
+                number: REQUESTS.fetch_add(1, Ordering::Relaxed),
             };
             state.pairing = Some(Asking {
                 request,
@@ -224,7 +213,7 @@ impl Host {
         tv: IpAddr,
         step: impl FnOnce(&mut Pairing, &Identity) -> Result<Vec<u8>, PairingError>,
     ) -> Result<Vec<u8>, PairingError> {
-        let mut state = self.state.lock();
+        let mut state = self.state.borrow_mut();
         let State {
             identity, pairing, ..
         } = &mut *state;
@@ -249,19 +238,8 @@ impl Host {
         })
     }
 
-    /// Forgets every paired TV, and ends what one may be pairing or launching.
-    ///
-    /// The TVs are forgotten for as long as the thread runs even when that cannot be saved.
-    pub(crate) fn forget_tvs(&self) -> Result<(), IdentityError> {
-        self.change(|state| {
-            state.pairing = None;
-            state.launch = None;
-            state.identity.forget_all()
-        })
-    }
-
     pub(crate) fn launch(&self, launch: Launch) {
-        self.state.lock().launch = Some(Pending {
+        self.state.borrow_mut().launch = Some(Pending {
             launch,
             format: None,
             since: Instant::now(),
@@ -274,7 +252,7 @@ impl Host {
         tv: IpAddr,
         with: impl FnOnce(&mut Pending, Option<Codec>) -> R,
     ) -> Option<R> {
-        let mut state = self.state.lock();
+        let mut state = self.state.borrow_mut();
         let codec = state.codec;
         let pending = state.launch.as_mut();
         let pending = pending.filter(|pending| pending.is_of(tv))?;
@@ -283,8 +261,9 @@ impl Host {
 
     /// Takes the stream the TV at `tv` launched and set up, as its key is good for one stream.
     pub(crate) fn take_set_up(&self, tv: IpAddr) -> Option<Stream> {
-        let mut state = self.state.lock();
-        let pending = state.launch.take_if(|pending| pending.is_of(tv))?;
+        let mut state = self.state.borrow_mut();
+        let set_up = |pending: &mut Pending| pending.is_of(tv) && pending.format.is_some();
+        let pending = state.launch.take_if(set_up)?;
         Some(Stream {
             format: pending.format?,
             launch: pending.launch,
@@ -292,12 +271,12 @@ impl Host {
     }
 
     pub(crate) fn codec(&self) -> Option<Codec> {
-        self.state.lock().codec
+        self.state.borrow().codec
     }
 
-    /// Notes the codec of the newest picture, and returns whether it is another one.
-    pub(crate) fn set_codec(&self, codec: Codec) -> bool {
-        self.state.lock().codec.replace(codec) != Some(codec)
+    /// Notes the codec of the newest picture.
+    pub(crate) fn set_codec(&self, codec: Codec) {
+        self.state.borrow_mut().codec = Some(codec);
     }
 
     /// Notes the TV that plays the stream, if one does.
@@ -308,7 +287,7 @@ impl Host {
 
 /// Ends the wait for a PIN when it is dropped, whatever ended it.
 struct PinWait<'a> {
-    host: &'a Host,
+    host: &'a Host<'a>,
     request: PinRequest,
 }
 
@@ -327,51 +306,39 @@ impl Drop for PinWait<'_> {
 mod tests {
     use super::*;
     use googletest::prelude::*;
+    use std::cell::Cell;
     use std::future::Future as _;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::task::{Context, Waker};
-
-    /// A host, and how many statuses it has reported.
-    fn host(directory: &std::path::Path) -> googletest::Result<(Host, Arc<AtomicUsize>)> {
-        let identity = Identity::open(&directory.join("computer.pem"))?;
-        let reports = Arc::new(AtomicUsize::new(0));
-        let events = {
-            let reports = Arc::clone(&reports);
-            move |event| {
-                if let Event::On(_) = event {
-                    reports.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        };
-        let host = Host::new("JetKVM".into(), identity, Arc::new(events));
-        Ok((host, reports))
-    }
+    use std::task::{Context, Poll, Waker};
 
     /// The wait of a TV that is done, or gave up, never ends the next TV's, and a PIN goes only
     /// to the request the user saw it for.
     #[test]
     fn a_pin_belongs_to_one_request() -> googletest::Result<()> {
         let directory = tempfile::tempdir()?;
-        let (host, reports) = host(directory.path())?;
+        let identity = Identity::open(&directory.path().join("computer.pem"))?;
+        let reports = Cell::new(0);
+        let count = |_| reports.set(reports.get() + 1);
+        let host = Host::new("JetKVM", identity, None, &count);
+        host.report();
+        assert_that!(reports.get(), eq(1));
         let certificate = host.certificate();
         let pairing = || Pairing::new(certificate.clone(), [7; 16]);
         let (first, second) = ([192, 168, 1, 20].into(), [192, 168, 1, 21].into());
-        let waiting = || host.state.lock().status().pairing;
+        let waiting = || host.state.borrow().status().pairing;
         let mut context = Context::from_waker(Waker::noop());
 
         let mut one = Box::pin(host.wait_for_pin(first, pairing()));
         assert_that!(one.as_mut().poll(&mut context).is_pending(), eq(true));
         let asked = waiting().or_fail()?;
         assert_that!(asked.tv, eq(first));
-        assert_that!(reports.load(Ordering::Relaxed), eq(1));
+        assert_that!(reports.get(), eq(2));
         {
             // Only one TV can ask at a time, and the one that is refused changes nothing.
             let mut two = Box::pin(host.wait_for_pin(second, pairing()));
-            let refused = two.as_mut().poll(&mut context);
-            assert_that!(refused.map(|entered| !entered).is_ready(), eq(true));
+            assert_that!(two.as_mut().poll(&mut context), eq(Poll::Ready(false)));
         }
         assert_that!(waiting(), some(eq(asked)));
-        assert_that!(reports.load(Ordering::Relaxed), eq(1));
+        assert_that!(reports.get(), eq(2));
 
         // A PIN for a request that is over is not the next one's, also not from the same TV.
         let earlier = PinRequest { number: 0, ..asked };
@@ -389,37 +356,7 @@ mod tests {
         }
         assert_that!(waiting(), none());
         // Each change since the first request was reported once: entered, asked, given up.
-        assert_that!(reports.load(Ordering::Relaxed), eq(4));
-        Ok(())
-    }
-
-    /// Forgetting the TVs holds even when it cannot be saved: the thread's own knowledge goes
-    /// before the file, which is written again the next time it is switched on.
-    #[test]
-    fn forgotten_tvs_stay_forgotten() -> googletest::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let (host, _) = host(directory.path())?;
-        let tv = Identity::open(&directory.path().join("tv.pem"))?;
-        let certificate = tv.certificate().clone();
-        host.state.lock().identity.pair(certificate.clone())?;
-        assert_that!(host.is_paired(certificate.der()), eq(true));
-
-        // A directory in the file's place cannot be replaced by a file.
-        let path = directory.path().join("computer.pem");
-        let kept = directory.path().join("kept.pem");
-        std::fs::rename(&path, &kept)?;
-        std::fs::create_dir(&path)?;
-        std::fs::write(path.join("in the way"), "")?;
-        assert_that!(host.forget_tvs(), err(anything()));
-        assert_that!(host.is_paired(certificate.der()), eq(false));
-        assert_that!(host.save(), err(anything()));
-
-        // The old file is back, as after a failed write, and gives way the next time.
-        std::fs::remove_dir_all(&path)?;
-        std::fs::rename(&kept, &path)?;
-        assert_that!(Identity::open(&path)?.paired(), len(eq(1)));
-        host.save()?;
-        assert_that!(Identity::open(&path)?.paired(), is_empty());
+        assert_that!(reports.get(), eq(5));
         Ok(())
     }
 }

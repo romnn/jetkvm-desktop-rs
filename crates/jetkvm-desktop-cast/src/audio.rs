@@ -176,49 +176,47 @@ pub(crate) async fn play<P>(stream: &Stream, mut port: Port, sounds: &mut Sounds
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Queue;
     use googletest::prelude::*;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// A decoder that predicts from packet to packet has to learn of every packet it did not
-    /// get: one that was left out while no TV played, and one the feed dropped.
+    /// get: one that was left out while no TV played, and one the full queue did not take.
     #[tokio::test]
-    async fn the_decoder_learns_of_what_was_left_out() -> googletest::Result<()> {
-        let (feed, received) = mpsc::channel(8);
-        let followed = Arc::new(AtomicBool::new(false));
-        let decode = {
-            let followed = Arc::clone(&followed);
-            move |(), follows| {
-                followed.store(follows, Ordering::Relaxed);
-                Sound {
-                    samples: Vec::new(),
-                    rate: 16_000,
-                }
-            }
+    async fn the_decoder_learns_of_what_was_left_out() {
+        let (queue, received) = Queue::new(2);
+        // It answers with whether the packet follows on the one before.
+        let decode = |(), follows| Sound {
+            samples: Vec::new(),
+            rate: u32::from(follows),
         };
         let mut sounds = Sounds {
             fed: received,
             decode: Box::new(decode),
             next: None,
         };
-        // The first, its successor, one that no TV plays, the two after it, and one after a
-        // packet that never arrived.
-        for number in [0, 1, 2, 3, 4, 6] {
-            feed.send(Fed { number, item: () }).await?;
-        }
-        let mut follows = Vec::new();
-        for plays in [true, true, false, true, true, true] {
+        let mut follows = async |plays: bool| {
             let packet = sounds.fed().await;
-            if plays {
-                sounds.decode(packet);
-                follows.push(followed.load(Ordering::Relaxed));
-            }
-        }
-        assert_that!(
-            follows,
-            elements_are![eq(&false), eq(&true), eq(&false), eq(&true), eq(&false)]
-        );
-        Ok(())
+            plays.then(|| sounds.decode(packet).rate == 1)
+        };
+        queue.put(());
+        queue.put(());
+        assert_that!(follows(true).await, some(eq(false)));
+        assert_that!(follows(true).await, some(eq(true)));
+
+        // One that no TV plays
+        queue.put(());
+        queue.put(());
+        assert_that!(follows(false).await, none());
+        assert_that!(follows(true).await, some(eq(false)));
+
+        // A third one while two wait
+        queue.put(());
+        queue.put(());
+        queue.put(());
+        assert_that!(follows(true).await, some(eq(true)));
+        assert_that!(follows(true).await, some(eq(true)));
+        queue.put(());
+        assert_that!(follows(true).await, some(eq(false)));
     }
 
     /// Moonlight drops packets of different sizes, so silence, a tone and noise all make the

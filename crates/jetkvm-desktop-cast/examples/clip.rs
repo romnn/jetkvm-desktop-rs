@@ -54,6 +54,10 @@ fn main() -> eyre::Result<()> {
         .zip(starts.iter().skip(1))
         .filter_map(|(&start, &end)| clip.get(start..end).map(Arc::from))
         .collect();
+    eyre::ensure!(
+        !pictures.is_empty(),
+        "the file has no access unit delimiters"
+    );
 
     let restart = Arc::new(AtomicBool::new(false));
     let (events, received) = std::sync::mpsc::channel();
@@ -66,7 +70,7 @@ fn main() -> eyre::Result<()> {
         samples,
         rate: RATE.into(),
     };
-    let cast = Cast::start(options, decode, {
+    let (cast, feed) = Cast::start(options, decode, {
         let restart = Arc::clone(&restart);
         move |event| match event {
             Event::KeyframeWanted => restart.store(true, Ordering::Relaxed),
@@ -78,7 +82,6 @@ fn main() -> eyre::Result<()> {
         }
     })?;
     cast.switch(true);
-    let feed = cast.feed();
     let mut next = Instant::now();
     let mut tone = (0..RATE)
         .map(|sample| f32::from(sample) / f32::from(RATE) * HERTZ * std::f32::consts::TAU)

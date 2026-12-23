@@ -56,19 +56,21 @@ The app connects it to the sessions, in `tv.rs`, and to the side window's settin
   A machine that is not paired gets a few of the web server's connections at a time, one request on
   each, and nothing of a stream's control channel, which takes only what comes from the address of
   the stream's TV.
-  Forgetting the TVs holds from the moment the user asks for it: what the thread knows goes before
-  the file, which it writes again each time it is switched on, and it stays off while it cannot.
+  Forgetting the TVs ends all there is of them, and serving them begins anew once the file no longer
+  names them; while it cannot be written, streaming stays off and says why.
 - **One task owns a stream, from its first port to its last.**
   It opens all ports before it tells the TV that it plays, and closes all of them before the next
   stream begins.
   A stream ends when its TV leaves the control channel or does not come to it, when the pictures
-  change their codec, when the next stream starts, when the user forgets the TVs, and when streaming
-  is switched off.
+  change their codec, when the next stream starts, and when streaming is switched off.
   None of these names a stream, so nothing of an earlier stream can end or disturb the next.
   A TV's request to cancel is answered and changes nothing, as nothing runs here beyond a stream.
+- **What belongs to the TVs ends with the switch.**
+  The connections, the pairing, what a TV launched and the stream are parts of one task, which begins
+  when streaming is switched on, and ends as a whole before the thread reports that it is off.
+  The thread does what the window tells it in that order, on, off and forgetting the TVs alike.
 - **Only the thread knows how it is doing.**
-  One lock holds what it knows of the TVs, and it reports on, off or failed, and what the TVs do,
-  whenever that changed.
+  It reports on, off or failed, and what the TVs do, whenever that changed.
   The settings show the last report, and the switch shows what the user wants unless that failed.
   A TV's request for a PIN has a number, so a PIN is typed and entered for that request alone.
 - **The protocol follows [moonshine](https://github.com/hgaiser/moonshine)**, a host in Rust under the

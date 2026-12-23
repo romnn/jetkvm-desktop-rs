@@ -173,10 +173,13 @@ impl Channel {
             port: Arc::clone(&port),
             tv: launch.tv,
         };
+        let started = tokio::time::Instant::now();
         let settings = HostSettings {
             // Whoever else connects from the TV's address takes a place for a moment too.
             peer_limit: 4,
             channel_limit: 48,
+            // The clock of the computer may be set, which is no time that passed.
+            time: Box::new(move || started.elapsed()),
             ..HostSettings::default()
         };
         let mut enet = rusty_enet::Host::new(socket, settings)
@@ -225,7 +228,7 @@ impl Channel {
                 .ok()??;
             match event {
                 Event::Connect { peer, data } => {
-                    if data == self.connect {
+                    if data == self.connect && self.tv.is_none() {
                         self.tv = Some(peer.id());
                         return Some(Message::Joined);
                     }
@@ -263,16 +266,21 @@ impl Channel {
         anew
     }
 
-    /// Passes on what the TV asks for, until it has left or has not come in time.
-    pub(crate) async fn listen(&mut self, refresh: &Notify) {
-        // Nothing else can be told before the TV has connected.
+    /// Waits for the TV to connect; returns whether it did in time.
+    pub(crate) async fn join(&mut self) -> bool {
+        // Nothing else can be told before.
         let joined = tokio::time::timeout(CONNECT_TIMEOUT, self.next()).await;
-        if joined != Ok(Message::Joined) {
+        if joined.is_err() {
             tracing::warn!("the TV set up a stream and never connected");
-            return;
         }
+        joined.is_ok()
+    }
+
+    /// Passes on what the TV asks for, until it has left.
+    pub(crate) async fn listen(&mut self, refresh: &Notify) {
         loop {
             match self.next().await {
+                // It connects only once.
                 Message::Joined => {}
                 Message::Refresh => refresh.notify_one(),
                 Message::Left => return,
@@ -326,70 +334,83 @@ mod tests {
         Ok((Channel::new(port, &launch).or_fail()?, address))
     }
 
-    /// A stream lasts as long as its TV stays connected, whether or not the TV ever asks for
-    /// anything, and a TV that never connects loses it.
-    #[tokio::test(start_paused = true)]
-    async fn a_stream_lasts_as_long_as_its_tv_stays() -> googletest::Result<()> {
+    /// How a TV goes.
+    #[derive(Debug, Clone, Copy)]
+    enum Going {
+        Leaves,
+        Vanishes,
+    }
+
+    /// Connects a TV that asks for nothing, which stays for twice as long as it may take to
+    /// connect, and then goes; returns how long its stream still lasts.
+    async fn after(going: Going) -> googletest::Result<Duration> {
         let (mut channel, address) = channel(HERE).await?;
+        let started = tokio::time::Instant::now();
         let settings = HostSettings {
             peer_limit: 1,
             channel_limit: 48,
+            time: Box::new(move || started.elapsed()),
             ..HostSettings::default()
         };
         let socket = std::net::UdpSocket::bind((HERE, 0))?;
         let mut tv = rusty_enet::Host::new(socket, settings).or_fail()?;
         let peer = tv.connect(address, 48, CONNECT).or_fail()?.id();
         let refresh = Notify::new();
-        let ticks = CONNECT_TIMEOUT.as_millis() / TICK.as_millis();
-        {
-            let mut listening = std::pin::pin!(channel.listen(&refresh));
-
-            // The TV connects, while the clock stands still.
-            let mut connected = false;
-            for _ in 0..100_000 {
-                connected = matches!(tv.service()?, Some(Event::Connect { .. }));
-                if connected {
-                    break;
-                }
-                tokio::select! {
-                    biased;
-                    () = &mut listening => break,
-                    () = tokio::task::yield_now() => {}
-                }
+        let mut stream = std::pin::pin!(async {
+            if channel.join().await {
+                channel.listen(&refresh).await;
             }
-            assert_that!(connected, eq(true));
+        });
 
-            // It stays for twice as long as it may take to connect, and asks for nothing.
-            for _ in 0..2 * ticks {
-                tv.service()?;
-                let ended = tokio::select! {
-                    biased;
-                    () = &mut listening => true,
-                    () = tokio::time::advance(TICK) => false,
-                };
-                assert_that!(ended, eq(false));
+        // The clock stands still until the TV has connected.
+        while !matches!(tv.service()?, Some(Event::Connect { .. })) {
+            tokio::select! {
+                biased;
+                () = &mut stream => fail!("the stream ended before its TV had connected")?,
+                () = tokio::task::yield_now() => {}
             }
-
-            // It leaves, and the stream ends with it.
-            tv.peer_mut(peer).disconnect(0);
-            let mut ended = false;
-            for _ in 0..ticks {
-                tv.service()?;
-                ended = tokio::select! {
-                    biased;
-                    () = &mut listening => true,
-                    () = tokio::time::advance(TICK) => false,
-                };
-                if ended {
-                    break;
-                }
+        }
+        let connected = tokio::time::Instant::now();
+        while connected.elapsed() < 2 * CONNECT_TIMEOUT {
+            tv.service()?;
+            tokio::select! {
+                biased;
+                () = &mut stream => fail!("the stream ended before its TV")?,
+                () = tokio::time::advance(TICK) => {}
             }
-            assert_that!(ended, eq(true));
         }
 
-        let (mut channel, _) = self::channel(HERE).await?;
+        let gone = tokio::time::Instant::now();
+        if let Going::Leaves = going {
+            tv.peer_mut(peer).disconnect(0);
+        }
+        loop {
+            if let Going::Leaves = going {
+                tv.service()?;
+            }
+            tokio::select! {
+                biased;
+                () = &mut stream => return Ok(gone.elapsed()),
+                () = tokio::time::advance(TICK) => {}
+            }
+        }
+    }
+
+    /// A stream lasts as long as its TV stays connected, whether or not the TV ever asks for
+    /// anything, and ends soon after the TV has left or vanished.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_lasts_as_long_as_its_tv_stays() -> googletest::Result<()> {
+        assert_that!(after(Going::Leaves).await?, lt(Duration::from_secs(1)));
+        assert_that!(after(Going::Vanishes).await?, lt(Duration::from_secs(15)));
+        Ok(())
+    }
+
+    /// A TV that never connects does not get a stream.
+    #[tokio::test(start_paused = true)]
+    async fn a_tv_has_to_connect() -> googletest::Result<()> {
+        let (mut channel, _) = channel(HERE).await?;
         let started = tokio::time::Instant::now();
-        channel.listen(&refresh).await;
+        assert_that!(channel.join().await, eq(false));
         assert_that!(started.elapsed(), ge(CONNECT_TIMEOUT));
         Ok(())
     }

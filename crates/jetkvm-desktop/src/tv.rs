@@ -8,6 +8,7 @@ use etcetera::BaseStrategy as _;
 use jetkvm_desktop_cast::{Cast, Codec, Event, Feed, Options, Picture, PinRequest, Sound, Status};
 use jetkvm_desktop_client::audio::{AudioCodec, EncodedAudio};
 use jetkvm_desktop_client::session::{EncodedFrame, Tap, VideoCodec};
+use parking_lot::Mutex;
 use winit::event_loop::EventLoopProxy;
 
 use crate::UserEvent;
@@ -35,11 +36,13 @@ pub enum State {
 pub struct Tv {
     outlet: Arc<Outlet>,
     /// Started the first time it is switched on.
-    cast: Option<Cast<EncodedAudio>>,
+    cast: Option<Cast>,
     /// Whether the user wants it on, which only the user changes.
     wanted: bool,
     /// How it is doing, which only the thread of the [`Cast`] tells.
     state: State,
+    /// What that thread told last, until the window has looked at it.
+    news: Arc<Mutex<Option<State>>>,
     proxy: EventLoopProxy<UserEvent>,
 }
 
@@ -50,6 +53,7 @@ impl Tv {
             cast: None,
             wanted: false,
             state: State::Off,
+            news: Arc::default(),
             proxy,
         }
     }
@@ -83,32 +87,42 @@ impl Tv {
         }
     }
 
-    fn start(&self) -> eyre::Result<Cast<EncodedAudio>> {
-        let proxy = self.proxy.clone();
+    fn start(&self) -> eyre::Result<Cast> {
+        let (news, proxy) = (Arc::clone(&self.news), self.proxy.clone());
         let options = Options {
             name: NAME.into(),
             identity: etcetera::choose_base_strategy()?.data_dir().join(IDENTITY),
         };
         let mut decoder = None;
         let decode = move |packet, follows| decode(&mut decoder, &packet, follows);
-        let cast = Cast::start(options, decode, move |event| {
-            if proxy.send_event(UserEvent::Tv(event)).is_err() {
+        let wake = move |event| {
+            if proxy.send_event(event).is_err() {
                 tracing::debug!("the window closed before the TV's stream");
             }
+        };
+        let (cast, feed) = Cast::start(options, decode, move |event| {
+            let state = match event {
+                Event::KeyframeWanted => return wake(UserEvent::TvNeedsKeyframe),
+                Event::On(status) => State::On(status),
+                Event::Off => State::Off,
+                Event::Failed(err) => failed(&err.into()),
+            };
+            // One wake-up is enough for all the window has not looked at yet.
+            if news.lock().replace(state).is_none() {
+                wake(UserEvent::TvNews);
+            }
         })?;
-        self.outlet.feed.get_or_init(|| cast.feed());
+        if self.outlet.feed.set(feed).is_err() {
+            tracing::error!("the media for the TVs already has a way there");
+        }
         Ok(cast)
     }
 
-    /// Takes in what the stream reports; returns whether the TV needs a keyframe.
-    pub fn on_event(&mut self, event: Event) -> bool {
-        self.state = match event {
-            Event::KeyframeWanted => return true,
-            Event::On(status) => State::On(status),
-            Event::Off => State::Off,
-            Event::Failed(err) => failed(&err.into()),
-        };
-        false
+    /// Looks at what the thread told last.
+    pub fn take_news(&mut self) {
+        if let Some(state) = self.news.lock().take() {
+            self.state = state;
+        }
     }
 
     pub fn enter_pin(&self, request: PinRequest, pin: String) {

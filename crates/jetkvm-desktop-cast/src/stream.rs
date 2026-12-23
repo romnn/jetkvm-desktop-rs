@@ -2,8 +2,7 @@
 //!
 //! One task owns a stream from its first port to its last, so all of it begins and ends
 //! together, and nothing of an earlier stream is left when the next one starts.
-//! From outside, only the next stream, forgetting the TVs and switching off end a stream, and
-//! none of them names one, so none can end another stream than it meant.
+//! From outside, only the next stream ends one, and the end of the orders.
 
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -32,72 +31,68 @@ impl Stream {
     }
 }
 
-/// What the task is told.
+/// To play a stream in place of any other.
 #[derive(Debug)]
-pub(crate) enum Order {
-    /// Play this stream in place of any other, and tell once it is there for the TV.
-    Play(Box<Stream>, oneshot::Sender<()>),
-    /// End the stream.
-    Stop,
-}
-
-/// Has `stream` played in place of any other; returns whether it is there for the TV.
-pub(crate) async fn play(orders: &mpsc::UnboundedSender<Order>, stream: Stream) -> bool {
-    let (playing, played) = oneshot::channel();
-    let order = Order::Play(Box::new(stream), playing);
-    orders.send(order).is_ok() && played.await.is_ok()
+pub(crate) struct Order {
+    pub(crate) stream: Box<Stream>,
+    /// Told once the stream is there for the TV, and dropped when it cannot be.
+    pub(crate) playing: oneshot::Sender<()>,
 }
 
 /// Plays one stream after the other, until nobody is left to order one.
 pub(crate) async fn serve<P>(
-    host: &Host,
+    host: &Host<'_>,
     mut orders: mpsc::UnboundedReceiver<Order>,
     pictures: &mut Pictures,
     sounds: &mut Sounds<P>,
 ) {
-    let mut order = None;
+    let mut next = None;
     loop {
-        order = match order {
-            Some(Order::Play(stream, playing)) => {
-                run(host, &stream, playing, &mut orders, pictures, sounds).await
-            }
-            // No TV plays, so what is fed is left out.
-            Some(Order::Stop) | None => tokio::select! {
+        let order = if let Some(order) = next.take() {
+            order
+        } else {
+            tokio::select! {
                 order = orders.recv() => match order {
-                    Some(order) => Some(order),
+                    Some(order) => order,
                     None => return,
                 },
-                _ = pictures.next(host) => None,
-                _ = sounds.fed() => None,
-            },
+                // No TV plays, so what is fed is left out.
+                _ = pictures.next(host) => continue,
+                _ = sounds.fed() => continue,
+            }
         };
+        next = play(host, order, &mut orders, pictures, sounds).await;
     }
 }
 
 /// Plays a stream to its end, and returns the order that ended it, if one did.
-async fn run<P>(
-    host: &Host,
-    stream: &Stream,
-    playing: oneshot::Sender<()>,
+async fn play<P>(
+    host: &Host<'_>,
+    Order { stream, playing }: Order,
     orders: &mut mpsc::UnboundedReceiver<Order>,
     pictures: &mut Pictures,
     sounds: &mut Sounds<P>,
 ) -> Option<Order> {
     // The TV is refused when one of them is missing.
-    let Stream { launch, format } = stream;
+    let Stream { launch, format } = &*stream;
     let mut control = Channel::new(stream.bind(CONTROL_PORT).await?, launch)?;
-    let video = Port::open(stream, VIDEO_PORT, launch.video_ping).await?;
-    let audio = Port::open(stream, AUDIO_PORT, launch.audio_ping).await?;
+    let video = Port::open(&stream, VIDEO_PORT, launch.video_ping).await?;
+    let audio = Port::open(&stream, AUDIO_PORT, launch.audio_ping).await?;
     playing.send(()).ok()?;
-    tracing::info!(tv = %launch.tv, ?format, "a TV plays the stream");
-    host.set_playing(Some(launch.tv));
 
     let refresh = Notify::new();
+    let listen = async {
+        if control.join().await {
+            tracing::info!(tv = %launch.tv, ?format, "a TV plays the stream");
+            host.set_playing(Some(launch.tv));
+            control.listen(&refresh).await;
+        }
+    };
     let order = tokio::select! {
         order = orders.recv() => order,
-        () = control.listen(&refresh) => None,
-        () = video::play(host, stream, video, pictures, &refresh) => None,
-        () = audio::play(stream, audio, sounds) => None,
+        () = listen => None,
+        () = video::play(host, &stream, video, pictures, &refresh) => None,
+        () = audio::play(&stream, audio, sounds) => None,
     };
     control.end().await;
     tracing::info!("the TV's stream ended");

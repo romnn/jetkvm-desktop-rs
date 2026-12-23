@@ -130,8 +130,10 @@ pub enum UserEvent {
     PowerReading(jetkvm_desktop_client::power::Reading),
     /// The user picked an item of the Machine menu.
     Menu(MenuPick),
-    /// Streaming to TVs reports something.
-    Tv(jetkvm_desktop_cast::Event),
+    /// Streaming to TVs has news, which wait where the window looks for them.
+    TvNews,
+    /// The TV that plays needs a keyframe to start or go on.
+    TvNeedsKeyframe,
     /// The power action sent last ended: sent, or why its outcome is unknown.
     PowerSent(Result<(), String>),
     /// The user did something in the side window.

@@ -173,7 +173,7 @@ pub trait Tap: std::fmt::Debug + Send + Sync {
     /// loss on the network or a new session in between.
     fn video(&self, unit: &EncodedFrame, contiguous: bool);
 
-    /// Takes an audio packet.
+    /// Takes an audio packet, which is contiguous in the same sense.
     fn audio(&self, packet: &EncodedAudio);
 }
 
@@ -690,6 +690,8 @@ struct AudioStream {
     reported: u64,
     /// When the drops were last reported.
     reported_at: Instant,
+    /// Whether the tap has taken a packet of this session.
+    tapped: bool,
 }
 
 /// What the offer asks for, and what the answer completes.
@@ -713,6 +715,7 @@ fn create_offer(rtc: &mut Rtc, audio: Option<SyncSender<EncodedAudio>>) -> Optio
         dropped: 0,
         reported: 0,
         reported_at: Instant::now(),
+        tapped: false,
     });
     let channels = Channels {
         rpc: change.add_channel("rpc".into()),
@@ -1168,7 +1171,11 @@ impl Peer {
             contiguous: media.contiguous && !audio.lost,
             received: media.network_time,
         };
-        let for_tap = self.tap.is_some().then(|| packet.clone());
+        // What the player's queue dropped is not missing here.
+        let for_tap = self.tap.is_some().then(|| EncodedAudio {
+            contiguous: media.contiguous && audio.tapped,
+            ..packet.clone()
+        });
         // A stalled player catches up from the packets it already has, which keep its
         // decoder's input contiguous; dropping those instead would not play the newest
         // sooner, as the player discards what came too late anyway.
@@ -1184,6 +1191,7 @@ impl Peer {
         }
         if let (Some(tap), Some(packet)) = (&self.tap, for_tap) {
             tap.audio(&packet);
+            audio.tapped = true;
         }
         // Drops are counted and reported now and then, so a stalled player cannot flood
         // the log from the network thread.

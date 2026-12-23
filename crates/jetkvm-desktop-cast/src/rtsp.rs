@@ -4,18 +4,18 @@
 //! general parsers refuse it; the few parts of a request that matter are read here.
 
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::time::Duration;
 
 use indoc::formatdoc;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::host::{Format, Host, Pending};
 use crate::packets::PACKET_SIZES;
-use crate::stream::{self, Order};
+use crate::stream::Order;
 use crate::{AUDIO_PORT, CONTROL_PORT, Codec, VIDEO_PORT};
 
 /// The most bytes of a request.
@@ -32,10 +32,10 @@ const ENCRYPT_ALL: u32 = ENCRYPT_CONTROL | ENCRYPT_VIDEO | ENCRYPT_AUDIO;
 /// Sets up streams until it is dropped, one request at a time, each on a connection of its own,
 /// and orders those that are to play.
 pub(crate) async fn serve(
-    host: Arc<Host>,
-    listener: TcpListener,
+    host: &Host<'_>,
+    listener: &TcpListener,
     orders: mpsc::UnboundedSender<Order>,
-) {
+) -> Infallible {
     loop {
         match listener.accept().await {
             // Only a paired TV can have launched a stream, over HTTPS; nobody else gets to talk.
@@ -43,7 +43,7 @@ pub(crate) async fn serve(
                 tracing::debug!(%peer, "refused to set up a stream nobody launched");
             }
             Ok((stream, peer)) => {
-                let answered = answer(&host, &orders, stream, peer.ip());
+                let answered = answer(host, &orders, stream, peer.ip());
                 let answered = tokio::time::timeout(TIMEOUT, answered);
                 match answered.await {
                     Ok(Ok(())) => {}
@@ -94,7 +94,7 @@ impl Request {
 }
 
 async fn answer(
-    host: &Host,
+    host: &Host<'_>,
     orders: &mpsc::UnboundedSender<Order>,
     mut stream: TcpStream,
     tv: IpAddr,
@@ -111,12 +111,8 @@ async fn answer(
     };
     tracing::debug!(%tv, method = request.method, target = request.target, "a TV sets up");
     let answer = if request.method == "PLAY" {
-        let playing = match host.take_set_up(tv) {
-            Some(set_up) => stream::play(orders, set_up).await,
-            None => false,
-        };
         Answer {
-            refused: !playing,
+            refused: !play(host, orders, tv).await,
             ..Answer::default()
         }
     } else {
@@ -128,6 +124,19 @@ async fn answer(
         .await?;
     // The TV takes the end of the connection for the end of the answer.
     stream.shutdown().await
+}
+
+/// Orders the stream the TV at `tv` has set up; returns whether it is there for the TV.
+async fn play(host: &Host<'_>, orders: &mpsc::UnboundedSender<Order>, tv: IpAddr) -> bool {
+    let Some(stream) = host.take_set_up(tv) else {
+        return false;
+    };
+    let (playing, played) = oneshot::channel();
+    let order = Order {
+        stream: Box::new(stream),
+        playing,
+    };
+    orders.send(order).is_ok() && played.await.is_ok()
 }
 
 /// What answers a request.

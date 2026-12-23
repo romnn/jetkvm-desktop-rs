@@ -33,6 +33,8 @@ const BURST_PAUSE: Duration = Duration::from_millis(1);
 /// The pictures from the feed, and the parameter sets they build on.
 pub(crate) struct Pictures {
     fed: mpsc::Receiver<Fed<Picture>>,
+    /// The codec of the newest one.
+    pub(crate) codec: Option<Codec>,
     sets: ParameterSets,
     /// The number of the picture that follows on the last one from the feed.
     next: u64,
@@ -42,13 +44,14 @@ impl Pictures {
     pub(crate) fn new(fed: mpsc::Receiver<Fed<Picture>>) -> Self {
         Self {
             fed,
+            codec: None,
             sets: ParameterSets::default(),
             next: 0,
         }
     }
 
     /// Takes the next picture from the feed, which is left out unless it is sent.
-    pub(crate) async fn next(&mut self, host: &Host) -> Unit {
+    pub(crate) async fn next(&mut self, host: &Host<'_>) -> Unit {
         let Some(Fed {
             number,
             item: picture,
@@ -59,8 +62,9 @@ impl Pictures {
         };
         let after_drop = number != self.next;
         self.next = number + 1;
-        if host.set_codec(picture.codec) {
+        if self.codec.replace(picture.codec) != Some(picture.codec) {
             self.sets = ParameterSets::default();
+            host.set_codec(picture.codec);
         }
         Unit {
             slices: self.sets.take_in(&picture.data, picture.codec),
@@ -103,7 +107,7 @@ impl Active {
     }
 
     /// Asks for a picture to start at while the TV needs one, unless it asked just before.
-    fn ask(&mut self, host: &Host) {
+    fn ask(&mut self, host: &Host<'_>) {
         let now = Instant::now();
         if self.port.is_ready() && !self.current && now >= self.next_refresh {
             self.next_refresh = now + self.refresh_pause;
@@ -115,7 +119,7 @@ impl Active {
 
 /// Sends the pictures to the TV until they change their codec.
 pub(crate) async fn play(
-    host: &Host,
+    host: &Host<'_>,
     stream: &Stream,
     port: Port,
     pictures: &mut Pictures,
@@ -162,7 +166,7 @@ pub(crate) async fn play(
 }
 
 /// Sends a picture, in the form of `keyframe` if it is one.
-async fn send(host: &Host, active: &mut Active, picture: &Picture, keyframe: Option<&[u8]>) {
+async fn send(host: &Host<'_>, active: &mut Active, picture: &Picture, keyframe: Option<&[u8]>) {
     active.current |= picture.keyframe;
     if !active.current {
         active.ask(host);

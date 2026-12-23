@@ -8,11 +8,14 @@
 //! machine can keep the others from being served.
 
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures_util::StreamExt as _;
+use futures_util::stream::FuturesUnordered;
 use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
@@ -21,14 +24,13 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, UnixTime};
 use tokio_rustls::rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 
 use crate::host::{Host, Launch};
-use crate::identity::Certificate;
+use crate::identity::{Certificate, Identity};
 use crate::pairing::Pairing;
 use crate::{Codec, HTTP_PORT, HTTPS_PORT, RTSP_PORT};
 
@@ -70,22 +72,20 @@ fn take_place(
     Arc::clone(of_peer).try_acquire_owned().ok()
 }
 
-/// Serves TVs until it is dropped.
-pub(crate) async fn serve(host: Arc<Host>, http: TcpListener, https: TcpListener) {
-    let tls = match tls(&host) {
-        Ok(tls) => tls,
-        Err(err) => {
-            tracing::error!(%err, "the TVs' web server cannot use this computer's certificate");
-            return;
-        }
-    };
+/// Serves TVs until it is dropped, which ends every connection.
+pub(crate) async fn serve(
+    host: &Host<'_>,
+    http: &TcpListener,
+    https: &TcpListener,
+    tls: TlsAcceptor,
+) -> Infallible {
     let mut places = HashMap::new();
-    let mut connections = JoinSet::new();
+    let mut connections = FuturesUnordered::new();
     loop {
         let (accepted, tls) = tokio::select! {
             accepted = http.accept() => (accepted, None),
             accepted = https.accept() => (accepted, Some(tls.clone())),
-            Some(_) = connections.join_next() => continue,
+            Some(()) = connections.next() => continue,
         };
         let (stream, peer) = match accepted {
             Ok(accepted) => accepted,
@@ -103,18 +103,17 @@ pub(crate) async fn serve(host: Arc<Host>, http: TcpListener, https: TcpListener
         let (Ok(local), Some(place)) = (stream.local_addr(), place) else {
             continue;
         };
-        let host = Arc::clone(&host);
-        connections.spawn(async move {
+        connections.push(async move {
             // The place is taken for as long as the connection is served.
             let _place = place;
-            serve_connection(&host, stream, local, peer, tls).await;
+            serve_connection(host, stream, local, peer, tls).await;
         });
     }
 }
 
 /// Serves a connection, over TLS where `tls` is given.
 async fn serve_connection(
-    host: &Host,
+    host: &Host<'_>,
     stream: TcpStream,
     local: SocketAddr,
     peer: SocketAddr,
@@ -139,7 +138,7 @@ async fn serve_connection(
 
 /// Answers the one request of a connection.
 async fn serve_request(
-    host: &Host,
+    host: &Host<'_>,
     stream: impl AsyncRead + AsyncWrite + Unpin,
     local: SocketAddr,
     peer: SocketAddr,
@@ -152,7 +151,7 @@ async fn serve_request(
     };
     let service = service_fn(|request: Request<Incoming>| {
         let caller = &caller;
-        async move { Ok::<_, std::convert::Infallible>(answer(host, caller, request.uri()).await) }
+        async move { Ok::<_, Infallible>(answer(host, caller, request.uri()).await) }
     });
     let served = hyper::server::conn::http1::Builder::new()
         .keep_alive(false)
@@ -175,13 +174,12 @@ struct Caller {
     certificate: Option<Vec<u8>>,
 }
 
-async fn answer(host: &Host, caller: &Caller, uri: &Uri) -> Response<Full<Bytes>> {
+async fn answer(host: &Host<'_>, caller: &Caller, uri: &Uri) -> Response<Full<Bytes>> {
     let query = uri.query().unwrap_or_default();
     let parameters: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes())
         .into_owned()
         .collect();
     let path = uri.path();
-    // Asked for each request, as the user may have forgotten the TV meanwhile.
     let certificate = caller.certificate.as_deref();
     let paired = certificate.is_some_and(|certificate| host.is_paired(certificate));
     tracing::debug!(tv = %caller.tv, path, paired, "a TV asks");
@@ -191,7 +189,7 @@ async fn answer(host: &Host, caller: &Caller, uri: &Uri) -> Response<Full<Bytes>
         _ if !paired => failure(StatusCode::UNAUTHORIZED, "this TV is not paired"),
         "/applist" => xml(&format!(
             "<App><IsHdrSupported>0</IsHdrSupported><AppTitle>{}</AppTitle><ID>{APP_ID}</ID></App>",
-            escape(&host.name)
+            escape(host.name)
         )),
         "/launch" => launch(host, caller, &parameters),
         // Nothing runs here beyond a stream, which ends when its TV leaves it.
@@ -200,14 +198,14 @@ async fn answer(host: &Host, caller: &Caller, uri: &Uri) -> Response<Full<Bytes>
     }
 }
 
-fn server_info(host: &Host, caller: &Caller, paired: bool) -> Response<Full<Bytes>> {
+fn server_info(host: &Host<'_>, caller: &Caller, paired: bool) -> Response<Full<Bytes>> {
     let codecs = match host.codec() {
         Some(Codec::H264) => H264,
         // A TV asks for H.264 too, and drops a host that has none.
         Some(Codec::H265) | None => H264 | H265,
     };
     let fields = [
-        ("hostname", escape(&host.name)),
+        ("hostname", escape(host.name)),
         ("appversion", APP_VERSION.into()),
         ("GfeVersion", GFE_VERSION.into()),
         ("uniqueid", host.id()),
@@ -226,7 +224,7 @@ fn server_info(host: &Host, caller: &Caller, paired: bool) -> Response<Full<Byte
 }
 
 async fn pair(
-    host: &Host,
+    host: &Host<'_>,
     caller: &Caller,
     paired: bool,
     parameters: &HashMap<String, String>,
@@ -286,7 +284,7 @@ async fn pair(
 }
 
 fn launch(
-    host: &Host,
+    host: &Host<'_>,
     caller: &Caller,
     parameters: &HashMap<String, String>,
 ) -> Response<Full<Bytes>> {
@@ -363,10 +361,10 @@ fn respond(status: StatusCode, message: &str, fields: &str) -> Response<Full<Byt
     Response::new(Full::new(body.into()))
 }
 
-fn tls(host: &Host) -> Result<TlsAcceptor, rustls::Error> {
+pub(crate) fn tls(identity: &Identity) -> Result<TlsAcceptor, rustls::Error> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let certificate = CertificateDer::from(host.certificate().der().to_vec());
-    let key = PrivatePkcs8KeyDer::from(host.key_der());
+    let certificate = CertificateDer::from(identity.certificate().der().to_vec());
+    let key = PrivatePkcs8KeyDer::from(identity.key_der().to_vec());
     let config = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()?
         .with_client_cert_verifier(Arc::new(AnyCertificate(provider)))
@@ -431,7 +429,7 @@ mod tests {
     const TV: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20));
 
     async fn ask(
-        host: &Host,
+        host: &Host<'_>,
         certificate: Option<&Certificate>,
         uri: &'static str,
     ) -> googletest::Result<String> {
@@ -446,7 +444,7 @@ mod tests {
     }
 
     /// A TV learns who the computer is without being paired, and can launch a stream only with
-    /// the certificate it paired with, and only until the user forgets it.
+    /// the certificate it paired with.
     #[tokio::test]
     async fn only_a_paired_tv_can_launch() -> googletest::Result<()> {
         const LAUNCH: &str = "/launch?rikey=000102030405060708090a0b0c0d0e0f&rikeyid=-5";
@@ -456,7 +454,7 @@ mod tests {
         let other = Identity::open(&directory.path().join("other.pem"))?;
         let (tv, other) = (tv.certificate(), other.certificate());
         identity.pair(tv.clone())?;
-        let host = Host::new("JetKVM".into(), identity, Arc::new(drop));
+        let host = Host::new("JetKVM", identity, None, &drop);
         let launched = || host.with_pending(TV, |pending, _| pending.launch.key_id);
 
         let info = ask(&host, None, "/serverinfo").await?;
@@ -481,13 +479,6 @@ mod tests {
         let answer = ask(&host, Some(tv), "/cancel").await?;
         assert_that!(answer, contains_substring("<cancel>1</cancel>"));
         assert_that!(launched(), some(anything()));
-
-        // A forgotten TV loses what it launched, and its certificate opens nothing any more.
-        host.forget_tvs()?;
-        assert_that!(launched(), none());
-        let refused = ask(&host, Some(tv), LAUNCH).await?;
-        assert_that!(refused, contains_substring(r#"status_code="401""#));
-        assert_that!(launched(), none());
         Ok(())
     }
 

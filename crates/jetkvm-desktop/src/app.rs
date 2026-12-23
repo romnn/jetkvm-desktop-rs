@@ -1384,10 +1384,9 @@ impl ApplicationHandler<UserEvent> for App {
                 event_loop.exit();
             }
             UserEvent::PowerSent(outcome) => self.machine.on_sent(outcome),
-            UserEvent::Tv(event) => {
-                if self.tv.on_event(event)
-                    && let Some(session) = &self.session
-                {
+            UserEvent::TvNews => self.tv.take_news(),
+            UserEvent::TvNeedsKeyframe => {
+                if let Some(session) = &self.session {
                     session.request_keyframe();
                 }
             }
