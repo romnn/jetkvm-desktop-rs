@@ -1,8 +1,8 @@
 //! The thread that draws the side window.
 //!
-//! It animates all the time and waits for its display, so it runs beside the thread of the
-//! windows, on a graphics device of its own: neither that wait nor configuring its surface
-//! ever holds up the video.
+//! It animates all the time and may have to wait for its display, so it runs beside the thread
+//! of the windows, on a graphics device of its own: neither such a wait nor configuring its
+//! surface ever holds up the video.
 //! See [ADR 21](../../../../adr/0021-a-viewer-and-a-side-window.md).
 
 use std::panic::AssertUnwindSafe;
@@ -19,10 +19,15 @@ use super::snapshot::Snapshot;
 use super::theme;
 use super::view::View;
 use crate::UserEvent;
+use crate::machine::QuestionId;
 
 /// How long a frame that found nothing to draw on, as while the window is covered, waits
 /// before it tries again.
 const RETRY: Duration = Duration::from_millis(100);
+
+/// The shortest time between two frames, a little less than one at 60 Hz, so that a display
+/// that paces them too never skips one.
+const FRAME: Duration = Duration::from_millis(14);
 
 /// What waits for the drawing thread: the newest snapshot and size, and the input since its
 /// last frame.
@@ -35,6 +40,8 @@ struct Waiting {
     snapshot: Arc<Snapshot>,
     size: PhysicalSize<u32>,
     input: RawInput,
+    /// The question on the screen.
+    question: Option<QuestionId>,
     /// Whether anything changed since the thread last looked.
     changed: bool,
     close: bool,
@@ -47,6 +54,7 @@ impl Inbox {
                 snapshot: Arc::new(snapshot),
                 size,
                 input: RawInput::default(),
+                question: None,
                 changed: true,
                 close: false,
             }),
@@ -117,6 +125,31 @@ impl Inbox {
         }
         (Arc::clone(&waiting.snapshot), input)
     }
+
+    /// Notes that `snapshot` is on the screen now. What was pressed before a question was there
+    /// to read is no answer to it.
+    fn shown(&self, snapshot: &Snapshot) {
+        let question = snapshot.machine.question.as_ref();
+        let question = question.map(|question| question.id);
+        let before = std::mem::replace(&mut self.waiting.lock().question, question);
+        if before != question {
+            self.forget_presses();
+        }
+    }
+
+    /// Drops what was pressed and scrolled since the last frame, for which the window did not
+    /// show what it was meant for; egui still hears of every release.
+    fn forget_presses(&self) {
+        self.waiting.lock().input.events.retain(|event| {
+            !matches!(
+                event,
+                egui::Event::PointerButton { pressed: true, .. }
+                    | egui::Event::Key { pressed: true, .. }
+                    | egui::Event::MouseWheel { .. }
+                    | egui::Event::Text(_)
+            )
+        });
+    }
 }
 
 /// Keeps only the last of the pointer moves in a row.
@@ -186,11 +219,12 @@ impl Worker {
         let mut view = View::new();
         let mut patience = Duration::ZERO;
         while let Some(size) = inbox.wait(patience) {
+            let begun = Instant::now();
             canvas.resize(size);
-            // Waiting for the display here is what paces the animation.
             let texture = match canvas.acquire() {
                 Acquired::Texture(texture) => texture,
                 Acquired::NotNow => {
+                    inbox.forget_presses();
                     patience = RETRY;
                     continue;
                 }
@@ -203,11 +237,15 @@ impl Worker {
                 actions = view.show(ui, &snapshot, Instant::now());
             });
             patience = canvas.draw(texture, &context, output);
+            inbox.shown(&snapshot);
             for action in actions {
                 if proxy.send_event(UserEvent::Side(action)).is_err() {
                     return Ok(());
                 }
             }
+            // The display does not pace the frames, so neither the animation nor input may ask for
+            // more of them.
+            std::thread::sleep(FRAME.saturating_sub(begun.elapsed()));
         }
         Ok(())
     }
@@ -257,7 +295,7 @@ impl Canvas {
             format,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode: crate::app::present_mode(&capabilities),
             desired_maximum_frame_latency: 1,
             alpha_mode: wgpu::CompositeAlphaMode::Auto,
             view_formats: Vec::new(),
@@ -380,7 +418,7 @@ mod tests {
     use super::super::preview;
     use super::super::snapshot::Action;
     use super::*;
-    use crate::machine::{Question, QuestionId};
+    use crate::machine::Question;
     use egui::{Event, Modifiers, PointerButton, pos2};
     use googletest::prelude::*;
 
@@ -475,6 +513,7 @@ mod tests {
                     actions = self.view.show(ui, &snapshot, Instant::now());
                 });
                 output.textures_delta.clear();
+                self.inbox.shown(&snapshot);
                 for action in actions {
                     if let Action::Answer { question, send } = action {
                         answers.push((question.0, send));
@@ -534,14 +573,13 @@ mod tests {
         drawn.input(vec![button(send, false)]);
         expect_that!(drawn.answers(), is_empty());
 
-        // The same place, clicked just before the question appeared there.
+        // The same place, clicked again and again just before the question appeared there.
         let mut drawn = Drawn::new();
         assert_that!(drawn.answers(), is_empty());
-        drawn.input(vec![
-            Event::PointerMoved(send),
-            button(send, true),
-            button(send, false),
-        ]);
+        drawn.input(vec![Event::PointerMoved(send)]);
+        for _ in 0..3 {
+            drawn.input(vec![button(send, true), button(send, false)]);
+        }
         drawn.ask(3);
         expect_that!(drawn.answers(), is_empty());
         drawn.input(vec![button(send, true), button(send, false)]);

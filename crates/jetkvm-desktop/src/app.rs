@@ -868,6 +868,19 @@ enum Choice {
     ShowSide,
 }
 
+/// How a window presents: without waiting for the display where it can, as with `Fifo` a covered
+/// window on Wayland waits for a refresh that never comes.
+pub fn present_mode(capabilities: &wgpu::SurfaceCapabilities) -> wgpu::PresentMode {
+    if capabilities
+        .present_modes
+        .contains(&wgpu::PresentMode::Mailbox)
+    {
+        wgpu::PresentMode::Mailbox
+    } else {
+        wgpu::PresentMode::Fifo
+    }
+}
+
 impl View {
     /// Opens the window and its graphics device, shared with the hardware decoder only when
     /// `acceleration` allows hardware.
@@ -900,14 +913,7 @@ impl View {
             .find(|format| !format.is_srgb())
             .or_else(|| capabilities.formats.first().copied())
             .ok_or_else(|| color_eyre::eyre::eyre!("the surface supports no format"))?;
-        let present_mode = if capabilities
-            .present_modes
-            .contains(&wgpu::PresentMode::Mailbox)
-        {
-            wgpu::PresentMode::Mailbox
-        } else {
-            wgpu::PresentMode::Fifo
-        };
+        let present_mode = present_mode(&capabilities);
         tracing::info!(?format, ?present_mode, adapter = ?adapter.get_info().name, "surface ready");
         let size = window.inner_size();
         let config = wgpu::SurfaceConfiguration {
@@ -1343,7 +1349,10 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::SideEnded { failed } => self.side_ended(event_loop, failed),
-            UserEvent::Quit => event_loop.exit(),
+            UserEvent::Quit => {
+                tracing::warn!("the side window did not close in time");
+                event_loop.exit();
+            }
             UserEvent::PowerSent(outcome) => self.machine.on_sent(outcome),
         }
         self.update_side();

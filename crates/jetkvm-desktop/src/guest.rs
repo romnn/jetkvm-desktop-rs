@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use jetkvm_desktop_client::guest::{self, CLIPBOARD_MAX_BYTES, ClipboardStatus, VideoRate};
 use jetkvm_desktop_client::session::Session;
 use jetkvm_desktop_client::state::VideoState;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, watch};
 use tokio::task::block_in_place;
 use winit::event_loop::EventLoopProxy;
 
@@ -49,18 +49,16 @@ impl Services {
 /// How often a running transfer reports progress.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
-/// The exchanges that may wait for a slow clipboard, of which each change of focus starts one.
-const CLIPBOARD_QUEUE: usize = 8;
-
-/// Shares the clipboard between this computer and the target, one exchange after the other in
-/// the order of the changes of focus.
+/// Shares the clipboard between this computer and the target, whenever the focus changes; the
+/// latest change makes an exchange that still runs moot.
 ///
 /// The local clipboard waits for the app that owns it, for seconds if that hangs, so a task of
 /// the runtime owns it, never the thread that draws.
 pub struct ClipboardSync {
-    exchanges: mpsc::Sender<Exchange>,
+    latest: watch::Sender<Option<Exchange>>,
 }
 
+#[derive(Clone)]
 enum Exchange {
     /// Sends the local clipboard to the target, if it changed since it was last shared.
     Push(Session),
@@ -70,41 +68,55 @@ enum Exchange {
 
 impl ClipboardSync {
     pub fn new(runtime: &tokio::runtime::Handle) -> Self {
-        let (exchanges, waiting) = mpsc::channel(CLIPBOARD_QUEUE);
+        let latest = watch::Sender::new(None);
         match arboard::Clipboard::new() {
             Ok(local) => {
-                runtime.spawn(share_clipboard(local, waiting));
+                runtime.spawn(share_clipboard(local, latest.subscribe()));
             }
             Err(err) => tracing::warn!(%err, "no local clipboard; sharing is off"),
         }
-        Self { exchanges }
+        Self { latest }
     }
 
     pub fn push(&self, session: Session) {
-        self.start(Exchange::Push(session));
+        self.latest.send_replace(Some(Exchange::Push(session)));
     }
 
     pub fn pull(&self, session: Session) {
-        self.start(Exchange::Pull(session));
+        self.latest.send_replace(Some(Exchange::Pull(session)));
     }
+}
 
-    fn start(&self, exchange: Exchange) {
-        if self.exchanges.try_send(exchange).is_err() {
-            tracing::debug!("the clipboard is not shared, or still busy");
+async fn share_clipboard(
+    mut local: arboard::Clipboard,
+    mut latest: watch::Receiver<Option<Exchange>>,
+) {
+    // The text both sides last held, so an unchanged clipboard is not sent again.
+    let mut shared = String::new();
+    while latest.changed().await.is_ok() {
+        let Some(exchange) = latest.borrow_and_update().clone() else {
+            continue;
+        };
+        let mut newer = latest.clone();
+        let text = tokio::select! {
+            // First, so that what a newer one makes moot is neither sent nor kept.
+            biased;
+            _ = newer.changed() => None,
+            text = exchange.run(&mut local, &shared) => text,
+        };
+        if let Some(text) = text {
+            shared = text;
         }
     }
 }
 
-async fn share_clipboard(mut local: arboard::Clipboard, mut exchanges: mpsc::Receiver<Exchange>) {
-    // The text both sides last held, so an unchanged clipboard is not sent again.
-    let mut shared = String::new();
-    while let Some(exchange) = exchanges.recv().await {
-        let text = match exchange {
-            Exchange::Push(session) => push_clipboard(&mut local, &session, &shared).await,
-            Exchange::Pull(session) => pull_clipboard(&mut local, &session, &shared).await,
-        };
-        if let Some(text) = text {
-            shared = text;
+impl Exchange {
+    /// Returns the text both sides hold afterwards, unless it is the `shared` one or the
+    /// exchange failed.
+    async fn run(&self, local: &mut arboard::Clipboard, shared: &str) -> Option<String> {
+        match self {
+            Self::Push(session) => push_clipboard(local, session, shared).await,
+            Self::Pull(session) => pull_clipboard(local, session, shared).await,
         }
     }
 }
@@ -116,6 +128,8 @@ async fn push_clipboard(
     shared: &str,
 ) -> Option<String> {
     let text = block_in_place(|| local.get_text()).ok()?;
+    // The read may have taken long, so a newer change of focus steps in here.
+    tokio::task::yield_now().await;
     if text == shared || text.len() > CLIPBOARD_MAX_BYTES {
         return None;
     }

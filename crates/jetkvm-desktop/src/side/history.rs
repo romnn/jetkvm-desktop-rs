@@ -130,15 +130,15 @@ impl History {
         )
     }
 
-    /// What `metric` is now: a short average since its last gap, or `None` once the newest
+    /// What `value` is now: a short average since its last gap, or `None` once the newest
     /// measurement has none.
-    pub fn recent(&self, metric: Metric, now: Instant) -> Option<f64> {
+    pub fn recent(&self, now: Instant, value: impl Fn(&Values) -> Option<f64>) -> Option<f64> {
         mean(
             self.samples
                 .iter()
                 .rev()
                 .take_while(|sample| now.saturating_duration_since(sample.taken) <= CALM)
-                .map_while(|sample| sample.values.get(metric)),
+                .map_while(|sample| value(&sample.values)),
         )
     }
 
@@ -262,22 +262,22 @@ mod tests {
         let (mut measured, now) = history(&values);
         // The oldest of the nine samples within four seconds is still a 100.
         expect_that!(
-            measured.recent(Metric::Jitter, now),
+            measured.recent(now, |values| values.jitter),
             some(near(20.0, 0.001))
         );
         measured.push(now + Duration::from_millis(500), jitter(None));
         expect_that!(
-            measured.recent(Metric::Jitter, now + Duration::from_millis(500)),
+            measured.recent(now + Duration::from_millis(500), |values| values.jitter),
             none()
         );
-        expect_that!(measured.recent(Metric::Loss, now), none());
+        expect_that!(measured.recent(now, |values| values.loss), none());
     }
 
     /// After a gap, a live number starts afresh instead of averaging across it.
     #[gtest]
     fn a_live_number_does_not_reach_across_a_gap() {
         let (measured, now) = history(&[Some(100.0), Some(100.0), None, Some(10.0)]);
-        expect_that!(measured.recent(Metric::Jitter, now), some(eq(10.0)));
+        expect_that!(measured.recent(now, |values| values.jitter), some(eq(10.0)));
     }
 
     /// The average covers what the graphs show, not the newest measurements still on their way

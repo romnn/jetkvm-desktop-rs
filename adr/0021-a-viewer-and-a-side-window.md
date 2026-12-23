@@ -12,9 +12,9 @@ settings, the power controls and a terminal.
 The panel hid part of the picture, and its lines of text made the stream's state hard to judge.
 
 A second window for all of that shows it as graphs, which move all the time.
-A window that animates waits for its display: acquiring its next image blocks for up to a refresh
-with `Fifo`, the only mode without tearing on macOS, and for up to a second while the window is
-covered.
+A window that animates may wait for its display: with `Fifo`, the only mode without tearing on macOS
+and on X11 with an NVIDIA driver, acquiring its next image blocks for up to a refresh, and for a
+second or longer while the window is covered.
 On Linux, configuring or dropping a surface of the device shared with the decoder also holds the
 decoder's queues while the whole device goes idle ([ADR 8](0008-vulkan-video-on-linux.md)).
 On the thread or the device of the picture, each of these waits would delay the picture, which
@@ -27,7 +27,11 @@ On the thread or the device of the picture, each of these waits would delay the 
   The HUD stays a debugging aid behind `--hud`, and a shell on the target opens in the user's own
   terminal, with `jetkvm-desktop machine terminal`.
 - **The side window has a drawing thread, a `wgpu` device and an egui context of its own.**
-  Its `Fifo` surface paces the animation, and no wait of it reaches the viewer.
+  No wait of it reaches the viewer.
+  It draws at most 70 frames a second by its own clock and presents with `Mailbox` where the surface
+  supports it, as the viewer does.
+  With `Fifo`, a covered window on Wayland waits for a refresh that never comes, and quitting waited
+  with it.
 - **The main thread owns every state the side window shows.**
   It hands the drawing thread a complete snapshot whenever something changed, about once a second
   otherwise, with the last 30 seconds of measurements in it.
@@ -49,6 +53,7 @@ On the thread or the device of the picture, each of these waits would delay the 
 - **The side window asks for the confirmation of a power action.**
   It answers with the question's ID, so an answer that comes late never reaches another question or
   session, and closing the window cancels.
+  Only what is pressed once the question is on the screen can answer it.
 - **The latency is what the client can measure:** half the ICE round trip and the arrival of a whole
   frame, as _Network_, then everything up to its submission for display, as _Decode_.
   Neither the firmware nor OS Services says how long capturing and encoding took, so the window does

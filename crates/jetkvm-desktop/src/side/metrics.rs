@@ -250,7 +250,7 @@ impl Metrics {
     /// Gives every number its newest goal and moves it a step; returns what is in trouble.
     fn measure(&mut self, frame: &Frame<'_>) -> Option<Trouble> {
         let Frame { history, now, .. } = *frame;
-        let recent = |metric| history.recent(metric, now);
+        let recent = |metric| history.recent(now, |values| values.get(metric));
         let mut live = |number, value| {
             let counter = self.numbers.entry(number).or_default();
             counter.aim(value, now);
@@ -264,11 +264,8 @@ impl Metrics {
         for metric in [Metric::Shown, Metric::Sent] {
             live(Number::Live(metric), recent(metric));
         }
-        let latency = PARTS
-            .iter()
-            .map(|part| recent(part.metric))
-            .sum::<Option<f64>>();
-        live(Number::Latency, latency);
+        let whole = |values: &Values| PARTS.iter().map(|part| values.get(part.metric)).sum();
+        live(Number::Latency, history.recent(now, whole));
         for part in &PARTS {
             let counter = self
                 .numbers
