@@ -50,7 +50,7 @@ impl Services {
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Shares the clipboard between this computer and the target, whenever the focus changes; the
-/// latest change makes an exchange that still runs moot.
+/// latest change makes what is still being read moot.
 ///
 /// The local clipboard waits for the app that owns it, for seconds if that hangs, so a task of
 /// the runtime owns it, never the thread that draws.
@@ -97,26 +97,14 @@ async fn share_clipboard(
         let Some(exchange) = latest.borrow_and_update().clone() else {
             continue;
         };
-        let mut newer = latest.clone();
-        let text = tokio::select! {
-            // First, so that what a newer one makes moot is neither sent nor kept.
-            biased;
-            _ = newer.changed() => None,
-            text = exchange.run(&mut local, &shared) => text,
+        let text = match exchange {
+            Exchange::Push(session) => push_clipboard(&mut local, &session, &shared, &latest).await,
+            Exchange::Pull(session) => {
+                pull_clipboard(&mut local, &session, &shared, latest.clone()).await
+            }
         };
         if let Some(text) = text {
             shared = text;
-        }
-    }
-}
-
-impl Exchange {
-    /// Returns the text both sides hold afterwards, unless it is the `shared` one or the
-    /// exchange failed.
-    async fn run(&self, local: &mut arboard::Clipboard, shared: &str) -> Option<String> {
-        match self {
-            Self::Push(session) => push_clipboard(local, session, shared).await,
-            Self::Pull(session) => pull_clipboard(local, session, shared).await,
         }
     }
 }
@@ -126,13 +114,16 @@ async fn push_clipboard(
     local: &mut arboard::Clipboard,
     session: &Session,
     shared: &str,
+    latest: &watch::Receiver<Option<Exchange>>,
 ) -> Option<String> {
     let text = block_in_place(|| local.get_text()).ok()?;
-    // The read may have taken long, so a newer change of focus steps in here.
-    tokio::task::yield_now().await;
-    if text == shared || text.len() > CLIPBOARD_MAX_BYTES {
+    let moot = latest.has_changed().unwrap_or(true);
+    if moot || text == shared || text.len() > CLIPBOARD_MAX_BYTES {
         return None;
     }
+    // Once sent, the target may take the text, so even a newer change of focus waits for the
+    // answer. Without it, the next pull would take this text for the target's own and put it over
+    // what was copied here meanwhile.
     match guest::clipboard_set(session, &text).await {
         Ok(ClipboardStatus::Ok) => {
             tracing::debug!("clipboard sent to the target");
@@ -149,9 +140,14 @@ async fn pull_clipboard(
     local: &mut arboard::Clipboard,
     session: &Session,
     shared: &str,
+    mut latest: watch::Receiver<Option<Exchange>>,
 ) -> Option<String> {
-    let content = guest::clipboard_get(session)
-        .await
+    let content = tokio::select! {
+        biased;
+        _ = latest.changed() => return None,
+        content = guest::clipboard_get(session) => content,
+    };
+    let content = content
         .inspect_err(|err| tracing::warn!(%err, "reading the target's clipboard failed"))
         .ok()?;
     if content.status != ClipboardStatus::Ok {

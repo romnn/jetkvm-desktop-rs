@@ -138,17 +138,23 @@ impl Inbox {
     }
 
     /// Drops what was pressed and scrolled since the last frame, for which the window did not
-    /// show what it was meant for; egui still hears of every release.
+    /// show what it was meant for.
+    ///
+    /// egui may still wait for a release, of which the first is enough: each takes a frame.
     fn forget_presses(&self) {
-        self.waiting.lock().input.events.retain(|event| {
-            !matches!(
-                event,
-                egui::Event::PointerButton { pressed: true, .. }
-                    | egui::Event::Key { pressed: true, .. }
-                    | egui::Event::MouseWheel { .. }
-                    | egui::Event::Text(_)
-            )
+        let mut released = false;
+        let events = &mut self.waiting.lock().input.events;
+        events.retain(|event| match event {
+            egui::Event::PointerButton { pressed: true, .. }
+            | egui::Event::Key { pressed: true, .. }
+            | egui::Event::MouseWheel { .. }
+            | egui::Event::Text(_) => false,
+            egui::Event::PointerButton { pressed: false, .. } => {
+                !std::mem::replace(&mut released, true)
+            }
+            _ => true,
         });
+        drop_stale_moves(events);
     }
 }
 
@@ -465,6 +471,37 @@ mod tests {
                 eq(&vec![moved(2.0), press(true)]),
                 eq(&vec![press(false)]),
                 eq(&vec![moved(4.0)]),
+                is_empty(),
+            ]
+        );
+    }
+
+    /// However often a window that cannot draw is clicked, the next click waits for one frame at
+    /// most.
+    #[gtest]
+    fn clicks_on_a_window_that_cannot_draw_leave_one_release() {
+        let inbox = inbox();
+        for x in [1.0, 2.0, 3.0] {
+            let pos = pos2(x, 0.0);
+            inbox.put_input(RawInput {
+                events: vec![
+                    Event::PointerMoved(pos),
+                    button(pos, true),
+                    button(pos, false),
+                ],
+                ..RawInput::default()
+            });
+            inbox.forget_presses();
+        }
+        let frames: Vec<_> = (0..3).map(|_| inbox.take().1.events).collect();
+        expect_that!(
+            frames,
+            elements_are![
+                eq(&vec![
+                    Event::PointerMoved(pos2(1.0, 0.0)),
+                    button(pos2(1.0, 0.0), false)
+                ]),
+                eq(&vec![Event::PointerMoved(pos2(3.0, 0.0))]),
                 is_empty(),
             ]
         );
