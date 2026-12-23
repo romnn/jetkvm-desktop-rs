@@ -8,8 +8,8 @@ use ash::vk;
 use parking_lot::Mutex;
 use wgpu::hal;
 
-use super::queues::{FamilyCaps, QueuePlan};
-use super::{DeviceFeatures, SharedVulkan, VideoContext};
+use super::queues::{FamilyCaps, QueuePlan, WGPU_FAMILY};
+use super::{DeviceFeatures, SharedVulkan, VideoContext, own_queue};
 use crate::decode::{Acceleration, GraphicsDevice};
 
 const VIDEO_QUEUE: &CStr = c"VK_KHR_video_queue";
@@ -252,7 +252,7 @@ fn open_shared(adapter: &wgpu::Adapter) -> Option<GraphicsDevice> {
 }
 
 /// Opens the HAL device with `wgpu`'s extensions, features and queue, the first of family 0,
-/// and those `support` lists.
+/// and those `support` lists, and has `wgpu` wait for its own queue alone.
 fn open_hal(
     hal_adapter: &hal::vulkan::Adapter,
     support: &VideoSupport,
@@ -265,15 +265,19 @@ fn open_hal(
         features,
         queues,
     } = support;
-    // The feature structs stay on the stack across `open_with_callback`, which reads their
-    // `p_next` chain.
-    let mut synchronization2 =
-        vk::PhysicalDeviceSynchronization2Features::default().synchronization2(true);
-    let mut ycbcr = vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default()
-        .sampler_ycbcr_conversion(features.sampler_ycbcr_conversion);
-    let mut maintenance1 = vk::PhysicalDeviceVideoMaintenance1FeaturesKHR::default()
-        .video_maintenance1(features.video_maintenance1);
-    let queue_infos: Vec<vk::DeviceQueueCreateInfo<'static>> = std::iter::once(0)
+    let mut enabled_extensions = hal_adapter.required_device_extensions(required_features);
+    let mut wgpu_features =
+        hal_adapter.physical_device_features(&enabled_extensions, required_features);
+    for extension in extensions {
+        if !enabled_extensions.contains(extension) {
+            enabled_extensions.push(extension);
+        }
+    }
+    let extension_names: Vec<_> = enabled_extensions
+        .iter()
+        .map(|name| name.as_ptr())
+        .collect();
+    let queue_infos: Vec<_> = std::iter::once(WGPU_FAMILY)
         .chain(queues.families.iter().map(|family| family.index))
         .map(|index| {
             vk::DeviceQueueCreateInfo::default()
@@ -281,31 +285,51 @@ fn open_hal(
                 .queue_priorities(&QUEUE_PRIORITIES)
         })
         .collect();
+    let mut synchronization2 =
+        vk::PhysicalDeviceSynchronization2Features::default().synchronization2(true);
+    let mut ycbcr = vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default()
+        .sampler_ycbcr_conversion(features.sampler_ycbcr_conversion);
+    let mut maintenance1 = vk::PhysicalDeviceVideoMaintenance1FeaturesKHR::default()
+        .video_maintenance1(features.video_maintenance1);
+    let mut info = vk::DeviceCreateInfo::default()
+        .queue_create_infos(&queue_infos)
+        .enabled_extension_names(&extension_names)
+        .push_next(&mut synchronization2);
+    if features.sampler_ycbcr_conversion {
+        info = info.push_next(&mut ycbcr);
+    }
+    if features.video_maintenance1 {
+        info = info.push_next(&mut maintenance1);
+    }
+    let info = wgpu_features.add_to_device_create(info);
 
-    // SAFETY: every extension and feature added was found supported by `probe`, none of
-    // `wgpu`'s is removed, and family 0, on which `wgpu` takes queue 0, keeps its queue.
+    let instance = hal_adapter.shared_instance();
+    // SAFETY: `info` chains locals that outlive the call, and `probe` found every extension
+    // and feature it adds to `wgpu`'s supported.
+    let raw = unsafe {
+        instance
+            .raw_instance()
+            .create_device(hal_adapter.raw_physical_device(), &info, None)
+    }
+    .inspect_err(|err| tracing::warn!(%err, "opening the shared vulkan device failed"))
+    .ok()?;
+    // SAFETY: the device was just created with `queue_infos`, and the plan keeps the decoder
+    // out of `wgpu`'s family.
+    let raw = unsafe { own_queue::wait_for_own_queue_only(&raw) };
+    // SAFETY: the device was just created from this adapter with `wgpu`'s extensions and
+    // features and a queue in its family, and `wgpu` takes it over.
     unsafe {
-        hal_adapter.open_with_callback(
+        hal_adapter.device_from_raw(
+            raw,
+            None,
+            &enabled_extensions,
             required_features,
             limits,
             memory_hints,
-            Some(Box::new(|arguments| {
-                for extension in extensions {
-                    if !arguments.extensions.contains(extension) {
-                        arguments.extensions.push(extension);
-                    }
-                }
-                arguments.queue_create_infos.clone_from(&queue_infos);
-                *arguments.create_info = arguments.create_info.push_next(&mut synchronization2);
-                if features.sampler_ycbcr_conversion {
-                    *arguments.create_info = arguments.create_info.push_next(&mut ycbcr);
-                }
-                if features.video_maintenance1 {
-                    *arguments.create_info = arguments.create_info.push_next(&mut maintenance1);
-                }
-            })),
+            WGPU_FAMILY,
+            0,
         )
     }
-    .inspect_err(|err| tracing::warn!(%err, "opening the shared vulkan device failed"))
+    .inspect_err(|err| tracing::warn!(%err, "wrapping the shared vulkan device failed"))
     .ok()
 }
