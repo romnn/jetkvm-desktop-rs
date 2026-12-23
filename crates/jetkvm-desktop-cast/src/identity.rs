@@ -1,0 +1,287 @@
+//! Who this computer is to the TVs, and which TVs it knows.
+//!
+//! One file holds all of it as PEM: the computer's RSA key and certificate, which the TVs
+//! remember, and then the certificate of each paired TV.
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use aws_lc_rs::digest;
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{
+    KeyPair as _, RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_SHA256, RsaKeyPair, UnparsedPublicKey,
+};
+use pem::Pem;
+use rcgen::{CertificateParams, KeyPair, PKCS_RSA_SHA256, RsaKeySize};
+use x509_parser::prelude::{FromDer as _, X509Certificate};
+
+const CERTIFICATE: &str = "CERTIFICATE";
+const PRIVATE_KEY: &str = "PRIVATE KEY";
+
+/// Why the computer's identity cannot be used.
+#[derive(Debug, thiserror::Error)]
+pub enum IdentityError {
+    /// The file cannot be read.
+    #[error("reading {path} failed")]
+    Read {
+        /// The file.
+        path: PathBuf,
+        /// What went wrong.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The file cannot be written.
+    #[error("writing {path} failed")]
+    Write {
+        /// The file.
+        path: PathBuf,
+        /// What went wrong.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The file holds no key and certificate this computer can use.
+    #[error("{path} holds no usable key and certificate; delete it to start over")]
+    Malformed {
+        /// The file.
+        path: PathBuf,
+    },
+    /// A new key or certificate cannot be made.
+    #[error("creating a key and certificate failed")]
+    Create(#[from] rcgen::Error),
+}
+
+/// An X.509 certificate with an RSA key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Certificate {
+    der: Vec<u8>,
+    signature: Vec<u8>,
+    public_key: Vec<u8>,
+}
+
+impl Certificate {
+    /// Reads the certificate in `der`, or `None` when it is none.
+    pub(crate) fn from_der(der: &[u8]) -> Option<Self> {
+        let (rest, certificate) = X509Certificate::from_der(der).ok()?;
+        rest.is_empty().then(|| Self {
+            der: der.to_vec(),
+            signature: certificate.signature_value.data.to_vec(),
+            public_key: certificate.public_key().subject_public_key.data.to_vec(),
+        })
+    }
+
+    /// Reads the certificate in `text`, or `None` when it is none.
+    pub(crate) fn from_pem(text: &[u8]) -> Option<Self> {
+        let block = pem::parse(text).ok()?;
+        (block.tag() == CERTIFICATE).then(|| Self::from_der(block.contents()))?
+    }
+
+    pub(crate) fn pem(&self) -> String {
+        pem::encode(&Pem::new(CERTIFICATE, self.der.clone()))
+    }
+
+    pub(crate) fn der(&self) -> &[u8] {
+        &self.der
+    }
+
+    /// The signature its issuer put on it.
+    pub(crate) fn signature(&self) -> &[u8] {
+        &self.signature
+    }
+
+    /// Whether the owner of the certificate's key signed `message`.
+    pub(crate) fn signed(&self, message: &[u8], signature: &[u8]) -> bool {
+        UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, &self.public_key)
+            .verify(message, signature)
+            .is_ok()
+    }
+}
+
+/// The computer's key and certificate, and the TVs paired with it.
+pub(crate) struct Identity {
+    path: PathBuf,
+    key_der: Vec<u8>,
+    key: RsaKeyPair,
+    certificate: Certificate,
+    paired: Vec<Certificate>,
+}
+
+impl Identity {
+    /// Reads the identity in the file at `path`, or creates it.
+    pub(crate) fn open(path: &Path) -> Result<Self, IdentityError> {
+        match std::fs::read(path) {
+            Ok(text) => Self::parse(path, &text).ok_or_else(|| IdentityError::Malformed {
+                path: path.to_owned(),
+            }),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::create(path),
+            Err(source) => Err(IdentityError::Read {
+                path: path.to_owned(),
+                source,
+            }),
+        }
+    }
+
+    fn parse(path: &Path, text: &[u8]) -> Option<Self> {
+        let blocks = pem::parse_many(text).ok()?;
+        let (key, certificates) = blocks.split_first()?;
+        let mut certificates = certificates
+            .iter()
+            .map(|block| Certificate::from_der(block.contents()));
+        let certificate = certificates.next()??;
+        let paired = certificates.collect::<Option<_>>()?;
+        let key_pair = RsaKeyPair::from_pkcs8(key.contents()).ok()?;
+        (key_pair.public_key().as_ref() == certificate.public_key).then(|| Self {
+            path: path.to_owned(),
+            key_der: key.contents().to_vec(),
+            key: key_pair,
+            certificate,
+            paired,
+        })
+    }
+
+    fn create(path: &Path) -> Result<Self, IdentityError> {
+        let malformed = || IdentityError::Malformed {
+            path: path.to_owned(),
+        };
+        let key = KeyPair::generate_rsa_for(&PKCS_RSA_SHA256, RsaKeySize::_2048)?;
+        let certificate = CertificateParams::default().self_signed(&key)?;
+        let identity = Self {
+            path: path.to_owned(),
+            key: RsaKeyPair::from_pkcs8(&key.serialize_der()).map_err(|_| malformed())?,
+            key_der: key.serialize_der(),
+            certificate: Certificate::from_der(certificate.der()).ok_or_else(malformed)?,
+            paired: Vec::new(),
+        };
+        identity.save()?;
+        Ok(identity)
+    }
+
+    /// Replaces the file in one step, readable by its owner alone.
+    fn save(&self) -> Result<(), IdentityError> {
+        let blocks: Vec<_> = std::iter::once(Pem::new(PRIVATE_KEY, self.key_der.clone()))
+            .chain(
+                std::iter::once(&self.certificate)
+                    .chain(&self.paired)
+                    .map(|certificate| Pem::new(CERTIFICATE, certificate.der.clone())),
+            )
+            .collect();
+        let write = || {
+            let directory = self.path.parent().unwrap_or(Path::new("."));
+            std::fs::create_dir_all(directory)?;
+            // A temporary file is its owner's alone on Unix, and lies in the user's own
+            // directory on Windows.
+            let mut file = tempfile::NamedTempFile::new_in(directory)?;
+            file.write_all(pem::encode_many(&blocks).as_bytes())?;
+            file.as_file().sync_all()?;
+            file.persist(&self.path)?;
+            Ok(())
+        };
+        write().map_err(|source| IdentityError::Write {
+            path: self.path.clone(),
+            source,
+        })
+    }
+
+    pub(crate) fn certificate(&self) -> &Certificate {
+        &self.certificate
+    }
+
+    pub(crate) fn key_der(&self) -> &[u8] {
+        &self.key_der
+    }
+
+    /// A name for this computer that stays the same as long as its certificate.
+    pub(crate) fn id(&self) -> String {
+        let hash = digest::digest(&digest::SHA256, self.certificate.der());
+        hex::encode(hash.as_ref().first_chunk::<8>().unwrap_or(&[0; 8]))
+    }
+
+    /// Signs `message` with the computer's key, or returns `None` when that fails.
+    pub(crate) fn sign(&self, message: &[u8]) -> Option<Vec<u8>> {
+        let mut signature = vec![0; self.key.public_modulus_len()];
+        self.key
+            .sign(
+                &RSA_PKCS1_SHA256,
+                &SystemRandom::new(),
+                message,
+                &mut signature,
+            )
+            .ok()?;
+        Some(signature)
+    }
+
+    pub(crate) fn paired(&self) -> &[Certificate] {
+        &self.paired
+    }
+
+    pub(crate) fn is_paired(&self, certificate: &[u8]) -> bool {
+        self.paired.iter().any(|tv| tv.der == certificate)
+    }
+
+    pub(crate) fn pair(&mut self, tv: Certificate) -> Result<(), IdentityError> {
+        if !self.is_paired(&tv.der) {
+            self.paired.push(tv);
+        }
+        self.save()
+    }
+
+    pub(crate) fn forget_all(&mut self) -> Result<(), IdentityError> {
+        self.paired.clear();
+        self.save()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+
+    /// The key, the certificate and the paired TVs are the same after a restart, and only the
+    /// user can read the file.
+    #[test]
+    fn an_identity_and_its_tvs_survive_a_restart() -> googletest::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("tv").join("identity.pem");
+        let mut identity = Identity::open(&path)?;
+        let tv = Identity::open(&directory.path().join("tv.pem"))?;
+        identity.pair(tv.certificate().clone())?;
+
+        let mut again = Identity::open(&path)?;
+        assert_that!(again.id(), eq(&identity.id()));
+        assert_that!(again.is_paired(tv.certificate().der()), eq(true));
+        let signature = again.sign(b"message").or_fail()?;
+        assert_that!(
+            identity.certificate().signed(b"message", &signature),
+            eq(true)
+        );
+        assert_that!(
+            identity.certificate().signed(b"other", &signature),
+            eq(false)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_that!(
+                std::fs::metadata(&path)?.permissions().mode() & 0o777,
+                eq(0o600)
+            );
+        }
+
+        again.forget_all()?;
+        assert_that!(Identity::open(&path)?.paired(), is_empty());
+        Ok(())
+    }
+
+    /// A damaged file is reported and left alone, as a new identity would unpair every TV.
+    #[test]
+    fn a_damaged_file_is_not_replaced() -> googletest::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("identity.pem");
+        std::fs::write(&path, "not a key")?;
+        assert_that!(
+            Identity::open(&path).err(),
+            some(matches_pattern!(IdentityError::Malformed { .. }))
+        );
+        assert_that!(std::fs::read_to_string(&path)?, eq("not a key"));
+        Ok(())
+    }
+}

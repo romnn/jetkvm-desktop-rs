@@ -6,7 +6,7 @@
 //! JetKVM.
 //! See [ADR 13](../../../../adr/0013-audio-plays-only-where-it-cannot-loop.md).
 
-mod codec;
+pub mod codec;
 mod player;
 mod playout;
 mod resample;

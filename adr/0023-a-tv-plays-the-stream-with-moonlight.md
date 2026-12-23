@@ -1,0 +1,79 @@
+# 23. A TV plays the stream with Moonlight, from a crate of its own
+
+**Status:** proposed · **Date:** 2026-12-23
+
+Extends [ADR 2](0002-only-the-app-crate-knows-the-ui-toolkit.md) with a crate.
+
+## Context
+
+The target's picture and sound should also play on a TV, an Apple TV first, with as little delay as
+possible.
+The JetKVM serves one client at a time, so the app has to pass on what it receives.
+
+A TV app of our own would have to be written for each platform and brought into its store.
+AirPlay has no maintained open implementation that sends a live screen, and Google Cast buffers for a
+fixed delay and does not reach an Apple TV.
+[Moonlight](https://moonlight-stream.org) is an open-source app for playing games from another
+computer with little delay, in the stores for Apple TV, Google TV and the Fire TV devices that run
+Android.
+
+## Decision
+
+**`jetkvm-desktop-cast` speaks Moonlight's protocol as the computer it plays from.**
+It takes encoded pictures and samples of sound, and knows no window, UI, decoder or JetKVM protocol,
+which `depfence.toml` enforces.
+The app connects it to the sessions, in `tv.rs`, and to the side window's settings.
+
+- **The pictures are passed on as they are**, without decoding and encoding them again.
+  Only a keyframe gets the newest parameter sets in front of it, and nothing else, as Moonlight finds
+  it by them and the session may hand them over as a unit of their own.
+  The sound is encoded again, as the JetKVM sends G.722 and Moonlight plays only Opus.
+- **The viewer comes first** ([ADR 9](0009-latency-first-reliable-on-every-machine.md)).
+  The session hands each access unit to the decoder's queue and then to the TV's, without waiting for
+  either.
+  Everything else runs on a thread of its own, and a TV that cannot keep up loses only its own
+  pictures.
+  It is taken from the session and not from the decoder, whose queue drops what the TV could still
+  use.
+- **A TV's keyframes are few.**
+  A keyframe request pauses the viewer for some 300 ms
+  ([ADR 16](0016-a-loss-is-resent-or-costs-one-keyframe.md)).
+  A TV may cause one when it starts, and then after growing pauses, of up to ten seconds.
+  A gap in what the JetKVM sent is the decoder's to ask for, not the TV's too.
+- **Only paired TVs, and only encrypted.**
+  It is off until the user turns it on, and then answers only private networks.
+  The ports of the stream itself are open only while a TV plays, on the address of this computer the
+  TV reached: from another one, which a computer with two network connections may pick by itself, the
+  TV takes nothing.
+  A TV pairs by the PIN it shows, which both sides prove to know, and launches the stream over HTTPS
+  with its certificate.
+  The launch carries the key that encrypts the pictures, the sound and the control channel; a TV
+  whose Moonlight does not encrypt all three is refused.
+- **The protocol follows [moonshine](https://github.com/hgaiser/moonshine)**, a host in Rust under the
+  BSD 2-Clause License.
+  It is an application with a compositor of its own, so the crate cannot depend on it.
+  Nothing comes from Sunshine or Moonlight itself, which are under the GPL.
+
+Established crates do what is not specific to this protocol
+([ADR 15](0015-established-crates-over-our-own.md)): `hyper` and `rustls` for the web server, `rcgen`
+for the certificate, `aws-lc-rs` for the cryptography, `mdns-sd` for being found, `rusty_enet` for the
+control channel, `fec-rs` for the parity and `opus-rs` for the sound.
+`fec-rs` is young, but its matrix is the one Moonlight decodes; `opus-rs` is a port of libopus without
+C, which no release build has to compile.
+RTSP is read by hand, as Moonlight's leaves out what the general parsers require.
+
+## Consequences
+
+- One TV plays at a time, and the last one to start wins.
+- The TV shows the size, rate and codec the JetKVM sends, whatever it asks for.
+  It cannot play a codec it does not know, and is told so.
+- Moonlight controls nothing on the target: its input is ignored.
+- The ports are Moonlight's and cannot be chosen, so Sunshine cannot run on the same computer
+  meanwhile.
+- Chromecasts without Google TV and Fire TV devices with Vega OS have no Moonlight.
+- The sound is speech-grade, as the JetKVM's is.
+
+## References
+
+- `crates/jetkvm-desktop-cast/`, `crates/jetkvm-desktop/src/tv.rs`, and `Tap` in
+  `crates/jetkvm-desktop-client/src/session/mod.rs`.

@@ -1,6 +1,6 @@
 # 2. Three crates, and only the app crate knows the window toolkit and the UI library
 
-**Status:** proposed · **Date:** 2026-12-18
+**Status:** proposed, extended by [ADR 23](0023-a-tv-plays-the-stream-with-moonlight.md) · **Date:** 2026-12-18
 
 ## Context
 

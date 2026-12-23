@@ -181,6 +181,7 @@ scaling = "bilinear"
 | `audio` | `true` | `false` starts muted; `--no-audio` asks the device for none at all |
 | `always-on-top` | `false` | whether the side window stays above other windows, which Wayland does not offer |
 | `side-window` | `true` | whether the side window opens at the start |
+| `tv` | `false` | whether [a TV](#tv) can play the stream |
 | `software-decoding` | `false` | decodes the video on the CPU |
 | `cipher` | `"aes128-cm"` | the preferred SRTP cipher |
 | `mqtt-broker` | the device's | `host[:port]` to read the JetKVM's temperature, load and memory from |
@@ -190,8 +191,8 @@ scaling = "bilinear"
   `office`.
   The `machine` commands take its name as well.
   A name has only letters, digits, `-` and `_`, and wins over a host of the same name.
-- **What you change in the side window is saved**: the audio, the scaling and always on top, for the
-  connection if it is in the file, and otherwise for every JetKVM.
+- **What you change in the side window is saved**: the audio, the scaling, the TV and always on top,
+  for the connection if it is in the file, and otherwise for every JetKVM.
   Everything else in the file stays as you wrote it.
 - **Another file** can be named with `-c <file>`.
   Without it, a `jetkvm-desktop.toml` in the working directory comes before your own file.
@@ -240,6 +241,27 @@ Limits:
 - **A JetKVM attached to this computer whose live USB identity differs from the one it reported
   when the connection started**, after a change of its identity that failed or came later, can
   escape both rules, and the audio could then loop back through it.
+
+## TV
+
+A TV can play what the target shows and plays, with little delay, through the free
+[Moonlight](https://moonlight-stream.org) app, for Apple TV, Google TV, and Fire TV devices that run
+Android.
+
+1. Install Moonlight on the TV, from its app store.
+2. Turn on **Stream to a TV** in the settings of the side window.
+3. Open Moonlight and choose **JetKVM**, which appears by itself on the same network.
+4. The first time, the TV shows a PIN: enter it in the settings.
+
+- **Keep the app open**, as the picture passes through it; the viewer can be minimized.
+- **The TV gets the picture as the JetKVM sends it**, so choose its size and frame rate in Moonlight's
+  settings, and H.265 (HEVC) for 4K.
+- **Only TVs you paired** can play it, and everything they get is encrypted.
+  **Forget** in the settings unpairs them all.
+- **If the TV does not find it**, a firewall may be in the way: it needs the TCP ports 47984, 47989 and
+  48010, and the UDP ports 5353 and 47998 to 48000.
+  [Sunshine](https://github.com/LizardByte/Sunshine) uses the same ports and cannot run meanwhile.
+- **Moonlight controls nothing here**: a remote or gamepad does not reach the target.
 
 ## OS Services
 

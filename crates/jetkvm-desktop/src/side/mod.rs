@@ -176,12 +176,21 @@ impl SideWindow {
     }
 }
 
-/// Whether `key` moves between the window's controls or uses one.
+/// Whether `key` moves between the window's controls or uses one, such as the field for a TV's
+/// PIN.
 fn operates(key: &Key) -> bool {
-    matches!(
-        key,
-        Key::Named(NamedKey::Tab | NamedKey::Enter | NamedKey::Space | NamedKey::Escape)
-    )
+    match key {
+        Key::Named(key) => matches!(
+            key,
+            NamedKey::Tab
+                | NamedKey::Enter
+                | NamedKey::Space
+                | NamedKey::Escape
+                | NamedKey::Backspace
+        ),
+        Key::Character(text) => text.chars().all(|character| character.is_ascii_digit()),
+        Key::Unidentified(_) | Key::Dead(_) => false,
+    }
 }
 
 /// Where the side window stands to the right of the `viewer`, if the platform tells where that

@@ -11,6 +11,11 @@ root = "jetkvm-desktop-video"
 crates = ["winit", "egui", "egui-*", "jetkvm-desktop-client", "str0m"]
 reason = "the video crate decodes and draws frames and knows no window toolkit, UI or connection"
 
+[[tool.cargo.forbid]]
+root = "jetkvm-desktop-cast"
+crates = ["winit", "wgpu", "egui", "egui-*", "jetkvm-desktop-client", "jetkvm-desktop-video", "jetkvm-desktop-ffmpeg-sys", "str0m"]
+reason = "the cast crate streams to TVs and knows no window, renderer, decoder, UI or JetKVM"
+
 [[tool.cargo.restrict]]
 crate = "winit"
 only = ["jetkvm-desktop"]

@@ -42,6 +42,7 @@ use crate::pipeline::{DecoderOutput, Fate, PictureReport, ReadyFrame};
 use crate::side::history::{History, Values};
 use crate::side::snapshot::{Action, Snapshot, Stream, device_problem};
 use crate::side::{Graphics, Next, Side, SideWindow};
+use crate::tv::Tv;
 use crate::{Playback, Preferences, UserEvent, prompts};
 
 /// How long a redraw that has to wait for the GPU lets pass before it looks again.
@@ -93,6 +94,7 @@ pub struct App {
     side_on_top: bool,
     /// Whether the viewer offers to open the side window again.
     side_offered: bool,
+    tv: Tv,
     pointer: Pointer,
     scroll: ScrollAccumulator,
     clipboard: ClipboardSync,
@@ -214,7 +216,12 @@ impl App {
             cipher,
             always_on_top,
             side_window,
+            tv,
         } = preferences;
+        let mut streaming = Tv::new(proxy.clone());
+        if tv {
+            streaming.switch(true);
+        }
         Self {
             machine: Machine::new(address.clone(), &proxy),
             clipboard: ClipboardSync::new(&runtime),
@@ -242,6 +249,7 @@ impl App {
             side_at_start: side_window,
             side_on_top: always_on_top,
             side_offered: false,
+            tv: streaming,
             pointer: Pointer::default(),
             scroll: ScrollAccumulator::default(),
             transfers: Vec::new(),
@@ -395,6 +403,7 @@ impl App {
                 .as_ref()
                 .filter(|view| !view.on_wayland())
                 .map(|_| self.side_on_top),
+            tv: self.tv.state().clone(),
         }
     }
 
@@ -805,6 +814,15 @@ impl App {
                     ..Settings::default()
                 });
             }
+            Action::StreamToTvs(on) => {
+                self.tv.switch(on);
+                self.save(Settings {
+                    tv: Some(on),
+                    ..Settings::default()
+                });
+            }
+            Action::EnterPin(pin) => self.tv.enter_pin(pin),
+            Action::ForgetTvs => self.tv.forget_tvs(),
             Action::Ask(offer) => self.ask(event_loop, offer),
             Action::Answer { question, send } => {
                 if let Some(offer) = self.machine.answer(question, send)
@@ -1232,6 +1250,7 @@ impl ApplicationHandler<UserEvent> for App {
     /// which they, their surfaces and their clipboards use to the end.
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.side = Side::Closed;
+        self.tv.switch(false);
         self.view = None;
     }
 
@@ -1253,6 +1272,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.proxy.clone(),
                     broker,
                     self.playback.audio,
+                    self.tv.outlet(),
                 ));
                 if self.side_at_start {
                     self.show_side(event_loop, false);
@@ -1363,6 +1383,13 @@ impl ApplicationHandler<UserEvent> for App {
                 event_loop.exit();
             }
             UserEvent::PowerSent(outcome) => self.machine.on_sent(outcome),
+            UserEvent::Tv(event) => {
+                if self.tv.on_event(event)
+                    && let Some(session) = &self.session
+                {
+                    session.request_keyframe();
+                }
+            }
         }
         self.update_side();
         if let Some(view) = &self.view {
