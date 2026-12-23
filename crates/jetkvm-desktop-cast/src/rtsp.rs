@@ -132,10 +132,7 @@ async fn play(host: &Host<'_>, orders: &mpsc::UnboundedSender<Order>, tv: IpAddr
         return false;
     };
     let (playing, played) = oneshot::channel();
-    let order = Order {
-        stream: Box::new(stream),
-        playing,
-    };
+    let order = Order { stream, playing };
     orders.send(order).is_ok() && played.await.is_ok()
 }
 

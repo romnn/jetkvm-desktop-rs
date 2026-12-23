@@ -230,9 +230,10 @@ impl<'a> Host<'a> {
             let asking = state.pairing.take_if(|asking| asking.request.tv == tv);
             let pairing = asking.ok_or(PairingError::Unexpected)?.pairing;
             let certificate = pairing.finish(secret)?;
-            if let Err(err) = state.identity.pair(certificate) {
-                tracing::warn!(%err, "the paired TV is not saved yet");
-            }
+            let saved = state.identity.pair(certificate);
+            saved
+                .inspect_err(|err| tracing::error!(?err, "a TV cannot be paired"))
+                .map_err(|_| PairingError::Unsaved)?;
             tracing::info!(%tv, "paired a TV");
             Ok(())
         })

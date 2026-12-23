@@ -58,6 +58,7 @@ The app connects it to the sessions, in `tv.rs`, and to the side window's settin
   the stream's TV.
   Forgetting the TVs ends all there is of them, and serving them begins anew once the file no longer
   names them; while it cannot be written, streaming stays off and says why.
+  A TV is paired only once the file names it.
 - **One task owns a stream, from its first port to its last.**
   It opens all ports before it tells the TV that it plays, and closes all of them before the next
   stream begins.

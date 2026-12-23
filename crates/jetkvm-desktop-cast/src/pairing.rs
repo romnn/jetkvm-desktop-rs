@@ -25,6 +25,9 @@ pub(crate) enum PairingError {
     /// The TV does not know the PIN, or is not the one that asked to pair.
     #[error("the TV did not prove that it knows the PIN")]
     Unproven,
+    /// The TV cannot be remembered.
+    #[error("the pairing cannot be saved")]
+    Unsaved,
     /// A cryptographic operation failed.
     #[error("the cryptography failed")]
     Crypto,

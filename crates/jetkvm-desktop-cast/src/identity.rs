@@ -151,16 +151,16 @@ impl Identity {
             certificate: Certificate::from_der(certificate.der()).ok_or_else(malformed)?,
             paired: Vec::new(),
         };
-        identity.save()?;
+        identity.save(&[])?;
         Ok(identity)
     }
 
-    /// Replaces the file in one step, readable by its owner alone.
-    pub(crate) fn save(&self) -> Result<(), IdentityError> {
+    /// Replaces the file in one step, with these `paired` TVs, readable by its owner alone.
+    fn save(&self, paired: &[Certificate]) -> Result<(), IdentityError> {
         let blocks: Vec<_> = std::iter::once(Pem::new(PRIVATE_KEY, self.key_der.clone()))
             .chain(
                 std::iter::once(&self.certificate)
-                    .chain(&self.paired)
+                    .chain(paired)
                     .map(|certificate| Pem::new(CERTIFICATE, certificate.der.clone())),
             )
             .collect();
@@ -217,16 +217,23 @@ impl Identity {
         self.paired.iter().any(|tv| tv.der == certificate)
     }
 
+    /// Pairs `tv`, unless that cannot be saved.
     pub(crate) fn pair(&mut self, tv: Certificate) -> Result<(), IdentityError> {
-        if !self.is_paired(&tv.der) {
-            self.paired.push(tv);
+        if self.is_paired(&tv.der) {
+            return Ok(());
         }
-        self.save()
+        self.replace_paired(self.paired.iter().cloned().chain([tv]).collect())
     }
 
+    /// Forgets every paired TV, unless that cannot be saved.
     pub(crate) fn forget_all(&mut self) -> Result<(), IdentityError> {
-        self.paired.clear();
-        self.save()
+        self.replace_paired(Vec::new())
+    }
+
+    fn replace_paired(&mut self, paired: Vec<Certificate>) -> Result<(), IdentityError> {
+        self.save(&paired)?;
+        self.paired = paired;
+        Ok(())
     }
 }
 
@@ -268,6 +275,24 @@ mod tests {
 
         again.forget_all()?;
         assert_that!(Identity::open(&path)?.paired(), is_empty());
+        Ok(())
+    }
+
+    /// A TV whose pairing cannot be saved is not paired.
+    #[test]
+    fn only_a_saved_pairing_counts() -> googletest::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("identity.pem");
+        let mut identity = Identity::open(&path)?;
+        let tv = Identity::open(&directory.path().join("tv.pem"))?;
+        // A file cannot replace a directory.
+        std::fs::remove_file(&path)?;
+        std::fs::create_dir(&path)?;
+        assert_that!(identity.pair(tv.certificate().clone()), err(anything()));
+        assert_that!(identity.paired(), is_empty());
+        std::fs::remove_dir(&path)?;
+        identity.pair(tv.certificate().clone())?;
+        assert_that!(identity.paired(), len(eq(1)));
         Ok(())
     }
 

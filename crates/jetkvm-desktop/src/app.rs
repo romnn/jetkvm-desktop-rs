@@ -408,6 +408,13 @@ impl App {
         }
     }
 
+    /// Asks the JetKVM for a keyframe, which the TV needs.
+    fn request_keyframe(&self) {
+        if let Some(session) = &self.session {
+            session.request_keyframe();
+        }
+    }
+
     /// Brings the side window up to date, if it is open.
     fn update_side(&self) {
         if let Side::Open(side) = &self.side {
@@ -1384,12 +1391,12 @@ impl ApplicationHandler<UserEvent> for App {
                 event_loop.exit();
             }
             UserEvent::PowerSent(outcome) => self.machine.on_sent(outcome),
-            UserEvent::TvNews => self.tv.take_news(),
-            UserEvent::TvNeedsKeyframe => {
-                if let Some(session) = &self.session {
-                    session.request_keyframe();
-                }
+            // Neither of the TV's two changes the viewer.
+            UserEvent::TvNews => {
+                self.tv.take_news();
+                return self.update_side();
             }
+            UserEvent::TvNeedsKeyframe => return self.request_keyframe(),
         }
         self.update_side();
         if let Some(view) = &self.view {

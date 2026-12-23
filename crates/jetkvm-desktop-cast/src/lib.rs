@@ -344,12 +344,10 @@ impl<P> Worker<P> {
             let ended = match command {
                 Command::Switch(true) => self.serve_tvs().await,
                 Command::Switch(false) => Ok(()),
+                // It was switched off or failed just before; the next time begins without them.
                 Command::ForgetTvs => {
                     self.forgetting = true;
-                    match open_identity(&self.options.identity, &mut self.forgetting) {
-                        Ok(_) => continue,
-                        Err(err) => Err(err.into()),
-                    }
+                    continue;
                 }
                 // Nothing waits for it any more.
                 Command::EnterPin { .. } => continue,

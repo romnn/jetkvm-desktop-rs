@@ -34,7 +34,7 @@ impl Stream {
 /// To play a stream in place of any other.
 #[derive(Debug)]
 pub(crate) struct Order {
-    pub(crate) stream: Box<Stream>,
+    pub(crate) stream: Stream,
     /// Told once the stream is there for the TV, and dropped when it cannot be.
     pub(crate) playing: oneshot::Sender<()>,
 }
@@ -74,7 +74,7 @@ async fn play<P>(
     sounds: &mut Sounds<P>,
 ) -> Option<Order> {
     // The TV is refused when one of them is missing.
-    let Stream { launch, format } = &*stream;
+    let Stream { launch, format } = &stream;
     let mut control = Channel::new(stream.bind(CONTROL_PORT).await?, launch)?;
     let video = Port::open(&stream, VIDEO_PORT, launch.video_ping).await?;
     let audio = Port::open(&stream, AUDIO_PORT, launch.audio_ping).await?;

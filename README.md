@@ -259,6 +259,8 @@ Android.
   stereo sound: an Android TV may refuse a picture larger than what is set there.
 - **Only TVs you paired** can play it, and the picture and the sound are encrypted.
   **Forget** in the settings unpairs them all.
+- **If the TV calls a correct PIN incorrect**, pair again: Moonlight for Linux refuses about one in
+  seventeen, and the next try has a new one.
 - **If the TV does not find it**, a firewall may be in the way: it needs the TCP ports 47984, 47989 and
   48010, and the UDP ports 5353 and 47998 to 48000.
   [Sunshine](https://github.com/LizardByte/Sunshine) uses the same ports and cannot run meanwhile.
