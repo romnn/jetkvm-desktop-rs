@@ -3,7 +3,8 @@
 <p align="center">A native desktop client for JetKVM devices.</p>
 
 <p align="center">
-    <a href="#install">Install</a> · <a href="#usage">Usage</a> · <a href="#audio">Audio</a> ·
+    <a href="#install">Install</a> · <a href="#usage">Usage</a> ·
+    <a href="#settings-file">Settings file</a> · <a href="#audio">Audio</a> ·
     <a href="#os-services">OS Services</a> · <a href="#power-control">Power control</a>
 </p>
 
@@ -90,7 +91,8 @@ rustup default stable-x86_64-pc-windows-gnu
 
 ## Usage
 
-Start it with the device's address, or set `JETKVM_ADDRESS`:
+Start it with the device's address or its name in your [settings file](#settings-file), or set
+`JETKVM_ADDRESS`:
 
 ```bash
 jetkvm-desktop 192.168.1.50
@@ -122,7 +124,7 @@ list cannot allow, and connecting fails with "No route to host"; run the client 
   viewer's top edge on Linux and Windows and click <kbd>Statistics</kbd>.
 - **The JetKVM's own temperature, 1-minute load and memory** show there when MQTT is on in the
   device's settings and this computer reaches the broker there, or the one named with
-  `--mqtt-broker host[:port]` or `JETKVM_MQTT_BROKER`.
+  `--mqtt-broker host[:port]`, `JETKVM_MQTT_BROKER` or your own settings file.
   Only a broker named so gets a login, from `JETKVM_MQTT_USERNAME` and `JETKVM_MQTT_PASSWORD`,
   and it travels in cleartext, since only plain MQTT is supported, not TLS.
   The values are those of the device's last live report, up to 15 seconds old.
@@ -155,6 +157,49 @@ list cannot allow, and connecting fails with "No route to host"; run the client 
   [ADR 14](adr/0014-str0m-and-dimpl-come-from-forks.md)).
 - **Another browser or client** that connects to the device takes over, and the picture stops.
   The viewer's <kbd>Reconnect</kbd> button takes the device back.
+
+## Settings file
+
+Settings you want to keep go into `~/.config/jetkvm-desktop/config.toml`, or
+`%APPDATA%\jetkvm-desktop\config.toml` on Windows.
+Where `XDG_CONFIG_HOME` is set, it replaces `~/.config`, on macOS too.
+
+```toml
+# For every JetKVM
+scaling = "bicubic"
+always-on-top = true
+
+# For one, which `jetkvm-desktop office` starts
+[connections.office]
+address = "192.168.1.50"
+scaling = "bilinear"
+```
+
+| Setting | Default | |
+|---|---|---|
+| `scaling` | `"bilinear"` | how the picture is fitted to the window |
+| `audio` | `true` | `false` starts muted; `--no-audio` asks the device for none at all |
+| `always-on-top` | `false` | whether the side window stays above other windows, which Wayland does not offer |
+| `side-window` | `true` | whether the side window opens at the start |
+| `software-decoding` | `false` | decodes the video on the CPU |
+| `cipher` | `"aes128-cm"` | the preferred SRTP cipher |
+| `mqtt-broker` | the device's | `host[:port]` to read the JetKVM's temperature, load and memory from |
+
+- **The command line wins** over a connection, and a connection over the settings for every JetKVM.
+- **A connection counts by its address too**, so `jetkvm-desktop 192.168.1.50` gets the settings of
+  `office`.
+  The `machine` commands take its name as well.
+  A name has only letters, digits, `-` and `_`, and wins over a host of the same name.
+- **What you change in the side window is saved**: the audio, the scaling and always on top, for the
+  connection if it is in the file, and otherwise for every JetKVM.
+  Everything else in the file stays as you wrote it.
+- **Another file** can be named with `-c <file>`.
+  Without it, a `jetkvm-desktop.toml` in the working directory comes before your own file.
+  Only one file is read; they are never combined.
+- **Passwords do not belong there.**
+  The MQTT login comes from `JETKVM_MQTT_USERNAME` and `JETKVM_MQTT_PASSWORD`.
+  A `jetkvm-desktop.toml` the app finds in the working directory may be someone else's, so a broker
+  named there does not get the login, unless you name the file with `-c`.
 
 ## Audio
 

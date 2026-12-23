@@ -35,6 +35,10 @@
   That rate is the device's own setting and stays until it is changed again.
 - **Power the target on and off** through the ATX or DC power extension or Wake-on-LAN, from the
   side window, the menu bar on macOS or `jetkvm-desktop machine`, each action confirmed first.
+- **A settings file in TOML**, `~/.config/jetkvm-desktop/config.toml` or the one named with `-c`,
+  with settings for every JetKVM and per connection.
+  `jetkvm-desktop office` starts the connection of that name, and what you change in the side window
+  is saved there.
 - **Reconnecting on its own** after the network fails, and at the press of a button after another
   client took the device over.
 - **Devices with a password.** The window asks for it, logs in, and asks again when the device
@@ -50,7 +54,7 @@
 - **The JetKVM's own temperature, load and memory,** from the reports it publishes every 15 seconds
   once MQTT is on in its settings.
   Plain MQTT only; a login from `JETKVM_MQTT_USERNAME` and `JETKVM_MQTT_PASSWORD` goes only to a
-  broker named with `--mqtt-broker` or `JETKVM_MQTT_BROKER`, in cleartext.
+  broker named with `--mqtt-broker`, `JETKVM_MQTT_BROKER` or your own settings file, in cleartext.
 - **Prebuilt binaries for Linux, macOS and Windows, and a Homebrew cask.** Building from source on
   Linux and Windows compiles the static FFmpeg it links, and on Windows needs Rust's GNU toolchain
   in MSYS2.

@@ -17,7 +17,7 @@ const HTTP_PORT: u16 = 80;
 /// `http://jetkvm.local/`, whose path it ignores.
 ///
 /// It displays as a URL authority: the host, with the port only when it is not 80.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceAddress {
     /// The host name or IP address, an IPv6 address in brackets.
     host: String,
