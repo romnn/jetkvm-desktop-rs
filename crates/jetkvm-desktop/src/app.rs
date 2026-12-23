@@ -403,6 +403,7 @@ impl App {
                 .as_ref()
                 .filter(|view| !view.on_wayland())
                 .map(|_| self.side_on_top),
+            tv_on: self.tv.is_switched_on(),
             tv: self.tv.state().clone(),
         }
     }
@@ -821,7 +822,7 @@ impl App {
                     ..Settings::default()
                 });
             }
-            Action::EnterPin { tv, pin } => self.tv.enter_pin(tv, pin),
+            Action::EnterPin { request, pin } => self.tv.enter_pin(request, pin),
             Action::ForgetTvs => self.tv.forget_tvs(),
             Action::Ask(offer) => self.ask(event_loop, offer),
             Action::Answer { question, send } => {

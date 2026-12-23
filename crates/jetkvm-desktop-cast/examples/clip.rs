@@ -61,7 +61,12 @@ fn main() -> eyre::Result<()> {
         name: "JetKVM clip".into(),
         identity,
     };
-    let cast = Cast::start(options, {
+    // The tone is fed as samples, so there is nothing to decode.
+    let decode = |samples, _| Sound {
+        samples,
+        rate: RATE.into(),
+    };
+    let cast = Cast::start(options, decode, {
         let restart = Arc::clone(&restart);
         move |event| match event {
             Event::KeyframeWanted => restart.store(true, Ordering::Relaxed),
@@ -84,11 +89,12 @@ fn main() -> eyre::Result<()> {
             for event in received.try_iter() {
                 println!("{event:?}");
                 match event {
-                    Event::Status(Status {
-                        pairing: Some(tv), ..
+                    Event::On(Status {
+                        pairing: Some(request),
+                        ..
                     }) => {
                         if let Some(pin) = &pin {
-                            cast.enter_pin(tv, pin.clone());
+                            cast.enter_pin(request, pin.clone());
                         }
                     }
                     Event::Failed(err) => return Err(err.into()),
@@ -102,11 +108,7 @@ fn main() -> eyre::Result<()> {
                 contiguous: true,
                 received: Instant::now(),
             });
-            let samples = tone.by_ref().take(SAMPLES).collect();
-            feed.sound(|| Sound {
-                samples,
-                rate: RATE.into(),
-            });
+            feed.sound(tone.by_ref().take(SAMPLES).collect::<Vec<f32>>());
             next += FRAME;
             std::thread::sleep(next.saturating_duration_since(Instant::now()));
             // The file has a keyframe only at its start.

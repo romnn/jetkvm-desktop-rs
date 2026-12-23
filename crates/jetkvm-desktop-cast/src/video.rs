@@ -9,7 +9,7 @@ use crate::host::Host;
 use crate::packets::{Packetizer, Payload};
 use crate::port::Port;
 use crate::stream::Stream;
-use crate::{Codec, Next, Picture};
+use crate::{Codec, Fed, Picture};
 
 /// How long a TV waits at least between two pictures it asks for to start at, at first and at
 /// most.
@@ -32,27 +32,33 @@ const BURST_PAUSE: Duration = Duration::from_millis(1);
 
 /// The pictures from the feed, and the parameter sets they build on.
 pub(crate) struct Pictures {
-    fed: mpsc::Receiver<Next>,
+    fed: mpsc::Receiver<Fed<Picture>>,
     sets: ParameterSets,
+    /// The number of the picture that follows on the last one from the feed.
+    next: u64,
 }
 
 impl Pictures {
-    pub(crate) fn new(fed: mpsc::Receiver<Next>) -> Self {
+    pub(crate) fn new(fed: mpsc::Receiver<Fed<Picture>>) -> Self {
         Self {
             fed,
             sets: ParameterSets::default(),
+            next: 0,
         }
     }
 
-    async fn next(&mut self, host: &Host) -> Unit {
-        let Some(Next {
-            picture,
-            after_drop,
+    /// Takes the next picture from the feed, which is left out unless it is sent.
+    pub(crate) async fn next(&mut self, host: &Host) -> Unit {
+        let Some(Fed {
+            number,
+            item: picture,
         }) = self.fed.recv().await
         else {
             // Whoever feeds it is gone, and the thread about to end.
             return std::future::pending().await;
         };
+        let after_drop = number != self.next;
+        self.next = number + 1;
         if host.set_codec(picture.codec) {
             self.sets = ParameterSets::default();
         }
@@ -62,19 +68,14 @@ impl Pictures {
             after_drop,
         }
     }
-
-    /// Leaves out the next picture, as no TV plays.
-    pub(crate) async fn skip(&mut self, host: &Host) {
-        self.next(host).await;
-    }
 }
 
 /// The next unit from the feed.
-struct Unit {
+pub(crate) struct Unit {
     picture: Picture,
     /// Where its first slice begins, unless it has none and shows nothing.
     slices: Option<usize>,
-    /// Whether the TV was too slow for the one before.
+    /// Whether the feed left out the one before, as it does while the thread is behind.
     after_drop: bool,
 }
 
@@ -93,7 +94,7 @@ struct Active {
 
 impl Active {
     /// Notes what is missing before the next unit: at its source unless it is `contiguous`, or
-    /// `after_drop` because the TV was too slow for the one before.
+    /// `after_drop` because the feed left out the one before.
     fn note_gaps(&mut self, contiguous: bool, after_drop: bool) {
         if !contiguous && self.current {
             self.next_refresh = self.next_refresh.max(Instant::now() + SOURCE_REFRESH);

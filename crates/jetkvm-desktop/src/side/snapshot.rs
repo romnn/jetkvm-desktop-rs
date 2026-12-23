@@ -1,8 +1,7 @@
 //! What crosses between the thread that owns the windows and the one that draws the side
 //! window.
 
-use std::net::IpAddr;
-
+use jetkvm_desktop_cast::PinRequest;
 use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_client::power::Offer;
 use jetkvm_desktop_client::session::VideoCodec;
@@ -38,6 +37,8 @@ pub struct Snapshot {
     pub device_problem: Option<String>,
     /// Whether the side window stays on top, or `None` where the platform has no such thing.
     pub on_top: Option<bool>,
+    /// Whether the switch for streaming to TVs is on.
+    pub tv_on: bool,
     pub tv: tv::State,
 }
 
@@ -75,9 +76,9 @@ pub enum Action {
     SetMuted(bool),
     KeepOnTop(bool),
     StreamToTvs(bool),
-    /// Enters the PIN the TV at this address shows.
+    /// Enters the PIN the TV of this request shows.
     EnterPin {
-        tv: IpAddr,
+        request: PinRequest,
         pin: String,
     },
     ForgetTvs,

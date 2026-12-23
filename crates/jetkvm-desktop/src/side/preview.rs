@@ -122,8 +122,12 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         address: "192.168.1.50".into(),
         device_problem: None,
         on_top: Some(false),
+        tv_on: true,
         tv: tv::State::On(jetkvm_desktop_cast::Status {
-            pairing: Some([192, 168, 1, 20].into()),
+            pairing: Some(jetkvm_desktop_cast::PinRequest {
+                tv: [192, 168, 1, 20].into(),
+                number: 1,
+            }),
             paired: 1,
             streaming: None,
         }),

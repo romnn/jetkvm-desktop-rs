@@ -156,7 +156,7 @@ impl Identity {
     }
 
     /// Replaces the file in one step, readable by its owner alone.
-    fn save(&self) -> Result<(), IdentityError> {
+    pub(crate) fn save(&self) -> Result<(), IdentityError> {
         let blocks: Vec<_> = std::iter::once(Pem::new(PRIVATE_KEY, self.key_der.clone()))
             .chain(
                 std::iter::once(&self.certificate)

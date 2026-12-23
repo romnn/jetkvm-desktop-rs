@@ -11,9 +11,11 @@ use std::time::Duration;
 use indoc::formatdoc;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
 
 use crate::host::{Format, Host, Pending};
 use crate::packets::PACKET_SIZES;
+use crate::stream::{self, Order};
 use crate::{AUDIO_PORT, CONTROL_PORT, Codec, VIDEO_PORT};
 
 /// The most bytes of a request.
@@ -27,16 +29,22 @@ const ENCRYPT_VIDEO: u32 = 2;
 const ENCRYPT_AUDIO: u32 = 4;
 const ENCRYPT_ALL: u32 = ENCRYPT_CONTROL | ENCRYPT_VIDEO | ENCRYPT_AUDIO;
 
-/// Sets up streams until it is dropped, one request at a time, each on a connection of its own.
-pub(crate) async fn serve(host: Arc<Host>, listener: TcpListener) {
+/// Sets up streams until it is dropped, one request at a time, each on a connection of its own,
+/// and orders those that are to play.
+pub(crate) async fn serve(
+    host: Arc<Host>,
+    listener: TcpListener,
+    orders: mpsc::UnboundedSender<Order>,
+) {
     loop {
         match listener.accept().await {
             // Only a paired TV can have launched a stream, over HTTPS; nobody else gets to talk.
-            Ok((_, peer)) if host.with_pending(peer.ip(), |_| ()).is_none() => {
+            Ok((_, peer)) if host.with_pending(peer.ip(), |_, _| ()).is_none() => {
                 tracing::debug!(%peer, "refused to set up a stream nobody launched");
             }
             Ok((stream, peer)) => {
-                let answered = tokio::time::timeout(TIMEOUT, answer(&host, stream, peer.ip()));
+                let answered = answer(&host, &orders, stream, peer.ip());
+                let answered = tokio::time::timeout(TIMEOUT, answered);
                 match answered.await {
                     Ok(Ok(())) => {}
                     Ok(Err(err)) => tracing::debug!(%err, "setting up a TV's stream failed"),
@@ -85,7 +93,12 @@ impl Request {
     }
 }
 
-async fn answer(host: &Host, mut stream: TcpStream, tv: IpAddr) -> std::io::Result<()> {
+async fn answer(
+    host: &Host,
+    orders: &mpsc::UnboundedSender<Order>,
+    mut stream: TcpStream,
+    tv: IpAddr,
+) -> std::io::Result<()> {
     let mut received = Vec::new();
     let request = loop {
         let mut limited = (&mut stream).take(REQUEST - received.len() as u64);
@@ -98,12 +111,16 @@ async fn answer(host: &Host, mut stream: TcpStream, tv: IpAddr) -> std::io::Resu
     };
     tracing::debug!(%tv, method = request.method, target = request.target, "a TV sets up");
     let answer = if request.method == "PLAY" {
+        let playing = match host.take_set_up(tv) {
+            Some(set_up) => stream::play(orders, set_up).await,
+            None => false,
+        };
         Answer {
-            refused: !host.play(tv).await,
+            refused: !playing,
             ..Answer::default()
         }
     } else {
-        host.with_pending(tv, |pending| set_up(pending, &request, host.codec()))
+        host.with_pending(tv, |pending, codec| set_up(pending, &request, codec))
             .unwrap_or_else(Answer::refusal)
     };
     stream

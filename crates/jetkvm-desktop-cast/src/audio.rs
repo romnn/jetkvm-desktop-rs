@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 
 use crate::port::Port;
 use crate::stream::Stream;
-use crate::{Decode, Sound};
+use crate::{Fed, Sound};
 
 /// Plenty for speech, and nothing beside the video.
 const BITS_PER_SECOND: i32 = 64_000;
@@ -18,21 +18,33 @@ const BITS_PER_SECOND: i32 = 64_000;
 const PACKET: usize = 1275;
 const RTP_OPUS: u8 = 97;
 
-/// The sound from the feed.
-pub(crate) struct Sounds(pub(crate) mpsc::Receiver<Decode>);
+/// The sound from the feed, and what decodes it.
+pub(crate) struct Sounds<P> {
+    pub(crate) fed: mpsc::Receiver<Fed<P>>,
+    pub(crate) decode: Box<dyn FnMut(P, bool) -> Sound + Send>,
+    /// The number of the packet that follows on the one decoded last.
+    pub(crate) next: Option<u64>,
+}
 
-impl Sounds {
-    async fn next(&mut self) -> Decode {
-        match self.0.recv().await {
-            Some(sound) => sound,
+impl<P> Sounds<P> {
+    /// Waits for the next packet from the feed, which is left out unless it is decoded.
+    pub(crate) async fn fed(&mut self) -> Fed<P> {
+        match self.fed.recv().await {
+            Some(fed) => fed,
             // Whoever feeds it is gone, and the thread about to end.
             None => std::future::pending().await,
         }
     }
 
-    /// Leaves out the next piece of sound, as no TV plays.
-    pub(crate) async fn skip(&mut self) {
-        drop(self.next().await);
+    /// Decodes `packet`, and tells the decoder whether it follows on the one before.
+    fn decode(&mut self, packet: Fed<P>) -> Sound {
+        let Fed {
+            number,
+            item: packet,
+        } = packet;
+        let follows = self.next == Some(number);
+        self.next = Some(number + 1);
+        (self.decode)(packet, follows)
     }
 }
 
@@ -130,20 +142,21 @@ impl Sealer {
 }
 
 /// Sends the sound to the TV until it is dropped.
-pub(crate) async fn play(stream: &Stream, mut port: Port, sounds: &mut Sounds) {
+pub(crate) async fn play<P>(stream: &Stream, mut port: Port, sounds: &mut Sounds<P>) {
     let Some(mut sealer) = Sealer::new(stream) else {
         return;
     };
     let mut encoder: Option<Encoder> = None;
     loop {
-        let decode = tokio::select! {
+        let packet = tokio::select! {
             () = port.pinged() => continue,
-            decode = sounds.next() => decode,
+            packet = sounds.fed() => packet,
         };
+        // Nothing is decoded before the TV has shown where its sound goes.
         if !port.is_ready() {
             continue;
         }
-        let Sound { samples, rate } = decode();
+        let Sound { samples, rate } = sounds.decode(packet);
         if encoder.as_ref().is_none_or(|encoder| encoder.rate != rate) {
             encoder = Encoder::new(rate, stream.format.sound_ms);
         }
@@ -164,6 +177,49 @@ pub(crate) async fn play(stream: &Stream, mut port: Port, sounds: &mut Sounds) {
 mod tests {
     use super::*;
     use googletest::prelude::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A decoder that predicts from packet to packet has to learn of every packet it did not
+    /// get: one that was left out while no TV played, and one the feed dropped.
+    #[tokio::test]
+    async fn the_decoder_learns_of_what_was_left_out() -> googletest::Result<()> {
+        let (feed, received) = mpsc::channel(8);
+        let followed = Arc::new(AtomicBool::new(false));
+        let decode = {
+            let followed = Arc::clone(&followed);
+            move |(), follows| {
+                followed.store(follows, Ordering::Relaxed);
+                Sound {
+                    samples: Vec::new(),
+                    rate: 16_000,
+                }
+            }
+        };
+        let mut sounds = Sounds {
+            fed: received,
+            decode: Box::new(decode),
+            next: None,
+        };
+        // The first, its successor, one that no TV plays, the two after it, and one after a
+        // packet that never arrived.
+        for number in [0, 1, 2, 3, 4, 6] {
+            feed.send(Fed { number, item: () }).await?;
+        }
+        let mut follows = Vec::new();
+        for plays in [true, true, false, true, true, true] {
+            let packet = sounds.fed().await;
+            if plays {
+                sounds.decode(packet);
+                follows.push(followed.load(Ordering::Relaxed));
+            }
+        }
+        assert_that!(
+            follows,
+            elements_are![eq(&false), eq(&true), eq(&false), eq(&true), eq(&false)]
+        );
+        Ok(())
+    }
 
     /// Moonlight drops packets of different sizes, so silence, a tone and noise all make the
     /// same.

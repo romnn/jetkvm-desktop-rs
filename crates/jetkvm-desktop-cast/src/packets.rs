@@ -10,14 +10,13 @@ use std::collections::HashMap;
 use aws_lc_rs::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use fec_rs::ReedSolomon;
 
-/// The encryption's part of a datagram: its nonce, the picture's number and the tag.
-const PREFIX: usize = NONCE + 4 + TAG;
+/// The nonce in front of a datagram, before the picture's number and the encryption's tag.
 const NONCE: usize = 12;
-const TAG: usize = 16;
 /// An RTP header and four empty bytes.
 const RTP_HEADER: usize = 16;
 /// The header with the shard's place in its picture.
 const PLACE_HEADER: usize = 16;
+const HEADERS: usize = RTP_HEADER + PLACE_HEADER;
 /// The header before each picture.
 const PICTURE_HEADER: usize = 8;
 
@@ -108,6 +107,7 @@ impl Packetizer {
         let first = [&header, first].concat();
         let mut pieces = std::iter::once(first.as_slice()).chain(rest.chunks(self.shard_payload));
 
+        let shard_length = HEADERS + self.shard_payload;
         let mut datagrams = Vec::with_capacity(data_shards + data_shards.div_ceil(4) + BLOCKS);
         // Blocks differ by one shard at most, so each protects the picture as well.
         let (even, larger) = (data_shards / blocks, data_shards % blocks);
@@ -116,49 +116,34 @@ impl Packetizer {
             let (parity, percent) = parity_shards(data, self.minimum_parity);
             let place = Place {
                 picture: self.picture,
+                timestamp: payload.timestamp,
                 block,
                 blocks,
                 data,
                 percent,
             };
-            let first = datagrams.len();
-            for index in 0..data {
-                let mut datagram = self.datagram(payload.timestamp);
-                place.write(&mut datagram, index, self.sequence)?;
-                let piece = pieces.next().unwrap_or_default();
-                if let Some(slot) = payload_mut(&mut datagram).get_mut(..piece.len()) {
-                    slot.copy_from_slice(piece);
-                }
+            let mut shards = Vec::with_capacity(data + parity);
+            for (index, piece) in pieces.by_ref().take(data).enumerate() {
+                let mut shard = place.headers(index, self.sequence)?;
+                shard.extend(piece);
+                // Only the picture's last piece is shorter than the others.
+                shard.resize(shard_length, 0);
+                shards.push(shard);
                 self.sequence = self.sequence.wrapping_add(1);
-                datagrams.push(datagram);
             }
-            datagrams.resize_with(first + data + parity, || self.datagram(payload.timestamp));
-            let shards = datagrams.get_mut(first..).unwrap_or_default();
-            self.add_parity(shards, data, parity)?;
-            for (index, datagram) in shards.iter_mut().enumerate().skip(data) {
+            shards.extend(std::iter::repeat_n(vec![0; shard_length], parity));
+            self.add_parity(&mut shards, data, parity)?;
+            for (index, shard) in shards.iter_mut().enumerate().skip(data) {
                 // The parity covers the headers too, and the TV reads these fields from the
                 // parity shards themselves.
-                place.write_parity(datagram, index, self.sequence)?;
+                place.write_own(shard, index, self.sequence)?;
                 self.sequence = self.sequence.wrapping_add(1);
             }
-            for datagram in shards {
-                self.seal(datagram)?;
+            for shard in shards {
+                datagrams.push(self.seal(shard)?);
             }
         }
         Ok(datagrams)
-    }
-
-    /// An empty datagram with an RTP header, room for its encryption, and nothing sealed yet.
-    fn datagram(&self, timestamp: u32) -> Vec<u8> {
-        let mut datagram = vec![0; PREFIX + RTP_HEADER + PLACE_HEADER + self.shard_payload];
-        if let Some(shard) = datagram.get_mut(PREFIX..)
-            && let Some((kind, rest)) = shard.split_at_mut_checked(4)
-            && let Some(time) = rest.first_chunk_mut()
-        {
-            kind.copy_from_slice(&[0x90, 0, 0, 0]);
-            *time = timestamp.to_be_bytes();
-        }
-        datagram
     }
 
     fn add_parity(
@@ -176,38 +161,27 @@ impl Packetizer {
                 entry.insert(ReedSolomon::new(data, parity).map_err(|_| PacketError::Encode)?)
             }
         };
-        let mut shards: Vec<_> = shards
-            .iter_mut()
-            .filter_map(|datagram| datagram.get_mut(PREFIX..))
-            .collect();
-        code.encode(&mut shards).map_err(|_| PacketError::Encode)
+        code.encode(shards).map_err(|_| PacketError::Encode)
     }
 
-    /// Encrypts a datagram in place, and puts what decrypts it in front.
-    fn seal(&mut self, datagram: &mut [u8]) -> Result<(), PacketError> {
+    /// Encrypts a shard, and returns the datagram with what decrypts it in front.
+    fn seal(&mut self, mut shard: Vec<u8>) -> Result<Vec<u8>, PacketError> {
         let mut nonce = [0; NONCE];
         let (counter, side) = nonce.split_at_mut(8);
         counter.copy_from_slice(&self.sealed.to_le_bytes());
         side.copy_from_slice(&[0, 0, 0, b'V']);
         self.sealed += 1;
-        let (prefix, shard) = datagram
-            .split_at_mut_checked(PREFIX)
-            .ok_or(PacketError::Encode)?;
         let tag = self
             .key
-            .seal_in_place_separate_tag(Nonce::assume_unique_for_key(nonce), Aad::empty(), shard)
+            .seal_in_place_separate_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::empty(),
+                &mut shard,
+            )
             .map_err(|_| PacketError::Encode)?;
-        let written = [&nonce, self.picture.to_le_bytes().as_slice(), tag.as_ref()].concat();
-        prefix.copy_from_slice(&written);
-        Ok(())
+        let picture = self.picture.to_le_bytes();
+        Ok([&nonce, picture.as_slice(), tag.as_ref(), &shard].concat())
     }
-}
-
-/// The part of a datagram that carries the picture.
-fn payload_mut(datagram: &mut [u8]) -> &mut [u8] {
-    datagram
-        .get_mut(PREFIX + RTP_HEADER + PLACE_HEADER..)
-        .unwrap_or_default()
 }
 
 fn picture_header(keyframe: bool, last_length: usize) -> Result<[u8; PICTURE_HEADER], PacketError> {
@@ -226,10 +200,12 @@ fn parity_shards(data: usize, minimum: usize) -> (usize, usize) {
     ((data * percent).div_ceil(100), percent)
 }
 
-/// Where a shard belongs.
+/// Where the shards of a block belong.
 #[derive(Debug, Clone, Copy)]
 struct Place {
     picture: u32,
+    /// When the picture was received, on the 90 kHz clock of the stream.
+    timestamp: u32,
     block: usize,
     blocks: usize,
     /// The block's data shards.
@@ -238,8 +214,16 @@ struct Place {
     percent: usize,
 }
 
+/// Where in a shard the fields lie that every shard has of its own, parity shards too: the
+/// start of the RTP header with the shard's number, the picture, and the block with the shard's
+/// place in it.
+const OWN_RTP: std::ops::Range<usize> = 0..4;
+const OWN_PICTURE: std::ops::Range<usize> = RTP_HEADER + 4..RTP_HEADER + 8;
+const OWN_PLACE: std::ops::Range<usize> = RTP_HEADER + 11..HEADERS;
+
 impl Place {
-    fn write(self, datagram: &mut [u8], index: usize, sequence: u32) -> Result<(), PacketError> {
+    /// Returns the headers of the data shard at `index` of the block.
+    fn headers(self, index: usize, sequence: u32) -> Result<Vec<u8>, PacketError> {
         let mut flags = PICTURE;
         if index == 0 {
             flags |= FIRST;
@@ -247,48 +231,37 @@ impl Place {
         if index + 1 == self.data {
             flags |= LAST;
         }
-        let place = place_mut(datagram)?;
-        let (count, rest) = place.split_at_mut(4);
-        count.copy_from_slice(&(sequence << 8).to_le_bytes());
-        if let Some(slot) = rest.get_mut(4..7) {
-            slot.copy_from_slice(&[flags, 0, 0x10]);
-        }
-        self.write_parity(datagram, index, sequence)
+        let mut headers = [
+            &[0; 4],
+            self.timestamp.to_be_bytes().as_slice(),
+            &[0; RTP_HEADER - 8],
+            &(sequence << 8).to_le_bytes(),
+            &[0; 4],
+            &[flags, 0, 0x10],
+            &[0; 5],
+        ]
+        .concat();
+        self.write_own(&mut headers, index, sequence)?;
+        Ok(headers)
     }
 
-    /// Writes what a parity shard has of its own.
-    fn write_parity(
-        self,
-        datagram: &mut [u8],
-        index: usize,
-        sequence: u32,
-    ) -> Result<(), PacketError> {
-        let rtp = datagram.get_mut(PREFIX..).unwrap_or_default();
-        let sequence = u16::try_from(sequence & 0xffff).unwrap_or(0).to_be_bytes();
-        if let Some((kind, _)) = rtp.split_at_mut_checked(4) {
-            let [high, low] = sequence;
-            kind.copy_from_slice(&[0x90, 0, high, low]);
-        }
+    /// Writes into the shard at `index` of the block what it has of its own.
+    fn write_own(self, shard: &mut [u8], index: usize, sequence: u32) -> Result<(), PacketError> {
+        let [_, _, high, low] = sequence.to_be_bytes();
         let blocks = u8::try_from(self.block << 4 | (self.blocks - 1) << 6)
             .map_err(|_| PacketError::TooLarge)?;
-        let shard = u32::try_from(index << 12 | self.data << 22 | self.percent << 4)
+        let place = u32::try_from(index << 12 | self.data << 22 | self.percent << 4)
             .map_err(|_| PacketError::TooLarge)?;
-        let place = place_mut(datagram)?;
-        if let Some(slot) = place.get_mut(4..8) {
-            slot.copy_from_slice(&self.picture.to_le_bytes());
-        }
-        if let Some((_, last)) = place.split_at_mut_checked(11) {
-            let [a, b, c, d] = shard.to_le_bytes();
-            last.copy_from_slice(&[blocks, a, b, c, d]);
-        }
-        Ok(())
+        let [a, b, c, d] = place.to_le_bytes();
+        let mut write = |range: std::ops::Range<usize>, field: &[u8]| {
+            let own = shard.get_mut(range).ok_or(PacketError::Encode)?;
+            own.copy_from_slice(field);
+            Ok(())
+        };
+        write(OWN_RTP, &[0x90, 0, high, low])?;
+        write(OWN_PICTURE, &self.picture.to_le_bytes())?;
+        write(OWN_PLACE, &[blocks, a, b, c, d])
     }
-}
-
-fn place_mut(datagram: &mut [u8]) -> Result<&mut [u8], PacketError> {
-    datagram
-        .get_mut(PREFIX + RTP_HEADER..PREFIX + RTP_HEADER + PLACE_HEADER)
-        .ok_or(PacketError::Encode)
 }
 
 #[cfg(test)]
@@ -299,6 +272,8 @@ mod tests {
 
     const KEY: [u8; 16] = [9; 16];
     const PACKET: usize = 1024;
+    /// What stands in front of an encrypted shard: its nonce, the picture's number and the tag.
+    const PREFIX: usize = NONCE + 4 + 16;
 
     /// Reads the number in the `N` bytes at `at`.
     fn number<const N: usize>(bytes: &[u8], at: usize) -> usize {
@@ -314,7 +289,10 @@ mod tests {
     }
 
     /// Puts a picture together as the TV does, from the datagrams that arrived.
-    fn receive(datagrams: &[Vec<u8>]) -> googletest::Result<Vec<u8>> {
+    ///
+    /// With `lossy`, each block first loses as many shards as it has parity shards, its first
+    /// ones, which carry the picture.
+    fn receive(datagrams: &[Vec<u8>], lossy: bool) -> googletest::Result<Vec<u8>> {
         let key = LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &KEY).or_fail()?);
         let mut blocks: BTreeMap<usize, Block> = BTreeMap::new();
         for datagram in datagrams {
@@ -341,11 +319,15 @@ mod tests {
             let Block {
                 data,
                 percent,
-                shards,
+                mut shards,
             } = block;
             let parity = (data * percent).div_ceil(100);
+            assert_that!(shards, len(eq(data + parity)));
+            if lossy {
+                shards.retain(|index, _| *index >= parity);
+            }
             let mut slots: Vec<_> = (0..data + parity)
-                .map(|index| shards.get(&index).cloned())
+                .map(|index| shards.remove(&index))
                 .collect();
             if slots.iter().take(data).any(Option::is_none) {
                 ReedSolomon::new(data, parity)
@@ -354,7 +336,7 @@ mod tests {
                     .or_fail()?;
             }
             for shard in slots.into_iter().take(data) {
-                bytes.extend(shard.or_fail()?.into_iter().skip(RTP_HEADER + PLACE_HEADER));
+                bytes.extend(shard.or_fail()?.into_iter().skip(HEADERS));
             }
         }
         // The last shard's filling is cut off by the length in the picture's header.
@@ -368,7 +350,7 @@ mod tests {
     }
 
     /// A picture of any size arrives whole, whether it fills one shard or several blocks, and
-    /// also when as many datagrams as there are parity shards get lost.
+    /// also when each of its blocks loses as many datagrams as it has parity shards.
     #[test]
     fn a_picture_survives_lost_datagrams() -> googletest::Result<()> {
         let mut packetizer = Packetizer::new(&KEY, PACKET, 2).or_fail()?;
@@ -380,16 +362,12 @@ mod tests {
                 timestamp: 90,
             };
             let datagrams = packetizer.picture(payload).or_fail()?;
-            assert_that!(receive(&datagrams)?, eq(&data));
-
-            // Two of every hundred are lost, the first of all among them.
-            let arrived: Vec<_> = datagrams
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| index % 100 > 1 || datagrams.len() < 3)
-                .map(|(_, datagram)| datagram.clone())
-                .collect();
-            assert_that!(receive(&arrived)?, eq(&data), "{length} bytes");
+            assert_that!(
+                datagrams,
+                each(len(eq(PREFIX + HEADERS + PACKET - PLACE_HEADER)))
+            );
+            assert_that!(receive(&datagrams, false)?, eq(&data), "{length} bytes");
+            assert_that!(receive(&datagrams, true)?, eq(&data), "{length} bytes");
         }
         Ok(())
     }

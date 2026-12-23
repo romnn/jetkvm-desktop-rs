@@ -27,13 +27,13 @@ mod web;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::audio::Sounds;
@@ -95,11 +95,21 @@ pub struct Sound {
     pub rate: u32,
 }
 
-/// How a [`Cast`] is doing.
+/// A TV that waits for the PIN it shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PinRequest {
+    /// The TV's address.
+    pub tv: IpAddr,
+    /// Which request it is of all there were since the [`Cast`] started, so that none is taken
+    /// for another one, of the same TV or not.
+    pub number: u64,
+}
+
+/// What the TVs do with a [`Cast`] that is switched on.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Status {
-    /// The address of the TV that waits for its PIN, for [`Cast::enter_pin`].
-    pub pairing: Option<IpAddr>,
+    /// The TV that waits for its PIN, for [`Cast::enter_pin`].
+    pub pairing: Option<PinRequest>,
     /// How many TVs are paired.
     pub paired: usize,
     /// The address of the TV that plays the stream.
@@ -107,14 +117,19 @@ pub struct Status {
 }
 
 /// What a [`Cast`] tells whoever started it.
+///
+/// The last of [`On`](Self::On), [`Off`](Self::Off) and [`Failed`](Self::Failed) is how it is
+/// doing.
 #[derive(Debug)]
 pub enum Event {
-    /// Its status changed.
-    Status(Status),
-    /// A TV needs a keyframe to start or go on.
-    KeyframeWanted,
+    /// It is switched on, or what the TVs do with it changed.
+    On(Status),
+    /// It is switched off.
+    Off,
     /// It switched itself off, as it could not go on.
     Failed(CastError),
+    /// A TV needs a keyframe to start or go on.
+    KeyframeWanted,
 }
 
 /// Why a [`Cast`] cannot run.
@@ -147,28 +162,26 @@ pub struct Options {
 }
 
 enum Command {
-    Switch(bool),
-    EnterPin { tv: IpAddr, pin: String },
+    EnterPin { request: PinRequest, pin: String },
     ForgetTvs,
 }
 
-/// Turns a packet of sound into samples.
-type Decode = Box<dyn FnOnce() -> Sound + Send>;
-
 /// A computer the TVs on the network can play the stream of, while it is switched on.
 ///
+/// Its thread alone knows how it is doing, and tells with an [`Event`].
 /// Dropping it waits a moment for the TV that plays the stream to hear that it ended.
 #[derive(Debug)]
-pub struct Cast {
-    /// Only gone once it is being dropped, which ends the thread.
-    commands: Option<mpsc::UnboundedSender<Command>>,
-    feed: Feed,
+pub struct Cast<P> {
+    /// Whether it is to be on; only gone once it is being dropped, which ends the thread.
+    wanted: Option<watch::Sender<bool>>,
+    commands: mpsc::UnboundedSender<Command>,
+    feed: Feed<P>,
     thread: Option<JoinHandle<()>>,
 }
 
-impl Drop for Cast {
+impl<P> Drop for Cast<P> {
     fn drop(&mut self) {
-        self.commands = None;
+        self.wanted = None;
         if let Some(thread) = self.thread.take()
             && thread.join().is_err()
         {
@@ -177,39 +190,59 @@ impl Drop for Cast {
     }
 }
 
+/// One thing that was fed.
+struct Fed<T> {
+    /// How many were fed before it, so that the thread sees when some were left out.
+    number: u64,
+    item: T,
+}
+
+/// A queue to the thread.
+#[derive(Debug, Clone)]
+struct Queue<T> {
+    waiting: mpsc::Sender<Fed<T>>,
+    fed: Arc<AtomicU64>,
+}
+
+impl<T> Queue<T> {
+    /// Counts `item`, and puts it in unless the queue is full.
+    fn put(&self, item: T) {
+        let number = self.fed.fetch_add(1, Ordering::Relaxed);
+        // The thread sees by the numbers what did not get in.
+        self.waiting.try_send(Fed { number, item }).ok();
+    }
+}
+
 /// Where the pictures and the sound for the TV go.
 #[derive(Debug, Clone)]
-pub struct Feed {
-    pictures: mpsc::Sender<Next>,
-    sounds: mpsc::Sender<Decode>,
-    /// Whether a picture was dropped since the last one that went in.
-    dropped: Arc<AtomicBool>,
+pub struct Feed<P> {
+    pictures: Queue<Picture>,
+    sounds: Queue<P>,
 }
 
-impl Feed {
-    /// Hands over the next picture, or drops it when the TV is behind; never waits.
+impl<P> Feed<P> {
+    /// Hands over the next picture, or drops it while the thread is behind or switched off;
+    /// never waits.
     pub fn picture(&self, picture: Picture) {
-        let after_drop = self.dropped.load(Ordering::Relaxed);
-        let next = Next {
-            picture,
-            after_drop,
-        };
-        let taken = self.pictures.try_send(next).is_ok();
-        self.dropped.store(!taken, Ordering::Relaxed);
+        self.pictures.put(picture);
     }
 
-    /// Hands over the next piece of sound, or drops it when the TV is behind; never waits.
-    ///
-    /// `decode` turns it into samples, on the thread of the [`Cast`] and only while a TV plays.
-    pub fn sound(&self, decode: impl FnOnce() -> Sound + Send + 'static) {
-        if self.sounds.try_send(Box::new(decode)).is_err() {
-            tracing::trace!("dropped sound for the TV");
-        }
+    /// Hands over the next packet of sound, or drops it as it would a picture; never waits.
+    pub fn sound(&self, packet: P) {
+        self.sounds.put(packet);
     }
 }
 
-impl Cast {
+impl<P: Send + 'static> Cast<P> {
     /// Starts the thread, still switched off, which reports to `events`.
+    ///
+    /// `decode` turns a packet of sound that was fed into samples, on the thread and only while
+    /// a TV plays.
+    /// Its second argument tells whether the packet was fed right after the one it decoded
+    /// last: packets are left out while no TV plays and when the TV is behind, and a decoder
+    /// that predicts from one packet to the next has to start anew after that.
+    ///
+    /// `events` runs on the thread too, and has to return at once.
     ///
     /// # Errors
     ///
@@ -217,146 +250,192 @@ impl Cast {
     /// Whatever fails later arrives as [`Event::Failed`].
     pub fn start(
         options: Options,
+        decode: impl FnMut(P, bool) -> Sound + Send + 'static,
         events: impl Fn(Event) + Send + Sync + 'static,
     ) -> Result<Self, CastError> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(CastError::Thread)?;
+        let (wanted, wish) = watch::channel(false);
         let (commands, received) = mpsc::unbounded_channel();
         let (pictures, fed_pictures) = mpsc::channel(PICTURES);
         let (sounds, fed_sounds) = mpsc::channel(SOUNDS);
+        let worker = Worker {
+            options,
+            events: Arc::new(events),
+            wish,
+            commands: received,
+            pictures: Pictures::new(fed_pictures),
+            sounds: Sounds {
+                fed: fed_sounds,
+                decode: Box::new(decode),
+                next: None,
+            },
+            host: None,
+        };
         let thread = std::thread::Builder::new()
             .name("cast".into())
-            .spawn(move || {
-                let pictures = Pictures::new(fed_pictures);
-                let sounds = Sounds(fed_sounds);
-                runtime.block_on(run(options, Arc::new(events), received, pictures, sounds));
-            })
+            .spawn(move || runtime.block_on(worker.run()))
             .map_err(CastError::Thread)?;
         Ok(Self {
-            commands: Some(commands),
+            wanted: Some(wanted),
+            commands,
             feed: Feed {
-                pictures,
-                sounds,
-                dropped: Arc::default(),
+                pictures: Queue {
+                    waiting: pictures,
+                    fed: Arc::default(),
+                },
+                sounds: Queue {
+                    waiting: sounds,
+                    fed: Arc::default(),
+                },
             },
             thread: Some(thread),
         })
     }
 
     /// Lets the TVs on the network play the stream, or ends that; never waits.
+    ///
+    /// The thread follows the newest wish, and tells with [`Event::On`], [`Event::Off`] or
+    /// [`Event::Failed`] what became of it.
+    /// Switching it on after a failure tries again.
     pub fn switch(&self, on: bool) {
-        self.send(Command::Switch(on));
+        if let Some(wanted) = &self.wanted
+            && wanted.send(on).is_err()
+        {
+            tracing::debug!("the thread for the TVs has ended");
+        }
     }
 
     /// Returns where the pictures and the sound go.
     #[must_use]
-    pub fn feed(&self) -> Feed {
+    pub fn feed(&self) -> Feed<P>
+    where
+        P: Clone,
+    {
         self.feed.clone()
     }
 
-    /// Enters the PIN that the TV at `tv` shows, the one of [`Status::pairing`].
-    pub fn enter_pin(&self, tv: IpAddr, pin: String) {
-        self.send(Command::EnterPin { tv, pin });
+    /// Enters the PIN that the TV of `request` shows, the one of [`Status::pairing`].
+    pub fn enter_pin(&self, request: PinRequest, pin: String) {
+        self.send(Command::EnterPin { request, pin });
     }
 
     /// Forgets every paired TV, and ends the stream.
+    ///
+    /// While it is switched off, that happens before it is on the next time.
     pub fn forget_tvs(&self) {
         self.send(Command::ForgetTvs);
     }
 
     fn send(&self, command: Command) {
-        let commands = self.commands.as_ref();
-        if commands.is_none_or(|commands| commands.send(command).is_err()) {
+        if self.commands.send(command).is_err() {
             tracing::debug!("the thread for the TVs has ended");
         }
     }
 }
 
-/// A picture on its way to the TV.
-struct Next {
-    picture: Picture,
-    /// Whether the TV was too slow for the one before.
-    after_drop: bool,
-}
-
-/// Follows the commands until nobody can give any more.
-async fn run(
+/// What the thread works with.
+struct Worker<P> {
     options: Options,
     events: Arc<dyn Fn(Event) + Send + Sync>,
-    mut commands: mpsc::UnboundedReceiver<Command>,
-    mut pictures: Pictures,
-    mut sounds: Sounds,
-) {
-    while let Some(command) = commands.recv().await {
-        if let Command::Switch(true) = command
-            && let Err(err) =
-                serve_tvs(&options, &events, &mut commands, &mut pictures, &mut sounds).await
-        {
-            events(Event::Failed(err));
-        }
-    }
+    /// Whether it is to be on.
+    wish: watch::Receiver<bool>,
+    commands: mpsc::UnboundedReceiver<Command>,
+    pictures: Pictures,
+    sounds: Sounds<P>,
+    /// What it knows of the TVs, from the first time it is switched on.
+    host: Option<Arc<Host>>,
 }
 
-/// Is there for the TVs until it is switched off.
-async fn serve_tvs(
-    options: &Options,
-    events: &Arc<dyn Fn(Event) + Send + Sync>,
-    commands: &mut mpsc::UnboundedReceiver<Command>,
-    pictures: &mut Pictures,
-    sounds: &mut Sounds,
-) -> Result<(), CastError> {
-    // The ports first: whoever has them is the one to create the identity.
-    let http = listen(HTTP_PORT).await?;
-    let https = listen(HTTPS_PORT).await?;
-    let rtsp = listen(RTSP_PORT).await?;
-    let (orders, received_orders) = mpsc::unbounded_channel();
-    let host = Arc::new(Host::new(
-        options.name.clone(),
-        Identity::open(&options.identity)?,
-        orders,
-        Arc::clone(events),
-    ));
-    let advertised = advertise(&host)
-        .inspect_err(|err| tracing::warn!(%err, "TVs do not find this computer by themselves"))
-        .ok();
-    host.report_status();
-
-    let mut servers = JoinSet::new();
-    servers.spawn(web::serve(Arc::clone(&host), http, https));
-    servers.spawn(rtsp::serve(Arc::clone(&host), rtsp));
-    let follow = async {
-        let ended = follow(&host, commands).await;
-        // No TV can launch anything any more, and the one that plays hears of the end.
-        servers.shutdown().await;
-        host.order(Order::Quit);
-        ended
-    };
-    let streams = stream::serve(Arc::clone(&host), received_orders, pictures, sounds);
-    let (ended, ()) = tokio::join!(follow, streams);
-    if let Some(daemon) = advertised
-        && let Err(err) = daemon.shutdown()
-    {
-        tracing::debug!(%err, "ending the announcement to the TVs failed");
+impl<P> Worker<P> {
+    /// Follows the wishes until nobody is left to have one.
+    async fn run(mut self) {
+        while self.wish.changed().await.is_ok() {
+            let ended = if *self.wish.borrow_and_update() {
+                self.serve_tvs().await
+            } else {
+                Ok(())
+            };
+            (self.events)(match ended {
+                Ok(()) => Event::Off,
+                Err(err) => Event::Failed(err),
+            });
+        }
     }
-    ended
+
+    /// Is there for the TVs until it is switched off.
+    async fn serve_tvs(&mut self) -> Result<(), CastError> {
+        // The ports first: whoever has them is the one to create the identity.
+        let http = listen(HTTP_PORT).await?;
+        let https = listen(HTTPS_PORT).await?;
+        let rtsp = listen(RTSP_PORT).await?;
+        let host = if let Some(host) = &self.host {
+            // The thread's own knowledge goes before what the file says, such as of TVs it has
+            // forgotten without being able to write that down.
+            host.save()?;
+            Arc::clone(host)
+        } else {
+            let Options { name, identity } = &self.options;
+            let identity = Identity::open(identity)?;
+            let host = Host::new(name.clone(), identity, Arc::clone(&self.events));
+            Arc::clone(self.host.insert(Arc::new(host)))
+        };
+        let advertised = advertise(&host)
+            .inspect_err(|err| tracing::warn!(%err, "TVs do not find this computer by themselves"))
+            .ok();
+        host.switch_on();
+
+        let (orders, received_orders) = mpsc::unbounded_channel();
+        let mut servers = JoinSet::new();
+        servers.spawn(web::serve(Arc::clone(&host), http, https));
+        servers.spawn(rtsp::serve(Arc::clone(&host), rtsp, orders.clone()));
+        let follow = async {
+            // The orders end with this block, and with them the task that plays the streams.
+            let orders = orders;
+            let ended = follow(&host, &mut self.wish, &mut self.commands, &orders).await;
+            // No TV can launch anything any more, and the one that plays hears of the end.
+            servers.shutdown().await;
+            ended
+        };
+        let streams = stream::serve(&host, received_orders, &mut self.pictures, &mut self.sounds);
+        let (ended, ()) = tokio::join!(follow, streams);
+        if let Some(daemon) = advertised
+            && let Err(err) = daemon.shutdown()
+        {
+            tracing::debug!(%err, "ending the announcement to the TVs failed");
+        }
+        ended
+    }
 }
 
 /// Follows the commands for the TVs until they are to be switched off.
 async fn follow(
     host: &Host,
+    wish: &mut watch::Receiver<bool>,
     commands: &mut mpsc::UnboundedReceiver<Command>,
+    orders: &mpsc::UnboundedSender<Order>,
 ) -> Result<(), CastError> {
-    while let Some(command) = commands.recv().await {
-        match command {
-            Command::Switch(true) => {}
-            Command::Switch(false) => break,
-            Command::EnterPin { tv, pin } => host.enter_pin(tv, &pin),
-            Command::ForgetTvs => host.forget_tvs()?,
+    loop {
+        tokio::select! {
+            changed = wish.changed() => {
+                // Nobody is left to wish for anything once the `Cast` is dropped.
+                if changed.is_err() || !*wish.borrow_and_update() {
+                    return Ok(());
+                }
+            }
+            Some(command) = commands.recv() => match command {
+                Command::EnterPin { request, pin } => host.enter_pin(request, &pin),
+                Command::ForgetTvs => {
+                    if orders.send(Order::Stop).is_err() {
+                        tracing::error!("the task that plays the streams is gone");
+                    }
+                    host.forget_tvs()?;
+                }
+            },
         }
     }
-    Ok(())
 }
 
 async fn listen(port: u16) -> Result<TcpListener, CastError> {

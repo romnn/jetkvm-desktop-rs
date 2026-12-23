@@ -1,5 +1,8 @@
 //! The control channel of a stream: the TV reports lost pictures over it, and either side ends
 //! the stream.
+//!
+//! ENet gets to see only what came from the address of the stream's TV, so no other machine
+//! gets a place in the channel.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -10,8 +13,8 @@ use rusty_enet::{Event, HostSettings, MTU_MAX, Packet, PacketReceived, PeerID};
 use tokio::net::UdpSocket;
 use tokio::sync::Notify;
 
-use crate::stream::Stream;
-use crate::{CONTROL_PORT, FAREWELL};
+use crate::FAREWELL;
+use crate::host::Launch;
 
 /// How often the channel's own timers run, such as those of lost packets.
 const TICK: Duration = Duration::from_millis(20);
@@ -32,15 +35,22 @@ const REQUEST_KEYFRAME: u16 = 0x0302;
 /// The reason of a termination that is no failure.
 const ENDED: u32 = 0x8003_0023;
 
-/// A tokio socket as ENet uses one: without ever waiting.
-struct Socket(Arc<UdpSocket>);
+/// The sides of the channel, as the nonce of a message names them.
+const HOST: u8 = b'H';
+const CLIENT: u8 = b'C';
+
+/// A tokio socket as ENet uses one: without ever waiting, and for the stream's TV alone.
+struct Socket {
+    port: Arc<UdpSocket>,
+    tv: IpAddr,
+}
 
 impl rusty_enet::Socket for Socket {
     type Address = SocketAddr;
     type Error = std::io::Error;
 
     fn send(&mut self, address: SocketAddr, buffer: &[u8]) -> std::io::Result<usize> {
-        match self.0.try_send_to(buffer, address) {
+        match self.port.try_send_to(buffer, address) {
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(0),
             sent => sent,
         }
@@ -50,32 +60,36 @@ impl rusty_enet::Socket for Socket {
         &mut self,
         buffer: &mut [u8; MTU_MAX],
     ) -> std::io::Result<Option<(SocketAddr, PacketReceived)>> {
-        match self.0.try_recv_from(buffer) {
-            Ok((length, from)) => Ok(Some((from, PacketReceived::Complete(length)))),
+        match self.port.try_recv_from(buffer) {
+            Ok((length, from)) if from.ip() == self.tv => {
+                Ok(Some((from, PacketReceived::Complete(length))))
+            }
+            // Somebody else's datagram ends this turn of ENet, as an empty port does.
+            Ok(_) => Ok(None),
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
             Err(err) => Err(err),
         }
     }
 }
 
-/// Encrypts and decrypts the messages of a stream.
-struct Cipher {
-    key: LessSafeKey,
-    /// The number of the next message to the TV.
+/// What a message of the TV is.
+struct Opened {
+    /// The number the TV gave it, which grows from message to message.
     sequence: u32,
+    kind: u16,
 }
+
+/// Encrypts and decrypts the messages of a stream.
+struct Cipher(LessSafeKey);
 
 impl Cipher {
     fn new(key: &[u8; 16]) -> Option<Self> {
         let key = UnboundKey::new(&AES_128_GCM, key).ok()?;
-        Some(Self {
-            key: LessSafeKey::new(key),
-            sequence: 0,
-        })
+        Some(Self(LessSafeKey::new(key)))
     }
 
-    /// Returns the type of the message in `packet`, if the stream's TV sent it.
-    fn open(&self, packet: &[u8]) -> Option<u16> {
+    /// Returns what the message in `packet` is, if the stream's TV sent it.
+    fn open(&self, packet: &[u8]) -> Option<Opened> {
         let (header, sealed) = packet.split_at_checked(HEADER)?;
         let &[kind_low, kind_high, _, _, s0, s1, s2, s3] = header else {
             return None;
@@ -83,21 +97,28 @@ impl Cipher {
         if u16::from_le_bytes([kind_low, kind_high]) != ENCRYPTED {
             return None;
         }
+        let sequence = u32::from_le_bytes([s0, s1, s2, s3]);
         let (tag, message) = sealed.split_at_checked(TAG)?;
         let mut message = [message, tag].concat();
-        let nonce = nonce(u32::from_le_bytes([s0, s1, s2, s3]), b'C');
-        let message = self.key.open_in_place(nonce, Aad::empty(), &mut message);
-        message.ok()?.first_chunk().copied().map(u16::from_le_bytes)
+        let message = self
+            .0
+            .open_in_place(nonce(sequence, CLIENT), Aad::empty(), &mut message);
+        let kind = message
+            .ok()?
+            .first_chunk()
+            .copied()
+            .map(u16::from_le_bytes)?;
+        Some(Opened { sequence, kind })
     }
 
-    fn seal(&mut self, kind: u16, payload: &[u8]) -> Option<Vec<u8>> {
+    /// Encrypts the message that `side` numbers `sequence`, which no other of its messages may
+    /// be.
+    fn seal(&self, side: u8, sequence: u32, kind: u16, payload: &[u8]) -> Option<Vec<u8>> {
         let length = u16::try_from(payload.len()).ok()?;
         let mut message = [&kind.to_le_bytes(), &length.to_le_bytes(), payload].concat();
-        let sequence = self.sequence;
-        self.sequence += 1;
         let tag = self
-            .key
-            .seal_in_place_separate_tag(nonce(sequence, b'H'), Aad::empty(), &mut message)
+            .0
+            .seal_in_place_separate_tag(nonce(sequence, side), Aad::empty(), &mut message)
             .ok()?;
         let length = u16::try_from(4 + TAG + message.len()).ok()?;
         Some(
@@ -120,7 +141,10 @@ fn nonce(sequence: u32, side: u8) -> Nonce {
 }
 
 /// What the TV tells.
+#[derive(Debug, PartialEq, Eq)]
 enum Message {
+    /// It has connected.
+    Joined,
     /// It needs a picture it can start at.
     Refresh,
     /// It has left.
@@ -129,38 +153,44 @@ enum Message {
 
 /// The control channel of one stream.
 pub(crate) struct Channel {
-    /// The address of the stream's TV, and what it connects with.
-    address: IpAddr,
+    /// What the stream's TV connects with.
     connect: u32,
     cipher: Cipher,
-    socket: Arc<UdpSocket>,
+    port: Arc<UdpSocket>,
     enet: rusty_enet::Host<Socket>,
     /// The stream's TV, once it has connected.
     tv: Option<PeerID>,
+    /// The number of the newest message that asked for a picture to start at.
+    asked: Option<u32>,
 }
 
 impl Channel {
-    /// Opens the channel for `stream`, or returns `None` when that fails.
-    pub(crate) async fn open(stream: &Stream) -> Option<Self> {
-        let socket = Arc::new(stream.bind(CONTROL_PORT).await?);
+    /// Starts the channel of the stream of `launch` on `port`, or returns `None` when that
+    /// fails.
+    pub(crate) fn new(port: UdpSocket, launch: &Launch) -> Option<Self> {
+        let port = Arc::new(port);
+        let socket = Socket {
+            port: Arc::clone(&port),
+            tv: launch.tv,
+        };
         let settings = HostSettings {
-            // Whoever else connects takes a place for a moment too.
+            // Whoever else connects from the TV's address takes a place for a moment too.
             peer_limit: 4,
             channel_limit: 48,
             ..HostSettings::default()
         };
-        let mut enet = rusty_enet::Host::new(Socket(Arc::clone(&socket)), settings)
+        let mut enet = rusty_enet::Host::new(socket, settings)
             .inspect_err(|err| tracing::error!(?err, "the TV's control channel cannot start"))
             .ok()?;
         enet.set_maximum_packet_size(MESSAGES).ok()?;
         enet.set_maximum_waiting_data(MESSAGES).ok()?;
         Some(Self {
-            address: stream.launch.tv,
-            connect: stream.launch.connect,
-            cipher: Cipher::new(&stream.launch.key)?,
-            socket,
+            connect: launch.connect,
+            cipher: Cipher::new(&launch.key)?,
+            port,
             enet,
             tv: None,
+            asked: None,
         })
     }
 
@@ -171,17 +201,20 @@ impl Channel {
                 return message;
             }
             tokio::select! {
-                readable = self.socket.readable() => {
+                readable = self.port.readable() => {
                     if let Err(err) = readable {
                         tracing::debug!(%err, "the TV's control channel failed");
                     }
                 }
                 () = tokio::time::sleep(TICK) => {}
             }
+            // A turn of ENet reads only so much, and whatever else the thread has to do comes
+            // before the next one, however many datagrams wait.
+            tokio::task::yield_now().await;
         }
     }
 
-    /// Handles what has arrived, up to something the TV tells.
+    /// Gives ENet its turns until the TV tells something, or nothing is left to handle.
     fn arrived(&mut self) -> Option<Message> {
         loop {
             let event = self
@@ -192,13 +225,12 @@ impl Channel {
                 .ok()??;
             match event {
                 Event::Connect { peer, data } => {
-                    let from = peer.address().map(|address| address.ip());
-                    if data == self.connect && from == Some(self.address) {
+                    if data == self.connect {
                         self.tv = Some(peer.id());
-                    } else {
-                        tracing::debug!("refused a control connection that is not the TV's");
-                        peer.disconnect_now(0);
+                        return Some(Message::Joined);
                     }
+                    tracing::debug!("refused a control connection that is not the stream's");
+                    peer.disconnect_now(0);
                 }
                 Event::Disconnect { peer, .. } => {
                     if self.tv.take_if(|tv| *tv == peer.id()).is_some() {
@@ -206,10 +238,7 @@ impl Channel {
                     }
                 }
                 Event::Receive { peer, packet, .. } => {
-                    if self.tv == Some(peer.id())
-                        && let Some(REQUEST_KEYFRAME | INVALIDATE_REFERENCES) =
-                            self.cipher.open(packet.data())
-                    {
+                    if self.tv == Some(peer.id()) && self.asks(packet.data()) {
                         return Some(Message::Refresh);
                     }
                 }
@@ -217,20 +246,36 @@ impl Channel {
         }
     }
 
+    /// Whether the TV asks in `packet` for a picture to start at, and has not asked so before.
+    fn asks(&mut self, packet: &[u8]) -> bool {
+        let Some(Opened {
+            sequence,
+            kind: REQUEST_KEYFRAME | INVALIDATE_REFERENCES,
+        }) = self.cipher.open(packet)
+        else {
+            return false;
+        };
+        // A request that is no newer than one that counted is one somebody sent again.
+        let anew = self.asked.is_none_or(|asked| sequence > asked);
+        if anew {
+            self.asked = Some(sequence);
+        }
+        anew
+    }
+
     /// Passes on what the TV asks for, until it has left or has not come in time.
     pub(crate) async fn listen(&mut self, refresh: &Notify) {
-        let mut late = std::pin::pin!(tokio::time::sleep(CONNECT_TIMEOUT));
+        // Nothing else can be told before the TV has connected.
+        let joined = tokio::time::timeout(CONNECT_TIMEOUT, self.next()).await;
+        if joined != Ok(Message::Joined) {
+            tracing::warn!("the TV set up a stream and never connected");
+            return;
+        }
         loop {
-            let connected = self.tv.is_some();
-            tokio::select! {
-                message = self.next() => match message {
-                    Message::Refresh => refresh.notify_one(),
-                    Message::Left => return,
-                },
-                () = &mut late, if !connected => {
-                    tracing::warn!("the TV set up a stream and never connected");
-                    return;
-                }
+            match self.next().await {
+                Message::Joined => {}
+                Message::Refresh => refresh.notify_one(),
+                Message::Left => return,
             }
         }
     }
@@ -240,14 +285,176 @@ impl Channel {
         let Some(tv) = self.tv else {
             return;
         };
-        let message = self.cipher.seal(TERMINATION, &ENDED.to_be_bytes());
+        // The only message this computer sends, and so its first.
+        let message = self.cipher.seal(HOST, 0, TERMINATION, &ENDED.to_be_bytes());
         let tv = self.enet.peer_mut(tv);
         let sent = message.map(|message| tv.send(0, &Packet::reliable(message)));
         tracing::debug!(?sent, "told the TV that its stream ended");
         tv.disconnect_later(0);
-        let left = async { while !matches!(self.next().await, Message::Left) {} };
+        let left = async { while self.next().await != Message::Left {} };
         if tokio::time::timeout(FAREWELL, left).await.is_err() {
             tracing::debug!("the TV did not answer the end of its stream");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+    use std::future::Future as _;
+    use std::net::Ipv4Addr;
+    use std::task::{Context, Waker};
+
+    const KEY: [u8; 16] = [5; 16];
+    const CONNECT: u32 = 77;
+    const HERE: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    /// Opens the channel of a stream whose TV is at `tv`, and returns where it listens.
+    async fn channel(tv: IpAddr) -> googletest::Result<(Channel, SocketAddr)> {
+        let port = UdpSocket::bind((HERE, 0)).await?;
+        let address = port.local_addr()?;
+        let launch = Launch {
+            tv,
+            local: HERE,
+            key: KEY,
+            key_id: 0,
+            video_ping: [0; 16],
+            audio_ping: [0; 16],
+            connect: CONNECT,
+        };
+        Ok((Channel::new(port, &launch).or_fail()?, address))
+    }
+
+    /// A stream lasts as long as its TV stays connected, whether or not the TV ever asks for
+    /// anything, and a TV that never connects loses it.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_lasts_as_long_as_its_tv_stays() -> googletest::Result<()> {
+        let (mut channel, address) = channel(HERE).await?;
+        let settings = HostSettings {
+            peer_limit: 1,
+            channel_limit: 48,
+            ..HostSettings::default()
+        };
+        let socket = std::net::UdpSocket::bind((HERE, 0))?;
+        let mut tv = rusty_enet::Host::new(socket, settings).or_fail()?;
+        let peer = tv.connect(address, 48, CONNECT).or_fail()?.id();
+        let refresh = Notify::new();
+        let ticks = CONNECT_TIMEOUT.as_millis() / TICK.as_millis();
+        {
+            let mut listening = std::pin::pin!(channel.listen(&refresh));
+
+            // The TV connects, while the clock stands still.
+            let mut connected = false;
+            for _ in 0..100_000 {
+                connected = matches!(tv.service()?, Some(Event::Connect { .. }));
+                if connected {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    () = &mut listening => break,
+                    () = tokio::task::yield_now() => {}
+                }
+            }
+            assert_that!(connected, eq(true));
+
+            // It stays for twice as long as it may take to connect, and asks for nothing.
+            for _ in 0..2 * ticks {
+                tv.service()?;
+                let ended = tokio::select! {
+                    biased;
+                    () = &mut listening => true,
+                    () = tokio::time::advance(TICK) => false,
+                };
+                assert_that!(ended, eq(false));
+            }
+
+            // It leaves, and the stream ends with it.
+            tv.peer_mut(peer).disconnect(0);
+            let mut ended = false;
+            for _ in 0..ticks {
+                tv.service()?;
+                ended = tokio::select! {
+                    biased;
+                    () = &mut listening => true,
+                    () = tokio::time::advance(TICK) => false,
+                };
+                if ended {
+                    break;
+                }
+            }
+            assert_that!(ended, eq(true));
+        }
+
+        let (mut channel, _) = self::channel(HERE).await?;
+        let started = tokio::time::Instant::now();
+        channel.listen(&refresh).await;
+        assert_that!(started.elapsed(), ge(CONNECT_TIMEOUT));
+        Ok(())
+    }
+
+    /// A request for a picture to start at counts once, whoever sends it again later, and only
+    /// with the stream's key.
+    #[tokio::test]
+    async fn a_request_counts_once() -> googletest::Result<()> {
+        let (mut channel, _) = channel(HERE).await?;
+        let cipher = Cipher::new(&KEY).or_fail()?;
+        let request = |sequence| cipher.seal(CLIENT, sequence, REQUEST_KEYFRAME, &[0; 8]);
+        let mut asks = |packet: Option<Vec<u8>>| packet.is_some_and(|packet| channel.asks(&packet));
+        assert_that!(asks(request(3)), eq(true));
+        assert_that!(asks(request(3)), eq(false));
+        assert_that!(asks(request(2)), eq(false));
+        assert_that!(asks(request(4)), eq(true));
+
+        // Another message, this computer's own, and one of somebody without the key.
+        assert_that!(
+            asks(cipher.seal(CLIENT, 5, TERMINATION, &[0; 4])),
+            eq(false)
+        );
+        assert_that!(
+            asks(cipher.seal(HOST, 6, REQUEST_KEYFRAME, &[0; 8])),
+            eq(false)
+        );
+        let stranger = Cipher::new(&[6; 16]).or_fail()?;
+        let forged = stranger.seal(CLIENT, 7, REQUEST_KEYFRAME, &[0; 8]);
+        assert_that!(asks(forged), eq(false));
+        assert_that!(asks(request(8)), eq(true));
+        Ok(())
+    }
+
+    /// Datagrams from elsewhere than the stream's TV never reach ENet, and however many wait,
+    /// reading them gives way to the rest of the thread's work.
+    #[tokio::test]
+    async fn a_flood_does_not_keep_the_thread() -> googletest::Result<()> {
+        // The flood comes from this computer, and the TV is another one.
+        let (mut channel, address) = channel([192, 0, 2, 1].into()).await?;
+        let socket = std::net::UdpSocket::bind((HERE, 0))?;
+        let mut stranger = rusty_enet::Host::new(socket, HostSettings::default()).or_fail()?;
+        stranger.connect(address, 48, CONNECT).or_fail()?;
+        stranger.service()?;
+        let flood = std::net::UdpSocket::bind((HERE, 0))?;
+        for _ in 0..200 {
+            flood.send_to(&[0; 16], address)?;
+        }
+        // The runtime learns that the port can be read.
+        tokio::task::yield_now().await;
+
+        let mut context = Context::from_waker(Waker::noop());
+        for _ in 0..2 {
+            let mut next = std::pin::pin!(channel.next());
+            assert_that!(next.as_mut().poll(&mut context).is_pending(), eq(true));
+        }
+        // Each poll read some of them, and came back although more were there to read.
+        let waiting = std::iter::from_fn(|| channel.port.try_recv_from(&mut [0; 16]).ok());
+        assert_that!(waiting.count(), all!(gt(0), lt(200)));
+        // Nobody got a place in the channel.
+        let Channel { enet, .. } = &channel;
+        let places = (0..enet.peer_limit()).map(|place| enet.peer(PeerID(place)).state());
+        assert_that!(
+            places.collect::<Vec<_>>(),
+            each(eq(&rusty_enet::PeerState::Disconnected))
+        );
+        Ok(())
     }
 }

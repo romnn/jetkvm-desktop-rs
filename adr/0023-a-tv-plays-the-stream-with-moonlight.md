@@ -20,7 +20,7 @@ Android.
 ## Decision
 
 **`jetkvm-desktop-cast` speaks Moonlight's protocol as the computer it plays from.**
-It takes encoded pictures and samples of sound, and knows no window, UI, decoder or JetKVM protocol,
+It takes encoded pictures and packets of sound, and knows no window, UI, decoder or JetKVM protocol,
 which `depfence.toml` enforces.
 The app connects it to the sessions, in `tv.rs`, and to the side window's settings.
 
@@ -28,6 +28,10 @@ The app connects it to the sessions, in `tv.rs`, and to the side window's settin
   Only a keyframe gets the newest parameter sets in front of it, and nothing else, as Moonlight finds
   it by them and the session may hand them over as a unit of their own.
   The sound is encoded again, as the JetKVM sends G.722 and Moonlight plays only Opus.
+  The app gives the crate the decoder for it, which runs on the crate's thread and only while a TV
+  plays.
+  The thread numbers what it is fed, and so tells the decoder of every packet that was left out,
+  after which a decoder that predicts from one packet to the next starts anew.
 - **The viewer comes first** ([ADR 9](0009-latency-first-reliable-on-every-machine.md)).
   The session hands each access unit to the decoder's queue and then to the TV's, without waiting for
   either.
@@ -49,9 +53,24 @@ The app connects it to the sessions, in `tv.rs`, and to the side window's settin
   with its certificate.
   The launch carries the key that encrypts the pictures, the sound and the control channel; a TV
   whose Moonlight does not encrypt all three is refused.
+  A machine that is not paired gets a few of the web server's connections at a time, one request on
+  each, and nothing of a stream's control channel, which takes only what comes from the address of
+  the stream's TV.
+  Forgetting the TVs holds from the moment the user asks for it: what the thread knows goes before
+  the file, which it writes again each time it is switched on, and it stays off while it cannot.
 - **One task owns a stream, from its first port to its last.**
   It opens all ports before it tells the TV that it plays, and closes all of them before the next
-  stream begins, so nothing of an earlier stream can end or disturb the next.
+  stream begins.
+  A stream ends when its TV leaves the control channel or does not come to it, when the pictures
+  change their codec, when the next stream starts, when the user forgets the TVs, and when streaming
+  is switched off.
+  None of these names a stream, so nothing of an earlier stream can end or disturb the next.
+  A TV's request to cancel is answered and changes nothing, as nothing runs here beyond a stream.
+- **Only the thread knows how it is doing.**
+  One lock holds what it knows of the TVs, and it reports on, off or failed, and what the TVs do,
+  whenever that changed.
+  The settings show the last report, and the switch shows what the user wants unless that failed.
+  A TV's request for a PIN has a number, so a PIN is typed and entered for that request alone.
 - **The protocol follows [moonshine](https://github.com/hgaiser/moonshine)**, a host in Rust under the
   BSD 2-Clause License.
   It is an application with a compositor of its own, so the crate cannot depend on it.

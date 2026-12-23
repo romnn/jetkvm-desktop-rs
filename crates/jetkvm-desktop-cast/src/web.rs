@@ -3,6 +3,9 @@
 //!
 //! Plain HTTP only tells who the computer is and carries the pairing, which protects itself.
 //! Everything else needs HTTPS with the certificate of a paired TV.
+//!
+//! A connection serves one request, and an address gets only a few connections at a time, so no
+//! machine can keep the others from being served.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -17,6 +20,7 @@ use hyper::{Request, Response, StatusCode, Uri};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls;
@@ -28,9 +32,11 @@ use crate::identity::Certificate;
 use crate::pairing::Pairing;
 use crate::{Codec, HTTP_PORT, HTTPS_PORT, RTSP_PORT};
 
-/// How many connections are served at once, over both ports.
+/// How many connections are served at once, over both ports, and how many of them from one
+/// address.
 const CONNECTIONS: usize = 16;
-/// How long a TV may take for its next request, or for the start of TLS before the first.
+const CONNECTIONS_OF_ONE: usize = 4;
+/// How long a TV may take for its request, and for the start of TLS before it.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the user may take to read a PIN off the TV and type it.
 const PIN_TIMEOUT: Duration = Duration::from_secs(180);
@@ -46,6 +52,24 @@ const H265: u32 = 0x100;
 /// The one entry in the TV's list of what this computer offers.
 const APP_ID: &str = "1";
 
+/// Takes one of `places` for a connection from `peer`, which is free again once it is dropped,
+/// unless that address or all of them together have as many as they may.
+///
+/// The places are those of each address that has some.
+fn take_place(
+    places: &mut HashMap<IpAddr, Arc<Semaphore>>,
+    peer: IpAddr,
+) -> Option<OwnedSemaphorePermit> {
+    let taken = |of_one: &Arc<Semaphore>| CONNECTIONS_OF_ONE - of_one.available_permits();
+    places.retain(|_, of_one| taken(of_one) > 0);
+    if places.values().map(taken).sum::<usize>() >= CONNECTIONS {
+        return None;
+    }
+    let of_peer = places.entry(peer);
+    let of_peer = of_peer.or_insert_with(|| Arc::new(Semaphore::new(CONNECTIONS_OF_ONE)));
+    Arc::clone(of_peer).try_acquire_owned().ok()
+}
+
 /// Serves TVs until it is dropped.
 pub(crate) async fn serve(host: Arc<Host>, http: TcpListener, https: TcpListener) {
     let tls = match tls(&host) {
@@ -55,6 +79,7 @@ pub(crate) async fn serve(host: Arc<Host>, http: TcpListener, https: TcpListener
             return;
         }
     };
+    let mut places = HashMap::new();
     let mut connections = JoinSet::new();
     loop {
         let (accepted, tls) = tokio::select! {
@@ -71,32 +96,32 @@ pub(crate) async fn serve(host: Arc<Host>, http: TcpListener, https: TcpListener
                 continue;
             }
         };
-        if !crate::is_local(peer.ip()) || connections.len() >= CONNECTIONS {
+        if !crate::is_local(peer.ip()) {
             continue;
         }
-        let Ok(local) = stream.local_addr() else {
+        let place = take_place(&mut places, peer.ip());
+        let (Ok(local), Some(place)) = (stream.local_addr(), place) else {
             continue;
         };
-        connections.spawn(serve_connection(
-            Arc::clone(&host),
-            stream,
-            local,
-            peer,
-            tls,
-        ));
+        let host = Arc::clone(&host);
+        connections.spawn(async move {
+            // The place is taken for as long as the connection is served.
+            let _place = place;
+            serve_connection(&host, stream, local, peer, tls).await;
+        });
     }
 }
 
 /// Serves a connection, over TLS where `tls` is given.
 async fn serve_connection(
-    host: Arc<Host>,
+    host: &Host,
     stream: TcpStream,
     local: SocketAddr,
     peer: SocketAddr,
     tls: Option<TlsAcceptor>,
 ) {
     let Some(tls) = tls else {
-        return serve_requests(&host, stream, local, peer, None).await;
+        return serve_request(host, stream, local, peer, None).await;
     };
     match tokio::time::timeout(REQUEST_TIMEOUT, tls.accept(stream)).await {
         Ok(Ok(stream)) => {
@@ -105,33 +130,32 @@ async fn serve_connection(
                 .peer_certificates()
                 .and_then(|chain| chain.first())
                 .map(|certificate| certificate.to_vec());
-            serve_requests(&host, stream, local, peer, certificate).await;
+            serve_request(host, stream, local, peer, certificate).await;
         }
         Ok(Err(err)) => tracing::debug!(%err, "a TV's TLS handshake failed"),
         Err(_) => tracing::debug!(%peer, "a TV took too long for its TLS handshake"),
     }
 }
 
-async fn serve_requests(
+/// Answers the one request of a connection.
+async fn serve_request(
     host: &Host,
     stream: impl AsyncRead + AsyncWrite + Unpin,
     local: SocketAddr,
     peer: SocketAddr,
     certificate: Option<Vec<u8>>,
 ) {
+    let caller = Caller {
+        local: local.ip(),
+        tv: peer.ip(),
+        certificate,
+    };
     let service = service_fn(|request: Request<Incoming>| {
-        // Asked for each request, as the user may forget the TV meanwhile.
-        let paired = certificate
-            .as_deref()
-            .is_some_and(|certificate| host.is_paired(certificate));
-        let caller = Caller {
-            local: local.ip(),
-            tv: peer.ip(),
-            paired,
-        };
-        async move { Ok::<_, std::convert::Infallible>(answer(host, &caller, request.uri()).await) }
+        let caller = &caller;
+        async move { Ok::<_, std::convert::Infallible>(answer(host, caller, request.uri()).await) }
     });
     let served = hyper::server::conn::http1::Builder::new()
+        .keep_alive(false)
         .max_buf_size(16 * 1024)
         .timer(TokioTimer::new())
         .header_read_timeout(REQUEST_TIMEOUT)
@@ -147,8 +171,8 @@ struct Caller {
     /// The address of this computer the TV reached.
     local: IpAddr,
     tv: IpAddr,
-    /// Whether it came with the certificate of a paired TV, which HTTPS made it prove.
-    paired: bool,
+    /// The certificate it came with, whose key HTTPS made it prove to have.
+    certificate: Option<Vec<u8>>,
 }
 
 async fn answer(host: &Host, caller: &Caller, uri: &Uri) -> Response<Full<Bytes>> {
@@ -157,25 +181,26 @@ async fn answer(host: &Host, caller: &Caller, uri: &Uri) -> Response<Full<Bytes>
         .into_owned()
         .collect();
     let path = uri.path();
-    tracing::debug!(tv = %caller.tv, path, paired = caller.paired, "a TV asks");
+    // Asked for each request, as the user may have forgotten the TV meanwhile.
+    let certificate = caller.certificate.as_deref();
+    let paired = certificate.is_some_and(|certificate| host.is_paired(certificate));
+    tracing::debug!(tv = %caller.tv, path, paired, "a TV asks");
     match path {
-        "/serverinfo" => server_info(host, caller),
-        "/pair" => pair(host, caller, &parameters).await,
-        _ if !caller.paired => failure(StatusCode::UNAUTHORIZED, "this TV is not paired"),
+        "/serverinfo" => server_info(host, caller, paired),
+        "/pair" => pair(host, caller, paired, &parameters).await,
+        _ if !paired => failure(StatusCode::UNAUTHORIZED, "this TV is not paired"),
         "/applist" => xml(&format!(
             "<App><IsHdrSupported>0</IsHdrSupported><AppTitle>{}</AppTitle><ID>{APP_ID}</ID></App>",
             escape(&host.name)
         )),
-        "/launch" | "/resume" => launch(host, caller, path, &parameters),
-        "/cancel" => {
-            host.stop(Some(caller.tv));
-            xml("<cancel>1</cancel>")
-        }
+        "/launch" => launch(host, caller, &parameters),
+        // Nothing runs here beyond a stream, which ends when its TV leaves it.
+        "/cancel" => xml("<cancel>1</cancel>"),
         _ => failure(StatusCode::NOT_FOUND, "there is no such page"),
     }
 }
 
-fn server_info(host: &Host, caller: &Caller) -> Response<Full<Bytes>> {
+fn server_info(host: &Host, caller: &Caller, paired: bool) -> Response<Full<Bytes>> {
     let codecs = match host.codec() {
         Some(Codec::H264) => H264,
         // A TV asks for H.264 too, and drops a host that has none.
@@ -192,7 +217,7 @@ fn server_info(host: &Host, caller: &Caller) -> Response<Full<Bytes>> {
         ("MaxLumaPixelsHEVC", "1869449984".into()),
         ("LocalIP", caller.local.to_string()),
         ("ServerCodecModeSupport", codecs.to_string()),
-        ("PairStatus", u8::from(caller.paired).to_string()),
+        ("PairStatus", u8::from(paired).to_string()),
         // A new launch takes the place of a running stream, so none is ever in the way.
         ("currentgame", "0".into()),
         ("state", "SUNSHINE_SERVER_FREE".into()),
@@ -203,6 +228,7 @@ fn server_info(host: &Host, caller: &Caller) -> Response<Full<Bytes>> {
 async fn pair(
     host: &Host,
     caller: &Caller,
+    paired: bool,
     parameters: &HashMap<String, String>,
 ) -> Response<Full<Bytes>> {
     let bytes = |name: &str| hex::decode(parameters.get(name)?).ok();
@@ -241,7 +267,7 @@ async fn pair(
             }
             // The TV tries out its new certificate.
             Some("pairchallenge") => {
-                return xml(if caller.paired {
+                return xml(if paired {
                     "<paired>1</paired>"
                 } else {
                     "<paired>0</paired>"
@@ -262,7 +288,6 @@ async fn pair(
 fn launch(
     host: &Host,
     caller: &Caller,
-    path: &str,
     parameters: &HashMap<String, String>,
 ) -> Response<Full<Bytes>> {
     let key = parameters
@@ -294,12 +319,7 @@ fn launch(
         connect,
     });
     let session = format!("rtsp://{}", SocketAddr::new(caller.local, RTSP_PORT));
-    let done = if path == "/launch" {
-        "gamesession"
-    } else {
-        "resume"
-    };
-    xml(&[field("sessionUrl0", &session), field(done, "1")].concat())
+    xml(&[field("sessionUrl0", &session), field("gamesession", "1")].concat())
 }
 
 /// A random payload for the TV to send, in characters a header may have.
@@ -407,56 +427,89 @@ mod tests {
     use googletest::prelude::*;
     use http_body_util::BodyExt as _;
     use std::net::Ipv4Addr;
-    use tokio::sync::mpsc;
 
-    async fn ask(host: &Host, paired: bool, uri: &'static str) -> googletest::Result<String> {
+    const TV: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20));
+
+    async fn ask(
+        host: &Host,
+        certificate: Option<&Certificate>,
+        uri: &'static str,
+    ) -> googletest::Result<String> {
         let caller = Caller {
             local: [192, 168, 1, 10].into(),
-            tv: [192, 168, 1, 20].into(),
-            paired,
+            tv: TV,
+            certificate: certificate.map(|certificate| certificate.der().to_vec()),
         };
         let answer = answer(host, &caller, &Uri::from_static(uri)).await;
         let body = answer.into_body().collect().await?.to_bytes();
         Ok(String::from_utf8(body.to_vec())?)
     }
 
-    /// A TV that is not paired learns who the computer is, and cannot launch or end a stream,
-    /// and one that is forgotten or cancels loses what it launched.
+    /// A TV learns who the computer is without being paired, and can launch a stream only with
+    /// the certificate it paired with, and only until the user forgets it.
     #[tokio::test]
     async fn only_a_paired_tv_can_launch() -> googletest::Result<()> {
         const LAUNCH: &str = "/launch?rikey=000102030405060708090a0b0c0d0e0f&rikeyid=-5";
-        const TV: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20));
         let directory = tempfile::tempdir()?;
-        let identity = Identity::open(&directory.path().join("computer.pem"))?;
-        let (orders, _received) = mpsc::unbounded_channel();
-        let host = Host::new("JetKVM".into(), identity, orders, Arc::new(drop));
-        let launched = |host: &Host| host.with_pending(TV, |pending| pending.launch.key_id);
+        let mut identity = Identity::open(&directory.path().join("computer.pem"))?;
+        let tv = Identity::open(&directory.path().join("tv.pem"))?;
+        let other = Identity::open(&directory.path().join("other.pem"))?;
+        let (tv, other) = (tv.certificate(), other.certificate());
+        identity.pair(tv.clone())?;
+        let host = Host::new("JetKVM".into(), identity, Arc::new(drop));
+        let launched = || host.with_pending(TV, |pending, _| pending.launch.key_id);
 
-        let info = ask(&host, false, "/serverinfo").await?;
+        let info = ask(&host, None, "/serverinfo").await?;
         assert_that!(info, contains_substring("<PairStatus>0</PairStatus>"));
-        for uri in ["/applist", "/cancel", LAUNCH] {
-            let refused = ask(&host, false, uri).await?;
-            assert_that!(refused, contains_substring(r#"status_code="401""#));
+        let info = ask(&host, Some(tv), "/serverinfo").await?;
+        assert_that!(info, contains_substring("<PairStatus>1</PairStatus>"));
+        for stranger in [None, Some(other)] {
+            for uri in ["/applist", "/cancel", LAUNCH] {
+                let refused = ask(&host, stranger, uri).await?;
+                assert_that!(refused, contains_substring(r#"status_code="401""#));
+            }
         }
-        assert_that!(launched(&host), none());
+        assert_that!(launched(), none());
 
-        let answer = ask(&host, true, LAUNCH).await?;
+        let answer = ask(&host, Some(tv), LAUNCH).await?;
         assert_that!(
             answer,
             contains_substring("<sessionUrl0>rtsp://192.168.1.10:48010</sessionUrl0>")
         );
-        assert_that!(launched(&host), some(eq(0xffff_fffb)));
-        host.forget_tvs()?;
-        assert_that!(launched(&host), none());
+        assert_that!(launched(), some(eq(0xffff_fffb)));
+        // Nothing runs here that a TV could cancel, and what it launched is not that.
+        let answer = ask(&host, Some(tv), "/cancel").await?;
+        assert_that!(answer, contains_substring("<cancel>1</cancel>"));
+        assert_that!(launched(), some(anything()));
 
-        ask(&host, true, LAUNCH).await?;
-        host.stop(Some([192, 168, 1, 30].into()));
-        assert_that!(launched(&host), some(anything()));
-        ask(&host, true, "/cancel").await?;
-        assert_that!(launched(&host), none());
-        // Without having announced a format, there is nothing to play.
-        ask(&host, true, LAUNCH).await?;
-        assert_that!(host.play(TV).await, eq(false));
+        // A forgotten TV loses what it launched, and its certificate opens nothing any more.
+        host.forget_tvs()?;
+        assert_that!(launched(), none());
+        let refused = ask(&host, Some(tv), LAUNCH).await?;
+        assert_that!(refused, contains_substring(r#"status_code="401""#));
+        assert_that!(launched(), none());
         Ok(())
+    }
+
+    /// A machine that opens one connection after the other gets a few places, and leaves the
+    /// others to the TVs.
+    #[test]
+    fn no_address_takes_every_place() {
+        let mut places = HashMap::new();
+        let machine = [192, 168, 1, 66].into();
+        {
+            let held: Vec<_> = (0..CONNECTIONS)
+                .filter_map(|_| take_place(&mut places, machine))
+                .collect();
+            assert_that!(held, len(eq(CONNECTIONS_OF_ONE)));
+            assert_that!(take_place(&mut places, TV), some(anything()));
+        }
+        // A place is free again once its connection has ended.
+        assert_that!(take_place(&mut places, machine), some(anything()));
+        // All addresses together get no more than there are.
+        let held: Vec<_> = (0..=u8::MAX)
+            .filter_map(|last| take_place(&mut places, [192, 168, 2, last].into()))
+            .collect();
+        assert_that!(held, len(eq(CONNECTIONS)));
     }
 }
