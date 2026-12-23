@@ -14,7 +14,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::Notify;
 
 use crate::FAREWELL;
-use crate::host::Launch;
+use crate::moonlight::host::Launch;
 
 /// How often the channel's own timers run, such as those of lost packets.
 const TICK: Duration = Duration::from_millis(20);

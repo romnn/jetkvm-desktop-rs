@@ -4,7 +4,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use tokio::net::UdpSocket;
 
-use crate::stream::Stream;
+use crate::moonlight::stream::Stream;
 
 /// A port of a stream, which sends to where the TV pinged it from last.
 pub(crate) struct Port {

@@ -11,7 +11,7 @@ use aws_lc_rs::cipher::{
 };
 use aws_lc_rs::digest::{SHA256, digest};
 
-use crate::identity::{Certificate, Identity};
+use crate::moonlight::identity::{Certificate, Identity};
 
 /// The length of an AES block, and of each random value the two sides exchange.
 const BLOCK: usize = 16;

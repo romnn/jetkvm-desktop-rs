@@ -29,10 +29,11 @@ use tokio_rustls::rustls;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, UnixTime};
 use tokio_rustls::rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 
-use crate::host::{Host, Launch};
-use crate::identity::{Certificate, Identity};
-use crate::pairing::Pairing;
-use crate::{Codec, HTTP_PORT, HTTPS_PORT, RTSP_PORT};
+use crate::Codec;
+use crate::moonlight::host::{Host, Launch};
+use crate::moonlight::identity::{Certificate, Identity};
+use crate::moonlight::pairing::Pairing;
+use crate::moonlight::{HTTP_PORT, HTTPS_PORT, RTSP_PORT};
 
 /// How many connections are served at once, over both ports, and how many of them from one
 /// address.
@@ -96,7 +97,7 @@ pub(crate) async fn serve(
                 continue;
             }
         };
-        if !crate::is_local(peer.ip()) {
+        if !crate::moonlight::is_local(peer.ip()) {
             continue;
         }
         let place = take_place(&mut places, peer.ip());
@@ -421,7 +422,7 @@ impl ClientCertVerifier for AnyCertificate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::identity::Identity;
+    use crate::moonlight::identity::Identity;
     use googletest::prelude::*;
     use http_body_util::BodyExt as _;
     use std::net::Ipv4Addr;
