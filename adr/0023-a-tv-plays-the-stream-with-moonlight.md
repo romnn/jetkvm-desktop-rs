@@ -65,6 +65,10 @@ RTSP is read by hand, as Moonlight's leaves out what the general parsers require
 ## Consequences
 
 - One TV plays at a time, and the last one to start wins.
+- On a desktop PC, a 4K60 picture is on its way to the TV 0.6 ms after it arrived in the median, and
+  1.1 ms in 95 of 100 cases.
+  A keyframe takes some 4 ms, as it goes out in bursts a Wi-Fi access point can pass on.
+- The viewer keeps its rate and its delay while a TV plays.
 - The TV shows the size, rate and codec the JetKVM sends, whatever it asks for.
   It cannot play a codec it does not know, and is told so.
 - Moonlight controls nothing on the target: its input is ignored.

@@ -255,17 +255,21 @@ async fn serve_stream(
     let mut unconnected = std::pin::pin!(tokio::time::sleep(CONNECT_TIMEOUT));
     loop {
         let connected = channel.tv.is_some();
-        tokio::select! {
+        let message = tokio::select! {
+            // What the TV of an earlier stream does must not end the next one.
+            biased;
             _ = streams.changed() => return,
-            message = channel.next() => match message {
-                Message::Refresh => host.refresh.notify_one(),
-                Message::Left => {
-                    host.end_stream();
-                }
-            },
+            message = channel.next() => message,
             () = &mut unconnected, if !connected => {
                 tracing::warn!("the TV set up a stream and never connected");
+                Message::Left
+            }
+        };
+        match message {
+            Message::Refresh => host.refresh.notify_one(),
+            Message::Left => {
                 host.end_stream();
+                return;
             }
         }
     }
