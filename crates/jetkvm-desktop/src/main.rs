@@ -11,8 +11,10 @@ mod hud;
 mod input;
 mod keymap;
 mod machine;
+mod measure;
 mod pipeline;
-mod terminal;
+mod prompts;
+mod side;
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -50,9 +52,9 @@ struct Options {
     /// memory when it publishes them over MQTT.
     #[arg(long)]
     hud: bool,
-    /// With `--hud`, reads the device's state from this MQTT broker, as `host[:port]`,
-    /// instead of the one in the device's settings; only a broker named here gets the
-    /// login in `JETKVM_MQTT_USERNAME` and `JETKVM_MQTT_PASSWORD`, in cleartext.
+    /// Reads the device's temperature, load and memory from this MQTT broker, as
+    /// `host[:port]`, instead of the one in the device's settings; only a broker named here
+    /// gets the login in `JETKVM_MQTT_USERNAME` and `JETKVM_MQTT_PASSWORD`, in cleartext.
     #[arg(long, env = "JETKVM_MQTT_BROKER")]
     mqtt_broker: Option<String>,
     /// Decodes video only in software, without opening the GPU's video decoder: the way
@@ -60,7 +62,7 @@ struct Options {
     #[arg(long)]
     software_decoding: bool,
     /// How the video is scaled to the window, from the cheapest to the sharpest: `bilinear`,
-    /// `area`, `bicubic` or `lanczos`; the status panel changes it while the window is
+    /// `area`, `bicubic` or `lanczos`; the settings change it while the window is
     /// open.
     #[arg(long, default_value_t)]
     scaling: Scaling,
@@ -86,21 +88,21 @@ enum Command {
 pub enum UserEvent {
     /// A decoded frame is waiting in the current session's slot.
     FrameReady,
-    /// The decoder thread took the current session's video.
-    DecoderStarted,
     /// A new session is connected.
     Session {
         /// Input goes to it from now on.
         session: Session,
         /// What its decoder hands over.
         output: Arc<DecoderOutput>,
-        /// The device's state, while the HUD is on.
-        device: Option<watch::Receiver<Feed>>,
+        /// The device's own state.
+        device: watch::Receiver<Feed>,
         /// Its audio player, unless audio is off.
         audio: Option<AudioControl>,
     },
     /// The current session's audio changed.
     Audio(AudioStatus),
+    /// The current session has new statistics, which it holds.
+    Statistics,
     /// The current session went a step further.
     SessionEvent(SessionEvent),
     /// The current session's device reported something new, which the session holds; clearing
@@ -108,12 +110,8 @@ pub enum UserEvent {
     DeviceState(Arc<AtomicBool>),
     /// The connection's state changed.
     Status(Status),
-    /// The target's clipboard text, read when the window lost focus.
-    GuestClipboard(String),
     /// A file drop progressed or ended.
     Transfer(TransferUpdate),
-    /// The guest terminal has output, or its end, waiting for the panel.
-    TerminalOutput,
     /// What the current session's device offers to power the target with.
     Power(jetkvm_desktop_client::power::Power),
     /// What the current session's power extension reported as the session connected.
@@ -122,6 +120,15 @@ pub enum UserEvent {
     Menu(MenuPick),
     /// The power action sent last ended: sent, or why its outcome is unknown.
     PowerSent(Result<(), String>),
+    /// The user did something in the side window.
+    Side(crate::side::snapshot::Action),
+    /// The side window's thread ended, and let go of the window's surface.
+    SideEnded {
+        /// Whether it could not draw the window.
+        failed: bool,
+    },
+    /// Quitting has waited long enough for the side window.
+    Quit,
 }
 
 fn main() -> eyre::Result<()> {
@@ -147,7 +154,6 @@ fn main() -> eyre::Result<()> {
     } else {
         Acceleration::Hardware
     };
-    let hud = hud.then(|| hud_config(mqtt_broker)).transpose()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .thread_name("network")
@@ -160,13 +166,16 @@ fn main() -> eyre::Result<()> {
             address
                 .parse::<DeviceAddress>()
                 .wrap_err_with(|| format!("{address:?} is no device address"))?,
-            hud,
-            Playback {
-                acceleration,
-                audio: !no_audio,
+            Preferences {
+                hud,
+                state_source: state_source(mqtt_broker)?,
+                playback: Playback {
+                    acceleration,
+                    audio: !no_audio,
+                },
+                scaling,
+                cipher,
             },
-            scaling,
-            cipher,
             &runtime,
         ),
         (None, None) => Err(eyre::eyre!(
@@ -177,19 +186,19 @@ fn main() -> eyre::Result<()> {
     result
 }
 
-/// How `--hud` was set up as the app started.
-pub struct HudConfig {
-    /// Where to read the device's state.
+/// Where the device's own state comes from.
+pub struct StateSource {
+    /// The broker it publishes to.
     pub broker: Broker,
     /// Whether a login is set without a broker named to send it to.
     pub login_ignored: bool,
 }
 
-/// Sets the HUD up to read the device's state from `broker`, or the device's own.
+/// Reads the device's state from `broker`, or the one in the device's settings.
 ///
 /// The login comes only from the environment, never the command line, where other users
 /// can read it, and goes only to a broker the user named.
-fn hud_config(broker: Option<String>) -> eyre::Result<HudConfig> {
+fn state_source(broker: Option<String>) -> eyre::Result<StateSource> {
     // An empty username is no username: the broker would get a password without one.
     let username = environment("JETKVM_MQTT_USERNAME")?.filter(|name| !name.is_empty());
     let login = match (username, environment("JETKVM_MQTT_PASSWORD")?) {
@@ -198,7 +207,7 @@ fn hud_config(broker: Option<String>) -> eyre::Result<HudConfig> {
         (None, None) => None,
     };
     if let Some(address) = broker {
-        return Ok(HudConfig {
+        return Ok(StateSource {
             broker: Broker::named(&address, login).map_err(|reason| eyre::eyre!(reason))?,
             login_ignored: false,
         });
@@ -210,7 +219,7 @@ fn hud_config(broker: Option<String>) -> eyre::Result<HudConfig> {
              to the device's broker without it"
         );
     }
-    Ok(HudConfig {
+    Ok(StateSource {
         broker: Broker::Device,
         login_ignored,
     })
@@ -234,15 +243,25 @@ pub struct Playback {
     pub audio: bool,
 }
 
-/// Shows the device's screen in a window until it is closed, with the HUD when `hud` is
-/// set, playing media as `playback` says and scaling with `scaling` until the user picks
-/// another.
+/// What the command line chose for the windows.
+pub struct Preferences {
+    /// Whether the HUD shows over the video.
+    pub hud: bool,
+    /// Where the device's own state comes from.
+    pub state_source: StateSource,
+    /// How media plays.
+    pub playback: Playback,
+    /// How the video is scaled, until the user picks another way.
+    pub scaling: Scaling,
+    /// The SRTP cipher to ask the device for first.
+    pub cipher: Cipher,
+}
+
+/// Shows the device's screen in the viewer, with the side window beside it, until the viewer is
+/// closed.
 fn show(
     address: DeviceAddress,
-    hud: Option<HudConfig>,
-    playback: Playback,
-    scaling: Scaling,
-    cipher: Cipher,
+    preferences: Preferences,
     runtime: &tokio::runtime::Runtime,
 ) -> eyre::Result<()> {
     let mut event_loop = EventLoop::<UserEvent>::with_user_event();
@@ -256,10 +275,7 @@ fn show(
         runtime.handle().clone(),
         event_loop.create_proxy(),
         address,
-        hud,
-        playback,
-        scaling,
-        cipher,
+        preferences,
     );
     event_loop.run_app(&mut app)?;
     // Closing releases every key and button the target holds, which stopping the runtime

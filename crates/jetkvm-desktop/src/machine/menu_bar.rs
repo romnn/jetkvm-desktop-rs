@@ -1,13 +1,15 @@
-//! The Machine menu in the macOS menu bar, through muda.
+//! The macOS menu bar, through muda: the Machine menu with the power actions, and the View
+//! menu that opens the side window.
 
 use std::sync::Arc;
 
 use jetkvm_desktop_client::power::Offer;
+use muda::accelerator::{Accelerator, Code, Modifiers};
 use muda::{MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use winit::event_loop::{EventLoopBuilder, EventLoopProxy};
 use winit::platform::macos::EventLoopBuilderExtMacOS as _;
 
-use super::label;
+use super::{Picked, label};
 use crate::UserEvent;
 
 /// A click on an item of the menu bar.
@@ -22,6 +24,8 @@ pub fn prepare_event_loop(builder: &mut EventLoopBuilder<UserEvent>) {
 pub struct Menu {
     bar: muda::Menu,
     machine: Submenu,
+    side_window: MenuItem,
+    quit: MenuItem,
     /// The session's offers, which keep their items while the session lasts.
     items: Vec<Item>,
 }
@@ -49,6 +53,11 @@ impl Menu {
         // macOS names the first menu after the app.
         let app = Submenu::new("JetKVM", true);
         let machine = Submenu::new("Machine", false);
+        let view = Submenu::new("View", true);
+        let side_window = MenuItem::new("Statistics", true, None);
+        // The predefined item ends the process without the app closing its windows first.
+        let command_q = Accelerator::new(Modifiers::META, Code::KeyQ);
+        let quit = MenuItem::new("Quit JetKVM", true, Some(command_q));
         let built = app
             .append_items(&[
                 &PredefinedMenuItem::about(None, None),
@@ -59,15 +68,18 @@ impl Menu {
                 &PredefinedMenuItem::hide_others(None),
                 &PredefinedMenuItem::show_all(None),
                 &PredefinedMenuItem::separator(),
-                &PredefinedMenuItem::quit(None),
+                &quit,
             ])
-            .and_then(|()| bar.append_items(&[&app, &machine]));
+            .and_then(|()| view.append(&side_window))
+            .and_then(|()| bar.append_items(&[&app, &machine, &view]));
         if let Err(err) = built {
             tracing::error!(%err, "building the menu bar failed");
         }
         Self {
             bar,
             machine,
+            side_window,
+            quit,
             items: Vec::new(),
         }
     }
@@ -110,18 +122,16 @@ impl Menu {
         }
     }
 
-    /// Returns the offer of the clicked item, while the menu still has it.
-    pub fn picked(&self, pick: MenuPick) -> Option<Offer> {
+    /// Returns what the clicked item asks for, while the menu still has it.
+    pub fn picked(&self, pick: MenuPick) -> Option<Picked> {
         let MenuPick(id) = pick;
+        if id == *self.side_window.id() {
+            return Some(Picked::SideWindow);
+        }
+        if id == *self.quit.id() {
+            return Some(Picked::Quit);
+        }
         let item = self.items.iter().find(|item| item.item.id() == &id)?;
-        Some(item.offer.clone())
-    }
-
-    #[expect(
-        clippy::unused_self,
-        reason = "the menu is in the menu bar; the status panel shows nothing of it"
-    )]
-    pub fn show(&self, _ui: &mut egui::Ui, _offers: &[Offer], _enabled: bool) -> Option<Offer> {
-        None
+        Some(Picked::Offer(item.offer.clone()))
     }
 }

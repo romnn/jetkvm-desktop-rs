@@ -167,6 +167,19 @@ struct Lost {
     held: bool,
 }
 
+impl Memory {
+    /// Returns the share in use, from 0 to 1.
+    #[must_use]
+    pub fn share(&self) -> f64 {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "memory sizes are far below f64's exact integer range"
+        )]
+        let (used, total) = (self.used as f64, self.total as f64);
+        used / total
+    }
+}
+
 impl SystemState {
     /// Returns the temperature, unless the device read none: it reports 0 °C then, which
     /// its chip never is while running.

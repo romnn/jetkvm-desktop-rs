@@ -14,7 +14,7 @@ use tokio::io::AsyncReadExt as _;
 
 use crate::session::{
     CallError, ChannelClosed, ChannelEnd, ChannelMessage, ChannelReceiver, ChannelSender,
-    DataChannel, InboxShare, Session,
+    DataChannel, Delivery, InboxShare, RPC_TIMEOUT, Session,
 };
 
 /// The largest clipboard text the device relays, in bytes of UTF-8.
@@ -180,6 +180,19 @@ pub async fn set_video_rate(session: &Session, rate: &VideoRate) -> Result<(), C
     Ok(())
 }
 
+/// Asks the device to stop capturing and encoding video until the session ends, for one that
+/// shows none.
+///
+/// # Errors
+///
+/// Returns [`CallError`] when the device does not know the call, does not answer in time, or the
+/// session ends.
+pub async fn pause_video(session: &Session) -> Result<(), CallError> {
+    let parameters = json!({"paused": true, "hiddenTab": false});
+    session.call("setVideoStreamPaused", parameters).await?;
+    Ok(())
+}
+
 /// A shell on the target, as the desktop user, in an `xterm-256color` terminal.
 #[derive(Debug)]
 pub struct Terminal {
@@ -236,19 +249,26 @@ impl Terminal {
     ///
     /// # Errors
     ///
-    /// Returns [`CallError::SessionClosed`] when the session has ended.
+    /// Returns [`CallError::Timeout`] when the device does not open the terminal in time, and
+    /// [`CallError::SessionClosed`] when the session has ended or the device refused.
     pub async fn open(session: &Session, rows: u16, columns: u16) -> Result<Self, CallError> {
         let mut terminal = Self {
             channel: session.open_channel(TERMINAL_LABEL).await?,
             reason: String::new(),
         };
         // The device opens the shell at 0 by 0 and waits for the first size.
-        let (writer, _) = terminal.split();
+        let (writer, reader) = terminal.split();
         writer
             .resize(rows, columns)
             .await
             .map_err(|ChannelClosed| CallError::SessionClosed)?;
-        Ok(terminal)
+        let first = tokio::time::timeout(RPC_TIMEOUT, reader.receiver.recv())
+            .await
+            .map_err(|_| CallError::Timeout)?;
+        match first.map(Delivery::into_parts) {
+            Some((ChannelMessage::Open, _)) => Ok(terminal),
+            _ => Err(CallError::SessionClosed),
+        }
     }
 
     /// Borrows the two halves apart, so input waiting for send budget never holds up
@@ -578,7 +598,7 @@ mod tests {
             eq(&VideoRate::Automatic)
         );
 
-        // A zero leaves that half to the device, which the panel cannot name.
+        // A zero leaves that half to the device, which `VideoRate::Fixed` cannot name.
         let partial = VideoRate::from_setting("fixed:2500:0".into());
         assert_that!(partial, eq(&VideoRate::Other("fixed:2500:0".into())));
         assert_that!(partial.setting(), eq("fixed:2500:0"));

@@ -45,8 +45,8 @@ pub struct ReadyFrame {
     pub handed_out: Instant,
     /// The access unit the picture was decoded from, unless the hardware did not say which.
     pub unit: Option<Unit>,
-    /// What the picture is, while the HUD is on.
-    pub report: Option<PictureReport>,
+    /// What the picture is.
+    pub report: PictureReport,
 }
 
 /// What a picture is, as the decoder handed it out.
@@ -67,12 +67,20 @@ pub struct DecoderOutput {
     pub slot: FrameSlot<ReadyFrame>,
     /// The pictures the hardware completed, as [`Decoder::with_context`] counts them.
     pub decoded: Arc<AtomicU64>,
-    /// Whether the [`DecoderWorker`] took the attempt, rather than still finishing an earlier
-    /// one.
-    pub started: AtomicBool,
+    /// The access units that arrived and gave no picture to show: they waited too long, a
+    /// later one took their place, they followed a loss, or decoding or drawing them failed.
+    pub skipped: AtomicU64,
     /// Whether the attempt ended, which retires it from the worker at the next access unit,
     /// or before it starts.
     pub ended: AtomicBool,
+}
+
+impl DecoderOutput {
+    /// Counts `unit` as skipped, and ends its line of the latency log with `fate`.
+    pub fn skip(&self, unit: &Unit, fate: Fate) {
+        self.skipped.fetch_add(1, Ordering::Relaxed);
+        unit.log(fate);
+    }
 }
 
 impl std::fmt::Debug for DecoderOutput {
@@ -89,6 +97,8 @@ impl std::fmt::Debug for DecoderOutput {
 pub struct Unit {
     /// When the session read its first packet.
     pub received: Instant,
+    /// When the session queued it for the decoder, complete.
+    pub handed_over: Instant,
     codec: VideoCodec,
     /// How it fared so far, while the latency log is on.
     times: Option<FrameTimes>,
@@ -98,7 +108,7 @@ impl Unit {
     /// Ends the unit's line of the latency log, while the log is on.
     pub fn log(&self, fate: Fate) {
         if let Some(times) = &self.times {
-            times.log(self.received, fate);
+            times.log(self.received, self.handed_over, fate);
         }
     }
 }
@@ -109,8 +119,6 @@ struct FrameTimes {
     intake: Intake,
     keyframe: bool,
     bytes: usize,
-    /// When the session queued it for the decoder, complete.
-    handed_over: Instant,
     /// How much later than its RTP time says, measured from the session's first access
     /// unit, its first packet was read; growth means video queues up on its way in.
     drift_ms: f64,
@@ -152,7 +160,7 @@ pub enum Fate {
 impl FrameTimes {
     /// Writes the access unit's line of the latency log, with each time in milliseconds
     /// after `received`, when its first packet was read.
-    fn log(&self, received: Instant, fate: Fate) {
+    fn log(&self, received: Instant, handed_over: Instant, fate: Fate) {
         let Intake {
             rtp_time,
             last_read,
@@ -188,7 +196,7 @@ impl FrameTimes {
             packets,
             bytes = self.bytes,
             last_read_ms = %after(last_read),
-            handed_over_ms = %after(self.handed_over),
+            handed_over_ms = %after(handed_over),
             dequeued_ms = %after(self.dequeued),
             decode_ms = %Millis(Some(self.decoded.saturating_duration_since(self.dequeued))),
             handed_out_ms = %handed_out,
@@ -371,7 +379,7 @@ impl<T> NextAttempt<T> {
 
 impl DecoderWorker {
     /// Starts the thread, which decodes for `video_context` and wakes `proxy` for each
-    /// picture; with `report`, each picture carries a [`PictureReport`] for the HUD.
+    /// picture.
     ///
     /// # Errors
     ///
@@ -379,7 +387,6 @@ impl DecoderWorker {
     pub fn spawn(
         video_context: VideoContext,
         proxy: EventLoopProxy<UserEvent>,
-        report: bool,
     ) -> std::io::Result<Self> {
         let next: Arc<NextAttempt<DecoderAttempt>> = Arc::default();
         std::thread::Builder::new().name("decoder".into()).spawn({
@@ -393,7 +400,7 @@ impl DecoderWorker {
                     }
                     // A panic costs its attempt, not the thread, as a thread of its own did.
                     let decoded = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                        decode(attempt, &video_context, &proxy, report)
+                        decode(attempt, &video_context, &proxy)
                     }));
                     let window_open = decoded.unwrap_or_else(|_| {
                         tracing::error!("the decoder panicked");
@@ -454,7 +461,6 @@ fn decode(
     attempt: DecoderAttempt,
     video_context: &VideoContext,
     proxy: &EventLoopProxy<UserEvent>,
-    report: bool,
 ) -> bool {
     let DecoderAttempt {
         video,
@@ -462,11 +468,6 @@ fn decode(
         output,
         connected,
     } = attempt;
-    output.started.store(true, Ordering::Relaxed);
-    // The status panel says while the video waits for the thread, and is drawn anew now.
-    if proxy.send_event(UserEvent::DecoderStarted).is_err() {
-        return false;
-    }
     let mut decoder = Decoder::with_context(video_context, Arc::clone(&output.decoded));
     let mut clock = SessionClock::default();
     let mut next_tag: u64 = 0;
@@ -522,31 +523,33 @@ fn decode(
             }
             let unit = Unit {
                 received: encoded.received,
+                handed_over: encoded.handed_over,
                 codec: encoded.codec,
                 times: dequeued.map(|(intake, dequeued)| FrameTimes {
                     intake,
                     keyframe: encoded.keyframe,
                     bytes: encoded.data.len(),
-                    handed_over: encoded.handed_over,
                     drift_ms: clock.drift_ms(encoded.received, intake.rtp_time),
                     dequeued,
                     decoded: Instant::now(),
                 }),
             };
             match result {
-                Ok(()) if expired => unit.log(Fate::Expired),
+                Ok(()) if expired => output.skip(&unit, Fate::Expired),
+                // After a loss, no picture can be shown before one that decoding can start at.
+                Ok(()) if decoder.needs_keyframe() => output.skip(&unit, Fate::NoPicture),
                 Ok(()) => pass.push((tag, unit)),
                 Err(err) => {
                     tracing::warn!(%err, "decoding failed");
-                    unit.log(Fate::Failed);
+                    output.skip(&unit, Fate::Failed);
                 }
             }
         }
         if output.ended.load(Ordering::Relaxed) {
-            settle(&mut pass, None);
+            settle(&mut pass, None, &output);
             return true;
         }
-        if !pass.is_empty() && !hand_out(&mut decoder, &mut pass, &output, proxy, report) {
+        if !pass.is_empty() && !hand_out(&mut decoder, &mut pass, &output, proxy) {
             return false;
         }
         // Decoding, and handing the picture out, may leave the decoder waiting for a
@@ -607,20 +610,19 @@ fn hand_out(
     pass: &mut Vec<(u64, Unit)>,
     output: &DecoderOutput,
     proxy: &EventLoopProxy<UserEvent>,
-    report: bool,
 ) -> bool {
     match decoder.take_picture() {
         Ok(Some(frame)) => {
             // Settling logs the superseded units, which the hand-out time leaves out.
             let handed_out = Instant::now();
-            let unit = settle(pass, frame.tag());
+            let unit = settle(pass, frame.tag(), output);
             let ready = ReadyFrame {
                 handed_out,
-                report: report.then(|| PictureReport {
+                report: PictureReport {
                     codec: unit.as_ref().map(|unit| unit.codec),
                     backend: decoder.backend(),
                     size: frame.size(),
-                }),
+                },
                 unit,
                 frame,
             };
@@ -648,7 +650,7 @@ fn hand_out(
         Err(err) => {
             tracing::warn!(%err, "handing out the decoded picture failed");
             for (_, unit) in pass.drain(..) {
-                unit.log(Fate::Failed);
+                output.skip(&unit, Fate::Failed);
             }
         }
     }
@@ -657,11 +659,15 @@ fn hand_out(
 
 /// Empties `pass`, ending the lines of its units but the one tagged `picture`, whose
 /// picture the decoder handed out, and returns that one.
-fn settle(pass: &mut Vec<(u64, Unit)>, picture: Option<u64>) -> Option<Unit> {
+fn settle(
+    pass: &mut Vec<(u64, Unit)>,
+    picture: Option<u64>,
+    output: &DecoderOutput,
+) -> Option<Unit> {
     let mut source = None;
     for (tag, unit) in pass.drain(..) {
         match picture.map(|picture| tag.cmp(&picture)) {
-            Some(std::cmp::Ordering::Less) => unit.log(Fate::Superseded),
+            Some(std::cmp::Ordering::Less) => output.skip(&unit, Fate::Superseded),
             Some(std::cmp::Ordering::Equal) => source = Some(unit),
             Some(std::cmp::Ordering::Greater) | None => unit.log(Fate::NoPicture),
         }
@@ -765,20 +771,27 @@ mod tests {
         let start = Instant::now();
         let unit = |millis| Unit {
             received: start + std::time::Duration::from_millis(millis),
+            handed_over: start + std::time::Duration::from_millis(millis),
             codec: VideoCodec::H265,
             times: None,
         };
+        let output = DecoderOutput::default();
         let mut pass = vec![(4, unit(0)), (5, unit(16)), (6, unit(33))];
-        let source = settle(&mut pass, Some(5));
+        let source = settle(&mut pass, Some(5), &output);
         assert_that!(
             source.map(|unit| unit.received),
             some(eq(start + std::time::Duration::from_millis(16)))
         );
         assert_that!(pass, is_empty());
+        // The one before it is never shown; the one after may still give a picture.
+        assert_that!(output.skipped.load(Ordering::Relaxed), eq(1));
 
         // A picture of no unit in the pass belongs to none of them.
         let mut pass = vec![(7, unit(50))];
-        assert_that!(settle(&mut pass, Some(3)).map(|unit| unit.received), none());
+        assert_that!(
+            settle(&mut pass, Some(3), &output).map(|unit| unit.received),
+            none()
+        );
     }
     /// The keyframe the device sends a new session gets its time; a decoder that still waits
     /// then asks, also when no frame arrives, and asks again only after the retry interval.

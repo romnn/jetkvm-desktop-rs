@@ -103,21 +103,33 @@ of the app it runs in, under **System Settings → Privacy & Security → Local 
 Inside a tmux server that was started outside that app, macOS holds tmux responsible, which that
 list cannot allow, and connecting fails with "No route to host"; run the client outside tmux.
 
-- **Keyboard and mouse** go to the target while the window has focus.
+- **Keyboard and mouse** go to the target while the viewer has focus.
   On a Mac, <kbd>Command</kbd> acts as the target's <kbd>Ctrl</kbd>, and <kbd>Control</kbd> as its
   Windows or Super key.
-- **The panel** in the top-left corner shows the connection, the frame rate and the latency.
-  Click its title to open it.
-- **`--hud`** shows the stream's frame rates, latency and network statistics in the video's
-  bottom-right corner, updated about once a second.
-  It also shows the device's temperature, 1-minute load and memory when MQTT is on in the
+- **The viewer** shows the target's screen and nothing else.
+- **The side window** beside it has three tabs:
+  - **Metrics** shows the latency and where it comes from over the last 30 seconds, then the
+    JetKVM, the network and this computer.
+    What is in trouble turns red.
+    The latency covers the network and this computer; the JetKVM does not say how long it took to
+    capture and encode a picture.
+  - **Power** powers the target on and off, as described under [Power control](#power-control).
+  - **Settings** shows the video's format, its source and the decoder, and sets the audio, the
+    scaling and the rate of the target's video.
+
+  Closing it leaves the viewer open.
+  To get it back, choose **View → Statistics** in the menu bar on macOS, or move the pointer to the
+  viewer's top edge on Linux and Windows and click <kbd>Statistics</kbd>.
+- **The JetKVM's own temperature, 1-minute load and memory** show there when MQTT is on in the
   device's settings and this computer reaches the broker there, or the one named with
   `--mqtt-broker host[:port]` or `JETKVM_MQTT_BROKER`.
   Only a broker named so gets a login, from `JETKVM_MQTT_USERNAME` and `JETKVM_MQTT_PASSWORD`,
   and it travels in cleartext, since only plain MQTT is supported, not TLS.
   The values are those of the device's last live report, up to 15 seconds old.
   The device's MQTT settings are read once per connection, so after changing them, reconnect.
-- **Scaling**, in the panel or with `--scaling`, picks how the picture is fitted to the window,
+- **`--hud`** is for debugging: it writes the stream's rates, latency and network statistics over
+  the video's bottom-right corner, updated about once a second.
+- **Scaling**, in the settings or with `--scaling`, picks how the picture is fitted to the window,
   from the cheapest to the sharpest:
 
   | Algorithm | Shrinking a 4K picture into a small window | GPU time at 1920x1080 |
@@ -141,19 +153,19 @@ list cannot allow, and connecting fails with "No route to host"; run the client 
   The client offers all three with that one first, and the side that runs the DTLS server
   chooses; with the device's own firmware that is the client, so the preference holds (see
   [ADR 14](adr/0014-str0m-and-dimpl-come-from-forks.md)).
-- **Another browser or client** that connects to the device takes over, and this window stops.
-  The panel's <kbd>Reconnect</kbd> button takes the device back.
+- **Another browser or client** that connects to the device takes over, and the picture stops.
+  The viewer's <kbd>Reconnect</kbd> button takes the device back.
 
 ## Audio
 
 The window plays what the target plays into the JetKVM's USB sound card, once audio is on in the
-JetKVM's web interface, under Audio & Camera; the panel says when it is off.
-It plays on this computer's default output, at a moderate volume, with a <kbd>Mute</kbd> button in
-the panel.
+JetKVM's web interface, under Audio & Camera; the settings say when it is off.
+It plays on this computer's default output, at a moderate volume, and **Audio** in the settings
+mutes it.
 
 The window keeps the audio from looping back through a JetKVM, as it would when the window runs
 on the target itself and plays into the JetKVM's sound card.
-Two rules keep it silent, with the reason in the panel:
+Two rules keep it silent, with the reason in the settings:
 
 - **It plays only on this computer's own sound hardware, unless that may be a JetKVM's sound
   card**: built-in speakers, a PCI sound card, the graphics card's HDMI and DisplayPort outputs,
@@ -192,22 +204,30 @@ When the target runs IP-KVM OS Services and has allowed the device, the window a
   Text copied on your computer reaches the target when the window gains focus, and text copied on
   the target comes back when the window loses it.
 - **Copies dropped files** onto the target, into its Downloads folder.
-- **Opens a terminal** on the target, from the panel's <kbd>Open terminal</kbd> button.
-- **Sets the rate of the target's video** under <kbd>Guest video</kbd> in the panel.
+- **Sets the rate of the target's video** under **Target video** in the settings.
   Over a slow path, such as the device's own Tailscale, the lower rate can keep the picture and
   the input from falling behind.
   It is the device's own setting, so it stays until it is changed again, for the web interface too.
 
+It also opens the target's shell in your own terminal:
+
+```bash
+jetkvm-desktop machine terminal 192.168.1.50
+```
+
+The JetKVM serves one client at a time, so this takes over from an open window, which offers to
+reconnect afterwards.
+
 ## Power control
 
 With the JetKVM's ATX or DC power extension, or machines set up for Wake-on-LAN in its settings,
-the **Machine** menu powers the target on and off.
-It sits in the menu bar on macOS, and in the panel on Linux and Windows.
+the side window's **Power** tab powers the target on and off, as does the **Machine** menu in the
+menu bar on macOS.
 
-- **ATX extension:** <kbd>Press Power Button</kbd>, <kbd>Force Off</kbd>, which holds the button
-  for 5 seconds and on some machines starts one that is off, and <kbd>Reset</kbd>.
-  Like the button itself, a press starts the machine, puts it to sleep or shuts it down,
-  depending on its state.
+- **ATX extension:** <kbd>Power</kbd> presses the power button, which starts the machine, puts it
+  to sleep or shuts it down, depending on its state.
+  <kbd>Reset</kbd> resets it, and <kbd>Force Off</kbd> holds the button for 5 seconds, which on
+  some machines starts one that is off.
 - **DC extension:** <kbd>Power On</kbd> and <kbd>Power Off</kbd> switch the supply.
 - **Wake-on-LAN:** <kbd>Wake</kbd> for each machine in the device's settings.
 
@@ -216,9 +236,8 @@ Against accidents:
 - **No power action has a keyboard shortcut.**
 - **Every action asks first**, naming the device and the action, with <kbd>Cancel</kbd> focused,
   so <kbd>Enter</kbd> and <kbd>Escape</kbd> cancel.
-  No input reaches the target while it asks.
 - **Nothing is sent twice.**
-  The panel says _sent_ once the device accepted the call; when the device did not answer, it
+  The tab says _sent_ once the device accepted the call; when the device did not answer, it
   says the outcome is unknown, so check the machine before trying again.
 
 From a terminal or a script:
@@ -235,7 +254,7 @@ action is then cancelled.
 
 Limits:
 
-- **The panel shows the power LED or the DC output** as the device reports it, which can be stale,
+- **The tab shows the power LED or the DC output** as the device reports it, which can be stale,
   so no action depends on it.
 - **Wake-on-LAN cannot tell** whether a machine is on.
 - **The menu is read as the session connects**, so a change in the device's web interface shows

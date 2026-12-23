@@ -1,7 +1,7 @@
-//! The window: draws the newest frame with small panels over it, and forwards keyboard
-//! and mouse input to the target.
+//! The windows: the viewer draws the newest frame and forwards keyboard and mouse input to
+//! the target, and [`crate::side`] shows the metrics, the power controls and the settings.
 //!
-//! Keys go to the target unless a panel, such as the terminal, has keyboard focus.
+//! Keys in the viewer go to the target unless a prompt there has keyboard focus.
 //! Every key release reaches the target regardless, so a key pressed before the focus
 //! moved is never left held there.
 
@@ -12,10 +12,10 @@ use std::time::{Duration, Instant};
 use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_client::hid::{AbsoluteCoordinate, ClientMessage, Modifiers, MouseButtons};
-use jetkvm_desktop_client::power::Offer;
-use jetkvm_desktop_client::session::{Cipher, Session, SessionEvent};
+use jetkvm_desktop_client::power::{Action as PowerAction, Offer};
+use jetkvm_desktop_client::session::{Cipher, Session, SessionEvent, Statistics};
 use jetkvm_desktop_client::state::{DeviceState, VideoState};
-use jetkvm_desktop_client::system_state::Broker;
+use jetkvm_desktop_client::system_state::{self, Broker, Feed, SystemState};
 use jetkvm_desktop_video::{
     Acceleration, GraphicsDevice, Scaling, VideoContext, VideoRenderer, Viewport,
 };
@@ -31,14 +31,17 @@ use winit::window::{Window, WindowId};
 
 use crate::audio::{AudioControl, AudioStatus, Control};
 use crate::connection::{Answer, Status};
-use crate::guest::{self, ClipboardSync, Transfer};
-use crate::hud::{Hud, Local, Timing};
+use crate::guest::{self, ClipboardSync, Services, Transfer};
+use crate::hud::Hud;
 use crate::input::ScrollAccumulator;
 use crate::keymap;
-use crate::machine::Machine;
-use crate::pipeline::{DecoderOutput, Fate, FrameSlot, ReadyFrame};
-use crate::terminal::TerminalPanel;
-use crate::{HudConfig, Playback, UserEvent};
+use crate::machine::{Machine, Picked};
+use crate::measure::{Counts, Latency, Meter, Shown, Timing, milliseconds};
+use crate::pipeline::{DecoderOutput, Fate, PictureReport, ReadyFrame};
+use crate::side::history::{History, Values};
+use crate::side::snapshot::{Action, Snapshot, Stream, device_problem};
+use crate::side::{Graphics, Next, Side, SideWindow};
+use crate::{Playback, Preferences, UserEvent, prompts};
 
 /// How long a redraw that has to wait for the GPU lets pass before it looks again.
 const GPU_POLL_INTERVAL: Duration = Duration::from_millis(1);
@@ -47,7 +50,11 @@ const GPU_POLL_INTERVAL: Duration = Duration::from_millis(1);
 /// tries again.
 const SURFACE_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
-/// The application state across the window's lifetime.
+/// How long quitting waits for the side window's thread, which its display may hold up for
+/// about a second.
+const QUIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The application state across the windows' lifetime.
 pub struct App {
     runtime: tokio::runtime::Handle,
     proxy: EventLoopProxy<UserEvent>,
@@ -62,30 +69,44 @@ pub struct App {
     password: String,
     /// What the current session's device reports, until its session ends.
     device_state: Option<watch::Receiver<DeviceState>>,
+    /// The current session's statistics.
+    statistics: Option<watch::Receiver<Option<Statistics>>>,
     /// What the device last reported of its video, as the window took it from there.
     video_state: VideoState,
     /// The rate of the target's video, as the device last reported it.
     video_rate: Option<VideoRate>,
     stats: Stats,
+    /// The picture the renderer installed last in the current session.
+    picture: Option<PictureReport>,
+    /// What the current session's device reports of itself.
+    device: Option<watch::Receiver<Feed>>,
+    meter: Meter,
+    /// The latency measured last, which stands while a still picture brings no new frame.
+    latency: Option<Latency>,
+    /// What the side window's graphs show, across its closing and opening again.
+    history: History,
+    side: Side,
+    /// Whether the side window stays above other windows.
+    side_on_top: bool,
+    /// Whether the viewer offers to open the side window again.
+    side_offered: bool,
     pointer: Pointer,
     scroll: ScrollAccumulator,
     clipboard: ClipboardSync,
     transfers: Vec<Transfer>,
     next_transfer: u64,
     transfer_turns: Arc<tokio::sync::Semaphore>,
-    terminal: Option<TerminalPanel>,
     machine: Machine,
     occluded: bool,
-    /// The current session's HUD, with `--hud`.
+    /// The HUD, with `--hud`.
     hud: Option<Hud>,
-    /// The broker the connection follows the device's state on, with `--hud`, until the
-    /// window opens and hands it to the connection.
-    hud_broker: Option<Broker>,
+    /// The broker the connection follows the device's state on, until the viewer opens and
+    /// hands it over.
+    broker: Option<Broker>,
     /// How media plays; whether video may be decoded in hardware decides the graphics
     /// device too.
     playback: Playback,
-    /// How the video is scaled to the window: the status panel changes it, and the draw and
-    /// the HUD read it.
+    /// How the video is scaled to the window.
     scaling: Scaling,
     /// The SRTP cipher every session asks the device for first.
     cipher: Cipher,
@@ -100,6 +121,8 @@ struct View {
     window: Arc<Window>,
     /// Creates the surface again when it is lost.
     instance: wgpu::Instance,
+    /// The side window's device comes from it too.
+    adapter: wgpu::Adapter,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -134,49 +157,20 @@ struct Pointer {
     buttons: MouseButtons,
 }
 
-/// The current session's frames shown and the newest one's timing, with the frame rate
-/// of each second, which is also logged.
+/// The current session's frames shown, and the frame rate of each second, which is logged.
 #[derive(Default)]
 struct Stats {
-    /// Frames whose picture the renderer installed and presented.
-    shown: u64,
-    /// The newest frame's timing, unless its picture could not be matched to its access
-    /// unit.
-    timing: Option<Timing>,
-    /// The frames presented per second over the last full second.
-    frames_per_second: Option<f64>,
+    shown: Shown,
     /// When the current second started, and how many frames were shown by then.
     window_start: Option<Instant>,
     shown_before_window: u64,
 }
 
 impl Stats {
-    /// Describes the frame rate and the newest frame's timing in one line.
-    fn summary(&self) -> String {
-        let unknown = || "–".to_owned();
-        let milliseconds = |time: fn(&Timing) -> Duration| {
-            self.timing.as_ref().map_or_else(unknown, |timing| {
-                format!("{:.1}", time(timing).as_secs_f64() * 1000.0)
-            })
-        };
-        format!(
-            "{} fps · first packet to hand-out {} ms, to submit {} ms",
-            self.frames_per_second
-                .map_or_else(unknown, |fps| format!("{fps:.0}")),
-            milliseconds(|timing| timing.handed_out),
-            milliseconds(|timing| timing.submitted),
-        )
-    }
-
-    /// Counts a frame presented at `presented`, whose picture the decoder handed out at
-    /// `handed_out`, and whose access unit's first packet arrived at `received` when the
-    /// decoder said which unit it was.
-    fn record(&mut self, received: Option<Instant>, handed_out: Instant, presented: Instant) {
-        self.shown += 1;
-        self.timing = received.map(|received| Timing {
-            handed_out: handed_out.duration_since(received),
-            submitted: presented.duration_since(received),
-        });
+    /// Counts a frame presented at `presented`, with its timing when the decoder said which
+    /// access unit its picture came from.
+    fn record(&mut self, timing: Option<Timing>, presented: Instant) {
+        self.shown.record(timing);
         let start = *self.window_start.get_or_insert(presented);
         let elapsed = presented.duration_since(start);
         if elapsed >= Duration::from_secs(1) {
@@ -184,16 +178,15 @@ impl Stats {
                 clippy::cast_precision_loss,
                 reason = "frames per second are far below f64's exact integer range"
             )]
-            let frames = (self.shown - self.shown_before_window) as f64;
+            let frames = (self.shown.frames - self.shown_before_window) as f64;
             let frames_per_second = frames / elapsed.as_secs_f64();
-            self.frames_per_second = Some(frames_per_second);
             self.window_start = Some(presented);
-            self.shown_before_window = self.shown;
+            self.shown_before_window = self.shown.frames;
             tracing::debug!(
                 fps = format_args!("{frames_per_second:.1}"),
                 // A field without a timing sample is left out rather than printed as `None`.
-                decoded_ms = self.timing.map(|timing| timing.handed_out.as_millis()),
-                submitted_ms = self.timing.map(|timing| timing.submitted.as_millis()),
+                decoded_ms = timing.map(|timing| timing.handed_out.as_millis()),
+                submitted_ms = timing.map(|timing| timing.submitted.as_millis()),
                 "video"
             );
         }
@@ -205,13 +198,18 @@ impl App {
         runtime: tokio::runtime::Handle,
         proxy: EventLoopProxy<UserEvent>,
         address: DeviceAddress,
-        hud: Option<HudConfig>,
-        playback: Playback,
-        scaling: Scaling,
-        cipher: Cipher,
+        preferences: Preferences,
     ) -> Self {
+        let Preferences {
+            hud,
+            state_source,
+            playback,
+            scaling,
+            cipher,
+        } = preferences;
         Self {
             machine: Machine::new(address.clone(), &proxy),
+            clipboard: ClipboardSync::new(&runtime),
             runtime,
             proxy,
             address,
@@ -222,19 +220,26 @@ impl App {
             status: Status::Connecting,
             password: String::new(),
             device_state: None,
+            statistics: None,
             video_state: VideoState::default(),
             video_rate: None,
             stats: Stats::default(),
+            picture: None,
+            device: None,
+            meter: Meter::default(),
+            latency: None,
+            history: History::default(),
+            side: Side::Closed,
+            side_on_top: false,
+            side_offered: false,
             pointer: Pointer::default(),
             scroll: ScrollAccumulator::default(),
-            clipboard: ClipboardSync::new(),
             transfers: Vec::new(),
             next_transfer: 0,
             transfer_turns: Arc::new(tokio::sync::Semaphore::new(1)),
-            terminal: None,
             occluded: false,
-            hud: hud.as_ref().map(|config| Hud::new(config.login_ignored)),
-            hud_broker: hud.map(|config| config.broker),
+            hud: hud.then(|| Hud::new(state_source.login_ignored)),
+            broker: Some(state_source.broker),
             playback,
             scaling,
             cipher,
@@ -250,16 +255,23 @@ impl App {
         self.pointer.buttons = MouseButtons::default();
         self.scroll.reset();
         self.device_state = None;
+        self.statistics = None;
         self.video_state = VideoState::default();
         self.video_rate = None;
         self.stats = Stats::default();
+        self.picture = None;
+        self.device = None;
+        self.meter = Meter::default();
+        self.latency = None;
+        // The graphs break here instead of joining this session to the next.
+        self.history.push(Instant::now(), Values::default());
         self.audio = None;
         self.audio_status = None;
         // The ended session's decoder and pictures are its connection's to retire; the window
         // draws from them no more.
         self.output = Arc::default();
         if let Some(hud) = &mut self.hud {
-            hud.reset(None);
+            hud.reset();
         }
     }
 
@@ -286,19 +298,203 @@ impl App {
         true
     }
 
+    /// Measures the session as of its new `statistics`, for the HUD and the side window.
+    fn measure(&mut self, statistics: Statistics) {
+        let measurement = self.meter.measure(
+            statistics,
+            Counts {
+                shown: self.stats.shown,
+                replaced: self.output.slot.replaced(),
+                skipped: self.output.skipped.load(Ordering::Relaxed),
+                decoded: self.output.decoded.load(Ordering::Relaxed),
+            },
+        );
+        let feed = self.device.as_ref().map(|device| device.borrow().clone());
+        if let Some(hud) = &mut self.hud {
+            hud.sample(
+                &measurement,
+                self.picture.as_ref(),
+                &self.video_state,
+                feed.as_ref(),
+            );
+        }
+
+        self.latency = measurement.latency.or(self.latency);
+        let latency = self.latency.filter(|_| self.video_state.ready);
+        let report = statistics.video.and_then(|video| video.receiver_report);
+        let round_trip = statistics.ice_round_trip.map(milliseconds);
+        let rates = &measurement.rates;
+        let state = feed
+            .as_ref()
+            .and_then(|feed| fresh(feed, measurement.taken));
+        self.history.push(
+            measurement.taken,
+            Values {
+                // Packets take about half a round trip; no clock both sides share says how long
+                // exactly.
+                network: latency
+                    .zip(round_trip)
+                    .map(|(latency, round_trip)| round_trip / 2.0 + milliseconds(latency.arrival)),
+                decode: latency.map(|latency| milliseconds(latency.display)),
+                bitrate: rates.bits.map(|bits| bits / 1e6),
+                round_trip,
+                jitter: report.map(|report| milliseconds(report.jitter)),
+                loss: report.map(|report| f64::from(report.loss) * 100.0),
+                load: state.map(|state| state.load() * 100.0),
+                temperature: state.and_then(SystemState::temperature),
+                memory: state
+                    .and_then(SystemState::memory)
+                    .map(|memory| memory.share() * 100.0),
+                cpu: measurement.cpu.map(|share| share * 100.0),
+                dropped: [rates.dropped, rates.skipped, rates.replaced]
+                    .into_iter()
+                    .sum(),
+                shown: rates.shown.filter(|_| self.video_state.ready),
+                sent: self.video_state.ready.then_some(self.video_state.fps),
+            },
+        );
+    }
+
+    /// Returns what the viewer shows, or why it shows nothing.
+    fn stream(&self) -> Stream {
+        Stream::of(&self.status, &self.video_state, self.picture.as_ref())
+    }
+
+    /// Returns everything the side window shows, as of now.
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            history: self.history.clone(),
+            stream: self.stream(),
+            machine: self.machine.controls(),
+            services: self
+                .session
+                .as_ref()
+                .map(|_| Services::of(&self.video_state)),
+            video_rate: self.video_rate.clone(),
+            audio: self.audio_status.clone(),
+            scaling: self.scaling,
+            decoder: self.picture.as_ref().and_then(|picture| picture.backend),
+            address: self.address.to_string(),
+            device_problem: self
+                .device
+                .as_ref()
+                .and_then(|device| device_problem(&device.borrow())),
+            on_top: self
+                .view
+                .as_ref()
+                .filter(|view| !view.on_wayland())
+                .map(|_| self.side_on_top),
+        }
+    }
+
+    /// Brings the side window up to date, if it is open.
+    fn update_side(&self) {
+        if let Side::Open(side) = &self.side {
+            side.show(self.snapshot());
+        }
+    }
+
+    /// Opens the side window, or brings it to the front; one that is still closing opens again
+    /// once it is gone.
+    fn show_side(&mut self, event_loop: &ActiveEventLoop, focus: bool) {
+        match &mut self.side {
+            Side::Closed => self.open_side(event_loop, focus),
+            Side::Open(side) if focus => side.focus(),
+            Side::Closing { next, .. } if *next == Next::Nothing => *next = Next::Open,
+            Side::Open(_) | Side::Closing { .. } => {}
+        }
+    }
+
+    fn open_side(&mut self, event_loop: &ActiveEventLoop, focus: bool) {
+        let Some(view) = &self.view else {
+            return;
+        };
+        let graphics = Graphics {
+            instance: &view.instance,
+            adapter: &view.adapter,
+        };
+        let opened = SideWindow::open(
+            event_loop,
+            &graphics,
+            &self.runtime,
+            &self.proxy,
+            &view.window,
+            self.snapshot(),
+        );
+        match opened {
+            Ok(side) => {
+                side.keep_on_top(self.side_on_top);
+                if focus {
+                    side.focus();
+                }
+                self.side = Side::Open(side);
+            }
+            Err(err) => {
+                tracing::error!(%err, "opening the side window failed");
+                self.machine.cancel();
+            }
+        }
+    }
+
+    /// Closes the side window, and with it a confirmation that waits there; `next` follows
+    /// once the window is gone.
+    fn close_side(&mut self, next: Next) {
+        self.machine.cancel();
+        self.side = match std::mem::take(&mut self.side) {
+            Side::Closed => Side::Closed,
+            Side::Open(side) => {
+                side.close();
+                Side::Closing { side, next }
+            }
+            Side::Closing { side, .. } => Side::Closing { side, next },
+        };
+    }
+
+    /// Quits once the side window's thread has let go of its surface, which lives on the
+    /// connection to the display that ends with the event loop.
+    fn quit(&mut self, event_loop: &ActiveEventLoop) {
+        self.close_side(Next::Quit);
+        if matches!(self.side, Side::Closed) {
+            event_loop.exit();
+            return;
+        }
+        let proxy = self.proxy.clone();
+        self.runtime.spawn(async move {
+            tokio::time::sleep(QUIT_TIMEOUT).await;
+            if proxy.send_event(UserEvent::Quit).is_err() {
+                tracing::debug!("the app quit in time");
+            }
+        });
+    }
+
+    /// Carries on after the side window's thread ended, because it `failed` or as told.
+    fn side_ended(&mut self, event_loop: &ActiveEventLoop, failed: bool) {
+        let next = match std::mem::take(&mut self.side) {
+            // It lost its surface, which only a new window gets back.
+            Side::Open(_) if !failed => Next::Open,
+            Side::Open(_) | Side::Closed => Next::Nothing,
+            Side::Closing { next, .. } => next,
+        };
+        match next {
+            Next::Nothing => self.machine.cancel(),
+            Next::Open => self.open_side(event_loop, false),
+            Next::Quit => event_loop.exit(),
+        }
+    }
+
+    /// Asks in the side window whether to power the target as `offer` says.
+    fn ask(&mut self, event_loop: &ActiveEventLoop, offer: Offer) {
+        self.machine.ask(offer);
+        self.show_side(event_loop, true);
+    }
+
     /// Takes the session to close it as the app exits.
     pub fn take_session(&mut self) -> Option<Session> {
         self.session.take()
     }
 
-    /// Sends a report to the target, unless a power confirmation is open, which owns all
-    /// input, releases included.
     fn send(&self, message: ClientMessage) {
-        if let Some(session) = self
-            .session
-            .as_ref()
-            .filter(|_| self.input_ready && !self.machine.confirming())
-        {
+        if let Some(session) = self.session.as_ref().filter(|_| self.input_ready) {
             session.send_hid(message);
         }
     }
@@ -350,9 +546,9 @@ impl App {
         };
         let clipboard = self.video_state.guest_clipboard.unwrap_or_default();
         if focused && clipboard.write {
-            self.clipboard.push(session, &self.runtime);
+            self.clipboard.push(session.clone());
         } else if !focused && clipboard.read {
-            ClipboardSync::pull(session, &self.runtime, &self.proxy);
+            self.clipboard.pull(session.clone());
         }
     }
 
@@ -487,15 +683,22 @@ impl App {
             } = ready;
             if !view.install(frame) {
                 if let Some(unit) = unit {
-                    unit.log(Fate::Failed);
+                    self.output.skip(&unit, Fate::Failed);
                 }
                 return None;
             }
-            if let Some((hud, report)) = self.hud.as_mut().zip(report) {
-                hud.on_picture(report);
-            }
-            Some((unit, handed_out, taken))
+            Some((unit, handed_out, taken, report))
         });
+        if let Some((_, _, _, report)) = &timing
+            && self.picture != Some(*report)
+        {
+            // The first picture, or one of another size, codec or decoder.
+            self.picture = Some(*report);
+            self.update_side();
+        }
+        let Some(view) = self.view.as_mut() else {
+            return;
+        };
         let viewport = view.viewport();
         let raw_input = view.egui_input.take_egui_input(&view.window);
         let egui = view.egui.clone();
@@ -508,10 +711,14 @@ impl App {
             // at once, after a delay, as for a blinking cursor, or never.
             let repaint_delay = view.draw(surface_texture, output, viewport, self.scaling);
             redraw_after(event_loop, repaint_delay);
-            if let Some((unit, handed_out, taken)) = timing {
+            if let Some((unit, handed_out, taken, _)) = timing {
                 let presented = Instant::now();
-                let received = unit.as_ref().map(|unit| unit.received);
-                self.stats.record(received, handed_out, presented);
+                let timing = unit.as_ref().map(|unit| Timing {
+                    complete: unit.handed_over.saturating_duration_since(unit.received),
+                    handed_out: handed_out.saturating_duration_since(unit.received),
+                    submitted: presented.saturating_duration_since(unit.received),
+                });
+                self.stats.record(timing, presented);
                 if let Some(unit) = unit {
                     unit.log(Fate::Presented {
                         handed_out,
@@ -522,128 +729,155 @@ impl App {
             }
         }
         if let Some(action) = action {
-            self.act(action);
+            self.act(event_loop, action);
         }
     }
 
-    /// Carries out what the user chose in a panel.
-    fn act(&mut self, action: PanelAction) {
-        match action {
-            PanelAction::Reconnect => {
+    /// Carries out what the user chose in the viewer.
+    fn act(&mut self, event_loop: &ActiveEventLoop, choice: Choice) {
+        match choice {
+            Choice::Reconnect => {
                 if let Status::Stopped { reconnect, .. } = &mut self.status {
                     answer(reconnect, ());
                 }
             }
-            PanelAction::LogIn(entered) => {
+            Choice::LogIn(entered) => {
                 if let Status::PasswordRequired { password, .. } = &mut self.status {
                     answer(password, entered);
                 }
             }
-            PanelAction::OpenTerminal => {
-                if let Some(session) = &self.session {
-                    self.terminal = Some(TerminalPanel::open(session, &self.runtime, &self.proxy));
-                }
-            }
-            PanelAction::Scale(scaling) => {
-                // The held picture is drawn again at once, scaled the new way.
-                self.scaling = scaling;
-                if let Some(view) = &self.view {
-                    view.window.request_redraw();
-                }
-            }
-            PanelAction::Power(offer) => {
-                // Release what the target holds before the confirmation takes all input.
-                self.release_all();
-                self.machine.ask(offer);
-            }
-            PanelAction::SetVideoRate(rate) => {
+            Choice::Power(offer) => self.ask(event_loop, offer),
+            Choice::ShowSide => self.show_side(event_loop, true),
+        }
+        self.update_side();
+    }
+
+    /// Carries out what the user did in the side window.
+    fn act_on_side(&mut self, event_loop: &ActiveEventLoop, action: Action) {
+        match action {
+            Action::Scale(scaling) => self.scaling = scaling,
+            Action::SetVideoRate(rate) => {
                 if let Some(session) = &self.session {
                     guest::set_video_rate(rate, session, &self.runtime);
                 }
             }
-            PanelAction::SetMuted(muted) => {
+            Action::SetMuted(muted) => {
                 if let Some(audio) = &self.audio {
                     audio.send(Control::SetMuted(muted));
+                }
+            }
+            Action::KeepOnTop(on_top) => {
+                self.side_on_top = on_top;
+                if let Side::Open(side) = &self.side {
+                    side.keep_on_top(on_top);
+                }
+            }
+            Action::Ask(offer) => self.ask(event_loop, offer),
+            Action::Answer { question, send } => {
+                if let Some(offer) = self.machine.answer(question, send)
+                    && let Some(session) = &self.session
+                {
+                    self.machine
+                        .send(offer, session, &self.runtime, &self.proxy);
                 }
             }
         }
     }
 
-    /// Shows the panels, and the HUD over the video drawn in `viewport`.
-    fn panels(
-        &mut self,
-        context: &egui::Context,
-        viewport: Option<Viewport>,
-    ) -> Option<PanelAction> {
-        let mut action = status_panel(
-            context,
-            &StatusView {
-                address: &self.address,
-                status: &self.status,
-                input_ready: self.input_ready,
-                decoder_started: self.output.started.load(Ordering::Relaxed),
-                video_state: &self.video_state,
-                video_rate: self.video_rate.as_ref(),
-                stats: &self.stats,
-                slot: &self.output.slot,
-                terminal_open: self.terminal.is_some(),
-                machine: &self.machine,
-                scaling: self.scaling,
-                audio: self.audio_status.as_ref(),
-            },
-        );
-        if let Status::PasswordRequired { reason, password } = &self.status
-            && let Some(entered) = password_prompt(
+    /// Shows what the viewer has besides the picture, and the HUD over the video drawn in
+    /// `viewport`; returns what the user chose there.
+    fn panels(&mut self, context: &egui::Context, viewport: Option<Viewport>) -> Option<Choice> {
+        let mut choice = None;
+        if let Status::PasswordRequired { reason, password } = &self.status {
+            if let Some(entered) = prompts::password(
                 context,
                 reason.as_deref(),
                 password.is_some(),
                 &mut self.password,
-            )
-        {
-            action = Some(PanelAction::LogIn(entered));
+            ) {
+                choice = Some(Choice::LogIn(entered));
+            }
+        } else if let Stream::Absent(absence) = self.stream() {
+            let remedy = self.remedy();
+            let text = remedy.as_ref().map(|remedy| match remedy {
+                Choice::Power(_) => "Press Power Button…",
+                _ => "Reconnect",
+            });
+            if prompts::absence(context, &absence, text) {
+                choice = remedy;
+            }
         }
-        if self
-            .terminal
-            .as_mut()
-            .is_some_and(|terminal| !terminal.show(context, !self.machine.confirming()))
-        {
-            self.terminal = None;
-        }
-        if files_panel(context, &self.transfers) {
+        if prompts::files(context, &self.transfers) {
             self.transfers.retain(|transfer| transfer.outcome.is_none());
         }
-        if let Some(offer) = self.machine.show_confirmation(context)
-            && let Some(session) = &self.session
+        // On macOS, the View menu opens the side window.
+        if !cfg!(target_os = "macos")
+            && matches!(self.side, Side::Closed)
+            && prompts::side_window_button(context, &mut self.side_offered)
         {
-            self.machine
-                .send(offer, session, &self.runtime, &self.proxy);
+            choice = Some(Choice::ShowSide);
         }
         if let Some(hud) = &mut self.hud {
-            if let Some(statistics) = self.session.as_mut().and_then(Session::new_statistics) {
-                let local = Local {
-                    shown: self.stats.shown,
-                    replaced: self.output.slot.replaced(),
-                    decoded: self.output.decoded.load(Ordering::Relaxed),
-                    timing: self.stats.timing,
-                    source: &self.video_state,
-                };
-                hud.sample(statistics, &local);
-            }
             let video = viewport.map_or_else(
                 || context.content_rect(),
                 |viewport| crate::hud::video_rect(viewport, context.pixels_per_point()),
             );
             hud.paint(context, video, self.scaling);
         }
-        action
+        choice
+    }
+
+    /// What may bring the picture back: a reconnect after another client took over, or the
+    /// power button of a target that sends no signal.
+    fn remedy(&self) -> Option<Choice> {
+        match &self.status {
+            Status::Stopped {
+                reconnect: Some(_), ..
+            } => Some(Choice::Reconnect),
+            Status::Connected if self.video_state.error.as_deref() == Some("no_signal") => self
+                .machine
+                .controls()
+                .offers
+                .into_iter()
+                .flatten()
+                .find(|offer| *offer.action() == PowerAction::PowerButton)
+                .map(Choice::Power),
+            _ => None,
+        }
     }
 }
 
-impl Drop for App {
-    fn drop(&mut self) {
-        if let Some(view) = self.view.take() {
-            view.close();
+/// The device's state in `feed`, unless the newest report is older than three periods, after
+/// which the device stopped publishing.
+fn fresh(feed: &Feed, now: Instant) -> Option<&SystemState> {
+    match feed {
+        Feed::Reading { state, received }
+            if now.saturating_duration_since(*received) <= 3 * system_state::PUBLISH_PERIOD =>
+        {
+            Some(state)
         }
+        _ => None,
+    }
+}
+
+/// What the user chose in the viewer.
+enum Choice {
+    Reconnect,
+    LogIn(String),
+    Power(Offer),
+    ShowSide,
+}
+
+/// How a window presents: without waiting for the display where it can, as with `Fifo` a covered
+/// window on Wayland waits for a refresh that never comes.
+pub fn present_mode(capabilities: &wgpu::SurfaceCapabilities) -> wgpu::PresentMode {
+    if capabilities
+        .present_modes
+        .contains(&wgpu::PresentMode::Mailbox)
+    {
+        wgpu::PresentMode::Mailbox
+    } else {
+        wgpu::PresentMode::Fifo
     }
 }
 
@@ -679,14 +913,7 @@ impl View {
             .find(|format| !format.is_srgb())
             .or_else(|| capabilities.formats.first().copied())
             .ok_or_else(|| color_eyre::eyre::eyre!("the surface supports no format"))?;
-        let present_mode = if capabilities
-            .present_modes
-            .contains(&wgpu::PresentMode::Mailbox)
-        {
-            wgpu::PresentMode::Mailbox
-        } else {
-            wgpu::PresentMode::Fifo
-        };
+        let present_mode = present_mode(&capabilities);
         tracing::info!(?format, ?present_mode, adapter = ?adapter.get_info().name, "surface ready");
         let size = window.inner_size();
         let config = wgpu::SurfaceConfiguration {
@@ -704,6 +931,7 @@ impl View {
 
         let video = VideoRenderer::new(&device, format);
         let egui = egui::Context::default();
+        egui.set_fonts(crate::side::theme::fonts());
         #[expect(
             clippy::cast_possible_truncation,
             reason = "display scale factors are small numbers"
@@ -723,6 +951,7 @@ impl View {
             Self {
                 window,
                 instance,
+                adapter,
                 surface,
                 device,
                 queue,
@@ -737,6 +966,14 @@ impl View {
             },
             video_context,
         ))
+    }
+
+    /// Whether the window is on Wayland, where no window can stay above the others.
+    fn on_wayland(&self) -> bool {
+        use winit::raw_window_handle::{HasDisplayHandle as _, RawDisplayHandle};
+        self.window
+            .display_handle()
+            .is_ok_and(|handle| matches!(handle.as_raw(), RawDisplayHandle::Wayland(_)))
     }
 
     /// Makes `frame` the picture to draw, and returns whether it is.
@@ -850,7 +1087,7 @@ impl View {
         });
     }
 
-    /// Draws the uploaded video, scaled with `scaling`, with the panels over it and presents
+    /// Draws the uploaded video, scaled with `scaling`, with what lies over it and presents
     /// the result; returns how long egui wants the next redraw to wait.
     fn draw(
         &mut self,
@@ -952,32 +1189,6 @@ impl View {
     }
 }
 
-struct StatusView<'a> {
-    address: &'a DeviceAddress,
-    status: &'a Status,
-    input_ready: bool,
-    decoder_started: bool,
-    video_state: &'a VideoState,
-    video_rate: Option<&'a VideoRate>,
-    stats: &'a Stats,
-    slot: &'a FrameSlot<ReadyFrame>,
-    terminal_open: bool,
-    machine: &'a Machine,
-    scaling: Scaling,
-    audio: Option<&'a AudioStatus>,
-}
-
-/// What the user asked for in the status panel or the password prompt.
-enum PanelAction {
-    Reconnect,
-    LogIn(String),
-    OpenTerminal,
-    Power(Offer),
-    Scale(Scaling),
-    SetVideoRate(VideoRate),
-    SetMuted(bool),
-}
-
 /// Gives the connection the user's answer to what the status asks, once.
 fn answer<T>(answer: &mut Answer<T>, value: T) {
     if let Some(sender) = answer.take()
@@ -985,234 +1196,6 @@ fn answer<T>(answer: &mut Answer<T>, value: T) {
     {
         tracing::debug!("the connection no longer waits for the answer");
     }
-}
-
-/// Asks for the device's password in a window of its own, and returns it once the user
-/// submits it.
-///
-/// While the device refuses logins, `enabled` is false and only `reason` explains why.
-fn password_prompt(
-    context: &egui::Context,
-    reason: Option<&str>,
-    enabled: bool,
-    password: &mut String,
-) -> Option<String> {
-    let mut submitted = None;
-    egui::Window::new("Password")
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .show(context, |ui| {
-            ui.label("The device requires a password.");
-            if let Some(reason) = reason {
-                ui.colored_label(ui.visuals().warn_fg_color, reason);
-            }
-            ui.add_enabled_ui(enabled, |ui| {
-                let field = ui.add(
-                    egui::TextEdit::singleline(password)
-                        .password(true)
-                        .hint_text("password"),
-                );
-                let entered =
-                    field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                let clicked = ui.button("Log in").clicked();
-                if (entered || clicked) && !password.is_empty() {
-                    submitted = Some(std::mem::take(password));
-                    // The field's undo history holds what was typed, in plain text.
-                    ui.data_mut(|data| data.remove::<egui::text_edit::TextEditState>(field.id));
-                } else if ui.memory(|memory| memory.focused().is_none()) {
-                    field.request_focus();
-                }
-            });
-        });
-    submitted
-}
-
-fn status_panel(context: &egui::Context, view: &StatusView<'_>) -> Option<PanelAction> {
-    let mut action = None;
-    egui::Window::new("JetKVM")
-        .default_open(false)
-        .resizable(false)
-        .anchor(egui::Align2::LEFT_TOP, [8.0, 8.0])
-        .show(context, |ui| {
-            let status = match view.status {
-                Status::Connecting => "connecting".to_owned(),
-                // The decoder thread is still in the previous session's decoder, which the
-                // driver has not let go of.
-                Status::Connected if !view.decoder_started => {
-                    "connected, video waits for the previous decoder to finish".to_owned()
-                }
-                Status::Connected if view.input_ready => "connected".to_owned(),
-                Status::Connected => "connected, waiting for input".to_owned(),
-                Status::Retrying { after, reason } => format!("retrying in {after:?}: {reason}"),
-                Status::Stopped { reason, .. } => format!("stopped: {reason}"),
-                Status::PasswordRequired { .. } => "waiting for the password".to_owned(),
-            };
-            ui.label(format!("{} · {status}", view.address));
-            if matches!(
-                view.status,
-                Status::Stopped {
-                    reconnect: Some(_),
-                    ..
-                }
-            ) && ui.button("Reconnect").clicked()
-            {
-                action = Some(PanelAction::Reconnect);
-            }
-
-            // Video
-            let state = view.video_state;
-            ui.label(format!(
-                "{} source, {}x{}",
-                state.source, state.width, state.height
-            ));
-            ui.label(view.stats.summary());
-            ui.label(format!(
-                "{} frames replaced before drawing",
-                view.slot.replaced()
-            ));
-            let mut scaling = view.scaling;
-            egui::ComboBox::from_label("Scaling")
-                .selected_text(scaling.name())
-                .show_ui(ui, |ui| {
-                    for &choice in Scaling::all() {
-                        ui.selectable_value(&mut scaling, choice, choice.name());
-                    }
-                });
-            if scaling != view.scaling {
-                action = Some(PanelAction::Scale(scaling));
-            }
-
-            // Audio
-            if let Some(audio) = view.audio {
-                ui.separator();
-                ui.label(audio.summary());
-                let label = if audio.muted { "Unmute" } else { "Mute" };
-                if ui.button(label).clicked() {
-                    action = Some(PanelAction::SetMuted(!audio.muted));
-                }
-            }
-
-            // OS Services
-            ui.separator();
-            ui.label(os_services_summary(state));
-            if state
-                .os_services
-                .as_ref()
-                .is_some_and(|services| services.enabled)
-                && let Some(current) = view.video_rate
-                && let Some(rate) = video_rate_choice(ui, current)
-            {
-                action = Some(PanelAction::SetVideoRate(rate));
-            }
-            let terminal = ui.add_enabled(
-                state.guest_terminal && !view.terminal_open,
-                egui::Button::new("Open terminal"),
-            );
-            if terminal.clicked() {
-                action = Some(PanelAction::OpenTerminal);
-            }
-
-            // Machine
-            ui.separator();
-            if let Some(offer) = view.machine.show_status(ui) {
-                action = Some(PanelAction::Power(offer));
-            }
-        });
-    action
-}
-
-/// Offers the rates of the target's video beside the `current` one, and returns the one the user
-/// picked.
-fn video_rate_choice(ui: &mut egui::Ui, current: &VideoRate) -> Option<VideoRate> {
-    let mut picked = None;
-    egui::ComboBox::from_label("Guest video")
-        .selected_text(guest::video_rate_name(current))
-        .show_ui(ui, |ui| {
-            for rate in [VideoRate::Automatic, guest::LOW_VIDEO_RATE] {
-                let name = guest::video_rate_name(&rate);
-                // The current rate can be picked too, which takes back a change the device has
-                // not reported yet.
-                if ui.selectable_label(rate == *current, name).clicked() {
-                    picked = Some(rate);
-                }
-            }
-        })
-        .response
-        .on_hover_text("A setting of the device, which keeps it for every client.");
-    picked
-}
-
-/// Describes what OS Services on the target offers.
-fn os_services_summary(state: &VideoState) -> String {
-    let Some(services) = state
-        .os_services
-        .as_ref()
-        .filter(|services| services.enabled)
-    else {
-        return "OS Services off".into();
-    };
-    if services.approval_pending {
-        return format!(
-            "OS Services waits for approval on the target, fingerprint {}",
-            services.fingerprint
-        );
-    }
-    if !services.connected {
-        return "OS Services not connected".into();
-    }
-    let version = services
-        .sender
-        .as_ref()
-        .map_or("", |sender| sender.version.as_str());
-    let clipboard = match state.guest_clipboard {
-        Some(clipboard) if clipboard.read && clipboard.write => "shared clipboard",
-        Some(clipboard) if clipboard.write => "clipboard to the target only",
-        Some(clipboard) if clipboard.read => "clipboard from the target only",
-        _ => "no clipboard",
-    };
-    let files = if state.guest_file.is_some_and(|file| file.receive) {
-        "drop files to copy them"
-    } else {
-        "no file drop"
-    };
-    format!("OS Services {version}: {clipboard}, {files}")
-}
-
-/// Shows the dropped files while any exist; returns whether the user cleared the finished ones.
-fn files_panel(context: &egui::Context, transfers: &[Transfer]) -> bool {
-    if transfers.is_empty() {
-        return false;
-    }
-    let mut clear = false;
-    egui::Window::new("Files")
-        .resizable(false)
-        .anchor(egui::Align2::LEFT_BOTTOM, [8.0, -8.0])
-        .show(context, |ui| {
-            for transfer in transfers {
-                match &transfer.outcome {
-                    None => {
-                        #[expect(
-                            clippy::cast_precision_loss,
-                            reason = "a progress bar needs no exact byte counts"
-                        )]
-                        let progress = transfer.sent as f32 / transfer.size.max(1) as f32;
-                        ui.add(egui::ProgressBar::new(progress).text(transfer.name.as_str()));
-                    }
-                    Some(Ok(path)) => {
-                        ui.label(format!("{} saved to {path}", transfer.name));
-                    }
-                    Some(Err(reason)) => {
-                        ui.label(format!("{} failed: {reason}", transfer.name));
-                    }
-                }
-            }
-            let finished = transfers.iter().any(|transfer| transfer.outcome.is_some());
-            if finished && ui.button("Clear").clicked() {
-                clear = true;
-            }
-        });
-    clear
 }
 
 /// Asks for a redraw once `delay` has passed, on the event loop's one timer, which a delay
@@ -1239,6 +1222,15 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
+    /// Takes the windows down while the event loop still has its connection to the display,
+    /// which they, their surfaces and their clipboards use to the end.
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.side = Side::Closed;
+        if let Some(view) = self.view.take() {
+            view.close();
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.view.is_some() {
             return;
@@ -1247,14 +1239,18 @@ impl ApplicationHandler<UserEvent> for App {
             Ok((view, video_context)) => {
                 view.window.request_redraw();
                 self.view = Some(view);
+                let Some(broker) = self.broker.take() else {
+                    return;
+                };
                 self.runtime.spawn(crate::connection::run(
                     self.address.clone(),
                     self.cipher,
                     video_context,
                     self.proxy.clone(),
-                    self.hud_broker.take(),
+                    broker,
                     self.playback.audio,
                 ));
+                self.show_side(event_loop, false);
             }
             Err(err) => {
                 tracing::error!(%err, "failed to create the window");
@@ -1263,13 +1259,30 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             // A redraw since the wake-up may have taken the picture already.
-            UserEvent::FrameReady if !self.output.slot.is_waiting() => return,
-            // The redraw takes the picture, or the terminal's output, that waits, and shows that
-            // the decoder started.
-            UserEvent::FrameReady | UserEvent::TerminalOutput | UserEvent::DecoderStarted => {}
+            UserEvent::FrameReady => {
+                if self.output.slot.is_waiting()
+                    && let Some(view) = &self.view
+                {
+                    view.window.request_redraw();
+                }
+                return;
+            }
+            // Only the HUD and the side window show it, neither of which redraws the viewer.
+            UserEvent::Statistics => {
+                let newest = self
+                    .statistics
+                    .as_mut()
+                    .filter(|statistics| statistics.has_changed().unwrap_or(false))
+                    .and_then(|statistics| *statistics.borrow_and_update());
+                if let Some(statistics) = newest {
+                    self.measure(statistics);
+                    self.update_side();
+                }
+                return;
+            }
             UserEvent::Session {
                 session,
                 output,
@@ -1278,14 +1291,13 @@ impl ApplicationHandler<UserEvent> for App {
             } => {
                 self.forget_session();
                 self.device_state = Some(session.device_state());
+                self.statistics = Some(session.statistics());
                 self.session = Some(session);
                 // A wake-up still queued from the last session stands in for this one's first.
                 self.take_device_state();
                 self.output = output;
+                self.device = Some(device);
                 self.audio = audio;
-                if let Some(hud) = &mut self.hud {
-                    hud.reset(device);
-                }
             }
             UserEvent::SessionEvent(event) => match event {
                 SessionEvent::InputReady => self.input_ready = true,
@@ -1313,7 +1325,6 @@ impl ApplicationHandler<UserEvent> for App {
                     self.audio_status = Some(status);
                 }
             }
-            UserEvent::GuestClipboard(text) => self.clipboard.accept(text),
             UserEvent::Transfer(update) => {
                 if let Some(transfer) = self
                     .transfers
@@ -1325,19 +1336,45 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Power(power) => self.machine.set_power(&power),
             UserEvent::PowerReading(reading) => self.machine.set_first_reading(reading),
-            UserEvent::Menu(pick) => {
-                // Release what the target holds before the confirmation takes all input.
-                self.release_all();
-                self.machine.on_menu(pick);
+            UserEvent::Menu(pick) => match self.machine.picked(pick) {
+                Some(Picked::Offer(offer)) => self.ask(event_loop, offer),
+                Some(Picked::SideWindow) => self.show_side(event_loop, true),
+                Some(Picked::Quit) => self.quit(event_loop),
+                None => return,
+            },
+            // What the user did just before closing the window is not carried out after it.
+            UserEvent::Side(action) => {
+                if matches!(self.side, Side::Open(_)) {
+                    self.act_on_side(event_loop, action);
+                }
+            }
+            UserEvent::SideEnded { failed } => self.side_ended(event_loop, failed),
+            UserEvent::Quit => {
+                tracing::warn!("the side window did not close in time");
+                event_loop.exit();
             }
             UserEvent::PowerSent(outcome) => self.machine.on_sent(outcome),
         }
+        self.update_side();
         if let Some(view) = &self.view {
             view.window.request_redraw();
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.view.as_ref().is_none_or(|view| view.window.id() != id) {
+            // A window that is closing takes no more events.
+            if let Side::Open(side) = &mut self.side
+                && side.id() == id
+            {
+                if matches!(event, WindowEvent::CloseRequested) {
+                    self.close_side(Next::Nothing);
+                } else {
+                    side.on_event(&event);
+                }
+            }
+            return;
+        }
         // egui answers every redraw with a request for the next, so the redraws stay the app's.
         if matches!(event, WindowEvent::RedrawRequested) {
             self.redraw(event_loop);
@@ -1348,9 +1385,7 @@ impl ApplicationHandler<UserEvent> for App {
         };
         // Keys reach egui only while one of its panels has focus; egui would otherwise take
         // Tab to move focus into a panel and keep every key after it from the target.
-        // A power confirmation takes all input, whatever has the focus.
-        let confirming = self.machine.confirming();
-        let panel_has_keyboard = view.egui.egui_wants_keyboard_input() || confirming;
+        let panel_has_keyboard = view.egui.egui_wants_keyboard_input();
         let to_egui = panel_has_keyboard || !matches!(event, WindowEvent::KeyboardInput { .. });
         if to_egui
             && view
@@ -1360,11 +1395,11 @@ impl ApplicationHandler<UserEvent> for App {
         {
             view.window.request_redraw();
         }
-        let over_panel = view.egui.egui_wants_pointer_input() || confirming;
+        let over_panel = view.egui.egui_wants_pointer_input();
         let scale_factor = view.window.scale_factor();
         match event {
             // The session closes as the app exits, releasing what the target holds.
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => self.quit(event_loop),
             WindowEvent::Occluded(occluded) => {
                 self.occluded = occluded;
                 if !occluded {

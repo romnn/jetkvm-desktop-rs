@@ -93,7 +93,7 @@ pub enum Output {
     Off(String),
 }
 
-/// The state of a connection attempt's audio, for the status panel.
+/// The state of a connection attempt's audio, for the settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioStatus {
     /// Whether the device sends audio, as its settings say.
@@ -106,32 +106,19 @@ pub struct AudioStatus {
 }
 
 impl AudioStatus {
-    /// Describes the audio in one line.
-    pub fn summary(&self) -> String {
-        if let Output::Off(reason) = &self.output {
-            return format!("Audio is off for this connection: {reason}");
-        }
+    /// Why the target's audio is not heard, unless it plays or is about to.
+    pub fn problem(&self) -> Option<String> {
         if self.enabled == Some(false) && self.codec.is_none() {
-            return "Audio is off on the device: turn it on in the JetKVM web interface, under \
-                    Audio & Camera"
-                .into();
+            return Some(
+                "Audio is off on the device. Turn it on in the JetKVM web interface, under \
+                 Audio & Camera."
+                    .into(),
+            );
         }
-        let codec = match self.codec {
-            Some(AudioCodec::G722) => "G.722",
-            Some(AudioCodec::Pcmu) => "PCMU",
-            None => return "Audio: waiting for the device".into(),
-        };
         match &self.output {
-            Output::Waiting => format!("Audio: {codec}, opening the output"),
-            Output::Playing { name, buffer } => {
-                format!(
-                    "Audio: {codec} on {name}, {} ms buffered",
-                    buffer.as_millis()
-                )
-            }
-            Output::Silent(reason) | Output::Off(reason) => {
-                format!("Audio: {codec}, silent: {reason}")
-            }
+            Output::Off(reason) => Some(format!("Audio is off for this connection: {reason}.")),
+            Output::Silent(reason) => Some(format!("Audio is silent: {reason}.")),
+            Output::Waiting | Output::Playing { .. } => None,
         }
     }
 }

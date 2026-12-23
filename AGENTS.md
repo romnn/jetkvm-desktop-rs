@@ -8,7 +8,8 @@
 - `crates/jetkvm-desktop-video`: hardware decoding per platform, and drawing frames with wgpu.
 - `crates/jetkvm-desktop-ffmpeg-sys`: the static FFmpeg that the Linux and Windows decoder links,
   built from a pinned recipe, and its bindings.
-- `crates/jetkvm-desktop`: the window, input and panels, the only crate that knows winit and egui.
+- `crates/jetkvm-desktop`: the viewer, its input and the side window, the only crate that knows winit
+  and egui.
 - `crates/jetkvm-desktop-offscreen`: draws with wgpu into an offscreen target and reads it back,
   for the renderer's GPU tests and its scaling benchmark only.
 
@@ -78,6 +79,10 @@ The firmware stamps a gap of over a second between the pictures it sends as one 
 so drift jumps by each such gap, as after a keyframe request, without the pictures arriving late.
 Every surface reconfigure logs its reason and how long it waited for the decoder's queues, and every
 keyframe request is logged.
+
+To see the side window without a device, run
+`cargo nextest run -p jetkvm-desktop --run-ignored only side::preview`, which draws each of its tabs
+and states, light and dark, to `target/side-window`.
 
 To measure the GPU time of each scaling algorithm, run
 `cargo run --release -p jetkvm-desktop-video --example scaling -- clip.h265 [dir]`, which also

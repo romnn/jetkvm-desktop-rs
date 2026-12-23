@@ -1,13 +1,15 @@
-//! Powering the target on and off: the Machine menu, the power state in the status panel,
-//! and the confirmation every action asks for.
+//! Powering the target on and off: what the device offers, and the confirmation every action
+//! asks for.
 //!
 //! No power action has a keyboard shortcut, as every key goes to the target.
-//! The menu offers what the device's hardware allows; the state it reports is shown and
+//! The controls offer what the device's hardware allows; the state it reports is shown and
 //! decides nothing.
 //! A confirmation belongs to the session it was opened in and ends with it, and one power
 //! call at a time is in flight, never retried.
 
 pub mod command;
+mod console;
+mod terminal;
 
 cfg_select! {
     target_os = "macos" => {
@@ -15,8 +17,8 @@ cfg_select! {
         use menu_bar as menu;
     }
     _ => {
-        mod window_menu;
-        use window_menu as menu;
+        mod no_menu_bar;
+        use no_menu_bar as menu;
     }
 }
 
@@ -29,16 +31,30 @@ use crate::UserEvent;
 
 pub use self::menu::{MenuPick, prepare_event_loop};
 
+/// What the user picked in the menu bar.
+#[derive(Debug)]
+#[cfg_attr(
+    not(target_os = "macos"),
+    expect(dead_code, reason = "only macOS has a menu bar to pick from")
+)]
+pub enum Picked {
+    Offer(Offer),
+    SideWindow,
+    Quit,
+}
+
 /// The power controls of the current session, and what the user asked of them.
 pub struct Machine {
     /// The device's address, which names the machine in the confirmation.
     address: DeviceAddress,
-    /// What the device offers, empty without a session or until it has been read.
-    offers: Vec<Offer>,
+    /// What the device offers, once it has been read in the current session.
+    offers: Option<Vec<Offer>>,
     /// The extension's latest report.
     reading: Option<Reading>,
-    /// The action waiting for confirmation, which owns all input meanwhile.
+    /// The action waiting for confirmation.
     pending: Option<Confirmation>,
+    /// The ID of the next question.
+    next_question: QuestionId,
     /// The last action sent.
     sent: Option<Sent>,
     menu: menu::Menu,
@@ -46,9 +62,38 @@ pub struct Machine {
 
 /// An action waiting for the user's answer.
 struct Confirmation {
+    id: QuestionId,
     offer: Offer,
-    /// Whether the dialog has been drawn, after which Cancel has had the focus once.
-    shown: bool,
+}
+
+/// Names one confirmation, so an answer never reaches another one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct QuestionId(pub u64);
+
+/// The confirmation of an action, as the user reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Question {
+    pub id: QuestionId,
+    pub title: String,
+    pub text: String,
+    /// What the button that sends the action says.
+    pub verb: String,
+}
+
+/// The power controls as the side window shows them.
+#[derive(Debug, Clone)]
+pub struct Controls {
+    /// What the device offers, once it is known.
+    pub offers: Option<Vec<Offer>>,
+    /// Whether they take clicks: not while a confirmation is open or a call is in flight.
+    pub enabled: bool,
+    pub question: Option<Question>,
+    /// Whether the target's power is on, as far as the extension says.
+    pub power: Option<bool>,
+    /// What the extension reports, in words.
+    pub state: &'static str,
+    /// How the last action ended, or that it is being sent.
+    pub last: Option<String>,
 }
 
 /// An action sent to the device.
@@ -62,9 +107,10 @@ impl Machine {
     pub fn new(address: DeviceAddress, proxy: &EventLoopProxy<UserEvent>) -> Self {
         Self {
             address,
-            offers: Vec::new(),
+            offers: None,
             reading: None,
             pending: None,
+            next_question: QuestionId::default(),
             sent: None,
             menu: menu::Menu::new(proxy),
         }
@@ -77,8 +123,9 @@ impl Machine {
 
     /// Takes what the device offers, read once in a session.
     pub fn set_power(&mut self, power: &Power) {
-        self.offers = power.offers();
-        self.menu.set_offers(&self.offers);
+        let offers = power.offers();
+        self.menu.set_offers(&offers);
+        self.offers = Some(offers);
         self.update_menu();
     }
 
@@ -95,36 +142,32 @@ impl Machine {
 
     /// Forgets the session's controls, and closes its confirmation without sending.
     pub fn session_ended(&mut self) {
-        self.offers.clear();
+        self.offers = None;
         self.reading = None;
         self.pending = None;
-        self.menu.set_offers(&self.offers);
+        self.menu.set_offers(&[]);
         self.update_menu();
     }
 
-    /// Asks for confirmation of a click on the menu bar's item, if it is still on offer.
-    pub fn on_menu(&mut self, pick: MenuPick) {
-        if let Some(offer) = self.menu.picked(pick) {
-            self.ask(offer);
-        }
+    /// What the user picked in the menu bar, if it is still on offer.
+    pub fn picked(&self, pick: MenuPick) -> Option<Picked> {
+        self.menu.picked(pick)
     }
 
     /// Asks for confirmation of `offer`, unless a confirmation is open or a call is in
     /// flight.
     pub fn ask(&mut self, offer: Offer) {
-        if self.pending.is_some() || self.sending() || !self.offers.contains(&offer) {
+        let offered = self
+            .offers
+            .as_ref()
+            .is_some_and(|offers| offers.contains(&offer));
+        if !offered || !self.enabled() {
             return;
         }
-        self.pending = Some(Confirmation {
-            offer,
-            shown: false,
-        });
+        let id = self.next_question;
+        self.next_question = QuestionId(id.0 + 1);
+        self.pending = Some(Confirmation { id, offer });
         self.update_menu();
-    }
-
-    /// Whether a confirmation is open, which keeps all input from the target.
-    pub fn confirming(&self) -> bool {
-        self.pending.is_some()
     }
 
     /// Records how the call sent last ended.
@@ -135,68 +178,58 @@ impl Machine {
         self.update_menu();
     }
 
-    /// Draws the Machine part of the status panel: the menu, where the window has it, the
-    /// power state and the last action; returns the item the user clicked.
-    pub fn show_status(&self, ui: &mut egui::Ui) -> Option<Offer> {
-        let picked = self.menu.show(ui, &self.offers, self.enabled());
-        ui.label(match self.reading {
-            None => "Power state unknown".into(),
-            Some(Reading::Atx(AtxState {
-                responding: false, ..
-            })) => "ATX power LED unknown: the extension does not respond".into(),
-            Some(Reading::Atx(AtxState { power, .. })) => {
-                format!("ATX power LED {}", on_off(power))
-            }
-            Some(Reading::Dc(DcState { is_on })) => format!("DC output {}", on_off(is_on)),
-        });
-        if let Some(Sent { label, outcome }) = &self.sent {
-            ui.label(match outcome {
-                None => format!("{label}: sending"),
-                Some(Ok(())) => format!("{label}: sent"),
-                Some(Err(reason)) => format!("{label}: outcome unknown, {reason}"),
-            });
-        }
-        picked
+    /// Takes the answer to `question`; returns the action to send once the user confirmed it.
+    ///
+    /// An answer to any other question than the open one does nothing.
+    pub fn answer(&mut self, question: QuestionId, send: bool) -> Option<Offer> {
+        let Confirmation { offer, .. } = self.pending.take_if(|pending| pending.id == question)?;
+        self.update_menu();
+        send.then_some(offer)
     }
 
-    /// Draws the confirmation while an action waits for it; returns the action once the
-    /// user confirmed it, which consumes the confirmation.
-    ///
-    /// Cancel takes the focus as the dialog opens, so Enter cancels as Escape does, and
-    /// cancelling wins over a confirmation in the same frame.
-    pub fn show_confirmation(&mut self, context: &egui::Context) -> Option<Offer> {
-        let Confirmation { offer, shown } = self.pending.as_mut()?;
-        // Input that arrived before the question was drawn cannot approve it: the action
-        // takes clicks only from the second frame on.
-        let approvable = *shown;
-        let mut cancel_clicked = false;
-        let mut confirm_clicked = false;
-        let modal = egui::Modal::new(egui::Id::unique("power-confirmation")).show(context, |ui| {
-            ui.set_max_width(360.0);
-            ui.label(question(offer, &self.address));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                let cancel = ui.button("Cancel");
-                if !approvable || ui.memory(|memory| memory.focused().is_none()) {
-                    cancel.request_focus();
-                }
-                cancel_clicked = cancel.clicked();
-                confirm_clicked = ui
-                    .add_enabled(approvable, egui::Button::new(label(offer)))
-                    .clicked();
-            });
-        });
-        *shown = true;
-        // Escape, from the first frame on, or a click beside the dialog cancels, whatever else
-        // this frame clicked; egui's own Escape handling starts only in the second frame.
-        let escaped = context.input(|input| input.key_pressed(egui::Key::Escape));
-        let cancelled = cancel_clicked || escaped || modal.should_close();
-        if !cancelled && !confirm_clicked {
-            return None;
-        }
-        let Confirmation { offer, .. } = self.pending.take()?;
+    /// Closes the confirmation, if one is open, without sending.
+    pub fn cancel(&mut self) {
+        self.pending = None;
         self.update_menu();
-        (!cancelled).then_some(offer)
+    }
+
+    /// Returns the controls as they are now.
+    pub fn controls(&self) -> Controls {
+        let (power, state) = match self.reading {
+            None => (None, ""),
+            Some(Reading::Atx(AtxState {
+                responding: false, ..
+            })) => (None, "Extension not responding"),
+            Some(Reading::Atx(AtxState { power: true, .. })) => (Some(true), "Power LED on"),
+            Some(Reading::Atx(AtxState { power: false, .. })) => (Some(false), "Power LED off"),
+            Some(Reading::Dc(DcState { is_on: true })) => (Some(true), "Power supply on"),
+            Some(Reading::Dc(DcState { is_on: false })) => (Some(false), "Power supply off"),
+        };
+        Controls {
+            offers: self.offers.clone(),
+            enabled: self.enabled(),
+            question: self.pending.as_ref().map(|Confirmation { id, offer }| {
+                let (title, text) = question(offer, &self.address);
+                Question {
+                    id: *id,
+                    title,
+                    text,
+                    verb: label(offer),
+                }
+            }),
+            power,
+            state,
+            last: self
+                .sent
+                .as_ref()
+                .map(|Sent { label, outcome }| match outcome {
+                    None => format!("{label}: sending"),
+                    Some(Ok(())) => format!("{label}: sent"),
+                    Some(Err(reason)) => {
+                        format!("{label}: outcome unknown, check the machine. {reason}")
+                    }
+                }),
+        }
     }
 
     /// Sends a confirmed action once; its outcome arrives as [`UserEvent::PowerSent`].
@@ -258,35 +291,39 @@ fn label(offer: &Offer) -> String {
     }
 }
 
-/// The confirmation question for `offer`, naming the machine by the device's `address`.
-fn question(offer: &Offer, address: &DeviceAddress) -> String {
+/// The confirmation question for `offer`, and what the user should know before answering it.
+fn question(offer: &Offer, address: &DeviceAddress) -> (String, String) {
     match offer.action() {
-        Action::PowerButton => format!(
-            "Press the power button of the machine at {address}? \
-             Depending on its state, this starts it, puts it to sleep or shuts it down."
+        Action::PowerButton => (
+            format!("Press the power button of the machine at {address}?"),
+            "Depending on its state, this starts it, puts it to sleep or shuts it down.".into(),
         ),
-        Action::ForceOff => format!(
-            "Force off the machine at {address} by holding its power button for 5 seconds? \
-             Unsaved work on it is lost. \
+        Action::ForceOff => (
+            format!("Force off the machine at {address}?"),
+            "This holds its power button for 5 seconds. Unsaved work on it is lost. \
              On some machines, the hold starts a machine that is off."
+                .into(),
         ),
-        Action::Reset => {
-            format!("Reset the machine at {address}? Unsaved work on it is lost.")
-        }
-        Action::DcOn => format!("Switch on the power supply of the machine at {address}?"),
-        Action::DcOff => format!(
-            "Switch off the power supply of the machine at {address}? \
-             This cuts its power at once, and unsaved work on it is lost."
+        Action::Reset => (
+            format!("Reset the machine at {address}?"),
+            "Unsaved work on it is lost.".into(),
         ),
-        Action::Wake(device) => format!(
-            "Wake {} ({}) with a Wake-on-LAN packet from {address}?",
-            device.name, device.mac_address
+        Action::DcOn => (
+            format!("Switch on the machine at {address}?"),
+            "This turns its power supply on.".into(),
+        ),
+        Action::DcOff => (
+            format!("Switch off the machine at {address}?"),
+            "This cuts its power at once, and unsaved work on it is lost.".into(),
+        ),
+        Action::Wake(device) => (
+            format!("Wake {}?", device.name),
+            format!(
+                "The JetKVM at {address} sends a Wake-on-LAN packet to {}.",
+                device.mac_address
+            ),
         ),
     }
-}
-
-fn on_off(lit: bool) -> &'static str {
-    if lit { "on" } else { "off" }
 }
 
 #[cfg(test)]
@@ -328,29 +365,37 @@ mod tests {
         );
     }
 
-    /// The questions name the device and say what the action risks.
+    /// Every question names the device or the machine, and a destructive one says what is lost.
     #[test]
     fn questions_name_the_device_and_the_risk() -> googletest::Result<()> {
         let address = "http://192.168.1.50/".parse()?;
         let questions: Vec<String> = power(Some(Extension::Atx), &["nas"])
             .offers()
             .iter()
-            .map(|offer| question(offer, &address))
+            .map(|offer| {
+                let (title, text) = question(offer, &address);
+                format!("{title} {text}")
+            })
             .collect();
         assert_that!(
             questions,
             elements_are![
-                eq(
-                    "Press the power button of the machine at 192.168.1.50? Depending on its \
-                    state, this starts it, puts it to sleep or shuts it down."
-                ),
-                eq(
-                    "Force off the machine at 192.168.1.50 by holding its power button for 5 \
-                    seconds? Unsaved work on it is lost. On some machines, the hold starts a \
-                    machine that is off."
-                ),
-                eq("Reset the machine at 192.168.1.50? Unsaved work on it is lost."),
-                eq("Wake nas (00:11:22:33:44:55) with a Wake-on-LAN packet from 192.168.1.50?"),
+                all![
+                    contains_substring("192.168.1.50?"),
+                    contains_substring("puts it to sleep or shuts it down")
+                ],
+                all![
+                    contains_substring("192.168.1.50?"),
+                    contains_substring("Unsaved work on it is lost")
+                ],
+                all![
+                    contains_substring("192.168.1.50?"),
+                    contains_substring("Unsaved work on it is lost")
+                ],
+                all![
+                    contains_substring("Wake nas?"),
+                    contains_substring("00:11:22:33:44:55")
+                ],
             ]
         );
         Ok(())

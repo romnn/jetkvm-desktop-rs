@@ -1,0 +1,344 @@
+//! The last [`SPAN`] of every metric, and the averages and curves the side window shows of it.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+/// The time every graph and the bar cover.
+pub const SPAN: Duration = Duration::from_secs(30);
+
+/// How far behind the newest measurement the right edge of the graphs is.
+///
+/// A curve is settled only once two measurements after it are known, of which one arrives
+/// about every second.
+pub const LAG: Duration = Duration::from_millis(2300);
+
+/// A live number is the average over this time, and rests as long before a small correction.
+pub const CALM: Duration = Duration::from_secs(4);
+
+/// Something the side window measures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Metric {
+    /// From the target's packets leaving the JetKVM to a whole frame being here, in ms.
+    Network,
+    /// From a whole frame being here to its submission for display, in ms.
+    Decode,
+    /// The video's bitrate, in Mbit/s.
+    Bitrate,
+    /// The network's round trip, in ms.
+    RoundTrip,
+    /// The variation of the packets' arrival, in ms.
+    Jitter,
+    /// The packets lost, in %.
+    Loss,
+    /// The JetKVM's load over the last minute, in % of its one core.
+    Load,
+    /// The JetKVM's temperature, in °C.
+    Temperature,
+    /// The JetKVM's memory in use, in %.
+    Memory,
+    /// This process's share of the computer's processor time, in %.
+    Cpu,
+    /// The frames received and never shown, per second.
+    Dropped,
+    /// The frames shown per second.
+    Shown,
+    /// The frames the target's picture has per second.
+    Sent,
+}
+
+/// One measurement of every metric, `None` where there was nothing to measure.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Values {
+    pub network: Option<f64>,
+    pub decode: Option<f64>,
+    pub bitrate: Option<f64>,
+    pub round_trip: Option<f64>,
+    pub jitter: Option<f64>,
+    pub loss: Option<f64>,
+    pub load: Option<f64>,
+    pub temperature: Option<f64>,
+    pub memory: Option<f64>,
+    pub cpu: Option<f64>,
+    pub dropped: Option<f64>,
+    pub shown: Option<f64>,
+    pub sent: Option<f64>,
+}
+
+impl Values {
+    pub fn get(&self, metric: Metric) -> Option<f64> {
+        match metric {
+            Metric::Network => self.network,
+            Metric::Decode => self.decode,
+            Metric::Bitrate => self.bitrate,
+            Metric::RoundTrip => self.round_trip,
+            Metric::Jitter => self.jitter,
+            Metric::Loss => self.loss,
+            Metric::Load => self.load,
+            Metric::Temperature => self.temperature,
+            Metric::Memory => self.memory,
+            Metric::Cpu => self.cpu,
+            Metric::Dropped => self.dropped,
+            Metric::Shown => self.shown,
+            Metric::Sent => self.sent,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Sample {
+    taken: Instant,
+    values: Values,
+}
+
+/// A point of a curve: its age at the moment it is drawn, in seconds, and its value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Point {
+    pub age: f64,
+    pub value: f64,
+}
+
+/// The measurements of the last [`SPAN`], oldest first.
+#[derive(Debug, Clone, Default)]
+pub struct History {
+    samples: VecDeque<Sample>,
+}
+
+impl History {
+    /// Adds what was measured at `taken`, and drops what no graph reaches any more.
+    pub fn push(&mut self, taken: Instant, values: Values) {
+        self.samples.push_back(Sample { taken, values });
+        // A graph starts a moment before its left edge, so the curve enters it whole.
+        while self
+            .samples
+            .front()
+            .is_some_and(|sample| taken.duration_since(sample.taken) > SPAN + CALM)
+        {
+            self.samples.pop_front();
+        }
+    }
+
+    /// The average of `value` over the time the graphs show, or `None` without one in it.
+    pub fn average(&self, now: Instant, value: impl Fn(&Values) -> Option<f64>) -> Option<f64> {
+        mean(
+            self.samples
+                .iter()
+                .filter(|sample| {
+                    let age = now.saturating_duration_since(sample.taken);
+                    (LAG..=LAG + SPAN).contains(&age)
+                })
+                .filter_map(|sample| value(&sample.values)),
+        )
+    }
+
+    /// What `value` is now: a short average since its last gap, or `None` once the newest
+    /// measurement has none.
+    pub fn recent(&self, now: Instant, value: impl Fn(&Values) -> Option<f64>) -> Option<f64> {
+        mean(
+            self.samples
+                .iter()
+                .rev()
+                .take_while(|sample| now.saturating_duration_since(sample.taken) <= CALM)
+                .map_while(|sample| value(&sample.values)),
+        )
+    }
+
+    /// Whether the graphs still show a measurement, and so move.
+    pub fn moves(&self, now: Instant) -> bool {
+        self.samples.iter().any(|sample| {
+            now.saturating_duration_since(sample.taken) <= LAG + SPAN
+                && sample.values != Values::default()
+        })
+    }
+
+    /// The highest value of `metric` that the graphs still show.
+    pub fn highest(&self, metric: Metric) -> Option<f64> {
+        self.samples
+            .iter()
+            .filter_map(|sample| sample.values.get(metric))
+            .reduce(f64::max)
+    }
+
+    /// The smooth curve of `value`, in one run per stretch without a gap, each with `steps`
+    /// points between two measurements.
+    ///
+    /// It is a uniform cubic B-spline over the measurements, so it has no corners and never
+    /// leaves the range of its neighbors.
+    pub fn curves(
+        &self,
+        now: Instant,
+        steps: u32,
+        value: impl Fn(&Values) -> Option<f64>,
+    ) -> Vec<Vec<Point>> {
+        let mut runs = vec![Vec::new()];
+        for sample in &self.samples {
+            let Some(value) = value(&sample.values) else {
+                runs.push(Vec::new());
+                continue;
+            };
+            let age = now.saturating_duration_since(sample.taken).as_secs_f64();
+            if let Some(run) = runs.last_mut() {
+                run.push(Point { age, value });
+            }
+        }
+        runs.iter()
+            .filter(|run| run.len() > 1)
+            .map(|run| smooth(run, steps))
+            .collect()
+    }
+}
+
+/// Returns the uniform cubic B-spline that `measured` controls, from its first to its last
+/// point.
+fn smooth(measured: &[Point], steps: u32) -> Vec<Point> {
+    let (Some(&first), Some(&last)) = (measured.first(), measured.last()) else {
+        return Vec::new();
+    };
+    // A control point that stands three times is one the curve passes.
+    let controls = [&[first; 2], measured, &[last; 2]].concat();
+    let mut curve = Vec::new();
+    for segment in controls.windows(4) {
+        let &[before, from, to, after] = segment else {
+            continue;
+        };
+        for step in 0..steps {
+            let x = f64::from(step) / f64::from(steps);
+            let blend = |part: fn(Point) -> f64| {
+                ((1.0 - x).powi(3) * part(before)
+                    + (3.0 * x.powi(3) - 6.0 * x.powi(2) + 4.0) * part(from)
+                    + (-3.0 * x.powi(3) + 3.0 * x.powi(2) + 3.0 * x + 1.0) * part(to)
+                    + x.powi(3) * part(after))
+                    / 6.0
+            };
+            curve.push(Point {
+                age: blend(|point| point.age),
+                value: blend(|point| point.value),
+            });
+        }
+    }
+    curve.push(last);
+    curve
+}
+
+/// The mean of `values`, or `None` of none.
+fn mean(values: impl Iterator<Item = f64>) -> Option<f64> {
+    let mut sum = 0.0;
+    let mut count = 0.0;
+    for value in values {
+        sum += value;
+        count += 1.0;
+    }
+    (count > 0.0).then(|| sum / count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+
+    fn jitter(value: Option<f64>) -> Values {
+        Values {
+            jitter: value,
+            ..Values::default()
+        }
+    }
+
+    /// A history with one jitter value every half second, the last one at the returned time.
+    fn history(values: &[Option<f64>]) -> (History, Instant) {
+        let mut history = History::default();
+        let mut taken = Instant::now();
+        for value in values {
+            taken += Duration::from_millis(500);
+            history.push(taken, jitter(*value));
+        }
+        (history, taken)
+    }
+
+    /// A live number averages the last four seconds, and is gone as soon as the newest
+    /// measurement has no value, however many came before.
+    #[gtest]
+    fn a_live_number_is_a_short_average() {
+        let mut values = vec![Some(100.0); 20];
+        values.extend([Some(10.0); 8]);
+        let (mut measured, now) = history(&values);
+        // The oldest of the nine samples within four seconds is still a 100.
+        expect_that!(
+            measured.recent(now, |values| values.jitter),
+            some(near(20.0, 0.001))
+        );
+        measured.push(now + Duration::from_millis(500), jitter(None));
+        expect_that!(
+            measured.recent(now + Duration::from_millis(500), |values| values.jitter),
+            none()
+        );
+        expect_that!(measured.recent(now, |values| values.loss), none());
+    }
+
+    /// After a gap, a live number starts afresh instead of averaging across it.
+    #[gtest]
+    fn a_live_number_does_not_reach_across_a_gap() {
+        let (measured, now) = history(&[Some(100.0), Some(100.0), None, Some(10.0)]);
+        expect_that!(measured.recent(now, |values| values.jitter), some(eq(10.0)));
+    }
+
+    /// The average covers what the graphs show, not the newest measurements still on their way
+    /// into them, and the graphs stand still once nothing is left in them.
+    #[gtest]
+    fn the_average_covers_what_the_graphs_show() {
+        let (measured, now) = history(&[Some(10.0), Some(10.0), Some(90.0), Some(90.0)]);
+        expect_that!(measured.average(now, |values| values.jitter), none());
+        let shown = now + Duration::from_millis(1300);
+        expect_that!(
+            measured.average(shown, |values| values.jitter),
+            some(eq(10.0))
+        );
+        expect_true!(measured.moves(now + SPAN));
+        expect_false!(measured.moves(now + SPAN + LAG + Duration::from_millis(1)));
+    }
+
+    /// Only what the graphs can still show is kept.
+    #[gtest]
+    fn old_measurements_are_dropped() {
+        let (measured, _) = history(&[Some(1.0); 500]);
+        expect_that!(measured.samples.len(), le(70));
+        let (mut measured, now) = history(&[Some(90.0)]);
+        measured.push(now + 2 * SPAN, jitter(Some(1.0)));
+        expect_that!(measured.highest(Metric::Jitter), some(eq(1.0)));
+    }
+
+    /// A curve breaks where nothing was measured, runs forward in time, and never overshoots
+    /// the measurements it passes.
+    #[gtest]
+    fn curves_break_at_gaps_and_never_overshoot() {
+        let (measured, now) = history(&[
+            Some(5.0),
+            Some(5.0),
+            Some(50.0),
+            Some(5.0),
+            None,
+            Some(7.0),
+            Some(9.0),
+        ]);
+        let curves = measured.curves(now, 8, |values| values.jitter);
+        assert_that!(curves, len(eq(2)));
+        for curve in &curves {
+            for pair in curve.windows(2) {
+                if let [earlier, later] = pair {
+                    expect_that!(later.age, le(earlier.age));
+                }
+            }
+        }
+        for point in curves.iter().flatten() {
+            expect_that!(point.value, all![ge(5.0 - 1e-9), le(50.0 + 1e-9)]);
+        }
+        // Each starts at its first measurement and ends at its last.
+        let ends = |curve: &Vec<Point>| Some((curve.first()?.age, curve.last()?.age));
+        let ends: Vec<_> = curves.iter().filter_map(ends).collect();
+        expect_that!(
+            ends,
+            elements_are![
+                (near(3.0, 1e-9), near(1.5, 1e-9)),
+                (near(0.5, 1e-9), near(0.0, 1e-9)),
+            ]
+        );
+    }
+}

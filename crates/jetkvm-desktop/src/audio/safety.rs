@@ -121,7 +121,7 @@ pub enum Hardware {
 pub struct Endpoint<K> {
     /// What the platform opens the output by, pinned to it.
     pub key: K,
-    /// Its name, for the status panel.
+    /// Its name, for the settings.
     pub name: String,
     /// The frames per second it plays.
     pub rate: u32,

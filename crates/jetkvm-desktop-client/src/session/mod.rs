@@ -82,7 +82,7 @@ pub const KEYFRAME_RETRY: Duration = Duration::from_secs(2);
 const LOGIN_EXPIRED: u16 = 4003;
 
 /// How long a JSON-RPC call may wait for an answer from the device.
-const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The calls waiting for an answer and the channels open at once, at most.
 ///
@@ -157,7 +157,7 @@ pub struct SessionOptions {
     /// The login for a device with a password, from [`login`](crate::auth::login).
     pub login: Option<Login>,
     /// Whether the session collects [`Statistics`], which
-    /// [`Session::new_statistics`] returns about once a second.
+    /// [`Session::statistics`] publishes about once a second.
     pub statistics: bool,
 }
 
@@ -583,19 +583,11 @@ impl Session {
             .map_err(|_| CallError::Busy)
     }
 
-    /// Returns the session's newest [`Statistics`] when they changed since this handle last
-    /// returned them, which is about once a second while [`SessionOptions::statistics`] is
-    /// set; returns `None` otherwise.
-    ///
-    /// Only the newest statistics are kept, so a caller that reads them seldom misses the
-    /// ones in between rather than falling behind.
-    pub fn new_statistics(&mut self) -> Option<Statistics> {
-        // A session that ended, or never collected statistics, has none to report.
-        if self.statistics.has_changed().unwrap_or(false) {
-            *self.statistics.borrow_and_update()
-        } else {
-            None
-        }
+    /// Returns the cell of the session's newest statistics, which changes about once a second
+    /// while [`SessionOptions::statistics`] is set and never does otherwise.
+    #[must_use]
+    pub fn statistics(&self) -> watch::Receiver<Option<Statistics>> {
+        self.statistics.clone()
     }
 
     /// Returns the cell of what the device last reported, which marks only changes, and starts

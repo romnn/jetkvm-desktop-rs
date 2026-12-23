@@ -2,7 +2,7 @@
 //!
 //! str0m reports them about once a second; the session adds the access units it received
 //! and dropped, which str0m does not see, and publishes one snapshot per report in a cell
-//! that [`Session::new_statistics`](super::Session::new_statistics) reads.
+//! that [`Session::statistics`](super::Session::statistics) returns.
 
 use std::time::{Duration, Instant};
 

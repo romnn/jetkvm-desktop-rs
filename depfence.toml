@@ -3,7 +3,7 @@
 
 [[tool.cargo.forbid]]
 root = "jetkvm-desktop-client"
-crates = ["winit", "wgpu", "egui", "egui-*", "jetkvm-desktop-ffmpeg-sys", "objc2*", "arboard", "vt100"]
+crates = ["winit", "wgpu", "egui", "egui-*", "jetkvm-desktop-ffmpeg-sys", "objc2*", "arboard", "crossterm*"]
 reason = "the client speaks the device's protocol and knows no window, renderer, decoder or UI"
 
 [[tool.cargo.forbid]]
