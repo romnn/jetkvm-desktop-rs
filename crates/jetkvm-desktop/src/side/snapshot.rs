@@ -1,6 +1,7 @@
 //! What crosses between the thread that owns the windows and the one that draws the side
 //! window.
 
+use jetkvm_desktop_cast::PinRequest;
 use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_client::power::Offer;
 use jetkvm_desktop_client::session::VideoCodec;
@@ -14,6 +15,7 @@ use crate::connection::Status;
 use crate::guest::Services;
 use crate::machine::{Controls, QuestionId};
 use crate::pipeline::PictureReport;
+use crate::tv;
 
 /// Everything the side window shows, as of one moment.
 #[derive(Debug, Clone)]
@@ -35,6 +37,9 @@ pub struct Snapshot {
     pub device_problem: Option<String>,
     /// Whether the side window stays on top, or `None` where the platform has no such thing.
     pub on_top: Option<bool>,
+    /// Whether the switch for streaming to TVs is on.
+    pub tv_on: bool,
+    pub tv: tv::State,
 }
 
 /// What the viewer shows.
@@ -70,6 +75,13 @@ pub enum Action {
     SetVideoRate(VideoRate),
     SetMuted(bool),
     KeepOnTop(bool),
+    StreamToTvs(bool),
+    /// Enters the PIN the TV of this request shows.
+    EnterPin {
+        request: PinRequest,
+        pin: String,
+    },
+    ForgetTvs,
     /// Asks for confirmation of a power action.
     Ask(Offer),
     /// Answers the confirmation of this ID.

@@ -205,6 +205,7 @@ async fn connect(
         },
         login,
         statistics: false,
+        tap: None,
     };
     Session::connect(options, video, None).await
 }

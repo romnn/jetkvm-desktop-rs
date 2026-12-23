@@ -12,7 +12,7 @@ use jetkvm_desktop_client::auth::{self, Login, LoginError};
 use jetkvm_desktop_client::guest;
 use jetkvm_desktop_client::power::{Power, Reading};
 use jetkvm_desktop_client::session::{
-    Cipher, CloseReason, ConnectError, Session, SessionEvent, SessionOptions, VideoCodecs,
+    Cipher, CloseReason, ConnectError, Session, SessionEvent, SessionOptions, Tap, VideoCodecs,
 };
 use jetkvm_desktop_client::system_state::{self, Broker, Feed};
 use jetkvm_desktop_video::VideoContext;
@@ -79,6 +79,7 @@ enum Next {
 /// The login lives only here, in memory, and is used again for every reconnect until the
 /// device refuses it.
 /// With `audio`, every session asks for the target's audio and plays it.
+/// Every session hands its media to `tap` too.
 pub async fn run(
     address: DeviceAddress,
     cipher: Cipher,
@@ -86,6 +87,7 @@ pub async fn run(
     proxy: EventLoopProxy<UserEvent>,
     broker: Broker,
     audio: bool,
+    tap: Arc<dyn Tap>,
 ) {
     // One decoder thread serves every attempt, so a decoder stuck in a driver call never
     // keeps the connection from reconnecting.
@@ -111,6 +113,7 @@ pub async fn run(
         device_state_waiting: Arc::default(),
         broker,
         audio,
+        tap,
     };
     let mut retry = FIRST_RETRY;
     let mut login: Option<Login> = None;
@@ -270,6 +273,7 @@ struct Connector {
     device_state_waiting: Arc<AtomicBool>,
     broker: Broker,
     audio: bool,
+    tap: Arc<dyn Tap>,
 }
 
 /// Runs one session, from connecting until it ends.
@@ -286,6 +290,7 @@ async fn attempt(connector: &Connector, login: Option<Login>) -> Attempt {
         cipher: connector.cipher,
         login,
         statistics: true,
+        tap: Some(Arc::clone(&connector.tap)),
     };
     let mut connected_at: Option<Instant> = None;
     let mut reason = CloseReason::Closed;

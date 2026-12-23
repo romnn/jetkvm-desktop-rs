@@ -42,6 +42,7 @@ use crate::pipeline::{DecoderOutput, Fate, PictureReport, ReadyFrame};
 use crate::side::history::{History, Values};
 use crate::side::snapshot::{Action, Snapshot, Stream, device_problem};
 use crate::side::{Graphics, Next, Side, SideWindow};
+use crate::tv::Tv;
 use crate::{Playback, Preferences, UserEvent, prompts};
 
 /// How long a redraw that has to wait for the GPU lets pass before it looks again.
@@ -93,6 +94,7 @@ pub struct App {
     side_on_top: bool,
     /// Whether the viewer offers to open the side window again.
     side_offered: bool,
+    tv: Tv,
     pointer: Pointer,
     scroll: ScrollAccumulator,
     clipboard: ClipboardSync,
@@ -214,7 +216,12 @@ impl App {
             cipher,
             always_on_top,
             side_window,
+            tv,
         } = preferences;
+        let mut streaming = Tv::new(proxy.clone());
+        if tv {
+            streaming.switch(true);
+        }
         Self {
             machine: Machine::new(address.clone(), &proxy),
             clipboard: ClipboardSync::new(&runtime),
@@ -242,6 +249,7 @@ impl App {
             side_at_start: side_window,
             side_on_top: always_on_top,
             side_offered: false,
+            tv: streaming,
             pointer: Pointer::default(),
             scroll: ScrollAccumulator::default(),
             transfers: Vec::new(),
@@ -395,6 +403,15 @@ impl App {
                 .as_ref()
                 .filter(|view| !view.on_wayland())
                 .map(|_| self.side_on_top),
+            tv_on: self.tv.is_switched_on(),
+            tv: self.tv.state().clone(),
+        }
+    }
+
+    /// Asks the JetKVM for a keyframe, which the TV needs.
+    fn request_keyframe(&self) {
+        if let Some(session) = &self.session {
+            session.request_keyframe();
         }
     }
 
@@ -805,6 +822,15 @@ impl App {
                     ..Settings::default()
                 });
             }
+            Action::StreamToTvs(on) => {
+                self.tv.switch(on);
+                self.save(Settings {
+                    tv: Some(on),
+                    ..Settings::default()
+                });
+            }
+            Action::EnterPin { request, pin } => self.tv.enter_pin(request, pin),
+            Action::ForgetTvs => self.tv.forget_tvs(),
             Action::Ask(offer) => self.ask(event_loop, offer),
             Action::Answer { question, send } => {
                 if let Some(offer) = self.machine.answer(question, send)
@@ -1233,6 +1259,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.side = Side::Closed;
         self.view = None;
+        self.tv.end();
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
@@ -1253,6 +1280,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.proxy.clone(),
                     broker,
                     self.playback.audio,
+                    self.tv.outlet(),
                 ));
                 if self.side_at_start {
                     self.show_side(event_loop, false);
@@ -1363,6 +1391,12 @@ impl ApplicationHandler<UserEvent> for App {
                 event_loop.exit();
             }
             UserEvent::PowerSent(outcome) => self.machine.on_sent(outcome),
+            // Neither of the TV's two changes the viewer.
+            UserEvent::TvNews => {
+                self.tv.take_news();
+                return self.update_side();
+            }
+            UserEvent::TvNeedsKeyframe => return self.request_keyframe(),
         }
         self.update_side();
         if let Some(view) = &self.view {

@@ -1,0 +1,42 @@
+[package]
+name = "jetkvm-desktop-cast"
+description = "Streams encoded video and audio to a TV that runs Moonlight, for the JetKVM desktop client"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+aws-lc-rs = "1.19.0"
+bytes = "1.12.2"
+fec-rs = { version = "0.1.0", default-features = false }
+futures-util = "0.3.34"
+hex = "0.4.3"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", default-features = false, features = ["server", "http1"] }
+hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"] }
+indoc = "2.0.8"
+mdns-sd = "0.22.1"
+opus-rs = "0.1.42"
+pem = "4.0.1"
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
+rusty_enet = "0.4.1"
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt", "net", "time", "sync", "macros", "io-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
+tracing = "0.1.44"
+url = "2.5.9"
+x509-parser = "0.18.1"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+color-eyre = "0.6.5"
+googletest = "0.14.4"
+tokio = { version = "1.54.1", features = ["test-util"] }
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

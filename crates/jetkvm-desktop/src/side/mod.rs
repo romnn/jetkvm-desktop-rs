@@ -162,7 +162,12 @@ impl SideWindow {
             // The window has no use for the other buttons and keys, some of which make
             // egui-winit wait for the clipboard to paste it.
             WindowEvent::MouseInput { button, .. } if *button != MouseButton::Left => return,
-            WindowEvent::KeyboardInput { event, .. } if !operates(&event.logical_key) => return,
+            // A key held down counts once, as a digit of a PIN does.
+            WindowEvent::KeyboardInput { event, .. }
+                if event.repeat || !operates(&event.logical_key) =>
+            {
+                return;
+            }
             _ => {}
         }
         if self.input.on_window_event(&self.window, event).repaint {
@@ -176,12 +181,21 @@ impl SideWindow {
     }
 }
 
-/// Whether `key` moves between the window's controls or uses one.
+/// Whether `key` moves between the window's controls or uses one, such as the field for a TV's
+/// PIN.
 fn operates(key: &Key) -> bool {
-    matches!(
-        key,
-        Key::Named(NamedKey::Tab | NamedKey::Enter | NamedKey::Space | NamedKey::Escape)
-    )
+    match key {
+        Key::Named(key) => matches!(
+            key,
+            NamedKey::Tab
+                | NamedKey::Enter
+                | NamedKey::Space
+                | NamedKey::Escape
+                | NamedKey::Backspace
+        ),
+        Key::Character(text) => text.chars().all(|character| character.is_ascii_digit()),
+        Key::Unidentified(_) | Key::Dead(_) => false,
+    }
 }
 
 /// Where the side window stands to the right of the `viewer`, if the platform tells where that

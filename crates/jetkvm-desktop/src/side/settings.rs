@@ -1,6 +1,7 @@
 //! The Settings tab: what is streamed and how it is shown.
 
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Ui, pos2, vec2};
+use jetkvm_desktop_cast::PinRequest;
 use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_video::Scaling;
 
@@ -9,10 +10,14 @@ use super::theme::{self, Face, Palette, mix};
 use super::view::{INSET, TEXT, floating, write};
 use crate::audio::AudioStatus;
 use crate::guest::{LOW_VIDEO_RATE, Services, video_rate_name};
+use crate::tv;
 
 const ROW_HEIGHT: f32 = 38.0;
 const PADDING: f32 = 12.0;
 const CHOICE_MIN_WIDTH: f32 = 84.0;
+/// The field for a TV's PIN, and how many digits that has.
+const PIN: &str = "pin";
+const PIN_DIGITS: usize = 4;
 
 /// One line of a group: its name, and what stands at its right edge.
 struct Row<'a> {
@@ -27,6 +32,12 @@ enum Value<'a> {
         change: fn(bool) -> Action,
     },
     Choice(Vec<Choice>),
+    Button {
+        label: &'static str,
+        action: Action,
+    },
+    /// Where the user enters the PIN the TV of this request shows.
+    Pin(PinRequest),
 }
 
 /// One of several values on offer, and what picking it does.
@@ -103,6 +114,7 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
     if let Some(problem) = audio_problem {
         note(ui, &problem, palette);
     }
+    television(ui, snapshot, palette, actions);
 
     if let Some(on) = snapshot.on_top {
         let row = Row {
@@ -120,6 +132,53 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
     };
     group(ui, "Connection", vec![row], palette, actions);
     ui.add_space(INSET);
+}
+
+/// Shows the switch for streaming to TVs, and what a TV needs from the user.
+fn television(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut Vec<Action>) {
+    let mut rows = vec![Row {
+        name: "Stream to a TV",
+        value: Value::Switch {
+            on: snapshot.tv_on,
+            change: Action::StreamToTvs,
+        },
+    }];
+    let playing;
+    let mut hint = None;
+    match &snapshot.tv {
+        tv::State::Off => {}
+        tv::State::Failed(reason) => hint = Some(reason.as_str()),
+        tv::State::On(status) => {
+            if let Some(address) = status.streaming {
+                playing = address.to_string();
+                rows.push(Row {
+                    name: "Playing on",
+                    value: Value::Text(&playing),
+                });
+            }
+            if let Some(request) = status.pairing {
+                rows.push(Row {
+                    name: "PIN on the TV",
+                    value: Value::Pin(request),
+                });
+            } else if status.streaming.is_none() {
+                hint = Some("Open the Moonlight app on the TV and choose JetKVM.");
+            }
+            if status.paired > 0 {
+                rows.push(Row {
+                    name: "Paired TVs",
+                    value: Value::Button {
+                        label: "Forget",
+                        action: Action::ForgetTvs,
+                    },
+                });
+            }
+        }
+    }
+    group(ui, "TV", rows, palette, actions);
+    if let Some(hint) = hint {
+        note(ui, hint, palette);
+    }
 }
 
 /// The rates on offer for the target's video: the automatic one, the low one for slow paths,
@@ -214,8 +273,75 @@ fn group(
                 }
             }
             Value::Choice(choices) => choose(ui, row, name, choices, palette, actions),
+            Value::Button { label, action } => {
+                if button(ui, row, label, palette) {
+                    actions.push(action);
+                }
+            }
+            Value::Pin(request) => {
+                if let Some(pin) = pin(ui, row, request, palette) {
+                    actions.push(Action::EnterPin { request, pin });
+                }
+            }
         }
     }
+}
+
+/// Draws `label` at the right edge of `row`; returns whether the user clicked it.
+fn button(ui: &Ui, row: Rect, label: &str, palette: &Palette) -> bool {
+    let response = ui.interact(row, Id::unique(("button", label)), Sense::click());
+    let ink = if response.hovered() {
+        palette.ink
+    } else {
+        palette.quiet
+    };
+    let (at, align) = (row.right_center(), Align2::RIGHT_CENTER);
+    write(ui, at, align, label, Face::Regular, TEXT, ink);
+    response.clicked()
+}
+
+/// The digits the user has typed of a PIN, and the request they are for.
+#[derive(Clone)]
+struct Typed {
+    request: PinRequest,
+    digits: String,
+}
+
+/// Draws a field for the PIN of `request` at the right edge of `row`, which takes the keyboard
+/// as it appears; returns the PIN once it is complete.
+fn pin(ui: &mut Ui, row: Rect, request: PinRequest, palette: &Palette) -> Option<String> {
+    let id = Id::unique(PIN);
+    // What was typed for another request is not this one's.
+    let typed = ui.data(|data| data.get_temp::<Typed>(id));
+    let typed = typed.filter(|typed| typed.request == request);
+    let appeared = typed.is_none();
+    let mut digits = typed.map(|typed| typed.digits).unwrap_or_default();
+    let rect = Align2::RIGHT_CENTER.anchor_size(row.right_center(), vec2(64.0, 26.0));
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(6),
+        mix(palette.raised, palette.ink, 0.08),
+    );
+    let field = egui::TextEdit::singleline(&mut digits)
+        .id(id)
+        .frame(egui::Frame::NONE)
+        .font(egui::FontId::monospace(TEXT))
+        .text_color(palette.ink)
+        .align(egui::Align2::CENTER_CENTER);
+    // A part of its own, as the rows lie where the layout has already been.
+    let inside = egui::UiBuilder::new().max_rect(rect.shrink2(vec2(6.0, 4.0)));
+    let response = ui.new_child(inside).add(field);
+    if appeared {
+        response.request_focus();
+    }
+    digits.retain(|character| character.is_ascii_digit());
+    digits.truncate(PIN_DIGITS);
+    if digits.len() == PIN_DIGITS {
+        ui.data_mut(|data| data.remove::<Typed>(id));
+        return Some(digits);
+    }
+    ui.data_mut(|data| data.insert_temp(id, Typed { request, digits }));
+    None
 }
 
 /// Draws a switch at the right edge of `row`; returns whether the user flipped it.
@@ -318,4 +444,71 @@ fn note(ui: &mut Ui, text: &str, palette: &Palette) {
             );
             ui.add(egui::Label::new(job).selectable(false).wrap());
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::side::preview;
+    use googletest::prelude::*;
+    use std::time::Instant;
+
+    /// Draws the tab while a TV waits for the PIN of its request of this `number` and the user
+    /// types `text`; returns the PINs which that completes.
+    fn typed(context: &egui::Context, number: u64, text: &str) -> Vec<String> {
+        let mut snapshot = preview::snapshot(preview::State::Normal, Instant::now());
+        if let tv::State::On(status) = &mut snapshot.tv
+            && let Some(request) = &mut status.pairing
+        {
+            request.number = number;
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(312.0, 790.0))),
+            events: vec![egui::Event::Text(text.to_owned())],
+            ..egui::RawInput::default()
+        };
+        let mut actions = Vec::new();
+        let mut output = context.run_ui(input, |ui| {
+            show(
+                ui,
+                &snapshot,
+                &Palette::of(egui::Theme::Light),
+                &mut actions,
+            );
+        });
+        output.textures_delta.clear();
+        let pins = actions.into_iter().filter_map(|action| match action {
+            Action::EnterPin { pin, .. } => Some(pin),
+            _ => None,
+        });
+        pins.collect()
+    }
+
+    fn context() -> egui::Context {
+        let context = egui::Context::default();
+        context.set_fonts(theme::fonts());
+        context
+    }
+
+    /// The field for a TV's PIN takes the keyboard by itself, and hands over four digits.
+    #[gtest]
+    fn a_pin_is_done_at_its_fourth_digit() {
+        let context = context();
+        expect_that!(typed(&context, 1, "7"), is_empty());
+        expect_that!(typed(&context, 1, "12x"), is_empty());
+        expect_that!(typed(&context, 1, "3"), is_empty());
+        expect_that!(typed(&context, 1, "45"), elements_are![eq("1234")]);
+        expect_that!(typed(&context, 1, "5"), is_empty());
+    }
+
+    /// What the user typed for one request is not there for the next one, also when the window
+    /// never drew the time in which no TV waited.
+    #[gtest]
+    fn a_pin_is_typed_for_one_request() {
+        let context = context();
+        expect_that!(typed(&context, 1, ""), is_empty());
+        expect_that!(typed(&context, 1, "12"), is_empty());
+        expect_that!(typed(&context, 2, "34"), is_empty());
+        expect_that!(typed(&context, 2, "56"), elements_are![eq("3456")]);
+    }
 }

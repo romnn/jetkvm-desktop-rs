@@ -17,6 +17,7 @@ use super::view::View;
 use crate::audio::{AudioStatus, Output};
 use crate::guest::Services;
 use crate::machine::{Controls, Question, QuestionId};
+use crate::tv;
 
 const SIZE: egui::Vec2 = vec2(312.0, 790.0);
 const SCALE: f32 = 2.0;
@@ -121,6 +122,15 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         address: "192.168.1.50".into(),
         device_problem: None,
         on_top: Some(false),
+        tv_on: true,
+        tv: tv::State::On(jetkvm_desktop_cast::Status {
+            pairing: Some(jetkvm_desktop_cast::PinRequest {
+                tv: [192, 168, 1, 20].into(),
+                number: 1,
+            }),
+            paired: 1,
+            streaming: None,
+        }),
     }
 }
 

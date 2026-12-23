@@ -159,6 +159,22 @@ pub struct SessionOptions {
     /// Whether the session collects [`Statistics`], which
     /// [`Session::statistics`] publishes about once a second.
     pub statistics: bool,
+    /// What takes the session's media too, beside its decoder and player.
+    pub tap: Option<Arc<dyn Tap>>,
+}
+
+/// A second taker of a session's media, such as a TV.
+///
+/// The session calls it on the task that reads the network, after it queued the media for the
+/// decoder or the player, so it must return at once.
+/// What those two queues drop still arrives here.
+pub trait Tap: std::fmt::Debug + Send + Sync {
+    /// Takes an access unit; `contiguous` tells whether it follows on the last one, without a
+    /// loss on the network or a new session in between.
+    fn video(&self, unit: &EncodedFrame, contiguous: bool);
+
+    /// Takes an audio packet, which is contiguous in the same sense.
+    fn audio(&self, packet: &EncodedAudio);
 }
 
 /// A video codec.
@@ -436,6 +452,7 @@ impl Session {
             cipher,
             login,
             statistics,
+            tap,
         } = options;
         let mut setup = Setup::start();
         let device_ip = setup.step(resolve(&address)).await?;
@@ -509,6 +526,8 @@ impl Session {
             statistics: statistics.then(|| Collector::new(published)),
             device_state: device_state.clone(),
             events,
+            tap,
+            tapped: false,
         };
         tokio::spawn(peer.run(socket, udp, command_receiver));
         Ok((
@@ -671,6 +690,8 @@ struct AudioStream {
     reported: u64,
     /// When the drops were last reported.
     reported_at: Instant,
+    /// Whether the tap has taken a packet of this session.
+    tapped: bool,
 }
 
 /// What the offer asks for, and what the answer completes.
@@ -694,6 +715,7 @@ fn create_offer(rtc: &mut Rtc, audio: Option<SyncSender<EncodedAudio>>) -> Optio
         dropped: 0,
         reported: 0,
         reported_at: Instant::now(),
+        tapped: false,
     });
     let channels = Channels {
         rpc: change.add_channel("rpc".into()),
@@ -758,6 +780,9 @@ struct Peer {
     /// What the device last reported.
     device_state: watch::Sender<DeviceState>,
     events: mpsc::UnboundedSender<SessionEvent>,
+    tap: Option<Arc<dyn Tap>>,
+    /// Whether the tap has taken an access unit of this session.
+    tapped: bool,
 }
 
 struct OpenedChannel {
@@ -1101,6 +1126,7 @@ impl Peer {
         if let Some(statistics) = &mut self.statistics {
             statistics.received += 1;
         }
+        let for_tap = self.tap.is_some().then(|| frame.clone());
         match self.video.try_send(frame) {
             Ok(()) => self.lost = false,
             Err(TrySendError::Full(frame)) => {
@@ -1114,6 +1140,10 @@ impl Peer {
             // A decoder that went away takes no more video, which the session does not
             // need to act on: its owner is closing it.
             Err(TrySendError::Disconnected(_)) => {}
+        }
+        if let (Some(tap), Some(frame)) = (&self.tap, for_tap) {
+            tap.video(&frame, media.contiguous && self.tapped);
+            self.tapped = true;
         }
     }
 
@@ -1141,6 +1171,11 @@ impl Peer {
             contiguous: media.contiguous && !audio.lost,
             received: media.network_time,
         };
+        // What the player's queue dropped is not missing here.
+        let for_tap = self.tap.is_some().then(|| EncodedAudio {
+            contiguous: media.contiguous && audio.tapped,
+            ..packet.clone()
+        });
         // A stalled player catches up from the packets it already has, which keep its
         // decoder's input contiguous; dropping those instead would not play the newest
         // sooner, as the player discards what came too late anyway.
@@ -1152,7 +1187,11 @@ impl Peer {
                 audio.lost = true;
                 audio.dropped += 1;
             }
-            Err(TrySendError::Disconnected(_)) => return,
+            Err(TrySendError::Disconnected(_)) => {}
+        }
+        if let (Some(tap), Some(packet)) = (&self.tap, for_tap) {
+            tap.audio(&packet);
+            audio.tapped = true;
         }
         // Drops are counted and reported now and then, so a stalled player cannot flood
         // the log from the network thread.

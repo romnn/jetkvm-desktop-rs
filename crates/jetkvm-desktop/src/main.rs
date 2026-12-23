@@ -16,6 +16,7 @@ mod measure;
 mod pipeline;
 mod prompts;
 mod side;
+mod tv;
 
 use std::path::PathBuf;
 use std::process::{ExitCode, Termination as _};
@@ -129,6 +130,10 @@ pub enum UserEvent {
     PowerReading(jetkvm_desktop_client::power::Reading),
     /// The user picked an item of the Machine menu.
     Menu(MenuPick),
+    /// Streaming to TVs has news, which wait where the window looks for them.
+    TvNews,
+    /// The TV that plays needs a keyframe to start or go on.
+    TvNeedsKeyframe,
     /// The power action sent last ended: sent, or why its outcome is unknown.
     PowerSent(Result<(), String>),
     /// The user did something in the side window.
@@ -192,6 +197,7 @@ fn main() -> eyre::Result<()> {
                 mqtt_broker,
                 always_on_top,
                 side_window,
+                tv,
             } = chosen.or(settings);
             show(
                 address,
@@ -211,6 +217,7 @@ fn main() -> eyre::Result<()> {
                     cipher: cipher.unwrap_or_default(),
                     always_on_top: always_on_top.unwrap_or(false),
                     side_window: side_window.unwrap_or(true),
+                    tv: tv.unwrap_or(false),
                 },
                 place,
                 &runtime,
@@ -306,6 +313,8 @@ pub struct Preferences {
     pub always_on_top: bool,
     /// Whether the side window opens with the viewer.
     pub side_window: bool,
+    /// Whether TVs can play the stream, until the user changes it.
+    pub tv: bool,
 }
 
 /// Shows the device's screen in the viewer, with the side window beside it, until the viewer is

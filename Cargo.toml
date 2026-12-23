@@ -28,6 +28,7 @@ pedantic = true
 maximal_features = true
 
 [workspace.dependencies]
+jetkvm-desktop-cast = { path = "crates/jetkvm-desktop-cast" }
 jetkvm-desktop-client = { path = "crates/jetkvm-desktop-client" }
 jetkvm-desktop-video = { path = "crates/jetkvm-desktop-video" }
 jetkvm-desktop-ffmpeg-sys = { path = "crates/jetkvm-desktop-ffmpeg-sys" }
@@ -75,4 +76,10 @@ str0m-proto = { git = "https://github.com/romnn/str0m", rev = "4303c841505e14e6e
 # The resampler runs its filter for every output sample: optimized, the tests that replay minutes of
 # audio through it take seconds instead of more than a minute.
 [profile.dev.package.rubato]
+opt-level = 3
+
+[profile.dev.package.fec-rs]
+opt-level = 3
+
+[profile.dev.package.opus-rs]
 opt-level = 3

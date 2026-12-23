@@ -46,6 +46,8 @@ pub struct Settings {
     pub always_on_top: Option<bool>,
     /// Whether the side window opens with the viewer.
     pub side_window: Option<bool>,
+    /// Whether TVs with Moonlight can play the stream.
+    pub tv: Option<bool>,
 }
 
 impl Settings {
@@ -59,6 +61,7 @@ impl Settings {
             mqtt_broker: self.mqtt_broker.or(other.mqtt_broker),
             always_on_top: self.always_on_top.or(other.always_on_top),
             side_window: self.side_window.or(other.side_window),
+            tv: self.tv.or(other.tv),
         }
     }
 }
