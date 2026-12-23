@@ -12,7 +12,7 @@ use indoc::formatdoc;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::host::{Format, Host};
+use crate::host::{Format, Host, Pending};
 use crate::packets::PACKET_SIZES;
 use crate::{AUDIO_PORT, CONTROL_PORT, Codec, VIDEO_PORT};
 
@@ -31,6 +31,10 @@ const ENCRYPT_ALL: u32 = ENCRYPT_CONTROL | ENCRYPT_VIDEO | ENCRYPT_AUDIO;
 pub(crate) async fn serve(host: Arc<Host>, listener: TcpListener) {
     loop {
         match listener.accept().await {
+            // Only a paired TV can have launched a stream, over HTTPS; nobody else gets to talk.
+            Ok((_, peer)) if host.with_pending(peer.ip(), |_| ()).is_none() => {
+                tracing::debug!(%peer, "refused to set up a stream nobody launched");
+            }
             Ok((stream, peer)) => {
                 let answered = tokio::time::timeout(TIMEOUT, answer(&host, stream, peer.ip()));
                 match answered.await {
@@ -93,7 +97,15 @@ async fn answer(host: &Host, mut stream: TcpStream, tv: IpAddr) -> std::io::Resu
         }
     };
     tracing::debug!(%tv, method = request.method, target = request.target, "a TV sets up");
-    let answer = handle(host, tv, &request);
+    let answer = if request.method == "PLAY" {
+        Answer {
+            refused: !host.play(tv).await,
+            ..Answer::default()
+        }
+    } else {
+        host.with_pending(tv, |pending| set_up(pending, &request, host.codec()))
+            .unwrap_or_else(Answer::refusal)
+    };
     stream
         .write_all(answer.text(&request.sequence).as_bytes())
         .await?;
@@ -110,6 +122,13 @@ struct Answer {
 }
 
 impl Answer {
+    fn refusal() -> Self {
+        Self {
+            refused: true,
+            ..Self::default()
+        }
+    }
+
     fn text(self, sequence: &str) -> String {
         let status = if self.refused {
             "400 Bad Request"
@@ -124,26 +143,19 @@ impl Answer {
     }
 }
 
-fn handle(host: &Host, tv: IpAddr, request: &Request) -> Answer {
+/// Takes the next step to the stream that is `pending`, of video in `codec`.
+fn set_up(pending: &mut Pending, request: &Request, codec: Option<Codec>) -> Answer {
     let ok = |headers| Answer {
         headers,
         ..Answer::default()
     };
-    let refused = || Answer {
-        refused: true,
-        ..Answer::default()
-    };
-    // Only a paired TV can have launched a stream, over HTTPS.
-    let Some(launch) = host.with_launch(tv, |launch| launch.clone()) else {
-        tracing::info!(%tv, "refused to set up a stream nobody launched");
-        return refused();
-    };
+    let launch = &pending.launch;
     match request.method.as_str() {
         "OPTIONS" => ok(vec![
             "Public: OPTIONS DESCRIBE SETUP ANNOUNCE PLAY".to_owned(),
         ]),
         "DESCRIBE" => Answer {
-            body: describe(host.codec()),
+            body: describe(codec),
             ..Answer::default()
         },
         "SETUP" => {
@@ -153,7 +165,7 @@ fn handle(host: &Host, tv: IpAddr, request: &Request) -> Answer {
                 Some("video") => (VIDEO_PORT, "Ping-Payload", text(&launch.video_ping)),
                 Some("audio") => (AUDIO_PORT, "Ping-Payload", text(&launch.audio_ping)),
                 Some("control") => (CONTROL_PORT, "Connect-Data", launch.connect.to_string()),
-                _ => return refused(),
+                _ => return Answer::refusal(),
             };
             ok(vec![
                 "Session: JetKVM;timeout = 90".to_owned(),
@@ -161,18 +173,17 @@ fn handle(host: &Host, tv: IpAddr, request: &Request) -> Answer {
                 format!("X-SS-{header}: {value}"),
             ])
         }
-        "ANNOUNCE" => match announced(&request.body, host.codec()) {
+        "ANNOUNCE" => match announced(&request.body, codec) {
             Ok(format) => {
-                host.with_launch(tv, |launch| launch.format = Some(format));
+                pending.format = Some(format);
                 Answer::default()
             }
             Err(reason) => {
-                tracing::warn!(%tv, reason, "the TV cannot play the stream");
-                refused()
+                tracing::warn!(tv = %launch.tv, reason, "the TV cannot play the stream");
+                Answer::refusal()
             }
         },
-        "PLAY" if host.start_stream(tv) => Answer::default(),
-        _ => refused(),
+        _ => Answer::refusal(),
     }
 }
 

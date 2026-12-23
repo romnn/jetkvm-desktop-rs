@@ -2,15 +2,19 @@
 //! stream.
 
 use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use std::sync::Arc;
-use tokio::net::UdpSocket;
-use tokio::sync::{Notify, oneshot, watch};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::identity::{Certificate, Identity, IdentityError};
 use crate::pairing::{Pairing, PairingError};
+use crate::stream::{Order, Stream};
 use crate::{Codec, Event, Status};
+
+/// How long a TV may take to set up what it launched.
+const SETUP: Duration = Duration::from_secs(30);
 
 /// A pairing underway, and the wait for the PIN that belongs to it.
 struct Underway {
@@ -19,8 +23,8 @@ struct Underway {
     entered: Option<oneshot::Sender<()>>,
 }
 
-/// What a paired TV launched, before its stream starts.
-#[derive(Debug, Clone)]
+/// What a paired TV launched.
+#[derive(Debug)]
 pub(crate) struct Launch {
     /// Where the TV launched it from, and the only address its streams may be set up from.
     pub(crate) tv: IpAddr,
@@ -34,8 +38,6 @@ pub(crate) struct Launch {
     pub(crate) audio_ping: [u8; 16],
     /// What the TV connects to the control port with.
     pub(crate) connect: u32,
-    /// What the TV announced, once it has.
-    pub(crate) format: Option<Format>,
 }
 
 /// The form in which the TV wants the streams.
@@ -48,51 +50,51 @@ pub(crate) struct Format {
     pub(crate) sound_ms: u32,
 }
 
-/// A stream a TV plays.
-#[derive(Debug)]
-pub(crate) struct Stream {
+/// A launch whose stream the TV still sets up.
+pub(crate) struct Pending {
     pub(crate) launch: Launch,
-    pub(crate) format: Format,
+    /// What the TV announced, once it has.
+    pub(crate) format: Option<Format>,
+    since: Instant,
 }
 
-impl Stream {
-    /// Opens one of the stream's ports, or returns `None` when another program has it.
-    pub(crate) async fn bind(&self, port: u16) -> Option<UdpSocket> {
-        UdpSocket::bind((self.launch.local, port))
-            .await
-            .inspect_err(|err| tracing::warn!(%err, port, "a port for the TV is not available"))
-            .ok()
+impl Pending {
+    /// Whether the TV at `tv` launched it, and not too long ago.
+    fn is_of(&self, tv: IpAddr) -> bool {
+        self.launch.tv == tv && self.since.elapsed() < SETUP
     }
 }
 
-/// The state the servers and streams share.
+/// The state the servers and the stream share.
 pub(crate) struct Host {
     pub(crate) name: String,
     identity: Mutex<Identity>,
     underway: Mutex<Option<Underway>>,
-    launch: Mutex<Option<Launch>>,
-    stream: watch::Sender<Option<Arc<Stream>>>,
+    pending: Mutex<Option<Pending>>,
+    /// The address of the TV that plays.
+    playing: Mutex<Option<IpAddr>>,
     /// The codec of the newest picture.
     codec: Mutex<Option<Codec>>,
-    /// Tells the video that the TV needs a picture it can start at.
-    pub(crate) refresh: Notify,
-    events: Box<dyn Fn(Event) + Send + Sync>,
+    /// What the task that plays the streams is told.
+    orders: mpsc::UnboundedSender<Order>,
+    events: Arc<dyn Fn(Event) + Send + Sync>,
 }
 
 impl Host {
     pub(crate) fn new(
         name: String,
         identity: Identity,
-        events: Box<dyn Fn(Event) + Send + Sync>,
+        orders: mpsc::UnboundedSender<Order>,
+        events: Arc<dyn Fn(Event) + Send + Sync>,
     ) -> Self {
         Self {
             name,
             identity: Mutex::new(identity),
             underway: Mutex::new(None),
-            launch: Mutex::new(None),
-            stream: watch::channel(None).0,
+            pending: Mutex::new(None),
+            playing: Mutex::new(None),
             codec: Mutex::new(None),
-            refresh: Notify::new(),
+            orders,
             events,
         }
     }
@@ -126,7 +128,7 @@ impl Host {
                 .filter(|underway| underway.entered.is_some())
                 .map(|underway| underway.tv),
             paired: self.identity.lock().paired().len(),
-            streaming: self.stream.borrow().as_ref().map(|stream| stream.launch.tv),
+            streaming: *self.playing.lock(),
         };
         (self.events)(Event::Status(status));
     }
@@ -134,6 +136,9 @@ impl Host {
     /// Starts pairing a TV, and waits until the user has entered the PIN it shows; returns
     /// whether they did, and `false` at once while another pairing waits.
     pub(crate) async fn wait_for_pin(&self, tv: IpAddr, pairing: Pairing) -> bool {
+        // A TV that gives up closes its connection, which drops this future and with it the
+        // receiver, declared last, and then the guard that cleans up.
+        let _waiting = PinWait(self);
         let (entered, pin) = oneshot::channel();
         {
             let mut underway = self.underway.lock();
@@ -147,15 +152,14 @@ impl Host {
                 entered: Some(entered),
             });
         }
-        // A TV that gives up closes its connection, which drops this future.
-        let _waiting = PinWait(self);
         self.report_status();
         pin.await.is_ok()
     }
 
-    /// Takes the PIN the user entered for the TV that waits for it.
-    pub(crate) fn enter_pin(&self, pin: &str) {
+    /// Takes the PIN the user entered for the TV at `tv`, if that still waits for it.
+    pub(crate) fn enter_pin(&self, tv: IpAddr, pin: &str) {
         if let Some(underway) = self.underway.lock().as_mut()
+            && underway.tv == tv
             && let Some(entered) = underway.entered.take()
         {
             underway.pairing.enter_pin(pin);
@@ -193,29 +197,35 @@ impl Host {
         Ok(())
     }
 
-    /// Forgets every paired TV, and ends the stream one may be playing.
+    /// Forgets every paired TV, and ends what one may be pairing, launching or playing.
+    ///
+    /// When that cannot be saved, the TVs would be back the next time.
     pub(crate) fn forget_tvs(&self) -> Result<(), IdentityError> {
+        *self.underway.lock() = None;
+        self.stop(None);
         let forgotten = self.identity.lock().forget_all();
-        *self.launch.lock() = None;
-        self.end_stream();
         self.report_status();
         forgotten
     }
 
     pub(crate) fn launch(&self, launch: Launch) {
-        *self.launch.lock() = Some(launch);
+        *self.pending.lock() = Some(Pending {
+            launch,
+            format: None,
+            since: Instant::now(),
+        });
     }
 
-    /// Runs `with` on the launch of the TV at `tv`.
-    pub(crate) fn with_launch<R>(
+    /// Runs `with` on the launch the TV at `tv` still sets up.
+    pub(crate) fn with_pending<R>(
         &self,
         tv: IpAddr,
-        with: impl FnOnce(&mut Launch) -> R,
+        with: impl FnOnce(&mut Pending) -> R,
     ) -> Option<R> {
-        self.launch
+        self.pending
             .lock()
             .as_mut()
-            .filter(|launch| launch.tv == tv)
+            .filter(|pending| pending.is_of(tv))
             .map(with)
     }
 
@@ -228,37 +238,42 @@ impl Host {
         self.codec.lock().replace(codec) != Some(codec)
     }
 
-    /// Starts the stream the TV at `tv` launched, in place of any other; returns whether the
-    /// TV had launched and announced one.
-    pub(crate) fn start_stream(&self, tv: IpAddr) -> bool {
-        let launch = self.launch.lock().take_if(|launch| launch.tv == tv);
-        let Some(launch) = launch else {
+    /// Plays the stream the TV at `tv` launched and set up, in place of any other; returns
+    /// whether there is one and it is there for the TV.
+    pub(crate) async fn play(&self, tv: IpAddr) -> bool {
+        // Taken, as its key is good for one stream.
+        let pending = self.pending.lock().take_if(|pending| pending.is_of(tv));
+        let Some(Pending {
+            launch,
+            format: Some(format),
+            ..
+        }) = pending
+        else {
             return false;
         };
-        let Some(format) = launch.format else {
-            return false;
-        };
-        tracing::info!(%tv, ?format, "a TV plays the stream");
-        self.stream
-            .send_replace(Some(Arc::new(Stream { launch, format })));
-        self.report_status();
-        true
+        let (playing, played) = oneshot::channel();
+        let stream = Stream { launch, format };
+        self.order(Order::Play(Box::new(stream), playing));
+        played.await.is_ok()
     }
 
-    /// Ends the stream, and returns whether there was one.
-    pub(crate) fn end_stream(&self) -> bool {
-        let ended = self
-            .stream
-            .send_if_modified(|stream| stream.take().is_some());
-        if ended {
-            tracing::info!("the TV's stream ended");
-            self.report_status();
+    /// Ends what the TV at `tv`, or any, launched or plays.
+    pub(crate) fn stop(&self, tv: Option<IpAddr>) {
+        self.pending
+            .lock()
+            .take_if(|pending| tv.is_none_or(|tv| pending.launch.tv == tv));
+        self.order(Order::Stop(tv));
+    }
+
+    pub(crate) fn order(&self, order: Order) {
+        if self.orders.send(order).is_err() {
+            tracing::error!("the task that plays the streams is gone");
         }
-        ended
     }
 
-    pub(crate) fn stream(&self) -> watch::Receiver<Option<Arc<Stream>>> {
-        self.stream.subscribe()
+    pub(crate) fn report_playing(&self, tv: Option<IpAddr>) {
+        *self.playing.lock() = tv;
+        self.report_status();
     }
 }
 
@@ -267,11 +282,60 @@ struct PinWait<'a>(&'a Host);
 
 impl Drop for PinWait<'_> {
     fn drop(&mut self) {
-        // Without a PIN the pairing cannot go on.
-        self.0
-            .underway
-            .lock()
-            .take_if(|underway| underway.entered.is_some());
+        // Without a PIN the pairing cannot go on; another TV's wait is none of its business.
+        self.0.underway.lock().take_if(|underway| {
+            let entered = underway.entered.as_ref();
+            entered.is_some_and(oneshot::Sender::is_closed)
+        });
         self.0.report_status();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+    use std::future::Future as _;
+    use std::task::{Context, Waker};
+
+    /// The wait of a TV that is done, or gave up, never ends the next TV's, and a PIN goes only
+    /// to the TV the user saw it for.
+    #[test]
+    fn a_pin_belongs_to_one_tv() -> googletest::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let identity = Identity::open(&directory.path().join("computer.pem"))?;
+        let certificate = identity.certificate().clone();
+        let (orders, _received) = mpsc::unbounded_channel();
+        let host = Host::new("JetKVM".into(), identity, orders, Arc::new(drop));
+        let pairing = || Pairing::new(certificate.clone(), [7; 16]);
+        let (first, second) = ([192, 168, 1, 20].into(), [192, 168, 1, 21].into());
+        let waiting = |host: &Host| {
+            let underway = host.underway.lock();
+            let underway = underway.as_ref().filter(|tv| tv.entered.is_some());
+            underway.map(|underway| underway.tv)
+        };
+        let mut context = Context::from_waker(Waker::noop());
+
+        let mut one = Box::pin(host.wait_for_pin(first, pairing()));
+        assert_that!(one.as_mut().poll(&mut context).is_pending(), eq(true));
+        assert_that!(waiting(&host), some(eq(first)));
+        // Only one TV can ask at a time.
+        let mut two = Box::pin(host.wait_for_pin(second, pairing()));
+        let refused = two.as_mut().poll(&mut context);
+        assert_that!(refused.map(|entered| !entered).is_ready(), eq(true));
+        assert_that!(waiting(&host), some(eq(first)));
+
+        host.enter_pin(second, "1234");
+        assert_that!(waiting(&host), some(eq(first)));
+        host.enter_pin(first, "1234");
+        // The next one asks before the first one's connection goes on.
+        let mut two = Box::pin(host.wait_for_pin(second, pairing()));
+        assert_that!(two.as_mut().poll(&mut context).is_pending(), eq(true));
+        assert_that!(one.as_mut().poll(&mut context).is_ready(), eq(true));
+        assert_that!(waiting(&host), some(eq(second)));
+        // It gives up.
+        std::mem::drop(two);
+        assert_that!(waiting(&host), none());
+        Ok(())
     }
 }

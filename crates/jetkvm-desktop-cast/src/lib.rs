@@ -20,6 +20,7 @@ mod packets;
 mod pairing;
 mod port;
 mod rtsp;
+mod stream;
 mod video;
 mod web;
 
@@ -30,12 +31,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use mdns_sd::{ServiceDaemon, ServiceInfo};
+use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
+use crate::audio::Sounds;
 use crate::host::Host;
 use crate::identity::Identity;
+use crate::stream::Order;
+use crate::video::Pictures;
 
 pub use identity::IdentityError;
 
@@ -108,7 +113,7 @@ pub enum Event {
     Status(Status),
     /// A TV needs a keyframe to start or go on.
     KeyframeWanted,
-    /// It ended, as it could not go on.
+    /// It switched itself off, as it could not go on.
     Failed(CastError),
 }
 
@@ -142,14 +147,17 @@ pub struct Options {
 }
 
 enum Command {
-    EnterPin(String),
+    Switch(bool),
+    EnterPin { tv: IpAddr, pin: String },
     ForgetTvs,
 }
 
-/// A computer the TVs on the network can play the stream of, until it is dropped.
+/// Turns a packet of sound into samples.
+type Decode = Box<dyn FnOnce() -> Sound + Send>;
+
+/// A computer the TVs on the network can play the stream of, while it is switched on.
 ///
-/// Dropping it waits until the ports are free again, and the TV that plays the stream has heard
-/// that it ended.
+/// Dropping it waits a moment for the TV that plays the stream to hear that it ended.
 #[derive(Debug)]
 pub struct Cast {
     /// Only gone once it is being dropped, which ends the thread.
@@ -173,7 +181,7 @@ impl Drop for Cast {
 #[derive(Debug, Clone)]
 pub struct Feed {
     pictures: mpsc::Sender<Next>,
-    sounds: mpsc::Sender<Sound>,
+    sounds: mpsc::Sender<Decode>,
     /// Whether a picture was dropped since the last one that went in.
     dropped: Arc<AtomicBool>,
 }
@@ -191,15 +199,17 @@ impl Feed {
     }
 
     /// Hands over the next piece of sound, or drops it when the TV is behind; never waits.
-    pub fn sound(&self, sound: Sound) {
-        if self.sounds.try_send(sound).is_err() {
+    ///
+    /// `decode` turns it into samples, on the thread of the [`Cast`] and only while a TV plays.
+    pub fn sound(&self, decode: impl FnOnce() -> Sound + Send + 'static) {
+        if self.sounds.try_send(Box::new(decode)).is_err() {
             tracing::trace!("dropped sound for the TV");
         }
     }
 }
 
 impl Cast {
-    /// Starts to be there for the TVs, on a thread of its own, which reports to `events`.
+    /// Starts the thread, still switched off, which reports to `events`.
     ///
     /// # Errors
     ///
@@ -216,19 +226,12 @@ impl Cast {
         let (commands, received) = mpsc::unbounded_channel();
         let (pictures, fed_pictures) = mpsc::channel(PICTURES);
         let (sounds, fed_sounds) = mpsc::channel(SOUNDS);
-        let fed = Fed {
-            pictures: fed_pictures,
-            sounds: fed_sounds,
-        };
         let thread = std::thread::Builder::new()
             .name("cast".into())
             .spawn(move || {
-                let events = Arc::new(events);
-                let on_event = Arc::clone(&events);
-                let on_event = Box::new(move |event| on_event(event));
-                if let Err(err) = runtime.block_on(run(options, on_event, received, fed)) {
-                    events(Event::Failed(err));
-                }
+                let pictures = Pictures::new(fed_pictures);
+                let sounds = Sounds(fed_sounds);
+                runtime.block_on(run(options, Arc::new(events), received, pictures, sounds));
             })
             .map_err(CastError::Thread)?;
         Ok(Self {
@@ -242,15 +245,20 @@ impl Cast {
         })
     }
 
+    /// Lets the TVs on the network play the stream, or ends that; never waits.
+    pub fn switch(&self, on: bool) {
+        self.send(Command::Switch(on));
+    }
+
     /// Returns where the pictures and the sound go.
     #[must_use]
     pub fn feed(&self) -> Feed {
         self.feed.clone()
     }
 
-    /// Enters the PIN that the TV of [`Status::pairing`] shows.
-    pub fn enter_pin(&self, pin: String) {
-        self.send(Command::EnterPin(pin));
+    /// Enters the PIN that the TV at `tv` shows, the one of [`Status::pairing`].
+    pub fn enter_pin(&self, tv: IpAddr, pin: String) {
+        self.send(Command::EnterPin { tv, pin });
     }
 
     /// Forgets every paired TV, and ends the stream.
@@ -273,55 +281,80 @@ struct Next {
     after_drop: bool,
 }
 
-/// What the [`Feed`] hands over.
-struct Fed {
-    pictures: mpsc::Receiver<Next>,
-    sounds: mpsc::Receiver<Sound>,
-}
-
+/// Follows the commands until nobody can give any more.
 async fn run(
     options: Options,
-    events: Box<dyn Fn(Event) + Send + Sync>,
+    events: Arc<dyn Fn(Event) + Send + Sync>,
     mut commands: mpsc::UnboundedReceiver<Command>,
-    fed: Fed,
+    mut pictures: Pictures,
+    mut sounds: Sounds,
+) {
+    while let Some(command) = commands.recv().await {
+        if let Command::Switch(true) = command
+            && let Err(err) =
+                serve_tvs(&options, &events, &mut commands, &mut pictures, &mut sounds).await
+        {
+            events(Event::Failed(err));
+        }
+    }
+}
+
+/// Is there for the TVs until it is switched off.
+async fn serve_tvs(
+    options: &Options,
+    events: &Arc<dyn Fn(Event) + Send + Sync>,
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+    pictures: &mut Pictures,
+    sounds: &mut Sounds,
 ) -> Result<(), CastError> {
+    // The ports first: whoever has them is the one to create the identity.
+    let http = listen(HTTP_PORT).await?;
+    let https = listen(HTTPS_PORT).await?;
+    let rtsp = listen(RTSP_PORT).await?;
+    let (orders, received_orders) = mpsc::unbounded_channel();
     let host = Arc::new(Host::new(
-        options.name,
+        options.name.clone(),
         Identity::open(&options.identity)?,
-        events,
+        orders,
+        Arc::clone(events),
     ));
-    let (http, https, rtsp) = (
-        listen(HTTP_PORT).await?,
-        listen(HTTPS_PORT).await?,
-        listen(RTSP_PORT).await?,
-    );
     let advertised = advertise(&host)
         .inspect_err(|err| tracing::warn!(%err, "TVs do not find this computer by themselves"))
         .ok();
     host.report_status();
 
-    tokio::spawn(web::serve(Arc::clone(&host), http, https));
-    tokio::spawn(rtsp::serve(Arc::clone(&host), rtsp));
-    tokio::spawn(video::serve(Arc::clone(&host), fed.pictures));
-    tokio::spawn(audio::serve(Arc::clone(&host), fed.sounds));
-    tokio::spawn(control::serve(Arc::clone(&host)));
-    while let Some(command) = commands.recv().await {
-        match command {
-            Command::EnterPin(pin) => host.enter_pin(&pin),
-            Command::ForgetTvs => {
-                if let Err(err) = host.forget_tvs() {
-                    tracing::warn!(%err, "the TVs are back when the app starts again");
-                }
-            }
-        }
-    }
-    if host.end_stream() {
-        tokio::time::sleep(FAREWELL).await;
-    }
+    let mut servers = JoinSet::new();
+    servers.spawn(web::serve(Arc::clone(&host), http, https));
+    servers.spawn(rtsp::serve(Arc::clone(&host), rtsp));
+    let follow = async {
+        let ended = follow(&host, commands).await;
+        // No TV can launch anything any more, and the one that plays hears of the end.
+        servers.shutdown().await;
+        host.order(Order::Quit);
+        ended
+    };
+    let streams = stream::serve(Arc::clone(&host), received_orders, pictures, sounds);
+    let (ended, ()) = tokio::join!(follow, streams);
     if let Some(daemon) = advertised
         && let Err(err) = daemon.shutdown()
     {
         tracing::debug!(%err, "ending the announcement to the TVs failed");
+    }
+    ended
+}
+
+/// Follows the commands for the TVs until they are to be switched off.
+async fn follow(
+    host: &Host,
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+) -> Result<(), CastError> {
+    while let Some(command) = commands.recv().await {
+        match command {
+            Command::Switch(true) => {}
+            Command::Switch(false) => break,
+            Command::EnterPin { tv, pin } => host.enter_pin(tv, &pin),
+            Command::ForgetTvs => host.forget_tvs()?,
+        }
     }
     Ok(())
 }
@@ -335,6 +368,8 @@ async fn listen(port: u16) -> Result<TcpListener, CastError> {
 /// Tells the network that TVs can find this computer here.
 fn advertise(host: &Host) -> Result<ServiceDaemon, mdns_sd::Error> {
     let daemon = ServiceDaemon::new()?;
+    // The ports are open for IPv4 alone.
+    daemon.disable_interface(IfKind::IPv6)?;
     let name = format!("jetkvm-{}.local.", host.id());
     let service = ServiceInfo::new(
         "_nvstream._tcp.local.",

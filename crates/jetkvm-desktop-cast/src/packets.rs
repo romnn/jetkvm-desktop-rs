@@ -94,8 +94,9 @@ impl Packetizer {
         let length = PICTURE_HEADER + payload.data.len();
         let data_shards = length.div_ceil(self.shard_payload);
         let per_block = BLOCK_SHARDS * 100 / (100 + PARITY_PERCENT);
-        let blocks = data_shards.div_ceil(per_block);
-        if blocks > BLOCKS {
+        // The largest pictures give up parity for data.
+        let blocks = data_shards.div_ceil(per_block).min(BLOCKS);
+        if data_shards > BLOCKS * BLOCK_SHARDS {
             return Err(PacketError::TooLarge);
         }
         self.picture = self.picture.wrapping_add(1);
@@ -371,7 +372,7 @@ mod tests {
     #[test]
     fn a_picture_survives_lost_datagrams() -> googletest::Result<()> {
         let mut packetizer = Packetizer::new(&KEY, PACKET, 2).or_fail()?;
-        for length in [1, 1000, 1001, 50_000, 400_000] {
+        for length in [1, 1000, 1001, 50_000, 400_000, 950_000] {
             let data = picture(length);
             let payload = Payload {
                 data: &data,
@@ -381,11 +382,11 @@ mod tests {
             let datagrams = packetizer.picture(payload).or_fail()?;
             assert_that!(receive(&datagrams)?, eq(&data));
 
-            // The first shard of every block carries the most, and is lost twice over.
+            // Two of every hundred are lost, the first of all among them.
             let arrived: Vec<_> = datagrams
                 .iter()
                 .enumerate()
-                .filter(|(index, _)| index % 200 > 1 || datagrams.len() < 3)
+                .filter(|(index, _)| index % 100 > 1 || datagrams.len() < 3)
                 .map(|(_, datagram)| datagram.clone())
                 .collect();
             assert_that!(receive(&arrived)?, eq(&data), "{length} bytes");
@@ -419,7 +420,7 @@ mod tests {
     /// every size of block, and never exceed what a block holds.
     #[test]
     fn the_percentage_gives_the_parity_shards() {
-        for data in 1..BLOCK_SHARDS {
+        for data in 1..=BLOCK_SHARDS {
             for minimum in [0, 1, 2, 20] {
                 let (parity, percent) = parity_shards(data, minimum);
                 assert_that!((data * percent).div_ceil(100), eq(parity));

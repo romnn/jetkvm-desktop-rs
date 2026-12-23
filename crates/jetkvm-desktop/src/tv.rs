@@ -1,8 +1,9 @@
 //! Shows the stream on a TV: hands the media of each session to a [`Cast`], while the user
 //! wants one.
 
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use color_eyre::eyre;
 use etcetera::BaseStrategy as _;
@@ -36,7 +37,7 @@ pub enum State {
 /// Streaming to TVs, on or off.
 pub struct Tv {
     outlet: Arc<Outlet>,
-    /// Dropping it ends the stream.
+    /// Started the first time it is switched on.
     cast: Option<Cast>,
     state: State,
     proxy: EventLoopProxy<UserEvent>,
@@ -62,60 +63,62 @@ impl Tv {
     }
 
     pub fn switch(&mut self, on: bool) {
-        *self.outlet.feed.lock() = None;
-        self.cast = None;
-        self.state = State::Off;
-        if !on {
-            return;
-        }
-        match self.start() {
-            Ok(cast) => {
-                *self.outlet.feed.lock() = Some(cast.feed());
-                self.cast = Some(cast);
-                self.state = State::On(Status::default());
+        if on && self.cast.is_none() {
+            match self.start() {
+                Ok(cast) => self.cast = Some(cast),
+                Err(err) => return self.fail(&err),
             }
-            Err(err) => self.fail(&err),
+        }
+        self.state = if on {
+            State::On(Status::default())
+        } else {
+            State::Off
+        };
+        self.outlet.on.store(on, Ordering::Relaxed);
+        if let Some(cast) = &self.cast {
+            cast.switch(on);
         }
     }
 
     fn start(&self) -> eyre::Result<Cast> {
-        let identity: PathBuf = etcetera::choose_base_strategy()?.data_dir().join(IDENTITY);
         let proxy = self.proxy.clone();
         let options = Options {
             name: NAME.into(),
-            identity,
+            identity: etcetera::choose_base_strategy()?.data_dir().join(IDENTITY),
         };
         let cast = Cast::start(options, move |event| {
             if proxy.send_event(UserEvent::Tv(event)).is_err() {
                 tracing::debug!("the window closed before the TV's stream");
             }
         })?;
+        self.outlet.feed.get_or_init(|| cast.feed());
         Ok(cast)
     }
 
     /// Takes in what the stream reports; returns whether the TV needs a keyframe.
     pub fn on_event(&mut self, event: Event) -> bool {
         match event {
-            Event::KeyframeWanted => return self.cast.is_some(),
-            // A stream that was switched off may still report.
-            Event::Status(status) if self.cast.is_some() => self.state = State::On(status),
-            Event::Status(_) => {}
-            Event::Failed(err) => {
-                self.switch(false);
-                self.fail(&err.into());
+            Event::KeyframeWanted => return matches!(self.state, State::On(_)),
+            Event::Status(status) => {
+                // One that was just switched off may still report.
+                if let State::On(shown) = &mut self.state {
+                    *shown = status;
+                }
             }
+            Event::Failed(err) => self.fail(&err.into()),
         }
         false
     }
 
     fn fail(&mut self, err: &eyre::Report) {
         tracing::warn!("streaming to TVs failed: {err:#}");
+        self.outlet.on.store(false, Ordering::Relaxed);
         self.state = State::Failed(format!("{err:#}"));
     }
 
-    pub fn enter_pin(&self, pin: String) {
+    pub fn enter_pin(&self, tv: IpAddr, pin: String) {
         if let Some(cast) = &self.cast {
-            cast.enter_pin(pin);
+            cast.enter_pin(tv, pin);
         }
     }
 
@@ -124,18 +127,34 @@ impl Tv {
             cast.forget_tvs();
         }
     }
+
+    /// Ends the stream for good, and waits a moment for the TV to hear that.
+    pub fn end(&mut self) {
+        self.cast = None;
+    }
 }
 
 /// Where the sessions' media goes on its way to the TVs, whether or not there is a stream.
+///
+/// The sessions call it on the task that reads the network, so it has no lock another thread
+/// could hold.
 #[derive(Debug, Default)]
 pub struct Outlet {
-    feed: Mutex<Option<Feed>>,
-    sound: Mutex<Option<Decoder>>,
+    on: AtomicBool,
+    feed: OnceLock<Feed>,
+    /// Used by the thread of the [`Cast`] alone.
+    sound: Arc<Mutex<Option<Decoder>>>,
+}
+
+impl Outlet {
+    fn feed(&self) -> Option<&Feed> {
+        self.feed.get().filter(|_| self.on.load(Ordering::Relaxed))
+    }
 }
 
 impl Tap for Outlet {
     fn video(&self, unit: &EncodedFrame, contiguous: bool) {
-        if let Some(feed) = &*self.feed.lock() {
+        if let Some(feed) = self.feed() {
             feed.picture(Picture {
                 codec: match unit.codec {
                     VideoCodec::H264 => Codec::H264,
@@ -150,21 +169,24 @@ impl Tap for Outlet {
     }
 
     fn audio(&self, packet: &EncodedAudio) {
-        let feed = self.feed.lock();
-        let Some(feed) = &*feed else {
-            return;
-        };
-        let mut decoder = self.sound.lock();
-        decoder.take_if(|decoder| decoder.codec() != packet.codec);
-        let decoder = decoder.get_or_insert_with(|| Decoder::new(packet.codec));
-        let mut samples = Vec::new();
-        decoder.decode(&packet.data, &mut samples);
-        feed.sound(Sound {
-            samples,
-            rate: match packet.codec {
-                AudioCodec::G722 => 16_000,
-                AudioCodec::Pcmu => 8_000,
-            },
-        });
+        if let Some(feed) = self.feed() {
+            let (packet, decoder) = (packet.clone(), Arc::clone(&self.sound));
+            feed.sound(move || decode(&packet, &mut decoder.lock()));
+        }
+    }
+}
+
+/// Decodes `packet` with the `decoder` of the one before.
+fn decode(packet: &EncodedAudio, decoder: &mut Option<Decoder>) -> Sound {
+    decoder.take_if(|decoder| decoder.codec() != packet.codec || !packet.contiguous);
+    let decoder = decoder.get_or_insert_with(|| Decoder::new(packet.codec));
+    let mut samples = Vec::new();
+    decoder.decode(&packet.data, &mut samples);
+    Sound {
+        samples,
+        rate: match packet.codec {
+            AudioCodec::G722 => 16_000,
+            AudioCodec::Pcmu => 8_000,
+        },
     }
 }

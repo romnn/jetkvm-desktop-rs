@@ -254,9 +254,10 @@ Android.
 4. The first time, the TV shows a PIN: enter it in the settings.
 
 - **Keep the app open**, as the picture passes through it; the viewer can be minimized.
-- **The TV gets the picture as the JetKVM sends it**, so choose its size and frame rate in Moonlight's
-  settings, and H.265 (HEVC) for 4K.
-- **Only TVs you paired** can play it, and everything they get is encrypted.
+- **The TV gets the picture as the JetKVM sends it.**
+  Choose that size and frame rate in Moonlight's settings, or larger ones, H.265 (HEVC) for 4K, and
+  stereo sound: an Android TV may refuse a picture larger than what is set there.
+- **Only TVs you paired** can play it, and the picture and the sound are encrypted.
   **Forget** in the settings unpairs them all.
 - **If the TV does not find it**, a firewall may be in the way: it needs the TCP ports 47984, 47989 and
   48010, and the UDP ports 5353 and 47998 to 48000.

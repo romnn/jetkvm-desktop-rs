@@ -4,7 +4,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use tokio::net::UdpSocket;
 
-use crate::host::Stream;
+use crate::stream::Stream;
 
 /// A port of a stream, which sends to where the TV pinged it from last.
 pub(crate) struct Port {
@@ -27,21 +27,18 @@ impl Port {
         })
     }
 
-    /// Waits for the next ping of the TV, or forever without a port.
-    pub(crate) async fn pinged(port: Option<&mut Self>) {
-        let Some(port) = port else {
-            return std::future::pending().await;
-        };
+    /// Waits for the next ping of the TV.
+    pub(crate) async fn pinged(&mut self) {
         let mut packet = [0; 64];
         loop {
             // An error is that of an earlier packet, such as to a TV that is gone.
-            if let Ok((length, from)) = port.socket.recv_from(&mut packet).await
-                && from.ip() == port.tv
+            if let Ok((length, from)) = self.socket.recv_from(&mut packet).await
+                && from.ip() == self.tv
                 && packet
                     .get(..length)
-                    .is_some_and(|packet| packet.starts_with(&port.ping))
+                    .is_some_and(|packet| packet.starts_with(&self.ping))
             {
-                port.address = Some(from);
+                self.address = Some(from);
                 return;
             }
         }

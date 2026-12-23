@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre::{self, OptionExt as _};
-use jetkvm_desktop_cast::{Cast, Codec, Event, Options, Picture, Sound};
+use jetkvm_desktop_cast::{Cast, Codec, Event, Options, Picture, Sound, Status};
 
 /// The start code and header of an access unit delimiter in each codec.
 const H264_DELIMITER: &[u8] = &[0, 0, 0, 1, 9];
@@ -72,6 +72,7 @@ fn main() -> eyre::Result<()> {
             }
         }
     })?;
+    cast.switch(true);
     let feed = cast.feed();
     let mut next = Instant::now();
     let mut tone = (0..RATE)
@@ -82,10 +83,16 @@ fn main() -> eyre::Result<()> {
         for (index, data) in pictures.iter().enumerate() {
             for event in received.try_iter() {
                 println!("{event:?}");
-                if let (Event::Status(status), Some(pin)) = (event, &pin)
-                    && status.pairing.is_some()
-                {
-                    cast.enter_pin(pin.clone());
+                match event {
+                    Event::Status(Status {
+                        pairing: Some(tv), ..
+                    }) => {
+                        if let Some(pin) = &pin {
+                            cast.enter_pin(tv, pin.clone());
+                        }
+                    }
+                    Event::Failed(err) => return Err(err.into()),
+                    _ => {}
                 }
             }
             feed.picture(Picture {
@@ -95,8 +102,9 @@ fn main() -> eyre::Result<()> {
                 contiguous: true,
                 received: Instant::now(),
             });
-            feed.sound(Sound {
-                samples: tone.by_ref().take(SAMPLES).collect(),
+            let samples = tone.by_ref().take(SAMPLES).collect();
+            feed.sound(|| Sound {
+                samples,
                 rate: RATE.into(),
             });
             next += FRAME;

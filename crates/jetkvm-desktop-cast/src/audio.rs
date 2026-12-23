@@ -3,16 +3,14 @@
 //! The parity packets of the protocol are left out: a lost packet costs a few milliseconds of
 //! sound, which Opus conceals.
 
-use std::sync::Arc;
-
 use aws_lc_rs::cipher::{AES_128, EncryptionContext, PaddedBlockEncryptingKey, UnboundCipherKey};
 use aws_lc_rs::iv::FixedLength;
 use opus_rs::{Application, OpusEncoder};
 use tokio::sync::mpsc;
 
-use crate::host::{Host, Stream};
 use crate::port::Port;
-use crate::{AUDIO_PORT, Sound};
+use crate::stream::Stream;
+use crate::{Decode, Sound};
 
 /// Plenty for speech, and nothing beside the video.
 const BITS_PER_SECOND: i32 = 64_000;
@@ -20,140 +18,171 @@ const BITS_PER_SECOND: i32 = 64_000;
 const PACKET: usize = 1275;
 const RTP_OPUS: u8 = 97;
 
-/// The sound of a stream.
-struct Active {
-    stream: Arc<Stream>,
-    port: Port,
-    key: PaddedBlockEncryptingKey,
-    /// The encoder, for the rate of the newest sound.
-    encoder: Option<(u32, OpusEncoder)>,
-    /// Samples too few for a packet yet.
-    waiting: Vec<f32>,
-    sequence: u16,
+/// The sound from the feed.
+pub(crate) struct Sounds(pub(crate) mpsc::Receiver<Decode>);
+
+impl Sounds {
+    async fn next(&mut self) -> Decode {
+        match self.0.recv().await {
+            Some(sound) => sound,
+            // Whoever feeds it is gone, and the thread about to end.
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Leaves out the next piece of sound, as no TV plays.
+    pub(crate) async fn skip(&mut self) {
+        drop(self.next().await);
+    }
 }
 
-impl Active {
-    async fn new(stream: Arc<Stream>) -> Option<Self> {
+/// Encodes the sound at one rate.
+struct Encoder {
+    rate: u32,
+    opus: OpusEncoder,
+    /// The samples of the next packet, and how many it takes.
+    samples: Vec<f32>,
+    packet_samples: usize,
+}
+
+impl Encoder {
+    fn new(rate: u32, packet_ms: u32) -> Option<Self> {
+        let hertz = i32::try_from(rate).ok()?;
+        let mut opus = OpusEncoder::new(hertz, 1, Application::RestrictedLowDelay)
+            .inspect_err(|err| tracing::warn!(%err, rate, "the sound does not reach the TV"))
+            .ok()?;
+        opus.bitrate_bps = BITS_PER_SECOND;
+        // Moonlight takes four packets for a block, and drops one whose packets differ in size.
+        opus.use_cbr = true;
+        Some(Self {
+            rate,
+            opus,
+            samples: Vec::new(),
+            packet_samples: usize::try_from(rate * packet_ms / 1000).ok()?,
+        })
+    }
+
+    /// Adds a sample, and returns the packet it completes.
+    fn add(&mut self, sample: f32) -> Option<Vec<u8>> {
+        self.samples.push(sample);
+        if self.samples.len() < self.packet_samples {
+            return None;
+        }
+        let mut packet = vec![0; PACKET];
+        let encoded = self
+            .opus
+            .encode(&self.samples, self.packet_samples, &mut packet);
+        self.samples.clear();
+        packet.truncate(
+            encoded
+                .inspect_err(|err| tracing::debug!(%err, "encoding the sound failed"))
+                .ok()?,
+        );
+        Some(packet)
+    }
+}
+
+/// Encrypts and numbers the packets of a stream.
+struct Sealer {
+    key: PaddedBlockEncryptingKey,
+    key_id: u32,
+    packet_ms: u32,
+    sequence: u16,
+    /// Counts milliseconds.
+    timestamp: u32,
+}
+
+impl Sealer {
+    fn new(stream: &Stream) -> Option<Self> {
         let key = UnboundCipherKey::new(&AES_128, &stream.launch.key)
             .and_then(PaddedBlockEncryptingKey::cbc_pkcs7)
             .ok()?;
         Some(Self {
-            port: Port::open(&stream, AUDIO_PORT, stream.launch.audio_ping).await?,
-            stream,
             key,
-            encoder: None,
-            waiting: Vec::new(),
+            key_id: stream.launch.key_id,
+            packet_ms: stream.format.sound_ms,
             sequence: 0,
+            timestamp: 0,
         })
     }
 
-    /// Takes more sound, and returns the packets it completes.
-    fn encode(&mut self, sound: &Sound) -> Vec<Vec<u8>> {
-        let Self {
-            stream,
-            key,
-            encoder,
-            waiting,
-            sequence,
-            ..
-        } = self;
-        if encoder.as_ref().is_none_or(|(rate, _)| *rate != sound.rate) {
-            waiting.clear();
-            *encoder = new_encoder(sound.rate).map(|encoder| (sound.rate, encoder));
+    fn seal(&mut self, mut packet: Vec<u8>) -> Option<Vec<u8>> {
+        // The TV computes the vector the same way, so it repeats when the sequence does.
+        let mut iv = [0; 16];
+        if let Some(counter) = iv.first_chunk_mut() {
+            *counter = self.key_id.wrapping_add(self.sequence.into()).to_be_bytes();
         }
-        let Some((_, encoder)) = encoder else {
-            return Vec::new();
-        };
-        waiting.extend(&sound.samples);
-        let duration = stream.format.sound_ms;
-        let samples = (sound.rate * duration / 1000) as usize;
-        let whole = waiting.len() - waiting.len() % samples.max(1);
-        waiting
-            .drain(..whole)
-            .collect::<Vec<_>>()
-            .chunks_exact(samples)
-            .filter_map(|frame| {
-                let mut packet = vec![0; PACKET];
-                let length = encoder
-                    .encode(frame, samples, &mut packet)
-                    .inspect_err(|err| tracing::debug!(%err, "encoding the sound failed"))
-                    .ok()?;
-                packet.truncate(length);
-                let number = *sequence;
-                *sequence = number.wrapping_add(1);
-                seal(key, stream.launch.key_id, number, duration, packet)
-            })
-            .collect()
-    }
-}
-
-fn new_encoder(rate: u32) -> Option<OpusEncoder> {
-    let rate = i32::try_from(rate).ok()?;
-    let mut encoder = OpusEncoder::new(rate, 1, Application::RestrictedLowDelay)
-        .inspect_err(|err| tracing::warn!(%err, "the sound does not reach the TV"))
-        .ok()?;
-    encoder.bitrate_bps = BITS_PER_SECOND;
-    Some(encoder)
-}
-
-/// Encrypts a packet and puts its header in front.
-fn seal(
-    key: &PaddedBlockEncryptingKey,
-    key_id: u32,
-    sequence: u16,
-    duration: u32,
-    mut packet: Vec<u8>,
-) -> Option<Vec<u8>> {
-    let mut iv = [0; 16];
-    if let Some(counter) = iv.first_chunk_mut() {
-        *counter = key_id.wrapping_add(sequence.into()).to_be_bytes();
-    }
-    key.less_safe_encrypt(&mut packet, EncryptionContext::Iv128(FixedLength::from(iv)))
-        .ok()?;
-    // The clock of the sound counts milliseconds.
-    let timestamp = u32::from(sequence) * duration;
-    Some(
-        [
+        self.key
+            .less_safe_encrypt(&mut packet, EncryptionContext::Iv128(FixedLength::from(iv)))
+            .ok()?;
+        let sealed = [
             &[0x80, RTP_OPUS],
-            sequence.to_be_bytes().as_slice(),
-            &timestamp.to_be_bytes(),
+            self.sequence.to_be_bytes().as_slice(),
+            &self.timestamp.to_be_bytes(),
             &[0; 4],
             &packet,
         ]
-        .concat(),
-    )
+        .concat();
+        self.sequence = self.sequence.wrapping_add(1);
+        self.timestamp = self.timestamp.wrapping_add(self.packet_ms);
+        Some(sealed)
+    }
 }
 
-/// Sends the sound to the TV of each stream until it is dropped.
-pub(crate) async fn serve(host: Arc<Host>, mut sounds: mpsc::Receiver<Sound>) {
-    let mut streams = host.stream();
-    let mut active: Option<Active> = None;
+/// Sends the sound to the TV until it is dropped.
+pub(crate) async fn play(stream: &Stream, mut port: Port, sounds: &mut Sounds) {
+    let Some(mut sealer) = Sealer::new(stream) else {
+        return;
+    };
+    let mut encoder: Option<Encoder> = None;
     loop {
-        tokio::select! {
-            changed = streams.changed() => {
-                if changed.is_err() {
-                    return;
-                }
-                // The next stream needs the port of the last one.
-                active = None;
-                let stream = streams.borrow_and_update().clone();
-                if let Some(stream) = stream {
-                    active = Active::new(stream).await;
-                }
-            }
-            () = Port::pinged(active.as_mut().map(|active| &mut active.port)) => {}
-            sound = sounds.recv() => {
-                let Some(sound) = sound else {
-                    return;
-                };
-                if let Some(active) = active.as_mut().filter(|active| active.port.is_ready()) {
-                    for packet in active.encode(&sound) {
-                        if let Err(err) = active.port.send(&packet).await {
-                            tracing::debug!(%err, "sending the sound to the TV failed");
-                        }
-                    }
-                }
+        let decode = tokio::select! {
+            () = port.pinged() => continue,
+            decode = sounds.next() => decode,
+        };
+        if !port.is_ready() {
+            continue;
+        }
+        let Sound { samples, rate } = decode();
+        if encoder.as_ref().is_none_or(|encoder| encoder.rate != rate) {
+            encoder = Encoder::new(rate, stream.format.sound_ms);
+        }
+        let Some(encoder) = &mut encoder else {
+            continue;
+        };
+        for sample in samples {
+            if let Some(packet) = encoder.add(sample).and_then(|packet| sealer.seal(packet))
+                && let Err(err) = port.send(&packet).await
+            {
+                tracing::debug!(%err, "sending the sound to the TV failed");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+
+    /// Moonlight drops packets of different sizes, so silence, a tone and noise all make the
+    /// same.
+    #[test]
+    fn every_packet_has_the_same_size() -> googletest::Result<()> {
+        let mut encoder = Encoder::new(16_000, 5).or_fail()?;
+        let mut noise = 1_u32;
+        let mut sizes = Vec::new();
+        for index in 0..48_000_u16 {
+            noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let sample = match index / 16_000 {
+                0 => 0.0,
+                1 => (f32::from(index) * 0.17).sin() * 0.8,
+                _ => f32::from((noise >> 16) as u16) / 32_768.0 - 1.0,
+            };
+            sizes.extend(encoder.add(sample).map(|packet| packet.len()));
+        }
+        assert_that!(sizes, len(eq(600)));
+        assert_that!(sizes, each(eq(&40)));
+        Ok(())
     }
 }

@@ -162,7 +162,12 @@ impl SideWindow {
             // The window has no use for the other buttons and keys, some of which make
             // egui-winit wait for the clipboard to paste it.
             WindowEvent::MouseInput { button, .. } if *button != MouseButton::Left => return,
-            WindowEvent::KeyboardInput { event, .. } if !operates(&event.logical_key) => return,
+            // A key held down counts once, as a digit of a PIN does.
+            WindowEvent::KeyboardInput { event, .. }
+                if event.repeat || !operates(&event.logical_key) =>
+            {
+                return;
+            }
             _ => {}
         }
         if self.input.on_window_event(&self.window, event).repaint {

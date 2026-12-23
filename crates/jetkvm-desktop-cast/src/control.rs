@@ -1,21 +1,25 @@
-//! The control channel: the TV reports lost pictures over it, and either side ends the stream.
+//! The control channel of a stream: the TV reports lost pictures over it, and either side ends
+//! the stream.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use aws_lc_rs::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use rusty_enet::{Event, HostSettings, MTU_MAX, Packet, PacketReceived, PeerID};
 use tokio::net::UdpSocket;
-use tokio::sync::watch;
+use tokio::sync::Notify;
 
-use crate::host::{Host, Stream};
+use crate::stream::Stream;
 use crate::{CONTROL_PORT, FAREWELL};
 
 /// How often the channel's own timers run, such as those of lost packets.
 const TICK: Duration = Duration::from_millis(20);
 /// How long a TV may take to connect after its stream started.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The most bytes of a message, and of all that wait; those of a TV are far smaller.
+const MESSAGES: usize = 64 * 1024;
 
 const HEADER: usize = 8;
 const TAG: usize = 16;
@@ -124,8 +128,10 @@ enum Message {
 }
 
 /// The control channel of one stream.
-struct Channel {
-    stream: Arc<Stream>,
+pub(crate) struct Channel {
+    /// The address of the stream's TV, and what it connects with.
+    address: IpAddr,
+    connect: u32,
     cipher: Cipher,
     socket: Arc<UdpSocket>,
     enet: rusty_enet::Host<Socket>,
@@ -134,7 +140,8 @@ struct Channel {
 }
 
 impl Channel {
-    async fn open(stream: Arc<Stream>) -> Option<Self> {
+    /// Opens the channel for `stream`, or returns `None` when that fails.
+    pub(crate) async fn open(stream: &Stream) -> Option<Self> {
         let socket = Arc::new(stream.bind(CONTROL_PORT).await?);
         let settings = HostSettings {
             // Whoever else connects takes a place for a moment too.
@@ -142,12 +149,15 @@ impl Channel {
             channel_limit: 48,
             ..HostSettings::default()
         };
-        let enet = rusty_enet::Host::new(Socket(Arc::clone(&socket)), settings)
+        let mut enet = rusty_enet::Host::new(Socket(Arc::clone(&socket)), settings)
             .inspect_err(|err| tracing::error!(?err, "the TV's control channel cannot start"))
             .ok()?;
+        enet.set_maximum_packet_size(MESSAGES).ok()?;
+        enet.set_maximum_waiting_data(MESSAGES).ok()?;
         Some(Self {
+            address: stream.launch.tv,
+            connect: stream.launch.connect,
             cipher: Cipher::new(&stream.launch.key)?,
-            stream,
             socket,
             enet,
             tv: None,
@@ -173,7 +183,6 @@ impl Channel {
 
     /// Handles what has arrived, up to something the TV tells.
     fn arrived(&mut self) -> Option<Message> {
-        let launch = &self.stream.launch;
         loop {
             let event = self
                 .enet
@@ -184,7 +193,7 @@ impl Channel {
             match event {
                 Event::Connect { peer, data } => {
                     let from = peer.address().map(|address| address.ip());
-                    if data == launch.connect && from == Some(launch.tv) {
+                    if data == self.connect && from == Some(self.address) {
                         self.tv = Some(peer.id());
                     } else {
                         tracing::debug!("refused a control connection that is not the TV's");
@@ -208,8 +217,26 @@ impl Channel {
         }
     }
 
+    /// Passes on what the TV asks for, until it has left or has not come in time.
+    pub(crate) async fn listen(&mut self, refresh: &Notify) {
+        let mut late = std::pin::pin!(tokio::time::sleep(CONNECT_TIMEOUT));
+        loop {
+            let connected = self.tv.is_some();
+            tokio::select! {
+                message = self.next() => match message {
+                    Message::Refresh => refresh.notify_one(),
+                    Message::Left => return,
+                },
+                () = &mut late, if !connected => {
+                    tracing::warn!("the TV set up a stream and never connected");
+                    return;
+                }
+            }
+        }
+    }
+
     /// Tells the TV that the stream ended, and gives it a moment to hear that.
-    async fn end(mut self) {
+    pub(crate) async fn end(mut self) {
         let Some(tv) = self.tv else {
             return;
         };
@@ -221,56 +248,6 @@ impl Channel {
         let left = async { while !matches!(self.next().await, Message::Left) {} };
         if tokio::time::timeout(FAREWELL, left).await.is_err() {
             tracing::debug!("the TV did not answer the end of its stream");
-        }
-    }
-}
-
-/// Serves the control channel of each stream until it is dropped.
-pub(crate) async fn serve(host: Arc<Host>) {
-    let mut streams = host.stream();
-    loop {
-        let stream = streams.borrow_and_update().clone();
-        let channel = match stream {
-            Some(stream) => Channel::open(stream).await,
-            None => None,
-        };
-        if let Some(mut channel) = channel {
-            serve_stream(&host, &mut channel, &mut streams).await;
-            channel.end().await;
-        } else {
-            host.end_stream();
-            if streams.changed().await.is_err() {
-                return;
-            }
-        }
-    }
-}
-
-/// Serves the channel until the TV has another stream, or none.
-async fn serve_stream(
-    host: &Host,
-    channel: &mut Channel,
-    streams: &mut watch::Receiver<Option<Arc<Stream>>>,
-) {
-    let mut unconnected = std::pin::pin!(tokio::time::sleep(CONNECT_TIMEOUT));
-    loop {
-        let connected = channel.tv.is_some();
-        let message = tokio::select! {
-            // What the TV of an earlier stream does must not end the next one.
-            biased;
-            _ = streams.changed() => return,
-            message = channel.next() => message,
-            () = &mut unconnected, if !connected => {
-                tracing::warn!("the TV set up a stream and never connected");
-                Message::Left
-            }
-        };
-        match message {
-            Message::Refresh => host.refresh.notify_one(),
-            Message::Left => {
-                host.end_stream();
-                return;
-            }
         }
     }
 }

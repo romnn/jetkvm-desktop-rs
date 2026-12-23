@@ -14,10 +14,10 @@ use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode, Uri};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, UnixTime};
@@ -30,8 +30,10 @@ use crate::{Codec, HTTP_PORT, HTTPS_PORT, RTSP_PORT};
 
 /// How many connections are served at once, over both ports.
 const CONNECTIONS: usize = 16;
-/// How long a connection may last, which covers reading a PIN off the TV and typing it.
-const CONNECTION_LIFETIME: Duration = Duration::from_secs(180);
+/// How long a TV may take for its next request, or for the start of TLS before the first.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the user may take to read a PIN off the TV and type it.
+const PIN_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// The versions of the server that Moonlight takes for its protocol.
 const APP_VERSION: &str = "7.1.431.-1";
@@ -53,11 +55,12 @@ pub(crate) async fn serve(host: Arc<Host>, http: TcpListener, https: TcpListener
             return;
         }
     };
-    let permits = Arc::new(Semaphore::new(CONNECTIONS));
+    let mut connections = JoinSet::new();
     loop {
         let (accepted, tls) = tokio::select! {
             accepted = http.accept() => (accepted, None),
             accepted = https.accept() => (accepted, Some(tls.clone())),
+            Some(_) = connections.join_next() => continue,
         };
         let (stream, peer) = match accepted {
             Ok(accepted) => accepted,
@@ -68,50 +71,44 @@ pub(crate) async fn serve(host: Arc<Host>, http: TcpListener, https: TcpListener
                 continue;
             }
         };
-        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
-            continue;
-        };
-        if !crate::is_local(peer.ip()) {
+        if !crate::is_local(peer.ip()) || connections.len() >= CONNECTIONS {
             continue;
         }
         let Ok(local) = stream.local_addr() else {
             continue;
         };
-        let host = Arc::clone(&host);
-        tokio::spawn(async move {
-            let _permit = permit;
-            let served = serve_connection(&host, stream, local, peer, tls);
-            if tokio::time::timeout(CONNECTION_LIFETIME, served)
-                .await
-                .is_err()
-            {
-                tracing::debug!(%peer, "closed a TV's connection that lasted too long");
-            }
-        });
+        connections.spawn(serve_connection(
+            Arc::clone(&host),
+            stream,
+            local,
+            peer,
+            tls,
+        ));
     }
 }
 
 /// Serves a connection, over TLS where `tls` is given.
 async fn serve_connection(
-    host: &Host,
+    host: Arc<Host>,
     stream: TcpStream,
     local: SocketAddr,
     peer: SocketAddr,
     tls: Option<TlsAcceptor>,
 ) {
     let Some(tls) = tls else {
-        return serve_requests(host, stream, local, peer, None).await;
+        return serve_requests(&host, stream, local, peer, None).await;
     };
-    match tls.accept(stream).await {
-        Ok(stream) => {
+    match tokio::time::timeout(REQUEST_TIMEOUT, tls.accept(stream)).await {
+        Ok(Ok(stream)) => {
             let (_, connection) = stream.get_ref();
             let certificate = connection
                 .peer_certificates()
                 .and_then(|chain| chain.first())
                 .map(|certificate| certificate.to_vec());
-            serve_requests(host, stream, local, peer, certificate).await;
+            serve_requests(&host, stream, local, peer, certificate).await;
         }
-        Err(err) => tracing::debug!(%err, "a TV's TLS handshake failed"),
+        Ok(Err(err)) => tracing::debug!(%err, "a TV's TLS handshake failed"),
+        Err(_) => tracing::debug!(%peer, "a TV took too long for its TLS handshake"),
     }
 }
 
@@ -136,6 +133,8 @@ async fn serve_requests(
     });
     let served = hyper::server::conn::http1::Builder::new()
         .max_buf_size(16 * 1024)
+        .timer(TokioTimer::new())
+        .header_read_timeout(REQUEST_TIMEOUT)
         .serve_connection(TokioIo::new(stream), service)
         .await;
     if let Err(err) = served {
@@ -169,7 +168,7 @@ async fn answer(host: &Host, caller: &Caller, uri: &Uri) -> Response<Full<Bytes>
         )),
         "/launch" | "/resume" => launch(host, caller, path, &parameters),
         "/cancel" => {
-            host.end_stream();
+            host.stop(Some(caller.tv));
             xml("<cancel>1</cancel>")
         }
         _ => failure(StatusCode::NOT_FOUND, "there is no such page"),
@@ -234,7 +233,8 @@ async fn pair(
                     return failure(StatusCode::BAD_REQUEST, "the TV's certificate is missing");
                 };
                 let pairing = Pairing::new(certificate, salt);
-                if !host.wait_for_pin(caller.tv, pairing).await {
+                let entered = host.wait_for_pin(caller.tv, pairing);
+                if tokio::time::timeout(PIN_TIMEOUT, entered).await != Ok(true) {
                     return xml("<paired>0</paired>");
                 }
                 Ok(("plaincert", host.certificate().pem().into_bytes()))
@@ -274,6 +274,12 @@ fn launch(
     let (Some(key), Some(key_id)) = (key, key_id) else {
         return failure(StatusCode::BAD_REQUEST, "the stream's key is missing");
     };
+    // The lower half is the number of channels.
+    let sound = parameters.get("surroundAudioInfo");
+    if sound.is_some_and(|sound| sound.parse().is_ok_and(|sound: u32| sound & 0xffff != 2)) {
+        let advice = "The sound is stereo only. Choose stereo in Moonlight's settings.";
+        return failure(StatusCode::NOT_ACCEPTABLE, advice);
+    }
     let (Some(video_ping), Some(audio_ping), Some(connect)) = (ping(), ping(), connect_data())
     else {
         return failure(StatusCode::INTERNAL_SERVER_ERROR, "no random numbers");
@@ -286,7 +292,6 @@ fn launch(
         video_ping,
         audio_ping,
         connect,
-        format: None,
     });
     let session = format!("rtsp://{}", SocketAddr::new(caller.local, RTSP_PORT));
     let done = if path == "/launch" {
@@ -401,6 +406,8 @@ mod tests {
     use crate::identity::Identity;
     use googletest::prelude::*;
     use http_body_util::BodyExt as _;
+    use std::net::Ipv4Addr;
+    use tokio::sync::mpsc;
 
     async fn ask(host: &Host, paired: bool, uri: &'static str) -> googletest::Result<String> {
         let caller = Caller {
@@ -414,15 +421,16 @@ mod tests {
     }
 
     /// A TV that is not paired learns who the computer is, and cannot launch or end a stream,
-    /// and one that is forgotten loses what it launched.
+    /// and one that is forgotten or cancels loses what it launched.
     #[tokio::test]
     async fn only_a_paired_tv_can_launch() -> googletest::Result<()> {
         const LAUNCH: &str = "/launch?rikey=000102030405060708090a0b0c0d0e0f&rikeyid=-5";
+        const TV: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20));
         let directory = tempfile::tempdir()?;
         let identity = Identity::open(&directory.path().join("computer.pem"))?;
-        let host = Host::new("JetKVM".into(), identity, Box::new(drop));
-        let tv = [192, 168, 1, 20].into();
-        let launched = |host: &Host| host.with_launch(tv, |launch| launch.key_id);
+        let (orders, _received) = mpsc::unbounded_channel();
+        let host = Host::new("JetKVM".into(), identity, orders, Arc::new(drop));
+        let launched = |host: &Host| host.with_pending(TV, |pending| pending.launch.key_id);
 
         let info = ask(&host, false, "/serverinfo").await?;
         assert_that!(info, contains_substring("<PairStatus>0</PairStatus>"));
@@ -440,6 +448,15 @@ mod tests {
         assert_that!(launched(&host), some(eq(0xffff_fffb)));
         host.forget_tvs()?;
         assert_that!(launched(&host), none());
+
+        ask(&host, true, LAUNCH).await?;
+        host.stop(Some([192, 168, 1, 30].into()));
+        assert_that!(launched(&host), some(anything()));
+        ask(&host, true, "/cancel").await?;
+        assert_that!(launched(&host), none());
+        // Without having announced a format, there is nothing to play.
+        ask(&host, true, LAUNCH).await?;
+        assert_that!(host.play(TV).await, eq(false));
         Ok(())
     }
 }

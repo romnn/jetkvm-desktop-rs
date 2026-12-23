@@ -821,7 +821,7 @@ impl App {
                     ..Settings::default()
                 });
             }
-            Action::EnterPin(pin) => self.tv.enter_pin(pin),
+            Action::EnterPin { tv, pin } => self.tv.enter_pin(tv, pin),
             Action::ForgetTvs => self.tv.forget_tvs(),
             Action::Ask(offer) => self.ask(event_loop, offer),
             Action::Answer { question, send } => {
@@ -1250,8 +1250,8 @@ impl ApplicationHandler<UserEvent> for App {
     /// which they, their surfaces and their clipboards use to the end.
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.side = Side::Closed;
-        self.tv.switch(false);
         self.view = None;
+        self.tv.end();
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {

@@ -1,6 +1,8 @@
 //! What crosses between the thread that owns the windows and the one that draws the side
 //! window.
 
+use std::net::IpAddr;
+
 use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_client::power::Offer;
 use jetkvm_desktop_client::session::VideoCodec;
@@ -73,8 +75,11 @@ pub enum Action {
     SetMuted(bool),
     KeepOnTop(bool),
     StreamToTvs(bool),
-    /// Enters the PIN a TV shows.
-    EnterPin(String),
+    /// Enters the PIN the TV at this address shows.
+    EnterPin {
+        tv: IpAddr,
+        pin: String,
+    },
     ForgetTvs,
     /// Asks for confirmation of a power action.
     Ask(Offer),

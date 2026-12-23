@@ -1,5 +1,7 @@
 //! The Settings tab: what is streamed and how it is shown.
 
+use std::net::IpAddr;
+
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Ui, pos2, vec2};
 use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_video::Scaling;
@@ -35,8 +37,8 @@ enum Value<'a> {
         label: &'static str,
         action: Action,
     },
-    /// Where the user enters the PIN of a TV.
-    Pin,
+    /// Where the user enters the PIN of the TV at this address.
+    Pin(IpAddr),
 }
 
 /// One of several values on offer, and what picking it does.
@@ -144,8 +146,11 @@ fn television(ui: &mut Ui, state: &tv::State, palette: &Palette, actions: &mut V
     }];
     let playing;
     let mut hint = None;
-    let asks = matches!(state, tv::State::On(status) if status.pairing.is_some());
-    if !asks {
+    let pairing = match state {
+        tv::State::On(status) => status.pairing,
+        tv::State::Off | tv::State::Failed(_) => None,
+    };
+    if pairing.is_none() {
         // What was typed for a TV that gave up is not the next one's.
         ui.data_mut(|data| data.remove::<String>(Id::unique(PIN)));
     }
@@ -160,10 +165,10 @@ fn television(ui: &mut Ui, state: &tv::State, palette: &Palette, actions: &mut V
                     value: Value::Text(&playing),
                 });
             }
-            if asks {
+            if let Some(tv) = pairing {
                 rows.push(Row {
                     name: "PIN on the TV",
-                    value: Value::Pin,
+                    value: Value::Pin(tv),
                 });
             } else if status.streaming.is_none() {
                 hint = Some("Open the Moonlight app on the TV and choose JetKVM.");
@@ -282,9 +287,9 @@ fn group(
                     actions.push(action);
                 }
             }
-            Value::Pin => {
+            Value::Pin(tv) => {
                 if let Some(pin) = pin(ui, row, palette) {
-                    actions.push(Action::EnterPin(pin));
+                    actions.push(Action::EnterPin { tv, pin });
                 }
             }
         }
@@ -471,7 +476,7 @@ mod tests {
             });
             output.textures_delta.clear();
             let pins = actions.into_iter().filter_map(|action| match action {
-                Action::EnterPin(pin) => Some(pin),
+                Action::EnterPin { pin, .. } => Some(pin),
                 _ => None,
             });
             pins.collect::<Vec<_>>()

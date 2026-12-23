@@ -49,6 +49,9 @@ The app connects it to the sessions, in `tv.rs`, and to the side window's settin
   with its certificate.
   The launch carries the key that encrypts the pictures, the sound and the control channel; a TV
   whose Moonlight does not encrypt all three is refused.
+- **One task owns a stream, from its first port to its last.**
+  It opens all ports before it tells the TV that it plays, and closes all of them before the next
+  stream begins, so nothing of an earlier stream can end or disturb the next.
 - **The protocol follows [moonshine](https://github.com/hgaiser/moonshine)**, a host in Rust under the
   BSD 2-Clause License.
   It is an application with a compositor of its own, so the crate cannot depend on it.
@@ -69,8 +72,13 @@ RTSP is read by hand, as Moonlight's leaves out what the general parsers require
   1.1 ms in 95 of 100 cases.
   A keyframe takes some 4 ms, as it goes out in bursts a Wi-Fi access point can pass on.
 - The viewer keeps its rate and its delay while a TV plays.
-- The TV shows the size, rate and codec the JetKVM sends, whatever it asks for.
-  It cannot play a codec it does not know, and is told so.
+- The TV gets the size, rate and codec the JetKVM sends, whatever it asks for, and may not be able to
+  show them: Android prepares its decoder for the size set in Moonlight.
+- Moonlight sets a stream up over a connection that is not encrypted.
+  The key does not cross it, so nobody can see or hear the stream by it; who can pose as the TV on
+  the network can disturb a stream while it starts.
+- The vector that encrypts the sound repeats every 65,536 packets, about five and a half minutes, as
+  the TV computes it from a number of 16 bits.
 - Moonlight controls nothing on the target: its input is ignored.
 - The ports are Moonlight's and cannot be chosen, so Sunshine cannot run on the same computer
   meanwhile.

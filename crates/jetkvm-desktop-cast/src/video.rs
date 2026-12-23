@@ -1,15 +1,15 @@
 //! Sends the pictures to the TV.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
-use crate::host::{Host, Stream};
+use crate::host::Host;
 use crate::packets::{Packetizer, Payload};
 use crate::port::Port;
-use crate::{Codec, Next, Picture, VIDEO_PORT};
+use crate::stream::Stream;
+use crate::{Codec, Next, Picture};
 
 /// How long a TV waits at least between two pictures it asks for to start at, at first and at
 /// most.
@@ -30,6 +30,54 @@ const SOURCE_REFRESH: Duration = Duration::from_secs(3);
 const BURST: usize = 64;
 const BURST_PAUSE: Duration = Duration::from_millis(1);
 
+/// The pictures from the feed, and the parameter sets they build on.
+pub(crate) struct Pictures {
+    fed: mpsc::Receiver<Next>,
+    sets: ParameterSets,
+}
+
+impl Pictures {
+    pub(crate) fn new(fed: mpsc::Receiver<Next>) -> Self {
+        Self {
+            fed,
+            sets: ParameterSets::default(),
+        }
+    }
+
+    async fn next(&mut self, host: &Host) -> Unit {
+        let Some(Next {
+            picture,
+            after_drop,
+        }) = self.fed.recv().await
+        else {
+            // Whoever feeds it is gone, and the thread about to end.
+            return std::future::pending().await;
+        };
+        if host.set_codec(picture.codec) {
+            self.sets = ParameterSets::default();
+        }
+        Unit {
+            slices: self.sets.take_in(&picture.data, picture.codec),
+            picture,
+            after_drop,
+        }
+    }
+
+    /// Leaves out the next picture, as no TV plays.
+    pub(crate) async fn skip(&mut self, host: &Host) {
+        self.next(host).await;
+    }
+}
+
+/// The next unit from the feed.
+struct Unit {
+    picture: Picture,
+    /// Where its first slice begins, unless it has none and shows nothing.
+    slices: Option<usize>,
+    /// Whether the TV was too slow for the one before.
+    after_drop: bool,
+}
+
 /// The stream being sent.
 struct Active {
     codec: Codec,
@@ -44,19 +92,6 @@ struct Active {
 }
 
 impl Active {
-    async fn new(stream: &Stream) -> Option<Self> {
-        let Stream { launch, format } = stream;
-        Some(Self {
-            codec: format.codec,
-            port: Port::open(stream, VIDEO_PORT, launch.video_ping).await?,
-            packetizer: Packetizer::new(&launch.key, format.packet_size, format.minimum_parity)?,
-            started: Instant::now(),
-            current: false,
-            next_refresh: Instant::now(),
-            refresh_pause: FIRST_REFRESH,
-        })
-    }
-
     /// Notes what is missing before the next unit: at its source unless it is `contiguous`, or
     /// `after_drop` because the TV was too slow for the one before.
     fn note_gaps(&mut self, contiguous: bool, after_drop: bool) {
@@ -77,52 +112,48 @@ impl Active {
     }
 }
 
-/// Sends the pictures to the TV of each stream until it is dropped.
-pub(crate) async fn serve(host: Arc<Host>, mut pictures: mpsc::Receiver<Next>) {
-    let mut streams = host.stream();
-    let mut active: Option<Active> = None;
-    let mut sets = ParameterSets::default();
+/// Sends the pictures to the TV until they change their codec.
+pub(crate) async fn play(
+    host: &Host,
+    stream: &Stream,
+    port: Port,
+    pictures: &mut Pictures,
+    refresh: &Notify,
+) {
+    let Stream { launch, format } = stream;
+    let packetizer = Packetizer::new(&launch.key, format.packet_size, format.minimum_parity);
+    let Some(packetizer) = packetizer else {
+        return;
+    };
+    let mut active = Active {
+        codec: format.codec,
+        port,
+        packetizer,
+        started: Instant::now(),
+        current: false,
+        next_refresh: Instant::now(),
+        refresh_pause: FIRST_REFRESH,
+    };
     loop {
         tokio::select! {
-            changed = streams.changed() => {
-                if changed.is_err() {
+            () = active.port.pinged() => active.ask(host),
+            () = refresh.notified() => {
+                active.current = false;
+                active.ask(host);
+            }
+            unit = pictures.next(host) => {
+                let Unit { picture, slices, after_drop } = unit;
+                if picture.codec != active.codec {
+                    tracing::warn!("the JetKVM changed its codec, which ends the TV's stream");
                     return;
                 }
-                // The next stream needs the port of the last one.
-                active = None;
-                let stream = streams.borrow_and_update().clone();
-                if let Some(stream) = stream {
-                    active = Active::new(&stream).await;
-                    if active.is_none() {
-                        host.end_stream();
-                    }
-                }
-            }
-            () = Port::pinged(active.as_mut().map(|active| &mut active.port)) => {
-                if let Some(active) = &mut active {
-                    active.ask(&host);
-                }
-            }
-            () = host.refresh.notified() => {
-                if let Some(active) = &mut active {
-                    active.current = false;
-                    active.ask(&host);
-                }
-            }
-            picture = pictures.recv() => {
-                let Some(Next { picture, after_drop }) = picture else {
-                    return;
-                };
-                if host.set_codec(picture.codec) {
-                    sets = ParameterSets::default();
-                }
-                let slices = sets.take_in(&picture.data, picture.codec);
-                if let Some(active) = &mut active {
-                    active.note_gaps(picture.contiguous, after_drop);
-                    if let Some(slices) = slices {
-                        let keyframe = picture.keyframe.then(|| sets.keyframe(slices));
-                        send(&host, active, &picture, keyframe.as_deref()).await;
-                    }
+                active.note_gaps(picture.contiguous, after_drop);
+                // Nothing the TV misses before it is ready counts as sent.
+                if active.port.is_ready()
+                    && let Some(slices) = slices.and_then(|start| picture.data.get(start..))
+                {
+                    let keyframe = picture.keyframe.then(|| pictures.sets.keyframe(slices));
+                    send(host, &mut active, &picture, keyframe.as_deref()).await;
                 }
             }
         }
@@ -131,13 +162,8 @@ pub(crate) async fn serve(host: Arc<Host>, mut pictures: mpsc::Receiver<Next>) {
 
 /// Sends a picture, in the form of `keyframe` if it is one.
 async fn send(host: &Host, active: &mut Active, picture: &Picture, keyframe: Option<&[u8]>) {
-    if picture.codec != active.codec {
-        tracing::warn!("the JetKVM changed its codec, which ends the TV's stream");
-        host.end_stream();
-        return;
-    }
     active.current |= picture.keyframe;
-    if !active.current || !active.port.is_ready() {
+    if !active.current {
         active.ask(host);
         return;
     }
@@ -191,9 +217,9 @@ const START: [u8; 4] = [0, 0, 0, 1];
 struct ParameterSets(BTreeMap<u8, Vec<u8>>);
 
 impl ParameterSets {
-    /// Takes in the sets of an access unit, and returns its picture from the header of the first
-    /// slice on, or `None` when it has no picture.
-    fn take_in<'a>(&mut self, unit: &'a [u8], codec: Codec) -> Option<&'a [u8]> {
+    /// Takes in the sets of an access unit, and returns where the header of its first slice is,
+    /// or `None` when it has no picture.
+    fn take_in(&mut self, unit: &[u8], codec: Codec) -> Option<usize> {
         // Start codes also come without the first zero.
         let next = |from: usize| {
             let mut runs = unit.get(from..)?.windows(3);
@@ -201,17 +227,17 @@ impl ParameterSets {
         };
         let mut newest = BTreeMap::<u8, Vec<u8>>::new();
         let mut start = next(0);
-        let picture = loop {
+        let slices = loop {
             let Some(begin) = start else {
                 break None;
             };
             let header = unit.get(begin).copied().unwrap_or(0);
-            let (kind, sets, slices) = match codec {
+            let (kind, sets, pictures) = match codec {
                 Codec::H264 => (header & 0x1f, 7..=8, 1..=5),
                 Codec::H265 => (header >> 1 & 0x3f, 32..=34, 0..=31),
             };
-            if slices.contains(&kind) {
-                break unit.get(begin..);
+            if pictures.contains(&kind) {
+                break Some(begin);
             }
             start = next(begin);
             if sets.contains(&kind) {
@@ -224,14 +250,14 @@ impl ParameterSets {
             }
         };
         self.0.extend(newest);
-        picture
+        slices
     }
 
-    /// Returns the keyframe with the slices in `picture` as Moonlight needs it.
-    fn keyframe(&self, picture: &[u8]) -> Vec<u8> {
+    /// Returns the keyframe with `slices` as Moonlight needs it.
+    fn keyframe(&self, slices: &[u8]) -> Vec<u8> {
         let mut unit = self.0.values().flatten().copied().collect::<Vec<_>>();
         unit.extend(START);
-        unit.extend(picture);
+        unit.extend(slices);
         unit
     }
 }
@@ -244,9 +270,9 @@ mod tests {
     /// Takes in `units`, and returns the last one as a keyframe.
     fn keyframe(units: &[&[u8]], codec: Codec) -> Option<Vec<u8>> {
         let mut sets = ParameterSets::default();
-        let pictures = units.iter().map(|unit| sets.take_in(unit, codec));
-        let picture = pictures.last()??;
-        Some(sets.keyframe(picture))
+        let slices = units.iter().map(|unit| sets.take_in(unit, codec));
+        let start = slices.last()??;
+        Some(sets.keyframe(units.last()?.get(start..)?))
     }
 
     /// What an encoder adds before a keyframe's picture goes, apart from the parameter sets, and
