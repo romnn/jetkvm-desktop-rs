@@ -18,6 +18,7 @@ mod prompts;
 mod side;
 
 use std::path::PathBuf;
+use std::process::{ExitCode, Termination as _};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -220,7 +221,13 @@ fn main() -> eyre::Result<()> {
         )),
     };
     runtime.shutdown_timeout(QUIT_PATIENCE);
-    result
+    let failed = result.report() != ExitCode::SUCCESS;
+    // Returning would run the exit handlers of the graphics driver, which crash or hang the
+    // process when the decoder's thread is still destroying the graphics device.
+    #[expect(unsafe_code, reason = "`_exit` takes any status and never returns")]
+    unsafe {
+        libc::_exit(i32::from(failed))
+    }
 }
 
 /// Where the device's own state comes from.
