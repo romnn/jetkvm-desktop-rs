@@ -196,7 +196,7 @@ fn per_second(count: u64, elapsed: Duration) -> Option<f64> {
         reason = "counts between two measurements are far below f64's exact integer range"
     )]
     let count = count as f64;
-    (!elapsed.is_zero()).then(|| count / elapsed.as_secs_f64())
+    (!elapsed.is_zero()).then_some(count / elapsed.as_secs_f64())
 }
 
 pub fn milliseconds(duration: Duration) -> f64 {

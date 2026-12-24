@@ -227,7 +227,7 @@ fn mean(values: impl Iterator<Item = f64>) -> Option<f64> {
         sum += value;
         count += 1.0;
     }
-    (count > 0.0).then(|| sum / count)
+    (count > 0.0).then_some(sum / count)
 }
 
 #[cfg(test)]
