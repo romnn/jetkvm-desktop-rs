@@ -31,7 +31,6 @@ use tokio_rustls::rustls::server::danger::{ClientCertVerified, ClientCertVerifie
 
 use crate::moonlight::host::{Host, Launch};
 use crate::moonlight::identity::{Certificate, Identity};
-use crate::moonlight::pairing::Pairing;
 use crate::moonlight::{HTTP_PORT, HTTPS_PORT, RTSP_PORT};
 use crate::{Codec, PIN_TIMEOUT};
 
@@ -255,8 +254,7 @@ async fn pair(
                 let (Some(certificate), Some(salt)) = (certificate, salt) else {
                     return failure(StatusCode::BAD_REQUEST, "the TV's certificate is missing");
                 };
-                let pairing = Pairing::new(certificate, salt);
-                let entered = host.start_pairing(caller.tv, pairing);
+                let entered = host.start_pairing(caller.tv, certificate, salt);
                 if tokio::time::timeout(PIN_TIMEOUT, entered).await != Ok(true) {
                     return xml("<paired>0</paired>");
                 }
@@ -420,10 +418,12 @@ impl ClientCertVerifier for AnyCertificate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Event;
     use crate::moonlight::identity::Identity;
     use crate::report::Report;
     use googletest::prelude::*;
     use http_body_util::BodyExt as _;
+    use std::cell::Cell;
     use std::net::Ipv4Addr;
     use tokio::sync::watch;
 
@@ -432,14 +432,14 @@ mod tests {
     async fn ask(
         host: &Host<'_>,
         certificate: Option<&Certificate>,
-        uri: &'static str,
+        uri: &str,
     ) -> googletest::Result<String> {
         let caller = Caller {
             local: [192, 168, 1, 10].into(),
             tv: TV,
             certificate: certificate.map(|certificate| certificate.der().to_vec()),
         };
-        let answer = answer(host, &caller, &Uri::from_static(uri)).await;
+        let answer = answer(host, &caller, &uri.parse()?).await;
         let body = answer.into_body().collect().await?.to_bytes();
         Ok(String::from_utf8(body.to_vec())?)
     }
@@ -482,6 +482,60 @@ mod tests {
         let answer = ask(&host, Some(tv), "/cancel").await?;
         assert_that!(answer, contains_substring("<cancel>1</cancel>"));
         assert_that!(launched(), some(anything()));
+        Ok(())
+    }
+
+    /// Each step of a pairing is taken once and in order: a repeated one ends the pairing, and
+    /// nothing after it is answered.
+    #[tokio::test]
+    async fn a_repeated_step_ends_the_pairing() -> googletest::Result<()> {
+        const PAIRED: &str = "<paired>1</paired>";
+        const REFUSED: &str = "<paired>0</paired>";
+        let directory = tempfile::tempdir()?;
+        let identity = Identity::open(&directory.path().join("computer.pem"))?;
+        let tv = Identity::open(&directory.path().join("tv.pem"))?;
+        let asked = Cell::new(None);
+        let events = |event| {
+            if let Event::On(status) = event {
+                asked.set(status.pairing);
+            }
+        };
+        let report = Report::new(&events);
+        let codec = watch::Sender::new(None);
+        let host = Host::new("JetKVM", identity, codec.subscribe(), &report);
+
+        let certificate = hex::encode(tv.certificate().pem());
+        let salt = hex::encode([7; 16]);
+        let request = format!("/pair?phrase=getservercert&clientcert={certificate}&salt={salt}");
+        let begin = ask(&host, None, &request);
+        let enter = async {
+            asked
+                .get()
+                .map(|request| report.enter_pin(request, "1234".into()))
+        };
+        let (answered, entered) = tokio::join!(begin, enter);
+        assert_that!(entered, some(eq(())));
+        assert_that!(answered?, contains_substring(PAIRED));
+
+        // Neither step has to prove anything yet, so only its place decides whether it is taken.
+        let challenge = format!("/pair?clientchallenge={}", hex::encode([1; 16]));
+        let commitment = format!("/pair?serverchallengeresp={}", hex::encode([2; 32]));
+        assert_that!(
+            ask(&host, None, &challenge).await?,
+            contains_substring(PAIRED)
+        );
+        assert_that!(
+            ask(&host, None, &commitment).await?,
+            contains_substring(PAIRED)
+        );
+        assert_that!(
+            ask(&host, None, &commitment).await?,
+            contains_substring(REFUSED)
+        );
+        assert_that!(
+            ask(&host, None, &challenge).await?,
+            contains_substring(REFUSED)
+        );
         Ok(())
     }
 
