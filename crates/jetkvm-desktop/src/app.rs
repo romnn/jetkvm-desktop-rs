@@ -1187,7 +1187,9 @@ impl View {
         }
         commands.push(encoder.finish());
         self.queue.submit(commands);
-        self.window.pre_present_notify();
+        // Without winit's `pre_present_notify`, which under Wayland withholds every redraw until
+        // the compositor asks for the next frame.
+        // A picture decoded before that would wait for it, and a hidden window is never asked.
         self.queue.present(surface_texture);
         for id in &textures_delta.free {
             self.egui_renderer.free_texture(id);
