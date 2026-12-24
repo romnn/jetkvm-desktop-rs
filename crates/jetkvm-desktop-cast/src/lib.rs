@@ -1,34 +1,43 @@
-//! Streams encoded video, and sound, to a TV that runs Moonlight.
+//! Streams encoded video, and sound, to a TV.
 //!
-//! [Moonlight](https://moonlight-stream.org) is an app for playing games from another
-//! computer, with little delay, on Apple TV, Google TV, Fire TV and others.
-//! This crate is such a computer to it: a [`Cast`] shows up in the app by itself, pairs with a
-//! TV by the PIN the TV shows, and sends it the pictures it is fed as they are, and the sound,
-//! encrypted.
+//! There are two ways to one, and one TV plays at a time:
 //!
-//! The protocol follows [moonshine](https://github.com/hgaiser/moonshine), a host under the
-//! BSD 2-Clause License, copyright (c) 2024 Hans Gaiser.
+//! - A TV that runs [Moonlight](https://moonlight-stream.org), an app for playing games from
+//!   another computer with little delay, finds this computer by itself, pairs with it by the PIN
+//!   the TV shows, and gets the pictures as they are, and the sound, encrypted.
+//!   The protocol follows [moonshine](https://github.com/hgaiser/moonshine), a host under the
+//!   BSD 2-Clause License, copyright (c) 2024 Hans Gaiser.
+//! - A TV that takes AirPlay or Google Cast needs no app: this computer finds it and plays on it
+//!   when told to, through [tvpipe](https://github.com/mitsuhiko/tvpipe).
+//!   That takes H.264 only.
 //!
 //! A [`Cast`] runs on a thread of its own, and feeding it never waits: a TV or network that
 //! cannot keep up loses pictures, and whoever feeds them does not notice.
 
+mod claim;
 mod moonlight;
 mod pictures;
+mod playback;
+mod receivers;
+mod refresh;
+mod report;
 mod sounds;
+mod worker;
 
-use std::net::IpAddr;
-use std::path::PathBuf;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread::JoinHandle;
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
+use crate::claim::Claim;
 use crate::pictures::Pictures;
+use crate::receivers::{Pairings, Receivers};
 use crate::sounds::Sounds;
-
-pub use moonlight::IdentityError;
+use crate::worker::Worker;
 
 /// How many pictures wait for the TV before newer ones are dropped.
 const PICTURES: usize = 8;
@@ -37,6 +46,12 @@ const SOUNDS: usize = 8;
 
 /// How long the TV gets to hear that the stream ended.
 const FAREWELL: Duration = Duration::from_millis(100);
+
+/// How long dropping a [`Cast`] waits for all it has to do at the end.
+const QUIT: Duration = Duration::from_millis(300);
+
+/// How long the user has to enter the PIN a TV shows.
+const PIN_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// A video codec.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,61 +88,151 @@ pub struct Sound {
     pub rate: u32,
 }
 
-/// A TV that waits for the PIN it shows.
+/// A TV's question for the PIN it shows, by its number among all there ever were, so that none is
+/// taken for another one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PinRequest {
-    /// The TV's address.
-    pub tv: IpAddr,
-    /// Which request it is of all there ever were, so that none is taken for another one, of the
-    /// same TV or not.
-    pub number: u64,
-}
+pub struct PinRequest(pub u64);
 
 /// What the TVs do with a [`Cast`] that is switched on.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Status {
     /// The TV that waits for its PIN, for [`Cast::enter_pin`].
     pub pairing: Option<PinRequest>,
-    /// How many TVs are paired.
-    pub paired: usize,
-    /// The address of the TV that plays the stream.
-    pub streaming: Option<IpAddr>,
+    /// Why no TV with Moonlight can play the stream, while those that need no app can.
+    pub moonlight: Option<MoonlightError>,
+    /// The TVs on the network that need no app, for [`Cast::play`].
+    pub found: Vec<Tv>,
+    /// The TV that plays the stream, or is about to.
+    pub playing: Option<Playing>,
+    /// Why the TV that was to play last does not.
+    pub failure: Option<Failure>,
+}
+
+/// Why a copy of the program cannot have the TVs, which only one of them can at a time.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ClaimError {
+    /// Another copy has them.
+    #[error("another window of this app has the TVs")]
+    Elsewhere,
+    /// The file that settles it cannot be locked.
+    #[error("{path} cannot be locked: {reason}")]
+    Lock {
+        /// The file.
+        path: PathBuf,
+        /// What went wrong.
+        reason: String,
+    },
+}
+
+/// Why no TV with Moonlight can play the stream.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum MoonlightError {
+    /// Another program has this port, which is tried again every few seconds.
+    #[error("another program uses port {0}")]
+    TakenPort(u16),
+    /// The file with this computer's identity and its paired TVs cannot be read, written or
+    /// used, in the words of what failed.
+    ///
+    /// It is tried again when the TVs are forgotten, and when streaming is switched on.
+    #[error("{0}")]
+    Identity(String),
+}
+
+/// A TV.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tv {
+    /// What tells it from every other one, also from those with the same name.
+    pub id: String,
+    /// The name its owner gave it, or its address when it came with Moonlight.
+    pub name: String,
+}
+
+/// The TV that plays the stream, or is about to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Playing {
+    /// Which one it is.
+    pub tv: Tv,
+    /// Whether it plays already.
+    pub stage: Stage,
+    /// Whether it plays H.264 only and was fed something else, which has to change until it is
+    /// done.
+    pub needs_h264: bool,
+}
+
+/// How far a TV is that is to play the stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// It does not show anything yet.
+    Connecting,
+    /// It plays.
+    Streaming,
+}
+
+/// A TV that does not play the stream it was to play.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    /// Its name.
+    pub tv: String,
+    /// What went wrong.
+    pub reason: TvError,
+}
+
+/// Why a TV does not play the stream.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TvError {
+    /// It does not answer, or not any more.
+    #[error("the TV does not answer")]
+    Gone,
+    /// It is not paired with this computer, though it was just now.
+    #[error("the TV does not accept the pairing")]
+    Unpaired,
+    /// The PIN was not the one it shows.
+    #[error("the PIN was not right")]
+    WrongPin,
+    /// It showed the PIN for as long as it does.
+    #[error("the pairing ended before it was done, so try again and enter the PIN soon")]
+    PinExpired,
+    /// Another TV waits for its PIN.
+    #[error("another TV waits for its PIN")]
+    OtherPin,
+    /// It is protected by a password.
+    #[error("the TV asks for an AirPlay password, which is not supported")]
+    Password,
+    /// It takes AirPlay only from its owner or the members of its Apple Home.
+    #[error("the TV's AirPlay settings do not allow this computer")]
+    NotAllowed,
+    /// It takes AirPlay only with Apple's copy protection.
+    #[error("the TV requires FairPlay, which this build does not have")]
+    FairPlay,
+    /// It waited for a picture it can start at, and none came for too long.
+    #[error("no H.264 picture came from the JetKVM, the only video the TV takes")]
+    NoPicture,
+    /// Anything else, in the words of the library that speaks to it.
+    #[error("{0}")]
+    Other(String),
 }
 
 /// What a [`Cast`] tells whoever started it.
 ///
-/// The last of [`On`](Self::On), [`Off`](Self::Off) and [`Failed`](Self::Failed) is how it is
+/// The last of [`On`](Self::On), [`Waiting`](Self::Waiting) and [`Off`](Self::Off) is how it is
 /// doing.
 #[derive(Debug)]
 pub enum Event {
     /// It is switched on, or what the TVs do with it changed.
     On(Status),
+    /// It is switched on, but cannot have the TVs yet, which it tries again meanwhile.
+    Waiting(ClaimError),
     /// It is switched off.
     Off,
-    /// It switched itself off, as it could not go on.
-    Failed(CastError),
+    /// The TVs were to be forgotten, and are, or why some may still be paired.
+    Forgot(Result<(), String>),
     /// A TV needs a keyframe to start or go on.
     KeyframeWanted,
 }
 
-/// Why a [`Cast`] cannot run.
+/// Why a [`Cast`] cannot start.
 #[derive(Debug, thiserror::Error)]
 pub enum CastError {
-    /// The computer's identity cannot be used.
-    #[error(transparent)]
-    Identity(#[from] IdentityError),
-    /// Another program, such as Sunshine, uses a port Moonlight expects.
-    #[error("port {port} is not available")]
-    Port {
-        /// The port.
-        port: u16,
-        /// What went wrong.
-        #[source]
-        source: std::io::Error,
-    },
-    /// The computer's certificate does not work for TLS.
-    #[error("the computer's certificate cannot be used")]
-    Certificate(#[source] tokio_rustls::rustls::Error),
     /// The thread or its runtime cannot start.
     #[error("starting the thread for the TVs failed")]
     Thread(#[source] std::io::Error),
@@ -138,14 +243,18 @@ pub enum CastError {
 pub struct Options {
     /// The name the TVs show.
     pub name: String,
-    /// The file that holds this computer's identity and the paired TVs.
+    /// The file that holds this computer's identity and the TVs paired with Moonlight.
     pub identity: PathBuf,
+    /// The folder for the same of the TVs that need no app, which holds nothing else.
+    pub pairings: PathBuf,
 }
 
 /// What the thread is told, which it does in this order.
 enum Command {
     Switch(bool),
     EnterPin { request: PinRequest, pin: String },
+    Play(Tv),
+    Stop,
     ForgetTvs,
 }
 
@@ -157,16 +266,16 @@ enum Command {
 pub struct Cast {
     /// Only gone once it is being dropped, which ends the thread.
     commands: Option<mpsc::UnboundedSender<Command>>,
-    thread: Option<JoinHandle<()>>,
+    /// Told when the thread ends.
+    ended: std::sync::mpsc::Receiver<()>,
 }
 
 impl Drop for Cast {
     fn drop(&mut self) {
         self.commands = None;
-        if let Some(thread) = self.thread.take()
-            && thread.join().is_err()
-        {
-            tracing::error!("the thread for the TVs panicked");
+        // It may wait for a TV that does not answer, which is no reason to keep the program.
+        if let Err(RecvTimeoutError::Timeout) = self.ended.recv_timeout(QUIT) {
+            tracing::debug!("the thread for the TVs did not end in time");
         }
     }
 }
@@ -229,16 +338,17 @@ impl Cast {
     /// Its second argument tells whether the packet was fed right after the one it decoded
     /// last: packets are left out while no TV plays and when the TV is behind, and a decoder
     /// that predicts from one packet to the next has to start anew after that.
+    /// The third is the rate the samples must have, or `None` for the packet's own.
     ///
     /// `events` runs on the thread too, and has to return at once.
     ///
     /// # Errors
     ///
     /// Returns [`CastError::Thread`] when the thread cannot start.
-    /// Whatever fails later arrives as [`Event::Failed`].
+    /// Whatever fails later is in the [`Status`], and ends at most one way to the TVs.
     pub fn start<P: Send + 'static>(
         options: Options,
-        decode: impl FnMut(P, bool) -> Sound + Send + 'static,
+        decode: impl FnMut(P, bool, Option<u32>) -> Sound + Send + 'static,
         events: impl Fn(Event) + Send + 'static,
     ) -> Result<(Self, Feed<P>), CastError> {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -248,8 +358,13 @@ impl Cast {
         let (commands, received) = mpsc::unbounded_channel();
         let (pictures, fed_pictures) = Queue::new(PICTURES);
         let (sounds, fed_sounds) = Queue::new(SOUNDS);
+        let pairings = Pairings::new(options.pairings);
         let worker = Worker {
-            options,
+            name: options.name,
+            claim: Claim::new(options.identity.with_extension("lock")),
+            identity: options.identity,
+            receivers: Receivers::new(Arc::clone(&pairings)),
+            pairings,
             events: Box::new(events),
             commands: received,
             pictures: Pictures::new(fed_pictures),
@@ -258,24 +373,27 @@ impl Cast {
                 decode: Box::new(decode),
                 next: None,
             },
-            forgetting: false,
         };
-        let thread = std::thread::Builder::new()
+        let (end, ended) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
             .name("cast".into())
-            .spawn(move || runtime.block_on(worker.run()))
+            .spawn(move || {
+                runtime.block_on(worker.run());
+                // What still runs beside the thread waits for a TV that is slow to answer.
+                runtime.shutdown_background();
+                end.send(())
+            })
             .map_err(CastError::Thread)?;
         let cast = Self {
             commands: Some(commands),
-            thread: Some(thread),
+            ended,
         };
         Ok((cast, Feed { pictures, sounds }))
     }
 
     /// Lets the TVs on the network play the stream, or ends that; never waits.
     ///
-    /// The thread tells with [`Event::On`], [`Event::Off`] or [`Event::Failed`] what became of
-    /// it.
-    /// Switching it on after a failure tries again.
+    /// The thread tells with [`Event::On`] or [`Event::Off`] what became of it.
     pub fn switch(&self, on: bool) {
         self.send(Command::Switch(on));
     }
@@ -285,7 +403,20 @@ impl Cast {
         self.send(Command::EnterPin { request, pin });
     }
 
+    /// Plays the stream on this TV of [`Status::found`], in place of any other.
+    pub fn play(&self, tv: Tv) {
+        self.send(Command::Play(tv));
+    }
+
+    /// Ends the stream, on whichever TV it plays.
+    pub fn stop(&self) {
+        self.send(Command::Stop);
+    }
+
     /// Forgets every paired TV, and ends the stream.
+    ///
+    /// [`Event::Forgot`] tells whether that worked, from when on none of them plays again without
+    /// pairing anew.
     pub fn forget_tvs(&self) {
         self.send(Command::ForgetTvs);
     }
@@ -299,36 +430,88 @@ impl Cast {
     }
 }
 
-/// What the thread works with.
-struct Worker<P> {
-    options: Options,
-    events: Box<dyn Fn(Event) + Send>,
-    commands: mpsc::UnboundedReceiver<Command>,
-    pictures: Pictures,
-    sounds: Sounds<P>,
-    /// Whether the user has forgotten the TVs and the identity's file does not say so yet.
-    forgetting: bool,
+/// Replaces the file at `path` in one step, readable by its owner alone.
+fn replace_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let directory = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(directory)?;
+    // A temporary file is its owner's alone on Unix, and lies in the user's own directory on
+    // Windows.
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    file.write_all(contents)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
 }
 
-impl<P> Worker<P> {
-    /// Follows the commands until nobody is left to give one.
-    async fn run(mut self) {
-        while let Some(command) = self.commands.recv().await {
-            let ended = match command {
-                Command::Switch(true) => self.serve_tvs().await,
-                Command::Switch(false) => Ok(()),
-                // It was switched off or failed just before; the next time begins without them.
-                Command::ForgetTvs => {
-                    self.forgetting = true;
-                    continue;
-                }
-                // Nothing waits for it any more.
-                Command::EnterPin { .. } => continue,
-            };
-            (self.events)(match ended {
-                Ok(()) => Event::Off,
-                Err(err) => Event::Failed(err),
-            });
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::moonlight::identity::Identity;
+    use googletest::prelude::*;
+
+    /// Whoever drops it gets on soon, however long the thread is still busy.
+    #[test]
+    fn dropping_it_does_not_wait_for_a_busy_thread() -> googletest::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let options = Options {
+            name: "JetKVM".into(),
+            identity: directory.path().join("computer.pem"),
+            pairings: directory.path().join("tvs"),
+        };
+        let silence = |(), _, _| Sound {
+            samples: Vec::new(),
+            rate: 48_000,
+        };
+        let (busy, is_busy) = std::sync::mpsc::channel();
+        let (cast, _feed) = Cast::start(options, silence, move |_| {
+            busy.send(()).ok();
+            std::thread::sleep(10 * QUIT);
+        })?;
+        // It reports that it is off, which keeps it busy.
+        cast.switch(false);
+        is_busy.recv()?;
+
+        let dropped = Instant::now();
+        std::mem::drop(cast);
+        assert_that!(dropped.elapsed(), lt(2 * QUIT));
+        Ok(())
+    }
+
+    /// The TVs are forgotten over both ways to one, also while it is switched off.
+    #[test]
+    fn forgetting_needs_nothing_switched_on() -> googletest::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let options = Options {
+            name: "JetKVM".into(),
+            identity: directory.path().join("computer.pem"),
+            pairings: directory.path().join("tvs"),
+        };
+        // A TV with Moonlight is paired, and tvpipe has kept one that needs no app.
+        let identity = || Identity::open(&options.identity);
+        let tv = Identity::open(&directory.path().join("tv.pem"))?;
+        identity()?.pair(tv.certificate().clone())?;
+        let tv = tv.certificate().der();
+        assert_that!(identity()?.is_paired(tv), eq(true));
+        std::fs::create_dir(&options.pairings)?;
+        std::fs::write(options.pairings.join("credentials.txt"), "a TV")?;
+
+        let silence = |(), _, _| Sound {
+            samples: Vec::new(),
+            rate: 48_000,
+        };
+        let (told, events) = std::sync::mpsc::channel();
+        let tell = move |event| {
+            told.send(event).ok();
+        };
+        let (mut cast, _feed) = Cast::start(options.clone(), silence, tell)?;
+        cast.forget_tvs();
+        // The program ends, and the thread with it once it has done what it was told.
+        cast.commands = None;
+        cast.ended.recv_timeout(Duration::from_secs(10))?;
+
+        assert_that!(events.recv()?, pat!(Event::Forgot(ok(anything()))));
+        assert_that!(identity()?.is_paired(tv), eq(false));
+        assert_that!(options.pairings.exists(), eq(false));
+        Ok(())
     }
 }

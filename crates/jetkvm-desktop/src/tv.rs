@@ -5,31 +5,46 @@ use std::sync::{Arc, OnceLock};
 
 use color_eyre::eyre;
 use etcetera::BaseStrategy as _;
-use jetkvm_desktop_cast::{Cast, Codec, Event, Feed, Options, Picture, PinRequest, Sound, Status};
+use jetkvm_desktop_cast::{
+    Cast, Codec, Event, Feed, Options, Picture, PinRequest, Sound, Status, Tv as Device,
+};
 use jetkvm_desktop_client::audio::{AudioCodec, EncodedAudio};
 use jetkvm_desktop_client::session::{EncodedFrame, Tap, VideoCodec};
 use parking_lot::Mutex;
+use tokio::sync::watch;
 use winit::event_loop::EventLoopProxy;
 
 use crate::UserEvent;
 use crate::audio::codec::Decoder;
+use crate::audio::resample::Resampler;
 
 /// The name the TVs show.
 const NAME: &str = "JetKVM";
 
 /// This computer's identity to the TVs and the paired ones, in the folder the system has for
-/// what programs keep.
+/// what programs keep, and the folder for the same of the TVs that need no app.
 const IDENTITY: &str = "jetkvm-desktop/tv.pem";
+const PAIRINGS: &str = "jetkvm-desktop/tvs";
 
 /// How streaming to TVs is doing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum State {
     #[default]
     Off,
+    /// It is on, but no TV can play it yet, and why.
+    Waiting(String),
     /// It is on, and TVs can pair with it and play it.
     On(Status),
     /// It cannot run, and why.
     Failed(String),
+}
+
+/// What the connection has to do with the TVs.
+pub struct Link {
+    /// Where the sessions hand their media.
+    pub outlet: Arc<Outlet>,
+    /// Whether the sessions have to have H.264.
+    pub needs_h264: watch::Receiver<bool>,
 }
 
 /// Streaming to TVs, on or off.
@@ -43,6 +58,10 @@ pub struct Tv {
     state: State,
     /// What that thread told last, until the window has looked at it.
     news: Arc<Mutex<Option<State>>>,
+    /// Why the TVs the user wanted to forget are still paired, if they are.
+    unforgotten: Option<String>,
+    /// Whether the TV that plays needs H.264.
+    needs_h264: watch::Sender<bool>,
     proxy: EventLoopProxy<UserEvent>,
 }
 
@@ -54,13 +73,18 @@ impl Tv {
             wanted: false,
             state: State::Off,
             news: Arc::default(),
+            unforgotten: None,
+            needs_h264: watch::Sender::new(false),
             proxy,
         }
     }
 
-    /// Returns what the sessions hand their media to.
-    pub fn outlet(&self) -> Arc<Outlet> {
-        Arc::clone(&self.outlet)
+    /// Returns what the connection has to do with the TVs.
+    pub fn link(&self) -> Link {
+        Link {
+            outlet: Arc::clone(&self.outlet),
+            needs_h264: self.needs_h264.subscribe(),
+        }
     }
 
     pub fn state(&self) -> &State {
@@ -89,12 +113,14 @@ impl Tv {
 
     fn start(&self) -> eyre::Result<Cast> {
         let (news, proxy) = (Arc::clone(&self.news), self.proxy.clone());
+        let kept = etcetera::choose_base_strategy()?.data_dir();
         let options = Options {
             name: NAME.into(),
-            identity: etcetera::choose_base_strategy()?.data_dir().join(IDENTITY),
+            identity: kept.join(IDENTITY),
+            pairings: kept.join(PAIRINGS),
         };
-        let mut decoder = None;
-        let decode = move |packet, follows| decode(&mut decoder, &packet, follows);
+        let mut decoding = Decoding::default();
+        let decode = move |packet, follows, rate| decoding.decode(&packet, follows, rate);
         let wake = move |event| {
             if proxy.send_event(event).is_err() {
                 tracing::debug!("the window closed before the TV's stream");
@@ -103,9 +129,10 @@ impl Tv {
         let (cast, feed) = Cast::start(options, decode, move |event| {
             let state = match event {
                 Event::KeyframeWanted => return wake(UserEvent::TvNeedsKeyframe),
+                Event::Forgot(outcome) => return wake(UserEvent::TvsForgotten(outcome)),
                 Event::On(status) => State::On(status),
+                Event::Waiting(err) => State::Waiting(err.to_string()),
                 Event::Off => State::Off,
-                Event::Failed(err) => failed(&err.into()),
             };
             // One wake-up is enough for all the window has not looked at yet.
             if news.lock().replace(state).is_none() {
@@ -121,7 +148,35 @@ impl Tv {
     /// Looks at what the thread told last.
     pub fn take_news(&mut self) {
         if let Some(state) = self.news.lock().take() {
+            let playing = match &state {
+                State::On(status) => status.playing.as_ref(),
+                State::Off | State::Waiting(_) | State::Failed(_) => None,
+            };
+            let needed = playing.is_some_and(|playing| playing.needs_h264);
+            self.needs_h264.send_replace(needed);
             self.state = state;
+        }
+    }
+
+    /// Why the TVs the user wanted to forget are still paired, if they are.
+    pub fn unforgotten(&self) -> Option<&str> {
+        self.unforgotten.as_deref()
+    }
+
+    /// Notes whether the TVs are forgotten.
+    pub fn on_forgotten(&mut self, outcome: Result<(), String>) {
+        self.unforgotten = outcome.err();
+    }
+
+    pub fn play(&self, tv: Device) {
+        if let Some(cast) = &self.cast {
+            cast.play(tv);
+        }
+    }
+
+    pub fn stop(&self) {
+        if let Some(cast) = &self.cast {
+            cast.stop();
         }
     }
 
@@ -180,19 +235,65 @@ impl Tap for Outlet {
     }
 }
 
-/// Decodes `packet` with the `decoder` of the one before, where it `follows` on that one for
-/// the TV as well as for the JetKVM, and with a new one otherwise.
-fn decode(decoder: &mut Option<Decoder>, packet: &EncodedAudio, follows: bool) -> Sound {
-    decoder.take_if(|decoder| decoder.codec() != packet.codec || !packet.contiguous || !follows);
-    let decoder = decoder.get_or_insert_with(|| Decoder::new(packet.codec));
-    let mut samples = Vec::new();
-    decoder.decode(&packet.data, &mut samples);
-    Sound {
-        samples,
-        rate: match packet.codec {
+/// Decodes the sound for the TV.
+#[derive(Default)]
+struct Decoding {
+    decoder: Option<Decoder>,
+    resampler: Option<(Rates, Resampler)>,
+}
+
+/// The rate of the codec, and the one the TV takes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Rates {
+    codec: u32,
+    tv: u32,
+}
+
+impl Decoding {
+    /// Decodes `packet` with the decoder of the one before, where it `follows` on that one for
+    /// the TV as well as for the JetKVM, and with a new one otherwise.
+    ///
+    /// The samples have the `rate` the TV takes, if it takes only one.
+    fn decode(&mut self, packet: &EncodedAudio, follows: bool, rate: Option<u32>) -> Sound {
+        let codec = packet.codec;
+        if !packet.contiguous || !follows {
+            *self = Self::default();
+        }
+        self.decoder.take_if(|decoder| decoder.codec() != codec);
+        let decoder = self.decoder.get_or_insert_with(|| Decoder::new(codec));
+        let mut samples = Vec::new();
+        decoder.decode(&packet.data, &mut samples);
+        let own = match codec {
             AudioCodec::G722 => 16_000,
             AudioCodec::Pcmu => 8_000,
-        },
+        };
+        let Some(rate) = rate else {
+            return Sound { samples, rate: own };
+        };
+        let rates = Rates {
+            codec: own,
+            tv: rate,
+        };
+        Sound {
+            samples: self.resample(&samples, rates),
+            rate,
+        }
+    }
+
+    /// Converts `samples`, which are silence when there is no resampler for the `rates`.
+    fn resample(&mut self, samples: &[f32], rates: Rates) -> Vec<f32> {
+        self.resampler.take_if(|(known, _)| *known != rates);
+        if self.resampler.is_none() {
+            self.resampler = Resampler::new(rates.codec, rates.tv)
+                .inspect_err(|err| tracing::error!(%err, "the TV gets no sound"))
+                .ok()
+                .map(|resampler| (rates, resampler));
+        }
+        let mut converted = Vec::new();
+        if let Some((_, resampler)) = &mut self.resampler {
+            resampler.process(samples, |sample| converted.push(sample));
+        }
+        converted
     }
 }
 
@@ -214,12 +315,34 @@ mod tests {
             received: Instant::now(),
         };
         let (loud, next) = (packet(37), packet(3));
-        let afresh = decode(&mut None, &next, false).samples;
+        let afresh = Decoding::default().decode(&next, false, None).samples;
 
-        let mut decoder = None;
-        decode(&mut decoder, &loud, false);
-        expect_that!(decode(&mut decoder, &next, true).samples, not(eq(&afresh)));
-        decode(&mut decoder, &loud, true);
-        expect_that!(decode(&mut decoder, &next, false).samples, eq(&afresh));
+        let mut decoding = Decoding::default();
+        decoding.decode(&loud, false, None);
+        expect_that!(decoding.decode(&next, true, None).samples, not(eq(&afresh)));
+        decoding.decode(&loud, true, None);
+        expect_that!(decoding.decode(&next, false, None).samples, eq(&afresh));
+    }
+
+    /// A TV that takes one rate only gets as much sound at that as there was at the codec's.
+    #[gtest]
+    fn sound_has_the_rate_the_tv_takes() {
+        for (codec, bytes) in [(AudioCodec::G722, 160), (AudioCodec::Pcmu, 160)] {
+            for rate in [44_100, 48_000] {
+                let mut decoding = Decoding::default();
+                let samples: usize = (0..50)
+                    .map(|_| EncodedAudio {
+                        codec,
+                        data: (0..bytes).collect(),
+                        position: 0,
+                        contiguous: true,
+                        received: Instant::now(),
+                    })
+                    .map(|packet| decoding.decode(&packet, true, Some(rate)).samples.len())
+                    .sum();
+                let expected = usize::try_from(rate).unwrap();
+                expect_that!(samples.abs_diff(expected), lt(100));
+            }
+        }
     }
 }

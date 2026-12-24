@@ -1,13 +1,13 @@
 //! The Settings tab: what is streamed and how it is shown.
 
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Ui, pos2, vec2};
-use jetkvm_desktop_cast::PinRequest;
+use jetkvm_desktop_cast::{Failure, PinRequest, Playing, Stage, Status};
 use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_video::Scaling;
 
 use super::snapshot::{Action, Snapshot, Stream};
 use super::theme::{self, Face, Palette, mix};
-use super::view::{INSET, TEXT, floating, write};
+use super::view::{INSET, TEXT, floating, write, write_short};
 use crate::audio::AudioStatus;
 use crate::guest::{LOW_VIDEO_RATE, Services, video_rate_name};
 use crate::tv;
@@ -21,7 +21,7 @@ const PIN_DIGITS: usize = 4;
 
 /// One line of a group: its name, and what stands at its right edge.
 struct Row<'a> {
-    name: &'static str,
+    name: &'a str,
     value: Value<'a>,
 }
 
@@ -33,6 +33,8 @@ enum Value<'a> {
     },
     Choice(Vec<Choice>),
     Button {
+        /// No other button has it, wherever the list has moved this one meanwhile.
+        id: Id,
         label: &'static str,
         action: Action,
     },
@@ -134,7 +136,7 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
     ui.add_space(INSET);
 }
 
-/// Shows the switch for streaming to TVs, and what a TV needs from the user.
+/// Shows the switch for streaming to TVs, the TVs there are, and what one needs from the user.
 fn television(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut Vec<Action>) {
     let mut rows = vec![Row {
         name: "Stream to a TV",
@@ -143,42 +145,88 @@ fn television(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut
             change: Action::StreamToTvs,
         },
     }];
-    let playing;
-    let mut hint = None;
-    match &snapshot.tv {
-        tv::State::Off => {}
-        tv::State::Failed(reason) => hint = Some(reason.as_str()),
+    let hint = match &snapshot.tv {
+        tv::State::Off => None,
+        tv::State::Failed(reason) => Some(reason.clone()),
+        tv::State::Waiting(reason) => Some(format!("No TV can play yet: {reason}.")),
         tv::State::On(status) => {
-            if let Some(address) = status.streaming {
-                playing = address.to_string();
-                rows.push(Row {
-                    name: "Playing on",
-                    value: Value::Text(&playing),
-                });
-            }
-            if let Some(request) = status.pairing {
-                rows.push(Row {
-                    name: "PIN on the TV",
-                    value: Value::Pin(request),
-                });
-            } else if status.streaming.is_none() {
-                hint = Some("Open the Moonlight app on the TV and choose JetKVM.");
-            }
-            if status.paired > 0 {
-                rows.push(Row {
-                    name: "Paired TVs",
-                    value: Value::Button {
-                        label: "Forget",
-                        action: Action::ForgetTvs,
-                    },
-                });
-            }
+            rows.extend(tvs(status));
+            hint(status)
         }
-    }
+    };
     group(ui, "TV", rows, palette, actions);
-    if let Some(hint) = hint {
-        note(ui, hint, palette);
+    // Whatever the TVs do meanwhile, until forgetting them works.
+    let unforgotten = snapshot.tvs_unforgotten.as_ref();
+    let unforgotten = unforgotten.map(|reason| format!("The TVs are still paired: {reason}."));
+    for text in unforgotten.into_iter().chain(hint) {
+        note(ui, &text, palette);
     }
+}
+
+fn tvs(status: &Status) -> Vec<Row<'_>> {
+    let playing = status.playing.as_ref();
+    // One that came with Moonlight, or has not answered the search for a while
+    let other = playing.map(|playing| &playing.tv);
+    let other = other.filter(|tv| status.found.iter().all(|found| found.id != tv.id));
+    let tvs = status.found.iter().chain(other);
+    let mut rows: Vec<_> = tvs
+        .map(|tv| {
+            let (label, action) = match playing.filter(|playing| playing.tv.id == tv.id) {
+                Some(Playing { stage, .. }) => match stage {
+                    Stage::Connecting => ("Cancel", Action::StopTv),
+                    Stage::Streaming => ("Stop", Action::StopTv),
+                },
+                None => ("Play", Action::PlayOnTv(tv.clone())),
+            };
+            Row {
+                name: &tv.name,
+                value: Value::Button {
+                    id: Id::unique(("tv", &tv.id, label)),
+                    label,
+                    action,
+                },
+            }
+        })
+        .collect();
+    if let Some(request) = status.pairing {
+        rows.push(Row {
+            name: "PIN on the TV",
+            value: Value::Pin(request),
+        });
+    }
+    rows.push(Row {
+        name: "Paired TVs",
+        value: Value::Button {
+            id: Id::unique("forget"),
+            label: "Forget",
+            action: Action::ForgetTvs,
+        },
+    });
+    rows
+}
+
+/// Says what the TV is doing, what went wrong, or what the user can do.
+fn hint(status: &Status) -> Option<String> {
+    if status.pairing.is_some() {
+        return None;
+    }
+    if let Some(playing) = &status.playing {
+        let name = &playing.tv.name;
+        return match playing.stage {
+            Stage::Connecting if playing.needs_h264 => Some(format!(
+                "{name} takes only H.264, so the JetKVM is connected to anew."
+            )),
+            Stage::Connecting => Some(format!("Connecting to {name}…")),
+            Stage::Streaming => None,
+        };
+    }
+    if let Some(Failure { tv, reason }) = &status.failure {
+        return Some(format!("{tv} does not play: {reason}."));
+    }
+    Some(match &status.moonlight {
+        Some(err) => format!("Play on a TV here. The Moonlight app cannot: {err}."),
+        None => "Play on a TV here, or open the Moonlight app on one and choose JetKVM.".into(),
+    })
 }
 
 /// The rates on offer for the target's video: the automatic one, the low one for slow paths,
@@ -246,15 +294,7 @@ fn group(
                 egui::Stroke::new(1.0, palette.line),
             );
         }
-        write(
-            ui,
-            row.left_center(),
-            Align2::LEFT_CENTER,
-            name,
-            Face::Regular,
-            TEXT,
-            palette.ink,
-        );
+        write_short(ui, row.left_center(), name, row.width() * 0.7, palette.ink);
         match value {
             Value::Text(text) => {
                 write(
@@ -273,8 +313,8 @@ fn group(
                 }
             }
             Value::Choice(choices) => choose(ui, row, name, choices, palette, actions),
-            Value::Button { label, action } => {
-                if button(ui, row, label, palette) {
+            Value::Button { id, label, action } => {
+                if button(ui, row, id, label, palette) {
                     actions.push(action);
                 }
             }
@@ -288,8 +328,8 @@ fn group(
 }
 
 /// Draws `label` at the right edge of `row`; returns whether the user clicked it.
-fn button(ui: &Ui, row: Rect, label: &str, palette: &Palette) -> bool {
-    let response = ui.interact(row, Id::unique(("button", label)), Sense::click());
+fn button(ui: &Ui, row: Rect, id: Id, label: &str, palette: &Palette) -> bool {
+    let response = ui.interact(row, id, Sense::click());
     let ink = if response.hovered() {
         palette.ink
     } else {
@@ -460,7 +500,7 @@ mod tests {
         if let tv::State::On(status) = &mut snapshot.tv
             && let Some(request) = &mut status.pairing
         {
-            request.number = number;
+            *request = PinRequest(number);
         }
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(312.0, 790.0))),

@@ -1,7 +1,7 @@
 //! What crosses between the thread that owns the windows and the one that draws the side
 //! window.
 
-use jetkvm_desktop_cast::PinRequest;
+use jetkvm_desktop_cast::{PinRequest, Tv};
 use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_client::power::Offer;
 use jetkvm_desktop_client::session::VideoCodec;
@@ -40,6 +40,8 @@ pub struct Snapshot {
     /// Whether the switch for streaming to TVs is on.
     pub tv_on: bool,
     pub tv: tv::State,
+    /// Why the TVs the user wanted to forget are still paired, if they are.
+    pub tvs_unforgotten: Option<String>,
 }
 
 /// What the viewer shows.
@@ -81,6 +83,10 @@ pub enum Action {
         request: PinRequest,
         pin: String,
     },
+    /// Plays the stream on a TV that was found.
+    PlayOnTv(Tv),
+    /// Ends the stream on the TV.
+    StopTv,
     ForgetTvs,
     /// Asks for confirmation of a power action.
     Ask(Offer),

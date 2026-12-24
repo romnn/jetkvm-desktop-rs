@@ -9,7 +9,7 @@
 pub mod codec;
 mod player;
 mod playout;
-mod resample;
+pub mod resample;
 mod safety;
 mod usb;
 

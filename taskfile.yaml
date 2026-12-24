@@ -95,10 +95,14 @@ tasks:
             - COLORFGBG="${COLORFGBG:-15;0}" ast-grep scan {{.CLI_ARGS}}
 
     lint:deps:
-        desc: "check the crate boundaries in depfence.toml against the dependency graph"
+        desc: "check the crate boundaries in depfence.toml, and that releases have no FairPlay"
         cmds:
             # --strict also fails on policy entries that no longer match the graph.
             - depfence check --strict {{.CLI_ARGS}}
+            # depfence looks at the graph with every feature on, and this one is off in releases.
+            - >-
+                cargo tree --locked -p jetkvm-desktop --target all -e normal --prefix none |
+                awk '/^tvpipe-fairplay / { print "a release would have " $0; found = 1 } END { exit found || !NR }'
 
     lint:actions:
         desc: "lint the GitHub workflows"

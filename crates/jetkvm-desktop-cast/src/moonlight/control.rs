@@ -334,6 +334,18 @@ mod tests {
         Ok((Channel::new(port, &launch).or_fail()?, address))
     }
 
+    /// Lets some time pass once every datagram sent so far has arrived.
+    ///
+    /// macOS delivers them on a thread of its own, which the test's clock would overtake, and
+    /// ENet would take that for a slow network.
+    async fn pass(marker: &std::net::UdpSocket) -> std::io::Result<()> {
+        // They arrive in the order they were sent in.
+        marker.send_to(&[0], marker.local_addr()?)?;
+        marker.recv(&mut [0])?;
+        tokio::time::advance(TICK).await;
+        Ok(())
+    }
+
     /// How a TV goes.
     #[derive(Debug, Clone, Copy)]
     enum Going {
@@ -355,6 +367,7 @@ mod tests {
         let socket = std::net::UdpSocket::bind((HERE, 0))?;
         let mut tv = rusty_enet::Host::new(socket, settings).or_fail()?;
         let peer = tv.connect(address, 48, CONNECT).or_fail()?.id();
+        let marker = std::net::UdpSocket::bind((HERE, 0))?;
         let refresh = Notify::new();
         let mut stream = std::pin::pin!(async {
             if channel.join().await {
@@ -376,7 +389,7 @@ mod tests {
             tokio::select! {
                 biased;
                 () = &mut stream => fail!("the stream ended before its TV")?,
-                () = tokio::time::advance(TICK) => {}
+                passed = pass(&marker) => passed?,
             }
         }
 
@@ -391,7 +404,7 @@ mod tests {
             tokio::select! {
                 biased;
                 () = &mut stream => return Ok(gone.elapsed()),
-                () = tokio::time::advance(TICK) => {}
+                passed = pass(&marker) => passed?,
             }
         }
     }

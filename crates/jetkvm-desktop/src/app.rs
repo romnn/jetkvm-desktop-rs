@@ -405,6 +405,7 @@ impl App {
                 .map(|_| self.side_on_top),
             tv_on: self.tv.is_switched_on(),
             tv: self.tv.state().clone(),
+            tvs_unforgotten: self.tv.unforgotten().map(ToOwned::to_owned),
         }
     }
 
@@ -830,6 +831,8 @@ impl App {
                 });
             }
             Action::EnterPin { request, pin } => self.tv.enter_pin(request, pin),
+            Action::PlayOnTv(tv) => self.tv.play(tv),
+            Action::StopTv => self.tv.stop(),
             Action::ForgetTvs => self.tv.forget_tvs(),
             Action::Ask(offer) => self.ask(event_loop, offer),
             Action::Answer { question, send } => {
@@ -1280,7 +1283,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.proxy.clone(),
                     broker,
                     self.playback.audio,
-                    self.tv.outlet(),
+                    self.tv.link(),
                 ));
                 if self.side_at_start {
                     self.show_side(event_loop, false);
@@ -1391,6 +1394,7 @@ impl ApplicationHandler<UserEvent> for App {
                 event_loop.exit();
             }
             UserEvent::PowerSent(outcome) => self.machine.on_sent(outcome),
+            UserEvent::TvsForgotten(outcome) => self.tv.on_forgotten(outcome),
             // Neither of the TV's two changes the viewer.
             UserEvent::TvNews => {
                 self.tv.take_news();

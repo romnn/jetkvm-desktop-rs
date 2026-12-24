@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use egui::text::LayoutJob;
+use egui::text::{LayoutJob, TextWrapping};
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Response, Sense, Ui, pos2, vec2};
 
 use super::metrics::Metrics;
@@ -139,6 +139,13 @@ pub fn write(
 ) -> Rect {
     let job = LayoutJob::single_section(text.to_owned(), face.format(size, color));
     write_job(ui, position, anchor, job)
+}
+
+/// Writes `text` from `position` on, its middle at that height, and cuts it off at `width`.
+pub fn write_short(ui: &Ui, position: egui::Pos2, text: &str, width: f32, color: Color32) {
+    let mut job = LayoutJob::single_section(text.to_owned(), Face::Regular.format(TEXT, color));
+    job.wrap = TextWrapping::truncate_at_width(width);
+    write_job(ui, position, Align2::LEFT_CENTER, job);
 }
 
 /// Writes a number in digits that stand still, then its unit.

@@ -134,6 +134,8 @@ pub enum UserEvent {
     TvNews,
     /// The TV that plays needs a keyframe to start or go on.
     TvNeedsKeyframe,
+    /// The paired TVs are forgotten, or why they are not.
+    TvsForgotten(Result<(), String>),
     /// The power action sent last ended: sent, or why its outcome is unknown.
     PowerSent(Result<(), String>),
     /// The user did something in the side window.

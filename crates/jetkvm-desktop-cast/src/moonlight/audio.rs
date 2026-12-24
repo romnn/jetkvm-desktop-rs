@@ -75,7 +75,7 @@ pub(crate) async fn play<P>(stream: &Stream, mut port: Port, sounds: &mut Sounds
         if !port.is_ready() {
             continue;
         }
-        let Sound { samples, rate } = sounds.decode(packet);
+        let Sound { samples, rate } = sounds.decode(packet, None);
         if encoder.as_ref().is_none_or(|encoder| encoder.rate != rate) {
             encoder = Encoder::new(rate, stream.format.sound_ms);
         }

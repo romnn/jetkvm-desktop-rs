@@ -1,6 +1,7 @@
 # 23. A TV plays the stream with Moonlight, from a crate of its own
 
-**Status:** proposed · **Date:** 2026-12-23
+**Status:** proposed, extended by [ADR 24](0024-tvs-without-an-app-through-tvpipe.md) ·
+**Date:** 2026-12-23
 
 Extends [ADR 2](0002-only-the-app-crate-knows-the-ui-toolkit.md) with a crate.
 
@@ -56,8 +57,9 @@ The app connects it to the sessions, in `tv.rs`, and to the side window's settin
   A machine that is not paired gets a few of the web server's connections at a time, one request on
   each, and nothing of a stream's control channel, which takes only what comes from the address of
   the stream's TV.
-  Forgetting the TVs ends all there is of them, and serving them begins anew once the file no longer
-  names them; while it cannot be written, streaming stays off and says why.
+  Forgetting the TVs changes the file at once, so it holds also when the app quits right after.
+  It ends all there is of them, and when the file cannot be written, the settings say that the TVs are
+  still paired.
   A TV is paired only once the file names it.
 - **One task owns a stream, from its first port to its last.**
   It opens all ports before it tells the TV that it plays, and closes all of them before the next
@@ -71,8 +73,8 @@ The app connects it to the sessions, in `tv.rs`, and to the side window's settin
   when streaming is switched on, and ends as a whole before the thread reports that it is off.
   The thread does what the window tells it in that order, on, off and forgetting the TVs alike.
 - **Only the thread knows how it is doing.**
-  It reports on, off or failed, and what the TVs do, whenever that changed.
-  The settings show the last report, and the switch shows what the user wants unless that failed.
+  It reports on or off, what the TVs do, and what keeps Moonlight from playing, whenever that changed.
+  The settings show the last report, and the switch shows what the user wants.
   A TV's request for a PIN has a number, so a PIN is typed and entered for that request alone.
 - **The protocol follows [moonshine](https://github.com/hgaiser/moonshine)**, a host in Rust under the
   BSD 2-Clause License.
@@ -102,8 +104,8 @@ RTSP is read by hand, as Moonlight's leaves out what the general parsers require
 - The vector that encrypts the sound repeats every 65,536 packets, about five and a half minutes, as
   the TV computes it from a number of 16 bits.
 - Moonlight controls nothing on the target: its input is ignored.
-- The ports are Moonlight's and cannot be chosen, so Sunshine cannot run on the same computer
-  meanwhile.
+- The ports are Moonlight's and cannot be chosen, so no TV can play with Moonlight while Sunshine runs
+  on the same computer.
 - Chromecasts without Google TV and Fire TV devices with Vega OS have no Moonlight.
 - The sound is speech-grade, as the JetKVM's is.
 

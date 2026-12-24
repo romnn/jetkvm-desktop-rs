@@ -18,3 +18,6 @@ linked statically and licensed under the GNU Lesser General Public License versi
 The Linux binaries also contain the stubs through which FFmpeg calls libva, generated from the
 templates of [Implib.so](https://github.com/yugr/Implib.so) and licensed under the MIT licence in
 [`Implib.so-LICENSE.txt`](Implib.so-LICENSE.txt).
+
+The binaries for every system contain [tvpipe](https://github.com/mitsuhiko/tvpipe), licensed under the
+Apache License 2.0 in [`tvpipe-LICENSE.txt`](tvpipe-LICENSE.txt), without its FairPlay part.

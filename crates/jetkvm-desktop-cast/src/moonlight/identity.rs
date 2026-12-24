@@ -3,7 +3,6 @@
 //! One file holds all of it as PEM: the computer's RSA key and certificate, which the TVs
 //! remember, and then the certificate of each paired TV.
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use aws_lc_rs::digest;
@@ -13,6 +12,7 @@ use aws_lc_rs::signature::{
 };
 use pem::Pem;
 use rcgen::{CertificateParams, KeyPair, PKCS_RSA_SHA256, RsaKeySize};
+use tokio_rustls::rustls;
 use x509_parser::prelude::{FromDer as _, X509Certificate};
 
 const CERTIFICATE: &str = "CERTIFICATE";
@@ -20,7 +20,7 @@ const PRIVATE_KEY: &str = "PRIVATE KEY";
 
 /// Why the computer's identity cannot be used.
 #[derive(Debug, thiserror::Error)]
-pub enum IdentityError {
+pub(crate) enum IdentityError {
     /// The file cannot be read.
     #[error("reading {path} failed")]
     Read {
@@ -48,6 +48,9 @@ pub enum IdentityError {
     /// A new key or certificate cannot be made.
     #[error("creating a key and certificate failed")]
     Create(#[from] rcgen::Error),
+    /// The certificate does not work for TLS.
+    #[error("the computer's certificate cannot be used")]
+    Certificate(#[source] rustls::Error),
 }
 
 /// An X.509 certificate with an RSA key.
@@ -164,18 +167,8 @@ impl Identity {
                     .map(|certificate| Pem::new(CERTIFICATE, certificate.der.clone())),
             )
             .collect();
-        let write = || {
-            let directory = self.path.parent().unwrap_or(Path::new("."));
-            std::fs::create_dir_all(directory)?;
-            // A temporary file is its owner's alone on Unix, and lies in the user's own
-            // directory on Windows.
-            let mut file = tempfile::NamedTempFile::new_in(directory)?;
-            file.write_all(pem::encode_many(&blocks).as_bytes())?;
-            file.as_file().sync_all()?;
-            file.persist(&self.path)?;
-            Ok(())
-        };
-        write().map_err(|source| IdentityError::Write {
+        let text = pem::encode_many(&blocks);
+        crate::replace_file(&self.path, text.as_bytes()).map_err(|source| IdentityError::Write {
             path: self.path.clone(),
             source,
         })
@@ -209,10 +202,6 @@ impl Identity {
         Some(signature)
     }
 
-    pub(crate) fn paired(&self) -> &[Certificate] {
-        &self.paired
-    }
-
     pub(crate) fn is_paired(&self, certificate: &[u8]) -> bool {
         self.paired.iter().any(|tv| tv.der == certificate)
     }
@@ -225,9 +214,20 @@ impl Identity {
         self.replace_paired(self.paired.iter().cloned().chain([tv]).collect())
     }
 
-    /// Forgets every paired TV, unless that cannot be saved.
-    pub(crate) fn forget_all(&mut self) -> Result<(), IdentityError> {
-        self.replace_paired(Vec::new())
+    /// Forgets every TV paired in the file at `path`, unless that cannot be saved.
+    pub(crate) fn forget_all(path: &Path) -> Result<(), IdentityError> {
+        let text = match std::fs::read(path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(source) => {
+                return Err(IdentityError::Read {
+                    path: path.to_owned(),
+                    source,
+                });
+            }
+        };
+        // No TV can play with a damaged file, so there is none to forget.
+        Self::parse(path, &text).map_or(Ok(()), |mut identity| identity.replace_paired(Vec::new()))
     }
 
     fn replace_paired(&mut self, paired: Vec<Certificate>) -> Result<(), IdentityError> {
@@ -252,7 +252,7 @@ mod tests {
         let tv = Identity::open(&directory.path().join("tv.pem"))?;
         identity.pair(tv.certificate().clone())?;
 
-        let mut again = Identity::open(&path)?;
+        let again = Identity::open(&path)?;
         assert_that!(again.id(), eq(&identity.id()));
         assert_that!(again.is_paired(tv.certificate().der()), eq(true));
         let signature = again.sign(b"message").or_fail()?;
@@ -273,8 +273,8 @@ mod tests {
             );
         }
 
-        again.forget_all()?;
-        assert_that!(Identity::open(&path)?.paired(), is_empty());
+        Identity::forget_all(&path)?;
+        assert_that!(Identity::open(&path)?.paired, is_empty());
         Ok(())
     }
 
@@ -289,10 +289,10 @@ mod tests {
         std::fs::remove_file(&path)?;
         std::fs::create_dir(&path)?;
         assert_that!(identity.pair(tv.certificate().clone()), err(anything()));
-        assert_that!(identity.paired(), is_empty());
+        assert_that!(identity.paired, is_empty());
         std::fs::remove_dir(&path)?;
         identity.pair(tv.certificate().clone())?;
-        assert_that!(identity.paired(), len(eq(1)));
+        assert_that!(identity.paired, len(eq(1)));
         Ok(())
     }
 
@@ -307,6 +307,19 @@ mod tests {
             some(matches_pattern!(IdentityError::Malformed { .. }))
         );
         assert_that!(std::fs::read_to_string(&path)?, eq("not a key"));
+        Ok(())
+    }
+
+    /// Forgetting the TVs says when it could not: a file that cannot be read may still name them.
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_forgotten() -> googletest::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("computer.pem");
+        assert_that!(Identity::forget_all(&path), ok(anything()));
+
+        // A directory is in the file's place.
+        std::fs::create_dir(&path)?;
+        assert_that!(Identity::forget_all(&path), err(anything()));
         Ok(())
     }
 }
