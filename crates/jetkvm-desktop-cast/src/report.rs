@@ -123,7 +123,7 @@ mod tests {
         assert_that!(reports.get(), eq(2));
         {
             // Only one TV can ask at a time, and the one that is refused changes nothing.
-            let mut two = Box::pin(report.ask_pin());
+            let mut two = std::pin::pin!(report.ask_pin());
             assert_that!(two.as_mut().poll(&mut context), eq(&Poll::Ready(None)));
         }
         assert_that!(asked(), some(eq(first)));
@@ -136,7 +136,7 @@ mod tests {
         assert_that!(asked(), none());
         {
             // The next one asks before the first one goes on.
-            let mut two = Box::pin(report.ask_pin());
+            let mut two = std::pin::pin!(report.ask_pin());
             assert_that!(two.as_mut().poll(&mut context).is_pending(), eq(true));
             let entered = one.as_mut().poll(&mut context);
             assert_that!(entered, eq(&Poll::Ready(Some("1234".into()))));
