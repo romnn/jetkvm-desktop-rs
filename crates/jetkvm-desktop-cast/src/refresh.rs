@@ -21,8 +21,8 @@ const SOURCE_REFRESH: Duration = Duration::from_secs(3);
 /// What a TV has of the pictures, and when it may ask for one to start at.
 #[derive(Debug)]
 pub(crate) struct Refresh {
-    /// Whether the TV has every picture the next one builds on.
-    current: bool,
+    /// Since when the TV has missed a picture the next one builds on, unless it has every one.
+    lost: Option<Instant>,
     /// When it may ask again, and how long it waits after that.
     next: Instant,
     pause: Duration,
@@ -32,7 +32,7 @@ impl Refresh {
     /// Begins with a TV that has nothing yet and may ask at once.
     pub(crate) fn new() -> Self {
         Self {
-            current: false,
+            lost: Some(Instant::now()),
             next: Instant::now(),
             pause: FIRST_PAUSE,
         }
@@ -40,33 +40,41 @@ impl Refresh {
 
     /// Whether the TV has every picture the next one builds on.
     pub(crate) fn is_current(&self) -> bool {
-        self.current
+        self.lost.is_none()
+    }
+
+    /// Since when the TV has waited for a picture to start at, unless it has every picture the
+    /// next one builds on.
+    pub(crate) fn lost_since(&self) -> Option<Instant> {
+        self.lost
     }
 
     /// Notes what is missing before the next unit: at its source unless it is `contiguous`, or
     /// `after_drop` because the feed left out the one before.
     pub(crate) fn note_gaps(&mut self, contiguous: bool, after_drop: bool) {
-        if !contiguous && self.current {
+        if !contiguous && self.is_current() {
             self.next = self.next.max(Instant::now() + SOURCE_REFRESH);
         }
-        self.current &= contiguous && !after_drop;
+        if !contiguous || after_drop {
+            self.lose();
+        }
     }
 
     /// Notes that the TV gets a picture it can start at.
     pub(crate) fn start(&mut self) {
-        self.current = true;
+        self.lost = None;
     }
 
-    /// Notes that the TV misses a picture.
+    /// Notes that the TV misses a picture, from now on unless it missed one already.
     pub(crate) fn lose(&mut self) {
-        self.current = false;
+        self.lost.get_or_insert_with(Instant::now);
     }
 
     /// Whether to ask for a picture to start at now: the TV needs one, and did not ask just
     /// before.
     pub(crate) fn is_due(&mut self) -> bool {
         let now = Instant::now();
-        let due = !self.current && now >= self.next;
+        let due = self.lost.is_some() && now >= self.next;
         if due {
             self.next = now + self.pause;
             self.pause = (self.pause * 2).min(LAST_PAUSE);
@@ -131,5 +139,24 @@ mod tests {
         refresh.start();
         refresh.note_gaps(true, true);
         assert_that!(refresh.is_due(), eq(true));
+    }
+
+    /// A TV waits from the first picture it misses, however many more it misses, until it gets
+    /// one to start at.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_lasts_from_the_first_loss_to_the_next_start() {
+        let mut refresh = Refresh::new();
+        refresh.start();
+        assert_that!(refresh.lost_since(), none());
+
+        let lost = Instant::now();
+        refresh.lose();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        refresh.lose();
+        refresh.note_gaps(false, true);
+        assert_that!(refresh.lost_since(), some(eq(lost)));
+
+        refresh.start();
+        assert_that!(refresh.lost_since(), none());
     }
 }

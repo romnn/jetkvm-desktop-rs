@@ -1,5 +1,5 @@
-//! What the thread knows of Moonlight's TVs while it is switched on: the identity and the paired
-//! ones, and the pairing and the launch underway.
+//! What the thread knows of Moonlight's TVs while it is switched on: the identity, and the pairing
+//! and the launch underway.
 //!
 //! A new one begins each time the TVs are to be served, so nothing of them is left when that
 //! ends.
@@ -89,7 +89,6 @@ impl<'a> Host<'a> {
         codec: watch::Receiver<Option<Codec>>,
         report: &'a Report<'a>,
     ) -> Self {
-        report.change(|status| status.paired = identity.paired().len());
         let state = State {
             identity,
             pairing: None,
@@ -155,8 +154,6 @@ impl<'a> Host<'a> {
             .inspect_err(|err| tracing::error!(?err, "a TV cannot be paired"))
             .map_err(|_| PairingError::Unsaved)?;
         tracing::info!(%tv, "paired a TV");
-        let paired = state.identity.paired().len();
-        self.report.change(|status| status.paired = paired);
         Ok(())
     }
 

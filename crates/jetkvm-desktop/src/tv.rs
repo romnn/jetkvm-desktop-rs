@@ -126,7 +126,6 @@ impl Tv {
                 Event::KeyframeWanted => return wake(UserEvent::TvNeedsKeyframe),
                 Event::On(status) => State::On(status),
                 Event::Off => State::Off,
-                Event::Failed(err) => failed(&err.into()),
             };
             // One wake-up is enough for all the window has not looked at yet.
             if news.lock().replace(state).is_none() {

@@ -2159,6 +2159,7 @@ dependencies = [
  "indoc",
  "mdns-sd",
  "opus-rs",
+ "parking_lot 0.13.0",
  "pem",
  "rcgen",
  "rusty_enet",

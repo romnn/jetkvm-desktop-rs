@@ -33,6 +33,8 @@ enum Value<'a> {
     },
     Choice(Vec<Choice>),
     Button {
+        /// What it is for, which no other button is.
+        subject: &'a str,
         label: &'static str,
         action: Action,
     },
@@ -159,13 +161,13 @@ fn television(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut
 
 fn tvs(status: &Status) -> Vec<Row<'_>> {
     let playing = status.playing.as_ref();
-    let is_listed = |playing: &&Playing| status.found.contains(&playing.tv);
     // One that came with Moonlight, or has not answered the search for a while
-    let other = playing.filter(|playing| !is_listed(playing));
-    let tvs = status.found.iter().chain(other.map(|playing| &playing.tv));
+    let other = playing.map(|playing| &playing.tv);
+    let other = other.filter(|tv| status.found.iter().all(|found| found.id != tv.id));
+    let tvs = status.found.iter().chain(other);
     let mut rows: Vec<_> = tvs
         .map(|tv| {
-            let (label, action) = match playing.filter(|playing| playing.tv == *tv) {
+            let (label, action) = match playing.filter(|playing| playing.tv.id == tv.id) {
                 Some(Playing { stage, .. }) => match stage {
                     Stage::Connecting => ("Cancel", Action::StopTv),
                     Stage::Streaming => ("Stop", Action::StopTv),
@@ -174,7 +176,11 @@ fn tvs(status: &Status) -> Vec<Row<'_>> {
             };
             Row {
                 name: &tv.name,
-                value: Value::Button { label, action },
+                value: Value::Button {
+                    subject: &tv.id,
+                    label,
+                    action,
+                },
             }
         })
         .collect();
@@ -184,15 +190,14 @@ fn tvs(status: &Status) -> Vec<Row<'_>> {
             value: Value::Pin(request),
         });
     }
-    if status.paired > 0 || status.has_pairings {
-        rows.push(Row {
-            name: "Paired TVs",
-            value: Value::Button {
-                label: "Forget",
-                action: Action::ForgetTvs,
-            },
-        });
-    }
+    rows.push(Row {
+        name: "Paired TVs",
+        value: Value::Button {
+            subject: "paired",
+            label: "Forget",
+            action: Action::ForgetTvs,
+        },
+    });
     rows
 }
 
@@ -214,10 +219,8 @@ fn hint(status: &Status) -> Option<String> {
     if let Some(Failure { tv, reason }) = &status.failure {
         return Some(format!("{tv} does not play: {reason}."));
     }
-    Some(match status.taken_port {
-        Some(port) => format!(
-            "Play on a TV here. The Moonlight app cannot, while another program uses port {port}."
-        ),
+    Some(match &status.moonlight {
+        Some(err) => format!("Play on a TV here. The Moonlight app cannot: {err}."),
         None => "Play on a TV here, or open the Moonlight app on one and choose JetKVM.".into(),
     })
 }
@@ -306,14 +309,13 @@ fn group(
                 }
             }
             Value::Choice(choices) => choose(ui, row, name, choices, palette, actions),
-            Value::Button { label, action } => {
-                if button(
-                    ui,
-                    row,
-                    Id::unique(("button", title, index)),
-                    label,
-                    palette,
-                ) {
+            Value::Button {
+                subject,
+                label,
+                action,
+            } => {
+                // Not by its place, as the list may move between press and release.
+                if button(ui, row, Id::unique(("button", subject)), label, palette) {
                     actions.push(action);
                 }
             }

@@ -26,6 +26,7 @@ hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"
 indoc = "2.0.8"
 mdns-sd = "0.22.1"
 opus-rs = "0.1.42"
+parking_lot = "0.13.0"
 pem = "4.0.1"
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 rusty_enet = "0.4.1"

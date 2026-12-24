@@ -16,8 +16,8 @@ mod web;
 
 use std::cell::OnceCell;
 use std::convert::Infallible;
+use std::error::Error;
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::Path;
 use std::time::Duration;
 
 use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
@@ -25,12 +25,12 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
 use crate::moonlight::host::Host;
-use crate::moonlight::identity::Identity;
+use crate::moonlight::identity::IdentityError;
 use crate::playback::Order;
 use crate::report::Report;
-use crate::{CastError, Codec, FAREWELL, Options};
+use crate::{Codec, FAREWELL, MoonlightError};
 
-pub use identity::IdentityError;
+pub(crate) use identity::IdentityFile;
 
 /// The ports Moonlight expects, all counted from the first.
 const HTTP_PORT: u16 = 47989;
@@ -68,7 +68,7 @@ impl Ports {
             };
             let ports = ports.await;
             let taken = ports.as_ref().err().copied();
-            report.change(|status| status.taken_port = taken);
+            report.change(|status| status.moonlight = taken.map(MoonlightError::TakenPort));
             if let Ok(ports) = ports {
                 return ports;
             }
@@ -87,39 +87,50 @@ impl Ports {
 /// Is there for the paired TVs, and those that pair, and orders the streams they launch, until
 /// it is dropped, and with it every connection and what a TV launched.
 ///
+/// While it cannot be, it reports why, and the TVs that need no app play without it.
 /// What tells the TVs of this computer meanwhile goes to `advertised`, for whoever drops it to
 /// end.
 pub(crate) async fn serve(
-    options: &Options,
-    forgetting: &mut bool,
+    name: &str,
+    identity: &mut IdentityFile,
     codec: watch::Receiver<Option<Codec>>,
     report: &Report<'_>,
     orders: mpsc::UnboundedSender<Order>,
     advertised: &OnceCell<ServiceDaemon>,
-) -> Result<Infallible, CastError> {
-    // The ports first: whoever has them is the one to read and write the identity.
-    let ports = Ports::open(report).await;
-    let identity = open_identity(&options.identity, forgetting)?;
-    let tls = web::tls(&identity).map_err(CastError::Certificate)?;
-    let host = Host::new(&options.name, identity, codec, report);
-    if let Some(daemon) = advertise(&host) {
-        advertised.get_or_init(|| daemon);
+) -> Infallible {
+    let served: Result<Infallible, IdentityError> = async {
+        // The ports first: of two copies of the program, the one that has them creates the
+        // identity and pairs the TVs.
+        let ports = Ports::open(report).await;
+        let identity = identity.open()?;
+        let tls = web::tls(&identity).map_err(IdentityError::Certificate)?;
+        let host = Host::new(name, identity, codec, report);
+        if let Some(daemon) = advertise(&host) {
+            advertised.get_or_init(|| daemon);
+        }
+        tokio::select! {
+            never = web::serve(&host, &ports.http, &ports.https, tls) => match never {},
+            never = rtsp::serve(&host, &ports.rtsp, orders) => match never {},
+        }
     }
-    tokio::select! {
-        never = web::serve(&host, &ports.http, &ports.https, tls) => match never {},
-        never = rtsp::serve(&host, &ports.rtsp, orders) => match never {},
-    }
+    .await;
+    let Err(err) = served;
+    let reason = describe(&err);
+    tracing::warn!(reason, "no TV with Moonlight can play the stream");
+    report.change(|status| status.moonlight = Some(MoonlightError::Identity(reason)));
+    std::future::pending().await
 }
 
-/// Reads the identity in the file at `path`, without its TVs while they are to be forgotten,
-/// which is done once the file says so.
-fn open_identity(path: &Path, forgetting: &mut bool) -> Result<Identity, IdentityError> {
-    let mut identity = Identity::open(path)?;
-    if *forgetting {
-        identity.forget_all()?;
-        *forgetting = false;
+/// Says what `err` is and what caused it, in one line.
+fn describe(err: &dyn Error) -> String {
+    let mut text = err.to_string();
+    let mut cause = err.source();
+    while let Some(err) = cause {
+        text.push_str(": ");
+        text.push_str(&err.to_string());
+        cause = err.source();
     }
-    Ok(identity)
+    text
 }
 
 /// Opens `port`, or returns it when that fails.
@@ -179,39 +190,5 @@ fn is_local(address: IpAddr) -> bool {
         }
         // The ports are open for IPv4 alone.
         IpAddr::V6(_) => false,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use googletest::prelude::*;
-
-    /// TVs the user has forgotten stay forgotten when their file cannot be written at first: it
-    /// is written the next time, before anything reads who is in it.
-    #[test]
-    fn forgotten_tvs_stay_forgotten() -> googletest::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("computer.pem");
-        let tv = Identity::open(&directory.path().join("tv.pem"))?;
-        Identity::open(&path)?.pair(tv.certificate().clone())?;
-        let mut forgetting = true;
-
-        // A directory is in the file's place for a while.
-        let kept = directory.path().join("kept.pem");
-        std::fs::rename(&path, &kept)?;
-        std::fs::create_dir(&path)?;
-        assert_that!(
-            open_identity(&path, &mut forgetting).err(),
-            some(anything())
-        );
-        std::fs::remove_dir(&path)?;
-        std::fs::rename(&kept, &path)?;
-        assert_that!(Identity::open(&path)?.paired(), len(eq(1)));
-
-        assert_that!(open_identity(&path, &mut forgetting)?.paired(), is_empty());
-        assert_that!(forgetting, eq(false));
-        assert_that!(Identity::open(&path)?.paired(), is_empty());
-        Ok(())
     }
 }

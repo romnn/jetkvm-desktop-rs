@@ -267,8 +267,9 @@ Without an app on the TV:
 - **The JetKVM has to send H.264**, the only video these TVs are sent.
   If it sends H.265, the app connects to it once more, which interrupts the viewer for a moment and ends
   running transfers.
-- **Some TVs may insist on Apple's FairPlay**, which the releases do not have; the Apple TV 4K this was
-  tried on, with tvOS 27, does not.
+- **Some TVs may insist on Apple's FairPlay**, which the releases do not have.
+  An Apple TV 4K with tvOS 27 did not when [tvpipe](https://github.com/mitsuhiko/tvpipe), the library
+  behind this, was tried on it by itself.
   It is available to those who build from source, as LGPL code:
 
     ```sh

@@ -23,7 +23,8 @@ mod report;
 mod sounds;
 mod worker;
 
-use std::path::PathBuf;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
@@ -31,12 +32,11 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
+use crate::moonlight::IdentityFile;
 use crate::pictures::Pictures;
-use crate::receivers::Receivers;
+use crate::receivers::{Pairings, Receivers};
 use crate::sounds::Sounds;
 use crate::worker::Worker;
-
-pub use moonlight::IdentityError;
 
 /// How many pictures wait for the TV before newer ones are dropped.
 const PICTURES: usize = 8;
@@ -97,19 +97,28 @@ pub struct PinRequest(pub u64);
 pub struct Status {
     /// The TV that waits for its PIN, for [`Cast::enter_pin`].
     pub pairing: Option<PinRequest>,
-    /// How many TVs are paired with Moonlight.
-    pub paired: usize,
-    /// Whether there may be a paired TV that needs no app.
-    pub has_pairings: bool,
-    /// The port another program has and no TV with Moonlight can play without, which is tried
-    /// again meanwhile.
-    pub taken_port: Option<u16>,
+    /// Why no TV with Moonlight can play the stream, while those that need no app can.
+    pub moonlight: Option<MoonlightError>,
     /// The TVs on the network that need no app, for [`Cast::play`].
     pub found: Vec<Tv>,
     /// The TV that plays the stream, or is about to.
     pub playing: Option<Playing>,
     /// Why the TV that was to play last does not.
     pub failure: Option<Failure>,
+}
+
+/// Why no TV with Moonlight can play the stream.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum MoonlightError {
+    /// Another program has this port, which is tried again every few seconds.
+    #[error("another program uses port {0}")]
+    TakenPort(u16),
+    /// The file with this computer's identity and its paired TVs cannot be read, written or
+    /// used, in the words of what failed.
+    ///
+    /// It is tried again when the TVs are forgotten, and when streaming is switched on.
+    #[error("{0}")]
+    Identity(String),
 }
 
 /// A TV.
@@ -164,7 +173,7 @@ pub enum TvError {
     #[error("the PIN was not right")]
     WrongPin,
     /// It showed the PIN for as long as it does.
-    #[error("the TV stopped waiting for the PIN")]
+    #[error("the pairing ended before it was done, so try again and enter the PIN soon")]
     PinExpired,
     /// Another TV waits for its PIN.
     #[error("another TV waits for its PIN")]
@@ -178,7 +187,7 @@ pub enum TvError {
     /// It takes AirPlay only with Apple's copy protection.
     #[error("the TV requires FairPlay, which this build does not have")]
     FairPlay,
-    /// It was ready, but nothing came that it can start with.
+    /// It waited for a picture it can start at, and none came for too long.
     #[error("no H.264 picture came from the JetKVM, the only video the TV takes")]
     NoPicture,
     /// Anything else, in the words of the library that speaks to it.
@@ -188,32 +197,20 @@ pub enum TvError {
 
 /// What a [`Cast`] tells whoever started it.
 ///
-/// The last of [`On`](Self::On), [`Off`](Self::Off) and [`Failed`](Self::Failed) is how it is
-/// doing.
+/// The last of [`On`](Self::On) and [`Off`](Self::Off) is how it is doing.
 #[derive(Debug)]
 pub enum Event {
     /// It is switched on, or what the TVs do with it changed.
     On(Status),
     /// It is switched off.
     Off,
-    /// It switched itself off, as it could not go on.
-    Failed(CastError),
     /// A TV needs a keyframe to start or go on.
     KeyframeWanted,
 }
 
-/// Why a [`Cast`] cannot run.
+/// Why a [`Cast`] cannot start.
 #[derive(Debug, thiserror::Error)]
 pub enum CastError {
-    /// The computer's identity cannot be used.
-    #[error(transparent)]
-    Identity(#[from] IdentityError),
-    /// The computer's certificate does not work for TLS.
-    #[error("the computer's certificate cannot be used")]
-    Certificate(#[source] tokio_rustls::rustls::Error),
-    /// The pairings with the TVs that need no app cannot be forgotten.
-    #[error("the pairings with the TVs cannot be removed")]
-    Pairings(#[source] std::io::Error),
     /// The thread or its runtime cannot start.
     #[error("starting the thread for the TVs failed")]
     Thread(#[source] std::io::Error),
@@ -326,7 +323,7 @@ impl Cast {
     /// # Errors
     ///
     /// Returns [`CastError::Thread`] when the thread cannot start.
-    /// Whatever fails later arrives as [`Event::Failed`].
+    /// Whatever fails later is in the [`Status`], and ends at most one way to the TVs.
     pub fn start<P: Send + 'static>(
         options: Options,
         decode: impl FnMut(P, bool, Option<u32>) -> Sound + Send + 'static,
@@ -339,9 +336,12 @@ impl Cast {
         let (commands, received) = mpsc::unbounded_channel();
         let (pictures, fed_pictures) = Queue::new(PICTURES);
         let (sounds, fed_sounds) = Queue::new(SOUNDS);
+        let pairings = Pairings::new(options.pairings);
         let worker = Worker {
-            receivers: Receivers::new(options.pairings.clone()),
-            options,
+            name: options.name,
+            identity: IdentityFile::new(options.identity),
+            receivers: Receivers::new(Arc::clone(&pairings)),
+            pairings,
             events: Box::new(events),
             commands: received,
             pictures: Pictures::new(fed_pictures),
@@ -350,7 +350,6 @@ impl Cast {
                 decode: Box::new(decode),
                 next: None,
             },
-            forgetting: false,
         };
         let (end, ended) = std::sync::mpsc::channel();
         std::thread::Builder::new()
@@ -371,9 +370,7 @@ impl Cast {
 
     /// Lets the TVs on the network play the stream, or ends that; never waits.
     ///
-    /// The thread tells with [`Event::On`], [`Event::Off`] or [`Event::Failed`] what became of
-    /// it.
-    /// Switching it on after a failure tries again.
+    /// The thread tells with [`Event::On`] or [`Event::Off`] what became of it.
     pub fn switch(&self, on: bool) {
         self.send(Command::Switch(on));
     }
@@ -394,6 +391,9 @@ impl Cast {
     }
 
     /// Forgets every paired TV, and ends the stream.
+    ///
+    /// None of them plays again without pairing anew, also when the program ends right after,
+    /// and whether it is switched on or off.
     pub fn forget_tvs(&self) {
         self.send(Command::ForgetTvs);
     }
@@ -405,6 +405,19 @@ impl Cast {
             tracing::debug!("the thread for the TVs has ended");
         }
     }
+}
+
+/// Replaces the file at `path` in one step, readable by its owner alone.
+fn replace_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let directory = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(directory)?;
+    // A temporary file is its owner's alone on Unix, and lies in the user's own directory on
+    // Windows.
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    file.write_all(contents)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -437,6 +450,39 @@ mod tests {
         let dropped = Instant::now();
         std::mem::drop(cast);
         assert_that!(dropped.elapsed(), lt(2 * QUIT));
+        Ok(())
+    }
+
+    /// The TVs are forgotten when that is the last thing asked before the program ends, over
+    /// both ways to one, and without Moonlight's ports or a search for TVs.
+    #[test]
+    fn forgetting_holds_when_the_program_ends_right_after() -> googletest::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let options = Options {
+            name: "JetKVM".into(),
+            identity: directory.path().join("computer.pem"),
+            pairings: directory.path().join("tvs"),
+        };
+        // A TV with Moonlight is paired, and tvpipe has kept one that needs no app.
+        let identity = || IdentityFile::new(options.identity.clone());
+        let tv = IdentityFile::new(directory.path().join("tv.pem")).open()?;
+        identity().open()?.pair(tv.certificate().clone())?;
+        assert_that!(identity().open()?.paired()?, len(eq(1)));
+        std::fs::create_dir(&options.pairings)?;
+        std::fs::write(options.pairings.join("credentials.txt"), "a TV")?;
+
+        let silence = |(), _, _| Sound {
+            samples: Vec::new(),
+            rate: 48_000,
+        };
+        let (mut cast, _feed) = Cast::start(options.clone(), silence, |_| ())?;
+        cast.forget_tvs();
+        // The program ends, and the thread with it once it has done what it was told.
+        cast.commands = None;
+        cast.ended.recv_timeout(Duration::from_secs(10))?;
+
+        assert_that!(identity().open()?.paired()?, is_empty());
+        assert_that!(options.pairings.exists(), eq(false));
         Ok(())
     }
 }

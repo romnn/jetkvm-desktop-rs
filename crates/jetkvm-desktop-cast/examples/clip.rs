@@ -85,21 +85,17 @@ fn main() -> eyre::Result<()> {
         for (index, data) in pictures.iter().enumerate() {
             for event in received.try_iter() {
                 println!("{event:?}");
-                match event {
-                    Event::On(status) => {
-                        if status.pairing.is_some() && status.pairing != asked {
-                            println!("Type the PIN the TV shows, and press Enter:");
-                        }
-                        asked = status.pairing;
-                        if let Some(name) = &wanted
-                            && let Some(tv) = status.found.into_iter().find(|tv| tv.name == *name)
-                        {
-                            wanted = None;
-                            cast.play(tv);
-                        }
+                if let Event::On(status) = event {
+                    if status.pairing.is_some() && status.pairing != asked {
+                        println!("Type the PIN the TV shows, and press Enter:");
                     }
-                    Event::Failed(err) => return Err(err.into()),
-                    _ => {}
+                    asked = status.pairing;
+                    if let Some(name) = &wanted
+                        && let Some(tv) = status.found.into_iter().find(|tv| tv.name == *name)
+                    {
+                        wanted = None;
+                        cast.play(tv);
+                    }
                 }
             }
             for pin in typed.try_iter() {

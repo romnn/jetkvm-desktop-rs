@@ -20,8 +20,8 @@ It was first released in November 2026, after ADR 23 had found no maintained one
 
 ## Decision
 
-**`jetkvm-desktop-cast` plays on such TVs through tvpipe**, in `receivers.rs`, beside its `moonlight`
-module.
+**`jetkvm-desktop-cast` plays on such TVs through tvpipe**, in its `receivers` module, beside
+`moonlight`.
 
 - **One loop plays every stream**, whichever way it goes to its TV, so one TV plays at a time and the
   last one to start wins.
@@ -48,7 +48,12 @@ module.
   Then nothing is connected to anew: the next connection offers both codecs again.
   Encoding the pictures again here would need no new connection, but costs delay and an encoder on
   every machine ([ADR 9](0009-latency-first-reliable-on-every-machine.md)).
-- **A TV's keyframes are as few as with Moonlight**, by the same rule in `refresh.rs`.
+- **A TV's keyframes are as few as with Moonlight**, by the same rule in `refresh.rs`, and none is asked
+  for while the JetKVM still sends H.265.
+- **Forgetting the TVs holds at once**, also when the app quits right after.
+  tvpipe reads the pairings, works for up to minutes, and writes them back.
+  It does so through a store of ours, in which every call gets an access of its own; forgetting ends all
+  of them, so nothing that was underway brings a TV back.
 - **Another size begins another stream**, as tvpipe settles it when a stream starts.
 - **FairPlay is left to those who build from source.**
   Some receivers take a stream only with Apple's FairPlay.
@@ -75,4 +80,5 @@ module.
 
 ## References
 
-- `crates/jetkvm-desktop-cast/src/{playback,receivers,refresh,report,worker}.rs`.
+- `crates/jetkvm-desktop-cast/src/`: `receivers/`, `playback.rs`, `refresh.rs`, `report.rs` and
+  `worker.rs`.
