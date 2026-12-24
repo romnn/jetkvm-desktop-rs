@@ -99,53 +99,6 @@ impl Certificate {
     }
 }
 
-/// The file of the [`Identity`], which nothing reads before it says what the user has forgotten.
-pub(crate) struct IdentityFile {
-    path: PathBuf,
-    /// Whether the user has forgotten the TVs and the file could not be written to say so.
-    forgotten: bool,
-}
-
-impl IdentityFile {
-    pub(crate) fn new(path: PathBuf) -> Self {
-        Self {
-            path,
-            forgotten: false,
-        }
-    }
-
-    /// Forgets every paired TV: at once where the file can be written, and before it is read
-    /// again where not.
-    ///
-    /// What serves the TVs borrows this for as long as it lives, so no pairing that was
-    /// underway is left to save itself after that.
-    pub(crate) fn forget(&mut self) {
-        self.forgotten = true;
-        if let Err(err) = self.settle() {
-            tracing::error!(
-                ?err,
-                "the TVs with Moonlight are not forgotten in their file yet"
-            );
-        }
-    }
-
-    /// Reads the identity, or creates it.
-    pub(crate) fn open(&mut self) -> Result<Identity, IdentityError> {
-        self.settle()?;
-        Identity::open(&self.path)
-    }
-
-    fn settle(&mut self) -> Result<(), IdentityError> {
-        if self.forgotten {
-            if self.path.exists() {
-                Identity::open(&self.path)?.forget_all()?;
-            }
-            self.forgotten = false;
-        }
-        Ok(())
-    }
-}
-
 /// The computer's key and certificate, and the TVs paired with it.
 pub(crate) struct Identity {
     path: PathBuf,
@@ -261,9 +214,20 @@ impl Identity {
         self.replace_paired(self.paired.iter().cloned().chain([tv]).collect())
     }
 
-    /// Forgets every paired TV, unless that cannot be saved.
-    pub(crate) fn forget_all(&mut self) -> Result<(), IdentityError> {
-        self.replace_paired(Vec::new())
+    /// Forgets every TV paired in the file at `path`, unless that cannot be saved.
+    pub(crate) fn forget_all(path: &Path) -> Result<(), IdentityError> {
+        let text = match std::fs::read(path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(source) => {
+                return Err(IdentityError::Read {
+                    path: path.to_owned(),
+                    source,
+                });
+            }
+        };
+        // No TV can play with a damaged file, so there is none to forget.
+        Self::parse(path, &text).map_or(Ok(()), |mut identity| identity.replace_paired(Vec::new()))
     }
 
     fn replace_paired(&mut self, paired: Vec<Certificate>) -> Result<(), IdentityError> {
@@ -288,7 +252,7 @@ mod tests {
         let tv = Identity::open(&directory.path().join("tv.pem"))?;
         identity.pair(tv.certificate().clone())?;
 
-        let mut again = Identity::open(&path)?;
+        let again = Identity::open(&path)?;
         assert_that!(again.id(), eq(&identity.id()));
         assert_that!(again.is_paired(tv.certificate().der()), eq(true));
         let signature = again.sign(b"message").or_fail()?;
@@ -309,7 +273,7 @@ mod tests {
             );
         }
 
-        again.forget_all()?;
+        Identity::forget_all(&path)?;
         assert_that!(Identity::open(&path)?.paired, is_empty());
         Ok(())
     }
@@ -346,28 +310,16 @@ mod tests {
         Ok(())
     }
 
-    /// TVs the user has forgotten stay forgotten when their file cannot be written at first: it
-    /// is written the next time, before anything reads who is in it.
+    /// Forgetting the TVs says when it could not: a file that cannot be read may still name them.
     #[test]
-    fn forgotten_tvs_stay_forgotten() -> googletest::Result<()> {
+    fn a_file_that_cannot_be_read_is_not_forgotten() -> googletest::Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("computer.pem");
-        let tv = Identity::open(&directory.path().join("tv.pem"))?;
-        let mut file = IdentityFile::new(path.clone());
-        file.open()?.pair(tv.certificate().clone())?;
+        assert_that!(Identity::forget_all(&path), ok(anything()));
 
-        // A directory is in the file's place for a while.
-        let kept = directory.path().join("kept.pem");
-        std::fs::rename(&path, &kept)?;
+        // A directory is in the file's place.
         std::fs::create_dir(&path)?;
-        file.forget();
-        assert_that!(file.open().err(), some(anything()));
-        std::fs::remove_dir(&path)?;
-        std::fs::rename(&kept, &path)?;
-        assert_that!(Identity::open(&path)?.paired, len(eq(1)));
-
-        assert_that!(file.open()?.paired, is_empty());
-        assert_that!(Identity::open(&path)?.paired, is_empty());
+        assert_that!(Identity::forget_all(&path), err(anything()));
         Ok(())
     }
 }

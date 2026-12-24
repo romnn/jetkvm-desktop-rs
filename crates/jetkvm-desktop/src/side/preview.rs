@@ -133,7 +133,7 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         tv_on: true,
         tv: tv::State::On(TvStatus {
             pairing: Some(PinRequest(1)),
-            is_elsewhere: false,
+            unforgotten: None,
             moonlight: None,
             found: vec![tv("Bedroom"), tv("Living Room")],
             playing: Some(Playing {

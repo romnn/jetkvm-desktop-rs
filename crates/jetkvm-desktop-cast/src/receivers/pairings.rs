@@ -15,36 +15,15 @@ use tvpipe::{Storage, StorageBackend};
 /// The folder with this computer's identity to the TVs, and those it is paired with.
 pub(crate) struct Pairings {
     folder: PathBuf,
-    state: Mutex<State>,
-}
-
-#[derive(Default)]
-struct State {
     /// How often every access there was has ended.
-    ended: u64,
-    /// Whether the folder may still hold what the user has forgotten, as it could not be
-    /// removed.
-    stale: bool,
-}
-
-impl State {
-    /// Removes the `folder` if it may still hold what the user has forgotten.
-    fn clear(&mut self, folder: &Path) -> io::Result<()> {
-        if self.stale {
-            match std::fs::remove_dir_all(folder) {
-                Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
-                _ => self.stale = false,
-            }
-        }
-        Ok(())
-    }
+    ended: Mutex<u64>,
 }
 
 impl Pairings {
     pub(crate) fn new(folder: PathBuf) -> Arc<Self> {
         Arc::new(Self {
             folder,
-            state: Mutex::default(),
+            ended: Mutex::default(),
         })
     }
 
@@ -56,29 +35,25 @@ impl Pairings {
     fn access(self: &Arc<Self>) -> Access {
         Access {
             pairings: Arc::clone(self),
-            ended: self.state.lock().ended,
+            ended: *self.ended.lock(),
         }
     }
 
-    /// Forgets every paired TV: at once where the folder can be removed, and before it is read
-    /// again where not.
+    /// Forgets every paired TV, unless the folder cannot be removed.
     ///
     /// Whatever tvpipe still does with the pairings it has read fails from here on.
-    pub(crate) fn forget(&self) {
-        let mut state = self.state.lock();
-        state.ended += 1;
-        state.stale = true;
-        if let Err(err) = state.clear(&self.folder) {
-            tracing::error!(
-                ?err,
-                "the TVs that need no app are not forgotten in their folder yet"
-            );
+    pub(crate) fn forget(&self) -> io::Result<()> {
+        let mut ended = self.ended.lock();
+        *ended += 1;
+        match std::fs::remove_dir_all(&self.folder) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+            _ => Ok(()),
         }
     }
 
     /// Ends every access there is, as another copy of the program may have the TVs from here on.
     pub(crate) fn end_accesses(&self) {
-        self.state.lock().ended += 1;
+        *self.ended.lock() += 1;
     }
 }
 
@@ -92,14 +67,14 @@ struct Access {
 impl Access {
     /// Reads or writes with `access`, unless this one has ended.
     fn with<R>(&self, access: impl FnOnce(&Path) -> io::Result<R>) -> io::Result<R> {
-        let Pairings { folder, state } = &*self.pairings;
-        let mut state = state.lock();
-        if state.ended != self.ended {
+        let Pairings { folder, ended } = &*self.pairings;
+        let ended = ended.lock();
+        if *ended != self.ended {
             return Err(io::Error::other("the pairings are not to be used any more"));
         }
-        let done = state.clear(folder).and_then(|()| access(folder));
         // tvpipe tells of it as of any other failure, such as one of the network.
-        done.inspect_err(|err| tracing::error!(?err, "the pairings of the TVs cannot be used"))
+        access(folder)
+            .inspect_err(|err| tracing::error!(?err, "the pairings of the TVs cannot be used"))
     }
 }
 
@@ -141,7 +116,7 @@ mod tests {
         // It has read the pairings, and waits for its PIN.
         let underway = pairings.access();
         assert_that!(underway.load(ITEM)?, some(eq("one TV")));
-        pairings.forget();
+        pairings.forget()?;
         assert_that!(folder.exists(), eq(false));
 
         // The PIN came, and the pairing saves what it read with what it added.
@@ -153,26 +128,6 @@ mod tests {
         let next = pairings.access();
         assert_that!(next.load(ITEM)?, none());
         next.save(ITEM, "a new TV")?;
-        assert_that!(pairings.access().load(ITEM)?, some(eq("a new TV")));
-        Ok(())
-    }
-
-    /// While the folder cannot be removed, nothing reads what may be in it, and it is removed
-    /// before the first thing that does.
-    #[test]
-    fn forgotten_pairings_stay_forgotten() -> googletest::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let folder = directory.path().join("tvs");
-        let pairings = Pairings::new(folder.clone());
-        // A file is in the folder's place, which is not removed as a folder.
-        std::fs::write(&folder, "")?;
-        pairings.forget();
-        assert_that!(pairings.access().load(ITEM), err(anything()));
-        assert_that!(pairings.access().save(ITEM, "a new TV"), err(anything()));
-
-        std::fs::remove_file(&folder)?;
-        assert_that!(pairings.access().load(ITEM)?, none());
-        pairings.access().save(ITEM, "a new TV")?;
         assert_that!(pairings.access().load(ITEM)?, some(eq("a new TV")));
         Ok(())
     }

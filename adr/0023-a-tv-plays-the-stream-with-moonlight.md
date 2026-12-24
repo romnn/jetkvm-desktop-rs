@@ -58,7 +58,8 @@ The app connects it to the sessions, in `tv.rs`, and to the side window's settin
   each, and nothing of a stream's control channel, which takes only what comes from the address of
   the stream's TV.
   Forgetting the TVs changes the file at once, so it holds also when the app quits right after.
-  It ends all there is of them, and while the file cannot be written, no TV is served with it.
+  It ends all there is of them, and when the file cannot be written, the settings say that the TVs are
+  still paired.
   A TV is paired only once the file names it.
 - **One task owns a stream, from its first port to its last.**
   It opens all ports before it tells the TV that it plays, and closes all of them before the next

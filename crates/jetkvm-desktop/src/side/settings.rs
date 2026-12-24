@@ -148,9 +148,7 @@ fn television(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut
     let hint = match &snapshot.tv {
         tv::State::Off => None,
         tv::State::Failed(reason) => Some(reason.clone()),
-        tv::State::On(status) if status.is_elsewhere => {
-            Some("Another JetKVM window has the TVs. This one gets them when that lets go.".into())
-        }
+        tv::State::Waiting(reason) => Some(format!("No TV can play yet: {reason}.")),
         tv::State::On(status) => {
             rows.extend(tvs(status));
             hint(status)
@@ -218,6 +216,9 @@ fn hint(status: &Status) -> Option<String> {
             Stage::Connecting => Some(format!("Connecting to {name}…")),
             Stage::Streaming => None,
         };
+    }
+    if let Some(reason) = &status.unforgotten {
+        return Some(format!("The TVs are still paired: {reason}."));
     }
     if let Some(Failure { tv, reason }) = &status.failure {
         return Some(format!("{tv} does not play: {reason}."));

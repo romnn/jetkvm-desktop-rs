@@ -5,7 +5,7 @@
 mod audio;
 mod control;
 mod host;
-mod identity;
+pub(crate) mod identity;
 mod packets;
 mod pairing;
 mod port;
@@ -18,6 +18,7 @@ use std::cell::OnceCell;
 use std::convert::Infallible;
 use std::error::Error;
 use std::net::{IpAddr, Ipv4Addr};
+use std::path::Path;
 use std::time::Duration;
 
 use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
@@ -25,12 +26,10 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
 use crate::moonlight::host::Host;
-use crate::moonlight::identity::IdentityError;
+use crate::moonlight::identity::{Identity, IdentityError};
 use crate::playback::Order;
 use crate::report::Report;
 use crate::{Codec, FAREWELL, MoonlightError};
-
-pub(crate) use identity::IdentityFile;
 
 /// The ports Moonlight expects, all counted from the first.
 const HTTP_PORT: u16 = 47989;
@@ -92,7 +91,7 @@ impl Ports {
 /// end.
 pub(crate) async fn serve(
     name: &str,
-    identity: &mut IdentityFile,
+    identity: &Path,
     codec: watch::Receiver<Option<Codec>>,
     report: &Report<'_>,
     orders: mpsc::UnboundedSender<Order>,
@@ -100,7 +99,7 @@ pub(crate) async fn serve(
 ) -> Infallible {
     let served: Result<Infallible, IdentityError> = async {
         let ports = Ports::open(report).await;
-        let identity = identity.open()?;
+        let identity = Identity::open(identity)?;
         let tls = web::tls(&identity).map_err(IdentityError::Certificate)?;
         let host = Host::new(name, identity, codec, report);
         if let Some(daemon) = advertise(&host) {
@@ -117,6 +116,11 @@ pub(crate) async fn serve(
     tracing::warn!(reason, "no TV with Moonlight can play the stream");
     report.change(|status| status.moonlight = Some(MoonlightError::Identity(reason)));
     std::future::pending().await
+}
+
+/// Forgets the TVs paired with Moonlight in the file at `identity`; returns why, if it cannot.
+pub(crate) fn forget(identity: &Path) -> Result<(), String> {
+    Identity::forget_all(identity).map_err(|err| describe(&err))
 }
 
 /// Says what `err` is and what caused it, in one line.

@@ -34,7 +34,6 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::claim::Claim;
-use crate::moonlight::IdentityFile;
 use crate::pictures::Pictures;
 use crate::receivers::{Pairings, Receivers};
 use crate::sounds::Sounds;
@@ -99,8 +98,8 @@ pub struct PinRequest(pub u64);
 pub struct Status {
     /// The TV that waits for its PIN, for [`Cast::enter_pin`].
     pub pairing: Option<PinRequest>,
-    /// Whether another copy of the program has the TVs, which this one waits for.
-    pub is_elsewhere: bool,
+    /// Why the TVs the user wanted to forget are still paired, if they are.
+    pub unforgotten: Option<String>,
     /// Why no TV with Moonlight can play the stream, while those that need no app can.
     pub moonlight: Option<MoonlightError>,
     /// The TVs on the network that need no app, for [`Cast::play`].
@@ -109,6 +108,22 @@ pub struct Status {
     pub playing: Option<Playing>,
     /// Why the TV that was to play last does not.
     pub failure: Option<Failure>,
+}
+
+/// Why a copy of the program cannot have the TVs, which only one of them can at a time.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ClaimError {
+    /// Another copy has them.
+    #[error("another window of this app has the TVs")]
+    Elsewhere,
+    /// The file that settles it cannot be locked.
+    #[error("{path} cannot be locked: {reason}")]
+    Lock {
+        /// The file.
+        path: PathBuf,
+        /// What went wrong.
+        reason: String,
+    },
 }
 
 /// Why no TV with Moonlight can play the stream.
@@ -201,11 +216,13 @@ pub enum TvError {
 
 /// What a [`Cast`] tells whoever started it.
 ///
-/// The last of [`On`](Self::On) and [`Off`](Self::Off) is how it is doing.
+/// The last one but [`KeyframeWanted`](Self::KeyframeWanted) is how it is doing.
 #[derive(Debug)]
 pub enum Event {
     /// It is switched on, or what the TVs do with it changed.
     On(Status),
+    /// It is switched on, but cannot have the TVs yet, which it tries again meanwhile.
+    Waiting(ClaimError),
     /// It is switched off.
     Off,
     /// A TV needs a keyframe to start or go on.
@@ -344,7 +361,7 @@ impl Cast {
         let worker = Worker {
             name: options.name,
             claim: Claim::new(options.identity.with_extension("lock")),
-            identity: IdentityFile::new(options.identity),
+            identity: options.identity,
             receivers: Receivers::new(Arc::clone(&pairings)),
             pairings,
             events: Box::new(events),
@@ -428,6 +445,7 @@ fn replace_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::moonlight::identity::Identity;
     use googletest::prelude::*;
 
     /// Whoever drops it gets on soon, however long the thread is still busy.
@@ -468,11 +486,11 @@ mod tests {
             pairings: directory.path().join("tvs"),
         };
         // A TV with Moonlight is paired, and tvpipe has kept one that needs no app.
-        let identity = || IdentityFile::new(options.identity.clone());
-        let tv = IdentityFile::new(directory.path().join("tv.pem")).open()?;
-        identity().open()?.pair(tv.certificate().clone())?;
+        let identity = || Identity::open(&options.identity);
+        let tv = Identity::open(&directory.path().join("tv.pem"))?;
+        identity()?.pair(tv.certificate().clone())?;
         let tv = tv.certificate().der();
-        assert_that!(identity().open()?.is_paired(tv), eq(true));
+        assert_that!(identity()?.is_paired(tv), eq(true));
         std::fs::create_dir(&options.pairings)?;
         std::fs::write(options.pairings.join("credentials.txt"), "a TV")?;
 
@@ -486,7 +504,7 @@ mod tests {
         cast.commands = None;
         cast.ended.recv_timeout(Duration::from_secs(10))?;
 
-        assert_that!(identity().open()?.is_paired(tv), eq(false));
+        assert_that!(identity()?.is_paired(tv), eq(false));
         assert_that!(options.pairings.exists(), eq(false));
         Ok(())
     }

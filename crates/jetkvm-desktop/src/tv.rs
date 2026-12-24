@@ -31,6 +31,8 @@ const PAIRINGS: &str = "jetkvm-desktop/tvs";
 pub enum State {
     #[default]
     Off,
+    /// It is on, but no TV can play it yet, and why.
+    Waiting(String),
     /// It is on, and TVs can pair with it and play it.
     On(Status),
     /// It cannot run, and why.
@@ -125,6 +127,7 @@ impl Tv {
             let state = match event {
                 Event::KeyframeWanted => return wake(UserEvent::TvNeedsKeyframe),
                 Event::On(status) => State::On(status),
+                Event::Waiting(err) => State::Waiting(err.to_string()),
                 Event::Off => State::Off,
             };
             // One wake-up is enough for all the window has not looked at yet.
@@ -143,7 +146,7 @@ impl Tv {
         if let Some(state) = self.news.lock().take() {
             let playing = match &state {
                 State::On(status) => status.playing.as_ref(),
-                State::Off | State::Failed(_) => None,
+                State::Off | State::Waiting(_) | State::Failed(_) => None,
             };
             let needed = playing.is_some_and(|playing| playing.needs_h264);
             self.needs_h264.send_replace(needed);

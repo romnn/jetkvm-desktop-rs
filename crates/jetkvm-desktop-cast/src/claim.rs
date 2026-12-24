@@ -7,43 +7,37 @@ use std::fs::{File, TryLockError};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::report::Report;
+use crate::{ClaimError, Event};
 
-/// How long to wait before trying again while another copy has the TVs.
+/// How long to wait before trying again while this copy cannot have the TVs.
 const RETRY: Duration = Duration::from_secs(2);
 
-/// The lock of the copy that has the TVs, which the system lets go of when that copy ends.
+/// What gives this copy of the program the TVs, which is the lock of a file.
+///
+/// The system lets go of the lock when the copy ends.
 pub(crate) struct Claim {
     path: PathBuf,
-    is_held: bool,
     lock: Option<File>,
 }
 
 impl Claim {
     pub(crate) fn new(path: PathBuf) -> Self {
-        Self {
-            path,
-            is_held: false,
-            lock: None,
-        }
+        Self { path, lock: None }
     }
 
-    /// Takes the TVs unless another copy has them; returns whether this one has them now.
-    pub(crate) fn take(&mut self) -> bool {
-        if !self.is_held {
-            match self.lock() {
-                Ok(file) => self.lock = Some(file),
-                Err(TryLockError::WouldBlock) => return false,
-                // No other copy is to blame, so this one goes on, and whatever is wrong with the
-                // folder shows when the files with the paired TVs are used.
-                Err(TryLockError::Error(err)) => {
-                    let path = self.path.display();
-                    tracing::warn!(%err, %path, "the TVs cannot be kept to one window");
-                }
-            }
-            self.is_held = true;
+    /// Takes the TVs, unless this copy has them already.
+    pub(crate) fn take(&mut self) -> Result<(), ClaimError> {
+        if self.lock.is_none() {
+            let lock = self.lock().map_err(|err| match err {
+                TryLockError::WouldBlock => ClaimError::Elsewhere,
+                TryLockError::Error(err) => ClaimError::Lock {
+                    path: self.path.clone(),
+                    reason: err.to_string(),
+                },
+            });
+            self.lock = Some(lock?);
         }
-        true
+        Ok(())
     }
 
     fn lock(&self) -> Result<File, TryLockError> {
@@ -55,13 +49,14 @@ impl Claim {
         Ok(file)
     }
 
-    /// Waits until no other copy has the TVs and takes them, and reports while one has.
-    pub(crate) async fn wait(&mut self, report: &Report<'_>) {
-        loop {
-            let is_taken = self.take();
-            report.change(|status| status.is_elsewhere = !is_taken);
-            if is_taken {
-                return;
+    /// Waits until this copy can have the TVs and takes them, and tells `events` why it cannot
+    /// until then.
+    pub(crate) async fn wait(&mut self, events: &dyn Fn(Event)) {
+        let mut told = None;
+        while let Err(err) = self.take() {
+            if told.as_ref() != Some(&err) {
+                events(Event::Waiting(err.clone()));
+                told = Some(err);
             }
             tokio::time::sleep(RETRY).await;
         }
@@ -69,7 +64,6 @@ impl Claim {
 
     /// Leaves the TVs to the other copies.
     pub(crate) fn release(&mut self) {
-        self.is_held = false;
         self.lock = None;
     }
 }
@@ -85,12 +79,22 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("folder").join("tv.lock");
         let (mut one, mut other) = (Claim::new(path.clone()), Claim::new(path));
-        assert_that!(one.take(), eq(true));
-        assert_that!(one.take(), eq(true));
-        assert_that!(other.take(), eq(false));
+        assert_that!(one.take(), ok(anything()));
+        assert_that!(one.take(), ok(anything()));
+        assert_that!(other.take(), err(eq(&ClaimError::Elsewhere)));
         one.release();
-        assert_that!(other.take(), eq(true));
-        assert_that!(one.take(), eq(false));
+        assert_that!(other.take(), ok(anything()));
+        assert_that!(one.take(), err(eq(&ClaimError::Elsewhere)));
+        Ok(())
+    }
+
+    /// A copy that cannot lock the file does not have the TVs, as another one may.
+    #[test]
+    fn nobody_has_the_tvs_without_the_lock() -> googletest::Result<()> {
+        let directory = tempfile::tempdir()?;
+        // A directory is in the file's place.
+        let mut claim = Claim::new(directory.path().to_owned());
+        assert_that!(claim.take(), err(matches_pattern!(ClaimError::Lock { .. })));
         Ok(())
     }
 }

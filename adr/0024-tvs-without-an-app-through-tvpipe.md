@@ -35,7 +35,7 @@ It was first released in November 2026, after ADR 23 had found no maintained one
   gets them once the first lets go.
   They share the files that say who is paired, so a second one could bring back a TV the first has just
   forgotten.
-  The lock comes before Moonlight's ports, which did this before, as nothing here needs those.
+  Moonlight's ports did this before, but a TV that needs no app needs none of them.
 - **One attempt follows a TV from the user's choice to the end:** connect, pair if the TV asks for it,
   get H.264, send the first keyframe, play.
   It ends with the result tvpipe gives for the stream, which alone says whether it failed and why.
@@ -59,6 +59,8 @@ It was first released in November 2026, after ADR 23 had found no maintained one
   tvpipe reads the pairings, works for up to minutes, and writes them back.
   It does so through a store of ours, in which every call gets an access of its own; forgetting ends all
   of them, so nothing that was underway brings a TV back.
+  When the disk refuses, the settings say so, and nothing makes up for it later: by then another window
+  may have paired a TV.
 - **Another size begins another stream**, as tvpipe settles it when a stream starts.
 - **FairPlay is left to those who build from source.**
   Some receivers take a stream only with Apple's FairPlay.
