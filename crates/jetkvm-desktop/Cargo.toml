@@ -9,6 +9,10 @@ readme.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+# Streams to TVs that insist on Apple's FairPlay too, for builds from source alone.
+fairplay = ["jetkvm-desktop-cast/fairplay"]
+
 [dependencies]
 arboard = "3.7.0"
 clap = { version = "4.6.10", features = ["derive", "env"] }

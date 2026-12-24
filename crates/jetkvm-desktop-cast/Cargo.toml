@@ -1,6 +1,6 @@
 [package]
 name = "jetkvm-desktop-cast"
-description = "Streams encoded video and audio to a TV that runs Moonlight, for the JetKVM desktop client"
+description = "Streams encoded video and audio to a TV, for the JetKVM desktop client"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -8,6 +8,11 @@ license.workspace = true
 readme.workspace = true
 repository.workspace = true
 publish = false
+
+[features]
+# Apple's FairPlay, which some TVs with AirPlay built in insist on.
+# It is LGPL code, linked statically, so no release has it (ADR 24).
+fairplay = ["tvpipe/fairplay"]
 
 [dependencies]
 aws-lc-rs = "1.19.0"
@@ -29,6 +34,7 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt", "net", "time", "sync", "macros", "io-util"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 tracing = "0.1.44"
+tvpipe = { version = "0.4.1", default-features = false, features = ["airplay", "cast"] }
 url = "2.5.9"
 x509-parser = "0.18.1"
 

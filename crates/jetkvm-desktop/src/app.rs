@@ -830,6 +830,8 @@ impl App {
                 });
             }
             Action::EnterPin { request, pin } => self.tv.enter_pin(request, pin),
+            Action::PlayOnTv(tv) => self.tv.play(tv),
+            Action::StopTv => self.tv.stop(),
             Action::ForgetTvs => self.tv.forget_tvs(),
             Action::Ask(offer) => self.ask(event_loop, offer),
             Action::Answer { question, send } => {
@@ -1280,7 +1282,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.proxy.clone(),
                     broker,
                     self.playback.audio,
-                    self.tv.outlet(),
+                    self.tv.link(),
                 ));
                 if self.side_at_start {
                     self.show_side(event_loop, false);

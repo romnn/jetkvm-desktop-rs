@@ -16,8 +16,9 @@ use tokio::sync::{mpsc, oneshot};
 use crate::Codec;
 use crate::moonlight::host::{Format, Host, Pending};
 use crate::moonlight::packets::PACKET_SIZES;
-use crate::moonlight::stream::Order;
+use crate::moonlight::stream::Launched;
 use crate::moonlight::{AUDIO_PORT, CONTROL_PORT, VIDEO_PORT};
+use crate::playback::Order;
 
 /// The most bytes of a request.
 const REQUEST: u64 = 64 * 1024;
@@ -133,8 +134,8 @@ async fn play(host: &Host<'_>, orders: &mpsc::UnboundedSender<Order>, tv: IpAddr
         return false;
     };
     let (playing, played) = oneshot::channel();
-    let order = Order { stream, playing };
-    orders.send(order).is_ok() && played.await.is_ok()
+    let launched = Order::Launched(Launched { stream, playing });
+    orders.send(launched).is_ok() && played.await.is_ok()
 }
 
 /// What answers a request.

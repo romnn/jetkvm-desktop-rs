@@ -29,11 +29,11 @@ use tokio_rustls::rustls;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, UnixTime};
 use tokio_rustls::rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 
-use crate::Codec;
 use crate::moonlight::host::{Host, Launch};
 use crate::moonlight::identity::{Certificate, Identity};
 use crate::moonlight::pairing::Pairing;
 use crate::moonlight::{HTTP_PORT, HTTPS_PORT, RTSP_PORT};
+use crate::{Codec, PIN_TIMEOUT};
 
 /// How many connections are served at once, over both ports, and how many of them from one
 /// address.
@@ -41,8 +41,6 @@ const CONNECTIONS: usize = 16;
 const CONNECTIONS_OF_ONE: usize = 4;
 /// How long a TV may take for its request, and for the start of TLS before it.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long the user may take to read a PIN off the TV and type it.
-const PIN_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// The versions of the server that Moonlight takes for its protocol.
 const APP_VERSION: &str = "7.1.431.-1";
@@ -258,7 +256,7 @@ async fn pair(
                     return failure(StatusCode::BAD_REQUEST, "the TV's certificate is missing");
                 };
                 let pairing = Pairing::new(certificate, salt);
-                let entered = host.wait_for_pin(caller.tv, pairing);
+                let entered = host.start_pairing(caller.tv, pairing);
                 if tokio::time::timeout(PIN_TIMEOUT, entered).await != Ok(true) {
                     return xml("<paired>0</paired>");
                 }
@@ -423,9 +421,11 @@ impl ClientCertVerifier for AnyCertificate {
 mod tests {
     use super::*;
     use crate::moonlight::identity::Identity;
+    use crate::report::Report;
     use googletest::prelude::*;
     use http_body_util::BodyExt as _;
     use std::net::Ipv4Addr;
+    use tokio::sync::watch;
 
     const TV: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20));
 
@@ -455,7 +455,9 @@ mod tests {
         let other = Identity::open(&directory.path().join("other.pem"))?;
         let (tv, other) = (tv.certificate(), other.certificate());
         identity.pair(tv.clone())?;
-        let host = Host::new("JetKVM", identity, None, &drop);
+        let report = Report::new(&drop);
+        let codec = watch::Sender::new(None);
+        let host = Host::new("JetKVM", identity, codec.subscribe(), &report);
         let launched = || host.with_pending(TV, |pending, _| pending.launch.key_id);
 
         let info = ask(&host, None, "/serverinfo").await?;

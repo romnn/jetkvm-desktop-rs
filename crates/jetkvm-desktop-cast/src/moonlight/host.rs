@@ -1,35 +1,28 @@
-//! What the thread knows of the TVs while it is switched on: the identity and the paired ones,
-//! and the pairing, the launch and the stream underway.
+//! What the thread knows of Moonlight's TVs while it is switched on: the identity and the paired
+//! ones, and the pairing and the launch underway.
 //!
 //! A new one begins each time the TVs are to be served, so nothing of them is left when that
 //! ends.
-//! Every change that shows goes through [`Host::change`], which reports the status whenever a
-//! change gave it another value.
 
 use std::cell::RefCell;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use tokio::sync::oneshot;
+use tokio::sync::watch;
 
+use crate::Codec;
 use crate::moonlight::identity::{Certificate, Identity};
 use crate::moonlight::pairing::{Pairing, PairingError};
 use crate::moonlight::stream::Stream;
-use crate::{Codec, Event, PinRequest, Status};
+use crate::report::Report;
 
 /// How long a TV may take to set up what it launched.
 const SETUP: Duration = Duration::from_secs(30);
 
-/// The number of the next request for a PIN, which no other one gets.
-static REQUESTS: AtomicU64 = AtomicU64::new(1);
-
-/// A pairing underway.
-struct Asking {
-    request: PinRequest,
+/// A pairing underway, whose PIN the user has entered.
+struct Underway {
+    tv: IpAddr,
     pairing: Pairing,
-    /// The wait for the PIN, until the user has entered it.
-    entered: Option<oneshot::Sender<()>>,
 }
 
 /// What a paired TV launched.
@@ -76,72 +69,38 @@ impl Pending {
 
 struct State {
     identity: Identity,
-    /// The codec of the newest picture.
-    codec: Option<Codec>,
-    pairing: Option<Asking>,
+    pairing: Option<Underway>,
     launch: Option<Pending>,
-    /// The address of the TV that plays.
-    playing: Option<IpAddr>,
-    /// The status as it was reported last, once it was.
-    reported: Option<Status>,
-}
-
-impl State {
-    fn status(&self) -> Status {
-        let waiting = self.pairing.as_ref();
-        let waiting = waiting.filter(|asking| asking.entered.is_some());
-        Status {
-            pairing: waiting.map(|asking| asking.request),
-            paired: self.identity.paired().len(),
-            streaming: self.playing,
-        }
-    }
 }
 
 /// The state the servers and the stream share, which all run in one task.
 pub(crate) struct Host<'a> {
     pub(crate) name: &'a str,
+    pub(crate) report: &'a Report<'a>,
+    /// The codec of the newest picture.
+    codec: watch::Receiver<Option<Codec>>,
     state: RefCell<State>,
-    events: &'a dyn Fn(Event),
 }
 
 impl<'a> Host<'a> {
     pub(crate) fn new(
         name: &'a str,
         identity: Identity,
-        codec: Option<Codec>,
-        events: &'a dyn Fn(Event),
+        codec: watch::Receiver<Option<Codec>>,
+        report: &'a Report<'a>,
     ) -> Self {
+        report.change(|status| status.paired = identity.paired().len());
         let state = State {
             identity,
-            codec,
             pairing: None,
             launch: None,
-            playing: None,
-            reported: None,
         };
         Self {
             name,
+            report,
+            codec,
             state: RefCell::new(state),
-            events,
         }
-    }
-
-    /// Changes the state, and reports the status if that is another one now.
-    fn change<R>(&self, change: impl FnOnce(&mut State) -> R) -> R {
-        let mut state = self.state.borrow_mut();
-        let result = change(&mut state);
-        let status = state.status();
-        if state.reported.as_ref() != Some(&status) {
-            state.reported = Some(status.clone());
-            (self.events)(Event::On(status));
-        }
-        result
-    }
-
-    /// Reports that the TVs are served, with none of them doing anything yet.
-    pub(crate) fn report(&self) {
-        self.change(|_| ());
     }
 
     pub(crate) fn id(&self) -> String {
@@ -156,55 +115,16 @@ impl<'a> Host<'a> {
         self.state.borrow().identity.is_paired(certificate)
     }
 
-    pub(crate) fn want_keyframe(&self) {
-        (self.events)(Event::KeyframeWanted);
-    }
-
-    /// Starts pairing a TV, and waits until the user has entered the PIN it shows; returns
-    /// whether they did, and `false` at once while another pairing waits.
-    pub(crate) async fn wait_for_pin(&self, tv: IpAddr, pairing: Pairing) -> bool {
-        let (entered, pin) = oneshot::channel();
-        let request = self.change(|state| {
-            let waits = |asking: &Asking| asking.entered.is_some();
-            if state.pairing.as_ref().is_some_and(waits) {
-                return None;
-            }
-            let request = PinRequest {
-                tv,
-                number: REQUESTS.fetch_add(1, Ordering::Relaxed),
-            };
-            state.pairing = Some(Asking {
-                request,
-                pairing,
-                entered: Some(entered),
-            });
-            Some(request)
-        });
-        let Some(request) = request else {
+    /// Starts `pairing` the TV at `tv` once the user has entered the PIN it shows; returns
+    /// whether they did, and `false` at once while another TV waits for its own.
+    pub(crate) async fn start_pairing(&self, tv: IpAddr, mut pairing: Pairing) -> bool {
+        // A TV that gives up closes its connection, which drops this future.
+        let Some(pin) = self.report.ask_pin().await else {
             return false;
         };
-        // A TV that gives up closes its connection, which drops this future.
-        let _waiting = PinWait {
-            host: self,
-            request,
-        };
-        pin.await.is_ok()
-    }
-
-    /// Takes the PIN the user entered for `request`, if that still waits for it.
-    pub(crate) fn enter_pin(&self, request: PinRequest, pin: &str) {
-        self.change(|state| {
-            if let Some(asking) = &mut state.pairing
-                && asking.request == request
-                && let Some(entered) = asking.entered.take()
-            {
-                asking.pairing.enter_pin(pin);
-                // A TV that gave up just now has no use for the PIN any more.
-                if entered.send(()).is_err() {
-                    tracing::debug!("the TV gave up pairing");
-                }
-            }
-        });
+        pairing.enter_pin(&pin);
+        self.state.borrow_mut().pairing = Some(Underway { tv, pairing });
+        true
     }
 
     /// Runs one step of the pairing the TV at `tv` has underway.
@@ -217,26 +137,27 @@ impl<'a> Host<'a> {
         let State {
             identity, pairing, ..
         } = &mut *state;
-        let asking = pairing.as_mut();
-        let asking = asking
-            .filter(|asking| asking.request.tv == tv)
+        let underway = pairing.as_mut();
+        let underway = underway
+            .filter(|underway| underway.tv == tv)
             .ok_or(PairingError::Unexpected)?;
-        step(&mut asking.pairing, identity)
+        step(&mut underway.pairing, identity)
     }
 
     /// Ends the pairing of the TV at `tv`, which `secret` must prove, and remembers the TV.
     pub(crate) fn finish_pairing(&self, tv: IpAddr, secret: &[u8]) -> Result<(), PairingError> {
-        self.change(|state| {
-            let asking = state.pairing.take_if(|asking| asking.request.tv == tv);
-            let pairing = asking.ok_or(PairingError::Unexpected)?.pairing;
-            let certificate = pairing.finish(secret)?;
-            let saved = state.identity.pair(certificate);
-            saved
-                .inspect_err(|err| tracing::error!(?err, "a TV cannot be paired"))
-                .map_err(|_| PairingError::Unsaved)?;
-            tracing::info!(%tv, "paired a TV");
-            Ok(())
-        })
+        let mut state = self.state.borrow_mut();
+        let underway = state.pairing.take_if(|underway| underway.tv == tv);
+        let pairing = underway.ok_or(PairingError::Unexpected)?.pairing;
+        let certificate = pairing.finish(secret)?;
+        let saved = state.identity.pair(certificate);
+        saved
+            .inspect_err(|err| tracing::error!(?err, "a TV cannot be paired"))
+            .map_err(|_| PairingError::Unsaved)?;
+        tracing::info!(%tv, "paired a TV");
+        let paired = state.identity.paired().len();
+        self.report.change(|status| status.paired = paired);
+        Ok(())
     }
 
     pub(crate) fn launch(&self, launch: Launch) {
@@ -253,8 +174,8 @@ impl<'a> Host<'a> {
         tv: IpAddr,
         with: impl FnOnce(&mut Pending, Option<Codec>) -> R,
     ) -> Option<R> {
+        let codec = self.codec();
         let mut state = self.state.borrow_mut();
-        let codec = state.codec;
         let pending = state.launch.as_mut();
         let pending = pending.filter(|pending| pending.is_of(tv))?;
         Some(with(pending, codec))
@@ -272,92 +193,6 @@ impl<'a> Host<'a> {
     }
 
     pub(crate) fn codec(&self) -> Option<Codec> {
-        self.state.borrow().codec
-    }
-
-    /// Notes the codec of the newest picture.
-    pub(crate) fn set_codec(&self, codec: Codec) {
-        self.state.borrow_mut().codec = Some(codec);
-    }
-
-    /// Notes the TV that plays the stream, if one does.
-    pub(crate) fn set_playing(&self, tv: Option<IpAddr>) {
-        self.change(|state| state.playing = tv);
-    }
-}
-
-/// Ends the wait for a PIN when it is dropped, whatever ended it.
-struct PinWait<'a> {
-    host: &'a Host<'a>,
-    request: PinRequest,
-}
-
-impl Drop for PinWait<'_> {
-    fn drop(&mut self) {
-        // Without a PIN the pairing cannot go on, and with one it is no longer this wait's.
-        self.host.change(|state| {
-            state
-                .pairing
-                .take_if(|asking| asking.request == self.request && asking.entered.is_some());
-        });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use googletest::prelude::*;
-    use std::cell::Cell;
-    use std::future::Future as _;
-    use std::task::{Context, Poll, Waker};
-
-    /// The wait of a TV that is done, or gave up, never ends the next TV's, and a PIN goes only
-    /// to the request the user saw it for.
-    #[test]
-    fn a_pin_belongs_to_one_request() -> googletest::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let identity = Identity::open(&directory.path().join("computer.pem"))?;
-        let reports = Cell::new(0);
-        let count = |_| reports.set(reports.get() + 1);
-        let host = Host::new("JetKVM", identity, None, &count);
-        host.report();
-        assert_that!(reports.get(), eq(1));
-        let certificate = host.certificate();
-        let pairing = || Pairing::new(certificate.clone(), [7; 16]);
-        let (first, second) = ([192, 168, 1, 20].into(), [192, 168, 1, 21].into());
-        let waiting = || host.state.borrow().status().pairing;
-        let mut context = Context::from_waker(Waker::noop());
-
-        let mut one = Box::pin(host.wait_for_pin(first, pairing()));
-        assert_that!(one.as_mut().poll(&mut context).is_pending(), eq(true));
-        let asked = waiting().or_fail()?;
-        assert_that!(asked.tv, eq(first));
-        assert_that!(reports.get(), eq(2));
-        {
-            // Only one TV can ask at a time, and the one that is refused changes nothing.
-            let mut two = Box::pin(host.wait_for_pin(second, pairing()));
-            assert_that!(two.as_mut().poll(&mut context), eq(Poll::Ready(false)));
-        }
-        assert_that!(waiting(), some(eq(asked)));
-        assert_that!(reports.get(), eq(2));
-
-        // A PIN for a request that is over is not the next one's, also not from the same TV.
-        let earlier = PinRequest { number: 0, ..asked };
-        host.enter_pin(earlier, "1234");
-        assert_that!(waiting(), some(eq(asked)));
-        host.enter_pin(asked, "1234");
-        assert_that!(waiting(), none());
-        {
-            // The next one asks before the first one's connection goes on.
-            let mut two = Box::pin(host.wait_for_pin(second, pairing()));
-            assert_that!(two.as_mut().poll(&mut context).is_pending(), eq(true));
-            assert_that!(one.as_mut().poll(&mut context).is_ready(), eq(true));
-            assert_that!(waiting().or_fail()?.tv, eq(second));
-            // It gives up, which drops its wait.
-        }
-        assert_that!(waiting(), none());
-        // Each change since the first request was reported once: entered, asked, given up.
-        assert_that!(reports.get(), eq(5));
-        Ok(())
+        *self.codec.borrow()
     }
 }

@@ -35,9 +35,11 @@
   That rate is the device's own setting and stays until it is changed again.
 - **Power the target on and off** through the ATX or DC power extension or Wake-on-LAN, from the
   side window, the menu bar on macOS or `jetkvm-desktop machine`, each action confirmed first.
-- **The stream on a TV**, an Apple TV, Google TV or a Fire TV that runs Android, with the free
-  Moonlight app: turn on **Stream to a TV** in the settings, and enter the PIN the TV shows once.
-  The picture is passed on as the JetKVM sends it, encrypted, and the sound with it.
+- **The stream on a TV:** turn on **Stream to a TV** in the settings, and choose an Apple TV,
+  Chromecast or Google TV there, which needs no app, or open the free Moonlight app on the TV for less
+  delay.
+  A TV that shows a PIN is paired by it once, and the picture is passed on as the JetKVM sends it, with
+  the sound.
 - **A settings file in TOML**, `~/.config/jetkvm-desktop/config.toml` or the one named with `-c`,
   with settings for every JetKVM and per connection.
   `jetkvm-desktop office` starts the connection of that name, and what you change in the side window

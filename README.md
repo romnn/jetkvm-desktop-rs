@@ -244,21 +244,47 @@ Limits:
 
 ## TV
 
-A TV can play what the target shows and plays, with little delay, through the free
-[Moonlight](https://moonlight-stream.org) app, for Apple TV, Google TV, and Fire TV devices that run
-Android.
+A TV can play what the target shows and plays.
+Turn on **Stream to a TV** in the settings of the side window, and choose one of two ways:
 
-1. Install Moonlight on the TV, from its app store.
-2. Turn on **Stream to a TV** in the settings of the side window.
-3. Open Moonlight and choose **JetKVM**, which appears by itself on the same network.
-4. The first time, the TV shows a PIN: enter it in the settings.
+- **Without installing anything:** an Apple TV, a Chromecast, or a TV with Google TV or AirPlay built in
+  appears in the settings by itself.
+  Choose **Play** beside it, and enter the PIN if it shows one.
+- **With less delay:** install the free [Moonlight](https://moonlight-stream.org) app on the TV, which is
+  there for Apple TV, Google TV, and Fire TV devices that run Android.
+  Open it and choose **JetKVM**, which appears by itself on the same network.
+  The first time, it shows a PIN: enter it in the settings.
+
+For both:
 
 - **Keep the app open**, as the picture passes through it; the viewer can be minimized.
+- **One TV plays at a time**, and the last one to start takes over.
+- **Forget** in the settings unpairs all TVs.
+
+Without an app on the TV:
+
+- **The picture is about a quarter of a second late**, or more with Google Cast.
+- **The JetKVM has to send H.264**, the only video these TVs are sent.
+  If it sends H.265, the app connects to it once more, which interrupts the viewer for a moment and ends
+  running transfers.
+- **Some TVs may insist on Apple's FairPlay**, which the releases do not have; the Apple TV 4K this was
+  tried on, with tvOS 27, does not.
+  It is available to those who build from source, as LGPL code:
+
+    ```sh
+    cargo install --locked --features fairplay \
+      --git https://github.com/romnn/jetkvm-desktop-rs jetkvm-desktop
+    ```
+
+- **An AirPlay password is not supported**; a PIN is.
+- **Google Cast has not been tried on a real device yet.**
+
+With Moonlight:
+
 - **The TV gets the picture as the JetKVM sends it.**
   Choose that size and frame rate in Moonlight's settings, or larger ones, H.265 (HEVC) for 4K, and
   stereo sound: an Android TV may refuse a picture larger than what is set there.
 - **Only TVs you paired** can play it, and the picture and the sound are encrypted.
-  **Forget** in the settings unpairs them all.
 - **If the TV calls a correct PIN incorrect**, pair again: Moonlight for Linux refuses about one in
   seventeen, and the next try has a new one.
 - **If the TV does not find it**, a firewall may be in the way: it needs the TCP ports 47984, 47989 and

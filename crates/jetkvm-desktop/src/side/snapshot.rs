@@ -81,6 +81,10 @@ pub enum Action {
         request: PinRequest,
         pin: String,
     },
+    /// Plays the stream on the TV of this name, which was found.
+    PlayOnTv(String),
+    /// Ends the stream on the TV.
+    StopTv,
     ForgetTvs,
     /// Asks for confirmation of a power action.
     Ask(Offer),

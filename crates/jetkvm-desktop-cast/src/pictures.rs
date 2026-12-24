@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::{Codec, Fed, Picture};
 
@@ -10,7 +10,7 @@ use crate::{Codec, Fed, Picture};
 pub(crate) struct Pictures {
     fed: mpsc::Receiver<Fed<Picture>>,
     /// The codec of the newest one.
-    pub(crate) codec: Option<Codec>,
+    pub(crate) codec: watch::Sender<Option<Codec>>,
     sets: ParameterSets,
     /// The number of the picture that follows on the last one from the feed.
     next: u64,
@@ -20,7 +20,7 @@ impl Pictures {
     pub(crate) fn new(fed: mpsc::Receiver<Fed<Picture>>) -> Self {
         Self {
             fed,
-            codec: None,
+            codec: watch::Sender::new(None),
             sets: ParameterSets::default(),
             next: 0,
         }
@@ -38,7 +38,11 @@ impl Pictures {
         };
         let after_drop = number != self.next;
         self.next = number + 1;
-        if self.codec.replace(picture.codec) != Some(picture.codec) {
+        let changed = self.codec.send_if_modified(|codec| {
+            let known = codec.replace(picture.codec);
+            known != Some(picture.codec)
+        });
+        if changed {
             self.sets = ParameterSets::default();
         }
         Unit {
@@ -46,6 +50,12 @@ impl Pictures {
             picture,
             after_drop,
         }
+    }
+
+    /// Returns the newest H.264 sequence parameter set, which describes the pictures.
+    pub(crate) fn h264_format(&self) -> Option<Vec<u8>> {
+        let ParameterSets(sets) = &self.sets;
+        sets.get(&7).cloned()
     }
 
     /// Returns the keyframe with `slices` behind the newest parameter sets.

@@ -10,22 +10,26 @@ mod packets;
 mod pairing;
 mod port;
 mod rtsp;
-mod stream;
+pub(crate) mod stream;
 mod video;
 mod web;
 
+use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 
 use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
+use tokio_rustls::TlsAcceptor;
 
-use crate::moonlight::host::Host;
 use crate::moonlight::identity::Identity;
-use crate::{CastError, Command, FAREWELL, Options, Worker};
+use crate::playback::Order;
+use crate::{CastError, FAREWELL};
 
+pub(crate) use host::Host;
 pub use identity::IdentityError;
+pub(crate) use web::tls;
 
 /// The ports Moonlight expects, all counted from the first.
 const HTTP_PORT: u16 = 47989;
@@ -36,84 +40,45 @@ const CONTROL_PORT: u16 = 47999;
 const AUDIO_PORT: u16 = 48000;
 
 /// The ports a TV connects to, open for as long as it is switched on.
-struct Ports {
+pub(crate) struct Ports {
     http: TcpListener,
     https: TcpListener,
     rtsp: TcpListener,
 }
 
-impl<P> Worker<P> {
-    /// Is there for the TVs until it is switched off.
-    pub(crate) async fn serve_tvs(&mut self) -> Result<(), CastError> {
-        // The ports first: whoever has them is the one to read and write the identity.
-        let ports = Ports {
+impl Ports {
+    pub(crate) async fn open() -> Result<Self, CastError> {
+        Ok(Self {
             http: listen(HTTP_PORT).await?,
             https: listen(HTTPS_PORT).await?,
             rtsp: listen(RTSP_PORT).await?,
-        };
-        // Forgetting the TVs ends everything there is of them, and begins anew without them.
-        while self.serve_paired(&ports).await? {
-            self.forgetting = true;
-        }
-        Ok(())
+        })
     }
+}
 
-    /// Is there for the paired TVs, and those that pair, until it is switched off or the user
-    /// forgets them; returns whether they did.
-    ///
-    /// All that belongs to the TVs ends with this, before anything else is reported.
-    async fn serve_paired(&mut self, ports: &Ports) -> Result<bool, CastError> {
-        let Options { name, identity } = &self.options;
-        let identity = open_identity(identity, &mut self.forgetting)?;
-        let tls = web::tls(&identity).map_err(CastError::Certificate)?;
-        let host = Host::new(name, identity, self.pictures.codec, &self.events);
-        let daemon = advertise(&host);
-        host.report();
-
-        let (orders, received) = mpsc::unbounded_channel();
-        let commands = &mut self.commands;
-        let admit = async {
-            // The first to end drops the others, and with them every connection, what a TV
-            // launched, and the orders, which ends the streams.
-            let forgotten = tokio::select! {
-                forgotten = follow(&host, commands) => forgotten,
-                never = web::serve(&host, &ports.http, &ports.https, tls) => match never {},
-                never = rtsp::serve(&host, &ports.rtsp, orders) => match never {},
-            };
-            if let Some(daemon) = daemon {
-                end_advertising(&daemon).await;
-            }
-            forgotten
-        };
-        let streams = stream::serve(&host, received, &mut self.pictures, &mut self.sounds);
-        let (forgotten, ()) = tokio::join!(admit, streams);
-        Ok(forgotten)
+/// Is there for the paired TVs, and those that pair, and orders the streams they launch, until
+/// it is dropped, and with it every connection and what a TV launched.
+pub(crate) async fn serve(
+    host: &Host<'_>,
+    ports: &Ports,
+    tls: TlsAcceptor,
+    orders: mpsc::UnboundedSender<Order>,
+) -> Infallible {
+    tokio::select! {
+        never = web::serve(host, &ports.http, &ports.https, tls) => never,
+        never = rtsp::serve(host, &ports.rtsp, orders) => never,
     }
 }
 
 /// Reads the identity in the file at `path`, without its TVs while they are to be forgotten,
 /// which is done once the file says so.
-fn open_identity(path: &Path, forgetting: &mut bool) -> Result<Identity, IdentityError> {
+pub(crate) fn open_identity(path: &Path, forgetting: &mut bool) -> Result<Identity, IdentityError> {
     let mut identity = Identity::open(path)?;
     if *forgetting {
         identity.forget_all()?;
         *forgetting = false;
     }
     Ok(identity)
-}
-
-/// Enters the PINs until the TVs are not to be served any more; returns whether that is because
-/// the user forgets them.
-async fn follow(host: &Host<'_>, commands: &mut mpsc::UnboundedReceiver<Command>) -> bool {
-    loop {
-        match commands.recv().await {
-            Some(Command::EnterPin { request, pin }) => host.enter_pin(request, &pin),
-            Some(Command::ForgetTvs) => return true,
-            // It is on already.
-            Some(Command::Switch(true)) => {}
-            Some(Command::Switch(false)) | None => return false,
-        }
-    }
 }
 
 async fn listen(port: u16) -> Result<TcpListener, CastError> {
@@ -125,7 +90,7 @@ async fn listen(port: u16) -> Result<TcpListener, CastError> {
 /// Tells the network that TVs can find this computer here, until [`end_advertising`].
 ///
 /// Without that, a TV can still be given the computer's address.
-fn advertise(host: &Host<'_>) -> Option<ServiceDaemon> {
+pub(crate) fn advertise(host: &Host<'_>) -> Option<ServiceDaemon> {
     let warn = |err: &mdns_sd::Error| {
         tracing::warn!(%err, "TVs do not find this computer by themselves");
     };
@@ -151,7 +116,7 @@ fn register(daemon: &ServiceDaemon, host: &Host<'_>) -> Result<(), mdns_sd::Erro
 }
 
 /// Ends the thread of `daemon`, and waits a moment until it has let go of its port.
-async fn end_advertising(daemon: &ServiceDaemon) {
+pub(crate) async fn end_advertising(daemon: &ServiceDaemon) {
     let ended = async { daemon.shutdown().ok()?.recv_async().await.ok() };
     if !matches!(tokio::time::timeout(FAREWELL, ended).await, Ok(Some(_))) {
         tracing::debug!("the announcement to the TVs did not end in time");

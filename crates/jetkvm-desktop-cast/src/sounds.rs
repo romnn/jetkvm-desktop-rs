@@ -13,7 +13,7 @@ const PACKET: usize = 1275;
 /// The sound from the feed, and what decodes it.
 pub(crate) struct Sounds<P> {
     pub(crate) fed: mpsc::Receiver<Fed<P>>,
-    pub(crate) decode: Box<dyn FnMut(P, bool) -> Sound + Send>,
+    pub(crate) decode: Box<dyn FnMut(P, bool, Option<u32>) -> Sound + Send>,
     /// The number of the packet that follows on the one decoded last.
     pub(crate) next: Option<u64>,
 }
@@ -28,15 +28,16 @@ impl<P> Sounds<P> {
         }
     }
 
-    /// Decodes `packet`, and tells the decoder whether it follows on the one before.
-    pub(crate) fn decode(&mut self, packet: Fed<P>) -> Sound {
+    /// Decodes `packet` at `rate`, or its own, and tells the decoder whether it follows on the
+    /// one before.
+    pub(crate) fn decode(&mut self, packet: Fed<P>, rate: Option<u32>) -> Sound {
         let Fed {
             number,
             item: packet,
         } = packet;
         let follows = self.next == Some(number);
         self.next = Some(number + 1);
-        (self.decode)(packet, follows)
+        (self.decode)(packet, follows, rate)
     }
 }
 
@@ -98,7 +99,7 @@ mod tests {
     async fn the_decoder_learns_of_what_was_left_out() {
         let (queue, received) = Queue::new(2);
         // It answers with whether the packet follows on the one before.
-        let decode = |(), follows| Sound {
+        let decode = |(), follows, _| Sound {
             samples: Vec::new(),
             rate: u32::from(follows),
         };
@@ -109,7 +110,7 @@ mod tests {
         };
         let mut follows = async |plays: bool| {
             let packet = sounds.fed().await;
-            plays.then(|| sounds.decode(packet).rate == 1)
+            plays.then(|| sounds.decode(packet, None).rate == 1)
         };
         queue.put(());
         queue.put(());

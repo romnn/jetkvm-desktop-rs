@@ -1,8 +1,6 @@
-//! Plays the streams the TVs launch, one at a time.
+//! Plays a stream a TV launched.
 //!
-//! One task owns a stream from its first port to its last, so all of it begins and ends
-//! together, and nothing of an earlier stream is left when the next one starts.
-//! From outside, only the next stream ends one, and the end of the orders.
+//! One task owns it from its first port to its last, so all of it begins and ends together.
 
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -14,7 +12,9 @@ use crate::moonlight::port::Port;
 use crate::moonlight::video;
 use crate::moonlight::{AUDIO_PORT, CONTROL_PORT, VIDEO_PORT};
 use crate::pictures::Pictures;
+use crate::playback::Order;
 use crate::sounds::Sounds;
+use crate::{Playing, Stage};
 
 /// A stream a TV launched and set up.
 #[derive(Debug)]
@@ -33,47 +33,18 @@ impl Stream {
     }
 }
 
-/// To play a stream in place of any other.
+/// A stream to play, and who waits for that.
 #[derive(Debug)]
-pub(crate) struct Order {
+pub(crate) struct Launched {
     pub(crate) stream: Stream,
     /// Told once the stream is there for the TV, and dropped when it cannot be.
     pub(crate) playing: oneshot::Sender<()>,
 }
 
-/// Plays one stream after the other, until nobody is left to order one.
-pub(crate) async fn serve<P>(
-    host: &Host<'_>,
-    mut orders: mpsc::UnboundedReceiver<Order>,
-    pictures: &mut Pictures,
-    sounds: &mut Sounds<P>,
-) {
-    let mut next = None;
-    loop {
-        let order = if let Some(order) = next.take() {
-            order
-        } else {
-            tokio::select! {
-                order = orders.recv() => match order {
-                    Some(order) => order,
-                    None => return,
-                },
-                // No TV plays, so what is fed is left out.
-                unit = pictures.next() => {
-                    host.set_codec(unit.picture.codec);
-                    continue;
-                }
-                _ = sounds.fed() => continue,
-            }
-        };
-        next = play(host, order, &mut orders, pictures, sounds).await;
-    }
-}
-
 /// Plays a stream to its end, and returns the order that ended it, if one did.
-async fn play<P>(
+pub(crate) async fn play<P>(
     host: &Host<'_>,
-    Order { stream, playing }: Order,
+    Launched { stream, playing }: Launched,
     orders: &mut mpsc::UnboundedReceiver<Order>,
     pictures: &mut Pictures,
     sounds: &mut Sounds<P>,
@@ -89,7 +60,15 @@ async fn play<P>(
     let listen = async {
         if control.join().await {
             tracing::info!(tv = %launch.tv, ?format, "a TV plays the stream");
-            host.set_playing(Some(launch.tv));
+            let playing = Playing {
+                tv: launch.tv.to_string(),
+                stage: Stage::Streaming,
+                needs_h264: false,
+            };
+            host.report.change(|status| {
+                status.playing = Some(playing);
+                status.failure = None;
+            });
             control.listen(&refresh).await;
         }
     };
@@ -101,6 +80,5 @@ async fn play<P>(
     };
     control.end().await;
     tracing::info!("the TV's stream ended");
-    host.set_playing(None);
     order
 }

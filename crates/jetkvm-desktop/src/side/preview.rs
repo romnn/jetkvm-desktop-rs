@@ -5,6 +5,9 @@ use std::time::{Duration, Instant};
 
 use color_eyre::eyre;
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
+use jetkvm_desktop_cast::{
+    Failure, FoundTv, PinRequest, Playing, Stage, Status as TvStatus, TvError,
+};
 use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_client::power::{Extension, Power, WakeOnLanDevice};
 use jetkvm_desktop_offscreen::{Gpu, Target};
@@ -123,13 +126,21 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         device_problem: None,
         on_top: Some(false),
         tv_on: true,
-        tv: tv::State::On(jetkvm_desktop_cast::Status {
-            pairing: Some(jetkvm_desktop_cast::PinRequest {
-                tv: [192, 168, 1, 20].into(),
-                number: 1,
-            }),
+        tv: tv::State::On(TvStatus {
+            pairing: Some(PinRequest(1)),
             paired: 1,
-            streaming: None,
+            found: ["Bedroom", "Living Room"]
+                .map(|name| FoundTv {
+                    name: name.into(),
+                    paired: false,
+                })
+                .into(),
+            playing: Some(Playing {
+                tv: "Living Room".into(),
+                stage: Stage::Connecting,
+                needs_h264: false,
+            }),
+            failure: None,
         }),
     }
 }
@@ -234,6 +245,31 @@ fn draw_the_side_window() -> eyre::Result<()> {
         text: "This holds its power button for 5 seconds. Unsaved work on it is lost.".into(),
         verb: "Force Off".into(),
     });
+    let on_tv = |change: fn(&mut TvStatus)| {
+        let mut snapshot = normal.clone();
+        if let tv::State::On(status) = &mut snapshot.tv {
+            status.pairing = None;
+            change(status);
+        }
+        snapshot
+    };
+    let plays = on_tv(|status| {
+        if let Some(playing) = &mut status.playing {
+            playing.stage = Stage::Streaming;
+        }
+    });
+    let fails = on_tv(|status| {
+        status.playing = None;
+        let tv = String::from("The TV With a Name That Is Too Long for Its Row");
+        status.found.push(FoundTv {
+            name: tv.clone(),
+            paired: true,
+        });
+        status.failure = Some(Failure {
+            tv,
+            reason: TvError::PinExpired,
+        });
+    });
     for (theme, name) in [(egui::Theme::Light, "light"), (egui::Theme::Dark, "dark")] {
         let write = |what: &str, clicks: &[Pos2], snapshot: &Snapshot| {
             let file = directory.join(format!("{name}-{what}.ppm"));
@@ -246,6 +282,8 @@ fn draw_the_side_window() -> eyre::Result<()> {
         write("disconnected", &[], &snapshot(State::Disconnected, start))?;
         write("power", &[power], &normal)?;
         write("settings", &[settings], &normal)?;
+        write("settings-playing", &[settings], &plays)?;
+        write("settings-failed", &[settings], &fails)?;
         write("confirmation", &[], &asking)?;
     }
     Ok(())

@@ -6,7 +6,7 @@
 - `crates/jetkvm-desktop-client`: the device protocol, from login and WebRTC to HID input and the
   OS Services channels.
 - `crates/jetkvm-desktop-video`: hardware decoding per platform, and drawing frames with wgpu.
-- `crates/jetkvm-desktop-cast`: streaming to a TV that runs Moonlight.
+- `crates/jetkvm-desktop-cast`: streaming to a TV, through Moonlight, AirPlay or Google Cast.
 - `crates/jetkvm-desktop-ffmpeg-sys`: the static FFmpeg that the Linux and Windows decoder links,
   built from a pinned recipe, and its bindings.
 - `crates/jetkvm-desktop`: the viewer, its input and the side window, the only crate that knows winit
@@ -66,8 +66,11 @@ one that sends a video file in a loop, for the app to connect to at `127.0.0.1:8
 It ignores input and refuses every call, and its own documentation has the command that makes a clip.
 
 To try only the stream to a TV, run
-`cargo run --release --example clip -p jetkvm-desktop-cast -- <clip> <identity file> [pin]`.
-Moonlight for Linux, macOS or Windows stands in for a TV: `moonlight pair <host> --pin <pin>`, then
+`cargo run --release --example clip -p jetkvm-desktop-cast -- <clip> <folder> [name of a TV]`, which
+keeps its pairings in the folder and asks for a PIN when a TV shows one.
+With the name of a TV that takes AirPlay or Google Cast, it plays an H.264 clip there; without one it
+lists those it finds.
+Moonlight for Linux, macOS or Windows stands in for a TV: `moonlight pair <host>`, then
 `moonlight stream <host> "JetKVM clip"`.
 
 With `RUST_LOG=info,jetkvm_desktop=debug`, the app logs once a second the frames drawn per second,

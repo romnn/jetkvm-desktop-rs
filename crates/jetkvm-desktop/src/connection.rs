@@ -22,6 +22,7 @@ use winit::event_loop::EventLoopProxy;
 use crate::UserEvent;
 use crate::audio::{AudioControl, Control, DeviceSettings};
 use crate::pipeline::{DecoderAttempt, DecoderOutput, DecoderWorker, VIDEO_QUEUE};
+use crate::tv::Link;
 
 const FIRST_RETRY: Duration = Duration::from_millis(500);
 const LAST_RETRY: Duration = Duration::from_secs(10);
@@ -79,7 +80,8 @@ enum Next {
 /// The login lives only here, in memory, and is used again for every reconnect until the
 /// device refuses it.
 /// With `audio`, every session asks for the target's audio and plays it.
-/// Every session hands its media to `tap` too.
+/// Every session hands its media to `tv` too, and is limited to H.264 while that needs it, for
+/// which the one underway ends early.
 pub async fn run(
     address: DeviceAddress,
     cipher: Cipher,
@@ -87,7 +89,7 @@ pub async fn run(
     proxy: EventLoopProxy<UserEvent>,
     broker: Broker,
     audio: bool,
-    tap: Arc<dyn Tap>,
+    tv: Link,
 ) {
     // One decoder thread serves every attempt, so a decoder stuck in a driver call never
     // keeps the connection from reconnecting.
@@ -113,8 +115,9 @@ pub async fn run(
         device_state_waiting: Arc::default(),
         broker,
         audio,
-        tap,
+        tap: tv.outlet,
     };
+    let mut needs_h264 = tv.needs_h264;
     let mut retry = FIRST_RETRY;
     let mut login: Option<Login> = None;
     loop {
@@ -124,7 +127,9 @@ pub async fn run(
         {
             return;
         }
-        let (next, stable) = match attempt(&connector, login.clone()).await {
+        let (next, stable) = match attempt(&connector, login.clone(), &mut needs_h264).await {
+            // Not a failure, so the next one starts at once.
+            Attempt::Replaced => continue,
             Attempt::Ended { stable, reason } => (next_after(reason), stable),
             // A login the device refuses expired, or a login elsewhere replaced it; either
             // way only a new password helps.
@@ -260,6 +265,8 @@ enum Attempt {
         reason: CloseReason,
     },
     Failed(ConnectError),
+    /// The session ended early, as the next one has to have H.264.
+    Replaced,
 }
 
 /// What every connection attempt shares.
@@ -276,22 +283,35 @@ struct Connector {
     tap: Arc<dyn Tap>,
 }
 
+impl Connector {
+    /// What a session with this `login` asks the device for, which is H.265 too unless it may
+    /// have `only_h264`.
+    fn options(&self, login: Option<Login>, only_h264: bool) -> SessionOptions {
+        SessionOptions {
+            address: self.address.clone(),
+            codecs: VideoCodecs {
+                h265: !only_h264,
+                h264: true,
+            },
+            cipher: self.cipher,
+            login,
+            statistics: true,
+            tap: Some(Arc::clone(&self.tap)),
+        }
+    }
+}
+
 /// Runs one session, from connecting until it ends.
-async fn attempt(connector: &Connector, login: Option<Login>) -> Attempt {
+async fn attempt(
+    connector: &Connector,
+    login: Option<Login>,
+    needs_h264: &mut watch::Receiver<bool>,
+) -> Attempt {
     let proxy = &connector.proxy;
     let (video_sender, video) = std::sync::mpsc::sync_channel(VIDEO_QUEUE);
     let (audio_sender, audio_queues) = connector.audio.then(crate::audio::queues).unzip();
-    let options = SessionOptions {
-        address: connector.address.clone(),
-        codecs: VideoCodecs {
-            h265: true,
-            h264: true,
-        },
-        cipher: connector.cipher,
-        login,
-        statistics: true,
-        tap: Some(Arc::clone(&connector.tap)),
-    };
+    let only_h264 = *needs_h264.borrow_and_update();
+    let options = connector.options(login, only_h264);
     let mut connected_at: Option<Instant> = None;
     let mut reason = CloseReason::Closed;
     let (session, mut events) = match Session::connect(options, video_sender, audio_sender).await {
@@ -326,6 +346,7 @@ async fn attempt(connector: &Connector, login: Option<Login>) -> Attempt {
     let mut device_follow = None;
     let mut device_state = Some(Box::pin(announce_device_state(connector, &session)));
     let mut statistics = Some(Box::pin(announce_statistics(proxy, &session)));
+    let mut replaced = false;
     loop {
         let event = tokio::select! {
             biased;
@@ -334,6 +355,12 @@ async fn attempt(connector: &Connector, login: Option<Login>) -> Attempt {
             () = finished(&mut device_follow) => continue,
             () = finished(&mut device_state) => continue,
             () = finished(&mut statistics) => continue,
+            Ok(_) = needs_h264.wait_for(|needed| *needed), if !only_h264 && !replaced => {
+                tracing::info!("connecting anew for H.264, which the TV needs");
+                replaced = true;
+                session.close();
+                continue;
+            }
         };
         let Some(event) = event else {
             break;
@@ -383,6 +410,9 @@ async fn attempt(connector: &Connector, login: Option<Login>) -> Attempt {
     // Joining the player keeps two from overlapping across reconnects.
     if let Some(player) = player {
         player.join().await;
+    }
+    if replaced {
+        return Attempt::Replaced;
     }
     let stable = connected_at.is_some_and(|at| at.elapsed() >= STABLE_SESSION);
     Attempt::Ended { stable, reason }

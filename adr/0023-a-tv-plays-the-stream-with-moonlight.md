@@ -1,6 +1,7 @@
 # 23. A TV plays the stream with Moonlight, from a crate of its own
 
-**Status:** proposed · **Date:** 2026-12-23
+**Status:** proposed, extended by [ADR 24](0024-tvs-without-an-app-through-tvpipe.md) ·
+**Date:** 2026-12-23
 
 Extends [ADR 2](0002-only-the-app-crate-knows-the-ui-toolkit.md) with a crate.
 
