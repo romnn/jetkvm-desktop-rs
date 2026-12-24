@@ -405,6 +405,7 @@ impl App {
                 .map(|_| self.side_on_top),
             tv_on: self.tv.is_switched_on(),
             tv: self.tv.state().clone(),
+            tvs_unforgotten: self.tv.unforgotten().map(ToOwned::to_owned),
         }
     }
 
@@ -1393,6 +1394,7 @@ impl ApplicationHandler<UserEvent> for App {
                 event_loop.exit();
             }
             UserEvent::PowerSent(outcome) => self.machine.on_sent(outcome),
+            UserEvent::TvsForgotten(outcome) => self.tv.on_forgotten(outcome),
             // Neither of the TV's two changes the viewer.
             UserEvent::TvNews => {
                 self.tv.take_news();

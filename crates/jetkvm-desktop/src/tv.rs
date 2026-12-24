@@ -58,6 +58,8 @@ pub struct Tv {
     state: State,
     /// What that thread told last, until the window has looked at it.
     news: Arc<Mutex<Option<State>>>,
+    /// Why the TVs the user wanted to forget are still paired, if they are.
+    unforgotten: Option<String>,
     /// Whether the TV that plays needs H.264.
     needs_h264: watch::Sender<bool>,
     proxy: EventLoopProxy<UserEvent>,
@@ -71,6 +73,7 @@ impl Tv {
             wanted: false,
             state: State::Off,
             news: Arc::default(),
+            unforgotten: None,
             needs_h264: watch::Sender::new(false),
             proxy,
         }
@@ -126,6 +129,7 @@ impl Tv {
         let (cast, feed) = Cast::start(options, decode, move |event| {
             let state = match event {
                 Event::KeyframeWanted => return wake(UserEvent::TvNeedsKeyframe),
+                Event::Forgot(outcome) => return wake(UserEvent::TvsForgotten(outcome)),
                 Event::On(status) => State::On(status),
                 Event::Waiting(err) => State::Waiting(err.to_string()),
                 Event::Off => State::Off,
@@ -152,6 +156,16 @@ impl Tv {
             self.needs_h264.send_replace(needed);
             self.state = state;
         }
+    }
+
+    /// Why the TVs the user wanted to forget are still paired, if they are.
+    pub fn unforgotten(&self) -> Option<&str> {
+        self.unforgotten.as_deref()
+    }
+
+    /// Notes whether the TVs are forgotten.
+    pub fn on_forgotten(&mut self, outcome: Result<(), String>) {
+        self.unforgotten = outcome.err();
     }
 
     pub fn play(&self, tv: Device) {

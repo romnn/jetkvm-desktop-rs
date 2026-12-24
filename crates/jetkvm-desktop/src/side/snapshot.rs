@@ -40,6 +40,8 @@ pub struct Snapshot {
     /// Whether the switch for streaming to TVs is on.
     pub tv_on: bool,
     pub tv: tv::State,
+    /// Why the TVs the user wanted to forget are still paired, if they are.
+    pub tvs_unforgotten: Option<String>,
 }
 
 /// What the viewer shows.

@@ -98,8 +98,6 @@ pub struct PinRequest(pub u64);
 pub struct Status {
     /// The TV that waits for its PIN, for [`Cast::enter_pin`].
     pub pairing: Option<PinRequest>,
-    /// Why the TVs the user wanted to forget are still paired, if they are.
-    pub unforgotten: Option<String>,
     /// Why no TV with Moonlight can play the stream, while those that need no app can.
     pub moonlight: Option<MoonlightError>,
     /// The TVs on the network that need no app, for [`Cast::play`].
@@ -216,7 +214,8 @@ pub enum TvError {
 
 /// What a [`Cast`] tells whoever started it.
 ///
-/// The last one but [`KeyframeWanted`](Self::KeyframeWanted) is how it is doing.
+/// The last of [`On`](Self::On), [`Waiting`](Self::Waiting) and [`Off`](Self::Off) is how it is
+/// doing.
 #[derive(Debug)]
 pub enum Event {
     /// It is switched on, or what the TVs do with it changed.
@@ -225,6 +224,8 @@ pub enum Event {
     Waiting(ClaimError),
     /// It is switched off.
     Off,
+    /// The TVs were to be forgotten, and are, or why some may still be paired.
+    Forgot(Result<(), String>),
     /// A TV needs a keyframe to start or go on.
     KeyframeWanted,
 }
@@ -414,8 +415,8 @@ impl Cast {
 
     /// Forgets every paired TV, and ends the stream.
     ///
-    /// None of them plays again without pairing anew, also when the program ends right after,
-    /// and whether it is switched on or off.
+    /// [`Event::Forgot`] tells whether that worked, from when on none of them plays again without
+    /// pairing anew.
     pub fn forget_tvs(&self) {
         self.send(Command::ForgetTvs);
     }
@@ -498,12 +499,17 @@ mod tests {
             samples: Vec::new(),
             rate: 48_000,
         };
-        let (mut cast, _feed) = Cast::start(options.clone(), silence, |_| ())?;
+        let (told, events) = std::sync::mpsc::channel();
+        let tell = move |event| {
+            told.send(event).ok();
+        };
+        let (mut cast, _feed) = Cast::start(options.clone(), silence, tell)?;
         cast.forget_tvs();
         // The program ends, and the thread with it once it has done what it was told.
         cast.commands = None;
         cast.ended.recv_timeout(Duration::from_secs(10))?;
 
+        assert_that!(events.recv()?, pat!(Event::Forgot(ok(anything()))));
         assert_that!(identity()?.is_paired(tv), eq(false));
         assert_that!(options.pairings.exists(), eq(false));
         Ok(())

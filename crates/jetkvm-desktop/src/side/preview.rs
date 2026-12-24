@@ -133,7 +133,6 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         tv_on: true,
         tv: tv::State::On(TvStatus {
             pairing: Some(PinRequest(1)),
-            unforgotten: None,
             moonlight: None,
             found: vec![tv("Bedroom"), tv("Living Room")],
             playing: Some(Playing {
@@ -143,6 +142,7 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
             }),
             failure: None,
         }),
+        tvs_unforgotten: None,
     }
 }
 
@@ -259,7 +259,7 @@ fn draw_the_side_window() -> eyre::Result<()> {
             playing.stage = Stage::Streaming;
         }
     });
-    let fails = on_tv(|status| {
+    let mut fails = on_tv(|status| {
         status.playing = None;
         let long = tv("The TV With a Name That Is Too Long for Its Row");
         let tv = long.name.clone();
@@ -269,6 +269,7 @@ fn draw_the_side_window() -> eyre::Result<()> {
             reason: TvError::PinExpired,
         });
     });
+    fails.tvs_unforgotten = Some("another window of this app has the TVs".into());
     for (theme, name) in [(egui::Theme::Light, "light"), (egui::Theme::Dark, "dark")] {
         let write = |what: &str, clicks: &[Pos2], snapshot: &Snapshot| {
             let file = directory.join(format!("{name}-{what}.ppm"));

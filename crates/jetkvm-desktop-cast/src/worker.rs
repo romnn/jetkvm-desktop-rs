@@ -1,7 +1,6 @@
 //! The thread's work, from the first command to the last.
 
 use std::cell::OnceCell;
-use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -36,20 +35,14 @@ impl<P> Worker<P> {
     pub(crate) async fn run(mut self) {
         while let Some(command) = self.commands.recv().await {
             match command {
-                Command::Switch(true) => {
-                    // Forgetting the TVs ends everything there is of them, and begins anew
-                    // without them.
-                    let mut unforgotten = None;
-                    while let ControlFlow::Continue(forgotten) = self.serve_tvs(unforgotten).await {
-                        unforgotten = forgotten.err();
-                    }
-                }
+                // Forgetting the TVs ends everything there is of them, and begins anew without
+                // them.
+                Command::Switch(true) => while self.serve_tvs().await {},
                 Command::Switch(false) => {}
                 // It was switched off just before.
                 Command::ForgetTvs => {
-                    if let Err(reason) = forget(&mut self.claim, &self.identity, &self.pairings) {
-                        tracing::error!(reason, "the TVs are not forgotten");
-                    }
+                    let forgotten = forget(&mut self.claim, &self.identity, &self.pairings);
+                    (self.events)(Event::Forgot(forgotten));
                 }
                 // Nothing is there for them while it is switched off.
                 Command::EnterPin { .. } | Command::Play(_) | Command::Stop => continue,
@@ -61,10 +54,8 @@ impl<P> Worker<P> {
     }
 
     /// Is there for the paired TVs, and those that pair, until it is switched off or the user
-    /// forgets them; returns then whether that worked.
-    ///
-    /// It reports why the TVs are `unforgotten`, if the user wanted that before and it failed.
-    async fn serve_tvs(&mut self, unforgotten: Option<String>) -> ControlFlow<(), Forgotten> {
+    /// forgets them; returns whether they did, which is done by then.
+    async fn serve_tvs(&mut self) -> bool {
         let events = &self.events;
         let report = Report::new(events);
         let found = Found::default();
@@ -77,7 +68,8 @@ impl<P> Worker<P> {
             let launches = orders.clone();
             let served = async {
                 claim.wait(events).await;
-                report.change(|status| status.unforgotten = unforgotten);
+                // Says that it is on, before there is anything to say of a TV.
+                report.change(|_| ());
                 let moonlight =
                     moonlight::serve(name, identity, codec, &report, launches, &advertised);
                 tokio::select! {
@@ -90,13 +82,15 @@ impl<P> Worker<P> {
                 is_to_forget = follow(&report, &found, orders, commands) => is_to_forget,
                 never = served => match never {},
             };
-            // Before anything waits for a TV to hear of the end, so that it holds when the program
-            // ends right after.
-            let forgotten = is_to_forget.then(|| forget(claim, identity, pairings));
+            if is_to_forget {
+                // Before anything waits for a TV to hear of the end, so that it holds when the
+                // program ends right after.
+                events(Event::Forgot(forget(claim, identity, pairings)));
+            }
             if let Some(daemon) = advertised.get() {
                 moonlight::end_advertising(daemon).await;
             }
-            forgotten
+            is_to_forget
         };
         let streams = playback::serve(
             &report,
@@ -106,16 +100,14 @@ impl<P> Worker<P> {
             &mut self.pictures,
             &mut self.sounds,
         );
-        let (forgotten, ()) = tokio::join!(admit, streams);
-        forgotten.map_or(ControlFlow::Break(()), ControlFlow::Continue)
+        let (is_to_forget, ()) = tokio::join!(admit, streams);
+        is_to_forget
     }
 }
 
-/// Whether the TVs are forgotten, or why they are not.
-type Forgotten = Result<(), String>;
-
-/// Forgets every paired TV, whichever way it plays the stream.
-fn forget(claim: &mut Claim, identity: &Path, pairings: &Pairings) -> Forgotten {
+/// Forgets every paired TV, whichever way it plays the stream, or returns why they are not all
+/// forgotten.
+fn forget(claim: &mut Claim, identity: &Path, pairings: &Pairings) -> Result<(), String> {
     claim.take().map_err(|err| err.to_string())?;
     // Those of the one way also when that fails for the other.
     let others = pairings.forget().map_err(|err| err.to_string());

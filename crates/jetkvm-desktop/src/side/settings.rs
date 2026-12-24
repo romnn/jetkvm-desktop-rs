@@ -155,8 +155,11 @@ fn television(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut
         }
     };
     group(ui, "TV", rows, palette, actions);
-    if let Some(hint) = hint {
-        note(ui, &hint, palette);
+    // Whatever the TVs do meanwhile, until forgetting them works.
+    let unforgotten = snapshot.tvs_unforgotten.as_ref();
+    let unforgotten = unforgotten.map(|reason| format!("The TVs are still paired: {reason}."));
+    for text in unforgotten.into_iter().chain(hint) {
+        note(ui, &text, palette);
     }
 }
 
@@ -216,9 +219,6 @@ fn hint(status: &Status) -> Option<String> {
             Stage::Connecting => Some(format!("Connecting to {name}…")),
             Stage::Streaming => None,
         };
-    }
-    if let Some(reason) = &status.unforgotten {
-        return Some(format!("The TVs are still paired: {reason}."));
     }
     if let Some(Failure { tv, reason }) = &status.failure {
         return Some(format!("{tv} does not play: {reason}."));
