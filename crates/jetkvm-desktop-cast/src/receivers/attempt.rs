@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::spawn_blocking;
-use tokio::time::{Instant, timeout};
+use tokio::time::timeout;
 use tvpipe::{ErrorKind, Event, H264, SessionState, Written};
 
 use crate::pictures::{Pictures, Unit};
@@ -56,6 +56,7 @@ impl Attempt<'_> {
     ) -> Result<(), TvError> {
         let mut pair = self.receiver.wants_pin;
         loop {
+            tell(self.report, Stage::Connecting, false);
             let ready = async {
                 self.receivers.finish_work().await.ok();
                 if pair {
@@ -109,7 +110,6 @@ impl Attempt<'_> {
         pictures: &mut Pictures,
         sounds: &mut Sounds<P>,
     ) -> Result<End, TvError> {
-        tell(self.report, Stage::Connecting, false);
         let Receiver { target, rate, .. } = self.receiver;
         let options = options(&self.receivers.pairings).to(target);
         // The size and rate the pictures really have come from their parameter sets.
@@ -121,14 +121,13 @@ impl Attempt<'_> {
             return Ok(End::Ended);
         }
 
-        self.refresh.lose();
+        self.refresh.begin();
         let mut sent = Sent {
             stream,
             refresh: &mut self.refresh,
             report: self.report,
             started,
             rate: *rate,
-            ready: Instant::now(),
             format: None,
         };
         let mut looks = tokio::time::interval(LOOK);
@@ -196,8 +195,6 @@ struct Sent<'a> {
     started: std::time::Instant,
     /// The rate of the sound.
     rate: u32,
-    /// When the TV was ready for the first picture.
-    ready: Instant,
     /// The parameter set of the first picture, once that is on its way.
     format: Option<Vec<u8>>,
 }
@@ -230,18 +227,19 @@ impl Sent<'_> {
             }
             // Whatever asked for one before is answered by this one.
             self.stream.take_keyframe_request();
-            self.refresh.start();
             keyframe = Some(pictures.keyframe(slices));
         }
-        if !self.refresh.is_current() {
+        if keyframe.is_none() && !self.refresh.is_current() {
             return Ok(None);
         }
         let at = picture.received.saturating_duration_since(self.started);
         let unit = H264::new(at, picture.keyframe, true);
         let data = keyframe.as_deref().unwrap_or(&picture.data);
         let written = self.stream.write_h264(data, unit);
-        if let Written::Dropped = written.map_err(|err| TvError::new(&err))? {
-            self.refresh.lose();
+        match written.map_err(|err| TvError::new(&err))? {
+            Written::Dropped => self.refresh.lose(),
+            _ if keyframe.is_some() => self.refresh.start(),
+            _ => {}
         }
         Ok(None)
     }
@@ -275,7 +273,7 @@ impl Sent<'_> {
             self.refresh.lose();
         }
         let waited = self.refresh.lost_since();
-        let waited = waited.map(|since| since.max(self.ready).elapsed());
+        let waited = waited.map(|since| since.elapsed());
         if waited.is_some_and(|waited| waited > PICTURE_WAIT) {
             return Err(TvError::NoPicture);
         }

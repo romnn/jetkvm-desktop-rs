@@ -99,8 +99,6 @@ pub(crate) async fn serve(
     advertised: &OnceCell<ServiceDaemon>,
 ) -> Infallible {
     let served: Result<Infallible, IdentityError> = async {
-        // The ports first: of two copies of the program, the one that has them creates the
-        // identity and pairs the TVs.
         let ports = Ports::open(report).await;
         let identity = identity.open()?;
         let tls = web::tls(&identity).map_err(IdentityError::Certificate)?;

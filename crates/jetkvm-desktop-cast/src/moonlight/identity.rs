@@ -2,10 +2,6 @@
 //!
 //! One file holds all of it as PEM: the computer's RSA key and certificate, which the TVs
 //! remember, and then the certificate of each paired TV.
-//!
-//! The file alone knows which TVs are paired, and is read whenever that matters.
-//! So forgetting them is one change to it, which holds at once for everything that serves from
-//! it, another copy of this program included.
 
 use std::path::{Path, PathBuf};
 
@@ -103,7 +99,7 @@ impl Certificate {
     }
 }
 
-/// The file with the computer's identity and its paired TVs, and what is still to do to it.
+/// The file of the [`Identity`], which nothing reads before it says what the user has forgotten.
 pub(crate) struct IdentityFile {
     path: PathBuf,
     /// Whether the user has forgotten the TVs and the file could not be written to say so.
@@ -122,7 +118,7 @@ impl IdentityFile {
     /// again where not.
     ///
     /// What serves the TVs borrows this for as long as it lives, so no pairing that was
-    /// underway here is left to save itself after that.
+    /// underway is left to save itself after that.
     pub(crate) fn forget(&mut self) {
         self.forgotten = true;
         if let Err(err) = self.settle() {
@@ -133,7 +129,7 @@ impl IdentityFile {
         }
     }
 
-    /// Reads the identity, or creates it, once the file names no TV the user has forgotten.
+    /// Reads the identity, or creates it.
     pub(crate) fn open(&mut self) -> Result<Identity, IdentityError> {
         self.settle()?;
         Identity::open(&self.path)
@@ -141,71 +137,54 @@ impl IdentityFile {
 
     fn settle(&mut self) -> Result<(), IdentityError> {
         if self.forgotten {
-            Identity::forget(&self.path)?;
+            if self.path.exists() {
+                Identity::open(&self.path)?.forget_all()?;
+            }
             self.forgotten = false;
         }
         Ok(())
     }
 }
 
-/// The computer's key and certificate, and the file that names the TVs paired with it.
+/// The computer's key and certificate, and the TVs paired with it.
 pub(crate) struct Identity {
     path: PathBuf,
     key_der: Vec<u8>,
     key: RsaKeyPair,
     certificate: Certificate,
-}
-
-/// Reads the blocks of the file at `path`, or returns `None` when there is no such file.
-fn read(path: &Path) -> Result<Option<Vec<Pem>>, IdentityError> {
-    match std::fs::read(path) {
-        Ok(text) => {
-            let blocks = pem::parse_many(text).map_err(|_| IdentityError::Malformed {
-                path: path.to_owned(),
-            })?;
-            Ok(Some(blocks))
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(IdentityError::Read {
-            path: path.to_owned(),
-            source,
-        }),
-    }
-}
-
-/// Reads the certificates of the paired TVs, which follow the computer's key and certificate in
-/// the file's `blocks`, or returns `None` when one of them is none.
-fn paired_in(blocks: &[Pem]) -> Option<Vec<Certificate>> {
-    let paired = blocks.iter().skip(2);
-    paired
-        .map(|block| Certificate::from_der(block.contents()))
-        .collect()
+    paired: Vec<Certificate>,
 }
 
 impl Identity {
     /// Reads the identity in the file at `path`, or creates it.
     pub(crate) fn open(path: &Path) -> Result<Self, IdentityError> {
-        match read(path)? {
-            Some(blocks) => Self::parse(path, &blocks).ok_or_else(|| IdentityError::Malformed {
+        match std::fs::read(path) {
+            Ok(text) => Self::parse(path, &text).ok_or_else(|| IdentityError::Malformed {
                 path: path.to_owned(),
             }),
-            None => Self::create(path),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::create(path),
+            Err(source) => Err(IdentityError::Read {
+                path: path.to_owned(),
+                source,
+            }),
         }
     }
 
-    fn parse(path: &Path, blocks: &[Pem]) -> Option<Self> {
-        let [key, certificate, ..] = blocks else {
-            return None;
-        };
-        // A file with a TV that cannot be read is damaged as a whole.
-        paired_in(blocks)?;
-        let certificate = Certificate::from_der(certificate.contents())?;
+    fn parse(path: &Path, text: &[u8]) -> Option<Self> {
+        let blocks = pem::parse_many(text).ok()?;
+        let (key, certificates) = blocks.split_first()?;
+        let mut certificates = certificates
+            .iter()
+            .map(|block| Certificate::from_der(block.contents()));
+        let certificate = certificates.next()??;
+        let paired = certificates.collect::<Option<_>>()?;
         let key_pair = RsaKeyPair::from_pkcs8(key.contents()).ok()?;
         (key_pair.public_key().as_ref() == certificate.public_key).then(|| Self {
             path: path.to_owned(),
             key_der: key.contents().to_vec(),
             key: key_pair,
             certificate,
+            paired,
         })
     }
 
@@ -220,28 +199,10 @@ impl Identity {
             key: RsaKeyPair::from_pkcs8(&key.serialize_der()).map_err(|_| malformed())?,
             key_der: key.serialize_der(),
             certificate: Certificate::from_der(certificate.der()).ok_or_else(malformed)?,
+            paired: Vec::new(),
         };
         identity.save(&[])?;
         Ok(identity)
-    }
-
-    /// Forgets every TV paired in the file at `path`, and keeps the computer's key and
-    /// certificate where they can be read.
-    pub(crate) fn forget(path: &Path) -> Result<(), IdentityError> {
-        let identity = match read(path) {
-            Ok(None) => return Ok(()),
-            Ok(Some(blocks)) => Self::parse(path, &blocks),
-            Err(IdentityError::Malformed { .. }) => None,
-            Err(err) => return Err(err),
-        };
-        match identity {
-            Some(identity) => identity.save(&[]),
-            // Nothing tells the TVs in a damaged file from the rest of it, so it goes as a whole.
-            None => std::fs::remove_file(path).map_err(|source| IdentityError::Write {
-                path: path.to_owned(),
-                source,
-            }),
-        }
     }
 
     /// Replaces the file in one step, with these `paired` TVs, readable by its owner alone.
@@ -288,30 +249,26 @@ impl Identity {
         Some(signature)
     }
 
-    /// Reads the TVs the file names now.
-    pub(crate) fn paired(&self) -> Result<Vec<Certificate>, IdentityError> {
-        let Some(blocks) = read(&self.path)? else {
-            return Ok(Vec::new());
-        };
-        paired_in(&blocks).ok_or_else(|| IdentityError::Malformed {
-            path: self.path.clone(),
-        })
-    }
-
-    /// Whether the file names the TV with this `certificate` now.
     pub(crate) fn is_paired(&self, certificate: &[u8]) -> bool {
-        self.paired()
-            .inspect_err(|err| tracing::warn!(?err, "the paired TVs cannot be read"))
-            .is_ok_and(|paired| paired.iter().any(|tv| tv.der == certificate))
+        self.paired.iter().any(|tv| tv.der == certificate)
     }
 
     /// Pairs `tv`, unless that cannot be saved.
     pub(crate) fn pair(&mut self, tv: Certificate) -> Result<(), IdentityError> {
-        let mut paired = self.paired()?;
-        if !paired.contains(&tv) {
-            paired.push(tv);
-            self.save(&paired)?;
+        if self.is_paired(&tv.der) {
+            return Ok(());
         }
+        self.replace_paired(self.paired.iter().cloned().chain([tv]).collect())
+    }
+
+    /// Forgets every paired TV, unless that cannot be saved.
+    pub(crate) fn forget_all(&mut self) -> Result<(), IdentityError> {
+        self.replace_paired(Vec::new())
+    }
+
+    fn replace_paired(&mut self, paired: Vec<Certificate>) -> Result<(), IdentityError> {
+        self.save(&paired)?;
+        self.paired = paired;
         Ok(())
     }
 }
@@ -331,7 +288,7 @@ mod tests {
         let tv = Identity::open(&directory.path().join("tv.pem"))?;
         identity.pair(tv.certificate().clone())?;
 
-        let again = Identity::open(&path)?;
+        let mut again = Identity::open(&path)?;
         assert_that!(again.id(), eq(&identity.id()));
         assert_that!(again.is_paired(tv.certificate().der()), eq(true));
         let signature = again.sign(b"message").or_fail()?;
@@ -352,59 +309,8 @@ mod tests {
             );
         }
 
-        // Forgetting the TVs keeps who the computer is.
-        Identity::forget(&path)?;
-        let forgotten = Identity::open(&path)?;
-        assert_that!(forgotten.id(), eq(&identity.id()));
-        assert_that!(forgotten.paired()?, is_empty());
-        Ok(())
-    }
-
-    /// Forgetting the TVs takes no port and no time: it holds at once for an identity that was
-    /// opened before, as another copy of the program has it while it serves the TVs from
-    /// Moonlight's ports.
-    #[test]
-    fn forgetting_holds_at_once_whoever_has_the_ports() -> googletest::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("identity.pem");
-        let mut serving = Identity::open(&path)?;
-        let tv = Identity::open(&directory.path().join("tv.pem"))?;
-        let other = Identity::open(&directory.path().join("other.pem"))?;
-        serving.pair(tv.certificate().clone())?;
-        assert_that!(serving.is_paired(tv.certificate().der()), eq(true));
-
-        IdentityFile::new(path.clone()).forget();
-        assert_that!(Identity::open(&path)?.paired()?, is_empty());
-        assert_that!(serving.is_paired(tv.certificate().der()), eq(false));
-
-        // A TV that pairs after that does not bring the forgotten one back.
-        serving.pair(other.certificate().clone())?;
-        assert_that!(serving.paired()?, elements_are![eq(other.certificate())]);
-        Ok(())
-    }
-
-    /// TVs the user has forgotten stay forgotten when their file cannot be written at first: it
-    /// is written before anything reads who is in it.
-    #[test]
-    fn forgotten_tvs_stay_forgotten() -> googletest::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("identity.pem");
-        let tv = Identity::open(&directory.path().join("tv.pem"))?;
-        Identity::open(&path)?.pair(tv.certificate().clone())?;
-        let mut file = IdentityFile::new(path.clone());
-
-        // A directory is in the file's place for a while.
-        let kept = directory.path().join("kept.pem");
-        std::fs::rename(&path, &kept)?;
-        std::fs::create_dir(&path)?;
-        file.forget();
-        assert_that!(file.open().err(), some(anything()));
-        std::fs::remove_dir(&path)?;
-        std::fs::rename(&kept, &path)?;
-        assert_that!(Identity::open(&path)?.paired()?, len(eq(1)));
-
-        assert_that!(file.open()?.paired()?, is_empty());
-        assert_that!(Identity::open(&path)?.paired()?, is_empty());
+        again.forget_all()?;
+        assert_that!(Identity::open(&path)?.paired, is_empty());
         Ok(())
     }
 
@@ -419,15 +325,14 @@ mod tests {
         std::fs::remove_file(&path)?;
         std::fs::create_dir(&path)?;
         assert_that!(identity.pair(tv.certificate().clone()), err(anything()));
+        assert_that!(identity.paired, is_empty());
         std::fs::remove_dir(&path)?;
-        assert_that!(identity.paired()?, is_empty());
         identity.pair(tv.certificate().clone())?;
-        assert_that!(identity.paired()?, len(eq(1)));
+        assert_that!(identity.paired, len(eq(1)));
         Ok(())
     }
 
-    /// A damaged file is reported and left alone, as a new identity would unpair every TV, until
-    /// the user forgets them.
+    /// A damaged file is reported and left alone, as a new identity would unpair every TV.
     #[test]
     fn a_damaged_file_is_not_replaced() -> googletest::Result<()> {
         let directory = tempfile::tempdir()?;
@@ -438,10 +343,31 @@ mod tests {
             some(matches_pattern!(IdentityError::Malformed { .. }))
         );
         assert_that!(std::fs::read_to_string(&path)?, eq("not a key"));
+        Ok(())
+    }
 
-        // Forgetting the TVs is what makes room for a new one.
-        IdentityFile::new(path.clone()).forget();
-        assert_that!(path.exists(), eq(false));
+    /// TVs the user has forgotten stay forgotten when their file cannot be written at first: it
+    /// is written the next time, before anything reads who is in it.
+    #[test]
+    fn forgotten_tvs_stay_forgotten() -> googletest::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("computer.pem");
+        let tv = Identity::open(&directory.path().join("tv.pem"))?;
+        let mut file = IdentityFile::new(path.clone());
+        file.open()?.pair(tv.certificate().clone())?;
+
+        // A directory is in the file's place for a while.
+        let kept = directory.path().join("kept.pem");
+        std::fs::rename(&path, &kept)?;
+        std::fs::create_dir(&path)?;
+        file.forget();
+        assert_that!(file.open().err(), some(anything()));
+        std::fs::remove_dir(&path)?;
+        std::fs::rename(&kept, &path)?;
+        assert_that!(Identity::open(&path)?.paired, len(eq(1)));
+
+        assert_that!(file.open()?.paired, is_empty());
+        assert_that!(Identity::open(&path)?.paired, is_empty());
         Ok(())
     }
 }

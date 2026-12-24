@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use tokio::sync::mpsc;
 
+use crate::claim::Claim;
 use crate::moonlight::{self, IdentityFile};
 use crate::pictures::Pictures;
 use crate::playback::{self, Order};
@@ -20,6 +21,8 @@ pub(crate) struct Worker<P> {
     pub(crate) commands: mpsc::UnboundedReceiver<Command>,
     pub(crate) pictures: Pictures,
     pub(crate) sounds: Sounds<P>,
+    /// Whether this copy of the program has the TVs, without which it touches nothing of theirs.
+    pub(crate) claim: Claim,
     /// What is kept of the TVs paired with Moonlight.
     pub(crate) identity: IdentityFile,
     /// What is kept of the paired TVs that need no app, which `receivers` plays on.
@@ -37,12 +40,17 @@ impl<P> Worker<P> {
                 Command::Switch(true) => while self.serve_tvs().await {},
                 Command::Switch(false) => {}
                 Command::ForgetTvs => {
-                    forget(&mut self.identity, &self.pairings);
+                    if self.claim.take() {
+                        forget(&mut self.identity, &self.pairings);
+                        self.claim.release();
+                    }
                     continue;
                 }
                 // Nothing is there for them while it is switched off.
                 Command::EnterPin { .. } | Command::Play(_) | Command::Stop => continue,
             }
+            self.pairings.end_accesses();
+            self.claim.release();
             (self.events)(Event::Off);
         }
     }
@@ -51,31 +59,29 @@ impl<P> Worker<P> {
     /// forgets them; returns whether they did, which is done by then.
     async fn serve_tvs(&mut self) -> bool {
         let report = Report::new(&self.events);
-        // It is on, whatever the TVs do with that.
-        report.change(|_| ());
         let found = Found::default();
         let advertised = OnceCell::new();
         let (orders, received) = mpsc::unbounded_channel();
         let codec = self.pictures.codec.subscribe();
         let (name, commands) = (self.name.as_str(), &mut self.commands);
-        let (identity, pairings) = (&mut self.identity, &self.pairings);
+        let (claim, identity, pairings) = (&mut self.claim, &mut self.identity, &self.pairings);
         let admit = async {
-            let moonlight = moonlight::serve(
-                name,
-                &mut *identity,
-                codec,
-                &report,
-                orders.clone(),
-                &advertised,
-            );
-            let search = found.search(pairings, &report);
-            // The first to end drops the others, and the orders, which ends the streams.
+            let launches = orders.clone();
+            let served = async {
+                claim.wait(&report).await;
+                let moonlight =
+                    moonlight::serve(name, &mut *identity, codec, &report, launches, &advertised);
+                tokio::select! {
+                    never = moonlight => match never {},
+                    never = found.search(pairings, &report) => match never {},
+                }
+            };
+            // The first to end drops the other, and the orders, which ends the streams.
             let forgotten = tokio::select! {
                 forgotten = follow(&report, &found, orders, commands) => forgotten,
-                never = moonlight => match never {},
-                never = search => match never {},
+                never = served => match never {},
             };
-            if forgotten {
+            if forgotten && claim.take() {
                 // Before anything waits for a TV to hear of the end, so that it holds when the
                 // program ends right after.
                 forget(identity, pairings);

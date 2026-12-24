@@ -14,6 +14,7 @@
 //! A [`Cast`] runs on a thread of its own, and feeding it never waits: a TV or network that
 //! cannot keep up loses pictures, and whoever feeds them does not notice.
 
+mod claim;
 mod moonlight;
 mod pictures;
 mod playback;
@@ -32,6 +33,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
+use crate::claim::Claim;
 use crate::moonlight::IdentityFile;
 use crate::pictures::Pictures;
 use crate::receivers::{Pairings, Receivers};
@@ -97,6 +99,8 @@ pub struct PinRequest(pub u64);
 pub struct Status {
     /// The TV that waits for its PIN, for [`Cast::enter_pin`].
     pub pairing: Option<PinRequest>,
+    /// Whether another copy of the program has the TVs, which this one waits for.
+    pub is_elsewhere: bool,
     /// Why no TV with Moonlight can play the stream, while those that need no app can.
     pub moonlight: Option<MoonlightError>,
     /// The TVs on the network that need no app, for [`Cast::play`].
@@ -339,6 +343,7 @@ impl Cast {
         let pairings = Pairings::new(options.pairings);
         let worker = Worker {
             name: options.name,
+            claim: Claim::new(options.identity.with_extension("lock")),
             identity: IdentityFile::new(options.identity),
             receivers: Receivers::new(Arc::clone(&pairings)),
             pairings,
@@ -453,10 +458,9 @@ mod tests {
         Ok(())
     }
 
-    /// The TVs are forgotten when that is the last thing asked before the program ends, over
-    /// both ways to one, and without Moonlight's ports or a search for TVs.
+    /// The TVs are forgotten over both ways to one, also while it is switched off.
     #[test]
-    fn forgetting_holds_when_the_program_ends_right_after() -> googletest::Result<()> {
+    fn forgetting_needs_nothing_switched_on() -> googletest::Result<()> {
         let directory = tempfile::tempdir()?;
         let options = Options {
             name: "JetKVM".into(),
@@ -467,7 +471,8 @@ mod tests {
         let identity = || IdentityFile::new(options.identity.clone());
         let tv = IdentityFile::new(directory.path().join("tv.pem")).open()?;
         identity().open()?.pair(tv.certificate().clone())?;
-        assert_that!(identity().open()?.paired()?, len(eq(1)));
+        let tv = tv.certificate().der();
+        assert_that!(identity().open()?.is_paired(tv), eq(true));
         std::fs::create_dir(&options.pairings)?;
         std::fs::write(options.pairings.join("credentials.txt"), "a TV")?;
 
@@ -481,7 +486,7 @@ mod tests {
         cast.commands = None;
         cast.ended.recv_timeout(Duration::from_secs(10))?;
 
-        assert_that!(identity().open()?.paired()?, is_empty());
+        assert_that!(identity().open()?.is_paired(tv), eq(false));
         assert_that!(options.pairings.exists(), eq(false));
         Ok(())
     }

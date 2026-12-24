@@ -57,8 +57,7 @@ The app connects it to the sessions, in `tv.rs`, and to the side window's settin
   A machine that is not paired gets a few of the web server's connections at a time, one request on
   each, and nothing of a stream's control channel, which takes only what comes from the address of
   the stream's TV.
-  The file alone knows them, so forgetting the TVs is one change to it, which holds at once, also when
-  the app quits right after.
+  Forgetting the TVs changes the file at once, so it holds also when the app quits right after.
   It ends all there is of them, and while the file cannot be written, no TV is served with it.
   A TV is paired only once the file names it.
 - **One task owns a stream, from its first port to its last.**

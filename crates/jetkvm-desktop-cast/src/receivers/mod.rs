@@ -216,6 +216,8 @@ impl Receivers {
             refresh: Refresh::new(),
         };
         let order = tokio::select! {
+            // First, so that nothing goes on for a TV when all is over.
+            biased;
             order = orders.recv() => order,
             ended = attempt.run(pictures, sounds) => {
                 if let Err(reason) = ended {

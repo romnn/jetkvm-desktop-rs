@@ -60,6 +60,11 @@ impl Refresh {
         }
     }
 
+    /// Notes that the TV is ready for its first picture, and waits for that from now on.
+    pub(crate) fn begin(&mut self) {
+        self.lost = Some(Instant::now());
+    }
+
     /// Notes that the TV gets a picture it can start at.
     pub(crate) fn start(&mut self) {
         self.lost = None;

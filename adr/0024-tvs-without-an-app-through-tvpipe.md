@@ -31,6 +31,11 @@ It was first released in November 2026, after ADR 23 had found no maintained one
   list.
   Moonlight needs fixed ports, which another program may have, or a connection the system happened to
   give one of them; it tries again until they are free, while the TVs that need none play.
+- **One copy of the app has the TVs at a time**, which a file lock settles; another window says so and
+  gets them once the first lets go.
+  They share the files that say who is paired, so a second one could bring back a TV the first has just
+  forgotten.
+  The lock comes before Moonlight's ports, which did this before, as nothing here needs those.
 - **One attempt follows a TV from the user's choice to the end:** connect, pair if the TV asks for it,
   get H.264, send the first keyframe, play.
   It ends with the result tvpipe gives for the stream, which alone says whether it failed and why.

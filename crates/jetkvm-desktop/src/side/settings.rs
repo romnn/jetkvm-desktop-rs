@@ -33,8 +33,8 @@ enum Value<'a> {
     },
     Choice(Vec<Choice>),
     Button {
-        /// What it is for, which no other button is.
-        subject: &'a str,
+        /// No other button has it, wherever the list has moved this one meanwhile.
+        id: Id,
         label: &'static str,
         action: Action,
     },
@@ -148,6 +148,9 @@ fn television(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut
     let hint = match &snapshot.tv {
         tv::State::Off => None,
         tv::State::Failed(reason) => Some(reason.clone()),
+        tv::State::On(status) if status.is_elsewhere => {
+            Some("Another JetKVM window has the TVs. This one gets them when that lets go.".into())
+        }
         tv::State::On(status) => {
             rows.extend(tvs(status));
             hint(status)
@@ -177,7 +180,7 @@ fn tvs(status: &Status) -> Vec<Row<'_>> {
             Row {
                 name: &tv.name,
                 value: Value::Button {
-                    subject: &tv.id,
+                    id: Id::unique(("tv", &tv.id, label)),
                     label,
                     action,
                 },
@@ -193,7 +196,7 @@ fn tvs(status: &Status) -> Vec<Row<'_>> {
     rows.push(Row {
         name: "Paired TVs",
         value: Value::Button {
-            subject: "paired",
+            id: Id::unique("forget"),
             label: "Forget",
             action: Action::ForgetTvs,
         },
@@ -309,13 +312,8 @@ fn group(
                 }
             }
             Value::Choice(choices) => choose(ui, row, name, choices, palette, actions),
-            Value::Button {
-                subject,
-                label,
-                action,
-            } => {
-                // Not by its place, as the list may move between press and release.
-                if button(ui, row, Id::unique(("button", subject)), label, palette) {
+            Value::Button { id, label, action } => {
+                if button(ui, row, id, label, palette) {
                     actions.push(action);
                 }
             }

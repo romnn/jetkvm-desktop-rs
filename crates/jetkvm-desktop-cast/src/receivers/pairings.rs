@@ -2,8 +2,8 @@
 //!
 //! tvpipe reads all of them, changes its copy and writes that back, on threads of its own, and
 //! minutes later when it waits for a PIN in between.
-//! So each of its calls gets an access of its own, which ends when the user forgets the TVs:
-//! nothing that began before brings one of them back.
+//! So each of its calls gets an access of its own, which ends when the user forgets the TVs or
+//! this copy of the program leaves them to another: nothing that began before brings a TV back.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -20,8 +20,8 @@ pub(crate) struct Pairings {
 
 #[derive(Default)]
 struct State {
-    /// How often the user has forgotten the TVs.
-    forgotten: u64,
+    /// How often every access there was has ended.
+    ended: u64,
     /// Whether the folder may still hold what the user has forgotten, as it could not be
     /// removed.
     stale: bool,
@@ -48,8 +48,7 @@ impl Pairings {
         })
     }
 
-    /// Returns the pairings for one call of tvpipe's, which has them until the user forgets the
-    /// TVs.
+    /// Returns the pairings for one call of tvpipe's.
     pub(crate) fn storage(self: &Arc<Self>) -> Storage {
         Storage::custom(self.access())
     }
@@ -57,7 +56,7 @@ impl Pairings {
     fn access(self: &Arc<Self>) -> Access {
         Access {
             pairings: Arc::clone(self),
-            forgotten: self.state.lock().forgotten,
+            ended: self.state.lock().ended,
         }
     }
 
@@ -67,7 +66,7 @@ impl Pairings {
     /// Whatever tvpipe still does with the pairings it has read fails from here on.
     pub(crate) fn forget(&self) {
         let mut state = self.state.lock();
-        state.forgotten += 1;
+        state.ended += 1;
         state.stale = true;
         if let Err(err) = state.clear(&self.folder) {
             tracing::error!(
@@ -76,25 +75,31 @@ impl Pairings {
             );
         }
     }
+
+    /// Ends every access there is, as another copy of the program may have the TVs from here on.
+    pub(crate) fn end_accesses(&self) {
+        self.state.lock().ended += 1;
+    }
 }
 
-/// The way of one call of tvpipe's to the pairings, which ends when the user forgets the TVs.
+/// The way of one call of tvpipe's to the pairings.
 struct Access {
     pairings: Arc<Pairings>,
-    /// How often the user had forgotten the TVs when it began.
-    forgotten: u64,
+    /// How often every access had ended when it began.
+    ended: u64,
 }
 
 impl Access {
-    /// Reads or writes with `access`, while nothing else does and nobody forgets the TVs.
+    /// Reads or writes with `access`, unless this one has ended.
     fn with<R>(&self, access: impl FnOnce(&Path) -> io::Result<R>) -> io::Result<R> {
         let Pairings { folder, state } = &*self.pairings;
         let mut state = state.lock();
-        if state.forgotten != self.forgotten {
-            return Err(io::Error::other("the user has forgotten the TVs"));
+        if state.ended != self.ended {
+            return Err(io::Error::other("the pairings are not to be used any more"));
         }
-        state.clear(folder)?;
-        access(folder)
+        let done = state.clear(folder).and_then(|()| access(folder));
+        // tvpipe tells of it as of any other failure, such as one of the network.
+        done.inspect_err(|err| tracing::error!(?err, "the pairings of the TVs cannot be used"))
     }
 }
 
