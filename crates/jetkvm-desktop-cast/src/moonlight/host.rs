@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 
-use crate::identity::{Certificate, Identity};
-use crate::pairing::{Pairing, PairingError};
-use crate::stream::Stream;
+use crate::moonlight::identity::{Certificate, Identity};
+use crate::moonlight::pairing::{Pairing, PairingError};
+use crate::moonlight::stream::Stream;
 use crate::{Codec, Event, PinRequest, Status};
 
 /// How long a TV may take to set up what it launched.

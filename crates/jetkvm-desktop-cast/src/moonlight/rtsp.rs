@@ -13,10 +13,11 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::host::{Format, Host, Pending};
-use crate::packets::PACKET_SIZES;
-use crate::stream::Order;
-use crate::{AUDIO_PORT, CONTROL_PORT, Codec, VIDEO_PORT};
+use crate::Codec;
+use crate::moonlight::host::{Format, Host, Pending};
+use crate::moonlight::packets::PACKET_SIZES;
+use crate::moonlight::stream::Order;
+use crate::moonlight::{AUDIO_PORT, CONTROL_PORT, VIDEO_PORT};
 
 /// The most bytes of a request.
 const REQUEST: u64 = 64 * 1024;

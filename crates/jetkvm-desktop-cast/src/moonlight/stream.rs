@@ -7,12 +7,14 @@
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc, oneshot};
 
-use crate::audio::{self, Sounds};
-use crate::control::Channel;
-use crate::host::{Format, Host, Launch};
-use crate::port::Port;
-use crate::video::{self, Pictures};
-use crate::{AUDIO_PORT, CONTROL_PORT, VIDEO_PORT};
+use crate::moonlight::audio;
+use crate::moonlight::control::Channel;
+use crate::moonlight::host::{Format, Host, Launch};
+use crate::moonlight::port::Port;
+use crate::moonlight::video;
+use crate::moonlight::{AUDIO_PORT, CONTROL_PORT, VIDEO_PORT};
+use crate::pictures::Pictures;
+use crate::sounds::Sounds;
 
 /// A stream a TV launched and set up.
 #[derive(Debug)]
@@ -57,7 +59,10 @@ pub(crate) async fn serve<P>(
                     None => return,
                 },
                 // No TV plays, so what is fed is left out.
-                _ = pictures.next(host) => continue,
+                unit = pictures.next() => {
+                    host.set_codec(unit.picture.codec);
+                    continue;
+                }
                 _ = sounds.fed() => continue,
             }
         };
