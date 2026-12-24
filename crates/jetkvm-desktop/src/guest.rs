@@ -4,6 +4,7 @@
 //! goes to the target while the window has the focus, and what was copied on the target
 //! meanwhile comes back when the window loses it, so each side pastes with its own shortcut.
 
+use std::future::ready;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -143,14 +144,16 @@ trait Clipboard {
 }
 
 impl Clipboard for arboard::Clipboard {
-    async fn text(&mut self) -> Option<String> {
-        block_in_place(|| self.get_text()).ok()
+    fn text(&mut self) -> impl Future<Output = Option<String>> {
+        ready(block_in_place(|| self.get_text()).ok())
     }
 
-    async fn put(&mut self, text: &str) -> bool {
-        block_in_place(|| self.set_text(text))
-            .inspect_err(|err| tracing::warn!(%err, "setting the local clipboard failed"))
-            .is_ok()
+    fn put(&mut self, text: &str) -> impl Future<Output = bool> {
+        let set = block_in_place(|| self.set_text(text));
+        ready(
+            set.inspect_err(|err| tracing::warn!(%err, "setting the local clipboard failed"))
+                .is_ok(),
+        )
     }
 }
 
@@ -399,13 +402,13 @@ mod tests {
     struct Text(String);
 
     impl Clipboard for Text {
-        async fn text(&mut self) -> Option<String> {
-            Some(self.0.clone())
+        fn text(&mut self) -> impl Future<Output = Option<String>> {
+            ready(Some(self.0.clone()))
         }
 
-        async fn put(&mut self, text: &str) -> bool {
+        fn put(&mut self, text: &str) -> impl Future<Output = bool> {
             self.0 = text.to_owned();
-            true
+            ready(true)
         }
     }
 
