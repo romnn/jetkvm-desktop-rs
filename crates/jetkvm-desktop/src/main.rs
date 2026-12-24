@@ -230,9 +230,14 @@ fn main() -> eyre::Result<()> {
         )),
     };
     runtime.shutdown_timeout(QUIT_PATIENCE);
-    let failed = result.report() != ExitCode::SUCCESS;
-    // Returning would run the exit handlers of the graphics driver, which crash or hang the
-    // process when the decoder's thread is still destroying the graphics device.
+    end(result.report() != ExitCode::SUCCESS)
+}
+
+/// Ends the process at once, from any thread.
+///
+/// Returning from `main` would run the exit handlers of the graphics driver, which crash or hang
+/// the process when the decoder's thread is still destroying the graphics device.
+pub fn end(failed: bool) -> ! {
     #[expect(unsafe_code, reason = "`_exit` takes any status and never returns")]
     unsafe {
         libc::_exit(i32::from(failed))
