@@ -302,6 +302,7 @@ When the target runs IP-KVM OS Services and has allowed the device, the window a
   Text copied on your computer reaches the target while the window has the focus, and text copied
   on the target meanwhile comes back when the window loses it.
 - **Copies dropped files** onto the target, into its Downloads folder.
+  Under Wayland the window gets no dropped files yet.
 - **Sets the rate of the target's video** under **Target video** in the settings.
   Over a slow path, such as the device's own Tailscale, the lower rate can keep the picture and
   the input from falling behind.
