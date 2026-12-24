@@ -5,9 +5,7 @@ use std::time::{Duration, Instant};
 
 use color_eyre::eyre;
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
-use jetkvm_desktop_cast::{
-    Failure, FoundTv, PinRequest, Playing, Stage, Status as TvStatus, TvError,
-};
+use jetkvm_desktop_cast::{Failure, PinRequest, Playing, Stage, Status as TvStatus, Tv, TvError};
 use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_client::power::{Extension, Power, WakeOnLanDevice};
 use jetkvm_desktop_offscreen::{Gpu, Target};
@@ -36,6 +34,13 @@ pub enum State {
     Overheating,
     SlowClient,
     Disconnected,
+}
+
+fn tv(name: &str) -> Tv {
+    Tv {
+        id: name.into(),
+        name: name.into(),
+    }
 }
 
 /// Half a minute of measurements from `start` on, the last half of them in `state`.
@@ -129,14 +134,11 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         tv: tv::State::On(TvStatus {
             pairing: Some(PinRequest(1)),
             paired: 1,
-            found: ["Bedroom", "Living Room"]
-                .map(|name| FoundTv {
-                    name: name.into(),
-                    paired: false,
-                })
-                .into(),
+            has_pairings: true,
+            taken_port: None,
+            found: vec![tv("Bedroom"), tv("Living Room")],
             playing: Some(Playing {
-                tv: "Living Room".into(),
+                tv: tv("Living Room"),
                 stage: Stage::Connecting,
                 needs_h264: false,
             }),
@@ -260,11 +262,9 @@ fn draw_the_side_window() -> eyre::Result<()> {
     });
     let fails = on_tv(|status| {
         status.playing = None;
-        let tv = String::from("The TV With a Name That Is Too Long for Its Row");
-        status.found.push(FoundTv {
-            name: tv.clone(),
-            paired: true,
-        });
+        let long = tv("The TV With a Name That Is Too Long for Its Row");
+        let tv = long.name.clone();
+        status.found.push(long);
         status.failure = Some(Failure {
             tv,
             reason: TvError::PinExpired,

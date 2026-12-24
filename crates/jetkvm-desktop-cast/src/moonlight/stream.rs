@@ -1,20 +1,19 @@
-//! Plays a stream a TV launched.
-//!
-//! One task owns it from its first port to its last, so all of it begins and ends together.
+//! Plays a stream a TV launched, from its first port to its last.
 
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::moonlight::audio;
 use crate::moonlight::control::Channel;
-use crate::moonlight::host::{Format, Host, Launch};
+use crate::moonlight::host::{Format, Launch};
 use crate::moonlight::port::Port;
 use crate::moonlight::video;
 use crate::moonlight::{AUDIO_PORT, CONTROL_PORT, VIDEO_PORT};
 use crate::pictures::Pictures;
 use crate::playback::Order;
+use crate::report::Report;
 use crate::sounds::Sounds;
-use crate::{Playing, Stage};
+use crate::{Playing, Stage, Tv};
 
 /// A stream a TV launched and set up.
 #[derive(Debug)]
@@ -43,7 +42,7 @@ pub(crate) struct Launched {
 
 /// Plays a stream to its end, and returns the order that ended it, if one did.
 pub(crate) async fn play<P>(
-    host: &Host<'_>,
+    report: &Report<'_>,
     Launched { stream, playing }: Launched,
     orders: &mut mpsc::UnboundedReceiver<Order>,
     pictures: &mut Pictures,
@@ -61,11 +60,14 @@ pub(crate) async fn play<P>(
         if control.join().await {
             tracing::info!(tv = %launch.tv, ?format, "a TV plays the stream");
             let playing = Playing {
-                tv: launch.tv.to_string(),
+                tv: Tv {
+                    id: launch.tv.to_string(),
+                    name: launch.tv.to_string(),
+                },
                 stage: Stage::Streaming,
                 needs_h264: false,
             };
-            host.report.change(|status| {
+            report.change(|status| {
                 status.playing = Some(playing);
                 status.failure = None;
             });
@@ -75,7 +77,7 @@ pub(crate) async fn play<P>(
     let order = tokio::select! {
         order = orders.recv() => order,
         () = listen => None,
-        () = video::play(host, &stream, video, pictures, &refresh) => None,
+        () = video::play(report, &stream, video, pictures, &refresh) => None,
         () = audio::play(&stream, audio, sounds) => None,
     };
     control.end().await;

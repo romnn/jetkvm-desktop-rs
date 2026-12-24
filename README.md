@@ -289,7 +289,8 @@ With Moonlight:
   seventeen, and the next try has a new one.
 - **If the TV does not find it**, a firewall may be in the way: it needs the TCP ports 47984, 47989 and
   48010, and the UDP ports 5353 and 47998 to 48000.
-  [Sunshine](https://github.com/LizardByte/Sunshine) uses the same ports and cannot run meanwhile.
+  [Sunshine](https://github.com/LizardByte/Sunshine) uses the same ports; the settings name one that is
+  taken.
 - **Moonlight controls nothing here**: a remote or gamepad does not reach the target.
 
 ## OS Services

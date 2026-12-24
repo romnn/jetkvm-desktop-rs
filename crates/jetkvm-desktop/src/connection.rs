@@ -411,7 +411,8 @@ async fn attempt(
     if let Some(player) = player {
         player.join().await;
     }
-    if replaced {
+    // Another client may have taken the device over first, which is not to be undone.
+    if replaced && matches!(reason, CloseReason::Closed) {
         return Attempt::Replaced;
     }
     let stable = connected_at.is_some_and(|at| at.elapsed() >= STABLE_SESSION);

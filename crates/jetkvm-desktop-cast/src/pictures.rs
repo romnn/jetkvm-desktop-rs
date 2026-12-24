@@ -53,9 +53,9 @@ impl Pictures {
     }
 
     /// Returns the newest H.264 sequence parameter set, which describes the pictures.
-    pub(crate) fn h264_format(&self) -> Option<Vec<u8>> {
+    pub(crate) fn h264_format(&self) -> Option<&[u8]> {
         let ParameterSets(sets) = &self.sets;
-        sets.get(&7).cloned()
+        sets.get(&7).map(Vec::as_slice)
     }
 
     /// Returns the keyframe with `slices` behind the newest parameter sets.

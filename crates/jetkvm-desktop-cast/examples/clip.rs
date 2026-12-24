@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre::{self, OptionExt as _};
-use jetkvm_desktop_cast::{Cast, Codec, Event, Options, Picture, PinRequest, Sound};
+use jetkvm_desktop_cast::{Cast, Codec, Event, Options, Picture, Sound};
 
 /// The start code and header of an access unit delimiter in each codec.
 const H264_DELIMITER: &[u8] = &[0, 0, 0, 1, 9];
@@ -50,15 +50,11 @@ fn main() -> eyre::Result<()> {
         pairings: folder.join("pairings"),
     };
     let decode = |samples: Vec<f32>, _, rate: Option<u32>| Sound {
-        // Repeating samples is enough to hear a tone at the rate of another TV.
+        rate: rate.unwrap_or(RATE.into()),
         samples: match rate {
-            Some(rate) => (0..samples.len() * usize_of(rate) / usize::from(RATE))
-                .filter_map(|index| samples.get(index * usize::from(RATE) / usize_of(rate)))
-                .copied()
-                .collect(),
+            Some(rate) => at_rate(&samples, rate),
             None => samples,
         },
-        rate: rate.unwrap_or(RATE.into()),
     };
     let (cast, feed) = Cast::start(options, decode, {
         let restart = Arc::clone(&restart);
@@ -72,8 +68,14 @@ fn main() -> eyre::Result<()> {
         }
     })?;
     cast.switch(true);
-    let cast = Arc::new(cast);
     let (mut wanted, mut asked) = (tv, None);
+    let (lines, typed) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let entered = std::io::stdin().lines().map_while(Result::ok);
+        entered
+            .map(|line| lines.send(line))
+            .all(|sent| sent.is_ok())
+    });
     let mut next = Instant::now();
     let mut tone = (0..RATE)
         .map(|sample| f32::from(sample) / f32::from(RATE) * HERTZ * std::f32::consts::TAU)
@@ -85,19 +87,24 @@ fn main() -> eyre::Result<()> {
                 println!("{event:?}");
                 match event {
                     Event::On(status) => {
-                        if status.pairing != asked {
-                            asked = status.pairing;
-                            if let Some(request) = asked {
-                                ask(&cast, request);
-                            }
+                        if status.pairing.is_some() && status.pairing != asked {
+                            println!("Type the PIN the TV shows, and press Enter:");
                         }
-                        let found = |tv: &mut String| status.found.iter().any(|at| at.name == *tv);
-                        if let Some(tv) = wanted.take_if(found) {
+                        asked = status.pairing;
+                        if let Some(name) = &wanted
+                            && let Some(tv) = status.found.into_iter().find(|tv| tv.name == *name)
+                        {
+                            wanted = None;
                             cast.play(tv);
                         }
                     }
                     Event::Failed(err) => return Err(err.into()),
                     _ => {}
+                }
+            }
+            for pin in typed.try_iter() {
+                if let Some(request) = asked {
+                    cast.enter_pin(request, pin.trim().to_owned());
                 }
             }
             feed.picture(Picture {
@@ -119,20 +126,18 @@ fn main() -> eyre::Result<()> {
     }
 }
 
-/// Reads the PIN of `request` from the terminal, while the stream goes on.
-fn ask(cast: &Arc<Cast>, request: PinRequest) {
-    let cast = Arc::clone(cast);
-    std::thread::spawn(move || {
-        println!("Type the PIN the TV shows, and press Enter:");
-        let mut pin = String::new();
-        if std::io::stdin().read_line(&mut pin).is_ok() {
-            cast.enter_pin(request, pin.trim().to_owned());
+/// Repeats some of the `samples` until they have `rate`, which is enough to hear a tone.
+fn at_rate(samples: &[f32], rate: u32) -> Vec<f32> {
+    let mut converted = Vec::new();
+    let mut due = 0;
+    for &sample in samples {
+        due += rate;
+        while due >= RATE.into() {
+            due -= u32::from(RATE);
+            converted.push(sample);
         }
-    });
-}
-
-fn usize_of(rate: u32) -> usize {
-    usize::try_from(rate).unwrap_or(usize::MAX)
+    }
+    converted
 }
 
 /// Cuts `clip` at the delimiter in front of each of its access units.

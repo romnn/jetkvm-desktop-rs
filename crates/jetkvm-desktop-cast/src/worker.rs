@@ -1,16 +1,16 @@
 //! The thread's work, from the first command to the last.
 
+use std::cell::OnceCell;
+
 use tokio::sync::mpsc;
 
-use crate::moonlight::{self, Host, Ports};
 use crate::pictures::Pictures;
 use crate::playback::{self, Order};
 use crate::receivers::{Found, Receivers};
 use crate::report::Report;
 use crate::sounds::Sounds;
-use crate::{CastError, Command, Event, Failure, Options, TvError};
+use crate::{CastError, Command, Event, Options, moonlight};
 
-/// What the thread works with.
 pub(crate) struct Worker<P> {
     pub(crate) options: Options,
     pub(crate) events: Box<dyn Fn(Event) + Send>,
@@ -18,7 +18,8 @@ pub(crate) struct Worker<P> {
     pub(crate) pictures: Pictures,
     pub(crate) sounds: Sounds<P>,
     pub(crate) receivers: Receivers,
-    /// Whether the user has forgotten the TVs and the files do not say so yet.
+    /// Whether the user has forgotten the TVs with Moonlight and the identity's file does not
+    /// say so yet.
     pub(crate) forgetting: bool,
 }
 
@@ -31,7 +32,7 @@ impl<P> Worker<P> {
                 Command::Switch(false) => Ok(()),
                 // It was switched off or failed just before; the next time begins without them.
                 Command::ForgetTvs => {
-                    self.forgetting = true;
+                    self.forget();
                     continue;
                 }
                 // Nothing is there for them any more.
@@ -44,54 +45,63 @@ impl<P> Worker<P> {
         }
     }
 
+    fn forget(&mut self) {
+        self.forgetting = true;
+        self.receivers.forgetting = true;
+    }
+
     /// Is there for the TVs until it is switched off.
     async fn serve_tvs(&mut self) -> Result<(), CastError> {
-        // The ports first: whoever has them is the one to read and write the identity.
-        let ports = Ports::open().await?;
         // Forgetting the TVs ends everything there is of them, and begins anew without them.
-        while self.serve_paired(&ports).await? {
-            self.forgetting = true;
+        while self.serve_paired().await? {
+            self.forget();
         }
         Ok(())
     }
 
     /// Is there for the paired TVs, and those that pair, until it is switched off or the user
     /// forgets them; returns whether they did.
-    ///
-    /// All that belongs to the TVs ends with this, before anything else is reported.
-    async fn serve_paired(&mut self, ports: &Ports) -> Result<bool, CastError> {
-        let Options { name, identity, .. } = &self.options;
-        if self.forgetting {
-            let forgotten = self.receivers.forget_all().await;
-            forgotten.map_err(CastError::Pairings)?;
-        }
-        let identity = moonlight::open_identity(identity, &mut self.forgetting)?;
-        let tls = moonlight::tls(&identity).map_err(CastError::Certificate)?;
+    async fn serve_paired(&mut self) -> Result<bool, CastError> {
+        self.receivers.forget().await.map_err(CastError::Pairings)?;
         let report = Report::new(&self.events);
-        let host = Host::new(name, identity, self.pictures.codec.subscribe(), &report);
-        let daemon = moonlight::advertise(&host);
-        let found = Found::default();
+        let has_pairings = self.receivers.has_pairings();
+        report.change(|status| status.has_pairings = has_pairings);
 
+        let found = Found::default();
+        let advertised = OnceCell::new();
         let (orders, received) = mpsc::unbounded_channel();
-        let launches = orders.clone();
-        let options = self.receivers.options();
+        let moonlight = moonlight::serve(
+            &self.options,
+            &mut self.forgetting,
+            self.pictures.codec.subscribe(),
+            &report,
+            orders.clone(),
+            &advertised,
+        );
+        let search = found.search(self.receivers.options(), &report);
         let commands = &mut self.commands;
         let admit = async {
             // The first to end drops the others, and the orders, which ends the streams.
-            let forgotten = tokio::select! {
-                forgotten = follow(&report, &found, orders, commands) => forgotten,
-                never = moonlight::serve(&host, ports, tls, launches) => match never {},
-                never = found.search(options, &report) => match never {},
+            let ended = tokio::select! {
+                forgotten = follow(&report, orders, commands) => Ok(forgotten),
+                failed = moonlight => failed.map(|never| match never {}),
+                never = search => match never {},
             };
-            if let Some(daemon) = daemon {
-                moonlight::end_advertising(&daemon).await;
+            if let Some(daemon) = advertised.get() {
+                moonlight::end_advertising(daemon).await;
             }
-            forgotten
+            ended
         };
-        let (receivers, pictures) = (&mut self.receivers, &mut self.pictures);
-        let streams = playback::serve(&host, receivers, received, pictures, &mut self.sounds);
-        let (forgotten, ()) = tokio::join!(admit, streams);
-        Ok(forgotten)
+        let streams = playback::serve(
+            &report,
+            &found,
+            &mut self.receivers,
+            received,
+            &mut self.pictures,
+            &mut self.sounds,
+        );
+        let (ended, ()) = tokio::join!(admit, streams);
+        ended
     }
 }
 
@@ -99,7 +109,6 @@ impl<P> Worker<P> {
 /// because the user forgets them.
 async fn follow(
     report: &Report<'_>,
-    found: &Found,
     orders: mpsc::UnboundedSender<Order>,
     commands: &mut mpsc::UnboundedReceiver<Command>,
 ) -> bool {
@@ -109,15 +118,7 @@ async fn follow(
                 report.enter_pin(request, pin);
                 continue;
             }
-            Some(Command::Play(tv)) => {
-                if let Some(tv) = found.get(&tv) {
-                    Order::Found(tv)
-                } else {
-                    let reason = TvError::Gone;
-                    report.change(|status| status.failure = Some(Failure { tv, reason }));
-                    continue;
-                }
-            }
+            Some(Command::Play(tv)) => Order::Found(tv),
             Some(Command::Stop) => Order::Stop,
             Some(Command::ForgetTvs) => return true,
             // It is on already.

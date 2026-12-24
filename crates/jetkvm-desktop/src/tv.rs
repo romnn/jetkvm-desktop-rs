@@ -5,7 +5,9 @@ use std::sync::{Arc, OnceLock};
 
 use color_eyre::eyre;
 use etcetera::BaseStrategy as _;
-use jetkvm_desktop_cast::{Cast, Codec, Event, Feed, Options, Picture, PinRequest, Sound, Status};
+use jetkvm_desktop_cast::{
+    Cast, Codec, Event, Feed, Options, Picture, PinRequest, Sound, Status, Tv as Device,
+};
 use jetkvm_desktop_client::audio::{AudioCodec, EncodedAudio};
 use jetkvm_desktop_client::session::{EncodedFrame, Tap, VideoCodec};
 use parking_lot::Mutex;
@@ -150,7 +152,7 @@ impl Tv {
         }
     }
 
-    pub fn play(&self, tv: String) {
+    pub fn play(&self, tv: Device) {
         if let Some(cast) = &self.cast {
             cast.play(tv);
         }

@@ -4,12 +4,12 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 
-use crate::moonlight::host::Host;
 use crate::moonlight::packets::{Packetizer, Payload};
 use crate::moonlight::port::Port;
 use crate::moonlight::stream::Stream;
 use crate::pictures::{Pictures, Unit};
 use crate::refresh::Refresh;
+use crate::report::Report;
 use crate::{Codec, Picture};
 
 /// How many datagrams go out at once before the network gets a moment to pass them on, as a
@@ -28,16 +28,16 @@ struct Active {
 
 impl Active {
     /// Asks for a picture to start at while the TV needs one, unless it asked just before.
-    fn ask(&mut self, host: &Host<'_>) {
+    fn ask(&mut self, report: &Report<'_>) {
         if self.port.is_ready() && self.refresh.is_due() {
-            host.report.want_keyframe();
+            report.want_keyframe();
         }
     }
 }
 
 /// Sends the pictures to the TV until they change their codec.
 pub(crate) async fn play(
-    host: &Host<'_>,
+    report: &Report<'_>,
     stream: &Stream,
     port: Port,
     pictures: &mut Pictures,
@@ -57,10 +57,10 @@ pub(crate) async fn play(
     };
     loop {
         tokio::select! {
-            () = active.port.pinged() => active.ask(host),
+            () = active.port.pinged() => active.ask(report),
             () = refresh.notified() => {
                 active.refresh.lose();
-                active.ask(host);
+                active.ask(report);
             }
             unit = pictures.next() => {
                 let Unit { picture, slices, after_drop } = unit;
@@ -74,7 +74,7 @@ pub(crate) async fn play(
                     && let Some(slices) = slices.and_then(|start| picture.data.get(start..))
                 {
                     let keyframe = picture.keyframe.then(|| pictures.keyframe(slices));
-                    send(host, &mut active, &picture, keyframe.as_deref()).await;
+                    send(report, &mut active, &picture, keyframe.as_deref()).await;
                 }
             }
         }
@@ -82,12 +82,17 @@ pub(crate) async fn play(
 }
 
 /// Sends a picture, in the form of `keyframe` if it is one.
-async fn send(host: &Host<'_>, active: &mut Active, picture: &Picture, keyframe: Option<&[u8]>) {
+async fn send(
+    report: &Report<'_>,
+    active: &mut Active,
+    picture: &Picture,
+    keyframe: Option<&[u8]>,
+) {
     if picture.keyframe {
         active.refresh.start();
     }
     if !active.refresh.is_current() {
-        active.ask(host);
+        active.ask(report);
         return;
     }
     let since = picture.received.saturating_duration_since(active.started);

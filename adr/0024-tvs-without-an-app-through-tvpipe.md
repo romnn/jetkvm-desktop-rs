@@ -26,18 +26,26 @@ module.
 - **One loop plays every stream**, whichever way it goes to its TV, so one TV plays at a time and the
   last one to start wins.
   It takes two kinds of orders: a stream that a TV launched with Moonlight, and a TV the user picked.
-- **One switch turns both ways on.**
+- **One switch turns both ways on, and neither depends on the other.**
   The search for TVs runs only meanwhile, and a TV that has not answered for 30 seconds leaves the
   list.
+  Moonlight needs fixed ports, which another program may have, or a connection the system happened to
+  give one of them; it tries again until they are free, while the TVs that need none play.
+- **One attempt follows a TV from the user's choice to the end:** connect, pair if the TV asks for it,
+  get H.264, send the first keyframe, play.
+  It ends with the result tvpipe gives for the stream, which alone says whether it failed and why.
+  Its events do not: a TV that refuses the connection ends the stream without an event for that.
 - **What can block runs beside the thread that plays**, one call at a time: the pairing and the end of
   a stream wait for the TV for seconds.
-  The next stream over tvpipe waits for them; one with Moonlight does not, as its TV gives up after
-  five seconds, and neither does quitting the app.
+  The next stream over tvpipe waits for that, so that no two write the pairings.
+  A stream with Moonlight does not, as its TV gives up after five seconds: the earlier TV gets nothing
+  more from then on, but may show its last picture until it has answered.
+  Quitting the app waits for the thread for 0.3 seconds at most, whatever that waits for.
 - **The JetKVM sends H.264 while such a TV plays**, as tvpipe takes no other live video.
   A session's codecs are settled when it starts, so the app connects to the JetKVM once more, with
-  H.264 alone.
-  It does so only once the TV is paired, and it does not go back by itself: the next connection for
-  any other reason offers both codecs again.
+  H.264 alone, once the TV has accepted the connection and turns out to be fed something else.
+  Every connection after that has H.264 alone too, until the TV is done.
+  Then nothing is connected to anew: the next connection offers both codecs again.
   Encoding the pictures again here would need no new connection, but costs delay and an encoder on
   every machine ([ADR 9](0009-latency-first-reliable-on-every-machine.md)).
 - **A TV's keyframes are as few as with Moonlight**, by the same rule in `refresh.rs`.
@@ -50,8 +58,8 @@ module.
 
 ## Consequences
 
-- An Apple TV 4K of the third generation with tvOS 27 plays 1080p60 without FairPlay, although it
-  announces it.
+- An Apple TV 4K of the third generation with tvOS 27 played 1080p60 through tvpipe without FairPlay,
+  although it announces it.
   Google Cast has not been tried on a device yet.
 - The delay is larger than with Moonlight: Google Cast holds 300 ms of the stream back, and tvpipe's
   authors measured about a quarter of a second from screen to screen over AirPlay.
@@ -59,6 +67,8 @@ module.
   H.264 already.
   What runs in OS Services over the session, such as a transfer, ends with it.
 - AirPlay receivers with a password are not supported.
+- Two TVs with AirPlay cannot have the same name on one network, by which tvpipe finds them; those with
+  Google Cast can, and are found by their address.
 - Macs are on the list too, as they take AirPlay.
 - tvpipe brings `ring` beside `aws-lc-rs`, each with its own `rustls` provider, and no other new crate.
 - H.265 would need support in tvpipe, which has it for files only.

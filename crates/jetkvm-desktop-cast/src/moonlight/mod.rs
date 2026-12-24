@@ -14,22 +14,23 @@ pub(crate) mod stream;
 mod video;
 mod web;
 
+use std::cell::OnceCell;
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
+use std::time::Duration;
 
 use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
-use tokio_rustls::TlsAcceptor;
+use tokio::sync::{mpsc, watch};
 
+use crate::moonlight::host::Host;
 use crate::moonlight::identity::Identity;
 use crate::playback::Order;
-use crate::{CastError, FAREWELL};
+use crate::report::Report;
+use crate::{CastError, Codec, FAREWELL, Options};
 
-pub(crate) use host::Host;
 pub use identity::IdentityError;
-pub(crate) use web::tls;
 
 /// The ports Moonlight expects, all counted from the first.
 const HTTP_PORT: u16 = 47989;
@@ -39,40 +40,80 @@ const VIDEO_PORT: u16 = 47998;
 const CONTROL_PORT: u16 = 47999;
 const AUDIO_PORT: u16 = 48000;
 
+/// How long to wait before trying again to open a port another program has.
+const RETRY: Duration = Duration::from_secs(5);
+
 /// The ports a TV connects to, open for as long as it is switched on.
-pub(crate) struct Ports {
+struct Ports {
     http: TcpListener,
     https: TcpListener,
     rtsp: TcpListener,
 }
 
 impl Ports {
-    pub(crate) async fn open() -> Result<Self, CastError> {
-        Ok(Self {
-            http: listen(HTTP_PORT).await?,
-            https: listen(HTTPS_PORT).await?,
-            rtsp: listen(RTSP_PORT).await?,
-        })
+    /// Opens the ports once no other program has one of them, and reports the one that is taken
+    /// until then.
+    ///
+    /// It may be another host, such as Sunshine, or any connection to elsewhere, as the system
+    /// picks the port on this side of one from the same range.
+    async fn open(report: &Report<'_>) -> Self {
+        let mut known = None;
+        loop {
+            let ports = async {
+                Ok(Self {
+                    http: listen(HTTP_PORT).await?,
+                    https: listen(HTTPS_PORT).await?,
+                    rtsp: listen(RTSP_PORT).await?,
+                })
+            };
+            let ports = ports.await;
+            let taken = ports.as_ref().err().copied();
+            report.change(|status| status.taken_port = taken);
+            if let Ok(ports) = ports {
+                return ports;
+            }
+            if taken != known {
+                tracing::warn!(
+                    port = taken,
+                    "Moonlight waits for a port another program has"
+                );
+                known = taken;
+            }
+            tokio::time::sleep(RETRY).await;
+        }
     }
 }
 
 /// Is there for the paired TVs, and those that pair, and orders the streams they launch, until
 /// it is dropped, and with it every connection and what a TV launched.
+///
+/// What tells the TVs of this computer meanwhile goes to `advertised`, for whoever drops it to
+/// end.
 pub(crate) async fn serve(
-    host: &Host<'_>,
-    ports: &Ports,
-    tls: TlsAcceptor,
+    options: &Options,
+    forgetting: &mut bool,
+    codec: watch::Receiver<Option<Codec>>,
+    report: &Report<'_>,
     orders: mpsc::UnboundedSender<Order>,
-) -> Infallible {
+    advertised: &OnceCell<ServiceDaemon>,
+) -> Result<Infallible, CastError> {
+    // The ports first: whoever has them is the one to read and write the identity.
+    let ports = Ports::open(report).await;
+    let identity = open_identity(&options.identity, forgetting)?;
+    let tls = web::tls(&identity).map_err(CastError::Certificate)?;
+    let host = Host::new(&options.name, identity, codec, report);
+    if let Some(daemon) = advertise(&host) {
+        advertised.get_or_init(|| daemon);
+    }
     tokio::select! {
-        never = web::serve(host, &ports.http, &ports.https, tls) => never,
-        never = rtsp::serve(host, &ports.rtsp, orders) => never,
+        never = web::serve(&host, &ports.http, &ports.https, tls) => match never {},
+        never = rtsp::serve(&host, &ports.rtsp, orders) => match never {},
     }
 }
 
 /// Reads the identity in the file at `path`, without its TVs while they are to be forgotten,
 /// which is done once the file says so.
-pub(crate) fn open_identity(path: &Path, forgetting: &mut bool) -> Result<Identity, IdentityError> {
+fn open_identity(path: &Path, forgetting: &mut bool) -> Result<Identity, IdentityError> {
     let mut identity = Identity::open(path)?;
     if *forgetting {
         identity.forget_all()?;
@@ -81,16 +122,18 @@ pub(crate) fn open_identity(path: &Path, forgetting: &mut bool) -> Result<Identi
     Ok(identity)
 }
 
-async fn listen(port: u16) -> Result<TcpListener, CastError> {
+/// Opens `port`, or returns it when that fails.
+async fn listen(port: u16) -> Result<TcpListener, u16> {
     TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))
         .await
-        .map_err(|source| CastError::Port { port, source })
+        .inspect_err(|err| tracing::debug!(%err, port, "a port for Moonlight is not available"))
+        .map_err(|_| port)
 }
 
 /// Tells the network that TVs can find this computer here, until [`end_advertising`].
 ///
 /// Without that, a TV can still be given the computer's address.
-pub(crate) fn advertise(host: &Host<'_>) -> Option<ServiceDaemon> {
+fn advertise(host: &Host<'_>) -> Option<ServiceDaemon> {
     let warn = |err: &mdns_sd::Error| {
         tracing::warn!(%err, "TVs do not find this computer by themselves");
     };

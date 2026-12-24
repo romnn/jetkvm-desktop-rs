@@ -1,7 +1,7 @@
 //! What crosses between the thread that owns the windows and the one that draws the side
 //! window.
 
-use jetkvm_desktop_cast::PinRequest;
+use jetkvm_desktop_cast::{PinRequest, Tv};
 use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_client::power::Offer;
 use jetkvm_desktop_client::session::VideoCodec;
@@ -81,8 +81,8 @@ pub enum Action {
         request: PinRequest,
         pin: String,
     },
-    /// Plays the stream on the TV of this name, which was found.
-    PlayOnTv(String),
+    /// Plays the stream on a TV that was found.
+    PlayOnTv(Tv),
     /// Ends the stream on the TV.
     StopTv,
     ForgetTvs,

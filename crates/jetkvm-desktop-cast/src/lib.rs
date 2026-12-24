@@ -26,7 +26,7 @@ mod worker;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread::JoinHandle;
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
@@ -45,6 +45,9 @@ const SOUNDS: usize = 8;
 
 /// How long the TV gets to hear that the stream ended.
 const FAREWELL: Duration = Duration::from_millis(100);
+
+/// How long dropping a [`Cast`] waits for all it has to do at the end.
+const QUIT: Duration = Duration::from_millis(300);
 
 /// How long the user has to enter the PIN a TV shows.
 const PIN_TIMEOUT: Duration = Duration::from_secs(180);
@@ -96,29 +99,34 @@ pub struct Status {
     pub pairing: Option<PinRequest>,
     /// How many TVs are paired with Moonlight.
     pub paired: usize,
+    /// Whether there may be a paired TV that needs no app.
+    pub has_pairings: bool,
+    /// The port another program has and no TV with Moonlight can play without, which is tried
+    /// again meanwhile.
+    pub taken_port: Option<u16>,
     /// The TVs on the network that need no app, for [`Cast::play`].
-    pub found: Vec<FoundTv>,
+    pub found: Vec<Tv>,
     /// The TV that plays the stream, or is about to.
     pub playing: Option<Playing>,
     /// Why the TV that was to play last does not.
     pub failure: Option<Failure>,
 }
 
-/// A TV that takes the stream without an app.
+/// A TV.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FoundTv {
-    /// The name its owner gave it, which no other one on the list has.
+pub struct Tv {
+    /// What tells it from every other one, also from those with the same name.
+    pub id: String,
+    /// The name its owner gave it, or its address when it came with Moonlight.
     pub name: String,
-    /// Whether it is paired with this computer.
-    pub paired: bool,
 }
 
 /// The TV that plays the stream, or is about to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Playing {
-    /// Its name, or its address when it came with Moonlight.
-    pub tv: String,
-    /// How far it is.
+    /// Which one it is.
+    pub tv: Tv,
+    /// Whether it plays already.
     pub stage: Stage,
     /// Whether it plays H.264 only and was fed something else, which has to change until it is
     /// done.
@@ -146,8 +154,8 @@ pub struct Failure {
 /// Why a TV does not play the stream.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TvError {
-    /// It does not answer.
-    #[error("the TV is not on the network any more")]
+    /// It does not answer, or not any more.
+    #[error("the TV does not answer")]
     Gone,
     /// It is not paired with this computer, though it was just now.
     #[error("the TV does not accept the pairing")]
@@ -170,9 +178,9 @@ pub enum TvError {
     /// It takes AirPlay only with Apple's copy protection.
     #[error("the TV requires FairPlay, which this build does not have")]
     FairPlay,
-    /// It takes H.264 only, and was fed something else.
-    #[error("the JetKVM did not switch to H.264, the only video the TV takes")]
-    NoH264,
+    /// It was ready, but nothing came that it can start with.
+    #[error("no H.264 picture came from the JetKVM, the only video the TV takes")]
+    NoPicture,
     /// Anything else, in the words of the library that speaks to it.
     #[error("{0}")]
     Other(String),
@@ -200,15 +208,6 @@ pub enum CastError {
     /// The computer's identity cannot be used.
     #[error(transparent)]
     Identity(#[from] IdentityError),
-    /// Another program, such as Sunshine, uses a port Moonlight expects.
-    #[error("port {port} is not available")]
-    Port {
-        /// The port.
-        port: u16,
-        /// What went wrong.
-        #[source]
-        source: std::io::Error,
-    },
     /// The computer's certificate does not work for TLS.
     #[error("the computer's certificate cannot be used")]
     Certificate(#[source] tokio_rustls::rustls::Error),
@@ -235,7 +234,7 @@ pub struct Options {
 enum Command {
     Switch(bool),
     EnterPin { request: PinRequest, pin: String },
-    Play(String),
+    Play(Tv),
     Stop,
     ForgetTvs,
 }
@@ -248,16 +247,16 @@ enum Command {
 pub struct Cast {
     /// Only gone once it is being dropped, which ends the thread.
     commands: Option<mpsc::UnboundedSender<Command>>,
-    thread: Option<JoinHandle<()>>,
+    /// Told when the thread ends.
+    ended: std::sync::mpsc::Receiver<()>,
 }
 
 impl Drop for Cast {
     fn drop(&mut self) {
         self.commands = None;
-        if let Some(thread) = self.thread.take()
-            && thread.join().is_err()
-        {
-            tracing::error!("the thread for the TVs panicked");
+        // It may wait for a TV that does not answer, which is no reason to keep the program.
+        if let Err(RecvTimeoutError::Timeout) = self.ended.recv_timeout(QUIT) {
+            tracing::debug!("the thread for the TVs did not end in time");
         }
     }
 }
@@ -353,17 +352,19 @@ impl Cast {
             },
             forgetting: false,
         };
-        let thread = std::thread::Builder::new()
+        let (end, ended) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
             .name("cast".into())
             .spawn(move || {
                 runtime.block_on(worker.run());
-                // A TV that takes longer to hear of the end does not keep the program.
+                // What still runs beside the thread waits for a TV that is slow to answer.
                 runtime.shutdown_background();
+                end.send(())
             })
             .map_err(CastError::Thread)?;
         let cast = Self {
             commands: Some(commands),
-            thread: Some(thread),
+            ended,
         };
         Ok((cast, Feed { pictures, sounds }))
     }
@@ -382,8 +383,8 @@ impl Cast {
         self.send(Command::EnterPin { request, pin });
     }
 
-    /// Plays the stream on the TV with this name of [`Status::found`], in place of any other.
-    pub fn play(&self, tv: String) {
+    /// Plays the stream on this TV of [`Status::found`], in place of any other.
+    pub fn play(&self, tv: Tv) {
         self.send(Command::Play(tv));
     }
 
@@ -403,5 +404,39 @@ impl Cast {
         {
             tracing::debug!("the thread for the TVs has ended");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+
+    /// Whoever drops it gets on soon, however long the thread is still busy.
+    #[test]
+    fn dropping_it_does_not_wait_for_a_busy_thread() -> googletest::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let options = Options {
+            name: "JetKVM".into(),
+            identity: directory.path().join("computer.pem"),
+            pairings: directory.path().join("tvs"),
+        };
+        let silence = |(), _, _| Sound {
+            samples: Vec::new(),
+            rate: 48_000,
+        };
+        let (busy, is_busy) = std::sync::mpsc::channel();
+        let (cast, _feed) = Cast::start(options, silence, move |_| {
+            busy.send(()).ok();
+            std::thread::sleep(10 * QUIT);
+        })?;
+        // It reports that it is off, which keeps it busy.
+        cast.switch(false);
+        is_busy.recv()?;
+
+        let dropped = Instant::now();
+        std::mem::drop(cast);
+        assert_that!(dropped.elapsed(), lt(2 * QUIT));
+        Ok(())
     }
 }

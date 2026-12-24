@@ -1,7 +1,7 @@
 //! The Settings tab: what is streamed and how it is shown.
 
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Ui, pos2, vec2};
-use jetkvm_desktop_cast::{Failure, FoundTv, PinRequest, Playing, Stage, Status};
+use jetkvm_desktop_cast::{Failure, PinRequest, Playing, Stage, Status};
 use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_video::Scaling;
 
@@ -159,42 +159,32 @@ fn television(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut
 
 fn tvs(status: &Status) -> Vec<Row<'_>> {
     let playing = status.playing.as_ref();
-    let stop = |playing: &Playing| Value::Button {
-        label: match playing.stage {
-            Stage::Connecting => "Cancel",
-            Stage::Streaming => "Stop",
-        },
-        action: Action::StopTv,
-    };
-    let mut rows: Vec<_> = status
-        .found
-        .iter()
-        .map(|FoundTv { name, .. }| Row {
-            name,
-            value: match playing.filter(|playing| playing.tv == *name) {
-                Some(playing) => stop(playing),
-                None => Value::Button {
-                    label: "Play",
-                    action: Action::PlayOnTv(name.clone()),
+    let is_listed = |playing: &&Playing| status.found.contains(&playing.tv);
+    // One that came with Moonlight, or has not answered the search for a while
+    let other = playing.filter(|playing| !is_listed(playing));
+    let tvs = status.found.iter().chain(other.map(|playing| &playing.tv));
+    let mut rows: Vec<_> = tvs
+        .map(|tv| {
+            let (label, action) = match playing.filter(|playing| playing.tv == *tv) {
+                Some(Playing { stage, .. }) => match stage {
+                    Stage::Connecting => ("Cancel", Action::StopTv),
+                    Stage::Streaming => ("Stop", Action::StopTv),
                 },
-            },
+                None => ("Play", Action::PlayOnTv(tv.clone())),
+            };
+            Row {
+                name: &tv.name,
+                value: Value::Button { label, action },
+            }
         })
         .collect();
-    // One that came with Moonlight, or has not answered the search for a while
-    let listed = |playing: &Playing| status.found.iter().any(|tv| tv.name == playing.tv);
-    if let Some(playing) = playing.filter(|playing| !listed(playing)) {
-        rows.push(Row {
-            name: &playing.tv,
-            value: stop(playing),
-        });
-    }
     if let Some(request) = status.pairing {
         rows.push(Row {
             name: "PIN on the TV",
             value: Value::Pin(request),
         });
     }
-    if status.paired > 0 || status.found.iter().any(|tv| tv.paired) {
+    if status.paired > 0 || status.has_pairings {
         rows.push(Row {
             name: "Paired TVs",
             value: Value::Button {
@@ -211,24 +201,25 @@ fn hint(status: &Status) -> Option<String> {
     if status.pairing.is_some() {
         return None;
     }
-    if let Some(Playing {
-        tv,
-        stage,
-        needs_h264,
-    }) = &status.playing
-    {
-        return match stage {
-            Stage::Connecting if *needs_h264 => Some(format!(
-                "{tv} takes only H.264, so the JetKVM is connected to anew."
+    if let Some(playing) = &status.playing {
+        let name = &playing.tv.name;
+        return match playing.stage {
+            Stage::Connecting if playing.needs_h264 => Some(format!(
+                "{name} takes only H.264, so the JetKVM is connected to anew."
             )),
-            Stage::Connecting => Some(format!("Connecting to {tv}…")),
+            Stage::Connecting => Some(format!("Connecting to {name}…")),
             Stage::Streaming => None,
         };
     }
     if let Some(Failure { tv, reason }) = &status.failure {
         return Some(format!("{tv} does not play: {reason}."));
     }
-    Some("Play on a TV here, or open the Moonlight app on one and choose JetKVM.".into())
+    Some(match status.taken_port {
+        Some(port) => format!(
+            "Play on a TV here. The Moonlight app cannot, while another program uses port {port}."
+        ),
+        None => "Play on a TV here, or open the Moonlight app on one and choose JetKVM.".into(),
+    })
 }
 
 /// The rates on offer for the target's video: the automatic one, the low one for slow paths,
@@ -316,7 +307,13 @@ fn group(
             }
             Value::Choice(choices) => choose(ui, row, name, choices, palette, actions),
             Value::Button { label, action } => {
-                if button(ui, row, name, label, palette) {
+                if button(
+                    ui,
+                    row,
+                    Id::unique(("button", title, index)),
+                    label,
+                    palette,
+                ) {
                     actions.push(action);
                 }
             }
@@ -329,10 +326,9 @@ fn group(
     }
 }
 
-/// Draws `label` at the right edge of the `row` with this `name`; returns whether the user
-/// clicked it.
-fn button(ui: &Ui, row: Rect, name: &str, label: &str, palette: &Palette) -> bool {
-    let response = ui.interact(row, Id::unique(("button", name, label)), Sense::click());
+/// Draws `label` at the right edge of `row`; returns whether the user clicked it.
+fn button(ui: &Ui, row: Rect, id: Id, label: &str, palette: &Palette) -> bool {
+    let response = ui.interact(row, id, Sense::click());
     let ink = if response.hovered() {
         palette.ink
     } else {
