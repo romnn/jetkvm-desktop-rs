@@ -57,7 +57,16 @@ pulseaudio = "0.3.2"
 socket2 = "0.6.7"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
 muda = { version = "0.22.2", default-features = false }
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "block2",
+  "NSApplication",
+  "NSEvent",
+  "NSResponder",
+] }
 objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = [
   "std",
   "AUComponent",

@@ -128,6 +128,8 @@ pub enum UserEvent {
     Power(jetkvm_desktop_client::power::Power),
     /// What the current session's power extension reported as the session connected.
     PowerReading(jetkvm_desktop_client::power::Reading),
+    /// The user pressed Caps Lock, whose release goes unreported.
+    CapsLock,
     /// The user picked an item of the Machine menu.
     Menu(MenuPick),
     /// Streaming to TVs has news, which wait where the window looks for them.

@@ -6,6 +6,20 @@
 use jetkvm_desktop_client::hid::KeyUsage;
 use winit::keyboard::KeyCode;
 
+cfg_select! {
+    target_os = "macos" => {
+        #[expect(unsafe_code, reason = "AppKit and Carbon are reached through their C interfaces")]
+        mod macos;
+        use macos as system;
+    }
+    _ => {
+        mod elsewhere;
+        use elsewhere as system;
+    }
+}
+
+pub use system::{code, watch_caps_lock};
+
 /// Whether the host's Command key stands for the target's Control key, and Control for
 /// its Super key, so that shortcuts such as Cmd+C work as a Mac user expects.
 ///

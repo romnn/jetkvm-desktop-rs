@@ -2099,6 +2099,7 @@ name = "jetkvm-desktop"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "block2 0.6.2",
  "clap",
  "color-eyre",
  "cpal",
@@ -2120,6 +2121,8 @@ dependencies = [
  "muda",
  "nanoaudio-g722",
  "nusb",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
  "objc2-audio-toolbox",
  "objc2-core-audio",
  "objc2-core-audio-types",
