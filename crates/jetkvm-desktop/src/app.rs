@@ -97,6 +97,8 @@ pub struct App {
     tv: Tv,
     pointer: Pointer,
     scroll: ScrollAccumulator,
+    /// Whether the viewer has the keyboard focus.
+    focused: bool,
     clipboard: ClipboardSync,
     /// Takes the settings the user changed, to save them.
     changes: mpsc::UnboundedSender<Settings>,
@@ -224,6 +226,7 @@ impl App {
         }
         Self {
             machine: Machine::new(address.clone(), &proxy),
+            focused: false,
             clipboard: ClipboardSync::new(&runtime),
             changes,
             runtime,
@@ -567,18 +570,11 @@ impl App {
         });
     }
 
-    /// Shares the clipboard as the window's focus changes: the local clipboard goes to the
-    /// target on focus, and the target's comes back when the focus leaves.
-    fn on_focus(&mut self, focused: bool) {
-        let Some(session) = &self.session else {
-            return;
-        };
-        let clipboard = self.video_state.guest_clipboard.unwrap_or_default();
-        if focused && clipboard.write {
-            self.clipboard.push(session.clone());
-        } else if !focused && clipboard.read {
-            self.clipboard.pull(session.clone());
-        }
+    /// Shares the clipboard as the viewer's focus, the session or what the target allows changed.
+    fn share_clipboard(&self) {
+        let allows = self.video_state.guest_clipboard.unwrap_or_default();
+        self.clipboard
+            .update(self.focused, self.session.as_ref(), allows);
     }
 
     fn on_dropped_file(&mut self, path: std::path::PathBuf) {
@@ -1405,6 +1401,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::TvNeedsKeyframe => return self.request_keyframe(),
         }
         self.update_side();
+        self.share_clipboard();
         if let Some(view) = &self.view {
             view.window.request_redraw();
         }
@@ -1463,7 +1460,8 @@ impl ApplicationHandler<UserEvent> for App {
                 if !focused {
                     self.release_all();
                 }
-                self.on_focus(focused);
+                self.focused = focused;
+                self.share_clipboard();
             }
             WindowEvent::DroppedFile(path) => self.on_dropped_file(path),
             // Synthetic events stand for keys held while the focus moved, which the target
