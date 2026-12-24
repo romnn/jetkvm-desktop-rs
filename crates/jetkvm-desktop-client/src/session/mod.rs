@@ -1270,8 +1270,11 @@ impl Peer {
                         self.emit(SessionEvent::InputReady);
                     }
                 }
-                // The window shows neither the target's LEDs nor the keys it holds.
-                Ok(_) => {}
+                Ok(DeviceMessage::KeysDown { keys, .. }) => {
+                    self.hid.press_again(&mut self.delivered, keys);
+                }
+                // The window does not show the target's LEDs, and the client starts no macros.
+                Ok(DeviceMessage::KeyboardLeds(_) | DeviceMessage::MacroState { .. }) => {}
                 Err(err) => tracing::warn!(%err, "ignored hid message"),
             }
         }

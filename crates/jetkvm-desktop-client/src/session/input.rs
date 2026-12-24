@@ -117,6 +117,8 @@ pub(super) struct InputState {
     modifiers: Modifiers,
     buttons: MouseButtons,
     position: Option<(AbsoluteCoordinate, AbsoluteCoordinate)>,
+    /// The ordinary keys the device last reported as down.
+    reported: Vec<KeyUsage>,
 }
 
 /// The usages of the eight modifier keys, from left control to right GUI, in the order of
@@ -157,6 +159,22 @@ impl HidQueue {
             message,
             motion: false,
         });
+    }
+
+    /// Takes the device's report that `down` are the ordinary keys it holds, and presses those
+    /// again that it let go of while they are held here, as it does when the network holds the
+    /// keep-alives back.
+    ///
+    /// The presses go ahead of the waiting reports, which may have a release of the same key.
+    pub(super) fn press_again(&self, delivered: &mut InputState, down: Vec<KeyUsage>) {
+        // Only a key the device has reported before counts as let go of: another may still be on
+        // its way there, or be one more than the six it can hold.
+        for key in std::mem::replace(&mut delivered.reported, down) {
+            if delivered.keys.contains(&key) && !delivered.reported.contains(&key) {
+                tracing::debug!(?key, "the device let go of a held key; pressing it again");
+                self.push_front(ClientMessage::Keypress { key, pressed: true });
+            }
+        }
     }
 
     /// Starts admitting the app's reports, once the HID handshake completed.
@@ -226,6 +244,7 @@ impl HidQueue {
             modifiers,
             buttons,
             position,
+            reported: _,
         } = delivered;
         let keyboard = (!keys.is_empty() || *modifiers != Modifiers::default()).then(|| {
             ClientMessage::KeyboardReport {
@@ -501,6 +520,36 @@ mod tests {
         assert_that!(
             take_all(&queue, &mut delivered, Instant::now()),
             len(eq(QUEUE_LIMIT))
+        );
+    }
+
+    /// A held key the device let go of is pressed again, once each time and before its waiting
+    /// release, while a key released here, or not reported down yet, is not.
+    #[test]
+    fn a_key_the_device_let_go_of_is_pressed_again() {
+        let [held, tapped, on_its_way] = [0x04, 0x05, 0x06].map(KeyUsage);
+        let keypress = |key, pressed| ClientMessage::Keypress { key, pressed };
+        let mut delivered = InputState::default();
+        let queue = open_queue(&mut delivered);
+        let now = Instant::now();
+        queue.admit(keypress(held, true));
+        queue.admit(keypress(tapped, true));
+        take_all(&queue, &mut delivered, now);
+        queue.press_again(&mut delivered, vec![held, tapped]);
+        queue.admit(keypress(tapped, false));
+        queue.admit(keypress(on_its_way, true));
+        take_all(&queue, &mut delivered, now);
+
+        // The device lets go of every key, and says so twice before the press reaches it.
+        queue.press_again(&mut delivered, vec![]);
+        queue.press_again(&mut delivered, vec![]);
+        queue.admit(keypress(held, false));
+        assert_that!(
+            take_all(&queue, &mut delivered, now),
+            eq(&vec![
+                keypress(held, true).encode(),
+                keypress(held, false).encode()
+            ])
         );
     }
 }
