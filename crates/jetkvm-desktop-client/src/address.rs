@@ -13,7 +13,7 @@ const HTTP_PORT: u16 = 80;
 /// A device's address: the host of its web server and the port it listens at.
 ///
 /// It parses from a host name or IP address with an optional port, such as `jetkvm.local`,
-/// `192.168.1.50:8080` or `fe80::1`, or from the URL of the device's web page, such as
+/// `192.168.1.50:8080` or `2001:db8::1`, or from the URL of the device's web page, such as
 /// `http://jetkvm.local/`, whose path it ignores.
 ///
 /// It displays as a URL authority: the host, with the port only when it is not 80.

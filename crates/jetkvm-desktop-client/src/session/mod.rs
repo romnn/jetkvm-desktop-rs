@@ -27,7 +27,7 @@ use str0m::format::{Codec, FormatParams};
 use str0m::media::{Direction, Frequency, KeyframeRequestKind, MediaData, MediaKind, Mid, Pt};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
-use tokio::net::UdpSocket;
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::header::COOKIE;
@@ -59,12 +59,11 @@ pub use self::intake::{Intake, LATENCY_LOG};
 use self::statistics::Collector;
 pub use self::statistics::{ReceiverReport, Statistics, VideoStatistics};
 
-type WebSocket =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+type WebSocket = tokio_tungstenite::WebSocketStream<TcpStream>;
 
-/// How long each step of setting a session up may take: resolving the address, opening
-/// signaling, each signaling exchange, ICE and DTLS, opening the HID channel and its
-/// handshake.
+/// How long each step of setting a session up may take: resolving the address, connecting to
+/// it, opening signaling, each signaling exchange, ICE and DTLS, opening the HID channel and
+/// its handshake.
 ///
 /// [`Session::connect`] states this value in its documentation.
 const SETUP_STEP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -455,13 +454,22 @@ impl Session {
             tap,
         } = options;
         let mut setup = Setup::start();
-        let device_ip = setup.step(resolve(&address)).await?;
+        let addresses = setup.step(resolve(&address)).await?;
+        let stream = setup
+            .step(async {
+                Ok(TcpStream::connect(&*addresses)
+                    .await
+                    .map_err(tungstenite::Error::Io)?)
+            })
+            .await?;
+        // Media goes the way signaling is known to work, whichever address the name lists first.
+        let local_ip = stream.local_addr().map_err(ConnectError::Socket)?.ip();
 
         // Signaling: the device speaks first.
         // The WebSocket handshake's future is large and runs once, so it lives on the heap
         // instead of in every caller's future.
         let mut socket = setup
-            .step(Box::pin(open_signaling(&address, login.as_ref())))
+            .step(Box::pin(open_signaling(stream, &address, login.as_ref())))
             .await?;
         let device_version = setup
             .step(async {
@@ -477,7 +485,7 @@ impl Session {
         tracing::info!(%device_version, "signaling connected");
 
         // Offer, with the one host candidate inside it
-        let (udp, local_address) = bind_media_socket(device_ip)
+        let (udp, local_address) = bind_media_socket(local_ip)
             .await
             .map_err(ConnectError::Socket)?;
         let mut rtc = peer_connection(codecs, cipher, audio.is_some(), statistics, local_address)?;
@@ -1525,8 +1533,10 @@ fn peer_connection(
     Ok(rtc)
 }
 
-/// Opens the signaling WebSocket, with the login's cookie for a device with a password.
+/// Opens the signaling WebSocket on `stream`, a connection to the device at `address`, with the
+/// login's cookie for a device with a password.
 async fn open_signaling(
+    stream: TcpStream,
     address: &DeviceAddress,
     login: Option<&Login>,
 ) -> Result<WebSocket, ConnectError> {
@@ -1534,7 +1544,7 @@ async fn open_signaling(
     if let Some(login) = login {
         request.headers_mut().insert(COOKIE, login.cookie.clone());
     }
-    match tokio_tungstenite::connect_async(request).await {
+    match tokio_tungstenite::client_async(request, stream).await {
         Ok((socket, _)) => Ok(socket),
         Err(tungstenite::Error::Http(response)) if response.status() == 401 => {
             Err(ConnectError::PasswordRequired)
@@ -1590,53 +1600,50 @@ async fn accept_answer(
 }
 
 /// Binds the UDP socket the peer connection uses, and returns it with the address the
-/// device reaches it at.
-async fn bind_media_socket(device_ip: IpAddr) -> std::io::Result<(UdpSocket, SocketAddr)> {
-    let udp = UdpSocket::bind(SocketAddr::new(unspecified(device_ip), 0)).await?;
+/// device reaches it at, on `local_ip`.
+async fn bind_media_socket(local_ip: IpAddr) -> std::io::Result<(UdpSocket, SocketAddr)> {
+    // Bound to every address, the socket also reaches the device on a better path that ICE finds.
+    let unspecified = match local_ip {
+        IpAddr::V4(_) => IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+    };
+    let udp = UdpSocket::bind(SocketAddr::new(unspecified, 0)).await?;
     // A smaller buffer only drops more of a burst, which loss recovery covers.
     if let Err(err) = socket2::SockRef::from(&udp).set_recv_buffer_size(MEDIA_RECEIVE_BUFFER_BYTES)
     {
         tracing::debug!(%err, "kept the media socket's receive buffer");
     }
-    let local_address = SocketAddr::new(route_to(device_ip)?, udp.local_addr()?.port());
+    let local_address = SocketAddr::new(local_ip, udp.local_addr()?.port());
     Ok((udp, local_address))
 }
 
-async fn resolve(address: &DeviceAddress) -> Result<IpAddr, ConnectError> {
+/// Looks up the addresses a session with the device can use.
+async fn resolve(address: &DeviceAddress) -> Result<Vec<SocketAddr>, ConnectError> {
+    let failed = |source| ConnectError::Resolve {
+        address: address.clone(),
+        source,
+    };
     let resolved = tokio::net::lookup_host(address.host_and_port())
         .await
-        .map_err(|source| ConnectError::Resolve {
-            address: address.clone(),
-            source,
-        })?
-        .next();
-    resolved
-        .map(|socket_address| socket_address.ip())
-        .ok_or_else(|| ConnectError::Resolve {
-            address: address.clone(),
-            source: std::io::Error::new(std::io::ErrorKind::NotFound, "no addresses"),
+        .map_err(failed)?;
+    // The device serves signaling at a link-local IPv6 address, but offers none for media.
+    let usable: Vec<_> = resolved
+        .filter(|address| {
+            !matches!(address.ip(), IpAddr::V6(address) if address.is_unicast_link_local())
         })
-}
-
-/// Returns the local address the operating system routes to `device`.
-///
-/// Connecting a UDP socket sends nothing; it only selects the route.
-fn route_to(device: IpAddr) -> std::io::Result<IpAddr> {
-    let probe = std::net::UdpSocket::bind(SocketAddr::new(unspecified(device), 0))?;
-    probe.connect(SocketAddr::new(device, 9))?;
-    Ok(probe.local_addr()?.ip())
-}
-
-fn unspecified(like: IpAddr) -> IpAddr {
-    match like {
-        IpAddr::V4(_) => IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-        IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+        .collect();
+    if usable.is_empty() {
+        let source = std::io::Error::new(std::io::ErrorKind::NotFound, "no usable addresses");
+        return Err(failed(source));
     }
+    Ok(usable)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
     use googletest::prelude::*;
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
@@ -1656,6 +1663,61 @@ mod tests {
         assert_that!(state.has_changed(), ok(eq(&true)));
         assert_that!(state.borrow_and_update().video_rate, some(eq(&reported)));
         assert_that!(state.has_changed(), ok(eq(&false)));
+    }
+
+    /// Media is offered at the address signaling reached the device from, also when the device's
+    /// name lists one first that nothing listens at, as `localhost` can with `::1`.
+    #[tokio::test]
+    async fn media_follows_signaling() -> googletest::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = format!("localhost:{}", listener.local_addr()?.port());
+        let device = async {
+            let (stream, client) = listener.accept().await?;
+            let mut socket = tokio_tungstenite::accept_async(stream).await?;
+            let metadata = r#"{"type":"device-metadata","data":{"deviceVersion":"0.0.0"}}"#;
+            socket.send(Message::text(metadata)).await?;
+            let offer = socket.next().await.or_fail()??.into_text()?;
+            let offer = serde_json::from_str::<Value>(&offer)?;
+            let offer = BASE64.decode(offer["data"]["sd"].as_str().or_fail()?)?;
+            let offer = serde_json::from_slice::<Value>(&offer)?;
+            let sdp = offer["sdp"].as_str().or_fail()?;
+            let candidate = sdp
+                .lines()
+                .find_map(|line| line.strip_prefix("a=candidate:"));
+            // The address comes after the foundation, component, protocol and priority.
+            let offered = candidate.or_fail()?.split(' ').nth(4).or_fail()?;
+            Ok((offered.parse::<IpAddr>()?, client.ip()))
+        };
+        let options = SessionOptions {
+            address: address.parse()?,
+            codecs: VideoCodecs {
+                h265: true,
+                h264: true,
+            },
+            cipher: Cipher::default(),
+            login: None,
+            statistics: false,
+            tap: None,
+        };
+        let (video, _frames) = std::sync::mpsc::sync_channel(1);
+        let (session, offered): (_, googletest::Result<_>) =
+            tokio::join!(Session::connect(options, video, None), device);
+        // The stand-in hangs up on the offer, which is all it is there for.
+        assert_that!(session.err(), some(anything()));
+        let (offered, client) = offered?;
+        assert_that!(offered, eq(client));
+        Ok(())
+    }
+
+    /// A link-local IPv6 address, at which the device takes no media, is not connected to.
+    #[tokio::test]
+    async fn a_link_local_address_is_left_out() -> googletest::Result<()> {
+        let resolved = resolve(&"fe80::1".parse()?).await;
+        assert_that!(
+            resolved,
+            err(matches_pattern!(ConnectError::Resolve { .. }))
+        );
+        Ok(())
     }
 
     /// Opens signaling with a login to a device stand-in that answers the upgrade with
@@ -1693,7 +1755,8 @@ mod tests {
         let login = Login {
             cookie: HeaderValue::from_static("authToken=7d2e"),
         };
-        let signal = match open_signaling(&address, Some(&login)).await {
+        let stream = TcpStream::connect(address.host_and_port()).await?;
+        let signal = match open_signaling(stream, &address, Some(&login)).await {
             Ok(mut socket) => next_signal(&mut socket).await,
             Err(err) => Err(err),
         };
