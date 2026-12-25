@@ -167,6 +167,8 @@ async fn a_second_viewer_takes_over() -> googletest::Result<()> {
     let (mut first, mut first_viewer) = session(&mut device).await?;
     first.key(0x04, true);
     input(&mut first_viewer).await?;
+    // The device holds the key, so the client does not press it again however long this takes.
+    first_viewer.keys_down(0, &[0x04]);
 
     let (second, mut second_viewer) = session(&mut device).await?;
     assert_that!(first.closed().await?, eq(&CloseReason::TakenOver));
