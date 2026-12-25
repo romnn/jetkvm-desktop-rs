@@ -1,6 +1,6 @@
 # 25. Decoded pictures stay on the GPU on macOS through Metal
 
-**Status:** accepted · **Date:** 2026-12-25
+**Status:** proposed · **Date:** 2026-12-25
 
 Extends [ADR 3](0003-hardware-decoding-per-platform.md) for macOS.
 
