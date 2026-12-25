@@ -47,6 +47,8 @@ pub async fn request_device(
 pub(crate) enum GpuPicture {}
 
 impl GpuPicture {
+    pub(crate) const REUSES_IMAGES: bool = false;
+
     pub(crate) fn size(&self) -> FrameSize {
         match *self {}
     }

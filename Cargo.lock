@@ -2253,9 +2253,11 @@ dependencies = [
  "jetkvm-desktop-offscreen",
  "libc",
  "memchr",
+ "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-core-media",
  "objc2-core-video",
+ "objc2-metal 0.3.2",
  "objc2-video-toolbox",
  "parking_lot 0.13.0",
  "serde",
@@ -3016,7 +3018,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d425caf1df73233f29fd8a5c3e5edbc30d2d4307870f802d18f00d83dc5141a6"
 dependencies = [
  "bitflags 2.13.2",
+ "objc2 0.6.5",
  "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-io-surface",
+ "objc2-metal 0.3.2",
 ]
 
 [[package]]

@@ -16,6 +16,8 @@
   VideoToolbox.
   Where no hardware decoder takes the stream, or one keeps failing, the CPU decodes it, and
   `--software-decoding` skips the hardware altogether, the way around a broken decoder.
+- **Faster video on a Mac:** a picture stays on the GPU from the decoder to the window, instead of
+  going through the CPU. At 4K, it is ready after about 9 ms instead of 21 ms.
 - **A picture that stays current.** Lost packets are repaired where they still can be, even during
   a 4K keyframe, and a decoder that falls behind skips to a fresh keyframe rather than let the
   picture lag.
