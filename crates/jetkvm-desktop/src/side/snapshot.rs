@@ -173,6 +173,7 @@ fn sentence(reason: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reach::Reach;
     use googletest::prelude::*;
 
     fn report(width: u32, height: u32) -> PictureReport {
@@ -180,6 +181,7 @@ mod tests {
             codec: Some(VideoCodec::H265),
             backend: None,
             size: FrameSize { width, height },
+            reach: Reach::ALL,
         }
     }
 

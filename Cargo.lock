@@ -2118,6 +2118,7 @@ dependencies = [
  "jetkvm-desktop-offscreen",
  "jetkvm-desktop-video",
  "libc",
+ "memchr",
  "muda",
  "nanoaudio-g722",
  "nusb",
