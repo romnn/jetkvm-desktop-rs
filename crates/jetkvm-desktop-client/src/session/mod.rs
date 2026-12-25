@@ -61,9 +61,9 @@ pub use self::statistics::{ReceiverReport, Statistics, VideoStatistics};
 
 type WebSocket = tokio_tungstenite::WebSocketStream<TcpStream>;
 
-/// How long each step of setting a session up may take: resolving the address, connecting to
-/// it, opening signaling, each signaling exchange, ICE and DTLS, opening the HID channel and
-/// its handshake.
+/// How long each step of setting a session up may take: resolving the address, opening
+/// signaling, each signaling exchange, ICE and DTLS, opening the HID channel and its
+/// handshake.
 ///
 /// [`Session::connect`] states this value in its documentation.
 const SETUP_STEP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -455,21 +455,16 @@ impl Session {
         } = options;
         let mut setup = Setup::start();
         let addresses = setup.step(resolve(&address)).await?;
-        let stream = setup
-            .step(async {
-                Ok(TcpStream::connect(&*addresses)
-                    .await
-                    .map_err(tungstenite::Error::Io)?)
-            })
-            .await?;
-        // Media goes the way signaling is known to work, whichever address the name lists first.
-        let local_ip = stream.local_addr().map_err(ConnectError::Socket)?.ip();
 
         // Signaling: the device speaks first.
         // The WebSocket handshake's future is large and runs once, so it lives on the heap
         // instead of in every caller's future.
         let mut socket = setup
-            .step(Box::pin(open_signaling(stream, &address, login.as_ref())))
+            .step(Box::pin(open_signaling(
+                &addresses,
+                &address,
+                login.as_ref(),
+            )))
             .await?;
         let device_version = setup
             .step(async {
@@ -485,6 +480,9 @@ impl Session {
         tracing::info!(%device_version, "signaling connected");
 
         // Offer, with the one host candidate inside it
+        // Media goes the way signaling works, whichever address the name lists first.
+        let signaling_address = socket.get_ref().local_addr();
+        let local_ip = signaling_address.map_err(ConnectError::Socket)?.ip();
         let (udp, local_address) = bind_media_socket(local_ip)
             .await
             .map_err(ConnectError::Socket)?;
@@ -1533,10 +1531,10 @@ fn peer_connection(
     Ok(rtc)
 }
 
-/// Opens the signaling WebSocket on `stream`, a connection to the device at `address`, with the
-/// login's cookie for a device with a password.
+/// Opens the signaling WebSocket at the first of the `resolved` addresses that takes a
+/// connection, with the login's cookie for a device with a password.
 async fn open_signaling(
-    stream: TcpStream,
+    resolved: &[SocketAddr],
     address: &DeviceAddress,
     login: Option<&Login>,
 ) -> Result<WebSocket, ConnectError> {
@@ -1544,6 +1542,8 @@ async fn open_signaling(
     if let Some(login) = login {
         request.headers_mut().insert(COOKIE, login.cookie.clone());
     }
+    let stream = TcpStream::connect(resolved).await;
+    let stream = stream.map_err(tungstenite::Error::Io)?;
     match tokio_tungstenite::client_async(request, stream).await {
         Ok((socket, _)) => Ok(socket),
         Err(tungstenite::Error::Http(response)) if response.status() == 401 => {
@@ -1755,8 +1755,8 @@ mod tests {
         let login = Login {
             cookie: HeaderValue::from_static("authToken=7d2e"),
         };
-        let stream = TcpStream::connect(address.host_and_port()).await?;
-        let signal = match open_signaling(stream, &address, Some(&login)).await {
+        let resolved = resolve(&address).await?;
+        let signal = match open_signaling(&resolved, &address, Some(&login)).await {
             Ok(mut socket) => next_signal(&mut socket).await,
             Err(err) => Err(err),
         };
