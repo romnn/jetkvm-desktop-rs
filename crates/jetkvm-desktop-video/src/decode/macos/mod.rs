@@ -1229,18 +1229,19 @@ mod tests {
     ];
 
     fn open_metal() -> googletest::Result<(VideoContext, Gpu)> {
-        let no_gpu =
-            |m: String| std::io::Error::other(format!("no usable Metal GPU on this runner: {m}"));
-        let rt = tokio::runtime::Builder::new_current_thread().build()?;
-        let opts = wgpu::RequestAdapterOptions::default();
-        let adapter = rt
-            .block_on(wgpu::Instance::default().request_adapter(&opts))
-            .map_err(|e| no_gpu(format!("adapter: {e}")))?;
+        let no_gpu = |reason: String| {
+            std::io::Error::other(format!("no usable Metal GPU on this runner: {reason}"))
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let options = wgpu::RequestAdapterOptions::default();
+        let adapter = runtime
+            .block_on(wgpu::Instance::default().request_adapter(&options))
+            .map_err(|err| no_gpu(format!("adapter: {err}")))?;
         let info = adapter.get_info();
-        let g = rt
+        let graphics = runtime
             .block_on(request_device(&adapter, Acceleration::Hardware))
-            .map_err(|e| no_gpu(format!("device: {e}")))?;
-        if info.backend != wgpu::Backend::Metal || g.video.shared().is_none() {
+            .map_err(|err| no_gpu(format!("device: {err}")))?;
+        if info.backend != wgpu::Backend::Metal || graphics.video.shared().is_none() {
             return Err(no_gpu(format!(
                 "{} ({:?}) has no Metal cache",
                 info.name, info.backend
@@ -1248,11 +1249,11 @@ mod tests {
             .into());
         }
         Ok((
-            g.video,
+            graphics.video,
             Gpu {
                 info,
-                device: g.device,
-                queue: g.queue,
+                device: graphics.device,
+                queue: graphics.queue,
             },
         ))
     }
@@ -1267,17 +1268,21 @@ mod tests {
         assert_that!(renderer.draws_decoder_images(), eq(false));
         let target = Target::new(gpu, width, height, Rgba8Unorm);
         #[expect(clippy::cast_precision_loss, reason = "small test targets")]
-        let vp = Viewport {
+        let viewport = Viewport {
             x: 0.0,
             y: 0.0,
             width: width as f32,
             height: height as f32,
         };
-        let mut enc = gpu
+        let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        renderer.draw(&mut target.pass(&mut enc, None), vp, Scaling::Bilinear);
-        Ok((target, enc))
+        renderer.draw(
+            &mut target.pass(&mut encoder, None),
+            viewport,
+            Scaling::Bilinear,
+        );
+        Ok((target, encoder))
     }
 
     fn nv12_32() -> googletest::Result<CFRetained<CVPixelBuffer>> {
@@ -1289,19 +1294,19 @@ mod tests {
             ]
         };
         let empty = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
-        let attrs = CFDictionary::<CFString, CFType>::from_slices(
+        let attributes = CFDictionary::<CFString, CFType>::from_slices(
             &keys,
             &[empty.as_ref(), CFBoolean::new(true)],
         );
-        let (mut raw, opt) = (ptr::null_mut(), Some(attrs.as_opaque()));
-        // SAFETY: `attrs` holds valid CoreVideo keys; `raw` receives an owned reference.
+        let mut raw = ptr::null_mut();
+        // SAFETY: `attributes` holds valid CoreVideo keys; `raw` receives an owned reference.
         check("CVPixelBufferCreate", unsafe {
             cv::CVPixelBufferCreate(
                 None,
                 32,
                 32,
                 nv12_format(false),
-                opt,
+                Some(attributes.as_opaque()),
                 NonNull::from(&mut raw),
             )
         })?;
@@ -1342,67 +1347,78 @@ mod tests {
             (Codec::H265, &H265_FULL[..], ColorMatrix::Bt601, true),
         ];
         for (codec, data, matrix, full_range) in cases {
-            let decode = |ctx: &VideoContext| -> googletest::Result<DecodedFrame> {
-                let mut dec = Decoder::with_context(ctx, Arc::default());
-                dec.decode(AccessUnit {
+            let decode = |context: &VideoContext| -> googletest::Result<DecodedFrame> {
+                let mut decoder = Decoder::with_context(context, Arc::default());
+                decoder.decode(AccessUnit {
                     codec,
                     data,
                     after_loss: false,
                     tag: 1,
                 })?;
-                dec.take_picture()?.or_fail()
+                decoder.take_picture()?.or_fail()
             };
-            let (gpu_f, cpu_f) = (decode(&video)?, decode(&VideoContext::default())?);
-            assert_that!(matches!(gpu_f.picture, FramePicture::Gpu(_)), eq(true));
-            assert_that!(matches!(cpu_f.picture, FramePicture::Host(_)), eq(true));
-            let cs = gpu_f.color_space();
-            assert_that!((cs.matrix, cs.full_range), eq((matrix, full_range)));
-            let (target, encoder) = draw_encoded(&gpu, gpu_f)?;
-            let gpu_px = target.pixels(&gpu, encoder)?;
-            let (target, encoder) = draw_encoded(&gpu, cpu_f)?;
-            assert_that!(gpu_px, eq(&target.pixels(&gpu, encoder)?));
+            let on_gpu = decode(&video)?;
+            let in_host_memory = decode(&VideoContext::default())?;
+            assert_that!(matches!(on_gpu.picture, FramePicture::Gpu(_)), eq(true));
+            assert_that!(
+                matches!(in_host_memory.picture, FramePicture::Host(_)),
+                eq(true)
+            );
+            let color_space = on_gpu.color_space();
+            assert_that!(
+                (color_space.matrix, color_space.full_range),
+                eq((matrix, full_range))
+            );
+            let (target, encoder) = draw_encoded(&gpu, on_gpu)?;
+            let pixels = target.pixels(&gpu, encoder)?;
+            let (target, encoder) = draw_encoded(&gpu, in_host_memory)?;
+            assert_that!(pixels, eq(&target.pixels(&gpu, encoder)?));
             // Check each quadrant so neither path can pass blank or vertically inverted.
-            for (idx, hi) in [
-                (16 * 64 + 16, [1, 0, 0]),
-                (16 * 64 + 48, [0, 1, 0]),
-                (48 * 64 + 16, [0, 0, 1]),
-                (48 * 64 + 48, [1, 1, 0]),
+            for (index, bright) in [
+                (16 * 64 + 16, [true, false, false]),
+                (16 * 64 + 48, [false, true, false]),
+                (48 * 64 + 16, [false, false, true]),
+                (48 * 64 + 48, [true, true, false]),
             ] {
-                let [red, green, blue, _] = gpu_px.get(idx).copied().or_fail()?;
-                let ok = [red, green, blue]
+                let [red, green, blue, _] = pixels.get(index).copied().or_fail()?;
+                let shows_quadrant = [red, green, blue]
                     .into_iter()
-                    .zip(hi)
-                    .all(|(ch, high)| if high == 1 { ch > 200 } else { ch < 40 });
-                assert_that!(ok, eq(true), "{codec:?} px {idx}: [{red},{green},{blue}]");
+                    .zip(bright)
+                    .all(|(value, bright)| if bright { value > 200 } else { value < 40 });
+                assert_that!(
+                    shows_quadrant,
+                    eq(true),
+                    "{codec:?} pixel {index}: [{red},{green},{blue}]"
+                );
             }
         }
         Ok(())
     }
 
-    /// Imported buffers stay retained until the GPU finishes drawing them, and return to
-    /// CoreVideo both after GPU completion and when dropped undrawn.
+    /// A recorded draw keeps its picture's buffer without the renderer, and the buffer goes back
+    /// to CoreVideo once it is drawn, or when its picture is dropped undrawn.
     #[test]
-    fn gpu_buffers_return_when_gpu_finishes() -> googletest::Result<()> {
+    fn buffers_go_back_once_drawn_or_dropped() -> googletest::Result<()> {
         let (video, gpu) = open_metal()?;
         let shared = video.shared().or_fail()?;
-        let retains = |b: &CVPixelBuffer| AsRef::<CFType>::as_ref(b).retain_count();
+        let retains = |buffer: &CVPixelBuffer| AsRef::<CFType>::as_ref(buffer).retain_count();
 
         let probe = {
-            let buf = nv12_32()?;
-            let probe = buf.clone();
-            let frame = wrap_picture(buf, shared)?;
+            let buffer = nv12_32()?;
+            let probe = buffer.clone();
+            let frame = wrap_picture(buffer, shared)?;
             assert_that!(matches!(frame.picture, FramePicture::Gpu(_)), eq(true));
             assert_that!(retains(&probe), gt(1));
             probe
         };
         assert_that!(retains(&probe), eq(1));
 
-        let buf = nv12_32()?;
-        let probe = buf.clone();
-        let (target, enc) = draw_encoded(&gpu, wrap_picture(buf, shared)?)?;
-        // `VideoRenderer` dropped inside `draw_encoded`; only the pending command buffer holds it.
+        let buffer = nv12_32()?;
+        let probe = buffer.clone();
+        let (target, encoder) = draw_encoded(&gpu, wrap_picture(buffer, shared)?)?;
+        // The renderer is gone already.
         assert_that!(retains(&probe), gt(1));
-        let _ = target.pixels(&gpu, enc)?;
+        let _ = target.pixels(&gpu, encoder)?;
         assert_that!(retains(&probe), eq(1));
         Ok(())
     }
@@ -1413,7 +1429,7 @@ mod tests {
     fn cropped_picture_falls_back_to_cpu() -> googletest::Result<()> {
         let (video, gpu) = open_metal()?;
         let shared = video.shared().or_fail()?;
-        let buf = nv12_32()?;
+        let buffer = nv12_32()?;
         // SAFETY: CoreVideo's constant clean-aperture keys.
         let (key, keys) = unsafe {
             (
@@ -1426,19 +1442,31 @@ mod tests {
                 ],
             )
         };
-        let (s, z) = (CFNumber::new_i32(24), CFNumber::new_i32(0));
-        let vals = [s.as_ref(), s.as_ref(), z.as_ref(), z.as_ref()];
-        let ap = CFDictionary::<CFString, CFType>::from_slices(&keys, &vals);
+        let side = CFNumber::new_i32(24);
+        let offset = CFNumber::new_i32(0);
+        let aperture = CFDictionary::<CFString, CFType>::from_slices(
+            &keys,
+            &[
+                side.as_ref(),
+                side.as_ref(),
+                offset.as_ref(),
+                offset.as_ref(),
+            ],
+        );
         // SAFETY: `kCVImageBufferCleanApertureKey` takes a dictionary with these four keys.
         unsafe {
-            buf.set_attachment(key, ap.as_ref(), cv::CVAttachmentMode::ShouldPropagate);
+            buffer.set_attachment(
+                key,
+                aperture.as_ref(),
+                cv::CVAttachmentMode::ShouldPropagate,
+            );
         }
-        let frame = wrap_picture(buf, shared)?;
+        let frame = wrap_picture(buffer, shared)?;
         assert_that!(matches!(frame.picture, FramePicture::Host(_)), eq(true));
         let FrameSize { width, height } = frame.size();
         assert_that!((width, height), eq((24, 24)));
-        let (target, enc) = draw_encoded(&gpu, frame)?;
-        let _ = target.pixels(&gpu, enc)?;
+        let (target, encoder) = draw_encoded(&gpu, frame)?;
+        let _ = target.pixels(&gpu, encoder)?;
         Ok(())
     }
 

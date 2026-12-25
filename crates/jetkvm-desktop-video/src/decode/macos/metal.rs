@@ -4,9 +4,9 @@
 //! Each plane's `wgpu::hal::metal::Texture` carries a [`hal::DropCallback`] owning its
 //! `CVMetalTexture` and a shared `Arc<Backing>` retaining the `CVPixelBuffer` and the
 //! [`CVMetalTextureCache`].
-//! `wgpu_core`'s `LifetimeTracker` keeps every texture referenced by a submitted command
-//! buffer alive until Metal's completion handler signals that submission complete, then drops
-//! the `hal::metal::Texture` (`MTLTexture` first, `DropGuard` last).
+//! `wgpu` keeps every texture of a submitted command buffer until it finds that Metal has
+//! completed it, at the next submission or poll, and then drops the `hal::metal::Texture`
+//! (`MTLTexture` first, `DropGuard` last).
 //! Once both planes' callbacks drop their `CVMetalTexture`s, `Backing::drop` releases the
 //! `CVPixelBuffer` and flushes the cache so CoreVideo returns the buffer to VideoToolbox.
 
@@ -101,14 +101,12 @@ pub async fn request_device(
 
 /// The Metal device and CoreVideo texture cache shared between the decoder and `wgpu`.
 pub(super) struct SharedMetal {
-    /// Declared before `device` so the texture cache drops before the `wgpu` device does.
     cache: Arc<Mutex<TextureCache>>,
     device: wgpu::Device,
 }
 
 impl SharedMetal {
     fn new(device: &wgpu::Device) -> Option<Self> {
-        // The HAL guard ends before the device is cloned into `SharedMetal`.
         let cache = autoreleasepool(|_| {
             // SAFETY: the Metal HAL device is only inspected to borrow its `MTLDevice`,
             // never destroyed.
@@ -220,9 +218,7 @@ struct ImportedPlane {
 /// CoreVideo pixel buffer.
 pub(crate) struct GpuPicture {
     device: wgpu::Device,
-    /// Taken when the renderer binds the picture; dropping an unbound picture drops these
-    /// textures and releases its CoreVideo objects at once.
-    textures: Option<PlaneTextures>,
+    textures: PlaneTextures,
     size: FrameSize,
     color_space: ColorSpace,
 }
@@ -246,7 +242,7 @@ impl GpuPicture {
     /// # Errors
     ///
     /// Returns [`DecodeError::WrongDevice`] when `device` is not the Metal device the picture
-    /// was imported for, or when the picture was already bound.
+    /// was imported for.
     pub(crate) fn bind_group(
         &mut self,
         device: &wgpu::Device,
@@ -255,8 +251,7 @@ impl GpuPicture {
         if self.device != *device {
             return Err(DecodeError::WrongDevice);
         }
-        let textures = self.textures.take().ok_or(DecodeError::WrongDevice)?;
-        Ok(bind(&textures))
+        Ok(bind(&self.textures))
     }
 }
 
@@ -270,16 +265,17 @@ pub(super) fn import(
 ) -> Option<GpuPicture> {
     let chroma_size = size.chroma();
     let imported = autoreleasepool(|_| {
-        let flipped = CVImageBufferIsFlipped(buffer);
+        // CoreVideo calls a picture flipped whose first row is the top one, as usual.
+        let top_first = CVImageBufferIsFlipped(buffer);
         let cache = shared.cache.lock();
-        let luma = import_plane(&cache, buffer, MTLPixelFormat::R8Unorm, size, 0, flipped)?;
+        let luma = import_plane(&cache, buffer, MTLPixelFormat::R8Unorm, size, 0, top_first)?;
         let chroma = import_plane(
             &cache,
             buffer,
             MTLPixelFormat::RG8Unorm,
             chroma_size,
             1,
-            flipped,
+            top_first,
         )?;
         Some([luma, chroma])
     });
@@ -300,7 +296,7 @@ pub(super) fn import(
     .map(|(plane, format, extent)| wrap_plane(&shared.device, plane, &backing, format, extent));
     Some(GpuPicture {
         device: shared.device.clone(),
-        textures: Some(PlaneTextures { luma, chroma }),
+        textures: PlaneTextures { luma, chroma },
         size,
         color_space,
     })
@@ -313,7 +309,7 @@ fn import_plane(
     pixel_format: MTLPixelFormat,
     size: FrameSize,
     plane: usize,
-    buffer_flipped: bool,
+    top_first: bool,
 ) -> Option<ImportedPlane> {
     let mut raw = ptr::null_mut();
     // SAFETY: `cache` and `buffer` are valid, `size` matches the plane's dimensions checked
@@ -341,8 +337,11 @@ fn import_plane(
     }
     // SAFETY: `CVMetalTextureCacheCreateTextureFromImage` returns a +1 retained object.
     let cv = NonNull::new(raw).map(|texture| unsafe { CFRetained::from_raw(texture) })?;
-    if CVMetalTextureIsFlipped(&cv) != buffer_flipped {
-        tracing::warn!(plane, "imported Metal texture is flipped; using CPU upload");
+    if CVMetalTextureIsFlipped(&cv) != top_first {
+        tracing::warn!(
+            plane,
+            "the Metal texture starts at another row than its picture; using CPU upload"
+        );
         return None;
     }
     let mtl = CVMetalTextureGetTexture(&cv)?;
@@ -377,9 +376,10 @@ fn wrap_plane(
         backing: Arc::clone(backing),
     };
     // `wgpu` runs this once its `hal::metal::Texture` drops after every GPU submission that
-    // sampled it has completed.
+    // sampled it has completed, or on the decoder thread for a picture that was never drawn.
+    // That thread has no autorelease pool of its own.
     // ast-grep-ignore: no-explicit-drop
-    let release: hal::DropCallback = Box::new(move || drop(guard));
+    let release: hal::DropCallback = Box::new(move || autoreleasepool(|_| drop(guard)));
     // SAFETY: CoreVideo created `plane.mtl` on `device`'s `MTLDevice` as a 2D, single-mip,
     // single-layer, single-sample `ShaderRead` texture matching `format` and `size`;
     // `release` keeps its `CVMetalTexture` and `CVPixelBuffer` alive until `wgpu` drops it.

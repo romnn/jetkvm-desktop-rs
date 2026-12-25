@@ -23,9 +23,9 @@ of [ADR 7](0007-macos-api-tiers-are-features.md).
 - **Lifetime:** each adopted texture carries a `wgpu` drop callback retaining its CoreVideo
   texture and a shared owner of the pixel buffer and cache (never `wgpu::Device`, avoiding
   cycles).
-  `wgpu`'s submission lifetime tracker holds both textures until Metal's completion handler
-  finishes every draw sampling them, then drops them; once both drop, the owner releases the pixel
-  buffer and flushes the cache so VideoToolbox reclaims it at once.
+  `wgpu` holds both textures until it finds, at the next submission or poll, that Metal has
+  completed every draw sampling them, then drops them; once both drop, the owner releases the pixel
+  buffer and flushes the cache so VideoToolbox reclaims it.
   Because replacing the drawn picture never recycles an in-use buffer, macOS does not wait for the
   prior draw before uploading.
 - **Fallback:** cropped pictures (non-zero origin, left or top extended pixels, or a clean
