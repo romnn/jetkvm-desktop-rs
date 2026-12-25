@@ -75,10 +75,7 @@ objc2-core-video = { version = "0.3.2", default-features = false, features = [
 ] }
 objc2-metal = { version = "0.3.2", default-features = false, features = [
   "std",
-  "MTLAllocation",
-  "MTLDevice",
   "MTLPixelFormat",
-  "MTLResource",
   "MTLTexture",
 ] }
 objc2-video-toolbox = { version = "0.3.2", default-features = false, features = [

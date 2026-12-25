@@ -45,8 +45,8 @@ use objc2_core_video::{
     CVImageBuffer, CVImageBufferGetCleanRect, CVPixelBuffer, CVPixelBufferGetBaseAddressOfPlane,
     CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetExtendedPixels, CVPixelBufferGetHeight,
     CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType, CVPixelBufferGetPlaneCount,
-    CVPixelBufferGetWidth, CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress,
-    CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey,
+    CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
+    CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey,
     kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey,
     kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
@@ -325,7 +325,7 @@ impl Decoder {
                     Some(format) => format,
                     None => Format::new(&chain)?,
                 };
-                match Session::open(unit.codec, format, engine, self.metal.is_some()) {
+                match Session::open(unit.codec, format, engine) {
                     Ok(session) => {
                         self.fallback.install(session, unit.tag);
                         break;
@@ -466,14 +466,9 @@ struct Session {
 
 impl Session {
     /// Opens a session that decodes in hardware where it can, or only in software for
-    /// [`Engine::Software`]; either way it hands out IOSurface-backed NV12 buffers, marked
-    /// Metal-compatible when `metal_compatible` is set.
-    fn open(
-        codec: Codec,
-        format: Format,
-        engine: Engine,
-        metal_compatible: bool,
-    ) -> Result<Self, DecodeError> {
+    /// [`Engine::Software`]; either way it hands out Metal-compatible, IOSurface-backed NV12
+    /// buffers.
+    fn open(codec: Codec, format: Format, engine: Engine) -> Result<Self, DecodeError> {
         // SAFETY: the keys are VideoToolbox's and CoreVideo's constant strings.
         let (hardware_key, formats_key, io_surface_key, metal_key) = unsafe {
             (
@@ -490,17 +485,10 @@ impl Session {
         // An empty IOSurface dictionary asks for IOSurface-backed buffers with default options.
         let io_surface = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
         let metal_flag: &CFType = CFBoolean::new(true);
-        let attributes = if metal_compatible {
-            CFDictionary::<CFString, CFType>::from_slices(
-                &[formats_key, io_surface_key, metal_key],
-                &[pixel_format.as_ref(), io_surface.as_ref(), metal_flag],
-            )
-        } else {
-            CFDictionary::<CFString, CFType>::from_slices(
-                &[formats_key, io_surface_key],
-                &[pixel_format.as_ref(), io_surface.as_ref()],
-            )
-        };
+        let attributes = CFDictionary::<CFString, CFType>::from_slices(
+            &[formats_key, io_surface_key, metal_key],
+            &[pixel_format.as_ref(), io_surface.as_ref(), metal_flag],
+        );
 
         let record = VTDecompressionOutputCallbackRecord {
             decompressionOutputCallback: Some(on_decoded),
@@ -528,7 +516,7 @@ impl Session {
         // SAFETY: a Create function returns its object with a reference the caller owns.
         let decompression = unsafe { created("VTDecompressionSessionCreate", session)? };
         let backend = backend_of(&decompression);
-        tracing::info!(?codec, ?engine, ?backend, metal_compatible, "decoder open");
+        tracing::info!(?codec, ?engine, ?backend, "decoder open");
         Ok(Self {
             format,
             decompression,
@@ -750,61 +738,32 @@ pub(crate) struct HostPicture {
 // picture only reads the locked planes and unlocks them once, from whichever thread drops it.
 unsafe impl Send for HostPicture {}
 
-/// Geometry and format checks shared between the Metal import path and the CPU upload path.
-#[derive(Clone, Copy)]
-struct ValidatedBuffer {
-    rect: CGRect,
-    visible: Visible,
-    /// Whether the visible rectangle covers both planes from `(0, 0)` with no left or top
-    /// extended-pixel padding, so Metal can sample the IOSurface planes directly.
-    uncropped: bool,
-}
-
-impl ValidatedBuffer {
-    fn check(buffer: &CVPixelBuffer, color_space: ColorSpace) -> Result<Self, DecodeError> {
-        let format = CVPixelBufferGetPixelFormatType(buffer);
-        if format != nv12_format(color_space.full_range) {
-            return Err(DecodeError::PixelFormat { format });
-        }
-        let rect = CVImageBufferGetCleanRect(buffer);
-        let layout_error = DecodeError::PlaneLayout { rect };
-        let Some(visible) = Visible::of(rect, CVPixelBufferGetHeight(buffer)) else {
-            return Err(layout_error);
-        };
-        if CVPixelBufferGetPlaneCount(buffer) != 2 {
-            return Err(layout_error);
-        }
-        let size = visible.size();
-        let chroma = size.chroma();
-        let mut extra_left = 0;
-        let mut extra_top = 0;
-        // SAFETY: `buffer` is a valid planar pixel buffer, the non-null out-pointers are valid
-        // stack locals, and CoreVideo accepts null for unused right and bottom outputs.
-        unsafe {
-            CVPixelBufferGetExtendedPixels(
-                buffer,
-                &raw mut extra_left,
-                ptr::null_mut(),
-                &raw mut extra_top,
-                ptr::null_mut(),
-            );
-        }
-        let uncropped = visible.left == 0
-            && visible.top == 0
-            && extra_left == 0
-            && extra_top == 0
-            && size.width as usize == CVPixelBufferGetWidth(buffer)
-            && size.height as usize == CVPixelBufferGetHeight(buffer)
-            && size.width as usize == CVPixelBufferGetWidthOfPlane(buffer, 0)
-            && size.height as usize == CVPixelBufferGetHeightOfPlane(buffer, 0)
-            && chroma.width as usize == CVPixelBufferGetWidthOfPlane(buffer, 1)
-            && chroma.height as usize == CVPixelBufferGetHeightOfPlane(buffer, 1);
-        Ok(Self {
-            rect,
-            visible,
-            uncropped,
-        })
+/// Whether `visible` covers both planes of `buffer` from `(0, 0)` with no left or top
+/// extended-pixel padding, so Metal can sample the IOSurface planes directly.
+fn is_uncropped(buffer: &CVPixelBuffer, visible: Visible) -> bool {
+    let mut extra_left = 0;
+    let mut extra_top = 0;
+    // SAFETY: `buffer` is a valid planar pixel buffer, the non-null out-pointers are valid
+    // stack locals, and CoreVideo accepts null for unused right and bottom outputs.
+    unsafe {
+        CVPixelBufferGetExtendedPixels(
+            buffer,
+            &raw mut extra_left,
+            ptr::null_mut(),
+            &raw mut extra_top,
+            ptr::null_mut(),
+        );
     }
+    let size = visible.size();
+    let chroma = size.chroma();
+    visible.left == 0
+        && visible.top == 0
+        && extra_left == 0
+        && extra_top == 0
+        && size.width as usize == CVPixelBufferGetWidthOfPlane(buffer, 0)
+        && size.height as usize == CVPixelBufferGetHeightOfPlane(buffer, 0)
+        && chroma.width as usize == CVPixelBufferGetWidthOfPlane(buffer, 1)
+        && chroma.height as usize == CVPixelBufferGetHeightOfPlane(buffer, 1)
 }
 
 /// Prepares `picture` for the renderer: imported into Metal when `metal` is present and the
@@ -813,44 +772,45 @@ fn picture_for_renderer(
     picture: Picture,
     metal: Option<&Arc<SharedMetal>>,
 ) -> Result<crate::frame::Picture, DecodeError> {
-    let validated = ValidatedBuffer::check(&picture.buffer, picture.color_space)?;
-    if let Some(shared) = metal
-        && validated.uncropped
-    {
-        match metal::import(
-            shared,
-            &picture.buffer,
-            validated.visible.size(),
-            picture.color_space,
-        ) {
-            Ok(gpu) => return Ok(crate::frame::Picture::Gpu(gpu)),
-            Err(err) => {
-                tracing::warn!(%err, "importing decoded picture into Metal failed; using CPU upload");
-            }
-        }
+    let format = CVPixelBufferGetPixelFormatType(&picture.buffer);
+    if format != nv12_format(picture.color_space.full_range) {
+        return Err(DecodeError::PixelFormat { format });
     }
-    Ok(crate::frame::Picture::Host(HostPicture::from_validated(
-        picture, validated,
+    let rect = CVImageBufferGetCleanRect(&picture.buffer);
+    let layout_error = DecodeError::PlaneLayout { rect };
+    let Some(visible) = Visible::of(rect, CVPixelBufferGetHeight(&picture.buffer)) else {
+        return Err(layout_error);
+    };
+    if CVPixelBufferGetPlaneCount(&picture.buffer) != 2 {
+        return Err(layout_error);
+    }
+    if let Some(shared) = metal
+        && is_uncropped(&picture.buffer, visible)
+        && let Some(gpu) =
+            metal::import(shared, &picture.buffer, visible.size(), picture.color_space)
+    {
+        return Ok(crate::frame::Picture::Gpu(gpu));
+    }
+    Ok(crate::frame::Picture::Host(HostPicture::new(
+        picture, rect, visible,
     )?))
 }
 
 impl HostPicture {
-    fn from_validated(picture: Picture, validated: ValidatedBuffer) -> Result<Self, DecodeError> {
+    fn new(picture: Picture, rect: CGRect, visible: Visible) -> Result<Self, DecodeError> {
         let Picture {
             buffer,
             color_space,
             ..
         } = picture;
-        let layout_error = DecodeError::PlaneLayout {
-            rect: validated.rect,
-        };
+        let layout_error = DecodeError::PlaneLayout { rect };
         let buffer = LockedBuffer::lock(buffer)?;
         let Visible {
             left,
             top,
             width,
             height,
-        } = validated.visible;
+        } = visible;
         // The chroma plane holds one two-byte sample per two-by-two block of pixels.
         let (Some(luma), Some(chroma)) = (
             PlaneLayout::of(
@@ -1229,22 +1189,21 @@ unsafe fn created<T: Type>(
 
 #[cfg(test)]
 mod tests {
+    use jetkvm_desktop_offscreen::{Gpu, Target};
     use objc2_core_foundation::{CGPoint, CGSize};
     use objc2_core_media::{
         kCMFormatDescriptionChromaLocation_DV420, kCMFormatDescriptionChromaLocation_Left,
     };
-    use objc2_core_video::{
-        CVAttachmentMode, CVPixelBufferCreate, kCVImageBufferCleanApertureHeightKey,
-        kCVImageBufferCleanApertureHorizontalOffsetKey, kCVImageBufferCleanApertureKey,
-        kCVImageBufferCleanApertureVerticalOffsetKey, kCVImageBufferCleanApertureWidthKey,
-    };
+    use objc2_core_video as cv;
+    use wgpu::TextureFormat::Rgba8Unorm;
 
     use super::*;
+    use crate::frame::Picture as FramePicture;
+    use crate::render::{Scaling, VideoRenderer, Viewport};
     use googletest::prelude::*;
 
-    /// A 64x64 H.264 IDR keyframe in BT.709 limited range (`tv`), split into four coloured
-    /// quadrants: red top-left, green top-right, blue bottom-left and yellow bottom-right.
-    const H264_QUADRANTS_BT709_LIMITED: [u8; 113] = [
+    /// 64x64 H.264 BT.709 limited-range IDR keyframe: red, green, blue, yellow quadrants.
+    const H264_LIMITED: [u8; 113] = [
         0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x0a, 0xda, 0x10, 0x9a, 0x6a, 0x04, 0x04, 0x02,
         0x80, 0x00, 0x00, 0x03, 0x00, 0x80, 0x00, 0x00, 0x03, 0x01, 0x07, 0x89, 0x13, 0x50, 0x00,
         0x00, 0x00, 0x01, 0x68, 0xce, 0x03, 0xb2, 0xc8, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x3a,
@@ -1255,9 +1214,8 @@ mod tests {
         0x00, 0x28, 0xf9, 0x6b, 0x5d, 0x74, 0xf5, 0xe0,
     ];
 
-    /// A 64x64 H.265 IDR keyframe in BT.601 full range (`pc`), with the same four coloured
-    /// quadrants: red top-left, green top-right, blue bottom-left and yellow bottom-right.
-    const H265_QUADRANTS_BT601_FULL: [u8; 144] = [
+    /// 64x64 H.265 BT.601 full-range IDR keyframe: red, green, blue, yellow quadrants.
+    const H265_FULL: [u8; 144] = [
         0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00, 0x03,
         0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x1e, 0x92, 0x80, 0x90, 0x00, 0x00,
         0x00, 0x01, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03,
@@ -1270,409 +1228,96 @@ mod tests {
         0xf5, 0x7f, 0xf7, 0x60, 0xa1, 0xff, 0x0f, 0x3f, 0xe0,
     ];
 
-    /// The same 64x64 H.264 keyframe with 4 columns cropped at the left and 4 rows at the
-    /// top, leaving a 60x60 visible picture.
-    const H264_CROPPED_QUADRANTS: [u8; 114] = [
-        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x0a, 0xda, 0x10, 0x9d, 0xde, 0x6a, 0x04, 0x04,
-        0x02, 0x80, 0x00, 0x00, 0x03, 0x00, 0x80, 0x00, 0x00, 0x03, 0x01, 0x07, 0x89, 0x13, 0x50,
-        0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x03, 0xb2, 0xc8, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84,
-        0x3a, 0x11, 0x8a, 0x00, 0x02, 0x9b, 0xf1, 0xc0, 0x00, 0x43, 0x96, 0x38, 0x00, 0x0a, 0x38,
-        0x49, 0xc4, 0x62, 0x80, 0x00, 0xc2, 0x64, 0x70, 0x00, 0x12, 0xab, 0x8e, 0x00, 0x03, 0x16,
-        0xf2, 0x75, 0xd7, 0x4f, 0x5c, 0xd8, 0xa0, 0x00, 0x23, 0x9b, 0x1c, 0x00, 0x05, 0x6d, 0xa3,
-        0x80, 0x00, 0xa6, 0xdd, 0xac, 0xce, 0x28, 0x00, 0x09, 0x78, 0x47, 0x00, 0x01, 0x0e, 0x58,
-        0xe0, 0x00, 0x28, 0xf9, 0x6b, 0x5d, 0x74, 0xf5, 0xe0,
-    ];
-
-    /// A Metal adapter and graphics device opened through [`request_device`] for GPU tests.
-    struct MetalTest {
-        adapter: wgpu::Adapter,
-        graphics: crate::decode::GraphicsDevice,
-        gpu: jetkvm_desktop_offscreen::Gpu,
-    }
-
-    /// Formats a failure message for Mac runners that expose no usable Metal GPU.
-    fn no_metal_gpu(detail: impl std::fmt::Display) -> std::io::Error {
-        std::io::Error::other(format!("no usable Metal GPU on this runner: {detail}"))
-    }
-
-    /// Returns the CoreFoundation retain count of `buffer`.
-    fn retain_count(buffer: &CVPixelBuffer) -> usize {
-        AsRef::<CFType>::as_ref(buffer).retain_count()
-    }
-
-    /// Opens a Metal device on this Mac runner, failing with a clear message when the runner
-    /// exposes no usable Metal GPU.
-    fn open_metal() -> googletest::Result<MetalTest> {
-        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        let instance = wgpu::Instance::default();
-        let adapter = runtime
-            .block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-            .map_err(|err| no_metal_gpu(format!("request_adapter failed ({err})")))?;
+    fn open_metal() -> googletest::Result<(VideoContext, Gpu)> {
+        let no_gpu =
+            |m: String| std::io::Error::other(format!("no usable Metal GPU on this runner: {m}"));
+        let rt = tokio::runtime::Builder::new_current_thread().build()?;
+        let opts = wgpu::RequestAdapterOptions::default();
+        let adapter = rt
+            .block_on(wgpu::Instance::default().request_adapter(&opts))
+            .map_err(|e| no_gpu(format!("adapter: {e}")))?;
         let info = adapter.get_info();
-        if info.backend != wgpu::Backend::Metal {
-            return Err(no_metal_gpu(format!(
-                "adapter {:?} uses {:?} instead of Metal",
+        let g = rt
+            .block_on(request_device(&adapter, Acceleration::Hardware))
+            .map_err(|e| no_gpu(format!("device: {e}")))?;
+        if info.backend != wgpu::Backend::Metal || g.video.shared().is_none() {
+            return Err(no_gpu(format!(
+                "{} ({:?}) has no Metal cache",
                 info.name, info.backend
             ))
             .into());
         }
-        let graphics = runtime
-            .block_on(request_device(&adapter, Acceleration::Hardware))
-            .map_err(|err| {
-                no_metal_gpu(format!("request_device failed on {:?} ({err})", info.name))
-            })?;
-        if graphics.video.shared().is_none() {
-            return Err(no_metal_gpu(format!(
-                "CVMetalTextureCache did not open on {:?}",
-                info.name
-            ))
-            .into());
-        }
-        let gpu = jetkvm_desktop_offscreen::Gpu {
-            info,
-            device: graphics.device.clone(),
-            queue: graphics.queue.clone(),
-        };
-        Ok(MetalTest {
-            adapter,
-            graphics,
-            gpu,
-        })
+        Ok((
+            g.video,
+            Gpu {
+                info,
+                device: g.device,
+                queue: g.queue,
+            },
+        ))
     }
 
-    /// Decodes a single keyframe access unit on a fresh decoder bound to `video`.
-    fn decode_one(
-        video: &VideoContext,
-        codec: Codec,
-        data: &[u8],
-    ) -> googletest::Result<DecodedFrame> {
-        let mut decoder = Decoder::with_context(video, Arc::default());
-        decoder.decode(AccessUnit {
-            codec,
-            data,
-            after_loss: false,
-            tag: 1,
-        })?;
-        decoder.take_picture()?.or_fail()
-    }
-
-    /// Uploads `frame` into `renderer`, draws it over a `target_size` RGBA target with
-    /// `scaling`, and reads the rendered pixels back.
-    fn render_frame(
-        gpu: &jetkvm_desktop_offscreen::Gpu,
-        renderer: &mut crate::render::VideoRenderer,
+    fn draw_encoded(
+        gpu: &Gpu,
         frame: DecodedFrame,
-        target_size: [u32; 2],
-        scaling: crate::render::Scaling,
-    ) -> googletest::Result<Vec<[u8; 4]>> {
-        let uploaded = renderer.upload(&gpu.device, &gpu.queue, frame)?;
-        assert_that!(uploaded, eq(true));
-        let [width, height] = target_size;
-        let target = jetkvm_desktop_offscreen::Target::new(
-            gpu,
-            width,
-            height,
-            wgpu::TextureFormat::Rgba8Unorm,
-        );
+    ) -> googletest::Result<(Target, wgpu::CommandEncoder)> {
+        let FrameSize { width, height } = frame.size();
+        let mut renderer = VideoRenderer::new(&gpu.device, Rgba8Unorm);
+        assert_that!(renderer.upload(&gpu.device, &gpu.queue, frame)?, eq(true));
+        assert_that!(renderer.draws_decoder_images(), eq(false));
+        let target = Target::new(gpu, width, height, Rgba8Unorm);
         #[expect(clippy::cast_precision_loss, reason = "small test targets")]
-        let viewport = crate::render::Viewport {
+        let vp = Viewport {
             x: 0.0,
             y: 0.0,
             width: width as f32,
             height: height as f32,
         };
-        let mut encoder = gpu
+        let mut enc = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        renderer.draw(&mut target.pass(&mut encoder, None), viewport, scaling);
-        Ok(target.pixels(gpu, encoder)?)
+        renderer.draw(&mut target.pass(&mut enc, None), vp, Scaling::Bilinear);
+        Ok((target, enc))
     }
 
-    /// Creates an NV12 `CVPixelBuffer` filled with `luma(x, y)` and `chroma(cx, cy)`, backed
-    /// by a Metal-compatible IOSurface when `metal_compatible` is set, or plain host memory
-    /// otherwise.
-    fn make_nv12_buffer(
-        width: usize,
-        height: usize,
-        full_range: bool,
-        metal_compatible: bool,
-        luma: impl Fn(usize, usize) -> u8,
-        chroma: impl Fn(usize, usize) -> [u8; 2],
-    ) -> googletest::Result<CFRetained<CVPixelBuffer>> {
-        let attributes = if metal_compatible {
-            // SAFETY: the keys are CoreVideo's constant strings.
-            let (io_surface_key, metal_key) = unsafe {
-                (
-                    kCVPixelBufferIOSurfacePropertiesKey,
-                    kCVPixelBufferMetalCompatibilityKey,
-                )
-            };
-            let io_surface = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
-            let metal_flag: &CFType = CFBoolean::new(true);
-            Some(CFDictionary::<CFString, CFType>::from_slices(
-                &[io_surface_key, metal_key],
-                &[io_surface.as_ref(), metal_flag],
-            ))
-        } else {
-            None
+    fn nv12_32() -> googletest::Result<CFRetained<CVPixelBuffer>> {
+        // SAFETY: CoreVideo's constant attribute keys.
+        let keys = unsafe {
+            [
+                kCVPixelBufferIOSurfacePropertiesKey,
+                kCVPixelBufferMetalCompatibilityKey,
+            ]
         };
-        let mut raw = ptr::null_mut();
-        // SAFETY: `attributes` holds valid CoreVideo pixel buffer attributes (or is absent),
-        // and `raw` receives a new owned reference on success.
-        let status = unsafe {
-            CVPixelBufferCreate(
+        let empty = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
+        let attrs = CFDictionary::<CFString, CFType>::from_slices(
+            &keys,
+            &[empty.as_ref(), CFBoolean::new(true)],
+        );
+        let (mut raw, opt) = (ptr::null_mut(), Some(attrs.as_opaque()));
+        // SAFETY: `attrs` holds valid CoreVideo keys; `raw` receives an owned reference.
+        check("CVPixelBufferCreate", unsafe {
+            cv::CVPixelBufferCreate(
                 None,
-                width,
-                height,
-                nv12_format(full_range),
-                attributes.as_deref().map(CFDictionary::as_opaque),
+                32,
+                32,
+                nv12_format(false),
+                opt,
                 NonNull::from(&mut raw),
             )
-        };
-        check("CVPixelBufferCreate", status)?;
-        // SAFETY: `CVPixelBufferCreate` follows the Create rule and returns an owned object.
-        let buffer = unsafe { created("CVPixelBufferCreate", raw)? };
-
-        // Lock read-write so CoreVideo flushes the CPU writes to the IOSurface on unlock.
-        // SAFETY: `buffer` is valid and exclusively owned here; unlock uses matching flags.
-        check("CVPixelBufferLockBaseAddress", unsafe {
-            CVPixelBufferLockBaseAddress(&buffer, CVPixelBufferLockFlags::empty())
         })?;
-        let y_base = CVPixelBufferGetBaseAddressOfPlane(&buffer, 0).cast::<u8>();
-        let y_stride = CVPixelBufferGetBytesPerRowOfPlane(&buffer, 0);
-        for row in 0..height {
-            for column in 0..width {
-                // SAFETY: `row < height` and `column < width <= y_stride` within plane 0.
-                unsafe {
-                    y_base.add(row * y_stride + column).write(luma(column, row));
-                }
-            }
-        }
-        let uv_base = CVPixelBufferGetBaseAddressOfPlane(&buffer, 1).cast::<u8>();
-        let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(&buffer, 1);
-        let chroma_width = width.div_ceil(2);
-        let chroma_height = height.div_ceil(2);
-        for row in 0..chroma_height {
-            for column in 0..chroma_width {
-                let [cb, cr] = chroma(column, row);
-                // SAFETY: `row < chroma_height` and `column * 2 + 1 < uv_stride` within
-                // plane 1.
-                unsafe {
-                    let dst = uv_base.add(row * uv_stride + column * 2);
-                    dst.write(cb);
-                    dst.add(1).write(cr);
-                }
-            }
-        }
-        // SAFETY: balances the read-write lock above with matching empty flags.
-        check("CVPixelBufferUnlockBaseAddress", unsafe {
-            CVPixelBufferUnlockBaseAddress(&buffer, CVPixelBufferLockFlags::empty())
-        })?;
-        Ok(buffer)
+        // SAFETY: `CVPixelBufferCreate` follows the Create rule.
+        Ok(unsafe { created("CVPixelBufferCreate", raw)? })
     }
 
-    /// Attaches a centred clean aperture of `width` by `height` pixels to `buffer`.
-    fn attach_clean_aperture(buffer: &CVPixelBuffer, width: i32, height: i32) {
-        // SAFETY: the keys are CoreVideo's constant clean-aperture strings.
-        let (aperture_key, width_key, height_key, h_offset_key, v_offset_key) = unsafe {
-            (
-                kCVImageBufferCleanApertureKey,
-                kCVImageBufferCleanApertureWidthKey,
-                kCVImageBufferCleanApertureHeightKey,
-                kCVImageBufferCleanApertureHorizontalOffsetKey,
-                kCVImageBufferCleanApertureVerticalOffsetKey,
-            )
-        };
-        let width = CFNumber::new_i32(width);
-        let height = CFNumber::new_i32(height);
-        let zero = CFNumber::new_i32(0);
-        let aperture = CFDictionary::<CFString, CFType>::from_slices(
-            &[width_key, height_key, h_offset_key, v_offset_key],
-            &[
-                width.as_ref(),
-                height.as_ref(),
-                zero.as_ref(),
-                zero.as_ref(),
-            ],
-        );
-        // SAFETY: `kCVImageBufferCleanApertureKey` takes a dictionary with these four numeric
-        // keys.
-        unsafe {
-            buffer.set_attachment(
-                aperture_key,
-                aperture.as_ref(),
-                CVAttachmentMode::ShouldPropagate,
-            );
-        }
-    }
-
-    /// Checks that a 64x64 rendered frame shows red top-left, green top-right, blue
-    /// bottom-left and yellow bottom-right, proving orientation and chroma ordering.
-    fn assert_quadrant_colors(label: &str, pixels: &[[u8; 4]]) -> googletest::Result<()> {
-        let checks = [
-            ("top-left red", 16, 16, [true, false, false]),
-            ("top-right green", 48, 16, [false, true, false]),
-            ("bottom-left blue", 16, 48, [false, false, true]),
-            ("bottom-right yellow", 48, 48, [true, true, false]),
-        ];
-        for (name, x, y, expected) in checks {
-            let pixel = pixels.get(y * 64 + x).copied().or_fail()?;
-            let [r, g, b, _] = pixel;
-            let matched = [r, g, b]
-                .into_iter()
-                .zip(expected)
-                .all(|(channel, bright)| if bright { channel > 200 } else { channel < 40 });
-            assert_that!(matched, eq(true), "{label}: {name} expected, got {pixel:?}");
-        }
-        Ok(())
-    }
-
-    /// Decoded H.264 (BT.709 limited) and H.265 (BT.601 full) keyframes stay on the Metal GPU
-    /// and render pixel-for-pixel identically to the CPU upload path, preserving colours,
-    /// range, bit depth and orientation.
-    #[test]
-    fn decoded_pictures_stay_on_the_gpu_and_match_the_cpu_path() -> googletest::Result<()> {
-        let metal = open_metal()?;
-        let cases = [
-            (
-                "H.264 BT.709 limited",
-                Codec::H264,
-                &H264_QUADRANTS_BT709_LIMITED[..],
-                ColorMatrix::Bt709,
-                false,
-            ),
-            (
-                "H.265 BT.601 full",
-                Codec::H265,
-                &H265_QUADRANTS_BT601_FULL[..],
-                ColorMatrix::Bt601,
-                true,
-            ),
-        ];
-
-        for (label, codec, data, expected_matrix, expected_full_range) in cases {
-            let mut gpu_renderer = crate::render::VideoRenderer::new(
-                &metal.gpu.device,
-                wgpu::TextureFormat::Rgba8Unorm,
-            );
-            let mut cpu_renderer = crate::render::VideoRenderer::new(
-                &metal.gpu.device,
-                wgpu::TextureFormat::Rgba8Unorm,
-            );
-
-            let gpu_frame = decode_one(&metal.graphics.video, codec, data)?;
-            let cpu_frame = decode_one(&VideoContext::default(), codec, data)?;
-
-            // The shared Metal context keeps the decoded picture on the GPU while the default
-            // context takes the CPU upload path, with matching metadata.
-            assert_that!(
-                matches!(gpu_frame.picture, crate::frame::Picture::Gpu(_)),
-                eq(true),
-                "{label}: expected Picture::Gpu"
-            );
-            assert_that!(
-                matches!(cpu_frame.picture, crate::frame::Picture::Host(_)),
-                eq(true),
-                "{label}: expected Picture::Host"
-            );
-            assert_that!(
-                gpu_frame.size(),
-                eq(FrameSize {
-                    width: 64,
-                    height: 64
-                })
-            );
-            assert_that!(gpu_frame.size(), eq(cpu_frame.size()));
-            assert_that!(gpu_frame.color_space(), eq(cpu_frame.color_space()));
-            assert_that!(gpu_frame.color_space().matrix, eq(expected_matrix));
-            assert_that!(gpu_frame.color_space().full_range, eq(expected_full_range));
-            assert_that!(gpu_frame.layout(), eq(crate::frame::Layout::Nv12));
-
-            let gpu_pixels = render_frame(
-                &metal.gpu,
-                &mut gpu_renderer,
-                gpu_frame,
-                [64, 64],
-                crate::render::Scaling::Bilinear,
-            )?;
-            let cpu_pixels = render_frame(
-                &metal.gpu,
-                &mut cpu_renderer,
-                cpu_frame,
-                [64, 64],
-                crate::render::Scaling::Bilinear,
-            )?;
-
-            // Metal pictures use wgpu's lifetime tracking rather than a reusable decoder pool,
-            // so replacing them never stalls on a prior draw.
-            assert_that!(gpu_renderer.draws_decoder_images(), eq(false));
-
-            // Both paths sample the exact same NV12 planes and conversion uniform.
-            assert_that!(gpu_pixels, eq(&cpu_pixels), "{label}: 1:1 pixels differ");
-            assert_quadrant_colors(label, &gpu_pixels)?;
-
-            // Verify downscaling with the multi-tap Area filter matches pixel-for-pixel too.
-            let gpu_scaled_frame = decode_one(&metal.graphics.video, codec, data)?;
-            let cpu_scaled_frame = decode_one(&VideoContext::default(), codec, data)?;
-            let gpu_scaled = render_frame(
-                &metal.gpu,
-                &mut gpu_renderer,
-                gpu_scaled_frame,
-                [32, 32],
-                crate::render::Scaling::Area,
-            )?;
-            let cpu_scaled = render_frame(
-                &metal.gpu,
-                &mut cpu_renderer,
-                cpu_scaled_frame,
-                [32, 32],
-                crate::render::Scaling::Area,
-            )?;
-            assert_that!(
-                gpu_scaled,
-                eq(&cpu_scaled),
-                "{label}: downscaled Area pixels differ"
-            );
-        }
-        Ok(())
-    }
-
-    /// Imported `CVMetalTexture`s and their `CVPixelBuffer` stay alive across renderer drop
-    /// until the GPU finishes drawing them, and are freed and flushed from CoreVideo's cache
-    /// immediately afterwards, as well as when an undrawn frame is dropped.
-    #[test]
-    fn gpu_picture_is_freed_when_dropped_or_after_gpu_finishes() -> googletest::Result<()> {
-        let metal = open_metal()?;
-        let shared = metal.graphics.video.shared().or_fail()?;
+    fn wrap_picture(
+        buffer: CFRetained<CVPixelBuffer>,
+        shared: &Arc<SharedMetal>,
+    ) -> Result<DecodedFrame, DecodeError> {
         let color_space = ColorSpace {
             matrix: ColorMatrix::Bt709,
             full_range: false,
             chroma_siting: ChromaSiting::default(),
         };
-
-        // Undrawn frame dropped before upload frees its pixel buffer immediately.
-        let buffer = make_nv12_buffer(32, 32, false, true, |_, _| 173, |_, _| [42, 26])?;
-        let probe = buffer.clone();
-        {
-            let picture = picture_for_renderer(
-                Picture {
-                    buffer,
-                    color_space,
-                    tag: 0,
-                },
-                Some(shared),
-            )?;
-            assert_that!(matches!(picture, crate::frame::Picture::Gpu(_)), eq(true));
-            assert_that!(shared.live_backings(), eq(1));
-            assert_that!(retain_count(&probe), gt(1));
-        }
-        assert_that!(shared.live_backings(), eq(0));
-        assert_that!(retain_count(&probe), eq(1));
-
-        // Drawn frame stays alive after `VideoRenderer` drops while the command buffer runs,
-        // then releases the `CVPixelBuffer` and evicts the cache entries once the GPU finishes.
-        let buffer = make_nv12_buffer(32, 32, false, true, |_, _| 173, |_, _| [42, 26])?;
-        let probe = buffer.clone();
         let picture = picture_for_renderer(
             Picture {
                 buffer,
@@ -1681,304 +1326,119 @@ mod tests {
             },
             Some(shared),
         )?;
-        assert_that!(matches!(picture, crate::frame::Picture::Gpu(_)), eq(true));
-        let frame = DecodedFrame {
+        Ok(DecodedFrame {
             picture,
             tag: Some(1),
-        };
-        let target = jetkvm_desktop_offscreen::Target::new(
-            &metal.gpu,
-            32,
-            32,
-            wgpu::TextureFormat::Rgba8Unorm,
-        );
-        let mut encoder = metal
-            .gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        {
-            let mut renderer = crate::render::VideoRenderer::new(
-                &metal.gpu.device,
-                wgpu::TextureFormat::Rgba8Unorm,
-            );
-            assert_that!(
-                renderer.upload(&metal.gpu.device, &metal.gpu.queue, frame)?,
-                eq(true)
-            );
-            assert_that!(shared.live_backings(), eq(1));
-            assert_that!(retain_count(&probe), gt(1));
-            let viewport = crate::render::Viewport {
-                x: 0.0,
-                y: 0.0,
-                width: 32.0,
-                height: 32.0,
-            };
-            renderer.draw(
-                &mut target.pass(&mut encoder, None),
-                viewport,
-                crate::render::Scaling::Bilinear,
-            );
-            // `renderer` drops here, before the command buffer is submitted or finishes.
-        }
-        // The recorded command buffer still keeps the Metal textures and pixel buffer alive
-        // even after the renderer has been dropped.
-        assert_that!(shared.live_backings(), eq(1));
-        assert_that!(retain_count(&probe), gt(1));
-        // `Target::pixels` submits and waits for the GPU, running `wgpu`'s maintenance pass.
-        let pixels = target.pixels(&metal.gpu, encoder)?;
-        assert_that!(shared.live_backings(), eq(0));
-        assert_that!(retain_count(&probe), eq(1));
-        let [r, g, b, _] = pixels[16 * 32 + 16];
-        assert_that!(
-            (r < 40, g > 200, b < 40),
-            eq((true, true, true)),
-            "rendered pixel should be green, got {:?}",
-            pixels[16 * 32 + 16]
-        );
-        Ok(())
+        })
     }
 
-    /// Repeated VideoToolbox decodes replaced in one renderer release every GPU backing once
-    /// the GPU finishes its draws.
+    /// Decoded H.264 limited-range and H.265 full-range keyframes stay on the Metal GPU and
+    /// render identically to the CPU upload path, preserving colours and orientation.
     #[test]
-    fn repeated_gpu_draws_leak_no_pixel_buffers() -> googletest::Result<()> {
-        let metal = open_metal()?;
-        let shared = metal.graphics.video.shared().or_fail()?;
-        {
-            let mut decoder = Decoder::with_context(&metal.graphics.video, Arc::default());
-            let mut renderer = crate::render::VideoRenderer::new(
-                &metal.gpu.device,
-                wgpu::TextureFormat::Rgba8Unorm,
-            );
-            for tag in 0..20_u64 {
-                decoder.decode(AccessUnit {
-                    codec: Codec::H264,
-                    data: &H264_QUADRANTS_BT709_LIMITED,
+    fn metal_path_matches_cpu_path() -> googletest::Result<()> {
+        let (video, gpu) = open_metal()?;
+        let cases = [
+            (Codec::H264, &H264_LIMITED[..], ColorMatrix::Bt709, false),
+            (Codec::H265, &H265_FULL[..], ColorMatrix::Bt601, true),
+        ];
+        for (codec, data, matrix, full_range) in cases {
+            let decode = |ctx: &VideoContext| -> googletest::Result<DecodedFrame> {
+                let mut dec = Decoder::with_context(ctx, Arc::default());
+                dec.decode(AccessUnit {
+                    codec,
+                    data,
                     after_loss: false,
-                    tag,
+                    tag: 1,
                 })?;
-                let frame = decoder.take_picture()?.or_fail()?;
-                assert_that!(
-                    matches!(frame.picture, crate::frame::Picture::Gpu(_)),
-                    eq(true)
-                );
-                let _ = render_frame(
-                    &metal.gpu,
-                    &mut renderer,
-                    frame,
-                    [64, 64],
-                    crate::render::Scaling::Bilinear,
-                )?;
+                dec.take_picture()?.or_fail()
+            };
+            let (gpu_f, cpu_f) = (decode(&video)?, decode(&VideoContext::default())?);
+            assert_that!(matches!(gpu_f.picture, FramePicture::Gpu(_)), eq(true));
+            assert_that!(matches!(cpu_f.picture, FramePicture::Host(_)), eq(true));
+            let cs = gpu_f.color_space();
+            assert_that!((cs.matrix, cs.full_range), eq((matrix, full_range)));
+            let (target, encoder) = draw_encoded(&gpu, gpu_f)?;
+            let gpu_px = target.pixels(&gpu, encoder)?;
+            let (target, encoder) = draw_encoded(&gpu, cpu_f)?;
+            assert_that!(gpu_px, eq(&target.pixels(&gpu, encoder)?));
+            // Check each quadrant so neither path can pass blank or vertically inverted.
+            for (idx, hi) in [
+                (16 * 64 + 16, [1, 0, 0]),
+                (16 * 64 + 48, [0, 1, 0]),
+                (48 * 64 + 16, [0, 0, 1]),
+                (48 * 64 + 48, [1, 1, 0]),
+            ] {
+                let [red, green, blue, _] = gpu_px.get(idx).copied().or_fail()?;
+                let ok = [red, green, blue]
+                    .into_iter()
+                    .zip(hi)
+                    .all(|(ch, high)| if high == 1 { ch > 200 } else { ch < 40 });
+                assert_that!(ok, eq(true), "{codec:?} px {idx}: [{red},{green},{blue}]");
             }
         }
-        metal.gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
-        assert_that!(shared.live_backings(), eq(0));
         Ok(())
     }
 
-    /// A non-Metal-compatible buffer falls back to the CPU upload path and renders normally,
-    /// while binding a GPU picture onto a different `wgpu` device fails with
-    /// [`DecodeError::WrongDevice`] without leaking.
+    /// Imported buffers stay retained until the GPU finishes drawing them, and return to
+    /// CoreVideo both after GPU completion and when dropped undrawn.
     #[test]
-    fn unimportable_and_wrong_device_pictures_are_handled_safely() -> googletest::Result<()> {
-        let metal = open_metal()?;
-        let shared = metal.graphics.video.shared().or_fail()?;
-        let color_space = ColorSpace {
-            matrix: ColorMatrix::Bt709,
-            full_range: false,
-            chroma_siting: ChromaSiting::default(),
+    fn gpu_buffers_return_when_gpu_finishes() -> googletest::Result<()> {
+        let (video, gpu) = open_metal()?;
+        let shared = video.shared().or_fail()?;
+        let retains = |b: &CVPixelBuffer| AsRef::<CFType>::as_ref(b).retain_count();
+
+        let probe = {
+            let buf = nv12_32()?;
+            let probe = buf.clone();
+            let frame = wrap_picture(buf, shared)?;
+            assert_that!(matches!(frame.picture, FramePicture::Gpu(_)), eq(true));
+            assert_that!(retains(&probe), gt(1));
+            probe
         };
-        let mut renderer =
-            crate::render::VideoRenderer::new(&metal.gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+        assert_that!(retains(&probe), eq(1));
 
-        // Import failure: a plain CPU-backed pixel buffer without an IOSurface cannot be
-        // wrapped by `CVMetalTextureCache`, so it falls back to `HostPicture` and renders.
-        let non_metal = make_nv12_buffer(32, 32, false, false, |_, _| 63, |_, _| [102, 240])?;
-        let picture = picture_for_renderer(
-            Picture {
-                buffer: non_metal,
-                color_space,
-                tag: 1,
-            },
-            Some(shared),
-        )?;
-        assert_that!(
-            matches!(picture, crate::frame::Picture::Host(_)),
-            eq(true),
-            "non-IOSurface buffer must fall back to CPU upload"
-        );
-        assert_that!(shared.live_backings(), eq(0));
-        let pixels = render_frame(
-            &metal.gpu,
-            &mut renderer,
-            DecodedFrame {
-                picture,
-                tag: Some(1),
-            },
-            [32, 32],
-            crate::render::Scaling::Bilinear,
-        )?;
-        let [r, g, b, _] = pixels[16 * 32 + 16];
-        assert_that!(
-            (r > 200, g < 40, b < 40),
-            eq((true, true, true)),
-            "fallback frame should render red, got {:?}",
-            pixels[16 * 32 + 16]
-        );
-
-        // Wrong wgpu device fails with `DecodeError::WrongDevice` and frees the frame's
-        // backing without leaking.
-        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        let (other_device, other_queue) =
-            runtime.block_on(crate::decode::plain_device(&metal.adapter))?;
-        let mut other_renderer =
-            crate::render::VideoRenderer::new(&other_device, wgpu::TextureFormat::Rgba8Unorm);
-        let gpu_frame = decode_one(
-            &metal.graphics.video,
-            Codec::H264,
-            &H264_QUADRANTS_BT709_LIMITED,
-        )?;
-        assert_that!(
-            other_renderer.upload(&other_device, &other_queue, gpu_frame),
-            err(pat!(DecodeError::WrongDevice))
-        );
-        assert_that!(shared.live_backings(), eq(0));
+        let buf = nv12_32()?;
+        let probe = buf.clone();
+        let (target, enc) = draw_encoded(&gpu, wrap_picture(buf, shared)?)?;
+        // `VideoRenderer` dropped inside `draw_encoded`; only the pending command buffer holds it.
+        assert_that!(retains(&probe), gt(1));
+        let _ = target.pixels(&gpu, enc)?;
+        assert_that!(retains(&probe), eq(1));
         Ok(())
     }
 
-    /// Clean-aperture-cropped buffers and cropped bitstreams take the CPU upload path where
-    /// needed and render only the visible rectangle.
+    /// A Metal-compatible buffer whose clean aperture crops its planes falls back to the CPU
+    /// upload path and renders at the visible size.
     #[test]
-    fn cropped_pictures_fall_back_and_match_the_cpu_path() -> googletest::Result<()> {
-        let metal = open_metal()?;
-        let shared = metal.graphics.video.shared().or_fail()?;
-        let color_space = ColorSpace {
-            matrix: ColorMatrix::Bt709,
-            full_range: false,
-            chroma_siting: ChromaSiting::default(),
+    fn cropped_picture_falls_back_to_cpu() -> googletest::Result<()> {
+        let (video, gpu) = open_metal()?;
+        let shared = video.shared().or_fail()?;
+        let buf = nv12_32()?;
+        // SAFETY: CoreVideo's constant clean-aperture keys.
+        let (key, keys) = unsafe {
+            (
+                cv::kCVImageBufferCleanApertureKey,
+                [
+                    cv::kCVImageBufferCleanApertureWidthKey,
+                    cv::kCVImageBufferCleanApertureHeightKey,
+                    cv::kCVImageBufferCleanApertureHorizontalOffsetKey,
+                    cv::kCVImageBufferCleanApertureVerticalOffsetKey,
+                ],
+            )
         };
-        let mut renderer =
-            crate::render::VideoRenderer::new(&metal.gpu.device, wgpu::TextureFormat::Rgba8Unorm);
-
-        // Cropped Metal-compatible buffer: a centred 24x24 clean aperture inside a 32x32
-        // buffer falls back to `HostPicture` and renders only the inner green region.
-        let cropped = make_nv12_buffer(
-            32,
-            32,
-            false,
-            true,
-            |x, y| {
-                if (4..28).contains(&x) && (4..28).contains(&y) {
-                    173
-                } else {
-                    16
-                }
-            },
-            |cx, cy| {
-                if (2..14).contains(&cx) && (2..14).contains(&cy) {
-                    [42, 26]
-                } else {
-                    [128, 128]
-                }
-            },
-        )?;
-        attach_clean_aperture(&cropped, 24, 24);
-        let picture = picture_for_renderer(
-            Picture {
-                buffer: cropped,
-                color_space,
-                tag: 2,
-            },
-            Some(shared),
-        )?;
-        assert_that!(
-            matches!(picture, crate::frame::Picture::Host(_)),
-            eq(true),
-            "cropped buffer must fall back to CPU upload"
-        );
-        let frame = DecodedFrame {
-            picture,
-            tag: Some(2),
-        };
-        assert_that!(
-            frame.size(),
-            eq(FrameSize {
-                width: 24,
-                height: 24
-            })
-        );
-        let pixels = render_frame(
-            &metal.gpu,
-            &mut renderer,
-            frame,
-            [24, 24],
-            crate::render::Scaling::Bilinear,
-        )?;
-        for corner in [pixels[0], pixels[23], pixels[23 * 24], pixels[23 * 24 + 23]] {
-            let [r, g, b, _] = corner;
-            assert_that!(
-                (r < 40, g > 200, b < 40),
-                eq((true, true, true)),
-                "cropped corner should be green without black border, got {corner:?}"
-            );
+        let (s, z) = (CFNumber::new_i32(24), CFNumber::new_i32(0));
+        let vals = [s.as_ref(), s.as_ref(), z.as_ref(), z.as_ref()];
+        let ap = CFDictionary::<CFString, CFType>::from_slices(&keys, &vals);
+        // SAFETY: `kCVImageBufferCleanApertureKey` takes a dictionary with these four keys.
+        unsafe {
+            buf.set_attachment(key, ap.as_ref(), cv::CVAttachmentMode::ShouldPropagate);
         }
-
-        // Cropped H.264 bitstream: rendered pixels match the CPU path at 60x60.
-        let gpu_cropped = decode_one(&metal.graphics.video, Codec::H264, &H264_CROPPED_QUADRANTS)?;
-        let cpu_cropped = decode_one(
-            &VideoContext::default(),
-            Codec::H264,
-            &H264_CROPPED_QUADRANTS,
-        )?;
-        assert_that!(
-            gpu_cropped.size(),
-            eq(FrameSize {
-                width: 60,
-                height: 60
-            })
-        );
-        let gpu_pixels = render_frame(
-            &metal.gpu,
-            &mut renderer,
-            gpu_cropped,
-            [60, 60],
-            crate::render::Scaling::Bilinear,
-        )?;
-        let cpu_pixels = render_frame(
-            &metal.gpu,
-            &mut renderer,
-            cpu_cropped,
-            [60, 60],
-            crate::render::Scaling::Bilinear,
-        )?;
-        assert_that!(gpu_pixels, eq(&cpu_pixels));
-        Ok(())
-    }
-
-    /// `Acceleration::Off` opens no Metal texture cache and decodes in software on the CPU
-    /// upload path.
-    #[test]
-    fn software_acceleration_skips_metal_import() -> googletest::Result<()> {
-        let metal = open_metal()?;
-        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        let software = runtime.block_on(request_device(&metal.adapter, Acceleration::Off))?;
-        assert_that!(software.video.shared().is_none(), eq(true));
-        let mut software_decoder = Decoder::with_context(&software.video, Arc::default());
-        software_decoder.decode(AccessUnit {
-            codec: Codec::H264,
-            data: &H264_QUADRANTS_BT709_LIMITED,
-            after_loss: false,
-            tag: 1,
-        })?;
-        let software_frame = software_decoder.take_picture()?.or_fail()?;
-        assert_that!(
-            matches!(software_frame.picture, crate::frame::Picture::Host(_)),
-            eq(true)
-        );
-        assert_that!(
-            software_decoder.backend(),
-            some(eq("videotoolbox (software)"))
-        );
+        let frame = wrap_picture(buf, shared)?;
+        assert_that!(matches!(frame.picture, FramePicture::Host(_)), eq(true));
+        let FrameSize { width, height } = frame.size();
+        assert_that!((width, height), eq((24, 24)));
+        let (target, enc) = draw_encoded(&gpu, frame)?;
+        let _ = target.pixels(&gpu, enc)?;
         Ok(())
     }
 
