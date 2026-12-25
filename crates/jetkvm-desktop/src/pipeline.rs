@@ -14,10 +14,9 @@ use jetkvm_desktop_client::session::{
 };
 use jetkvm_desktop_video::{AccessUnit, Codec, DecodedFrame, Decoder, FrameSize, VideoContext};
 use parking_lot::{Condvar, Mutex};
-use winit::event_loop::EventLoopProxy;
 
-use crate::UserEvent;
 use crate::reach::Reach;
+use crate::{UserEvent, Window};
 
 /// Encoded frames the decoder may fall behind by before the session drops frames.
 ///
@@ -382,16 +381,13 @@ impl<T> NextAttempt<T> {
 }
 
 impl DecoderWorker {
-    /// Starts the thread, which decodes for `video_context` and wakes `proxy` for each
+    /// Starts the thread, which decodes for `video_context` and wakes `window` for each
     /// picture.
     ///
     /// # Errors
     ///
     /// Returns the error of starting the thread.
-    pub fn spawn(
-        video_context: VideoContext,
-        proxy: EventLoopProxy<UserEvent>,
-    ) -> std::io::Result<Self> {
+    pub fn spawn(video_context: VideoContext, window: Window) -> std::io::Result<Self> {
         let next: Arc<NextAttempt<DecoderAttempt>> = Arc::default();
         std::thread::Builder::new().name("decoder".into()).spawn({
             let next = Arc::clone(&next);
@@ -404,7 +400,7 @@ impl DecoderWorker {
                     }
                     // A panic costs its attempt, not the thread, as a thread of its own did.
                     let decoded = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                        decode(attempt, &video_context, &proxy)
+                        decode(attempt, &video_context, &window)
                     }));
                     let window_open = decoded.unwrap_or_else(|_| {
                         tracing::error!("the decoder panicked");
@@ -461,11 +457,7 @@ impl Drop for DecoderWorker {
 /// When the decoder starts waiting for a picture it can start at, it asks the session for a
 /// keyframe, and again each [`KEYFRAME_RETRY`] it goes on waiting, also while no frame
 /// arrives.
-fn decode(
-    attempt: DecoderAttempt,
-    video_context: &VideoContext,
-    proxy: &EventLoopProxy<UserEvent>,
-) -> bool {
+fn decode(attempt: DecoderAttempt, video_context: &VideoContext, window: &Window) -> bool {
     let DecoderAttempt {
         video,
         session,
@@ -554,7 +546,7 @@ fn decode(
             settle(&mut pass, None, &output);
             return true;
         }
-        if !pass.is_empty() && !hand_out(&mut decoder, &mut pass, &output, proxy) {
+        if !pass.is_empty() && !hand_out(&mut decoder, &mut pass, &output, window) {
             return false;
         }
         // Decoding, and handing the picture out, may leave the decoder waiting for a
@@ -614,7 +606,7 @@ fn hand_out(
     decoder: &mut Decoder,
     pass: &mut Vec<(u64, Unit)>,
     output: &DecoderOutput,
-    proxy: &EventLoopProxy<UserEvent>,
+    window: &Window,
 ) -> bool {
     match decoder.take_picture() {
         Ok(Some(frame)) => {
@@ -644,7 +636,7 @@ fn hand_out(
             {
                 unit.log(Fate::Replaced { handed_out });
             }
-            if needs_wakeup && proxy.send_event(UserEvent::FrameReady).is_err() {
+            if needs_wakeup && window.send_event(UserEvent::FrameReady).is_err() {
                 return false;
             }
         }

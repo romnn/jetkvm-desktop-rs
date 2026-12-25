@@ -158,6 +158,24 @@ list cannot allow, and connecting fails with "No route to host"; run the client 
 - **Another browser or client** that connects to the device takes over, and the picture stops.
   The viewer's <kbd>Reconnect</kbd> button takes the device back.
 
+### Direct connection
+
+The target can send its screen straight to this computer, without the JetKVM in between, which is
+faster.
+It needs [this fork of OS Services](https://github.com/romnn/os-services) on the target, started with
+`--serve` on its [Tailscale](https://tailscale.com/) address, and that address here:
+
+```bash
+jetkvm-desktop 192.168.1.50 --direct office.example.ts.net:8080
+```
+
+- **The JetKVM stands in** whenever the direct connection fails or the target's desktop does not run,
+  as in the BIOS, and gives way once the direct connection is back.
+- **Power control and sound** come from the JetKVM meanwhile.
+- **Settings → Preferred** switches to the JetKVM by hand, until you change it back.
+  The two lines below it say how each connection is doing.
+- **A target without a JetKVM** needs only its own address: `jetkvm-desktop office.example.ts.net:8080`.
+
 ## Settings file
 
 Settings you want to keep go into `~/.config/jetkvm-desktop/config.toml`, or
@@ -172,6 +190,7 @@ always-on-top = true
 # For one, which `jetkvm-desktop office` starts
 [connections.office]
 address = "192.168.1.50"
+direct = "office.example.ts.net:8080"  # optional, for a direct connection
 scaling = "bilinear"
 ```
 

@@ -84,6 +84,9 @@ pub struct VideoState {
     pub guest_terminal: bool,
     /// What the target accepts as files, while OS Services offers it.
     pub guest_file: Option<GuestFile>,
+    /// Which input OS Services takes from a viewer connected straight to it; `None` from a
+    /// JetKVM, which always takes all.
+    pub guest_input: Option<GuestInput>,
 }
 
 /// The state of OS Services on the target.
@@ -126,6 +129,16 @@ pub struct GuestClipboard {
 pub struct GuestFile {
     /// Whether files can be dropped onto the target.
     pub receive: bool,
+}
+
+/// Which input OS Services takes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct GuestInput {
+    /// Whether it types what the viewer does.
+    pub keyboard: bool,
+    /// Whether it moves the pointer.
+    pub mouse: bool,
 }
 
 impl VideoState {

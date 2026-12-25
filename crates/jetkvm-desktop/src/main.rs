@@ -18,6 +18,7 @@ mod prompts;
 mod reach;
 mod side;
 mod tv;
+mod ways;
 
 use std::path::PathBuf;
 use std::process::{ExitCode, Termination as _};
@@ -29,10 +30,11 @@ use clap::Parser as _;
 use color_eyre::eyre;
 use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::session::{Cipher, Session, SessionEvent};
+use jetkvm_desktop_client::state::DeviceState;
 use jetkvm_desktop_client::system_state::{Broker, Feed, Login};
 use jetkvm_desktop_video::{Acceleration, Scaling};
 use tokio::sync::{mpsc, watch};
-use winit::event_loop::{DeviceEvents, EventLoop};
+use winit::event_loop::{DeviceEvents, EventLoop, EventLoopProxy};
 
 use crate::app::App;
 use crate::audio::{AudioControl, AudioStatus};
@@ -42,6 +44,7 @@ use crate::guest::TransferUpdate;
 use crate::machine::MenuPick;
 use crate::machine::command::MachineOptions;
 use crate::pipeline::DecoderOutput;
+use crate::ways::Way;
 
 /// How long quitting waits for work that has not ended.
 const QUIT_PATIENCE: Duration = Duration::from_millis(200);
@@ -60,6 +63,11 @@ struct Options {
     /// `192.168.1.50`, `jetkvm.local:8080` or the URL of its web page, `http://jetkvm.local/`.
     #[arg(env = "JETKVM_ADDRESS")]
     address: Option<String>,
+    /// The address of OS Services on the computer behind the JetKVM, such as
+    /// `office.example.ts.net:8080`, for a direct connection that the JetKVM stands in for
+    /// whenever it fails.
+    #[arg(long, value_name = "ADDRESS", requires = "address")]
+    direct: Option<DeviceAddress>,
     /// Shows a heads-up display of the stream's frame rates, latency and network
     /// statistics in a corner of the video, and of the device's temperature, load and
     /// memory when it publishes them over MQTT.
@@ -96,38 +104,84 @@ enum Command {
     Machine(MachineOptions),
 }
 
+/// Hands what other threads tell the window to it.
+#[derive(Clone)]
+pub struct Window(Arc<dyn Fn(UserEvent) -> Result<(), WindowGone> + Send + Sync>);
+
+/// The window went away.
+#[derive(Debug)]
+pub struct WindowGone;
+
+impl Window {
+    /// Hands every event to `send`.
+    pub fn new(send: impl Fn(UserEvent) -> Result<(), WindowGone> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(send))
+    }
+
+    /// Hands `event` to the window.
+    ///
+    /// # Errors
+    ///
+    /// Fails once the window is gone.
+    pub fn send_event(&self, event: UserEvent) -> Result<(), WindowGone> {
+        let Self(send) = self;
+        send(event)
+    }
+}
+
+impl From<EventLoopProxy<UserEvent>> for Window {
+    fn from(proxy: EventLoopProxy<UserEvent>) -> Self {
+        Self::new(move |event| proxy.send_event(event).map_err(|_| WindowGone))
+    }
+}
+
+/// The JetKVM behind a session, which stays the same whichever way is in use.
+#[derive(Debug)]
+pub struct Hardware {
+    /// Its session, which powers the target.
+    pub session: Session,
+    /// What it offers to power the target with.
+    pub power: jetkvm_desktop_client::power::Power,
+    /// What its session reports, of which the power extension's readings count.
+    pub state: watch::Receiver<DeviceState>,
+    /// Its own temperature, load and memory.
+    pub device: watch::Receiver<Feed>,
+}
+
 /// What other threads tell the window.
 #[derive(Debug)]
 pub enum UserEvent {
     /// A decoded frame is waiting in the current session's slot.
     FrameReady,
-    /// A new session is connected.
+    /// This way is in use from now on, with this session.
     Session {
+        /// The way.
+        way: Way,
         /// Input goes to it from now on.
         session: Session,
+        /// Whether it takes input already.
+        input_ready: bool,
         /// What its decoder hands over.
         output: Arc<DecoderOutput>,
-        /// The device's own state.
-        device: watch::Receiver<Feed>,
-        /// Its audio player, unless audio is off.
-        audio: Option<AudioControl>,
     },
-    /// The current session's audio changed.
+    /// The player of the target's audio, or that there is none any more.
+    Sound(Option<AudioControl>),
+    /// The audio changed.
     Audio(AudioStatus),
     /// The current session has new statistics, which it holds.
     Statistics,
-    /// The current session went a step further.
-    SessionEvent(SessionEvent),
-    /// The current session's device reported something new, which the session holds; clearing
-    /// the flag before reading it asks for the next wake-up.
+    /// The session of this way went a step further, while the way is in use.
+    SessionEvent(Way, SessionEvent),
+    /// A device reported something new, which its session holds; clearing the flag before reading
+    /// it asks for the next wake-up.
     DeviceState(Arc<AtomicBool>),
-    /// The connection's state changed.
-    Status(Status),
+    /// The state of this way's connection changed, whether or not it is in use.
+    Status(Way, Status),
     /// A file drop progressed or ended.
     Transfer(TransferUpdate),
-    /// What the current session's device offers to power the target with.
-    Power(jetkvm_desktop_client::power::Power),
-    /// What the current session's power extension reported as the session connected.
+    /// The JetKVM is connected and said how it powers the target, or its session ended.
+    Hardware(Option<Hardware>),
+    /// What its power extension reported as its session connected.
     PowerReading(jetkvm_desktop_client::power::Reading),
     /// The user pressed Caps Lock, whose release goes unreported.
     CapsLock,
@@ -164,6 +218,7 @@ fn main() -> eyre::Result<()> {
         command,
         config,
         address,
+        direct,
         hud,
         mqtt_broker,
         software_decoding,
@@ -183,6 +238,7 @@ fn main() -> eyre::Result<()> {
         (None, Some(address)) => {
             let Target {
                 address,
+                direct: known,
                 settings,
                 place,
             } = config.find(&address)?;
@@ -206,6 +262,7 @@ fn main() -> eyre::Result<()> {
             } = chosen.or(settings);
             show(
                 address,
+                direct.or(known),
                 Preferences {
                     hud,
                     state_source: state_source(mqtt_broker, login_allowed)?,
@@ -331,6 +388,7 @@ pub struct Preferences {
 /// closed, and saves the settings the user changes in `place`.
 fn show(
     address: DeviceAddress,
+    direct: Option<DeviceAddress>,
     preferences: Preferences,
     place: Place,
     runtime: &tokio::runtime::Runtime,
@@ -348,13 +406,14 @@ fn show(
         runtime.handle().clone(),
         event_loop.create_proxy(),
         address,
+        direct,
         preferences,
         changes,
     );
     event_loop.run_app(&mut app)?;
     // Closing releases every key and button the target holds, which stopping the runtime
     // first would cut short.
-    if let Some(session) = app.take_session() {
+    for session in app.take_sessions() {
         session.close();
         runtime.block_on(session.closed());
     }

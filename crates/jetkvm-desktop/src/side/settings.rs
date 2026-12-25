@@ -11,6 +11,7 @@ use super::view::{INSET, TEXT, floating, write, write_short};
 use crate::audio::AudioStatus;
 use crate::guest::{LOW_VIDEO_RATE, Services, video_rate_name};
 use crate::tv;
+use crate::ways::Preference;
 
 const ROW_HEIGHT: f32 = 38.0;
 const PADDING: f32 = 12.0;
@@ -128,12 +129,44 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
         };
         group(ui, "Window", vec![row], palette, actions);
     }
-    let row = Row {
+    connection(ui, snapshot, palette, actions);
+    ui.add_space(INSET);
+}
+
+/// Shows the address, and where there are two ways to the target, which one the user wants and
+/// how both are doing.
+fn connection(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut Vec<Action>) {
+    let mut rows = Vec::new();
+    let mut problems = Vec::new();
+    if let Some(ways) = &snapshot.ways {
+        let choice = |name: &str, preference| Choice {
+            name: name.into(),
+            current: ways.preference == preference,
+            action: Action::Prefer(preference),
+        };
+        rows.push(Row {
+            name: "Preferred",
+            value: Value::Choice(vec![
+                choice("Direct", Preference::Automatic),
+                choice("JetKVM", Preference::JetKvm),
+            ]),
+        });
+        for (name, way) in [("Direct", &ways.direct), ("JetKVM", &ways.jetkvm)] {
+            rows.push(Row {
+                name,
+                value: Value::Text(way.name),
+            });
+            problems.extend(way.problem.as_ref().map(|problem| (name, problem)));
+        }
+    }
+    rows.push(Row {
         name: "Address",
         value: Value::Text(&snapshot.address),
-    };
-    group(ui, "Connection", vec![row], palette, actions);
-    ui.add_space(INSET);
+    });
+    group(ui, "Connection", rows, palette, actions);
+    for (name, problem) in problems {
+        note(ui, &format!("{name}: {problem}"), palette);
+    }
 }
 
 /// Shows the switch for streaming to TVs, the TVs there are, and what one needs from the user.

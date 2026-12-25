@@ -31,7 +31,7 @@ use winit::window::{Window, WindowId};
 
 use crate::audio::{AudioControl, AudioStatus, Control};
 use crate::config::Settings;
-use crate::connection::{Answer, Status};
+use crate::connection::{self, Answer, Status};
 use crate::guest::{self, ClipboardSync, Services, Transfer};
 use crate::hud::Hud;
 use crate::input::ScrollAccumulator;
@@ -41,10 +41,11 @@ use crate::measure::{Counts, Latency, Meter, Shown, Timing, milliseconds};
 use crate::pipeline::{DecoderOutput, Fate, PictureReport, ReadyFrame};
 use crate::reach::Drag;
 use crate::side::history::{History, Values};
-use crate::side::snapshot::{Action, Snapshot, Stream, device_problem};
+use crate::side::snapshot::{Action, Snapshot, Stream, WayState, Ways, device_problem};
 use crate::side::{Graphics, Next, Side, SideWindow};
 use crate::tv::Tv;
-use crate::{Playback, Preferences, UserEvent, prompts};
+use crate::ways::{ByWay, Preference, Way};
+use crate::{Hardware, Playback, Preferences, UserEvent, prompts};
 
 /// How long a redraw that has to wait for the GPU lets pass before it looks again.
 const GPU_POLL_INTERVAL: Duration = Duration::from_millis(1);
@@ -61,13 +62,24 @@ const QUIT_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct App {
     runtime: tokio::runtime::Handle,
     proxy: EventLoopProxy<UserEvent>,
+    /// The address of the JetKVM, or of OS Services on a target without one.
     address: DeviceAddress,
-    /// What the current session's decoder hands over.
-    output: Arc<DecoderOutput>,
-    view: Option<View>,
+    /// The address of OS Services on a target that has a JetKVM too.
+    direct: Option<DeviceAddress>,
+    /// Which of the two the user wants.
+    preference: watch::Sender<Preference>,
+    /// How the connection on each way is doing.
+    statuses: ByWay<Status>,
+    /// The way in use, or the JetKVM's while none is.
+    way: Way,
+    /// The session of the way in use.
     session: Option<Session>,
     input_ready: bool,
-    status: Status,
+    /// What the current session's decoder hands over.
+    output: Arc<DecoderOutput>,
+    /// The JetKVM, while it is connected and says how it powers the target.
+    hardware: Option<Hardware>,
+    view: Option<View>,
     /// What the password prompt holds until the user submits it.
     password: String,
     /// What the current session's device reports, until its session ends.
@@ -81,8 +93,6 @@ pub struct App {
     stats: Stats,
     /// The picture the renderer installed last in the current session.
     picture: Option<PictureReport>,
-    /// What the current session's device reports of itself.
-    device: Option<watch::Receiver<Feed>>,
     meter: Meter,
     /// The latency measured last, which stands while a still picture brings no new frame.
     latency: Option<Latency>,
@@ -110,7 +120,7 @@ pub struct App {
     occluded: bool,
     /// The HUD, with `--hud`.
     hud: Option<Hud>,
-    /// The broker the connection follows the device's state on, until the viewer opens and
+    /// The broker the connection follows the JetKVM's state on, until the viewer opens and
     /// hands it over.
     broker: Option<Broker>,
     /// How media plays; whether video may be decoded in hardware decides the graphics
@@ -122,9 +132,9 @@ pub struct App {
     scaling: Scaling,
     /// The SRTP cipher every session asks the device for first.
     cipher: Cipher,
-    /// The current session's audio player, unless audio is off.
+    /// The player of the target's audio, while there is one.
     audio: Option<AudioControl>,
-    /// What the current session's audio player last reported.
+    /// What that player last reported.
     audio_status: Option<AudioStatus>,
 }
 
@@ -208,6 +218,7 @@ impl App {
         runtime: tokio::runtime::Handle,
         proxy: EventLoopProxy<UserEvent>,
         address: DeviceAddress,
+        direct: Option<DeviceAddress>,
         preferences: Preferences,
         changes: mpsc::UnboundedSender<Settings>,
     ) -> Self {
@@ -234,11 +245,18 @@ impl App {
             runtime,
             proxy,
             address,
-            output: Arc::default(),
-            view: None,
+            direct,
+            preference: watch::Sender::default(),
+            statuses: ByWay {
+                direct: Status::Connecting,
+                jetkvm: Status::Connecting,
+            },
+            way: Way::JetKvm,
             session: None,
             input_ready: false,
-            status: Status::Connecting,
+            output: Arc::default(),
+            hardware: None,
+            view: None,
             password: String::new(),
             device_state: None,
             statistics: None,
@@ -246,7 +264,6 @@ impl App {
             video_rate: None,
             stats: Stats::default(),
             picture: None,
-            device: None,
             meter: Meter::default(),
             latency: None,
             history: History::default(),
@@ -272,9 +289,11 @@ impl App {
         }
     }
 
-    /// Forgets what belonged to the session that ended, so nothing of it shows with the
-    /// next.
+    /// Forgets the session of the way in use and what belonged to it, so nothing of it shows with
+    /// the next.
     fn forget_session(&mut self) {
+        self.session = None;
+        self.way = Way::JetKvm;
         self.input_ready = false;
         self.pointer.buttons = MouseButtons::default();
         self.pointer.drag = Drag::default();
@@ -285,13 +304,12 @@ impl App {
         self.video_rate = None;
         self.stats = Stats::default();
         self.picture = None;
-        self.device = None;
         self.meter = Meter::default();
         self.latency = None;
         // The graphs break here instead of joining this session to the next.
         self.history.push(Instant::now(), Values::default());
-        self.audio = None;
-        self.audio_status = None;
+        // The clipboard goes with its session, even where another one follows at once.
+        self.share_clipboard();
         // The ended session's decoder and pictures are its connection's to retire; the window
         // draws from them no more.
         self.output = Arc::default();
@@ -313,27 +331,28 @@ impl App {
         }
     }
 
-    /// Takes what the current session's device reported since the window last did, and returns
-    /// whether there was anything.
+    /// Takes what the devices reported since the window last did, and returns whether there was
+    /// anything: the picture and the rest from the way in use, the power from the JetKVM.
     fn take_device_state(&mut self) -> bool {
-        let Some(states) = self
-            .device_state
-            .as_mut()
-            .filter(|states| states.has_changed().unwrap_or(false))
-        else {
-            return false;
+        let newest = |states: &mut watch::Receiver<DeviceState>| {
+            let changed = states.has_changed().unwrap_or(false);
+            changed.then(|| states.borrow_and_update().clone())
         };
-        let DeviceState {
-            video,
-            power,
-            video_rate,
-        } = states.borrow_and_update().clone();
-        self.video_state = video;
-        self.video_rate = video_rate;
-        if let Some(reading) = power {
+        let shown = self.device_state.as_mut().and_then(newest);
+        let powering = self.hardware.as_mut();
+        let powering = powering.and_then(|hardware| newest(&mut hardware.state));
+        let any = shown.is_some() || powering.is_some();
+        if let Some(DeviceState {
+            video, video_rate, ..
+        }) = shown
+        {
+            self.video_state = video;
+            self.video_rate = video_rate;
+        }
+        if let Some(reading) = powering.and_then(|state| state.power) {
             self.machine.set_reading(reading);
         }
-        true
+        any
     }
 
     /// Measures the session as of its new `statistics`, for the HUD and the side window.
@@ -347,7 +366,8 @@ impl App {
                 decoded: self.output.decoded.load(Ordering::Relaxed),
             },
         );
-        let feed = self.device.as_ref().map(|device| device.borrow().clone());
+        let hardware = self.hardware.as_ref();
+        let feed = hardware.map(|hardware| hardware.device.borrow().clone());
         if let Some(hud) = &mut self.hud {
             hud.sample(
                 &measurement,
@@ -395,7 +415,27 @@ impl App {
 
     /// Returns what the viewer shows, or why it shows nothing.
     fn stream(&self) -> Stream {
-        Stream::of(&self.status, &self.video_state, self.picture.as_ref())
+        Stream::of(
+            self.way,
+            self.statuses.of(self.way),
+            &self.video_state,
+            self.picture.as_ref(),
+        )
+    }
+
+    /// Returns how the two ways to the target are doing, where there are two.
+    fn ways(&self) -> Option<Ways> {
+        self.direct.as_ref()?;
+        let preference = *self.preference.borrow();
+        let state = |way| {
+            let in_use = self.session.is_some() && self.way == way;
+            WayState::of(way, self.statuses.of(way), in_use, preference)
+        };
+        Some(Ways {
+            preference,
+            direct: state(Way::Direct),
+            jetkvm: state(Way::JetKvm),
+        })
     }
 
     /// Returns everything the side window shows, as of now.
@@ -413,10 +453,11 @@ impl App {
             scaling: self.scaling,
             decoder: self.picture.as_ref().and_then(|picture| picture.backend),
             address: self.address.to_string(),
+            ways: self.ways(),
             device_problem: self
-                .device
+                .hardware
                 .as_ref()
-                .and_then(|device| device_problem(&device.borrow())),
+                .and_then(|hardware| device_problem(&hardware.device.borrow())),
             on_top: self
                 .view
                 .as_ref()
@@ -536,9 +577,11 @@ impl App {
         self.show_side(event_loop, true);
     }
 
-    /// Takes the session to close it as the app exits.
-    pub fn take_session(&mut self) -> Option<Session> {
-        self.session.take()
+    /// Takes the sessions to close them as the app exits.
+    pub fn take_sessions(&mut self) -> impl Iterator<Item = Session> + use<> {
+        let hardware = self.hardware.take();
+        let hardware = hardware.map(|hardware| hardware.session);
+        self.session.take().into_iter().chain(hardware)
     }
 
     fn send(&self, message: ClientMessage) {
@@ -806,12 +849,12 @@ impl App {
     fn act(&mut self, event_loop: &ActiveEventLoop, choice: Choice) {
         match choice {
             Choice::Reconnect => {
-                if let Status::Stopped { reconnect, .. } = &mut self.status {
+                if let Status::Stopped { reconnect, .. } = self.statuses.of_mut(self.way) {
                     answer(reconnect, ());
                 }
             }
             Choice::LogIn(entered) => {
-                if let Status::PasswordRequired { password, .. } = &mut self.status {
+                if let Status::PasswordRequired { password, .. } = self.statuses.of_mut(self.way) {
                     answer(password, entered);
                 }
             }
@@ -825,6 +868,18 @@ impl App {
     fn save(&self, change: Settings) {
         if self.changes.send(change).is_err() {
             tracing::warn!("the settings are no longer saved");
+        }
+    }
+
+    /// Uses the way the user prefers, and tries it at once if it had given up.
+    fn prefer(&mut self, preference: Preference) {
+        self.preference.send_replace(preference);
+        let way = match preference {
+            Preference::Automatic => Way::Direct,
+            Preference::JetKvm => Way::JetKvm,
+        };
+        if let Status::Stopped { reconnect, .. } = self.statuses.of_mut(way) {
+            answer(reconnect, ());
         }
     }
 
@@ -874,10 +929,11 @@ impl App {
             Action::PlayOnTv(tv) => self.tv.play(tv),
             Action::StopTv => self.tv.stop(),
             Action::ForgetTvs => self.tv.forget_tvs(),
+            Action::Prefer(preference) => self.prefer(preference),
             Action::Ask(offer) => self.ask(event_loop, offer),
             Action::Answer { question, send } => {
                 if let Some(offer) = self.machine.answer(question, send)
-                    && let Some(session) = &self.session
+                    && let Some(Hardware { session, .. }) = &self.hardware
                 {
                     self.machine
                         .send(offer, session, &self.runtime, &self.proxy);
@@ -890,7 +946,7 @@ impl App {
     /// `viewport`; returns what the user chose there.
     fn panels(&mut self, context: &egui::Context, viewport: Option<Viewport>) -> Option<Choice> {
         let mut choice = None;
-        if let Status::PasswordRequired { reason, password } = &self.status {
+        if let Status::PasswordRequired { reason, password } = self.statuses.of(self.way) {
             if let Some(entered) = prompts::password(
                 context,
                 reason.as_deref(),
@@ -932,7 +988,7 @@ impl App {
     /// What may bring the picture back: a reconnect after another client took over, or the
     /// power button of a target that sends no signal.
     fn remedy(&self) -> Option<Choice> {
-        match &self.status {
+        match self.statuses.of(self.way) {
             Status::Stopped {
                 reconnect: Some(_), ..
             } => Some(Choice::Reconnect),
@@ -1348,15 +1404,18 @@ impl ApplicationHandler<UserEvent> for App {
                 let Some(broker) = self.broker.take() else {
                     return;
                 };
-                self.runtime.spawn(crate::connection::run(
-                    self.address.clone(),
-                    self.cipher,
-                    video_context,
-                    self.proxy.clone(),
+                let options = connection::Options {
+                    address: self.address.clone(),
+                    direct: self.direct.clone(),
+                    preference: self.preference.subscribe(),
+                    cipher: self.cipher,
                     broker,
-                    self.playback.audio,
-                    self.tv.link(),
-                ));
+                    audio: self.playback.audio,
+                    tv: self.tv.link(),
+                };
+                let window = self.proxy.clone().into();
+                self.runtime
+                    .spawn(connection::run(options, video_context, window));
                 if self.side_at_start {
                     self.show_side(event_loop, false);
                 }
@@ -1382,31 +1441,26 @@ impl ApplicationHandler<UserEvent> for App {
             // Only the HUD and the side window show it, neither of which redraws the viewer.
             UserEvent::Statistics => return self.take_statistics(),
             UserEvent::Session {
+                way,
                 session,
+                input_ready,
                 output,
-                device,
-                audio,
             } => {
                 self.forget_session();
+                self.way = way;
                 self.device_state = Some(session.device_state());
                 self.statistics = Some(session.statistics());
                 self.session = Some(session);
+                self.input_ready = input_ready;
                 // A wake-up still queued from the last session stands in for this one's first.
                 self.take_device_state();
                 self.output = output;
-                self.device = Some(device);
-                self.audio = audio;
-                if let Some(audio) = &self.audio {
-                    audio.send(Control::SetMuted(self.muted));
-                }
             }
-            UserEvent::SessionEvent(event) => match event {
+            // The other way took over before this one's session ended.
+            UserEvent::SessionEvent(way, _) if way != self.way => return,
+            UserEvent::SessionEvent(_, event) => match event {
                 SessionEvent::InputReady => self.input_ready = true,
-                SessionEvent::Closed(_) => {
-                    self.machine.session_ended();
-                    self.session = None;
-                    self.forget_session();
-                }
+                SessionEvent::Closed(_) => self.forget_session(),
                 // The connection's status, which came first, shows it.
                 SessionEvent::Connected => return,
             },
@@ -1418,9 +1472,15 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
             }
-            UserEvent::Status(status) => self.status = status,
-            // Only the current session's player is running: the connection joins each before
-            // the next attempt starts.
+            UserEvent::Status(way, status) => *self.statuses.of_mut(way) = status,
+            UserEvent::Sound(audio) => {
+                self.audio = audio;
+                self.audio_status = None;
+                if let Some(audio) = &self.audio {
+                    audio.send(Control::SetMuted(self.muted));
+                }
+            }
+            // Only one player is running: the connection joins each before the next one starts.
             UserEvent::Audio(status) => {
                 if self.audio.is_some() {
                     self.audio_status = Some(status);
@@ -1435,7 +1495,14 @@ impl ApplicationHandler<UserEvent> for App {
                     transfer.apply(update);
                 }
             }
-            UserEvent::Power(power) => self.machine.set_power(&power),
+            UserEvent::Hardware(hardware) => {
+                match &hardware {
+                    Some(hardware) => self.machine.set_power(&hardware.power),
+                    None => self.machine.session_ended(),
+                }
+                self.hardware = hardware;
+                self.take_device_state();
+            }
             UserEvent::PowerReading(reading) => self.machine.set_first_reading(reading),
             UserEvent::CapsLock => return self.on_caps_lock(),
             UserEvent::Menu(pick) => match self.machine.picked(pick) {

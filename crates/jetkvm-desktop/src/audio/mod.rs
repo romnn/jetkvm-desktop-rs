@@ -37,9 +37,8 @@ use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::time::Duration;
 
 use jetkvm_desktop_client::audio::{AudioCodec, EncodedAudio, UsbIdentity};
-use winit::event_loop::EventLoopProxy;
 
-use crate::UserEvent;
+use crate::Window;
 
 /// How many encoded packets wait for the player at most, 80 ms of audio.
 const PACKET_QUEUE: usize = 4;
@@ -152,9 +151,9 @@ pub struct Player {
 
 impl Queues {
     /// Starts the player on a thread of its own, which plays until the session drops its
-    /// packet sender, and reports to the window through `proxy`; returns `None` when the
+    /// packet sender, and reports to the `window`; returns `None` when the
     /// thread cannot start, which leaves the audio silent.
-    pub fn spawn(self, proxy: EventLoopProxy<UserEvent>) -> Option<Player> {
+    pub fn spawn(self, window: Window) -> Option<Player> {
         let Self {
             control,
             packets,
@@ -166,7 +165,7 @@ impl Queues {
             .name("audio".into())
             .spawn(move || {
                 let _entered = runtime.enter();
-                player::run(&packets, &controls, proxy);
+                player::run(&packets, &controls, window);
             })
             .inspect_err(|err| tracing::error!(%err, "failed to start the audio thread"))
             .ok()?;

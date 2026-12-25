@@ -12,13 +12,14 @@ use jetkvm_desktop_offscreen::{Gpu, Target};
 use jetkvm_desktop_video::Scaling;
 
 use super::history::{History, Values};
-use super::snapshot::{Absence, Picture, Snapshot, Stream};
+use super::snapshot::{Absence, Picture, Snapshot, Stream, WayState, Ways};
 use super::theme;
 use super::view::View;
 use crate::audio::{AudioStatus, Output};
 use crate::guest::Services;
 use crate::machine::{Controls, Question, QuestionId};
 use crate::tv;
+use crate::ways::Preference;
 
 const SIZE: egui::Vec2 = vec2(312.0, 790.0);
 const SCALE: f32 = 2.0;
@@ -128,6 +129,7 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         scaling: Scaling::Bilinear,
         decoder: Some("vulkan"),
         address: "192.168.1.50".into(),
+        ways: None,
         device_problem: None,
         on_top: Some(false),
         tv_on: true,
@@ -270,6 +272,20 @@ fn draw_the_side_window() -> eyre::Result<()> {
         });
     });
     fails.tvs_unforgotten = Some("another window of this app has the TVs".into());
+    let mut both = normal.clone();
+    both.tv = tv::State::Off;
+    both.tv_on = false;
+    both.ways = Some(Ways {
+        preference: Preference::Automatic,
+        direct: WayState {
+            name: "Reconnecting",
+            problem: Some("Connection refused.".into()),
+        },
+        jetkvm: WayState {
+            name: "In use",
+            problem: None,
+        },
+    });
     for (theme, name) in [(egui::Theme::Light, "light"), (egui::Theme::Dark, "dark")] {
         let write = |what: &str, clicks: &[Pos2], snapshot: &Snapshot| {
             let file = directory.join(format!("{name}-{what}.ppm"));
@@ -282,6 +298,7 @@ fn draw_the_side_window() -> eyre::Result<()> {
         write("disconnected", &[], &snapshot(State::Disconnected, start))?;
         write("power", &[power], &normal)?;
         write("settings", &[settings], &normal)?;
+        write("settings-ways", &[settings], &both)?;
         write("settings-playing", &[settings], &plays)?;
         write("settings-failed", &[settings], &fails)?;
         write("confirmation", &[], &asking)?;
