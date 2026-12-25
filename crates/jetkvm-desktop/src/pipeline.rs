@@ -16,7 +16,7 @@ use jetkvm_desktop_video::{AccessUnit, Codec, DecodedFrame, Decoder, FrameSize, 
 use parking_lot::{Condvar, Mutex};
 
 use crate::reach::Reach;
-use crate::{UserEvent, Window};
+use crate::{UserEvent, WindowProxy};
 
 /// Encoded frames the decoder may fall behind by before the session drops frames.
 ///
@@ -315,8 +315,8 @@ pub struct DecoderAttempt {
     pub session: Session,
     /// Where the attempt's pictures go.
     pub output: Arc<DecoderOutput>,
-    /// When the session connected, which the device marks by sending a keyframe.
-    pub connected: Instant,
+    /// When the device began to send video, which it does with a keyframe.
+    pub started: Instant,
 }
 
 /// The attempt that waits for the worker, and whether the worker is to end.
@@ -387,7 +387,7 @@ impl DecoderWorker {
     /// # Errors
     ///
     /// Returns the error of starting the thread.
-    pub fn spawn(video_context: VideoContext, window: Window) -> std::io::Result<Self> {
+    pub fn spawn(video_context: VideoContext, window: WindowProxy) -> std::io::Result<Self> {
         let next: Arc<NextAttempt<DecoderAttempt>> = Arc::default();
         std::thread::Builder::new().name("decoder".into()).spawn({
             let next = Arc::clone(&next);
@@ -457,12 +457,12 @@ impl Drop for DecoderWorker {
 /// When the decoder starts waiting for a picture it can start at, it asks the session for a
 /// keyframe, and again each [`KEYFRAME_RETRY`] it goes on waiting, also while no frame
 /// arrives.
-fn decode(attempt: DecoderAttempt, video_context: &VideoContext, window: &Window) -> bool {
+fn decode(attempt: DecoderAttempt, video_context: &VideoContext, window: &WindowProxy) -> bool {
     let DecoderAttempt {
         video,
         session,
         output,
-        connected,
+        started,
     } = attempt;
     let mut decoder = Decoder::with_context(video_context, Arc::clone(&output.decoded));
     let mut clock = SessionClock::default();
@@ -472,9 +472,13 @@ fn decode(attempt: DecoderAttempt, video_context: &VideoContext, window: &Window
     let mut queued: Vec<EncodedFrame> = Vec::with_capacity(VIDEO_QUEUE);
     // The units of one pass the decoder took, by tag.
     let mut pass: Vec<(u64, Unit)> = Vec::new();
-    // The device sent its first keyframe when the session connected, so an attempt that
-    // waited for the thread longer than a retry asks for a fresh one at once.
-    let mut asks = KeyframeAsks::new(connected);
+    // The device's first keyframe is too old to decode by now if the attempt had to wait.
+    let mut asks = KeyframeAsks::new(if started.elapsed() > MAX_UNIT_WAIT {
+        session.request_keyframe();
+        Instant::now()
+    } else {
+        started
+    });
     loop {
         // While the decoder waits, its wait for video ends when the next ask is due, so
         // a keyframe that never comes is asked for again although no frame arrives.
@@ -606,7 +610,7 @@ fn hand_out(
     decoder: &mut Decoder,
     pass: &mut Vec<(u64, Unit)>,
     output: &DecoderOutput,
-    window: &Window,
+    window: &WindowProxy,
 ) -> bool {
     match decoder.take_picture() {
         Ok(Some(frame)) => {

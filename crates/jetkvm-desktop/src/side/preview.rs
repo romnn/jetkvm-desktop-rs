@@ -278,12 +278,14 @@ fn draw_the_side_window() -> eyre::Result<()> {
     both.ways = Some(Ways {
         preference: Preference::Automatic,
         direct: WayState {
-            name: "Reconnecting",
-            problem: Some("Connection refused.".into()),
+            name: "Disconnected",
+            problem: Some("Another client took over the device.".into()),
+            gave_up: true,
         },
         jetkvm: WayState {
             name: "In use",
             problem: None,
+            gave_up: false,
         },
     });
     for (theme, name) in [(egui::Theme::Light, "light"), (egui::Theme::Dark, "dark")] {

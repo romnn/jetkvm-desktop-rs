@@ -38,7 +38,7 @@ use std::time::Duration;
 
 use jetkvm_desktop_client::audio::{AudioCodec, EncodedAudio, UsbIdentity};
 
-use crate::Window;
+use crate::WindowProxy;
 
 /// How many encoded packets wait for the player at most, 80 ms of audio.
 const PACKET_QUEUE: usize = 4;
@@ -153,7 +153,7 @@ impl Queues {
     /// Starts the player on a thread of its own, which plays until the session drops its
     /// packet sender, and reports to the `window`; returns `None` when the
     /// thread cannot start, which leaves the audio silent.
-    pub fn spawn(self, window: Window) -> Option<Player> {
+    pub fn spawn(self, window: WindowProxy) -> Option<Player> {
         let Self {
             control,
             packets,

@@ -29,7 +29,7 @@ use std::time::Duration;
 use clap::Parser as _;
 use color_eyre::eyre;
 use jetkvm_desktop_client::address::DeviceAddress;
-use jetkvm_desktop_client::session::{Cipher, Session, SessionEvent};
+use jetkvm_desktop_client::session::{Cipher, Session};
 use jetkvm_desktop_client::state::DeviceState;
 use jetkvm_desktop_client::system_state::{Broker, Feed, Login};
 use jetkvm_desktop_video::{Acceleration, Scaling};
@@ -104,15 +104,15 @@ enum Command {
     Machine(MachineOptions),
 }
 
-/// Hands what other threads tell the window to it.
+/// Hands the window what other threads tell it.
 #[derive(Clone)]
-pub struct Window(Arc<dyn Fn(UserEvent) -> Result<(), WindowGone> + Send + Sync>);
+pub struct WindowProxy(Arc<dyn Fn(UserEvent) -> Result<(), WindowGone> + Send + Sync>);
 
 /// The window went away.
 #[derive(Debug)]
 pub struct WindowGone;
 
-impl Window {
+impl WindowProxy {
     /// Hands every event to `send`.
     pub fn new(send: impl Fn(UserEvent) -> Result<(), WindowGone> + Send + Sync + 'static) -> Self {
         Self(Arc::new(send))
@@ -127,9 +127,17 @@ impl Window {
         let Self(send) = self;
         send(event)
     }
+
+    /// Hands `event` to the window, for those who need not know that it is gone: the app ends
+    /// with it.
+    pub fn tell(&self, event: UserEvent) {
+        if self.send_event(event).is_err() {
+            tracing::debug!("the window is gone");
+        }
+    }
 }
 
-impl From<EventLoopProxy<UserEvent>> for Window {
+impl From<EventLoopProxy<UserEvent>> for WindowProxy {
     fn from(proxy: EventLoopProxy<UserEvent>) -> Self {
         Self::new(move |event| proxy.send_event(event).map_err(|_| WindowGone))
     }
@@ -140,8 +148,6 @@ impl From<EventLoopProxy<UserEvent>> for Window {
 pub struct Hardware {
     /// Its session, which powers the target.
     pub session: Session,
-    /// What it offers to power the target with.
-    pub power: jetkvm_desktop_client::power::Power,
     /// What its session reports, of which the power extension's readings count.
     pub state: watch::Receiver<DeviceState>,
     /// Its own temperature, load and memory.
@@ -153,7 +159,7 @@ pub struct Hardware {
 pub enum UserEvent {
     /// A decoded frame is waiting in the current session's slot.
     FrameReady,
-    /// This way is in use from now on, with this session.
+    /// This way is in use from now on, with this session; the one before has ended.
     Session {
         /// The way.
         way: Way,
@@ -170,8 +176,10 @@ pub enum UserEvent {
     Audio(AudioStatus),
     /// The current session has new statistics, which it holds.
     Statistics,
-    /// The session of this way went a step further, while the way is in use.
-    SessionEvent(Way, SessionEvent),
+    /// The current session takes input from now on.
+    InputReady,
+    /// The current session ended, and none is in use.
+    SessionEnded,
     /// A device reported something new, which its session holds; clearing the flag before reading
     /// it asks for the next wake-up.
     DeviceState(Arc<AtomicBool>),
@@ -179,8 +187,10 @@ pub enum UserEvent {
     Status(Way, Status),
     /// A file drop progressed or ended.
     Transfer(TransferUpdate),
-    /// The JetKVM is connected and said how it powers the target, or its session ended.
+    /// The JetKVM takes calls, or its session ended.
     Hardware(Option<Hardware>),
+    /// What the JetKVM offers to power the target with.
+    Power(jetkvm_desktop_client::power::Power),
     /// What its power extension reported as its session connected.
     PowerReading(jetkvm_desktop_client::power::Reading),
     /// The user pressed Caps Lock, whose release goes unreported.

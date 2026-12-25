@@ -11,7 +11,7 @@ use super::safety::{self, Identities};
 use super::system::{Stream, System};
 use super::usb::Usb;
 use super::{AudioStatus, Control, DeviceSettings, Output};
-use crate::{UserEvent, Window};
+use crate::{UserEvent, WindowProxy};
 
 /// How long the player waits for a packet before it looks after the output.
 const TICK: Duration = Duration::from_millis(20);
@@ -83,7 +83,7 @@ enum State {
 
 /// The player's state, all owned by its thread.
 struct Player {
-    window: Window,
+    window: WindowProxy,
     usb: Usb,
     /// The connected device's settings, once read.
     settings: Option<DeviceSettings>,
@@ -100,7 +100,7 @@ struct Player {
 
 /// Plays the session's `packets` until the session ends, taking `controls` from the
 /// connection and the window, and reporting its state to the window.
-pub fn run(packets: &Receiver<EncodedAudio>, controls: &Receiver<Control>, window: Window) {
+pub fn run(packets: &Receiver<EncodedAudio>, controls: &Receiver<Control>, window: WindowProxy) {
     let mut player = Player {
         window,
         usb: Usb::open(),

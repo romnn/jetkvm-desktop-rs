@@ -11,7 +11,7 @@ use super::view::{INSET, TEXT, floating, write, write_short};
 use crate::audio::AudioStatus;
 use crate::guest::{LOW_VIDEO_RATE, Services, video_rate_name};
 use crate::tv;
-use crate::ways::Preference;
+use crate::ways::{Preference, Way};
 
 const ROW_HEIGHT: f32 = 38.0;
 const PADDING: f32 = 12.0;
@@ -151,12 +151,21 @@ fn connection(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut
                 choice("JetKVM", Preference::JetKvm),
             ]),
         });
-        for (name, way) in [("Direct", &ways.direct), ("JetKVM", &ways.jetkvm)] {
-            rows.push(Row {
-                name,
-                value: Value::Text(way.name),
-            });
-            problems.extend(way.problem.as_ref().map(|problem| (name, problem)));
+        for (name, way, state) in [
+            ("Direct", Way::Direct, &ways.direct),
+            ("JetKVM", Way::JetKvm, &ways.jetkvm),
+        ] {
+            let value = if state.gave_up {
+                Value::Button {
+                    id: Id::unique(("reconnect", name)),
+                    label: "Reconnect",
+                    action: Action::Reconnect(way),
+                }
+            } else {
+                Value::Text(state.name)
+            };
+            rows.push(Row { name, value });
+            problems.extend(state.problem.as_ref().map(|problem| (name, problem)));
         }
     }
     rows.push(Row {
@@ -363,10 +372,11 @@ fn group(
 /// Draws `label` at the right edge of `row`; returns whether the user clicked it.
 fn button(ui: &Ui, row: Rect, id: Id, label: &str, palette: &Palette) -> bool {
     let response = ui.interact(row, id, Sense::click());
+    // Its color tells it from the plain text of other rows.
     let ink = if response.hovered() {
         palette.ink
     } else {
-        palette.quiet
+        palette.accent
     };
     let (at, align) = (row.right_center(), Align2::RIGHT_CENTER);
     write(ui, at, align, label, Face::Regular, TEXT, ink);

@@ -236,12 +236,12 @@ impl Outlet {
     }
 }
 
-/// Hands the media of one session to the TVs, and its video only while it is the one in use.
+/// Hands the media of one session to the TVs, its video only while it is the one in use.
 #[derive(Debug)]
 pub struct SessionTap {
     outlet: Arc<Outlet>,
     in_use: AtomicBool,
-    /// Whether a TV may have the picture before the next one.
+    /// Whether this session has handed over a picture already.
     started: AtomicBool,
 }
 
@@ -254,9 +254,8 @@ impl SessionTap {
         }
     }
 
-    /// Puts the session in use, for as long as it lasts.
-    pub fn put_in_use(&self) {
-        self.in_use.store(true, Ordering::Relaxed);
+    pub fn set_in_use(&self, in_use: bool) {
+        self.in_use.store(in_use, Ordering::Relaxed);
     }
 }
 

@@ -29,26 +29,32 @@ input, clipboard and files.
 - **The direct way is in use whenever it works** and the user leaves the choice to the app.
   It works once OS Services reports a picture and takes both keyboard and mouse, until its session
   ends.
-  Otherwise the JetKVM's is, as soon as it takes input.
-  At the start, the JetKVM waits two seconds for the direct way, which then need not replace its
-  picture a moment later.
+  Otherwise the JetKVM's is, as soon as it is connected.
+  At the start, the JetKVM waits two seconds for the direct way, or until that has failed, so that the
+  direct one need not replace its picture a moment later.
 - **The user can choose the JetKVM**, which then stays in use until the user changes that.
   The choice is not saved, and OS Services is not connected to meanwhile, so it does not work for
   nothing.
 - **The JetKVM stays connected beside the direct way**, with its video paused, and takes over by going
   on with it.
   It still powers the target and plays its sound, which OS Services does not have yet.
-- **The app closes the session of a way that is no longer in use** and connects anew.
-  Closing releases every key and button the target holds, as ADR 10 has it, and no session has to be
-  in use twice.
+- **A session that has to make room is closed, and the next one waits for its end.**
+  Closing releases every key and button the target holds, as ADR 10 has it, so nothing is held on one
+  way while the other takes input.
+  It costs 50 ms at most, and only where the session still works.
+  Its connection then starts a new session, which stands by.
 - **The reconnect backoff is also the wait for the direct way to come back.**
   It starts over only after a minute in use, so OS Services that keeps failing changes the way less and
   less often.
 - **One address needs none of this.**
-  Its session is in use from its start, as before, whether a JetKVM or OS Services answers there.
+  Its session is in use as soon as it is connected, whether a JetKVM or OS Services answers there.
 
-`ways::switch` alone decides which way is in use, from which of them work and what the user wants.
-Each `connection::Link` keeps the session of its way, and hands it to the window while it is in use.
+`ways::Switch` alone puts a session in use.
+It owns the decoder, and with it which session feeds the decoder, the TVs and the window.
+A `connection::Link` for each way keeps a session there and offers it to the switch.
+The two never act on each other.
+Had each link followed a shared value that says which way is in use, both could feed a TV at once, and
+miss a change that is over before they look.
 
 ## Consequences
 

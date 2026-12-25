@@ -61,6 +61,8 @@ pub struct WayState {
     pub name: &'static str,
     /// What keeps it from being ready, if anything does.
     pub problem: Option<String>,
+    /// Whether it tries again only when the user asks it to.
+    pub gave_up: bool,
 }
 
 /// What the viewer shows.
@@ -98,6 +100,8 @@ pub enum Action {
     KeepOnTop(bool),
     /// Changes which way to the target the user wants.
     Prefer(Preference),
+    /// Has the connection on this way, which gave up, try again.
+    Reconnect(Way),
     StreamToTvs(bool),
     /// Enters the PIN the TV of this request shows.
     EnterPin {
@@ -125,10 +129,11 @@ impl WayState {
         let state = |name| Self {
             name,
             problem: None,
+            gave_up: false,
         };
         let with_problem = |name, reason: &str| Self {
-            name,
             problem: Some(sentence(reason)),
+            ..state(name)
         };
         if way == Way::Direct && preference == Preference::JetKvm {
             return state("Off");
@@ -143,7 +148,10 @@ impl WayState {
                 Way::JetKvm => "Ready",
             }),
             Status::Retrying { reason, .. } => with_problem("Reconnecting", reason),
-            Status::Stopped { reason, .. } => with_problem("Disconnected", reason),
+            Status::Stopped { reason, .. } => Self {
+                gave_up: true,
+                ..with_problem("Disconnected", reason)
+            },
             Status::PasswordRequired { .. } => {
                 with_problem("Locked", "it asks for its password once you choose it")
             }
@@ -336,6 +344,7 @@ mod tests {
             let expected = WayState {
                 name,
                 problem: problem.map(Into::into),
+                gave_up: false,
             };
             expect_that!(
                 WayState::of(way, status, in_use, preference),

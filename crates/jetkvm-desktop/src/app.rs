@@ -13,7 +13,7 @@ use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_client::hid::{ClientMessage, Modifiers, MouseButtons};
 use jetkvm_desktop_client::power::{Action as PowerAction, Offer};
-use jetkvm_desktop_client::session::{Cipher, Session, SessionEvent, Statistics};
+use jetkvm_desktop_client::session::{Cipher, Session, Statistics};
 use jetkvm_desktop_client::state::{DeviceState, VideoState};
 use jetkvm_desktop_client::system_state::{self, Broker, Feed, SystemState};
 use jetkvm_desktop_video::{
@@ -70,9 +70,9 @@ pub struct App {
     preference: watch::Sender<Preference>,
     /// How the connection on each way is doing.
     statuses: ByWay<Status>,
-    /// The way in use, or the JetKVM's while none is.
-    way: Way,
-    /// The session of the way in use.
+    /// The way in use.
+    way: Option<Way>,
+    /// Its session.
     session: Option<Session>,
     input_ready: bool,
     /// What the current session's decoder hands over.
@@ -251,7 +251,7 @@ impl App {
                 direct: Status::Connecting,
                 jetkvm: Status::Connecting,
             },
-            way: Way::JetKvm,
+            way: None,
             session: None,
             input_ready: false,
             output: Arc::default(),
@@ -293,7 +293,7 @@ impl App {
     /// the next.
     fn forget_session(&mut self) {
         self.session = None;
-        self.way = Way::JetKvm;
+        self.way = None;
         self.input_ready = false;
         self.pointer.buttons = MouseButtons::default();
         self.pointer.drag = Drag::default();
@@ -308,8 +308,6 @@ impl App {
         self.latency = None;
         // The graphs break here instead of joining this session to the next.
         self.history.push(Instant::now(), Values::default());
-        // The clipboard goes with its session, even where another one follows at once.
-        self.share_clipboard();
         // The ended session's decoder and pictures are its connection's to retire; the window
         // draws from them no more.
         self.output = Arc::default();
@@ -416,11 +414,17 @@ impl App {
     /// Returns what the viewer shows, or why it shows nothing.
     fn stream(&self) -> Stream {
         Stream::of(
-            self.way,
-            self.statuses.of(self.way),
+            self.shown_way(),
+            self.statuses.of(self.shown_way()),
             &self.video_state,
             self.picture.as_ref(),
         )
+    }
+
+    /// Returns the way whose state the viewer shows and whose questions it asks: the one in use,
+    /// or else the JetKVM's, which always leads to the target.
+    fn shown_way(&self) -> Way {
+        self.way.unwrap_or(Way::JetKvm)
     }
 
     /// Returns how the two ways to the target are doing, where there are two.
@@ -428,8 +432,12 @@ impl App {
         self.direct.as_ref()?;
         let preference = *self.preference.borrow();
         let state = |way| {
-            let in_use = self.session.is_some() && self.way == way;
-            WayState::of(way, self.statuses.of(way), in_use, preference)
+            WayState::of(
+                way,
+                self.statuses.of(way),
+                self.way == Some(way),
+                preference,
+            )
         };
         Some(Ways {
             preference,
@@ -848,13 +856,10 @@ impl App {
     /// Carries out what the user chose in the viewer.
     fn act(&mut self, event_loop: &ActiveEventLoop, choice: Choice) {
         match choice {
-            Choice::Reconnect => {
-                if let Status::Stopped { reconnect, .. } = self.statuses.of_mut(self.way) {
-                    answer(reconnect, ());
-                }
-            }
+            Choice::Reconnect => self.reconnect(self.shown_way()),
             Choice::LogIn(entered) => {
-                if let Status::PasswordRequired { password, .. } = self.statuses.of_mut(self.way) {
+                let status = self.statuses.of_mut(self.shown_way());
+                if let Status::PasswordRequired { password, .. } = status {
                     answer(password, entered);
                 }
             }
@@ -871,13 +876,8 @@ impl App {
         }
     }
 
-    /// Uses the way the user prefers, and tries it at once if it had given up.
-    fn prefer(&mut self, preference: Preference) {
-        self.preference.send_replace(preference);
-        let way = match preference {
-            Preference::Automatic => Way::Direct,
-            Preference::JetKvm => Way::JetKvm,
-        };
+    /// Has the connection on `way` try again after it gave up.
+    fn reconnect(&mut self, way: Way) {
         if let Status::Stopped { reconnect, .. } = self.statuses.of_mut(way) {
             answer(reconnect, ());
         }
@@ -929,7 +929,10 @@ impl App {
             Action::PlayOnTv(tv) => self.tv.play(tv),
             Action::StopTv => self.tv.stop(),
             Action::ForgetTvs => self.tv.forget_tvs(),
-            Action::Prefer(preference) => self.prefer(preference),
+            Action::Prefer(preference) => {
+                self.preference.send_replace(preference);
+            }
+            Action::Reconnect(way) => self.reconnect(way),
             Action::Ask(offer) => self.ask(event_loop, offer),
             Action::Answer { question, send } => {
                 if let Some(offer) = self.machine.answer(question, send)
@@ -946,7 +949,7 @@ impl App {
     /// `viewport`; returns what the user chose there.
     fn panels(&mut self, context: &egui::Context, viewport: Option<Viewport>) -> Option<Choice> {
         let mut choice = None;
-        if let Status::PasswordRequired { reason, password } = self.statuses.of(self.way) {
+        if let Status::PasswordRequired { reason, password } = self.statuses.of(self.shown_way()) {
             if let Some(entered) = prompts::password(
                 context,
                 reason.as_deref(),
@@ -988,7 +991,7 @@ impl App {
     /// What may bring the picture back: a reconnect after another client took over, or the
     /// power button of a target that sends no signal.
     fn remedy(&self) -> Option<Choice> {
-        match self.statuses.of(self.way) {
+        match self.statuses.of(self.shown_way()) {
             Status::Stopped {
                 reconnect: Some(_), ..
             } => Some(Choice::Reconnect),
@@ -1446,8 +1449,7 @@ impl ApplicationHandler<UserEvent> for App {
                 input_ready,
                 output,
             } => {
-                self.forget_session();
-                self.way = way;
+                self.way = Some(way);
                 self.device_state = Some(session.device_state());
                 self.statistics = Some(session.statistics());
                 self.session = Some(session);
@@ -1456,14 +1458,8 @@ impl ApplicationHandler<UserEvent> for App {
                 self.take_device_state();
                 self.output = output;
             }
-            // The other way took over before this one's session ended.
-            UserEvent::SessionEvent(way, _) if way != self.way => return,
-            UserEvent::SessionEvent(_, event) => match event {
-                SessionEvent::InputReady => self.input_ready = true,
-                SessionEvent::Closed(_) => self.forget_session(),
-                // The connection's status, which came first, shows it.
-                SessionEvent::Connected => return,
-            },
+            UserEvent::InputReady => self.input_ready = true,
+            UserEvent::SessionEnded => self.forget_session(),
             UserEvent::DeviceState(waiting) => {
                 // Swapped before the state is read, so a report that found the flag still set is
                 // seen here, and a later one wakes the window again.
@@ -1496,13 +1492,13 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Hardware(hardware) => {
-                match &hardware {
-                    Some(hardware) => self.machine.set_power(&hardware.power),
-                    None => self.machine.session_ended(),
+                if hardware.is_none() {
+                    self.machine.session_ended();
                 }
                 self.hardware = hardware;
                 self.take_device_state();
             }
+            UserEvent::Power(power) => self.machine.set_power(&power),
             UserEvent::PowerReading(reading) => self.machine.set_first_reading(reading),
             UserEvent::CapsLock => return self.on_caps_lock(),
             UserEvent::Menu(pick) => match self.machine.picked(pick) {
