@@ -71,23 +71,42 @@ impl MouseButtons {
 pub struct AbsoluteCoordinate(u16);
 
 impl AbsoluteCoordinate {
+    /// The left or top edge.
+    pub const FIRST: Self = Self(0);
+    /// The right or bottom edge.
+    pub const LAST: Self = Self(ABSOLUTE_MAX);
+
     /// Returns the coordinate at `fraction` of the axis, clamping to the screen.
     ///
     /// `0.0` is the left or top edge and `1.0` the right or bottom edge.
     /// Non-finite values map to `0`.
     #[must_use]
     pub fn from_fraction(fraction: f64) -> Self {
+        Self::between(Self::FIRST, Self::LAST, fraction)
+    }
+
+    /// Returns the coordinate with the report value `value`, or [`Self::LAST`] beyond it.
+    #[must_use]
+    pub fn from_value(value: u16) -> Self {
+        Self(value.min(ABSOLUTE_MAX))
+    }
+
+    /// Returns the coordinate at `fraction` of the way from `first` to `last`, clamping to them.
+    ///
+    /// Non-finite values map to `first`.
+    #[must_use]
+    pub fn between(first: Self, last: Self, fraction: f64) -> Self {
         if !fraction.is_finite() {
-            return Self(0);
+            return first;
         }
-        let clamped = fraction.clamp(0.0, 1.0);
-        // The clamp keeps the product within 0..=32767, so the cast cannot truncate.
+        let (first, last) = (f64::from(first.0), f64::from(last.0));
+        // The clamp keeps the value between two coordinates, so the cast cannot truncate.
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
-            reason = "the value is clamped to 0..=32767 before the cast"
+            reason = "the value lies between two values of 0..=32767"
         )]
-        let value = (clamped * f64::from(ABSOLUTE_MAX)).round() as u16;
+        let value = (first + fraction.clamp(0.0, 1.0) * (last - first)).round() as u16;
         Self(value)
     }
 

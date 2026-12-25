@@ -39,7 +39,7 @@ use crate::keymap;
 use crate::machine::{Machine, Picked};
 use crate::measure::{Counts, Latency, Meter, Shown, Timing, milliseconds};
 use crate::pipeline::{DecoderOutput, Fate, PictureReport, ReadyFrame};
-use crate::reach::Reach;
+use crate::reach::{Drag, Reach};
 use crate::side::history::{History, Values};
 use crate::side::snapshot::{Action, Snapshot, Stream, device_problem};
 use crate::side::{Graphics, Next, Side, SideWindow};
@@ -162,6 +162,7 @@ enum SurfaceRepair {
 struct Pointer {
     position: Option<PhysicalPosition<f64>>,
     buttons: MouseButtons,
+    drag: Drag,
 }
 
 /// The current session's frames shown, and the frame rate of each second, which is logged.
@@ -273,6 +274,7 @@ impl App {
     fn forget_session(&mut self) {
         self.input_ready = false;
         self.pointer.buttons = MouseButtons::default();
+        self.pointer.drag = Drag::default();
         self.scroll.reset();
         self.device_state = None;
         self.statistics = None;
@@ -544,7 +546,7 @@ impl App {
     ///
     /// Outside the picture nothing is sent, unless `always` is set, in which case the
     /// position is clamped to the picture's edge so that a release is never lost.
-    fn send_pointer(&self, always: bool) {
+    fn send_pointer(&mut self, always: bool) {
         let Some((view, position)) = self.view.as_ref().zip(self.pointer.position) else {
             return;
         };
@@ -561,7 +563,8 @@ impl App {
                 (position.y - f64::from(viewport.y)) / f64::from(viewport.height),
             )
         });
-        let reach = self.picture.map_or(Reach::ALL, |picture| picture.reach);
+        let shown = self.picture.map_or(Reach::ALL, |picture| picture.reach);
+        let reach = self.pointer.drag.reach(self.pointer.buttons, shown);
         let (x, y) = reach.position(fraction_x, fraction_y);
         self.send(ClientMessage::Pointer {
             x,

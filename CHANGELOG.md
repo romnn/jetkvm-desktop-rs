@@ -27,7 +27,8 @@
 - **The pointer stays on the monitor you see** when the target has several and OS Services sends one
   of them, instead of moving across all of them.
   OS Services has to say where that monitor is, which so far only
-  [this fork](https://github.com/romnn/os-services) does, on Linux with X11.
+  [this fork](https://github.com/romnn/os-services) does, on Linux with Wayland, and with X11 on
+  NVIDIA cards.
 - **The target's audio plays in the window**, unless you mute it in the settings;
   `--no-audio` leaves it out.
   It plays on this computer's own sound hardware, USB speakers and headsets included, unless the

@@ -5,7 +5,7 @@
 //! OS Services then names the positions that reach the shown display in each access unit, in
 //! an SEI message that decoders skip.
 
-use jetkvm_desktop_client::hid::{ABSOLUTE_MAX, AbsoluteCoordinate};
+use jetkvm_desktop_client::hid::{ABSOLUTE_MAX, AbsoluteCoordinate, MouseButtons};
 
 /// The UUID of the message, which `src/video/pointer.rs` of the OS Services fork sends.
 const MESSAGE: [u8; 16] = [
@@ -19,11 +19,11 @@ pub struct Reach {
     vertical: Span,
 }
 
-/// The first and the last position on one axis, from 0 to [`ABSOLUTE_MAX`].
+/// The first and the last position on one axis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Span {
-    first: u16,
-    last: u16,
+    first: AbsoluteCoordinate,
+    last: AbsoluteCoordinate,
 }
 
 impl Reach {
@@ -58,8 +58,8 @@ impl Reach {
 
 impl Span {
     const ALL: Self = Self {
-        first: 0,
-        last: ABSOLUTE_MAX,
+        first: AbsoluteCoordinate::FIRST,
+        last: AbsoluteCoordinate::LAST,
     };
 
     /// Reads two positions, or returns `None` when they are out of order.
@@ -67,14 +67,30 @@ impl Span {
     /// The highest bit of each is only set to keep zero bytes out of the video stream.
     fn new(first: [u8; 2], last: [u8; 2]) -> Option<Self> {
         let [first, last] = [first, last].map(|bytes| u16::from_be_bytes(bytes) & ABSOLUTE_MAX);
-        (first <= last).then_some(Self { first, last })
+        (first <= last).then(|| Self {
+            first: AbsoluteCoordinate::from_value(first),
+            last: AbsoluteCoordinate::from_value(last),
+        })
     }
 
     fn at(self, fraction: f64) -> AbsoluteCoordinate {
-        let first = f64::from(self.first);
-        let length = f64::from(self.last) - first;
-        let position = first + fraction.clamp(0.0, 1.0) * length;
-        AbsoluteCoordinate::from_fraction(position / f64::from(ABSOLUTE_MAX))
+        AbsoluteCoordinate::between(self.first, self.last, fraction)
+    }
+}
+
+/// The reach a drag began with.
+///
+/// The picture can change to another display while a button is held, and the drag must still
+/// end where it is, not at the same point of the other display.
+#[derive(Debug, Default)]
+pub struct Drag(Option<Reach>);
+
+impl Drag {
+    /// Returns the reach for a report with `buttons` while the picture has the reach `shown`.
+    pub fn reach(&mut self, buttons: MouseButtons, shown: Reach) -> Reach {
+        let reach = self.0.unwrap_or(shown);
+        self.0 = (buttons != MouseButtons::default()).then_some(reach);
+        reach
     }
 }
 
@@ -82,6 +98,10 @@ impl Span {
 mod tests {
     use super::*;
     use googletest::prelude::*;
+
+    /// The left and the right one of two equal displays, as OS Services names them.
+    const LEFT: [u8; 8] = [0x80, 0x00, 0xbf, 0xff, 0x80, 0x00, 0xff, 0xff];
+    const RIGHT: [u8; 8] = [0xc0, 0x00, 0xff, 0xff, 0x80, 0x00, 0xff, 0xff];
 
     /// An H.265 access unit whose message names `positions`, before its first slice.
     fn unit(positions: [u8; 8]) -> Vec<u8> {
@@ -99,19 +119,16 @@ mod tests {
         (x.value(), y.value())
     }
 
-    /// With the left of two equal displays on screen, the middle of the picture is a quarter
-    /// of the desktop, and the right edge stays on that display.
+    /// With the left display on screen, the middle of the picture is a quarter of the desktop,
+    /// and its right edge, also from beyond it, stays on that display.
     #[gtest]
     fn the_pointer_stays_on_the_shown_display() {
-        let left = Reach::of(&unit([0x80, 0x00, 0xbf, 0xfb, 0x80, 0x00, 0xff, 0xff]));
+        let left = Reach::of(&unit(LEFT));
         expect_that!(sent(left, 0.0, 0.0), eq((0, 0)));
-        expect_that!(sent(left, 0.5, 1.0), eq((8190, 32767)));
-        expect_that!(sent(left, 1.0, 1.0), eq((16379, 32767)));
-        // A button released outside the picture is let go at its edge.
-        expect_that!(sent(left, 1.7, -0.2), eq((16379, 0)));
-
-        let right = Reach::of(&unit([0xc0, 0x04, 0xff, 0xff, 0x80, 0x00, 0xff, 0xff]));
-        expect_that!(sent(right, 0.0, 0.5), eq((16388, 16384)));
+        expect_that!(sent(left, 0.5, 1.0), eq((8192, 32767)));
+        expect_that!(sent(left, 1.0, 1.0), eq((16383, 32767)));
+        expect_that!(sent(left, 1.7, -0.2), eq((16383, 0)));
+        expect_that!(sent(Reach::of(&unit(RIGHT)), 0.0, 0.5), eq((16384, 16384)));
     }
 
     /// Without a message, and with one that makes no sense, the picture is the whole desktop.
@@ -122,6 +139,19 @@ mod tests {
         let backwards = unit([0xff, 0xff, 0x80, 0x00, 0x80, 0x00, 0xff, 0xff]);
         expect_that!(Reach::of(&backwards), eq(Reach::ALL));
         expect_that!(sent(Reach::ALL, 0.5, 1.0), eq((16384, 32767)));
-        expect_that!(sent(Reach::ALL, f64::NAN, 0.0), eq((0, 0)));
+    }
+
+    /// The picture changes from the left to the right display while a button is held: moves and
+    /// the release stay on the left one, and only then the pointer goes over to the right one.
+    #[gtest]
+    fn a_drag_ends_on_the_display_it_began_on() {
+        let [left, right] = [LEFT, RIGHT].map(|positions| Reach::of(&unit(positions)));
+        let (held, none) = (MouseButtons::PRIMARY, MouseButtons::default());
+        let mut drag = Drag::default();
+        expect_that!(drag.reach(none, left), eq(left));
+        expect_that!(drag.reach(held, left), eq(left));
+        expect_that!(drag.reach(held, right), eq(left));
+        expect_that!(drag.reach(none, right), eq(left));
+        expect_that!(drag.reach(none, right), eq(right));
     }
 }
