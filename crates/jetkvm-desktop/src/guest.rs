@@ -56,21 +56,22 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 /// The local clipboard waits for the app that owns it, for seconds if that hangs, so a task of
 /// the runtime owns it, never the thread that draws.
 pub struct ClipboardSync {
-    usage: watch::Sender<Usage>,
+    usage: watch::Sender<Usage<TargetClipboard>>,
 }
 
-/// Whether the viewer has the focus, and what its session offers of the target's clipboard.
-#[derive(Clone, Default)]
-struct Usage {
+/// Whether the viewer has the focus, and the target's clipboard while a session can use it.
+#[derive(Clone)]
+struct Usage<T> {
     focused: bool,
-    session: Option<Session>,
-    /// Nothing while the target's OS Services are not connected.
-    allows: GuestClipboard,
+    target: Option<T>,
 }
 
 impl ClipboardSync {
     pub fn new(runtime: &tokio::runtime::Handle) -> Self {
-        let usage = watch::Sender::default();
+        let usage = watch::Sender::new(Usage {
+            focused: false,
+            target: None,
+        });
         match arboard::Clipboard::new() {
             Ok(local) => {
                 runtime.spawn(share_clipboard(local, usage.subscribe()));
@@ -81,48 +82,41 @@ impl ClipboardSync {
     }
 
     /// Takes how things stand, which exchanges the clipboards when it differs from the last time.
-    pub fn update(&self, focused: bool, session: Option<&Session>, allows: GuestClipboard) {
+    pub fn update(&self, focused: bool, session: Option<&Session>, allows: Option<GuestClipboard>) {
+        let target = session
+            .zip(allows)
+            .map(|(session, allows)| TargetClipboard {
+                session: session.clone(),
+                allows,
+            });
         self.usage.send_if_modified(|usage| {
             // A session ends before the next one starts, so two in a row are the same one.
-            let same = usage.focused == focused
-                && usage.session.is_some() == session.is_some()
-                && usage.allows == allows;
-            if !same {
-                *usage = Usage {
-                    focused,
-                    session: session.cloned(),
-                    allows,
-                };
-            }
+            let allowed = |target: &Option<TargetClipboard>| target.as_ref().map(|it| it.allows);
+            let same = usage.focused == focused && allowed(&usage.target) == allowed(&target);
+            *usage = Usage { focused, target };
             !same
         });
     }
 }
 
-async fn share_clipboard(mut local: arboard::Clipboard, mut usage: watch::Receiver<Usage>) {
+async fn share_clipboard<T: Clipboard + Clone>(
+    mut local: impl Clipboard,
+    mut usage: watch::Receiver<Usage<T>>,
+) {
     let mut exchange = Exchange::default();
-    // Whether the target's clipboard could be used in the current session before.
-    let mut offered = false;
+    let mut was_focused = false;
     while usage.changed().await.is_ok() {
-        let Usage {
-            focused,
-            session,
-            allows,
-        } = usage.borrow_and_update().clone();
-        let Some(session) = session else {
-            offered = false;
+        let Usage { focused, target } = usage.borrow_and_update().clone();
+        // A target that comes back only later must not replace what was copied here since.
+        let left = was_focused && !focused;
+        was_focused = focused;
+        let Some(mut target) = target else {
             continue;
         };
-        if allows == GuestClipboard::default() {
-            exchange.restarted |= offered;
-            continue;
-        }
-        offered = true;
-        let mut target = TargetClipboard { session, allows };
         if focused {
             let moot = || usage.has_changed().unwrap_or(true);
             exchange.begin(&mut local, &mut target, moot).await;
-        } else {
+        } else if left {
             let mut newer = usage.clone();
             tokio::select! {
                 biased;
@@ -158,6 +152,7 @@ impl Clipboard for arboard::Clipboard {
 }
 
 /// The target's clipboard, as far as it `allows` its use.
+#[derive(Clone)]
 struct TargetClipboard {
     session: Session,
     allows: GuestClipboard,
@@ -208,9 +203,6 @@ struct Exchange {
     /// What the target held as the viewer came into use, until what was copied there since has
     /// come back.
     before: Option<String>,
-    /// Whether the target's clipboard went away while the session went on, as when the target
-    /// restarts, which empties it.
-    restarted: bool,
 }
 
 impl Exchange {
@@ -222,11 +214,6 @@ impl Exchange {
         target: &mut impl Clipboard,
         moot: impl Fn() -> bool,
     ) {
-        // A target with a text kept its clipboard or got a new one, neither of which is replaced.
-        if self.restarted && target.text().await.is_some_and(|text| text.is_empty()) {
-            self.shared.clear();
-        }
-        self.restarted = false;
         let text = local.text().await.filter(|text| !text.is_empty());
         if moot() {
             return;
@@ -244,21 +231,25 @@ impl Exchange {
         }
     }
 
-    /// Brings back what was copied on the target since the viewer came into use, as it goes out
-    /// of use.
+    /// Brings back what was copied on the target since the viewer came into use, as the focus
+    /// leaves it.
+    ///
+    /// What cannot be read or put here now comes back the next time.
     async fn end(&mut self, local: &mut impl Clipboard, target: &mut impl Clipboard) {
         // Without knowing what was there before, nothing tells whether the text is new.
         let Some(before) = &self.before else {
             return;
         };
-        let text = target.text().await;
-        let new = text.filter(|text| !text.is_empty() && text != before);
-        self.before = None;
-        if let Some(text) = new
-            && local.put(&text).await
-        {
+        let Some(text) = target.text().await else {
+            return;
+        };
+        if !text.is_empty() && text != *before {
+            if !local.put(&text).await {
+                return;
+            }
             self.shared = text;
         }
+        self.before = None;
     }
 }
 
@@ -396,69 +387,133 @@ pub fn start_transfer(
 mod tests {
     use super::*;
     use googletest::prelude::*;
+    use parking_lot::Mutex;
 
-    /// A clipboard that holds a text, or none while that is empty.
-    #[derive(Debug, PartialEq)]
-    struct Text(String);
+    /// A clipboard with a text, which is empty while it holds something else, or `None` while it
+    /// cannot be read.
+    #[derive(Clone)]
+    struct Text(Arc<Mutex<Option<String>>>);
+
+    impl Text {
+        fn new(text: &str) -> Self {
+            Self(Arc::new(Mutex::new(Some(text.into()))))
+        }
+
+        fn copy(&self, text: &str) {
+            *self.0.lock() = Some(text.into());
+        }
+
+        fn get(&self) -> Option<String> {
+            self.0.lock().clone()
+        }
+    }
 
     impl Clipboard for Text {
         fn text(&mut self) -> impl Future<Output = Option<String>> {
-            ready(Some(self.0.clone()))
+            ready(self.get())
         }
 
         fn put(&mut self, text: &str) -> impl Future<Output = bool> {
-            self.0 = text.to_owned();
+            self.copy(text);
             ready(true)
         }
     }
 
-    /// The first text goes to the target, and none of what the target held before comes back,
-    /// even when there is no text here to send, as with a picture.
+    /// Both clipboards, and the viewer that shares them.
+    struct Shared {
+        local: Text,
+        target: Text,
+        usage: watch::Sender<Usage<Text>>,
+    }
+
+    impl Shared {
+        /// Starts sharing without a session, and with the viewer not in use.
+        fn new(local: &str, target: &str) -> Self {
+            let (local, target) = (Text::new(local), Text::new(target));
+            let usage = watch::Sender::new(Usage {
+                focused: false,
+                target: None,
+            });
+            tokio::spawn(share_clipboard(local.clone(), usage.subscribe()));
+            Self {
+                local,
+                target,
+                usage,
+            }
+        }
+
+        /// Gives the viewer the focus or takes it, with a session or without one.
+        async fn set(&self, focused: bool, connected: bool) {
+            self.usage.send_replace(Usage {
+                focused,
+                target: connected.then(|| self.target.clone()),
+            });
+            // The exchange runs to its end meanwhile, as nothing in it waits.
+            tokio::task::yield_now().await;
+        }
+
+        fn assert(&self, local: &str, target: &str) {
+            assert_that!(self.local.get(), some(eq(local)));
+            assert_that!(self.target.get(), some(eq(target)));
+        }
+    }
+
+    /// The local text goes to a target that comes up while the viewer has the focus, and none of
+    /// what the target held before comes back, even when there is no text here to send.
     #[tokio::test]
     async fn the_first_use_brings_nothing_back() {
-        for (here, there) in [("here", "here"), ("", "old")] {
-            let mut exchange = Exchange::default();
-            let (mut local, mut target) = (Text(here.into()), Text("old".into()));
-            exchange.begin(&mut local, &mut target, || false).await;
-            exchange.end(&mut local, &mut target).await;
-            assert_that!(local, eq(&Text(here.into())));
-            assert_that!(target, eq(&Text(there.into())));
+        for (local, sent) in [("here", "here"), ("", "old")] {
+            let shared = Shared::new(local, "old");
+            shared.set(true, false).await;
+            shared.set(true, true).await;
+            shared.set(false, true).await;
+            shared.assert(local, sent);
         }
     }
 
-    /// Only what was copied on the target during a use comes back at its end, and it is not sent
-    /// over a later text there.
+    /// Only what was copied on the target during a use comes back at its end, also when the
+    /// session was lost in between, and it is not sent over a later text there.
     #[tokio::test]
     async fn what_was_copied_meanwhile_comes_back() {
-        let mut exchange = Exchange::default();
-        let (mut local, mut target) = (Text("here".into()), Text("old".into()));
-        exchange.begin(&mut local, &mut target, || false).await;
-        target.0 = "copied".into();
-        // The session was lost and is back, with the viewer still in use.
-        exchange.begin(&mut local, &mut target, || false).await;
-        assert_that!(target, eq(&Text("copied".into())));
-        exchange.end(&mut local, &mut target).await;
-        assert_that!(local, eq(&Text("copied".into())));
+        let shared = Shared::new("here", "old");
+        shared.set(true, true).await;
+        shared.target.copy("copied");
+        shared.set(true, false).await;
+        shared.set(true, true).await;
+        shared.assert("here", "copied");
+        shared.set(false, true).await;
+        shared.assert("copied", "copied");
 
         // Copied while the viewer was not in use
-        target.0 = "later".into();
-        exchange.begin(&mut local, &mut target, || false).await;
-        exchange.end(&mut local, &mut target).await;
-        assert_that!(local, eq(&Text("copied".into())));
-        assert_that!(target, eq(&Text("later".into())));
+        shared.target.copy("later");
+        shared.set(true, true).await;
+        shared.set(false, true).await;
+        shared.assert("copied", "later");
     }
 
-    /// A target that restarted gets the text it lost again, but keeps one it holds.
+    /// A session that comes back while the viewer is not in use leaves the local clipboard alone.
     #[tokio::test]
-    async fn a_restarted_target_gets_the_text_again() {
-        for (after_restart, expected) in [("", "here"), ("kept", "kept")] {
-            let mut exchange = Exchange::default();
-            let (mut local, mut target) = (Text("here".into()), Text(String::new()));
-            exchange.begin(&mut local, &mut target, || false).await;
-            exchange.restarted = true;
-            target.0 = after_restart.into();
-            exchange.begin(&mut local, &mut target, || false).await;
-            assert_that!(target, eq(&Text(expected.into())));
-        }
+    async fn a_reconnect_brings_nothing_back() {
+        let shared = Shared::new("here", "old");
+        shared.set(true, true).await;
+        shared.target.copy("copied");
+        shared.set(true, false).await;
+        shared.set(false, false).await;
+        shared.local.copy("newer");
+        shared.set(false, true).await;
+        shared.assert("newer", "copied");
+    }
+
+    /// What could not be read when the focus left comes back the next time.
+    #[tokio::test]
+    async fn an_unreadable_text_comes_back_later() {
+        let shared = Shared::new("here", "old");
+        shared.set(true, true).await;
+        *shared.target.0.lock() = None;
+        shared.set(false, true).await;
+        shared.target.copy("copied");
+        shared.set(true, true).await;
+        shared.set(false, true).await;
+        shared.assert("copied", "copied");
     }
 }

@@ -572,7 +572,7 @@ impl App {
 
     /// Shares the clipboard as the viewer's focus, the session or what the target allows changed.
     fn share_clipboard(&self) {
-        let allows = self.video_state.guest_clipboard.unwrap_or_default();
+        let allows = self.video_state.guest_clipboard;
         self.clipboard
             .update(self.focused, self.session.as_ref(), allows);
     }
