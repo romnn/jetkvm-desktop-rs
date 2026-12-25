@@ -87,6 +87,18 @@ jobs:
               run: task test:fc
             - name: Doc-tests
               run: task test:doc
+            # Temporary, for the pull request only.
+            - name: Compare the ways a picture reaches the GPU
+              if: runner.os == 'macOS'
+              run: |
+                  HOMEBREW_NO_AUTO_UPDATE=1 brew install --quiet ffmpeg
+                  source="testsrc2=size=3840x2160:rate=60:duration=2"
+                  ffmpeg -loglevel error -f lavfi -i "$source" -pix_fmt yuv420p -c:v libx265 -preset ultrafast -x265-params "log-level=error:bitrate=50000:bframes=0:aud=1:repeat-headers=1" clip.h265
+                  ffmpeg -loglevel error -f lavfi -i "$source" -pix_fmt yuv420p -c:v libx264 -preset ultrafast -b:v 50M -bf 0 -aud 1 clip.h264
+                  cargo build --release -p jetkvm-desktop-video --example decode
+                  for clip in clip.h265 clip.h264; do
+                      RUST_LOG=info /usr/bin/time -l target/release/examples/decode --compare --rounds 3 "$clip"
+                  done
 
     miri:
         runs-on: ubuntu-latest
@@ -109,15 +121,3 @@ jobs:
               run: task deps:linux
             - name: Miri
               run: task test:miri
-            # Temporary, for the pull request only.
-            - name: Compare the ways a picture reaches the GPU
-              if: runner.os == 'macOS'
-              run: |
-                  HOMEBREW_NO_AUTO_UPDATE=1 brew install --quiet ffmpeg
-                  source="testsrc2=size=3840x2160:rate=60:duration=2"
-                  ffmpeg -loglevel error -f lavfi -i "$source" -pix_fmt yuv420p -c:v libx265 -preset ultrafast -x265-params "log-level=error:bitrate=50000:bframes=0:aud=1:repeat-headers=1" clip.h265
-                  ffmpeg -loglevel error -f lavfi -i "$source" -pix_fmt yuv420p -c:v libx264 -preset ultrafast -b:v 50M -bf 0 -aud 1 clip.h264
-                  cargo build --release -p jetkvm-desktop-video --example decode
-                  for clip in clip.h265 clip.h264; do
-                      RUST_LOG=info /usr/bin/time -l target/release/examples/decode --compare --rounds 3 "$clip"
-                  done
