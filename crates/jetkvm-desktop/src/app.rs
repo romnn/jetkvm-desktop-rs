@@ -985,6 +985,13 @@ impl View {
             queue,
             video: video_context,
         } = runtime.block_on(jetkvm_desktop_video::request_device(&adapter, acceleration))?;
+        // A lost device draws nothing more, and wgpu panics once it is polled, for which an event
+        // that closes the app would come too late.
+        // The JetKVM releases what the target holds once it misses the session.
+        device.set_device_lost_callback(|_, message| {
+            tracing::error!(%message, "the graphics device is lost, which ends the app");
+            crate::end(true);
+        });
         let capabilities = surface.get_capabilities(&adapter);
         // Decoded video is gamma-encoded already, so the surface must not encode it again.
         let format = capabilities
@@ -1106,7 +1113,7 @@ impl View {
 
     /// Whether the GPU has finished every draw submitted so far.
     fn draws_finished(&self) -> bool {
-        // A lost device runs nothing any more, so there is nothing left to wait for.
+        // Only a poll that waits can fail.
         self.device
             .poll(wgpu::PollType::Poll)
             .map_or(true, |status| status.is_queue_empty())
