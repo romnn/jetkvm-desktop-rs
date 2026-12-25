@@ -28,13 +28,13 @@ use tokio_tungstenite::tungstenite::{self, Message};
 
 use crate::hid::{HANDSHAKE, HidInput};
 use crate::login::Lock;
-use crate::viewer::{Call, Command, End, Event, VideoCodec, VideoFrame, Viewer};
+use crate::viewer::{Call, Command, Event, VideoFrame, Viewer};
 
 /// The WebSocket close code of a login that expired.
 const LOGIN_EXPIRED: u16 = 4003;
 
 /// How long a viewer that was taken over has to leave.
-const LEAVE_TIMEOUT: Duration = Duration::from_secs(1);
+const LEAVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The place of the one viewer a device has.
 #[derive(Debug)]
@@ -55,10 +55,12 @@ impl Seat {
     fn take(&self) -> Link {
         let (events_out, events) = mpsc::unbounded_channel();
         let (commands, commands_in) = mpsc::unbounded_channel();
-        let before = self.taken.lock().replace(commands.clone());
+        // Held to the end, so that viewers are handed out in the order they took over.
+        let mut taken = self.taken.lock();
+        let before = taken.replace(commands.clone());
         // One that has already left, or whose device was dropped, needs no word.
         if let Some(before) = before
-            && before.send(Command::End(End::TakenOver)).is_err()
+            && before.send(Command::TakeOver).is_err()
         {
             tracing::debug!("the viewer before has already left");
         }
@@ -87,7 +89,8 @@ struct Link {
 
 /// Lets a viewer in and serves its session until one of them ends it.
 pub(crate) async fn serve(stream: TcpStream, lock: Arc<Lock>, seat: &Seat) -> eyre::Result<()> {
-    let udp = UdpSocket::bind((stream.local_addr()?.ip(), 0)).await?;
+    // A listener for IPv6 can give an IPv4 address in IPv6 form, which no candidate has.
+    let udp = UdpSocket::bind((stream.local_addr()?.ip().to_canonical(), 0)).await?;
     let upgraded = tokio_tungstenite::accept_hdr_async(stream, |request: &Request, response| {
         admit(&lock, request, response)
     })
@@ -100,7 +103,6 @@ pub(crate) async fn serve(stream: TcpStream, lock: Arc<Lock>, seat: &Seat) -> ey
     let metadata = json!({"type": "device-metadata", "data": {"deviceVersion": "0.0.0"}});
     signaling.send(Message::text(metadata.to_string())).await?;
 
-    // The viewer has the seat once it makes an offer.
     let offer = loop {
         match signaling.next().await {
             Some(Ok(Message::Text(signal))) => match Signal::decode(&signal)? {
@@ -136,6 +138,7 @@ pub(crate) async fn serve(stream: TcpStream, lock: Arc<Lock>, seat: &Seat) -> ey
         connected: false,
         rpc: Channel::default(),
         hid: Channel::default(),
+        handshake: None,
         leave_by: None,
     };
     session.run().await
@@ -202,6 +205,8 @@ struct Session {
     rpc: Channel,
     /// Open once the viewer's handshake arrived.
     hid: Channel,
+    /// The channel the handshake has to come on.
+    handshake: Option<ChannelId>,
     /// When the session ends even if the viewer has not left.
     leave_by: Option<Instant>,
 }
@@ -221,22 +226,26 @@ impl Session {
                 }
                 received = self.udp.recv_from(&mut buffer) => {
                     let (length, source) = received?;
-                    let packet = Receive {
-                        proto: Protocol::Udp,
-                        source,
-                        destination: self.local,
-                        contents: buffer.get(..length).unwrap_or_default().try_into()?,
-                    };
-                    self.rtc.handle_input(Input::Receive(Instant::now(), packet))?;
+                    self.receive(buffer.get(..length).unwrap_or_default(), source)?;
                 }
                 Some(command) = self.link.commands.recv() => match command {
                     Command::Rpc(text) => self.rpc.waiting.push_back(text.into_bytes()),
                     Command::Hid(message) => self.hid.waiting.push_back(message),
                     Command::Video(picture) => self.pictures.push_back(picture),
-                    Command::End(end) => {
-                        if self.end(end).await? {
-                            return Ok(());
-                        }
+                    Command::TakeOver => {
+                        let notification =
+                            json!({"jsonrpc": "2.0", "method": "otherSessionConnected"});
+                        self.rpc.waiting.push_back(notification.to_string().into_bytes());
+                        self.leave_by = Some(Instant::now() + LEAVE_TIMEOUT);
+                    }
+                    Command::ExpireLogin => {
+                        self.lock.expire();
+                        let frame = CloseFrame {
+                            code: LOGIN_EXPIRED.into(),
+                            reason: "".into(),
+                        };
+                        self.signaling.close(Some(frame)).await?;
+                        return Ok(());
                     }
                 },
                 message = self.signaling.next() => match message {
@@ -245,34 +254,30 @@ impl Session {
                             self.rtc.add_remote_candidate(candidate);
                         }
                     }
-                    Some(Ok(Message::Close(_)) | Err(_)) | None => return Ok(()),
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => {
+                        // The viewer's last input can have arrived together with its leaving.
+                        while let Ok((length, source)) = self.udp.try_recv_from(&mut buffer) {
+                            self.receive(buffer.get(..length).unwrap_or_default(), source)?;
+                            self.flush().await?;
+                        }
+                        return Ok(());
+                    }
                     Some(Ok(_)) => {}
                 },
             }
         }
     }
 
-    /// Ends the session, or returns `false` while the viewer still has to leave.
-    async fn end(&mut self, end: End) -> eyre::Result<bool> {
-        match end {
-            End::TakenOver => {
-                let notification = json!({"jsonrpc": "2.0", "method": "otherSessionConnected"});
-                let notification = notification.to_string().into_bytes();
-                self.rpc.waiting.push_back(notification);
-                self.leave_by = Some(Instant::now() + LEAVE_TIMEOUT);
-                return Ok(false);
-            }
-            End::LoginExpired => {
-                self.lock.expire();
-                let frame = CloseFrame {
-                    code: LOGIN_EXPIRED.into(),
-                    reason: "".into(),
-                };
-                self.signaling.close(Some(frame)).await?;
-            }
-            End::Dropped => {}
-        }
-        Ok(true)
+    fn receive(&mut self, packet: &[u8], source: SocketAddr) -> eyre::Result<()> {
+        let packet = Receive {
+            proto: Protocol::Udp,
+            source,
+            destination: self.local,
+            contents: packet.try_into()?,
+        };
+        self.rtc
+            .handle_input(Input::Receive(Instant::now(), packet))?;
+        Ok(())
     }
 
     /// Sends everything that can go out, and returns when to look again.
@@ -299,6 +304,7 @@ impl Session {
         }
     }
 
+    /// Writes the first picture that waits, or returns `false` when there is none to write.
     fn write_picture(&mut self) -> eyre::Result<bool> {
         if !self.connected {
             return Ok(false);
@@ -306,19 +312,18 @@ impl Session {
         let Some(picture) = self.pictures.pop_front() else {
             return Ok(false);
         };
-        let codec = match picture.codec {
-            VideoCodec::H264 => Codec::H264,
-            VideoCodec::H265 => Codec::H265,
-        };
         let writer = self.video.and_then(|video| self.rtc.writer(video));
-        let writer = writer.ok_or_eyre("the viewer takes no video")?;
-        let payload_type = writer
-            .payload_params()
-            .find(|params| params.spec().codec == codec)
-            .map(PayloadParams::pt)
-            .ok_or_eyre("the viewer does not take the codec of the picture")?;
-        let time = MediaTime::from_90khz(picture.time_90khz);
-        writer.write(payload_type, Instant::now(), time, picture.data)?;
+        let writer = writer.and_then(|writer| {
+            let h265 = |params: &&PayloadParams| params.spec().codec == Codec::H265;
+            let payload_type = writer.payload_params().find(h265)?.pt();
+            Some((writer, payload_type))
+        });
+        if let Some((writer, payload_type)) = writer {
+            let time = MediaTime::from_90khz(picture.time_90khz);
+            writer.write(payload_type, Instant::now(), time, picture.data)?;
+        } else {
+            tracing::debug!("the viewer takes no H.265");
+        }
         Ok(true)
     }
 
@@ -329,7 +334,11 @@ impl Session {
                 self.video = Some(media.mid);
             }
             str0m::Event::KeyframeRequest(_) => self.tell(Event::KeyframeRequest),
-            str0m::Event::ChannelOpen(id, label) if label == "rpc" => self.rpc.id = Some(id),
+            str0m::Event::ChannelOpen(id, label) => match label.as_str() {
+                "rpc" => self.rpc.id = Some(id),
+                "hidrpc" => self.handshake = Some(id),
+                _ => {}
+            },
             str0m::Event::ChannelData(data) => self.on_message(&data),
             _ => {}
         }
@@ -344,7 +353,8 @@ impl Session {
             }
         } else if self.hid.id == Some(message.id) {
             self.tell(Event::Input(HidInput::decode(&message.data)));
-        } else if message.data == HANDSHAKE {
+        } else if self.handshake == Some(message.id) && message.binary && message.data == HANDSHAKE
+        {
             self.hid.id = Some(message.id);
             self.hid.waiting.push_front(HANDSHAKE.into());
             self.tell(Event::Ready);

@@ -13,9 +13,7 @@ use jetkvm_desktop_client::session::{
     CallError, Cipher, CloseReason, ConnectError, EncodedFrame, Session, SessionEvent,
     SessionOptions, VideoCodecs,
 };
-use jetkvm_desktop_device::{
-    Device, DeviceOptions, End, Event, HidInput, VideoCodec, VideoFrame, Viewer,
-};
+use jetkvm_desktop_device::{Device, DeviceOptions, Event, HidInput, VideoFrame, Viewer};
 use serde_json::json;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -111,15 +109,17 @@ async fn input(viewer: &mut Viewer) -> googletest::Result<HidInput> {
     }
 }
 
-/// Returns the last input before the viewer left.
-async fn last_input(viewer: &mut Viewer) -> googletest::Result<Option<HidInput>> {
-    let mut last = None;
+/// Returns the input other than keep-alives until the viewer left.
+async fn rest(viewer: &mut Viewer) -> googletest::Result<Vec<HidInput>> {
+    let mut inputs = Vec::new();
     while let Some(event) = within(viewer.next()).await? {
-        if let Event::Input(input) = event {
-            last = Some(input);
+        match event {
+            Event::Input(HidInput::KeepAlive) => {}
+            Event::Input(input) => inputs.push(input),
+            other => fail!("expected input and got {other:?}")?,
         }
     }
-    Ok(last)
+    Ok(inputs)
 }
 
 const NOTHING_HELD: HidInput = HidInput::Keyboard {
@@ -128,14 +128,15 @@ const NOTHING_HELD: HidInput = HidInput::Keyboard {
 };
 
 /// A device lets go of a held key when it hears nothing for a moment, as during a stall.
-/// The key is pressed again, the one the device still holds is not, and leaving releases both.
+/// Only that key is pressed again, and leaving releases both.
 #[gtest]
 #[tokio::test]
 async fn a_key_the_device_let_go_of_is_pressed_again() -> googletest::Result<()> {
     let mut device = Device::start(DeviceOptions::default()).await?;
     let (client, mut viewer) = session(&mut device).await?;
-    let [lost, held] = [0x04, 0x05];
-    for key in [lost, held] {
+    // The key that stays down is pressed first, so it would also be pressed again first.
+    let [held, lost] = [0x04, 0x05];
+    for key in [held, lost] {
         client.key(key, true);
         assert_that!(
             input(&mut viewer).await?,
@@ -143,7 +144,7 @@ async fn a_key_the_device_let_go_of_is_pressed_again() -> googletest::Result<()>
         );
     }
 
-    viewer.keys_down(0, &[lost, held]);
+    viewer.keys_down(0, &[held, lost]);
     viewer.keys_down(0, &[held]);
     assert_that!(
         input(&mut viewer).await?,
@@ -154,7 +155,7 @@ async fn a_key_the_device_let_go_of_is_pressed_again() -> googletest::Result<()>
     );
 
     client.session.close();
-    assert_that!(last_input(&mut viewer).await?, some(eq(&NOTHING_HELD)));
+    assert_that!(rest(&mut viewer).await?, elements_are![eq(&NOTHING_HELD)]);
     Ok(())
 }
 
@@ -170,8 +171,8 @@ async fn a_second_viewer_takes_over() -> googletest::Result<()> {
     let (second, mut second_viewer) = session(&mut device).await?;
     assert_that!(first.closed().await?, eq(&CloseReason::TakenOver));
     assert_that!(
-        last_input(&mut first_viewer).await?,
-        some(eq(&NOTHING_HELD))
+        rest(&mut first_viewer).await?,
+        elements_are![eq(&NOTHING_HELD)]
     );
 
     second.key(0x05, true);
@@ -210,7 +211,7 @@ async fn an_expired_login_needs_the_password_again() -> googletest::Result<()> {
     let mut client = Client::connect(&address, Some(login.clone())).await?;
     let viewer = within(device.accept()).await?.or_fail()?;
     client.ready().await?;
-    viewer.end(End::LoginExpired);
+    viewer.expire_login();
     assert_that!(client.closed().await?, eq(&CloseReason::SessionExpired));
 
     let refused = Client::connect(&address, Some(login)).await;
@@ -249,13 +250,13 @@ async fn answers_find_their_calls() -> googletest::Result<()> {
     Ok(())
 }
 
-/// Waits for `count` calls of the test's methods, then answers from the last to the first.
+/// Waits for `count` calls, then answers those of `testEcho` from the last to the first.
 async fn echo_the_last_first(viewer: &mut Viewer, count: usize) -> googletest::Result<()> {
     let mut calls = Vec::new();
     while calls.len() < count {
         match within(viewer.next()).await?.or_fail()? {
-            Event::Call(call) if call.method().starts_with("test") => calls.push(call),
-            _ => {}
+            Event::Call(call) => calls.push(call),
+            other => fail!("expected a call and got {other:?}")?,
         }
     }
     while let Some(call) = calls.pop() {
@@ -264,6 +265,21 @@ async fn echo_the_last_first(viewer: &mut Viewer, count: usize) -> googletest::R
             call.succeed(&params);
         }
     }
+    Ok(())
+}
+
+/// What the device reports about its video reaches the client's state.
+#[gtest]
+#[tokio::test]
+async fn the_state_of_the_video_is_followed() -> googletest::Result<()> {
+    let mut device = Device::start(DeviceOptions::default()).await?;
+    let (client, viewer) = session(&mut device).await?;
+    let mut state = client.session.device_state();
+    let video = json!({"ready": true, "width": 1920, "height": 1080, "fps": 60, "source": "guest"});
+    viewer.notify("videoInputState", &video);
+    let state = within(state.wait_for(|state| state.video.ready)).await??;
+    assert_that!(state.video.source, eq("guest"));
+    assert_that!(state.video.height, eq(1080));
     Ok(())
 }
 
@@ -280,7 +296,6 @@ async fn pictures_arrive_as_they_were_sent() -> googletest::Result<()> {
     let slice = [&[0, 0, 0, 1, 0x26, 1, 0xaf][..], &[0x55; 5000]].concat();
     let picture: Arc<[u8]> = [&sets[..], &slice].concat().into();
     viewer.send_video(VideoFrame {
-        codec: VideoCodec::H265,
         time_90khz: 0,
         data: Arc::clone(&picture),
     });

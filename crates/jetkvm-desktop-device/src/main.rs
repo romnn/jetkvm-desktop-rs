@@ -19,9 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use color_eyre::eyre::{self, OptionExt as _};
-use jetkvm_desktop_device::{
-    Device, DeviceOptions, Event, HidInput, VideoCodec, VideoFrame, Viewer,
-};
+use jetkvm_desktop_device::{Device, DeviceOptions, Event, HidInput, VideoFrame, Viewer};
 use tokio::time::MissedTickBehavior;
 
 /// The start code and header of an H.265 access unit delimiter.
@@ -86,7 +84,6 @@ async fn main() -> eyre::Result<()> {
             _ = clock.tick(), if playing => {
                 if let (Some(viewer), Some(picture)) = (&viewer, pictures.get(next_picture)) {
                     viewer.send_video(VideoFrame {
-                        codec: VideoCodec::H265,
                         time_90khz: sent * VIDEO_CLOCK / u64::from(rate.get()),
                         data: Arc::clone(picture),
                     });

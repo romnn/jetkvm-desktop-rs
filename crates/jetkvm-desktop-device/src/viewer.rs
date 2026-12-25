@@ -30,38 +30,16 @@ pub enum Event {
     KeyframeRequest,
 }
 
-/// A picture for the viewer.
+/// A picture for the viewer, in H.265.
 #[derive(Debug, Clone)]
 pub struct VideoFrame {
-    /// The codec of the picture.
-    pub codec: VideoCodec,
     /// When it is shown, on the 90 kHz clock of video.
     pub time_90khz: u64,
     /// Its access unit, as Annex B.
     pub data: Arc<[u8]>,
 }
 
-/// A codec for the video.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VideoCodec {
-    /// H.264.
-    H264,
-    /// H.265.
-    H265,
-}
-
-/// How a device ends a session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum End {
-    /// Another viewer took over: the device says so, and the viewer leaves.
-    TakenOver,
-    /// The login expired, and the viewer needs a new one.
-    LoginExpired,
-    /// The connection breaks off without a word.
-    Dropped,
-}
-
-/// What the session does for the test.
+/// What the session is told to do.
 #[derive(Debug)]
 pub(crate) enum Command {
     /// Sends a text on the `rpc` channel.
@@ -69,7 +47,10 @@ pub(crate) enum Command {
     /// Sends a message on the `hidrpc` channel.
     Hid(Vec<u8>),
     Video(VideoFrame),
-    End(End),
+    /// Ends the session and the login it began with.
+    ExpireLogin,
+    /// Tells the viewer that another one took over, and lets it leave.
+    TakeOver,
 }
 
 impl Viewer {
@@ -89,14 +70,14 @@ impl Viewer {
         self.send(Command::Hid(hid::keys_down(modifiers, keys)));
     }
 
-    /// Sends a picture.
+    /// Sends a picture, which a viewer that takes no H.265 misses.
     pub fn send_video(&self, frame: VideoFrame) {
         self.send(Command::Video(frame));
     }
 
-    /// Ends the session.
-    pub fn end(&self, end: End) {
-        self.send(Command::End(end));
+    /// Ends the session because its login expired; the viewer needs a new one.
+    pub fn expire_login(&self) {
+        self.send(Command::ExpireLogin);
     }
 
     fn send(&self, command: Command) {
@@ -152,11 +133,6 @@ impl Call {
     /// Answers with a result, which is `null` for a method that returns nothing.
     pub fn succeed(mut self, result: &Value) {
         self.answer("result", result);
-    }
-
-    /// Answers with an error.
-    pub fn fail(mut self, code: i64, message: &str) {
-        self.answer("error", &json!({"code": code, "message": message}));
     }
 
     fn answer(&mut self, outcome: &str, value: &Value) {
