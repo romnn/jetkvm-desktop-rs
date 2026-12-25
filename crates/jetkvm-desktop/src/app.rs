@@ -26,7 +26,7 @@ use winit::event::{
     ElementState, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
-use winit::keyboard::PhysicalKey;
+use winit::keyboard::KeyCode;
 use winit::window::{Window, WindowId};
 
 use crate::audio::{AudioControl, AudioStatus, Control};
@@ -605,17 +605,36 @@ impl App {
         if event.repeat {
             return;
         }
-        let PhysicalKey::Code(code) = event.physical_key else {
+        let Some(code) = keymap::code(event.physical_key) else {
+            tracing::debug!(key = ?event.physical_key, "unknown key");
             return;
         };
+        let pressed = event.state == ElementState::Pressed;
+        // Windows tells only of the release of Print Screen.
+        if cfg!(windows) && code == KeyCode::PrintScreen && !pressed {
+            self.send_key(code, true);
+        }
+        self.send_key(code, pressed);
+    }
+
+    /// Presses and releases Caps Lock on the target, if the viewer has the keyboard.
+    fn on_caps_lock(&self) {
+        let has_keyboard = self
+            .view
+            .as_ref()
+            .is_some_and(|view| view.window.has_focus() && !view.egui.egui_wants_keyboard_input());
+        if has_keyboard {
+            self.send_key(KeyCode::CapsLock, true);
+            self.send_key(KeyCode::CapsLock, false);
+        }
+    }
+
+    fn send_key(&self, code: KeyCode, pressed: bool) {
         let Some(key) = keymap::usage(code) else {
             tracing::debug!(?code, "key has no usb usage");
             return;
         };
-        self.send(ClientMessage::Keypress {
-            key,
-            pressed: event.state == ElementState::Pressed,
-        });
+        self.send(ClientMessage::Keypress { key, pressed });
     }
 
     fn on_mouse_button(&mut self, state: ElementState, button: MouseButton) {
@@ -1226,6 +1245,23 @@ impl View {
     }
 }
 
+/// Whether egui gets `event`, which can be meant for the target alone.
+fn is_for_egui(egui: &egui::Context, event: &WindowEvent) -> bool {
+    match event {
+        // egui would otherwise take Tab to move focus into a panel and keep every key after it
+        // from the target.
+        WindowEvent::KeyboardInput { .. } => egui.egui_wants_keyboard_input(),
+        // egui-winit pastes at such a press, for which it waits for the program that owns this
+        // computer's selection.
+        WindowEvent::MouseInput {
+            button: MouseButton::Middle,
+            state: ElementState::Pressed,
+            ..
+        } => egui.egui_wants_pointer_input(),
+        _ => true,
+    }
+}
+
 /// Gives the connection the user's answer to what the status asks, once.
 fn answer<T>(answer: &mut Answer<T>, value: T) {
     if let Some(sender) = answer.take()
@@ -1249,6 +1285,12 @@ impl ApplicationHandler<UserEvent> for App {
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
         if matches!(cause, StartCause::Init) {
             self.machine.install_menu();
+            let proxy = self.proxy.clone();
+            keymap::watch_caps_lock(move || {
+                if proxy.send_event(UserEvent::CapsLock).is_err() {
+                    tracing::debug!("caps lock after the event loop ended");
+                }
+            });
         }
         // The only timer is the one `redraw_after` sets.
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
@@ -1378,6 +1420,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Power(power) => self.machine.set_power(&power),
             UserEvent::PowerReading(reading) => self.machine.set_first_reading(reading),
+            UserEvent::CapsLock => return self.on_caps_lock(),
             UserEvent::Menu(pick) => match self.machine.picked(pick) {
                 Some(Picked::Offer(offer)) => self.ask(event_loop, offer),
                 Some(Picked::SideWindow) => self.show_side(event_loop, true),
@@ -1432,11 +1475,8 @@ impl ApplicationHandler<UserEvent> for App {
         let Some(view) = self.view.as_mut() else {
             return;
         };
-        // Keys reach egui only while one of its panels has focus; egui would otherwise take
-        // Tab to move focus into a panel and keep every key after it from the target.
         let panel_has_keyboard = view.egui.egui_wants_keyboard_input();
-        let to_egui = panel_has_keyboard || !matches!(event, WindowEvent::KeyboardInput { .. });
-        if to_egui
+        if is_for_egui(&view.egui, &event)
             && view
                 .egui_input
                 .on_window_event(&view.window, &event)
@@ -1494,5 +1534,26 @@ impl ApplicationHandler<UserEvent> for App {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+    use winit::event::DeviceId;
+
+    /// A middle click on the picture stays away from egui, which would paste with it, while other
+    /// clicks reach egui and take the focus from its panels.
+    #[test]
+    fn egui_gets_no_middle_click_on_the_picture() {
+        let click = |button| WindowEvent::MouseInput {
+            device_id: DeviceId::dummy(),
+            state: ElementState::Pressed,
+            button,
+        };
+        let egui = egui::Context::default();
+        assert_that!(is_for_egui(&egui, &click(MouseButton::Middle)), eq(false));
+        assert_that!(is_for_egui(&egui, &click(MouseButton::Left)), eq(true));
     }
 }
