@@ -17,6 +17,7 @@ use parking_lot::{Condvar, Mutex};
 use winit::event_loop::EventLoopProxy;
 
 use crate::UserEvent;
+use crate::reach::Reach;
 
 /// Encoded frames the decoder may fall behind by before the session drops frames.
 ///
@@ -58,6 +59,8 @@ pub struct PictureReport {
     /// The backend that decoded it.
     pub backend: Option<&'static str>,
     pub size: FrameSize,
+    /// The positions of the device's mouse that reach the display it shows.
+    pub reach: Reach,
 }
 
 /// What the decoder thread shares with the render thread for one connection attempt.
@@ -100,6 +103,7 @@ pub struct Unit {
     /// When the session queued it for the decoder, complete.
     pub handed_over: Instant,
     codec: VideoCodec,
+    reach: Reach,
     /// How it fared so far, while the latency log is on.
     times: Option<FrameTimes>,
 }
@@ -525,6 +529,7 @@ fn decode(
                 received: encoded.received,
                 handed_over: encoded.handed_over,
                 codec: encoded.codec,
+                reach: Reach::of(&encoded.data),
                 times: dequeued.map(|(intake, dequeued)| FrameTimes {
                     intake,
                     keyframe: encoded.keyframe,
@@ -622,6 +627,7 @@ fn hand_out(
                     codec: unit.as_ref().map(|unit| unit.codec),
                     backend: decoder.backend(),
                     size: frame.size(),
+                    reach: unit.as_ref().map_or(Reach::ALL, |unit| unit.reach),
                 },
                 unit,
                 frame,
@@ -773,6 +779,7 @@ mod tests {
             received: start + std::time::Duration::from_millis(millis),
             handed_over: start + std::time::Duration::from_millis(millis),
             codec: VideoCodec::H265,
+            reach: Reach::ALL,
             times: None,
         };
         let output = DecoderOutput::default();

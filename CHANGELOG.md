@@ -24,6 +24,10 @@
   does not queue fast motion and play it back late; a key, wheel or button goes out at once.
   A device too busy to take that many, as one sending 4K OS Services video over its own Tailscale,
   still falls behind.
+- **The pointer stays on the monitor you see** when the target has several and OS Services sends one
+  of them, instead of moving across all of them.
+  OS Services has to say where that monitor is, which so far only
+  [this fork](https://github.com/romnn/os-services) does, on Linux with X11.
 - **The target's audio plays in the window**, unless you mute it in the settings;
   `--no-audio` leaves it out.
   It plays on this computer's own sound hardware, USB speakers and headsets included, unless the

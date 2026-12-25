@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::guest::VideoRate;
-use jetkvm_desktop_client::hid::{AbsoluteCoordinate, ClientMessage, Modifiers, MouseButtons};
+use jetkvm_desktop_client::hid::{ClientMessage, Modifiers, MouseButtons};
 use jetkvm_desktop_client::power::{Action as PowerAction, Offer};
 use jetkvm_desktop_client::session::{Cipher, Session, SessionEvent, Statistics};
 use jetkvm_desktop_client::state::{DeviceState, VideoState};
@@ -39,6 +39,7 @@ use crate::keymap;
 use crate::machine::{Machine, Picked};
 use crate::measure::{Counts, Latency, Meter, Shown, Timing, milliseconds};
 use crate::pipeline::{DecoderOutput, Fate, PictureReport, ReadyFrame};
+use crate::reach::Reach;
 use crate::side::history::{History, Values};
 use crate::side::snapshot::{Action, Snapshot, Stream, device_problem};
 use crate::side::{Graphics, Next, Side, SideWindow};
@@ -560,9 +561,11 @@ impl App {
                 (position.y - f64::from(viewport.y)) / f64::from(viewport.height),
             )
         });
+        let reach = self.picture.map_or(Reach::ALL, |picture| picture.reach);
+        let (x, y) = reach.position(fraction_x, fraction_y);
         self.send(ClientMessage::Pointer {
-            x: AbsoluteCoordinate::from_fraction(fraction_x),
-            y: AbsoluteCoordinate::from_fraction(fraction_y),
+            x,
+            y,
             buttons: self.pointer.buttons,
         });
     }
@@ -721,7 +724,7 @@ impl App {
         if let Some((_, _, _, report)) = &timing
             && self.picture != Some(*report)
         {
-            // The first picture, or one of another size, codec or decoder.
+            // The first picture, or one of another size, codec, decoder or display.
             self.picture = Some(*report);
             self.update_side();
         }

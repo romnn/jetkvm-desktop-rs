@@ -28,6 +28,7 @@ jetkvm-desktop-client.workspace = true
 jetkvm-desktop-cast.workspace = true
 jetkvm-desktop-video.workspace = true
 libc = "0.2"
+memchr = "2.8.4"
 nanoaudio-g722 = "0.1.1"
 nusb = "0.2.9"
 parking_lot = "0.13.0"
