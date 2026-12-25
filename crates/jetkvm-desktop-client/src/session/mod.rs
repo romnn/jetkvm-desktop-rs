@@ -451,17 +451,8 @@ impl Session {
         video: SyncSender<EncodedFrame>,
         audio: Option<SyncSender<EncodedAudio>>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<SessionEvent>), ConnectError> {
-        let SessionOptions {
-            address,
-            codecs,
-            cipher,
-            login,
-            statistics,
-            tap,
-            silence_limit,
-        } = options;
         let mut setup = Setup::start();
-        let addresses = setup.step(resolve(&address)).await?;
+        let addresses = setup.step(resolve(&options.address)).await?;
 
         // Signaling: the device speaks first.
         // The WebSocket handshake's future is large and runs once, so it lives on the heap
@@ -469,8 +460,8 @@ impl Session {
         let mut socket = setup
             .step(Box::pin(open_signaling(
                 &addresses,
-                &address,
-                login.as_ref(),
+                &options.address,
+                options.login.as_ref(),
             )))
             .await?;
         let device_version = setup
@@ -493,14 +484,7 @@ impl Session {
         let (udp, local_address) = bind_media_socket(local_ip)
             .await
             .map_err(ConnectError::Socket)?;
-        let mut rtc = peer_connection(
-            codecs,
-            cipher,
-            audio.is_some(),
-            statistics,
-            silence_limit,
-            local_address,
-        )?;
+        let mut rtc = peer_connection(&options, audio.is_some(), local_address)?;
         let Some(Offer {
             video_mid,
             audio,
@@ -543,10 +527,10 @@ impl Session {
             video,
             lost: false,
             audio,
-            statistics: statistics.then(|| Collector::new(published)),
+            statistics: options.statistics.then(|| Collector::new(published)),
             device_state: device_state.clone(),
             events,
-            tap,
+            tap: options.tap,
             tapped: false,
         };
         tokio::spawn(peer.run(socket, udp, command_receiver));
@@ -1507,28 +1491,24 @@ impl Peer {
     }
 }
 
-/// Builds the peer connection for `codecs`, and for audio when `audio` is set, asking for
-/// `cipher` first, collecting statistics when `statistics` is set, with its one host
-/// candidate at `local_address`.
+/// Builds the peer connection that `options` ask for, and for audio when `audio` is set, with its
+/// one host candidate at `local_address`.
 ///
 /// The device sends G.722 whenever the offer lists it, and PCMU otherwise.
 fn peer_connection(
-    codecs: VideoCodecs,
-    cipher: Cipher,
+    options: &SessionOptions,
     audio: bool,
-    statistics: bool,
-    silence_limit: Option<Duration>,
     local_address: SocketAddr,
 ) -> Result<Rtc, ConnectError> {
     let mut config = Rtc::builder()
         .set_sctp_max_buffered_amount(SCTP_BUFFER_BYTES)
-        .set_stats_interval(statistics.then_some(STATISTICS_INTERVAL))
+        .set_stats_interval(options.statistics.then_some(STATISTICS_INTERVAL))
         .set_reordering_size_audio(AUDIO_REORDER_PACKETS)
         .set_reordering_timeout_audio(Some(AUDIO_REORDER_TIMEOUT))
         .clear_codecs()
-        .enable_h265(codecs.h265)
-        .enable_h264(codecs.h264)
-        .set_srtp_profiles(&cipher.preference());
+        .enable_h265(options.codecs.h265)
+        .enable_h264(options.codecs.h264)
+        .set_srtp_profiles(&options.cipher.preference());
     if audio {
         // The payload types are set here rather than by str0m's defaults, which are the same,
         // because the latency log tells audio from video by them.
@@ -1547,7 +1527,7 @@ fn peer_connection(
             );
         }
     }
-    if let Some(limit) = silence_limit {
+    if let Some(limit) = options.silence_limit {
         // str0m asks the device for a sign of life once in each interval, and gives it up when
         // the last nine have passed without one, after waiting one more for the answer.
         let interval = limit / 10;
