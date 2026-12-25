@@ -39,7 +39,7 @@ use crate::keymap;
 use crate::machine::{Machine, Picked};
 use crate::measure::{Counts, Latency, Meter, Shown, Timing, milliseconds};
 use crate::pipeline::{DecoderOutput, Fate, PictureReport, ReadyFrame};
-use crate::reach::{Drag, Reach};
+use crate::reach::Drag;
 use crate::side::history::{History, Values};
 use crate::side::snapshot::{Action, Snapshot, Stream, device_problem};
 use crate::side::{Graphics, Next, Side, SideWindow};
@@ -542,15 +542,25 @@ impl App {
         self.send_pointer(true);
     }
 
+    /// Returns the part of the window whose clicks and moves go to the target.
+    ///
+    /// There is none until the session takes input and its first picture is on screen: until then
+    /// the window can still have the size of a picture from the session before, which may have
+    /// shown another monitor.
+    fn input_viewport(&self) -> Option<Viewport> {
+        self.picture.filter(|_| self.input_ready)?;
+        self.view.as_ref()?.viewport()
+    }
+
     /// Sends the pointer position and buttons.
     ///
     /// Outside the picture nothing is sent, unless `always` is set, in which case the
     /// position is clamped to the picture's edge so that a release is never lost.
     fn send_pointer(&mut self, always: bool) {
-        let Some((view, position)) = self.view.as_ref().zip(self.pointer.position) else {
+        let Some((viewport, picture)) = self.input_viewport().zip(self.picture) else {
             return;
         };
-        let Some(viewport) = view.viewport() else {
+        let Some(position) = self.pointer.position else {
             return;
         };
         let fraction = viewport.fraction_at(position.x, position.y);
@@ -563,8 +573,7 @@ impl App {
                 (position.y - f64::from(viewport.y)) / f64::from(viewport.height),
             )
         });
-        let shown = self.picture.map_or(Reach::ALL, |picture| picture.reach);
-        let reach = self.pointer.drag.reach(self.pointer.buttons, shown);
+        let reach = self.pointer.drag.reach(self.pointer.buttons, picture.reach);
         let (x, y) = reach.position(fraction_x, fraction_y);
         self.send(ClientMessage::Pointer {
             x,
@@ -634,15 +643,12 @@ impl App {
             MouseButton::Other(_) => return,
         };
         let pressed = state == ElementState::Pressed;
-        let inside =
-            self.view
-                .as_ref()
-                .zip(self.pointer.position)
-                .is_some_and(|(view, position)| {
-                    view.viewport()
-                        .and_then(|viewport| viewport.fraction_at(position.x, position.y))
-                        .is_some()
-                });
+        let inside = self
+            .input_viewport()
+            .zip(self.pointer.position)
+            .is_some_and(|(viewport, position)| {
+                viewport.fraction_at(position.x, position.y).is_some()
+            });
         // A press in the bars around the picture does nothing; a release always counts
         // when that button was actually pressed on the target.
         if pressed && !inside {
