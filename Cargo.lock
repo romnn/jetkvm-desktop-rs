@@ -2189,6 +2189,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "jetkvm-desktop-device",
  "parking_lot 0.13.0",
  "rumqttc",
  "serde",
@@ -2203,6 +2204,24 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+]
+
+[[package]]
+name = "jetkvm-desktop-device"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "color-eyre",
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "parking_lot 0.13.0",
+ "serde_json",
+ "str0m",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
 ]
 
 [[package]]

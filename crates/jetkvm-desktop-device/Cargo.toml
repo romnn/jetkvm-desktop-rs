@@ -1,0 +1,27 @@
+[package]
+name = "jetkvm-desktop-device"
+description = "Stands in for a JetKVM device, for tests and to try the app without one"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+base64 = "0.23.1"
+color-eyre = "0.6.5"
+futures-util = "0.3.34"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", default-features = false, features = ["server", "http1"] }
+hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"] }
+parking_lot = "0.13.0"
+serde_json = "1.0.154"
+str0m = { version = "0.26.0", default-features = false, features = ["aws-lc-rs"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
+tokio-tungstenite = "0.30.0"
+tracing = "0.1.44"
+
+[lints]
+workspace = true
