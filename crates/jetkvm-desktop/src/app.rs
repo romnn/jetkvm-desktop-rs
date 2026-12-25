@@ -300,6 +300,19 @@ impl App {
         }
     }
 
+    /// Takes over the session's newest statistics, if they changed since the last time.
+    fn take_statistics(&mut self) {
+        let newest = self
+            .statistics
+            .as_mut()
+            .filter(|statistics| statistics.has_changed().unwrap_or(false))
+            .and_then(|statistics| *statistics.borrow_and_update());
+        if let Some(statistics) = newest {
+            self.measure(statistics);
+            self.update_side();
+        }
+    }
+
     /// Takes what the current session's device reported since the window last did, and returns
     /// whether there was anything.
     fn take_device_state(&mut self) -> bool {
@@ -1367,18 +1380,7 @@ impl ApplicationHandler<UserEvent> for App {
                 return;
             }
             // Only the HUD and the side window show it, neither of which redraws the viewer.
-            UserEvent::Statistics => {
-                let newest = self
-                    .statistics
-                    .as_mut()
-                    .filter(|statistics| statistics.has_changed().unwrap_or(false))
-                    .and_then(|statistics| *statistics.borrow_and_update());
-                if let Some(statistics) = newest {
-                    self.measure(statistics);
-                    self.update_side();
-                }
-                return;
-            }
+            UserEvent::Statistics => return self.take_statistics(),
             UserEvent::Session {
                 session,
                 output,
