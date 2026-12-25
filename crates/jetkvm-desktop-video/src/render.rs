@@ -266,20 +266,23 @@ impl VideoRenderer {
         self.drawn.as_ref().map(|drawn| drawn.size)
     }
 
-    /// Whether the picture drawn is in images the decoder copied it into, which go back to
-    /// the decoder when the picture is replaced.
+    /// Whether the picture drawn is in images the decoder reuses when the picture is
+    /// replaced, as Linux's Vulkan pool does.
     ///
     /// Such a picture may be replaced only once the GPU has finished every draw submitted
     /// so far, as the decoder writes the images again.
+    /// Pictures whose backing stays alive through `wgpu`'s own resource lifetime tracking,
+    /// such as macOS's Metal textures, return `false`.
     #[must_use]
     pub fn draws_decoder_images(&self) -> bool {
-        matches!(
-            self.drawn,
-            Some(Drawn {
-                source: Source::Gpu(_),
-                ..
-            })
-        )
+        platform::GpuPicture::REUSES_IMAGES
+            && matches!(
+                self.drawn,
+                Some(Drawn {
+                    source: Source::Gpu(_),
+                    ..
+                })
+            )
     }
 
     /// Makes `frame` the picture to draw, replacing the one drawn, and returns whether it

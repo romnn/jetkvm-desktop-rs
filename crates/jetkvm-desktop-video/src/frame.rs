@@ -105,9 +105,9 @@ pub enum ColorMatrix {
 
 /// A decoded picture, owning whatever memory backs it.
 ///
-/// The storage is private to the platform's decoder: images on the GPU that the decoder
-/// copied the picture into, or NV12 planes in host memory, which on macOS is a locked
-/// CoreVideo pixel buffer the GPU shares.
+/// The storage is private to the platform's decoder: GPU images the decoder copied into on
+/// Linux, Metal textures wrapping a CoreVideo pixel buffer on macOS, or NV12 / planar planes
+/// in host memory.
 /// Dropping the frame releases that storage, so the renderer keeps a frame alive until its
 /// GPU work no longer needs it.
 pub struct DecodedFrame {

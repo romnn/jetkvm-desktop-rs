@@ -20,8 +20,8 @@ cfg_select! {
     target_os = "macos" => {
         #[expect(
             unsafe_code,
-            reason = "VideoToolbox, CoreMedia and CoreVideo are C frameworks reached through \
-                      raw FFI"
+            reason = "VideoToolbox, CoreMedia, CoreVideo and wgpu's Metal HAL are reached \
+                      through unsafe FFI"
         )]
         pub(crate) mod macos;
         pub(crate) use macos as platform;
@@ -32,8 +32,9 @@ cfg_select! {
     }
 }
 
-// Every decoder but Linux's `vulkan` backend hands its pictures over in host memory.
-#[cfg(any(not(target_os = "linux"), not(feature = "vulkan")))]
+// Every decoder except Linux's `vulkan` backend and macOS's Metal import hands every picture
+// over in host memory.
+#[cfg(not(any(all(target_os = "linux", feature = "vulkan"), target_os = "macos")))]
 mod host_only;
 // Every hardware decoder reads the NAL units of Annex B access units and keeps the stream's
 // parameter sets by ID.

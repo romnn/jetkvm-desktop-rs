@@ -157,6 +157,10 @@ pub(crate) struct GpuPicture {
 }
 
 impl GpuPicture {
+    /// Dropping a Vulkan picture returns its image set to the decoder's pool for the next
+    /// copy, so the renderer replaces it only once the GPU has finished sampling it.
+    pub(crate) const REUSES_IMAGES: bool = true;
+
     pub(crate) fn size(&self) -> FrameSize {
         self.size
     }
