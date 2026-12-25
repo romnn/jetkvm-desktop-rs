@@ -16,6 +16,11 @@ root = "jetkvm-desktop-cast"
 crates = ["winit", "wgpu", "egui", "egui-*", "jetkvm-desktop-client", "jetkvm-desktop-video", "jetkvm-desktop-ffmpeg-sys", "str0m"]
 reason = "the cast crate streams to TVs and knows no window, renderer, decoder, UI or JetKVM"
 
+[[tool.cargo.forbid]]
+root = "jetkvm-desktop-device"
+crates = ["jetkvm-desktop-*"]
+reason = "the device's stand-in writes the protocol out itself, so that a mistake of the client's does not agree with itself"
+
 [[tool.cargo.restrict]]
 crate = "winit"
 only = ["jetkvm-desktop"]
@@ -83,5 +88,5 @@ reason = "only the app crate plays audio"
 
 [[tool.cargo.restrict]]
 crate = "str0m"
-only = ["jetkvm-desktop-client"]
-reason = "only the client speaks WebRTC"
+only = ["jetkvm-desktop-client", "jetkvm-desktop-device"]
+reason = "only the client and the device that stands in for its counterpart speak WebRTC"

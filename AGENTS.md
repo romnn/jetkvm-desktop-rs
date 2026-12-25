@@ -13,6 +13,8 @@
   and egui.
 - `crates/jetkvm-desktop-offscreen`: draws with wgpu into an offscreen target and reads it back,
   for the renderer's GPU tests and its scaling benchmark only.
+- `crates/jetkvm-desktop-device`: stands in for a device, for tests of whole sessions and to try the
+  app without one.
 
 ## Decisions
 
@@ -61,9 +63,12 @@ on every pull request.
 
 Both take over the device from any other client while they run.
 
-Without a device, `cargo run --example device -p jetkvm-desktop-client -- <clip.h265>` stands in for
-one that sends a video file in a loop, for the app to connect to at `127.0.0.1:8080`.
-It ignores input and refuses every call, and its own documentation has the command that makes a clip.
+Without a device, `cargo run -p jetkvm-desktop-device -- <clip.h265>` stands in for one that sends a
+video file in a loop, for the app to connect to at `127.0.0.1:8080`.
+It prints the input it gets and refuses every call, and its own documentation has the command that
+makes a clip.
+Tests of whole sessions use the same crate as a library, as in
+`crates/jetkvm-desktop-client/tests/device.rs`; the answers to calls are the test's.
 
 To try only the stream to a TV, run
 `cargo run --release --example clip -p jetkvm-desktop-cast -- <clip> <folder> [name of a TV]`, which

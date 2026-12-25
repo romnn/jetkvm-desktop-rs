@@ -1,0 +1,300 @@
+//! Whole sessions with a stand-in for the device.
+
+use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+use std::time::Duration;
+
+use googletest::prelude::*;
+use jetkvm_desktop_client::address::DeviceAddress;
+use jetkvm_desktop_client::auth::{self, Login, LoginError};
+use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage};
+use jetkvm_desktop_client::rpc::RpcError;
+use jetkvm_desktop_client::session::{
+    CallError, Cipher, CloseReason, ConnectError, EncodedFrame, Session, SessionEvent,
+    SessionOptions, VideoCodecs,
+};
+use jetkvm_desktop_device::{
+    Device, DeviceOptions, End, Event, HidInput, VideoCodec, VideoFrame, Viewer,
+};
+use serde_json::json;
+use tokio::sync::mpsc::UnboundedReceiver;
+
+/// How long a step of a test may take before it counts as failed.
+const STEP_LIMIT: Duration = Duration::from_secs(5);
+
+/// The client's side of a session.
+struct Client {
+    session: Session,
+    events: UnboundedReceiver<SessionEvent>,
+    video: Receiver<EncodedFrame>,
+}
+
+impl Client {
+    async fn connect(
+        address: &DeviceAddress,
+        login: Option<Login>,
+    ) -> std::result::Result<Self, ConnectError> {
+        let options = SessionOptions {
+            address: address.clone(),
+            codecs: VideoCodecs {
+                h265: true,
+                h264: true,
+            },
+            cipher: Cipher::default(),
+            login,
+            statistics: false,
+            tap: None,
+        };
+        let (frames, video) = std::sync::mpsc::sync_channel(8);
+        let (session, events) = Session::connect(options, frames, None).await?;
+        Ok(Self {
+            session,
+            events,
+            video,
+        })
+    }
+
+    /// Waits until input reaches the device.
+    async fn ready(&mut self) -> googletest::Result<()> {
+        loop {
+            if matches!(
+                within(self.events.recv()).await?.or_fail()?,
+                SessionEvent::InputReady
+            ) {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Waits for the reason the session ended for.
+    async fn closed(&mut self) -> googletest::Result<CloseReason> {
+        loop {
+            if let SessionEvent::Closed(reason) = within(self.events.recv()).await?.or_fail()? {
+                return Ok(reason);
+            }
+        }
+    }
+
+    fn key(&self, key: u8, pressed: bool) {
+        self.session.send_hid(ClientMessage::Keypress {
+            key: KeyUsage(key),
+            pressed,
+        });
+    }
+}
+
+async fn within<T>(step: impl Future<Output = T>) -> googletest::Result<T> {
+    Ok(tokio::time::timeout(STEP_LIMIT, step).await?)
+}
+
+/// Starts a session with `device` and returns both sides of it, ready for input.
+async fn session(device: &mut Device) -> googletest::Result<(Client, Viewer)> {
+    let address = device.address().to_string().parse()?;
+    let mut client = Client::connect(&address, None).await?;
+    let mut viewer = within(device.accept()).await?.or_fail()?;
+    client.ready().await?;
+    assert_that!(
+        within(viewer.next()).await?,
+        some(matches_pattern!(Event::Ready))
+    );
+    Ok((client, viewer))
+}
+
+/// Waits for the next input other than a keep-alive.
+async fn input(viewer: &mut Viewer) -> googletest::Result<HidInput> {
+    loop {
+        match within(viewer.next()).await?.or_fail()? {
+            Event::Input(HidInput::KeepAlive) => {}
+            Event::Input(input) => return Ok(input),
+            other => fail!("expected input and got {other:?}")?,
+        }
+    }
+}
+
+/// Returns the last input before the viewer left.
+async fn last_input(viewer: &mut Viewer) -> googletest::Result<Option<HidInput>> {
+    let mut last = None;
+    while let Some(event) = within(viewer.next()).await? {
+        if let Event::Input(input) = event {
+            last = Some(input);
+        }
+    }
+    Ok(last)
+}
+
+const NOTHING_HELD: HidInput = HidInput::Keyboard {
+    modifiers: 0,
+    keys: Vec::new(),
+};
+
+/// A device lets go of a held key when it hears nothing for a moment, as during a stall.
+/// The key is pressed again, the one the device still holds is not, and leaving releases both.
+#[gtest]
+#[tokio::test]
+async fn a_key_the_device_let_go_of_is_pressed_again() -> googletest::Result<()> {
+    let mut device = Device::start(DeviceOptions::default()).await?;
+    let (client, mut viewer) = session(&mut device).await?;
+    let [lost, held] = [0x04, 0x05];
+    for key in [lost, held] {
+        client.key(key, true);
+        assert_that!(
+            input(&mut viewer).await?,
+            eq(&HidInput::Key { key, pressed: true })
+        );
+    }
+
+    viewer.keys_down(0, &[lost, held]);
+    viewer.keys_down(0, &[held]);
+    assert_that!(
+        input(&mut viewer).await?,
+        eq(&HidInput::Key {
+            key: lost,
+            pressed: true
+        })
+    );
+
+    client.session.close();
+    assert_that!(last_input(&mut viewer).await?, some(eq(&NOTHING_HELD)));
+    Ok(())
+}
+
+/// A second viewer ends the first one's session, which lets go of its keys before it leaves.
+#[gtest]
+#[tokio::test]
+async fn a_second_viewer_takes_over() -> googletest::Result<()> {
+    let mut device = Device::start(DeviceOptions::default()).await?;
+    let (mut first, mut first_viewer) = session(&mut device).await?;
+    first.key(0x04, true);
+    input(&mut first_viewer).await?;
+
+    let (second, mut second_viewer) = session(&mut device).await?;
+    assert_that!(first.closed().await?, eq(&CloseReason::TakenOver));
+    assert_that!(
+        last_input(&mut first_viewer).await?,
+        some(eq(&NOTHING_HELD))
+    );
+
+    second.key(0x05, true);
+    assert_that!(
+        input(&mut second_viewer).await?,
+        eq(&HidInput::Key {
+            key: 0x05,
+            pressed: true
+        })
+    );
+    Ok(())
+}
+
+/// A device with a password lets nobody in without a login, and once that login expired, not
+/// with it either.
+#[gtest]
+#[tokio::test]
+async fn an_expired_login_needs_the_password_again() -> googletest::Result<()> {
+    let options = DeviceOptions {
+        password: Some("open sesame".into()),
+        ..DeviceOptions::default()
+    };
+    let mut device = Device::start(options).await?;
+    let address = device.address().to_string().parse()?;
+    let refused = Client::connect(&address, None).await;
+    assert_that!(
+        refused.err(),
+        some(matches_pattern!(ConnectError::PasswordRequired))
+    );
+    assert_that!(
+        auth::login(&address, "open says me").await,
+        err(matches_pattern!(LoginError::WrongPassword))
+    );
+
+    let login = auth::login(&address, "open sesame").await?;
+    let mut client = Client::connect(&address, Some(login.clone())).await?;
+    let viewer = within(device.accept()).await?.or_fail()?;
+    client.ready().await?;
+    viewer.end(End::LoginExpired);
+    assert_that!(client.closed().await?, eq(&CloseReason::SessionExpired));
+
+    let refused = Client::connect(&address, Some(login)).await;
+    assert_that!(
+        refused.err(),
+        some(matches_pattern!(ConnectError::PasswordRequired))
+    );
+    Ok(())
+}
+
+/// Answers find their calls in any order, and a method the device does not know is an error.
+#[gtest]
+#[tokio::test]
+async fn answers_find_their_calls() -> googletest::Result<()> {
+    let mut device = Device::start(DeviceOptions::default()).await?;
+    let (client, mut viewer) = session(&mut device).await?;
+    let session = &client.session;
+    let (first, second, unknown, answered) = tokio::join!(
+        session.call("testEcho", json!({"text": "first"})),
+        session.call("testEcho", json!({"text": "second"})),
+        session.call("testUnknown", json!({})),
+        echo_the_last_first(&mut viewer, 3),
+    );
+    answered?;
+    assert_that!(first, ok(eq(&json!({"text": "first"}))));
+    assert_that!(second, ok(eq(&json!({"text": "second"}))));
+    assert_that!(
+        unknown,
+        err(matches_pattern!(CallError::Rpc(matches_pattern!(
+            RpcError {
+                code: eq(&-32601),
+                ..
+            }
+        ))))
+    );
+    Ok(())
+}
+
+/// Waits for `count` calls of the test's methods, then answers from the last to the first.
+async fn echo_the_last_first(viewer: &mut Viewer, count: usize) -> googletest::Result<()> {
+    let mut calls = Vec::new();
+    while calls.len() < count {
+        match within(viewer.next()).await?.or_fail()? {
+            Event::Call(call) if call.method().starts_with("test") => calls.push(call),
+            _ => {}
+        }
+    }
+    while let Some(call) = calls.pop() {
+        if call.method() == "testEcho" {
+            let params = call.params().clone();
+            call.succeed(&params);
+        }
+    }
+    Ok(())
+}
+
+/// Pictures arrive whole, and the client's request for a keyframe reaches the device.
+#[gtest]
+#[tokio::test]
+async fn pictures_arrive_as_they_were_sent() -> googletest::Result<()> {
+    let mut device = Device::start(DeviceOptions::default()).await?;
+    let (client, mut viewer) = session(&mut device).await?;
+    // The parameter sets and a keyframe of several packets.
+    let sets = [
+        0, 0, 0, 1, 0x40, 1, 1, 0, 0, 0, 1, 0x42, 1, 1, 0, 0, 0, 1, 0x44, 1, 1,
+    ];
+    let slice = [&[0, 0, 0, 1, 0x26, 1, 0xaf][..], &[0x55; 5000]].concat();
+    let picture: Arc<[u8]> = [&sets[..], &slice].concat().into();
+    viewer.send_video(VideoFrame {
+        codec: VideoCodec::H265,
+        time_90khz: 0,
+        data: Arc::clone(&picture),
+    });
+    let Client { session, video, .. } = client;
+    let received = tokio::task::spawn_blocking(move || video.recv_timeout(STEP_LIMIT)).await??;
+    assert_that!(received.data.as_ref(), eq(picture.as_ref()));
+
+    session.request_keyframe();
+    loop {
+        if matches!(
+            within(viewer.next()).await?.or_fail()?,
+            Event::KeyframeRequest
+        ) {
+            return Ok(());
+        }
+    }
+}
