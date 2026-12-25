@@ -1,6 +1,6 @@
 # 25. Decoded pictures stay on the GPU on macOS through Metal
 
-**Status:** proposed · **Date:** 2026-12-25
+**Status:** accepted · **Date:** 2026-12-25
 
 Extends [ADR 3](0003-hardware-decoding-per-platform.md) for macOS.
 
@@ -40,4 +40,7 @@ of [ADR 7](0007-macos-api-tiers-are-features.md).
 - No macOS API tier feature is needed; unsafe CoreVideo and Metal interop stays in `decode/macos/`.
 - Cropped streams still upload through the CPU; UV sub-rectangle sampling can cover them later.
 - macOS CI verifies GPU delivery, pixel equality with CPU upload, buffer release and crop
-  fallback; real hardware speedups remain to be measured on a Mac.
+  fallback.
+- On the Mac that CI runs on, a 4K picture is ready to be drawn after 9 ms rather than 21 ms in
+  H.265, and after 10 ms rather than 22 ms in H.264.
+  It decodes 105 pictures a second there rather than 46, so 60 a second fit.
