@@ -12,7 +12,7 @@ use tokio::sync::watch;
 
 use crate::Codec;
 use crate::moonlight::identity::{Certificate, Identity};
-use crate::moonlight::pairing::{Pairing, PairingError};
+use crate::moonlight::pairing::{Answer, Pairing, PairingError};
 use crate::moonlight::stream::Stream;
 use crate::report::Report;
 
@@ -114,33 +114,35 @@ impl<'a> Host<'a> {
         self.state.borrow().identity.is_paired(certificate)
     }
 
-    /// Starts `pairing` the TV at `tv` once the user has entered the PIN it shows; returns
+    /// Starts pairing the TV at `tv` once the user has entered the PIN it shows; returns
     /// whether they did, and `false` at once while another TV waits for its own.
-    pub(crate) async fn start_pairing(&self, tv: IpAddr, mut pairing: Pairing) -> bool {
+    pub(crate) async fn start_pairing(
+        &self,
+        tv: IpAddr,
+        certificate: Certificate,
+        salt: [u8; 16],
+    ) -> bool {
         // A TV that gives up closes its connection, which drops this future.
-        let Some(pin) = self.report.ask_pin().await else {
+        let pin = self.report.ask_pin().await;
+        let Some(pairing) = pin.and_then(|pin| Pairing::new(certificate, salt, &pin)) else {
             return false;
         };
-        pairing.enter_pin(&pin);
         self.state.borrow_mut().pairing = Some(Underway { tv, pairing });
         true
     }
 
-    /// Runs one step of the pairing the TV at `tv` has underway.
+    /// Runs one step of the pairing the TV at `tv` has underway, which ends if the step fails.
     pub(crate) fn pairing_step(
         &self,
         tv: IpAddr,
-        step: impl FnOnce(&mut Pairing, &Identity) -> Result<Vec<u8>, PairingError>,
+        step: impl FnOnce(Pairing, &Identity) -> Result<Answer, PairingError>,
     ) -> Result<Vec<u8>, PairingError> {
         let mut state = self.state.borrow_mut();
-        let State {
-            identity, pairing, ..
-        } = &mut *state;
-        let underway = pairing.as_mut();
-        let underway = underway
-            .filter(|underway| underway.tv == tv)
-            .ok_or(PairingError::Unexpected)?;
-        step(&mut underway.pairing, identity)
+        let underway = state.pairing.take_if(|underway| underway.tv == tv);
+        let pairing = underway.ok_or(PairingError::Unexpected)?.pairing;
+        let Answer { message, pairing } = step(pairing, &state.identity)?;
+        state.pairing = Some(Underway { tv, pairing });
+        Ok(message)
     }
 
     /// Ends the pairing of the TV at `tv`, which `secret` must prove, and remembers the TV.

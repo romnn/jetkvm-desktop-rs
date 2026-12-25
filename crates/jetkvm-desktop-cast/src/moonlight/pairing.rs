@@ -19,7 +19,7 @@ const BLOCK: usize = 16;
 /// Why a pairing ended.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum PairingError {
-    /// A message came before the one it answers, or has the wrong size.
+    /// A message is not the one that comes next, or has the wrong size.
     #[error("the TV sent an unexpected message")]
     Unexpected,
     /// The TV does not know the PIN, or is not the one that asked to pair.
@@ -33,71 +33,110 @@ pub(crate) enum PairingError {
     Crypto,
 }
 
-/// A pairing underway with one TV.
+/// A pairing underway with one TV, whose PIN the user has entered.
+///
+/// Every step takes it and returns it for the next one, so none can be repeated, and one that
+/// fails ends the pairing.
 pub(crate) struct Pairing {
     tv: Certificate,
-    salt: [u8; BLOCK],
-    key: Option<[u8; BLOCK]>,
-    /// The computer's secret and its challenge to the TV.
-    sent: Option<([u8; BLOCK], [u8; BLOCK])>,
-    /// What the TV committed to, before it learned the computer's secret.
-    commitment: Option<Vec<u8>>,
+    key: [u8; BLOCK],
+    awaited: Awaited,
+}
+
+/// The one message of the TV that the pairing takes next.
+enum Awaited {
+    Challenge,
+    Commitment {
+        /// The computer's secret, which stays unknown to the TV until it has committed to its own.
+        secret: [u8; BLOCK],
+        /// The computer's challenge to the TV.
+        challenge: [u8; BLOCK],
+    },
+    Secret {
+        challenge: [u8; BLOCK],
+        commitment: Vec<u8>,
+    },
+}
+
+/// What a step answers the TV, and the pairing after it.
+pub(crate) struct Answer {
+    pub(crate) message: Vec<u8>,
+    pub(crate) pairing: Pairing,
 }
 
 impl Pairing {
-    pub(crate) fn new(tv: Certificate, salt: [u8; BLOCK]) -> Self {
-        Self {
+    /// Starts pairing the TV with the certificate `tv` that shows `pin`.
+    pub(crate) fn new(tv: Certificate, salt: [u8; BLOCK], pin: &str) -> Option<Self> {
+        let hash = digest(&SHA256, &[&salt, pin.as_bytes()].concat());
+        Some(Self {
             tv,
-            salt,
-            key: None,
-            sent: None,
-            commitment: None,
-        }
-    }
-
-    /// Takes the PIN the user read off the TV.
-    pub(crate) fn enter_pin(&mut self, pin: &str) {
-        let hash = digest(&SHA256, &[&self.salt, pin.as_bytes()].concat());
-        self.key = hash.as_ref().first_chunk().copied();
+            key: hash.as_ref().first_chunk().copied()?,
+            awaited: Awaited::Challenge,
+        })
     }
 
     /// Answers the TV's challenge, and challenges the TV.
     pub(crate) fn answer_challenge(
-        &mut self,
+        self,
         identity: &Identity,
         challenge: &[u8],
-    ) -> Result<Vec<u8>, PairingError> {
-        let key = self.key.ok_or(PairingError::Unexpected)?;
+    ) -> Result<Answer, PairingError> {
+        let Awaited::Challenge = self.awaited else {
+            return Err(PairingError::Unexpected);
+        };
         let (secret, own_challenge) = (random()?, random()?);
-        let challenge = decrypt(&key, challenge)?;
+        let challenge = decrypt(&self.key, challenge)?;
         let proof = [&challenge, identity.certificate().signature(), &secret].concat();
         let answer = [digest(&SHA256, &proof).as_ref(), &own_challenge].concat();
-        self.sent = Some((secret, own_challenge));
-        encrypt(&key, &answer)
+        Ok(Answer {
+            message: encrypt(&self.key, &answer)?,
+            pairing: Self {
+                awaited: Awaited::Commitment {
+                    secret,
+                    challenge: own_challenge,
+                },
+                ..self
+            },
+        })
     }
 
     /// Takes the TV's commitment, and reveals the computer's secret, signed.
     pub(crate) fn reveal_secret(
-        &mut self,
+        self,
         identity: &Identity,
         commitment: &[u8],
-    ) -> Result<Vec<u8>, PairingError> {
-        let key = self.key.ok_or(PairingError::Unexpected)?;
-        let (secret, _) = self.sent.ok_or(PairingError::Unexpected)?;
-        self.commitment = Some(decrypt(&key, commitment)?);
+    ) -> Result<Answer, PairingError> {
+        let Awaited::Commitment { secret, challenge } = self.awaited else {
+            return Err(PairingError::Unexpected);
+        };
+        let commitment = decrypt(&self.key, commitment)?;
         let signature = identity.sign(&secret).ok_or(PairingError::Crypto)?;
-        Ok([secret.as_slice(), &signature].concat())
+        Ok(Answer {
+            message: [secret.as_slice(), &signature].concat(),
+            pairing: Self {
+                awaited: Awaited::Secret {
+                    challenge,
+                    commitment,
+                },
+                ..self
+            },
+        })
     }
 
     /// Checks the TV's secret against its commitment, and returns its certificate, which it
     /// now has proven to own.
     pub(crate) fn finish(self, secret: &[u8]) -> Result<Certificate, PairingError> {
-        let (_, own_challenge) = self.sent.ok_or(PairingError::Unexpected)?;
-        let commitment = self.commitment.ok_or(PairingError::Unexpected)?;
+        let Awaited::Secret {
+            challenge,
+            commitment,
+        } = self.awaited
+        else {
+            return Err(PairingError::Unexpected);
+        };
         let (secret, signature) = secret
             .split_at_checked(BLOCK)
             .ok_or(PairingError::Unexpected)?;
-        let proof = [&own_challenge, self.tv.signature(), secret].concat();
+        let proof = [&challenge, self.tv.signature(), secret].concat();
         let proven = digest(&SHA256, &proof).as_ref() == commitment;
         if proven && self.tv.signed(secret, signature) {
             Ok(self.tv)
@@ -146,17 +185,18 @@ mod tests {
         shown: &str,
         entered: &str,
     ) -> googletest::Result<std::result::Result<Certificate, PairingError>> {
-        let mut pairing = Pairing::new(tv.certificate().clone(), SALT);
-        pairing.enter_pin(entered);
+        let pairing = Pairing::new(tv.certificate().clone(), SALT, entered).or_fail()?;
         let hash = digest(&SHA256, &[&SALT, shown.as_bytes()].concat());
         let key: &[u8; BLOCK] = hash.as_ref().first_chunk().or_fail()?;
 
-        let answer = pairing.answer_challenge(computer, &encrypt(key, &[1; BLOCK])?)?;
-        let answer = decrypt(key, &answer)?;
+        let Answer { message, pairing } =
+            pairing.answer_challenge(computer, &encrypt(key, &[1; BLOCK])?)?;
+        let answer = decrypt(key, &message)?;
         let (_, challenge) = answer.split_at_checked(32).or_fail()?;
         let secret = [3; BLOCK];
         let proof = [challenge, tv.certificate().signature(), &secret].concat();
-        pairing.reveal_secret(computer, &encrypt(key, digest(&SHA256, &proof).as_ref())?)?;
+        let commitment = encrypt(key, digest(&SHA256, &proof).as_ref())?;
+        let Answer { pairing, .. } = pairing.reveal_secret(computer, &commitment)?;
         let signature = tv.sign(&secret).or_fail()?;
         Ok(pairing.finish(&[secret.as_slice(), &signature].concat()))
     }
@@ -178,18 +218,18 @@ mod tests {
         Ok(())
     }
 
-    /// Nothing is answered before the user entered a PIN, or out of order.
+    /// A pairing takes only the message that comes next.
     #[test]
     fn steps_out_of_order_are_refused() -> googletest::Result<()> {
         let directory = tempfile::tempdir()?;
         let computer = Identity::open(&directory.path().join("computer.pem"))?;
-        let mut pairing = Pairing::new(computer.certificate().clone(), SALT);
-        let refused = err(eq(&PairingError::Unexpected));
-        assert_that!(pairing.answer_challenge(&computer, &[0; BLOCK]), refused);
-        pairing.enter_pin("1234");
-        let refused = err(eq(&PairingError::Unexpected));
-        assert_that!(pairing.reveal_secret(&computer, &[0; 32]), refused);
-        assert_that!(pairing.finish(&[0; 32]), err(eq(&PairingError::Unexpected)));
+        let begin = || Pairing::new(computer.certificate().clone(), SALT, "1234").or_fail();
+        let revealed = begin()?.reveal_secret(&computer, &[0; 32]);
+        assert_that!(revealed.err(), some(eq(&PairingError::Unexpected)));
+        assert_that!(
+            begin()?.finish(&[0; 32]),
+            err(eq(&PairingError::Unexpected))
+        );
         Ok(())
     }
 }
