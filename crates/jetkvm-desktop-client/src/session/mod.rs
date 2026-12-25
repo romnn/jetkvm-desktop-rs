@@ -936,7 +936,7 @@ impl Peer {
                     .check()
                     .map_err(|backlog| CloseReason::Disconnected(backlog.to_string())),
                 _ = keep_alive.tick(), if keys_held => {
-                    self.hid.admit(ClientMessage::KeypressKeepAlive);
+                    self.hid.keep_alive(&self.delivered, Instant::now());
                     Ok(())
                 }
             };
@@ -1276,8 +1276,11 @@ impl Peer {
                         self.emit(SessionEvent::InputReady);
                     }
                 }
-                // The window shows neither the target's LEDs nor the keys it holds.
-                Ok(_) => {}
+                Ok(DeviceMessage::KeysDown { keys, .. }) => {
+                    self.delivered.set_reported(keys);
+                }
+                // The window does not show the target's LEDs, and the client starts no macros.
+                Ok(DeviceMessage::KeyboardLeds(_) | DeviceMessage::MacroState { .. }) => {}
                 Err(err) => tracing::warn!(%err, "ignored hid message"),
             }
         }

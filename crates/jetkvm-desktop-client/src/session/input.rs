@@ -1,7 +1,7 @@
 //! The session's HID input: the bounded queue the app admits reports into, and the input
 //! state the reports SCTP has taken leave on the target.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -19,6 +19,13 @@ pub(super) const QUEUE_LIMIT: usize = 256;
 /// against the 110 moves a second of a fast sweep; the moves left over replayed late.
 /// 60 a second matches the stream's frame rate, so no position the picture could show is lost.
 pub(super) const MOTION_INTERVAL: Duration = Duration::from_micros(16_667);
+
+/// How long after its press a key that is still held here is pressed again, once the device no
+/// longer holds it.
+///
+/// By then most systems repeat a held key, so the new press is no more than that.
+/// An earlier one could type the character of a slow tap twice.
+const REPEAT_DELAY: Duration = Duration::from_millis(500);
 
 /// HID reports waiting for SCTP, in the order they were admitted.
 ///
@@ -113,10 +120,13 @@ pub(super) struct Backlog;
 /// What the target holds after the reports SCTP has taken.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct InputState {
-    keys: HashSet<KeyUsage>,
+    /// The ordinary keys, and when SCTP took the last press of each.
+    keys: HashMap<KeyUsage, Instant>,
     modifiers: Modifiers,
     buttons: MouseButtons,
     position: Option<(AbsoluteCoordinate, AbsoluteCoordinate)>,
+    /// The ordinary keys the device last reported as down.
+    reported: Vec<KeyUsage>,
 }
 
 /// The usages of the eight modifier keys, from left control to right GUI, in the order of
@@ -159,6 +169,20 @@ impl HidQueue {
         });
     }
 
+    /// Keeps the keys `delivered` holds down on the target, and presses those again that the
+    /// device let go of, as it does when the network holds the keep-alives back.
+    ///
+    /// Such a press goes ahead of the waiting reports, which may have a release of the same key.
+    pub(super) fn keep_alive(&self, delivered: &InputState, now: Instant) {
+        for (&key, &pressed) in &delivered.keys {
+            if !delivered.reported.contains(&key) && now.duration_since(pressed) >= REPEAT_DELAY {
+                tracing::debug!(?key, "the device let go of a held key; pressing it again");
+                self.push_front(ClientMessage::Keypress { key, pressed: true });
+            }
+        }
+        self.admit(ClientMessage::KeypressKeepAlive);
+    }
+
     /// Starts admitting the app's reports, once the HID handshake completed.
     pub(super) fn open(&self) {
         self.waiting.lock().open = true;
@@ -199,7 +223,7 @@ impl HidQueue {
                 if matches!(message, ClientMessage::Pointer { .. }) {
                     waiting.pointer_sent = Some(now);
                 }
-                delivered.apply(&message);
+                delivered.apply(&message, now);
             }
             any_taken = true;
         }
@@ -226,6 +250,7 @@ impl HidQueue {
             modifiers,
             buttons,
             position,
+            reported: _,
         } = delivered;
         let keyboard = (!keys.is_empty() || *modifiers != Modifiers::default()).then(|| {
             ClientMessage::KeyboardReport {
@@ -261,7 +286,12 @@ impl InputState {
         !self.keys.is_empty()
     }
 
-    fn apply(&mut self, message: &ClientMessage) {
+    /// Takes the device's report of the ordinary keys it holds.
+    pub(super) fn set_reported(&mut self, keys: Vec<KeyUsage>) {
+        self.reported = keys;
+    }
+
+    fn apply(&mut self, message: &ClientMessage, now: Instant) {
         match message {
             ClientMessage::Keypress { key, pressed } => {
                 if let Some(bit) = key.0.checked_sub(*MODIFIER_USAGES.start())
@@ -274,14 +304,14 @@ impl InputState {
                         self.modifiers.0 & !mask
                     };
                 } else if *pressed {
-                    self.keys.insert(*key);
+                    self.keys.insert(*key, now);
                 } else {
                     self.keys.remove(key);
                 }
             }
             ClientMessage::KeyboardReport { modifiers, keys } => {
                 self.modifiers = *modifiers;
-                self.keys = keys.iter().copied().collect();
+                self.keys = keys.iter().map(|key| (*key, now)).collect();
             }
             ClientMessage::Pointer { x, y, buttons } => {
                 self.buttons = *buttons;
@@ -501,6 +531,42 @@ mod tests {
         assert_that!(
             take_all(&queue, &mut delivered, Instant::now()),
             len(eq(QUEUE_LIMIT))
+        );
+    }
+
+    /// A held key the device let go of is pressed again once the target would repeat it, ahead of
+    /// its waiting release, while a key the device still holds is only kept alive.
+    #[test]
+    fn a_key_the_device_let_go_of_is_pressed_again() {
+        let [lost, held] = [0x04, 0x05].map(KeyUsage);
+        let keypress = |key, pressed| ClientMessage::Keypress { key, pressed };
+        let keep_alive = ClientMessage::KeypressKeepAlive.encode();
+        let mut delivered = InputState::default();
+        let queue = open_queue(&mut delivered);
+        let start = Instant::now();
+        queue.admit(keypress(lost, true));
+        queue.admit(keypress(held, true));
+        take_all(&queue, &mut delivered, start);
+        delivered.set_reported(vec![held]);
+
+        // A tap may still end, which must not type twice.
+        let tap = start + Duration::from_millis(200);
+        queue.keep_alive(&delivered, tap);
+        assert_that!(
+            take_all(&queue, &mut delivered, tap),
+            eq(&vec![keep_alive.clone()])
+        );
+
+        let repeat = start + REPEAT_DELAY;
+        queue.admit(keypress(lost, false));
+        queue.keep_alive(&delivered, repeat);
+        assert_that!(
+            take_all(&queue, &mut delivered, repeat),
+            eq(&vec![
+                keypress(lost, true).encode(),
+                keypress(lost, false).encode(),
+                keep_alive,
+            ])
         );
     }
 }
