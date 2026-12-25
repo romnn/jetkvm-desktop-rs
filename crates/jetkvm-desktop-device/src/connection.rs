@@ -88,7 +88,12 @@ struct Link {
 }
 
 /// Lets a viewer in and serves its session until one of them ends it.
-pub(crate) async fn serve(stream: TcpStream, lock: Arc<Lock>, seat: &Seat) -> eyre::Result<()> {
+pub(crate) async fn serve(
+    stream: TcpStream,
+    lock: Arc<Lock>,
+    seat: &Seat,
+    ice_lite: bool,
+) -> eyre::Result<()> {
     // A listener for IPv6 can give an IPv4 address in IPv6 form, which no candidate has.
     let udp = UdpSocket::bind((stream.local_addr()?.ip().to_canonical(), 0)).await?;
     let upgraded = tokio_tungstenite::accept_hdr_async(stream, |request: &Request, response| {
@@ -115,6 +120,7 @@ pub(crate) async fn serve(stream: TcpStream, lock: Arc<Lock>, seat: &Seat) -> ey
     };
     let mut rtc = Box::new(
         Rtc::builder()
+            .set_ice_lite(ice_lite)
             .clear_codecs()
             .enable_h264(true)
             .enable_h265(true)
@@ -238,6 +244,7 @@ impl Session {
                         self.rpc.waiting.push_back(notification.to_string().into_bytes());
                         self.leave_by = Some(Instant::now() + LEAVE_TIMEOUT);
                     }
+                    Command::FallSilent => return std::future::pending().await,
                     Command::ExpireLogin => {
                         self.lock.expire();
                         let frame = CloseFrame {

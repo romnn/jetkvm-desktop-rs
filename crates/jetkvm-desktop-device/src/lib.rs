@@ -39,6 +39,9 @@ pub struct DeviceOptions {
     pub address: SocketAddr,
     /// The password viewers log in with, or `None` for a device without one.
     pub password: Option<String>,
+    /// Whether it leaves it to the viewer to check the connection (ICE lite), as OS Services
+    /// does and a JetKVM does not.
+    pub ice_lite: bool,
 }
 
 impl Default for DeviceOptions {
@@ -46,6 +49,7 @@ impl Default for DeviceOptions {
         Self {
             address: (Ipv4Addr::LOCALHOST, 0).into(),
             password: None,
+            ice_lite: false,
         }
     }
 }
@@ -75,7 +79,7 @@ impl Device {
         let lock = Arc::new(Lock::new(options.password));
         let seat = Arc::new(Seat::new(entered));
         let mut listener = JoinSet::new();
-        listener.spawn(listen(socket, lock, seat));
+        listener.spawn(listen(socket, lock, seat, options.ice_lite));
         Ok(Self {
             address,
             viewers,
@@ -98,14 +102,14 @@ impl Device {
 }
 
 /// Serves every connection until the listener's task is dropped, and the connections with it.
-async fn listen(socket: TcpListener, lock: Arc<Lock>, seat: Arc<Seat>) {
+async fn listen(socket: TcpListener, lock: Arc<Lock>, seat: Arc<Seat>, ice_lite: bool) {
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
             Some(_) = connections.join_next() => {}
             accepted = socket.accept() => match accepted {
                 Ok((stream, _)) => {
-                    connections.spawn(serve(stream, Arc::clone(&lock), Arc::clone(&seat)));
+                    connections.spawn(serve(stream, Arc::clone(&lock), Arc::clone(&seat), ice_lite));
                 }
                 Err(err) => {
                     tracing::error!(%err, "the listener failed");
@@ -117,11 +121,11 @@ async fn listen(socket: TcpListener, lock: Arc<Lock>, seat: Arc<Seat>) {
 }
 
 /// Serves a login or a session, whichever the connection begins with.
-async fn serve(stream: TcpStream, lock: Arc<Lock>, seat: Arc<Seat>) {
+async fn serve(stream: TcpStream, lock: Arc<Lock>, seat: Arc<Seat>, ice_lite: bool) {
     let mut method = [0; 4];
     let served = match stream.peek(&mut method).await {
         Ok(_) if method == *b"POST" => login::serve(stream, &lock).await,
-        Ok(_) => connection::serve(stream, lock, &seat).await,
+        Ok(_) => connection::serve(stream, lock, &seat, ice_lite).await,
         Err(err) => Err(err.into()),
     };
     if let Err(err) = served {

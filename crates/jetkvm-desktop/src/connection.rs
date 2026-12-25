@@ -31,6 +31,9 @@ use crate::{Hardware, UserEvent, WindowGone, WindowProxy};
 const FIRST_RETRY: Duration = Duration::from_millis(500);
 const LAST_RETRY: Duration = Duration::from_secs(10);
 
+/// How long OS Services may be silent before the JetKVM takes over.
+const SILENCE_LIMIT: Duration = Duration::from_secs(2);
+
 /// How long a session must stay connected before a disconnect resets the reconnect backoff.
 ///
 /// It is longer beside a JetKVM, so that OS Services that keeps failing does not keep changing
@@ -415,6 +418,8 @@ impl Link<'_> {
             login,
             statistics: true,
             tap: Some(tap),
+            // Without the other way to go to, giving up early gains nothing.
+            silence_limit: (self.way == Way::Direct).then_some(SILENCE_LIMIT),
         }
     }
 
@@ -745,6 +750,7 @@ mod tests {
             let options = DeviceOptions {
                 address,
                 password: None,
+                ice_lite: state["source"] == "guest",
             };
             let mut device = Device::start(options).await?;
             let address = device.address();

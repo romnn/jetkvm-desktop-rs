@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use googletest::prelude::*;
 use jetkvm_desktop_client::address::DeviceAddress;
@@ -32,6 +32,15 @@ impl Client {
         address: &DeviceAddress,
         login: Option<Login>,
     ) -> std::result::Result<Self, ConnectError> {
+        Self::connect_within(None, address, login).await
+    }
+
+    /// Connects with this limit for the device's silence.
+    async fn connect_within(
+        silence_limit: Option<Duration>,
+        address: &DeviceAddress,
+        login: Option<Login>,
+    ) -> std::result::Result<Self, ConnectError> {
         let options = SessionOptions {
             address: address.clone(),
             codecs: VideoCodecs {
@@ -42,6 +51,7 @@ impl Client {
             login,
             statistics: false,
             tap: None,
+            silence_limit,
         };
         let (frames, video) = std::sync::mpsc::sync_channel(8);
         let (session, events) = Session::connect(options, frames, None).await?;
@@ -314,4 +324,32 @@ async fn pictures_arrive_as_they_were_sent() -> googletest::Result<()> {
             return Ok(());
         }
     }
+}
+
+/// A device that has nothing to say keeps its session, and one that is gone without a word loses
+/// it after the limit.
+#[gtest]
+#[tokio::test]
+async fn a_silent_device_is_given_up() -> googletest::Result<()> {
+    let limit = Duration::from_secs(1);
+    // A device that checks the connection itself has 15 seconds after its last check.
+    let options = DeviceOptions {
+        ice_lite: true,
+        ..DeviceOptions::default()
+    };
+    let mut device = Device::start(options).await?;
+    let address = device.address().to_string().parse()?;
+    let mut client = Client::connect_within(Some(limit), &address, None).await?;
+    let viewer = within(device.accept()).await?.or_fail()?;
+    client.ready().await?;
+
+    let ended = tokio::time::timeout(2 * limit, client.closed()).await;
+    expect_that!(ended.is_err(), eq(true));
+
+    viewer.fall_silent();
+    let silent_since = Instant::now();
+    let reason = client.closed().await?;
+    expect_that!(reason, matches_pattern!(CloseReason::Disconnected(_)));
+    expect_that!(silent_since.elapsed(), lt(2 * limit));
+    Ok(())
 }

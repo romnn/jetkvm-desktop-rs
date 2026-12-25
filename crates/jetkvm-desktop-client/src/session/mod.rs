@@ -160,6 +160,12 @@ pub struct SessionOptions {
     pub statistics: bool,
     /// What takes the session's media too, beside its decoder and player.
     pub tap: Option<Arc<dyn Tap>>,
+    /// How long the device may be silent before the session ends with
+    /// [`CloseReason::Disconnected`]; without a limit, that takes about half a minute.
+    ///
+    /// It holds for a device that leaves it to this side to check the connection (ICE lite), as OS
+    /// Services does; a JetKVM checks it too, and has at least 15 seconds after its last check.
+    pub silence_limit: Option<Duration>,
 }
 
 /// A second taker of a session's media, such as a TV.
@@ -452,6 +458,7 @@ impl Session {
             login,
             statistics,
             tap,
+            silence_limit,
         } = options;
         let mut setup = Setup::start();
         let addresses = setup.step(resolve(&address)).await?;
@@ -486,7 +493,14 @@ impl Session {
         let (udp, local_address) = bind_media_socket(local_ip)
             .await
             .map_err(ConnectError::Socket)?;
-        let mut rtc = peer_connection(codecs, cipher, audio.is_some(), statistics, local_address)?;
+        let mut rtc = peer_connection(
+            codecs,
+            cipher,
+            audio.is_some(),
+            statistics,
+            silence_limit,
+            local_address,
+        )?;
         let Some(Offer {
             video_mid,
             audio,
@@ -1503,6 +1517,7 @@ fn peer_connection(
     cipher: Cipher,
     audio: bool,
     statistics: bool,
+    silence_limit: Option<Duration>,
     local_address: SocketAddr,
 ) -> Result<Rtc, ConnectError> {
     let mut config = Rtc::builder()
@@ -1531,6 +1546,13 @@ fn peer_connection(
                 FormatParams::default(),
             );
         }
+    }
+    if let Some(limit) = silence_limit {
+        // str0m asks the device for a sign of life once in each interval, and gives it up when
+        // the last nine have passed without one, after waiting one more for the answer.
+        let interval = limit / 10;
+        config.set_initial_stun_rto(interval);
+        config.set_max_stun_rto(interval);
     }
     let mut rtc = config.build(Instant::now());
     rtc.add_local_candidate(Candidate::host(local_address, "udp")?);
@@ -1704,6 +1726,7 @@ mod tests {
             login: None,
             statistics: false,
             tap: None,
+            silence_limit: None,
         };
         let (video, _frames) = std::sync::mpsc::sync_channel(1);
         let (session, offered): (_, googletest::Result<_>) =

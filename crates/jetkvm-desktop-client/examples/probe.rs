@@ -42,6 +42,7 @@ async fn main() -> eyre::Result<()> {
         login: None,
         statistics: false,
         tap: None,
+        silence_limit: None,
     };
     let started = Instant::now();
     let (session, mut events) = Session::connect(options, video_sender, Some(audio_sender)).await?;
