@@ -16,6 +16,7 @@ use crate::guest::Services;
 use crate::machine::{Controls, QuestionId};
 use crate::pipeline::PictureReport;
 use crate::tv;
+use crate::ways::{Preference, Way};
 
 /// Everything the side window shows, as of one moment.
 #[derive(Debug, Clone)]
@@ -33,6 +34,8 @@ pub struct Snapshot {
     pub decoder: Option<&'static str>,
     /// The device's address.
     pub address: String,
+    /// The two ways to the target, where there are two.
+    pub ways: Option<Ways>,
     /// Why the JetKVM's own numbers are missing, if they are.
     pub device_problem: Option<String>,
     /// Whether the side window stays on top, or `None` where the platform has no such thing.
@@ -42,6 +45,24 @@ pub struct Snapshot {
     pub tv: tv::State,
     /// Why the TVs the user wanted to forget are still paired, if they are.
     pub tvs_unforgotten: Option<String>,
+}
+
+/// The two ways to the target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ways {
+    pub preference: Preference,
+    pub direct: WayState,
+    pub jetkvm: WayState,
+}
+
+/// How the connection on one way is doing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WayState {
+    pub name: &'static str,
+    /// What keeps it from being ready, if anything does.
+    pub problem: Option<String>,
+    /// Whether it tries again only when the user asks it to.
+    pub gave_up: bool,
 }
 
 /// What the viewer shows.
@@ -77,6 +98,10 @@ pub enum Action {
     SetVideoRate(VideoRate),
     SetMuted(bool),
     KeepOnTop(bool),
+    /// Changes which way to the target the user wants.
+    Prefer(Preference),
+    /// Has the connection on this way, which gave up, try again.
+    Reconnect(Way),
     StreamToTvs(bool),
     /// Enters the PIN the TV of this request shows.
     EnterPin {
@@ -97,10 +122,53 @@ pub enum Action {
     },
 }
 
+impl WayState {
+    /// Tells how the connection on `way` is doing from its `status`, whether it is in use, and
+    /// what the user prefers.
+    pub fn of(way: Way, status: &Status, in_use: bool, preference: Preference) -> Self {
+        let state = |name| Self {
+            name,
+            problem: None,
+            gave_up: false,
+        };
+        let with_problem = |name, reason: &str| Self {
+            problem: Some(sentence(reason)),
+            ..state(name)
+        };
+        if way == Way::Direct && preference == Preference::JetKvm {
+            return state("Off");
+        }
+        if in_use {
+            return state("In use");
+        }
+        match status {
+            Status::Connecting => state("Connecting"),
+            Status::Connected => state(match way {
+                Way::Direct => "Waiting for a picture",
+                Way::JetKvm => "Ready",
+            }),
+            Status::Retrying { reason, .. } => with_problem("Reconnecting", reason),
+            Status::Stopped { reason, .. } => Self {
+                gave_up: true,
+                ..with_problem("Disconnected", reason)
+            },
+            Status::PasswordRequired { .. } => {
+                with_problem("Locked", "it asks for its password once you choose it")
+            }
+        }
+    }
+}
+
 impl Stream {
-    /// Tells what the viewer shows from the connection's `status`, what the device reports of
-    /// its video in `source`, and the `picture` drawn last in this session, if any.
-    pub fn of(status: &Status, source: &VideoState, picture: Option<&PictureReport>) -> Self {
+    /// Tells what the viewer shows from the `way` in use and its connection's `status`, what the
+    /// device reports of its video in `source`, and the `picture` drawn last in this session, if
+    /// any.
+    pub fn of(
+        way: Way,
+        status: &Status,
+        source: &VideoState,
+        picture: Option<&PictureReport>,
+    ) -> Self {
         let absent = |headline, text: &str| {
             Self::Absent(Absence {
                 headline,
@@ -118,14 +186,14 @@ impl Stream {
                     absent("No picture", &sentence(&error.replace('_', " ")))
                 }
                 (_, None) => absent("Connected", "Waiting for the first picture."),
-                (_, Some(picture)) => Self::Picture(Picture::of(picture, source)),
+                (_, Some(picture)) => Self::Picture(Picture::of(way, picture, source)),
             },
         }
     }
 }
 
 impl Picture {
-    fn of(report: &PictureReport, source: &VideoState) -> Self {
+    fn of(way: Way, report: &PictureReport, source: &VideoState) -> Self {
         let FrameSize { width, height } = report.size;
         let from_hdmi = source.source != "guest";
         let size = match height {
@@ -138,10 +206,11 @@ impl Picture {
         });
         Self {
             from_hdmi,
-            name: format!(
-                "{size} via {}",
-                if from_hdmi { "HDMI" } else { "OS Services" }
-            ),
+            name: match way {
+                Way::Direct => format!("{size} direct"),
+                Way::JetKvm if from_hdmi => format!("{size} via HDMI"),
+                Way::JetKvm => format!("{size} via OS Services"),
+            },
             format: format!("{width} × {height}, {:.0} Hz{codec}", source.fps),
         }
     }
@@ -200,7 +269,12 @@ mod tests {
     fn a_picture_names_its_source() {
         let hdmi = source("physical", None);
         expect_that!(
-            Stream::of(&Status::Connected, &hdmi, Some(&report(1920, 1080))),
+            Stream::of(
+                Way::JetKvm,
+                &Status::Connected,
+                &hdmi,
+                Some(&report(1920, 1080))
+            ),
             eq(&Stream::Picture(Picture {
                 from_hdmi: true,
                 name: "1080p via HDMI".into(),
@@ -208,13 +282,76 @@ mod tests {
             }))
         );
         let guest = source("guest", None);
-        expect_that!(
-            Stream::of(&Status::Connected, &guest, Some(&report(3840, 2160))),
-            matches_pattern!(Stream::Picture(field!(
-                Picture.name,
-                eq("4K via OS Services")
-            )))
-        );
+        for (way, name) in [
+            (Way::JetKvm, "4K via OS Services"),
+            (Way::Direct, "4K direct"),
+        ] {
+            expect_that!(
+                Stream::of(way, &Status::Connected, &guest, Some(&report(3840, 2160))),
+                matches_pattern!(Stream::Picture(field!(Picture.name, eq(name))))
+            );
+        }
+    }
+
+    /// What the user chose and what is in use win over how the connection is doing, and a way
+    /// that is not ready says why.
+    #[gtest]
+    fn a_way_says_whether_it_is_ready() {
+        use Preference::{Automatic, JetKvm};
+        let refused = Status::Retrying {
+            after: std::time::Duration::from_secs(1),
+            reason: "connection refused".into(),
+        };
+        let locked = Status::PasswordRequired {
+            reason: None,
+            password: None,
+        };
+        for (way, status, in_use, preference, name, problem) in [
+            (
+                Way::Direct,
+                &Status::Connected,
+                true,
+                Automatic,
+                "In use",
+                None,
+            ),
+            (
+                Way::JetKvm,
+                &Status::Connected,
+                false,
+                Automatic,
+                "Ready",
+                None,
+            ),
+            (Way::Direct, &refused, false, JetKvm, "Off", None),
+            (
+                Way::Direct,
+                &refused,
+                false,
+                Automatic,
+                "Reconnecting",
+                Some("Connection refused."),
+            ),
+            (
+                Way::JetKvm,
+                &locked,
+                false,
+                Automatic,
+                "Locked",
+                Some("It asks for its password once you choose it."),
+            ),
+        ] {
+            let expected = WayState {
+                name,
+                problem: problem.map(Into::into),
+                gave_up: false,
+            };
+            expect_that!(
+                WayState::of(way, status, in_use, preference),
+                eq(&expected),
+                "{way:?} {status:?}"
+            );
+        }
     }
 
     /// A picture drawn earlier never hides that there is none now.
@@ -222,7 +359,10 @@ mod tests {
     fn what_went_wrong_wins_over_the_last_picture() {
         let last = report(1920, 1080);
         let headline = |status: &Status, source: &VideoState, picture| match Stream::of(
-            status, source, picture,
+            Way::JetKvm,
+            status,
+            source,
+            picture,
         ) {
             Stream::Absent(absence) => format!("{}: {}", absence.headline, absence.text),
             Stream::Picture(picture) => picture.name,

@@ -5,14 +5,13 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use jetkvm_desktop_client::audio::{AudioCodec, EncodedAudio};
-use winit::event_loop::EventLoopProxy;
 
 use super::playout::Playout;
 use super::safety::{self, Identities};
 use super::system::{Stream, System};
 use super::usb::Usb;
 use super::{AudioStatus, Control, DeviceSettings, Output};
-use crate::UserEvent;
+use crate::{UserEvent, WindowProxy};
 
 /// How long the player waits for a packet before it looks after the output.
 const TICK: Duration = Duration::from_millis(20);
@@ -84,7 +83,7 @@ enum State {
 
 /// The player's state, all owned by its thread.
 struct Player {
-    proxy: EventLoopProxy<UserEvent>,
+    window: WindowProxy,
     usb: Usb,
     /// The connected device's settings, once read.
     settings: Option<DeviceSettings>,
@@ -101,13 +100,9 @@ struct Player {
 
 /// Plays the session's `packets` until the session ends, taking `controls` from the
 /// connection and the window, and reporting its state to the window.
-pub fn run(
-    packets: &Receiver<EncodedAudio>,
-    controls: &Receiver<Control>,
-    proxy: EventLoopProxy<UserEvent>,
-) {
+pub fn run(packets: &Receiver<EncodedAudio>, controls: &Receiver<Control>, window: WindowProxy) {
     let mut player = Player {
-        proxy,
+        window,
         usb: Usb::open(),
         settings: None,
         allowed: None,
@@ -295,7 +290,7 @@ impl Player {
         };
         if self.published.as_ref() != Some(&status) {
             self.published = Some(status.clone());
-            if self.proxy.send_event(UserEvent::Audio(status)).is_err() {
+            if self.window.send_event(UserEvent::Audio(status)).is_err() {
                 tracing::debug!("audio status after the window closed");
             }
         }

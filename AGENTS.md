@@ -67,6 +67,7 @@ Without a device, `cargo run -p jetkvm-desktop-device -- <clip.h265>` stands in 
 video file in a loop, for the app to connect to at `127.0.0.1:8080`.
 It prints the input it gets and refuses every call, and its own documentation has the command that
 makes a clip.
+A second one at another address stands in for OS Services on the target, named with `--direct`.
 Tests of whole sessions use the same crate as a library, as in
 `crates/jetkvm-desktop-client/tests/device.rs`; the answers to calls are the test's.
 

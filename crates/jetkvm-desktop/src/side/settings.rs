@@ -11,6 +11,7 @@ use super::view::{INSET, TEXT, floating, write, write_short};
 use crate::audio::AudioStatus;
 use crate::guest::{LOW_VIDEO_RATE, Services, video_rate_name};
 use crate::tv;
+use crate::ways::{Preference, Way};
 
 const ROW_HEIGHT: f32 = 38.0;
 const PADDING: f32 = 12.0;
@@ -128,12 +129,53 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
         };
         group(ui, "Window", vec![row], palette, actions);
     }
-    let row = Row {
+    connection(ui, snapshot, palette, actions);
+    ui.add_space(INSET);
+}
+
+/// Shows the address, and where there are two ways to the target, which one the user wants and
+/// how both are doing.
+fn connection(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut Vec<Action>) {
+    let mut rows = Vec::new();
+    let mut problems = Vec::new();
+    if let Some(ways) = &snapshot.ways {
+        let choice = |name: &str, preference| Choice {
+            name: name.into(),
+            current: ways.preference == preference,
+            action: Action::Prefer(preference),
+        };
+        rows.push(Row {
+            name: "Preferred",
+            value: Value::Choice(vec![
+                choice("Direct", Preference::Automatic),
+                choice("JetKVM", Preference::JetKvm),
+            ]),
+        });
+        for (name, way, state) in [
+            ("Direct", Way::Direct, &ways.direct),
+            ("JetKVM", Way::JetKvm, &ways.jetkvm),
+        ] {
+            let value = if state.gave_up {
+                Value::Button {
+                    id: Id::unique(("reconnect", name)),
+                    label: "Reconnect",
+                    action: Action::Reconnect(way),
+                }
+            } else {
+                Value::Text(state.name)
+            };
+            rows.push(Row { name, value });
+            problems.extend(state.problem.as_ref().map(|problem| (name, problem)));
+        }
+    }
+    rows.push(Row {
         name: "Address",
         value: Value::Text(&snapshot.address),
-    };
-    group(ui, "Connection", vec![row], palette, actions);
-    ui.add_space(INSET);
+    });
+    group(ui, "Connection", rows, palette, actions);
+    for (name, problem) in problems {
+        note(ui, &format!("{name}: {problem}"), palette);
+    }
 }
 
 /// Shows the switch for streaming to TVs, the TVs there are, and what one needs from the user.
@@ -330,10 +372,11 @@ fn group(
 /// Draws `label` at the right edge of `row`; returns whether the user clicked it.
 fn button(ui: &Ui, row: Rect, id: Id, label: &str, palette: &Palette) -> bool {
     let response = ui.interact(row, id, Sense::click());
+    // Its color tells it from the plain text of other rows.
     let ink = if response.hovered() {
         palette.ink
     } else {
-        palette.quiet
+        palette.accent
     };
     let (at, align) = (row.right_center(), Align2::RIGHT_CENTER);
     write(ui, at, align, label, Face::Regular, TEXT, ink);

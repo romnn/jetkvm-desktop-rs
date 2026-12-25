@@ -85,6 +85,8 @@ struct Contents {
 #[derive(Debug)]
 struct Connection {
     address: DeviceAddress,
+    /// The address of OS Services on the target, beside its JetKVM's.
+    direct: Option<DeviceAddress>,
     /// What differs from the settings for every JetKVM.
     settings: Settings,
 }
@@ -136,12 +138,14 @@ impl Contents {
 }
 
 impl Connection {
-    /// Reads `address` apart from the rest, so that [`Settings`] can refuse unknown keys.
+    /// Reads the addresses apart from the rest, so that [`Settings`] can refuse unknown keys.
     fn from_table(mut table: Table) -> Result<Self, Error> {
         #[derive(Deserialize)]
         struct Addressed {
             #[serde(deserialize_with = "address")]
             address: DeviceAddress,
+            #[serde(default, deserialize_with = "optional_address")]
+            direct: Option<DeviceAddress>,
         }
 
         fn address<'de, D: Deserializer<'de>>(deserializer: D) -> Result<DeviceAddress, D::Error> {
@@ -150,10 +154,18 @@ impl Connection {
                 .map_err(D::Error::custom)
         }
 
-        let Addressed { address } = from_document(DocumentMut::from(table.clone()))?;
+        fn optional_address<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<DeviceAddress>, D::Error> {
+            address(deserializer).map(Some)
+        }
+
+        let Addressed { address, direct } = from_document(DocumentMut::from(table.clone()))?;
         table.remove("address");
+        table.remove("direct");
         Ok(Self {
             address,
+            direct,
             settings: from_document(DocumentMut::from(table))?,
         })
     }
@@ -177,6 +189,8 @@ pub struct Config {
 #[derive(Debug)]
 pub struct Target {
     pub address: DeviceAddress,
+    /// The address of OS Services on the target, beside its JetKVM's.
+    pub direct: Option<DeviceAddress>,
     pub settings: Settings,
     pub place: Place,
 }
@@ -260,6 +274,7 @@ impl Config {
         let own = found.map(|(_, connection)| connection.settings.clone());
         Ok(Target {
             address,
+            direct: found.and_then(|(_, connection)| connection.direct.clone()),
             settings: own.unwrap_or_default().or(every.clone()),
             place: Place {
                 path: self.path.clone(),
@@ -351,6 +366,7 @@ mod tests {
 
         [connections.office]
         address = "192.168.1.50"
+        direct = "office.example.ts.net:8080"
         scaling = "area"
 
         [connections]
@@ -375,10 +391,11 @@ mod tests {
             always_on_top: Some(true),
             ..Settings::default()
         };
-        for (target, address, connection, settings) in [
+        for (target, address, direct, connection, settings) in [
             (
                 "office",
                 "192.168.1.50",
+                Some("office.example.ts.net:8080"),
                 Some("office"),
                 Settings {
                     scaling: Some(Scaling::Area),
@@ -388,16 +405,19 @@ mod tests {
             (
                 "http://homelab.local:8080/",
                 "homelab.local:8080",
+                None,
                 Some("homelab"),
                 Settings {
                     audio: Some(false),
                     ..every.clone()
                 },
             ),
-            ("192.168.1.51", "192.168.1.51", None, every),
+            ("192.168.1.51", "192.168.1.51", None, None, every),
         ] {
             let found = config.find(target)?;
             expect_that!(found.address.to_string(), eq(address), "{target}");
+            let found_direct = found.direct.map(|direct| direct.to_string());
+            expect_that!(found_direct.as_deref(), eq(direct), "{target}");
             expect_that!(
                 found.place.connection.as_deref(),
                 eq(connection),
@@ -469,6 +489,15 @@ mod tests {
                     address = "https://jetkvm.local"
                 "#},
                 2,
+                "over http, not https",
+            ),
+            (
+                indoc! {r#"
+                    [connections.office]
+                    address = "jetkvm.local"
+                    direct = "https://office.local"
+                "#},
+                3,
                 "over http, not https",
             ),
             (
@@ -600,6 +629,7 @@ mod tests {
 
                 [connections.office]
                 address = "192.168.1.50"
+                direct = "office.example.ts.net:8080"
                 scaling = "area"
                 always-on-top = false
 

@@ -6,6 +6,7 @@
 //!
 //! It listens at `127.0.0.1:8080` unless told otherwise, prints the input it gets and refuses
 //! every call.
+//! A second one at another address plays the direct way to the same target, for `--direct`.
 //! The file is Annex B with an access unit delimiter before every picture and a keyframe only at
 //! its start, as from this command:
 //!
@@ -20,6 +21,7 @@ use std::time::Duration;
 
 use color_eyre::eyre::{self, OptionExt as _};
 use jetkvm_desktop_device::{Device, DeviceOptions, Event, HidInput, VideoFrame, Viewer};
+use serde_json::json;
 use tokio::time::MissedTickBehavior;
 
 /// The start code and header of an H.265 access unit delimiter.
@@ -70,6 +72,10 @@ async fn main() -> eyre::Result<()> {
                 // The file has a keyframe only at its start.
                 Some(Event::KeyframeRequest) => next_picture = 0,
                 Some(Event::Ready) => {
+                    if let Some(viewer) = &viewer {
+                        let state = json!({"ready": true, "fps": rate});
+                        viewer.notify("videoInputState", &state);
+                    }
                     playing = true;
                     next_picture = 0;
                 }

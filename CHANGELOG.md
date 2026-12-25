@@ -26,6 +26,11 @@
   does not queue fast motion and play it back late; a key, wheel or button goes out at once.
   A device too busy to take that many, as one sending 4K OS Services video over its own Tailscale,
   still falls behind.
+- **A direct connection to the target,** without the JetKVM in between, where
+  [this fork of OS Services](https://github.com/romnn/os-services) runs there: name its address with
+  `--direct` or as `direct` in the settings file.
+  The JetKVM powers the target and plays its sound meanwhile, and takes over as soon as the direct
+  connection fails, or when you choose it in the settings.
 - **The pointer stays on the monitor you see** when the target has several and OS Services sends one
   of them, instead of moving across all of them.
   OS Services has to say where that monitor is, which so far only

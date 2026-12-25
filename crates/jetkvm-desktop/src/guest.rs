@@ -42,6 +42,8 @@ impl Services {
             }
             Some(services) if services.enabled && services.connected => Self::Connected,
             Some(services) if services.enabled => Self::NotConnected,
+            // OS Services itself, without a JetKVM in between, reports nothing of the kind.
+            None if state.source == "guest" => Self::Connected,
             _ => Self::Off,
         }
     }

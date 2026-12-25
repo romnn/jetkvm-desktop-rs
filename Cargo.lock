@@ -2115,6 +2115,7 @@ dependencies = [
  "indoc",
  "jetkvm-desktop-cast",
  "jetkvm-desktop-client",
+ "jetkvm-desktop-device",
  "jetkvm-desktop-offscreen",
  "jetkvm-desktop-video",
  "libc",

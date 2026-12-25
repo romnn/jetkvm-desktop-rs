@@ -856,6 +856,9 @@ impl Peer {
             opened.end(ChannelEnd::Closed);
         }
         self.emit(SessionEvent::Closed(reason));
+        // The decoder and the player wait for more media until its senders go.
+        // ast-grep-ignore: no-explicit-drop
+        drop(self);
         match tokio::time::timeout(WS_CLOSE_TIMEOUT, socket.close(None)).await {
             Ok(Ok(())) => {}
             Ok(Err(err)) => tracing::debug!(%err, "closing signaling failed"),

@@ -1,6 +1,7 @@
 //! Shows the stream on a TV: hands the media of each session to a [`Cast`], while the user
 //! wants one.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use color_eyre::eyre;
@@ -212,7 +213,7 @@ pub struct Outlet {
     feed: OnceLock<Feed<EncodedAudio>>,
 }
 
-impl Tap for Outlet {
+impl Outlet {
     fn video(&self, unit: &EncodedFrame, contiguous: bool) {
         if let Some(feed) = self.feed.get() {
             feed.picture(Picture {
@@ -232,6 +233,42 @@ impl Tap for Outlet {
         if let Some(feed) = self.feed.get() {
             feed.sound(packet.clone());
         }
+    }
+}
+
+/// Hands the media of one session to the TVs, its video only while it is the one in use.
+#[derive(Debug)]
+pub struct SessionTap {
+    outlet: Arc<Outlet>,
+    in_use: AtomicBool,
+    /// Whether this session has handed over a picture already.
+    started: AtomicBool,
+}
+
+impl SessionTap {
+    pub fn new(outlet: Arc<Outlet>) -> Self {
+        Self {
+            outlet,
+            in_use: AtomicBool::new(false),
+            started: AtomicBool::new(false),
+        }
+    }
+
+    pub fn set_in_use(&self, in_use: bool) {
+        self.in_use.store(in_use, Ordering::Relaxed);
+    }
+}
+
+impl Tap for SessionTap {
+    fn video(&self, unit: &EncodedFrame, contiguous: bool) {
+        if self.in_use.load(Ordering::Relaxed) {
+            let follows = self.started.swap(true, Ordering::Relaxed);
+            self.outlet.video(unit, contiguous && follows);
+        }
+    }
+
+    fn audio(&self, packet: &EncodedAudio) {
+        self.outlet.audio(packet);
     }
 }
 
