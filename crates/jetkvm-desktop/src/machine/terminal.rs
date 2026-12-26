@@ -90,14 +90,20 @@ async fn wait_for_offer(session: &Session) -> eyre::Result<()> {
     if offered {
         return Ok(());
     }
-    let services = Services::of(&states.borrow().video);
-    eyre::bail!(match services {
+    let video = states.borrow().video.clone();
+    eyre::bail!(match Services::of(&video) {
         Services::Off => "OS Services is off in the device's settings".to_owned(),
         Services::AwaitingApproval { fingerprint } => format!(
             "OS Services waits for approval on the target, for the device with the \
              fingerprint {fingerprint}"
         ),
         Services::NotConnected => "OS Services is not connected to the device".to_owned(),
+        // Without a JetKVM in between, nothing reports the state of OS Services.
+        Services::Connected if video.os_services.is_none() => {
+            "OS Services on the target was started without --terminal, which lets viewers open a \
+             shell"
+                .to_owned()
+        }
         Services::Connected => "the target's OS Services offers no terminal".to_owned(),
     })
 }

@@ -366,7 +366,8 @@ jetkvm-desktop machine terminal 192.168.1.50
 ```
 
 - **Without a JetKVM** it works the same, at the address of a computer that takes a
-  [direct connection](#direct-connection): `jetkvm-desktop machine terminal office.example.ts.net:8080`.
+  [direct connection](#direct-connection), if OS Services was started there with `--terminal`:
+  `jetkvm-desktop machine terminal office.example.ts.net:8080`.
 - **It takes over from an open window** at the same address, as a JetKVM and OS Services each serve one
   client at a time; the window offers to reconnect afterwards.
 - **For a saved connection with both addresses**, the terminal uses the JetKVM, and a window using the
