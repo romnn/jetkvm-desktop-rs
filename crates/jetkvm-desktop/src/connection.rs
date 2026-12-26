@@ -761,11 +761,17 @@ mod tests {
     }
 
     impl StandIn {
-        /// Starts one at `address` that reports `state` as its video state.
-        async fn start(address: SocketAddr, state: serde_json::Value) -> googletest::Result<Self> {
+        /// Starts one at `address`, a `computer` or a JetKVM, that reports `state` as its video
+        /// state.
+        async fn start(
+            address: SocketAddr,
+            computer: bool,
+            state: serde_json::Value,
+        ) -> googletest::Result<Self> {
             let options = DeviceOptions {
                 address,
                 password: None,
+                computer,
             };
             let mut device = Device::start(options).await?;
             let address = device.address();
@@ -786,7 +792,7 @@ mod tests {
 
         async fn jetkvm() -> googletest::Result<Self> {
             let state = json!({"ready": true, "source": "physical"});
-            Self::start(any_port(), state).await
+            Self::start(any_port(), false, state).await
         }
 
         /// Starts OS Services that shows a picture if it is `ready`, and moves the mouse if it
@@ -798,7 +804,7 @@ mod tests {
         ) -> googletest::Result<Self> {
             let input = json!({"keyboard": true, "mouse": mouse});
             let state = json!({"ready": ready, "source": "guest", "guestInput": input});
-            Self::start(address, state).await
+            Self::start(address, true, state).await
         }
 
         async fn next(&mut self) -> googletest::Result<Seen> {

@@ -5,10 +5,12 @@ use std::io::{IsTerminal as _, Write as _};
 use std::time::Duration;
 
 use color_eyre::eyre::{self, WrapErr as _};
+use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::guest::{
     Terminal, TerminalOutput, TerminalReader, TerminalWriter, set_video_paused,
 };
-use jetkvm_desktop_client::session::Session;
+use jetkvm_desktop_client::session::{Session, SessionEvent};
+use jetkvm_desktop_client::state::VideoState;
 use tokio::sync::mpsc;
 
 use super::command;
@@ -34,15 +36,21 @@ const INPUT_QUEUE: usize = 16;
 ///
 /// # Errors
 ///
-/// Fails without a terminal on stdin and stdout, when the device cannot be reached, or when the
-/// target offers no shell.
+/// Fails without a terminal on stdin and stdout, when the device cannot be reached, when the target
+/// offers no shell, or when the session ends before the shell does.
 pub fn run(target: &Target, runtime: &tokio::runtime::Runtime) -> eyre::Result<()> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         eyre::bail!("the target's shell needs a terminal on stdin and stdout");
     }
-    let session = command::open(target, true, runtime)
+    let (session, mut events) = command::open(target, true, runtime)
         .wrap_err_with(|| format!("connecting to {} failed", target.address))?;
     let result = runtime.block_on(attach(&session));
+    // The shell ends with the session, which tells why before it closes the shell's channel.
+    while let Ok(event) = events.try_recv() {
+        if let SessionEvent::Closed(reason) = event {
+            eyre::bail!("the session ended: {reason}");
+        }
+    }
     session.close();
     runtime.block_on(session.closed());
     let reason = result?;
@@ -80,13 +88,18 @@ async fn attach(session: &Session) -> eyre::Result<String> {
 
 /// Waits until the device reports that the target offers a terminal.
 async fn wait_for_offer(session: &Session) -> eyre::Result<()> {
+    // A JetKVM may still be waiting for the target's OS Services, while a computer's first report
+    // is final.
+    let is_final = |video: &VideoState| {
+        video.offers_terminal() || session.kind() == Kind::Computer && !video.source.is_empty()
+    };
     let mut states = session.device_state();
     let offered = tokio::time::timeout(
         OFFER_TIMEOUT,
-        states.wait_for(|state| state.video.offers_terminal()),
+        states.wait_for(|state| is_final(&state.video)),
     )
     .await
-    .is_ok_and(|offered| offered.is_ok());
+    .is_ok_and(|state| state.is_ok_and(|state| state.video.offers_terminal()));
     if offered {
         return Ok(());
     }
@@ -190,4 +203,51 @@ async fn show_output(mut reader: TerminalReader<'_>) -> eyre::Result<String> {
         }
     }
     Ok(String::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    use googletest::prelude::*;
+    use jetkvm_desktop_client::address::DeviceAddress;
+    use jetkvm_desktop_client::session::{Cipher, SessionOptions, VideoCodecs};
+    use jetkvm_desktop_device::{Device, DeviceOptions};
+    use serde_json::json;
+
+    /// A computer that offers no terminal is not waited for, as it would have said so by then.
+    #[gtest]
+    #[tokio::test]
+    async fn a_computer_refuses_at_once() -> googletest::Result<()> {
+        let mut device = Device::start(DeviceOptions {
+            computer: true,
+            ..DeviceOptions::default()
+        })
+        .await?;
+        let options = SessionOptions {
+            address: DeviceAddress::from(device.address()),
+            codecs: VideoCodecs {
+                h265: true,
+                h264: true,
+            },
+            video_from_computer: false,
+            cipher: Cipher::default(),
+            login: None,
+            statistics: false,
+            tap: None,
+            silence_limit: None,
+        };
+        let (video, _) = std::sync::mpsc::sync_channel(1);
+        let (session, _events) = Session::connect(options, video, None).await?;
+        let viewer = device.accept().await.or_fail()?;
+        viewer.notify("videoInputState", &json!({"source": "guest"}));
+        let asked = Instant::now();
+        expect_that!(
+            wait_for_offer(&session).await,
+            err(displays_as(contains_substring("--terminal")))
+        );
+        expect_that!(asked.elapsed(), lt(OFFER_TIMEOUT / 2));
+        Ok(())
+    }
 }

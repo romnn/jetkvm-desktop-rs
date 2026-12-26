@@ -270,7 +270,7 @@ pub enum SessionEvent {
     Connected,
     /// The HID handshake completed, so input reaches the target from now on.
     InputReady,
-    /// The session ended; nothing more follows.
+    /// The session ended; nothing more follows, and its calls and channels end after it.
     Closed(CloseReason),
 }
 
@@ -422,6 +422,7 @@ enum Command {
 /// Cloning the handle does not clone the session; every clone talks to the same task.
 #[derive(Debug, Clone)]
 pub struct Session {
+    kind: Kind,
     commands: mpsc::UnboundedSender<Command>,
     /// Asks for a keyframe, once however often it is asked before the task sends the request.
     keyframe: Arc<Notify>,
@@ -588,6 +589,7 @@ impl Session {
         tokio::spawn(peer.run(socket, udp, command_receiver));
         Ok((
             Self {
+                kind,
                 commands,
                 keyframe,
                 requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
@@ -597,6 +599,12 @@ impl Session {
             },
             event_receiver,
         ))
+    }
+
+    /// Returns what the session is with.
+    #[must_use]
+    pub fn kind(&self) -> Kind {
+        self.kind
     }
 
     /// Sends a HID report to the target.
@@ -720,6 +728,7 @@ impl Session {
         let (commands, _) = mpsc::unbounded_channel();
         let (_, statistics) = watch::channel(None);
         Self {
+            kind: Kind::JetKvm,
             commands,
             keyframe: Arc::default(),
             requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
@@ -908,13 +917,13 @@ impl Peer {
             self.graceful_close(&udp, &mut buffer).await;
         }
         tracing::info!(?reason, "session closed");
-        // Fail outstanding calls, close data channels and notify listeners before closing
+        // Notify listeners, fail outstanding calls and close data channels before closing
         // the WebSocket, so a stalled TCP teardown cannot hang callers or reconnection.
+        self.emit(SessionEvent::Closed(reason));
         drop(std::mem::take(&mut self.calls));
         for (_, opened) in self.opened.drain() {
             opened.end(ChannelEnd::Closed);
         }
-        self.emit(SessionEvent::Closed(reason));
         // The decoder and the player wait for more media until its senders go.
         // ast-grep-ignore: no-explicit-drop
         drop(self);
