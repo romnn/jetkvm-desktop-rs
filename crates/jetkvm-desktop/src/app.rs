@@ -1081,7 +1081,6 @@ impl View {
             .ok_or_else(|| color_eyre::eyre::eyre!("the surface supports no format"))?;
         let present_mode = present_mode(&capabilities);
         let info = adapter.get_info();
-        // Vulkan video decodes only beside a renderer on Vulkan, which Windows may lack.
         tracing::info!(
             ?format,
             ?present_mode,

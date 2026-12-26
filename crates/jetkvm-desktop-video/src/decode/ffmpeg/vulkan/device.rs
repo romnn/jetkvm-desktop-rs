@@ -77,7 +77,7 @@ fn probe(adapter: &hal::vulkan::Adapter) -> Option<VideoSupport> {
         tracing::debug!("vulkan device below 1.3; no vulkan video");
         return None;
     }
-    // Intel's driver for Windows decodes H.264 and H.265 to corrupted pictures and reports no error:
+    // Some of Intel's Windows drivers corrupt H.264 and H.265 pictures without an error:
     // <https://github.com/IGCIT/Intel-GPU-Community-Issue-Tracker-IGCIT/issues/1488>.
     if cfg!(windows) && properties.vendor_id == INTEL {
         tracing::debug!("no vulkan video with intel's driver for windows");
@@ -195,7 +195,9 @@ fn open_shared(adapter: &wgpu::Adapter) -> Option<GraphicsDevice> {
         instance_extensions,
         memory,
         VideoSupport {
-            features, queues, ..
+            extensions,
+            features,
+            queues,
         },
     ) = {
         // SAFETY: the Vulkan adapter is only inspected and opened, never destroyed.
@@ -217,7 +219,6 @@ fn open_shared(adapter: &wgpu::Adapter) -> Option<GraphicsDevice> {
         };
         (open, instance.extensions().to_vec(), memory, support)
     };
-    let device_extensions = open.device.enabled_device_extensions().to_vec();
     let raw = open.device.raw_device().clone();
     // SAFETY: the device was created with one queue of the compute family, as planned.
     let compute_queue = unsafe { raw.get_device_queue(queues.compute, 0) };
@@ -245,7 +246,7 @@ fn open_shared(adapter: &wgpu::Adapter) -> Option<GraphicsDevice> {
         compute_queue,
         memory,
         instance_extensions,
-        device_extensions,
+        device_extensions: extensions,
         features,
         queues,
         decoder_queues: Mutex::new(()),

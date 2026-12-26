@@ -155,8 +155,6 @@ struct Hardware {
 /// backend's device and nothing initialized yet.
 type FramesSetup = unsafe fn(frames: *mut ffi::AVBufferRef) -> Result<(), DecodeError>;
 
-/// Returns the backends that can run here, in the order the decoder prefers them: unless
-/// `video` allows no hardware, Vulkan video and then the platform's, and software last.
 fn backends(video: &VideoContext) -> Vec<Box<dyn Backend>> {
     let mut backends: Vec<Box<dyn Backend>> = Vec::new();
     if video.acceleration() == Acceleration::Hardware {
@@ -684,8 +682,8 @@ mod tests {
     use googletest::prelude::*;
     use std::sync::atomic::AtomicUsize;
 
-    /// The FFmpeg linked has every hardware decoder of the system for both codecs, which it
-    /// lists on a machine without a GPU too.
+    /// FFmpeg lists the hardware decoders it was built with even without a GPU, and has all of the
+    /// system's for both codecs.
     #[test]
     fn ffmpeg_has_the_hardware_decoders() {
         let devices = if cfg!(windows) {

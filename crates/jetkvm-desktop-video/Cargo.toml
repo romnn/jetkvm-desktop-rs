@@ -30,7 +30,7 @@ nvdec = []
 # VAAPI on Linux, with each picture read back to host memory.
 vaapi = []
 
-# These backends exist only on Linux, and Vulkan video on Windows too.
+# NVDEC and VAAPI are for Linux only. Vulkan video runs on Windows too.
 [package.metadata.cargo-fc.target.'cfg(not(target_os = "linux"))']
 exclude_features = { add = ["nvdec", "vaapi"] }
 
