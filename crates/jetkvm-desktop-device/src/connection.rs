@@ -115,6 +115,8 @@ pub(crate) async fn serve(stream: TcpStream, lock: Arc<Lock>, seat: &Seat) -> ey
     };
     let mut rtc = Box::new(
         Rtc::builder()
+            // A viewer hears of it this often even while it sends no video, as from OS Services.
+            .set_rtcp_report_interval_video(Duration::from_millis(250))
             .clear_codecs()
             .enable_h264(true)
             .enable_h265(true)
@@ -238,6 +240,7 @@ impl Session {
                         self.rpc.waiting.push_back(notification.to_string().into_bytes());
                         self.leave_by = Some(Instant::now() + LEAVE_TIMEOUT);
                     }
+                    Command::FallSilent => return std::future::pending().await,
                     Command::ExpireLogin => {
                         self.lock.expire();
                         let frame = CloseFrame {

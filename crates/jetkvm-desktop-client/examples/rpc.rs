@@ -39,6 +39,7 @@ async fn main() -> eyre::Result<()> {
         login: None,
         statistics: false,
         tap: None,
+        silence_limit: None,
     };
     let (session, mut events) = Session::connect(options, video, None).await?;
     while let Some(event) = events.recv().await {

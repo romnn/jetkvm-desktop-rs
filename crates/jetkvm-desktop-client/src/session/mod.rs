@@ -160,6 +160,12 @@ pub struct SessionOptions {
     pub statistics: bool,
     /// What takes the session's media too, beside its decoder and player.
     pub tap: Option<Arc<dyn Tap>>,
+    /// How long nothing at all may arrive from the device before the session ends with
+    /// [`CloseReason::Disconnected`]; without a limit, that takes about half a minute.
+    ///
+    /// It is for a device that always has something to say, as OS Services, which reports on its
+    /// video four times a second even when there is none.
+    pub silence_limit: Option<Duration>,
 }
 
 /// A second taker of a session's media, such as a TV.
@@ -445,16 +451,8 @@ impl Session {
         video: SyncSender<EncodedFrame>,
         audio: Option<SyncSender<EncodedAudio>>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<SessionEvent>), ConnectError> {
-        let SessionOptions {
-            address,
-            codecs,
-            cipher,
-            login,
-            statistics,
-            tap,
-        } = options;
         let mut setup = Setup::start();
-        let addresses = setup.step(resolve(&address)).await?;
+        let addresses = setup.step(resolve(&options.address)).await?;
 
         // Signaling: the device speaks first.
         // The WebSocket handshake's future is large and runs once, so it lives on the heap
@@ -462,8 +460,8 @@ impl Session {
         let mut socket = setup
             .step(Box::pin(open_signaling(
                 &addresses,
-                &address,
-                login.as_ref(),
+                &options.address,
+                options.login.as_ref(),
             )))
             .await?;
         let device_version = setup
@@ -486,7 +484,7 @@ impl Session {
         let (udp, local_address) = bind_media_socket(local_ip)
             .await
             .map_err(ConnectError::Socket)?;
-        let mut rtc = peer_connection(codecs, cipher, audio.is_some(), statistics, local_address)?;
+        let mut rtc = peer_connection(&options, audio.is_some(), local_address)?;
         let Some(Offer {
             video_mid,
             audio,
@@ -529,10 +527,12 @@ impl Session {
             video,
             lost: false,
             audio,
-            statistics: statistics.then(|| Collector::new(published)),
+            statistics: options.statistics.then(|| Collector::new(published)),
             device_state: device_state.clone(),
             events,
-            tap,
+            tap: options.tap,
+            silence_limit: options.silence_limit,
+            heard: Instant::now(),
             tapped: false,
         };
         tokio::spawn(peer.run(socket, udp, command_receiver));
@@ -789,6 +789,10 @@ struct Peer {
     tap: Option<Arc<dyn Tap>>,
     /// Whether the tap has taken an access unit of this session.
     tapped: bool,
+    /// How long nothing may arrive before the device counts as gone.
+    silence_limit: Option<Duration>,
+    /// When something last arrived from the device.
+    heard: Instant,
 }
 
 struct OpenedChannel {
@@ -890,12 +894,12 @@ impl Peer {
                 .hid
                 .held_until()
                 .map_or(sleep_deadline, |due| sleep_deadline.min(due));
-            let setup_deadline = match &self.phase {
-                Phase::Establishing(setup) => Some(setup.deadline),
-                Phase::Ready => None,
+            let (setup_deadline, silence_deadline) = match &self.phase {
+                Phase::Establishing(setup) => (Some(setup.deadline), None),
+                Phase::Ready => (None, self.silence_limit.map(|limit| self.heard + limit)),
             };
             // One timer for every deadline.
-            let wake = [setup_deadline, self.calls.next_deadline()]
+            let wake = [setup_deadline, silence_deadline, self.calls.next_deadline()]
                 .into_iter()
                 .flatten()
                 .fold(sleep_deadline, Instant::min);
@@ -914,6 +918,18 @@ impl Peer {
                         Err(CloseReason::Disconnected(format!(
                             "the session setup stalled for {SETUP_STEP_TIMEOUT:?}"
                         )))
+                    } else if silence_deadline.is_some_and(|deadline| deadline <= now) {
+                        // After a time in which this task did not run, what arrived meanwhile
+                        // still waits in the socket.
+                        match udp.try_recv_from(buffer) {
+                            Ok((length, source)) => {
+                                self.handle_udp(buffer, length, source);
+                                Ok(())
+                            }
+                            Err(_) => Err(CloseReason::Disconnected(
+                                "nothing arrives from it any more".into(),
+                            )),
+                        }
                     } else if sleep_deadline <= now {
                         self.rtc
                             .handle_input(Input::Timeout(now))
@@ -971,8 +987,9 @@ impl Peer {
                 contents,
             },
         );
-        if let Err(err) = self.rtc.handle_input(input) {
-            tracing::warn!(%err, "dropped a datagram");
+        match self.rtc.handle_input(input) {
+            Ok(()) => self.heard = now,
+            Err(err) => tracing::warn!(%err, "dropped a datagram"),
         }
     }
 
@@ -1493,27 +1510,24 @@ impl Peer {
     }
 }
 
-/// Builds the peer connection for `codecs`, and for audio when `audio` is set, asking for
-/// `cipher` first, collecting statistics when `statistics` is set, with its one host
-/// candidate at `local_address`.
+/// Builds the peer connection that `options` ask for, and for audio when `audio` is set, with its
+/// one host candidate at `local_address`.
 ///
 /// The device sends G.722 whenever the offer lists it, and PCMU otherwise.
 fn peer_connection(
-    codecs: VideoCodecs,
-    cipher: Cipher,
+    options: &SessionOptions,
     audio: bool,
-    statistics: bool,
     local_address: SocketAddr,
 ) -> Result<Rtc, ConnectError> {
     let mut config = Rtc::builder()
         .set_sctp_max_buffered_amount(SCTP_BUFFER_BYTES)
-        .set_stats_interval(statistics.then_some(STATISTICS_INTERVAL))
+        .set_stats_interval(options.statistics.then_some(STATISTICS_INTERVAL))
         .set_reordering_size_audio(AUDIO_REORDER_PACKETS)
         .set_reordering_timeout_audio(Some(AUDIO_REORDER_TIMEOUT))
         .clear_codecs()
-        .enable_h265(codecs.h265)
-        .enable_h264(codecs.h264)
-        .set_srtp_profiles(&cipher.preference());
+        .enable_h265(options.codecs.h265)
+        .enable_h264(options.codecs.h264)
+        .set_srtp_profiles(&options.cipher.preference());
     if audio {
         // The payload types are set here rather than by str0m's defaults, which are the same,
         // because the latency log tells audio from video by them.
@@ -1704,6 +1718,7 @@ mod tests {
             login: None,
             statistics: false,
             tap: None,
+            silence_limit: None,
         };
         let (video, _frames) = std::sync::mpsc::sync_channel(1);
         let (session, offered): (_, googletest::Result<_>) =

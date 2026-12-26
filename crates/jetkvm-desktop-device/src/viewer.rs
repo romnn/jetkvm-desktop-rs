@@ -51,6 +51,8 @@ pub(crate) enum Command {
     ExpireLogin,
     /// Tells the viewer that another one took over, and lets it leave.
     TakeOver,
+    /// Says nothing more, and leaves the session open.
+    FallSilent,
 }
 
 impl Viewer {
@@ -78,6 +80,12 @@ impl Viewer {
     /// Ends the session because its login expired; the viewer needs a new one.
     pub fn expire_login(&self) {
         self.send(Command::ExpireLogin);
+    }
+
+    /// Says nothing more until the [`Device`](crate::Device) is dropped, like one whose network
+    /// or power is gone.
+    pub fn fall_silent(&self) {
+        self.send(Command::FallSilent);
     }
 
     fn send(&self, command: Command) {

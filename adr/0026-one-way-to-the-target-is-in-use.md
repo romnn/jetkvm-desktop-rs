@@ -60,8 +60,14 @@ miss a change that is over before they look.
 
 - The JetKVM takes over as soon as the direct session ends: when OS Services quits or crashes, when
   another viewer takes its place, or when the user says so.
-  A target that falls silent, as with a cut cable, is noticed only once WebRTC gives the connection up,
-  after tens of seconds.
+- A target that falls silent, as one that freezes or whose cable is cut, loses the direct session after
+  two seconds.
+  OS Services always has something to send: its pictures, and a report on them four times a second even
+  while there are none.
+  So the app gives it up once nothing at all has arrived for that long, whatever the round trip takes.
+  WebRTC's own checks could be sent more often instead, but str0m has one interval for these and for
+  connecting, and a slow path would then never get connected.
+  OS Services lets go of the keys by itself after 250 ms, and of the mouse buttons after 4 s.
 - Another client that takes the JetKVM over stops only that way; the direct one goes on, without power
   control and sound.
 - Going back to the direct way interrupts the sound for a moment, as the JetKVM is connected to anew.
