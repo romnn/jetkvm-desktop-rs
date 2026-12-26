@@ -10,7 +10,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::Stdio;
 use std::time::Duration;
 
-use futures_util::future::join_all;
+use futures_util::stream::{self, StreamExt as _};
 use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper::header::HOST;
@@ -18,7 +18,6 @@ use hyper::{Request, StatusCode};
 use if_addrs::IfAddr;
 use serde::Deserialize;
 use tokio::process::Command;
-use tokio::sync::Semaphore;
 
 use crate::address::DeviceAddress;
 use crate::http::exchange;
@@ -30,7 +29,7 @@ const PATIENCE: Duration = Duration::from_secs(3);
 /// How long Tailscale has to list the computers of the tailnet.
 const LIST_PATIENCE: Duration = Duration::from_secs(5);
 
-/// How many machines are asked at the same time.
+/// How many machines of a network are asked at the same time.
 /// macOS lets a program have no more than 256 connections and files open.
 const AT_ONCE: usize = 64;
 
@@ -69,70 +68,54 @@ pub struct Machine {
     pub kind: Kind,
 }
 
-/// Asks machines what they are, a limited number at the same time.
-#[derive(Debug)]
-pub struct Search {
-    turns: Semaphore,
+/// Asks the machine at `address` what it is; `None` when it does not answer in time, or is
+/// something else.
+pub async fn identify(address: &DeviceAddress) -> Option<Kind> {
+    ask(address, PATIENCE).await
 }
 
-impl Default for Search {
-    fn default() -> Self {
-        Self {
-            turns: Semaphore::new(AT_ONCE),
-        }
-    }
+/// Looks everywhere once, and hands over each machine as soon as it answers.
+pub async fn look_around(found: impl Fn(Machine)) {
+    let local = async {
+        let addresses = neighbours();
+        let candidates = addresses.into_iter().map(|address| Candidate {
+            name: address.to_string(),
+            address: SocketAddr::from((address, PORTS[0])).into(),
+            by_name: None,
+        });
+        ask_all(candidates, LOCAL_PATIENCE, &found).await;
+    };
+    let tailnet = async {
+        let tailnet = Tailnet::list().await.unwrap_or_default();
+        let candidates = tailnet.online().flat_map(Peer::candidates);
+        ask_all(candidates, PATIENCE, &found).await;
+    };
+    tokio::join!(local, tailnet);
 }
 
-impl Search {
-    /// Asks the machine at `address` what it is; `None` when it does not answer in time, or is
-    /// something else.
-    pub async fn identify(&self, address: &DeviceAddress) -> Option<Kind> {
-        self.ask(address, PATIENCE).await
-    }
-
-    /// Looks everywhere once, and hands over each machine as soon as it answers.
-    pub async fn look_around(&self, found: impl Fn(Machine)) {
-        let local = async {
-            let addresses = neighbours();
-            let candidates = addresses.into_iter().map(|address| Candidate {
-                name: address.to_string(),
-                address: SocketAddr::from((address, PORTS[0])).into(),
-                by_name: None,
+async fn ask_all(
+    candidates: impl Iterator<Item = Candidate>,
+    patience: Duration,
+    found: &impl Fn(Machine),
+) {
+    let ask = async |candidate: Candidate| {
+        if let Some(kind) = ask(&candidate.address, patience).await {
+            found(Machine {
+                name: candidate.name,
+                address: candidate.address,
+                by_name: candidate.by_name,
+                kind,
             });
-            self.ask_all(candidates, LOCAL_PATIENCE, &found).await;
-        };
-        let tailnet = async {
-            let tailnet = Tailnet::list().await.unwrap_or_default();
-            let candidates = tailnet.online().flat_map(Peer::candidates);
-            self.ask_all(candidates, PATIENCE, &found).await;
-        };
-        tokio::join!(local, tailnet);
-    }
+        }
+    };
+    stream::iter(candidates)
+        .for_each_concurrent(AT_ONCE, ask)
+        .await;
+}
 
-    async fn ask_all(
-        &self,
-        candidates: impl Iterator<Item = Candidate>,
-        patience: Duration,
-        found: &impl Fn(Machine),
-    ) {
-        let ask = async |candidate: Candidate| {
-            if let Some(kind) = self.ask(&candidate.address, patience).await {
-                found(Machine {
-                    name: candidate.name,
-                    address: candidate.address,
-                    by_name: candidate.by_name,
-                    kind,
-                });
-            }
-        };
-        join_all(candidates.map(ask)).await;
-    }
-
-    async fn ask(&self, address: &DeviceAddress, patience: Duration) -> Option<Kind> {
-        let _turn = self.turns.acquire().await.ok()?;
-        let status = tokio::time::timeout(patience, status(address)).await.ok()?;
-        kind(&status?)
-    }
+async fn ask(address: &DeviceAddress, patience: Duration) -> Option<Kind> {
+    let status = tokio::time::timeout(patience, status(address)).await.ok()?;
+    kind(&status?)
 }
 
 /// Reads what the machine at `address` says about itself before a login.
@@ -394,8 +377,7 @@ mod tests {
                 stream.write_all(answer.as_bytes()).await.ok();
                 std::io::Result::Ok(request.starts_with(b"GET /device/status ") && read > 0)
             };
-            let search = Search::default();
-            let (kind, asked) = tokio::join!(search.identify(&address), answer);
+            let (kind, asked) = tokio::join!(identify(&address), answer);
             expect_that!(kind, eq(expected), "{status} {body:.40}");
             expect_that!(asked, ok(eq(&true)));
         }

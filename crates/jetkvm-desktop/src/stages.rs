@@ -183,7 +183,7 @@ impl ApplicationHandler<UserEvent> for Stages<'_> {
         match &mut self.stage {
             Stage::Pick(picker) => {
                 let next = picker.on_window_event(event_loop, &event);
-                self.go_on(event_loop, next);
+                self.go_on(event_loop, Ok(next));
             }
             Stage::View(viewer) => viewer.app.window_event(event_loop, id, event),
         }

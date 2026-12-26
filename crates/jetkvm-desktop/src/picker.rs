@@ -1,6 +1,6 @@
 //! The window that asks which machine to connect to, when the app starts without one.
 //!
-//! It shows the connections in the settings file and the machines that [`Search`] finds, and takes
+//! It shows the connections in the settings file and the machines that [`discovery`] finds, and takes
 //! an address too.
 
 use std::sync::Arc;
@@ -10,7 +10,7 @@ use color_eyre::eyre;
 use egui::{Align2, CornerRadius, Id, Key, Rect, Sense, Ui, pos2, vec2};
 use futures_util::future::join_all;
 use jetkvm_desktop_client::address::AddressError;
-use jetkvm_desktop_client::discovery::{Kind, Machine, Search};
+use jetkvm_desktop_client::discovery::{self, Kind, Machine};
 use tokio::task::AbortHandle;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
@@ -135,17 +135,13 @@ impl<'a> Picker<'a> {
         self.redraw();
     }
 
-    pub fn on_window_event(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        event: &WindowEvent,
-    ) -> eyre::Result<Next> {
+    pub fn on_window_event(&mut self, event_loop: &ActiveEventLoop, event: &WindowEvent) -> Next {
         let Some(open) = &mut self.window else {
-            return Ok(Next::Ask);
+            return Next::Ask;
         };
         match event {
-            WindowEvent::CloseRequested => return Ok(Next::Quit),
-            WindowEvent::RedrawRequested if open.occluded => return Ok(Next::Ask),
+            WindowEvent::CloseRequested => return Next::Quit,
+            WindowEvent::RedrawRequested if open.occluded => return Next::Ask,
             WindowEvent::RedrawRequested => return self.draw(event_loop),
             WindowEvent::Resized(size) => open.canvas.resize(*size),
             WindowEvent::Occluded(occluded) => open.occluded = *occluded,
@@ -154,24 +150,26 @@ impl<'a> Picker<'a> {
         if open.input.on_window_event(&open.window, event).repaint {
             open.window.request_redraw();
         }
-        Ok(Next::Ask)
+        Next::Ask
     }
 
-    fn draw(&mut self, event_loop: &ActiveEventLoop) -> eyre::Result<Next> {
+    fn draw(&mut self, event_loop: &ActiveEventLoop) -> Next {
         let Some(open) = &mut self.window else {
-            return Ok(Next::Ask);
+            return Next::Ask;
         };
         let texture = match open.canvas.acquire() {
             Acquired::Texture(texture) => texture,
             Acquired::NotNow => {
                 redraw_after(event_loop, RETRY);
-                return Ok(Next::Ask);
+                return Next::Ask;
             }
-            // Only a new window gets its surface back.
             Acquired::Lost => {
-                self.window = None;
-                self.open(event_loop)?;
-                return Ok(Next::Ask);
+                match self.instance.create_surface(Arc::clone(&open.window)) {
+                    Ok(surface) => open.canvas.replace_surface(surface),
+                    Err(err) => tracing::warn!(%err, "creating the lost surface again failed"),
+                }
+                redraw_after(event_loop, RETRY);
+                return Next::Ask;
             }
         };
         let input = open.input.take_egui_input(&open.window);
@@ -186,15 +184,15 @@ impl<'a> Picker<'a> {
 
         // Without a menu bar, nothing else takes these keys on a Mac.
         if context.input(|input| {
-            input.modifiers.command && (input.key_pressed(Key::Q) || input.key_pressed(Key::W))
+            input.modifiers.mac_cmd && (input.key_pressed(Key::Q) || input.key_pressed(Key::W))
         }) {
-            return Ok(Next::Quit);
+            return Next::Quit;
         }
         let Some(picked) = picked else {
-            return Ok(Next::Ask);
+            return Next::Ask;
         };
         match self.config.find(&picked) {
-            Ok(target) => return Ok(Next::Connect(target)),
+            Ok(target) => return Next::Connect(target),
             Err(err) => {
                 // Beside the field, what is wrong with the address says it all.
                 let reason = match err.downcast_ref::<AddressError>() {
@@ -205,7 +203,7 @@ impl<'a> Picker<'a> {
                 self.redraw();
             }
         }
-        Ok(Next::Ask)
+        Next::Ask
     }
 }
 
@@ -312,19 +310,15 @@ async fn search(connections: Vec<Known>, proxy: EventLoopProxy<UserEvent>) {
             tracing::debug!("a machine was found after the app ended");
         }
     };
-    let search = Search::default();
     let ask = async |(index, known): (usize, &Known)| {
-        let answers = known
-            .addresses
-            .iter()
-            .map(|address| search.identify(address));
+        let answers = known.addresses.iter().map(discovery::identify);
         let reachable = join_all(answers).await.iter().any(Option::is_some);
         tell(Finding::Connection { index, reachable });
     };
     loop {
         tokio::join!(
             join_all(connections.iter().enumerate().map(ask)),
-            search.look_around(|machine| tell(Finding::Machine(machine))),
+            discovery::look_around(|machine| tell(Finding::Machine(machine))),
         );
         tell(Finding::Everywhere);
         tokio::time::sleep(PAUSE).await;

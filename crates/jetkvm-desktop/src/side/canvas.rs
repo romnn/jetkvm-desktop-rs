@@ -1,4 +1,4 @@
-//! Draws egui on a window of its own, beside the viewer's.
+//! Draws egui on a window that shows nothing else.
 
 use std::time::Duration;
 
@@ -72,6 +72,11 @@ impl Canvas {
             config,
             renderer,
         })
+    }
+
+    pub fn replace_surface(&mut self, surface: wgpu::Surface<'static>) {
+        surface.configure(&self.device, &self.config);
+        self.surface = surface;
     }
 
     pub fn resize(&mut self, size: PhysicalSize<u32>) {

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use googletest::prelude::*;
 use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::auth::{self, Login, LoginError};
-use jetkvm_desktop_client::discovery::{Kind, Search};
+use jetkvm_desktop_client::discovery::{Kind, identify};
 use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage};
 use jetkvm_desktop_client::rpc::RpcError;
 use jetkvm_desktop_client::session::{
@@ -337,10 +337,9 @@ async fn a_device_is_recognized() -> googletest::Result<()> {
     })
     .await?;
     let address = device.address().into();
-    let search = Search::default();
-    expect_that!(search.identify(&address).await, some(eq(Kind::JetKvm)));
+    expect_that!(identify(&address).await, some(eq(Kind::JetKvm)));
     drop(device);
-    expect_that!(search.identify(&address).await, none());
+    expect_that!(identify(&address).await, none());
     Ok(())
 }
 
