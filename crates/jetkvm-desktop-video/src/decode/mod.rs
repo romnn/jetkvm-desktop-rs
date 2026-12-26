@@ -12,7 +12,7 @@ cfg_select! {
     any(target_os = "linux", windows) => {
         #[expect(
             unsafe_code,
-            reason = "FFmpeg, and Vulkan on Linux, are C libraries reached through raw FFI"
+            reason = "FFmpeg and Vulkan are C libraries reached through raw FFI"
         )]
         pub(crate) mod ffmpeg;
         pub(crate) use ffmpeg as platform;
@@ -32,9 +32,12 @@ cfg_select! {
     }
 }
 
-// Every decoder except Linux's `vulkan` backend and macOS's Metal import hands every picture
+// Every decoder except the `vulkan` backend and macOS's Metal import hands every picture
 // over in host memory.
-#[cfg(not(any(all(target_os = "linux", feature = "vulkan"), target_os = "macos")))]
+#[cfg(not(any(
+    all(any(target_os = "linux", windows), feature = "vulkan"),
+    target_os = "macos"
+)))]
 mod host_only;
 // Every hardware decoder reads the NAL units of Annex B access units and keeps the stream's
 // parameter sets by ID.

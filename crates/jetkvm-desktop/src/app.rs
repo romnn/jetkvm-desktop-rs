@@ -1080,7 +1080,14 @@ impl View {
             .or_else(|| capabilities.formats.first().copied())
             .ok_or_else(|| color_eyre::eyre::eyre!("the surface supports no format"))?;
         let present_mode = present_mode(&capabilities);
-        tracing::info!(?format, ?present_mode, adapter = ?adapter.get_info().name, "surface ready");
+        let info = adapter.get_info();
+        tracing::info!(
+            ?format,
+            ?present_mode,
+            adapter = ?info.name,
+            api = ?info.backend,
+            "surface ready"
+        );
         let size = window.inner_size();
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,

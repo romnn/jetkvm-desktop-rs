@@ -132,21 +132,20 @@ fn command_line(command: &Command) -> OsString {
 /// `BINDGEN_EXTRA_CLANG_ARGS_<target>`, which bindgen's Cargo callbacks make the build script
 /// rerun on.
 fn generate_bindings(manifest: &Path, prefix: &Path, out: &Path, os: &str) -> eyre::Result<()> {
-    let target = if os == "windows" {
+    let mut builder = bindgen::Builder::default();
+    if os == "windows" {
         // Clang's name for a MinGW target, which knows no `gnullvm` that Rust's names carry.
-        format!(
+        builder = builder.clang_arg(format!(
             "--target={}-w64-mingw32",
             env::var("CARGO_CFG_TARGET_ARCH")?
-        )
-    } else {
-        // Vulkan's non-dispatchable handles as the `u64`s `ash` takes, which on 64-bit targets
-        // have the pointers' layout.
-        "-DVK_USE_64_BIT_PTR_DEFINES=0".to_owned()
-    };
-    bindgen::Builder::default()
+        ));
+    }
+    builder
         .header(manifest.join("wrapper.h").display().to_string())
         .clang_arg(format!("-I{}", prefix.join("include").display()))
-        .clang_arg(target)
+        // Vulkan's non-dispatchable handles as the `u64`s `ash` takes, which on 64-bit targets
+        // have the pointers' layout.
+        .clang_arg("-DVK_USE_64_BIT_PTR_DEFINES=0")
         .allowlist_item("av_.*|avcodec_.*|AV.*|FF_.*|EAGAIN")
         // Only the enums `jetkvm-desktop-video` matches on become Rust enums, which is sound
         // because the pinned FFmpeg writes only the values its headers declare.

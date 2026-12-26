@@ -1,6 +1,6 @@
 # 8. Linux decode backends, led by Vulkan video on `wgpu`'s device
 
-**Status:** proposed, partly superseded by [ADR 19](0019-every-linux-build-links-one-static-ffmpeg.md) and [ADR 22](0022-wgpu-waits-for-its-own-queue-alone.md) · **Date:** 2026-12-18
+**Status:** proposed, partly superseded by [ADR 19](0019-every-linux-build-links-one-static-ffmpeg.md) and [ADR 22](0022-wgpu-waits-for-its-own-queue-alone.md), extended to Windows by [ADR 30](0030-vulkan-video-on-windows.md) · **Date:** 2026-12-18
 
 ## Context
 

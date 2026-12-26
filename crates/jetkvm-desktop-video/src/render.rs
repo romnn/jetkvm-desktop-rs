@@ -267,7 +267,7 @@ impl VideoRenderer {
     }
 
     /// Whether the picture drawn is in images the decoder reuses when the picture is
-    /// replaced, as Linux's Vulkan pool does.
+    /// replaced, as the Vulkan pool does.
     ///
     /// Such a picture may be replaced only once the GPU has finished every draw submitted
     /// so far, as the decoder writes the images again.
