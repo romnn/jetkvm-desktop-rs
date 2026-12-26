@@ -60,8 +60,8 @@ older systems lack.
 - That ring is the only buffer: a 40 ms reserve that grows by 20 ms when the output runs dry in a
   running stream and shrinks by 5 ms after 20 quiet seconds, between 20 ms and 100 ms.
   The resampling ratio follows the reserve by at most ±0.1% to absorb the two sample clocks'
-  drift, a short loss plays as silence, and audio the output already replaced with silence, or
-  that lies too far behind, is dropped instead of played late.
+  drift, a short loss plays as silence, and audio that lies too far behind is dropped instead of
+  played late.
 - A packet that waited more than 100 ms since it arrived, as while the player stalled, is dropped
   before decoding, and the stream starts over after it.
 - The callback skips to a frame the player names and counts what it skipped, so a skip asked for

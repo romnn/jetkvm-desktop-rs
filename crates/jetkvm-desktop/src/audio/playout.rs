@@ -12,11 +12,10 @@
 //!   silence the output already played while it waited.
 //! - The target grows by 20 ms when the output ran dry in a running stream, and shrinks by
 //!   5 ms after 20 seconds without that, between 20 ms and 100 ms.
-//!   The silence played while it ran dry took the place of the late audio: as much of it as
-//!   the target did not grow by is dropped as it arrives, so a burst after a stall plays
-//!   fresh audio.
 //! - The device's and the output's sample clocks differ slightly, so the resampling ratio
 //!   follows the smoothed reserve by at most ±0.1%, and audio too far behind is skipped.
+//!   Skipping also ends the delay after a stall whose audio arrives in a burst.
+//!   Audio that comes later for good just plays later.
 //! - A packet that waited longer than the largest reserve since it arrived, as while the
 //!   player stalled, is dropped before decoding, and the stream starts over after it.
 //!
@@ -47,7 +46,8 @@ const MIN_TARGET: Duration = Duration::from_millis(20);
 const MAX_TARGET: Duration = Duration::from_millis(100);
 
 /// How much audio the ring holds at most.
-const RING: Duration = Duration::from_millis(160);
+/// A stalled network hands over what it held at once, and what does not fit is the newest.
+const RING: Duration = Duration::from_secs(1);
 
 /// How much the reserve grows after the output ran dry in a running stream.
 const TARGET_STEP_UP: Duration = Duration::from_millis(20);
@@ -218,8 +218,7 @@ pub struct Counts {
     pub underruns: u64,
     /// Frames of silence played in place of lost packets.
     pub concealed: u64,
-    /// Frames skipped because they were too far behind, or because silence had already
-    /// taken their place.
+    /// Frames skipped because they were too far behind.
     pub skipped: u64,
     /// Packets dropped because their place on the timeline had already been played.
     pub late: u64,
@@ -265,8 +264,6 @@ pub struct Playout {
     stable_since: Instant,
     /// The callback's starved frames counted so far.
     starved_seen: u64,
-    /// Frames of arriving audio still to drop, whose place silence took.
-    replaced: u64,
     /// Decoded samples of the current packet, kept to reuse its allocation.
     decoded: Vec<f32>,
     counts: Counts,
@@ -292,7 +289,6 @@ impl Playout {
             level: 0.0,
             stable_since: now,
             starved_seen: 0,
-            replaced: 0,
             decoded: Vec::new(),
             counts: Counts::default(),
         };
@@ -311,7 +307,7 @@ impl Playout {
 
     pub fn counts(&self) -> Counts {
         Counts {
-            skipped: self.counts.skipped + self.shared.skipped.load(Ordering::Relaxed),
+            skipped: self.shared.skipped.load(Ordering::Relaxed),
             ..self.counts
         }
     }
@@ -376,17 +372,14 @@ impl Playout {
                 if let Some(resampler) = &mut self.resampler {
                     resampler.reset();
                 }
-                self.replaced = 0;
                 self.prime(waited);
             }
             Placement::Next if starved > 0 => {
                 // The output ran dry waiting for a packet that was due: the reserve was too
                 // small for this network's jitter.
                 self.counts.underruns += 1;
-                let grown = (self.target + frames(TARGET_STEP_UP, self.rate))
+                self.target = (self.target + frames(TARGET_STEP_UP, self.rate))
                     .min(frames(MAX_TARGET, self.rate));
-                self.replaced += starved.saturating_sub(grown - self.target);
-                self.target = grown;
                 self.stable_since = now;
             }
             Placement::Next => {}
@@ -404,7 +397,6 @@ impl Playout {
             decoded,
             ring,
             counts,
-            replaced,
             written,
             ..
         } = self
@@ -412,10 +404,7 @@ impl Playout {
             return;
         };
         resampler.process(decoded, |sample| {
-            if *replaced > 0 {
-                *replaced -= 1;
-                counts.skipped += 1;
-            } else if ring.push(sample).is_ok() {
+            if ring.push(sample).is_ok() {
                 *written += 1;
             } else {
                 counts.overflowed += 1;
@@ -1050,9 +1039,8 @@ mod tests {
         );
     }
 
-    /// After the network stalls for 300 ms and then delivers everything at once, the audio
-    /// the silence already stood in for is dropped, so playback goes on with fresh audio at
-    /// the grown target.
+    /// After the network stalls for 300 ms and then delivers everything at once, the oldest
+    /// audio is skipped, so playback goes on with fresh audio at the grown target.
     #[test]
     fn a_burst_after_a_stall_plays_fresh_audio() {
         let mut simulation = Simulation::new(0.0);
@@ -1074,8 +1062,8 @@ mod tests {
         assert_that!(counts.underruns, eq(1));
         assert_that!(counts.skipped, gt(10 * 960));
         assert_that!(counts.overflowed, eq(0));
-        // Right after the burst the delay is the grown target, not the stall.
-        assert_that!(simulation.longest_delay(10.0), le(80.0));
+        // A tenth of a second after the burst, the delay is the grown target, not the stall.
+        assert_that!(simulation.longest_delay(10.4), le(80.0));
         let (below, above) = simulation.distance_from_target(10.5);
         assert_that!(below, ge(-10.0));
         assert_that!(above, le(10.0));
@@ -1115,5 +1103,36 @@ mod tests {
         assert_that!(counts.starts, eq(1));
         assert_that!(counts.late, eq(0));
         assert_that!(counts.concealed, eq(0));
+    }
+
+    /// A network that takes longer from one packet on, or does so again and again, costs no more
+    /// sound than it got slower by, with jitter and an output whose clock runs fast.
+    #[test]
+    fn the_sound_goes_on_after_the_network_got_slower() {
+        for steps in [
+            &[200.0][..],
+            &[30.0, 60.0, 90.0, 120.0, 150.0],
+            &[50.0, 100.0, 150.0, 200.0, 250.0, 300.0],
+        ] {
+            let mut simulation = Simulation::new(200.0);
+            // Two seconds at each delay
+            simulation.stream(steps.len() as u64 * 100 + 100, 0, |index| {
+                let step = usize::try_from(index / 100).unwrap_or(0).checked_sub(1);
+                let delay = step.and_then(|step| steps.get(step)).copied();
+                Fate::Arrives(delay.unwrap_or(0.0) + noise(index, 7) * 10.0)
+            });
+
+            let counts = simulation.playout.counts();
+            assert_that!(counts.skipped, eq(0), "{steps:?}");
+            assert_that!(counts.overflowed, eq(0), "{steps:?}");
+            let silent = simulation.playout.shared().starved.load(Ordering::Relaxed);
+            let slower = steps.iter().copied().fold(0.0, f64::max);
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "frame counts are far below f64's exact range"
+            )]
+            let silent = silent as f64 / 48.0;
+            assert_that!(silent, le(slower), "{steps:?}");
+        }
     }
 }
