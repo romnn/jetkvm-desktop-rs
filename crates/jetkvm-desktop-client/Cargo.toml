@@ -15,6 +15,7 @@ futures-util = "0.3.34"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.1", default-features = false, features = ["client", "http1"] }
 hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"] }
+if-addrs = "0.15.0"
 parking_lot = "0.13.0"
 rumqttc = { version = "0.25.1", default-features = false }
 serde = { version = "1.0.228", features = ["derive"] }

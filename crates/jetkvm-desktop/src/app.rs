@@ -61,6 +61,8 @@ const QUIT_TIMEOUT: Duration = Duration::from_secs(2);
 /// The application state across the windows' lifetime.
 pub struct App {
     runtime: tokio::runtime::Handle,
+    /// Creates the windows' surfaces, also again when one is lost.
+    instance: wgpu::Instance,
     proxy: EventLoopProxy<UserEvent>,
     /// The address of the JetKVM, or of OS Services on a target without one.
     address: DeviceAddress,
@@ -141,8 +143,6 @@ pub struct App {
 /// What exists only while the window does.
 struct View {
     window: Arc<Window>,
-    /// Creates the surface again when it is lost.
-    instance: wgpu::Instance,
     /// The side window's device comes from it too.
     adapter: wgpu::Adapter,
     surface: wgpu::Surface<'static>,
@@ -216,6 +216,7 @@ impl Stats {
 impl App {
     pub fn new(
         runtime: tokio::runtime::Handle,
+        instance: wgpu::Instance,
         proxy: EventLoopProxy<UserEvent>,
         address: DeviceAddress,
         direct: Option<DeviceAddress>,
@@ -243,6 +244,7 @@ impl App {
             clipboard: ClipboardSync::new(&runtime),
             changes,
             runtime,
+            instance,
             proxy,
             address,
             direct,
@@ -507,7 +509,7 @@ impl App {
             return;
         };
         let graphics = Graphics {
-            instance: &view.instance,
+            instance: &self.instance,
             adapter: &view.adapter,
         };
         let opened = SideWindow::open(
@@ -777,7 +779,7 @@ impl App {
             return;
         }
         if let Some(repair) = view.repair.take()
-            && !view.repair_surface(repair)
+            && !view.repair_surface(&self.instance, repair)
         {
             redraw_after(event_loop, SURFACE_RETRY_INTERVAL);
             return;
@@ -1048,11 +1050,11 @@ impl View {
     fn create(
         event_loop: &ActiveEventLoop,
         runtime: &tokio::runtime::Handle,
+        instance: &wgpu::Instance,
         acceleration: Acceleration,
     ) -> color_eyre::eyre::Result<(Self, VideoContext)> {
         let window =
             Arc::new(event_loop.create_window(Window::default_attributes().with_title("JetKVM"))?);
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let surface = instance.create_surface(Arc::clone(&window))?;
         let adapter = runtime.block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -1118,7 +1120,6 @@ impl View {
         Ok((
             Self {
                 window,
-                instance,
                 adapter,
                 surface,
                 device,
@@ -1201,10 +1202,10 @@ impl View {
 
     /// Configures the surface again, after creating it again when it was lost, and logs how
     /// long that took; returns whether there is a surface to draw on.
-    fn repair_surface(&mut self, repair: SurfaceRepair) -> bool {
+    fn repair_surface(&mut self, instance: &wgpu::Instance, repair: SurfaceRepair) -> bool {
         let replacement = match repair {
             SurfaceRepair::Resized | SurfaceRepair::Outdated => None,
-            SurfaceRepair::Lost => match self.instance.create_surface(Arc::clone(&self.window)) {
+            SurfaceRepair::Lost => match instance.create_surface(Arc::clone(&self.window)) {
                 Ok(surface) => Some(surface),
                 Err(err) => {
                     tracing::warn!(%err, "creating the lost surface again failed");
@@ -1400,7 +1401,12 @@ impl ApplicationHandler<UserEvent> for App {
         if self.view.is_some() {
             return;
         }
-        match View::create(event_loop, &self.runtime, self.playback.acceleration) {
+        match View::create(
+            event_loop,
+            &self.runtime,
+            &self.instance,
+            self.playback.acceleration,
+        ) {
             Ok((view, video_context)) => {
                 view.window.request_redraw();
                 self.view = Some(view);
@@ -1443,6 +1449,8 @@ impl ApplicationHandler<UserEvent> for App {
             }
             // Only the HUD and the side window show it, neither of which redraws the viewer.
             UserEvent::Statistics => return self.take_statistics(),
+            // The window that asked for the machine is gone.
+            UserEvent::Search(_) => return,
             UserEvent::Session {
                 way,
                 session,

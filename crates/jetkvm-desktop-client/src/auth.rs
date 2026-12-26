@@ -15,7 +15,8 @@ use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 
 use crate::address::DeviceAddress;
-use crate::http::{self, ExchangeError};
+use crate::http;
+pub use crate::http::ExchangeError;
 
 /// How long a login may take, from connecting to the device's answer.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);

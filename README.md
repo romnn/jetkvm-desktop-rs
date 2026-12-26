@@ -122,10 +122,11 @@ jetkvm-desktop 192.168.1.50
 
 The window to pick from lists:
 
-- **Connections** from your settings file, and whether each one is reachable.
-- **Tailnet:** the JetKVMs on your [Tailscale](https://tailscale.com/) network, and the computers
-  that take a [direct connection](#direct-connection) at port 8080.
-- **Local network:** the JetKVMs at the 254 addresses around this computer's own.
+- **Connections** from your settings file, and which of them do not answer.
+- **JetKVMs** on your local network, up to 254 addresses around this computer's own, and on your
+  [Tailscale](https://tailscale.com/) network.
+- **Computers** on your Tailscale network that take a [direct connection](#direct-connection) at port
+  8080.
 
 The address is a host name or IP address with an optional port, or the URL of the device's web
 page as the browser shows it, such as `http://jetkvm.local/`.

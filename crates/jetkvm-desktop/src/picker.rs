@@ -1,28 +1,24 @@
 //! The window that asks which machine to connect to, when the app starts without one.
 //!
-//! It shows the connections in the settings file and the machines that [`discovery`] finds, and
-//! takes an address too.
+//! It shows the connections in the settings file and the machines that [`Search`] finds, and takes
+//! an address too.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre;
-use egui::{Align2, CornerRadius, Id, Rect, Sense, Ui, pos2, vec2};
+use egui::{Align2, CornerRadius, Id, Key, Rect, Sense, Ui, pos2, vec2};
 use futures_util::future::join_all;
-use jetkvm_desktop_client::address::{AddressError, DeviceAddress};
-use jetkvm_desktop_client::discovery::{self, Kind, Machine, Network};
-use parking_lot::Mutex;
-use tokio::sync::mpsc;
+use jetkvm_desktop_client::address::AddressError;
+use jetkvm_desktop_client::discovery::{Kind, Machine, Search};
 use tokio::task::AbortHandle;
-use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{StartCause, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::platform::run_on_demand::EventLoopExtRunOnDemand as _;
-use winit::window::{Window, WindowId};
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
+use winit::window::Window;
 
 use crate::UserEvent;
-use crate::config::{Config, Target};
+use crate::config::{Config, Known, Target};
 use crate::connection::error_chain;
 use crate::side::canvas::{Acquired, Canvas};
 use crate::side::snapshot::sentence;
@@ -41,137 +37,196 @@ const PAUSE: Duration = Duration::from_secs(30);
 /// How long a frame that found nothing to draw on waits before it tries again.
 const RETRY: Duration = Duration::from_millis(100);
 
-/// Asks the user which machine to connect to; `None` when they closed the window instead.
-///
-/// # Errors
-///
-/// Fails when the window cannot be opened or drawn.
-pub fn pick(
-    event_loop: &mut EventLoop<UserEvent>,
-    config: &Config,
-    runtime: &tokio::runtime::Handle,
-) -> eyre::Result<Option<Target>> {
-    let mut picker = Picker {
-        config,
-        runtime,
-        state: State::Starting,
-    };
-    event_loop.run_app_on_demand(&mut picker)?;
-    match picker.state {
-        State::Ended(result) => result,
-        State::Starting | State::Asking(_) => Ok(None),
-    }
+/// News of the search.
+#[derive(Debug)]
+pub enum Finding {
+    /// Whether the machine of the connection at this place in the settings answers.
+    Connection { index: usize, reachable: bool },
+    /// A machine answered.
+    Machine(Machine),
+    /// Every place was looked at once.
+    Everywhere,
 }
 
-struct Picker<'a> {
+/// What comes after an event.
+pub enum Next {
+    Ask,
+    /// The user picked this one.
+    Connect(Target),
+    /// The user closed the window.
+    Quit,
+}
+
+/// The window, what it shows, and the search that finds it.
+pub struct Picker<'a> {
     config: &'a Config,
-    runtime: &'a tokio::runtime::Handle,
-    state: State,
-}
-
-enum State {
-    Starting,
-    Asking(Box<Asking>),
-    /// With the machine the user picked, if they did.
-    Ended(eyre::Result<Option<Target>>),
-}
-
-/// The window while it is open.
-struct Asking {
-    /// Dropped before the window that it draws on.
-    canvas: Canvas,
-    input: egui_winit::State,
-    window: Arc<Window>,
+    runtime: tokio::runtime::Handle,
+    instance: wgpu::Instance,
+    machines: Machines,
     view: View,
-    machines: Arc<Mutex<Machines>>,
+    window: Option<Open>,
     search: AbortHandle,
 }
 
-impl Drop for Asking {
+impl Drop for Picker<'_> {
     fn drop(&mut self) {
         self.search.abort();
     }
 }
 
-impl ApplicationHandler<UserEvent> for Picker<'_> {
-    fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
-        // What egui asked to draw later is due.
-        if let (StartCause::ResumeTimeReached { .. }, State::Asking(asking)) = (cause, &self.state)
-        {
-            asking.window.request_redraw();
+/// The window while it is open.
+struct Open {
+    /// Dropped before the window that it draws on.
+    canvas: Canvas,
+    input: egui_winit::State,
+    window: Arc<Window>,
+    /// While nothing of it shows, a frame could wait for the display without an end.
+    occluded: bool,
+}
+
+impl<'a> Picker<'a> {
+    pub fn new(
+        config: &'a Config,
+        runtime: tokio::runtime::Handle,
+        instance: wgpu::Instance,
+        proxy: EventLoopProxy<UserEvent>,
+    ) -> Self {
+        let connections = config.connections();
+        Self {
+            config,
+            machines: Machines::new(&connections),
+            view: View::default(),
+            window: None,
+            search: runtime.spawn(search(connections, proxy)).abort_handle(),
+            runtime,
+            instance,
         }
     }
 
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if matches!(self.state, State::Starting) {
-            match Asking::open(event_loop, self.config, self.runtime) {
-                Ok(asking) => self.state = State::Asking(Box::new(asking)),
-                Err(err) => self.end(event_loop, Err(err)),
+    /// Opens the window, unless it is open.
+    pub fn open(&mut self, event_loop: &ActiveEventLoop) -> eyre::Result<()> {
+        if self.window.is_none() {
+            self.window = Some(Open::new(event_loop, &self.runtime, &self.instance)?);
+        }
+        Ok(())
+    }
+
+    pub fn close(&mut self) {
+        self.window = None;
+    }
+
+    /// Draws what egui asked to draw later.
+    pub fn redraw(&self) {
+        if let Some(open) = &self.window {
+            open.window.request_redraw();
+        }
+    }
+
+    pub fn on_finding(&mut self, finding: Finding) {
+        match finding {
+            Finding::Connection { index, reachable } => {
+                if let Some(connection) = self.machines.connections.get_mut(index) {
+                    connection.reachable = Some(reachable);
+                }
             }
+            Finding::Machine(machine) => self.machines.add(machine),
+            Finding::Everywhere => self.machines.searched = true,
         }
+        self.redraw();
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        let State::Asking(asking) = &mut self.state else {
-            return;
+    pub fn on_window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        event: &WindowEvent,
+    ) -> eyre::Result<Next> {
+        let Some(open) = &mut self.window else {
+            return Ok(Next::Ask);
         };
         match event {
-            WindowEvent::CloseRequested => self.end(event_loop, Ok(None)),
-            WindowEvent::RedrawRequested => {
-                let (picked, wait) = match asking.draw() {
-                    Ok(drawn) => drawn,
-                    Err(err) => return self.end(event_loop, Err(err)),
-                };
-                event_loop.set_control_flow(match Instant::now().checked_add(wait) {
-                    Some(due) => ControlFlow::WaitUntil(due),
-                    None => ControlFlow::Wait,
-                });
-                match picked.map(|target| self.config.find(&target)) {
-                    Some(Ok(target)) => self.end(event_loop, Ok(Some(target))),
-                    Some(Err(err)) => {
-                        // Beside the field, what is wrong with the address says it all.
-                        let reason = match err.downcast_ref::<AddressError>() {
-                            Some(err) => err.to_string(),
-                            None => error_chain(err.as_ref()),
-                        };
-                        asking.view.problem = Some(sentence(&reason));
-                        asking.window.request_redraw();
-                    }
-                    None => {}
-                }
+            WindowEvent::CloseRequested => return Ok(Next::Quit),
+            WindowEvent::RedrawRequested if open.occluded => return Ok(Next::Ask),
+            WindowEvent::RedrawRequested => return self.draw(event_loop),
+            WindowEvent::Resized(size) => open.canvas.resize(*size),
+            WindowEvent::Occluded(occluded) => open.occluded = *occluded,
+            _ => {}
+        }
+        if open.input.on_window_event(&open.window, event).repaint {
+            open.window.request_redraw();
+        }
+        Ok(Next::Ask)
+    }
+
+    fn draw(&mut self, event_loop: &ActiveEventLoop) -> eyre::Result<Next> {
+        let Some(open) = &mut self.window else {
+            return Ok(Next::Ask);
+        };
+        let texture = match open.canvas.acquire() {
+            Acquired::Texture(texture) => texture,
+            Acquired::NotNow => {
+                redraw_after(event_loop, RETRY);
+                return Ok(Next::Ask);
             }
-            event => {
-                if let WindowEvent::Resized(size) = event {
-                    asking.canvas.resize(size);
-                }
-                if asking.input.on_window_event(&asking.window, &event).repaint {
-                    asking.window.request_redraw();
-                }
+            // Only a new window gets its surface back.
+            Acquired::Lost => {
+                self.window = None;
+                self.open(event_loop)?;
+                return Ok(Next::Ask);
+            }
+        };
+        let input = open.input.take_egui_input(&open.window);
+        let context = open.input.egui_ctx().clone();
+        let mut picked = None;
+        let mut output = context.run_ui(input, |ui| {
+            picked = self.view.show(ui, &self.machines);
+        });
+        let platform = std::mem::take(&mut output.platform_output);
+        open.input.handle_platform_output(&open.window, platform);
+        redraw_after(event_loop, open.canvas.draw(texture, &context, output));
+
+        // Without a menu bar, nothing else takes these keys on a Mac.
+        if context.input(|input| {
+            input.modifiers.command && (input.key_pressed(Key::Q) || input.key_pressed(Key::W))
+        }) {
+            return Ok(Next::Quit);
+        }
+        let Some(picked) = picked else {
+            return Ok(Next::Ask);
+        };
+        match self.config.find(&picked) {
+            Ok(target) => return Ok(Next::Connect(target)),
+            Err(err) => {
+                // Beside the field, what is wrong with the address says it all.
+                let reason = match err.downcast_ref::<AddressError>() {
+                    Some(err) => err.to_string(),
+                    None => error_chain(err.as_ref()),
+                };
+                self.view.problem = Some(sentence(&reason));
+                self.redraw();
             }
         }
+        Ok(Next::Ask)
     }
 }
 
-impl Picker<'_> {
-    /// Closes the window with what came of it.
-    fn end(&mut self, event_loop: &ActiveEventLoop, picked: eyre::Result<Option<Target>>) {
-        self.state = State::Ended(picked);
-        event_loop.exit();
-    }
+fn redraw_after(event_loop: &ActiveEventLoop, wait: Duration) {
+    event_loop.set_control_flow(match Instant::now().checked_add(wait) {
+        Some(due) => ControlFlow::WaitUntil(due),
+        None => ControlFlow::Wait,
+    });
 }
 
-impl Asking {
-    fn open(
+impl Open {
+    fn new(
         event_loop: &ActiveEventLoop,
-        config: &Config,
         runtime: &tokio::runtime::Handle,
+        instance: &wgpu::Instance,
     ) -> eyre::Result<Self> {
         let attributes = Window::default_attributes()
             .with_title("JetKVM")
             .with_inner_size(SIZE)
             .with_min_inner_size(LEAST_SIZE);
         let window = Arc::new(event_loop.create_window(attributes)?);
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let surface = instance.create_surface(Arc::clone(&window))?;
         let adapter = runtime.block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             compatible_surface: Some(&surface),
@@ -192,126 +247,86 @@ impl Asking {
             window.theme(),
             None,
         );
-        let connections = config.connections();
-        let machines = Arc::new(Mutex::new(Machines::new(&connections)));
-        let search = runtime.spawn(search(
-            connections,
-            Arc::clone(&machines),
-            Arc::clone(&window),
-        ));
         window.request_redraw();
         Ok(Self {
             canvas,
             input,
             window,
-            view: View::default(),
-            machines,
-            search: search.abort_handle(),
+            occluded: false,
         })
     }
-
-    /// Draws the window; returns the machine the user picked, and how long the next frame can
-    /// wait.
-    fn draw(&mut self) -> eyre::Result<(Option<String>, Duration)> {
-        let texture = match self.canvas.acquire() {
-            Acquired::Texture(texture) => texture,
-            Acquired::NotNow => return Ok((None, RETRY)),
-            Acquired::Lost => eyre::bail!("the window lost its surface"),
-        };
-        let input = self.input.take_egui_input(&self.window);
-        let context = self.input.egui_ctx().clone();
-        let machines = self.machines.lock().clone();
-        let mut picked = None;
-        let mut output = context.run_ui(input, |ui| {
-            picked = self.view.show(ui, &machines);
-        });
-        let platform = std::mem::take(&mut output.platform_output);
-        self.input.handle_platform_output(&self.window, platform);
-        let wait = self.canvas.draw(texture, &context, output);
-        Ok((picked, wait))
-    }
-}
-
-/// A connection in the settings file.
-#[derive(Debug, Clone)]
-pub struct Known {
-    pub name: String,
-    /// Where its machine is asked whether it is there: its JetKVM, and then the computer itself.
-    pub addresses: Vec<DeviceAddress>,
 }
 
 /// The machines to choose from.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 struct Machines {
-    /// The connections, and whether each one's machine answers, once that is known.
-    connections: Vec<(Known, Option<bool>)>,
-    /// What was found besides, in the order it answered, so that no row moves away under the
+    connections: Vec<Connection>,
+    /// What was found besides.
+    /// None of them goes again, and new ones come last, so that no row moves away under the
     /// pointer.
     found: Vec<Machine>,
     /// Whether the search has looked everywhere once.
     searched: bool,
 }
 
+/// A connection in the settings file.
+#[derive(Debug)]
+struct Connection {
+    known: Known,
+    /// Whether its machine answers, once that is known.
+    reachable: Option<bool>,
+}
+
 impl Machines {
     fn new(connections: &[Known]) -> Self {
+        let connections = connections.iter().map(|known| Connection {
+            known: known.clone(),
+            reachable: None,
+        });
         Self {
-            connections: connections
-                .iter()
-                .map(|known| (known.clone(), None))
-                .collect(),
+            connections: connections.collect(),
             ..Self::default()
         }
     }
 
     /// Takes in a machine that answered, unless it is there already, by its connection or itself.
-    fn add(&mut self, machine: &Machine) {
-        let mut known = self
+    fn add(&mut self, machine: Machine) {
+        let mut connected = self
             .connections
             .iter()
-            .flat_map(|(known, _)| &known.addresses);
-        if !known.any(|address| *address == machine.address) && !self.found.contains(machine) {
-            self.found.push(machine.clone());
+            .flat_map(|connection| &connection.known.addresses);
+        let is_known = connected.any(|address| {
+            *address == machine.address || Some(address) == machine.by_name.as_ref()
+        });
+        let mut found = self.found.iter();
+        if !is_known && !found.any(|other| other.address == machine.address) {
+            self.found.push(machine);
         }
     }
 }
 
-/// Looks for machines again and again, and has the window show each change.
-async fn search(connections: Vec<Known>, machines: Arc<Mutex<Machines>>, window: Arc<Window>) {
-    let change = |change: &mut dyn FnMut(&mut Machines)| {
-        change(&mut machines.lock());
-        window.request_redraw();
+/// Looks for machines again and again, and tells the window what it finds.
+async fn search(connections: Vec<Known>, proxy: EventLoopProxy<UserEvent>) {
+    let tell = |finding| {
+        if proxy.send_event(UserEvent::Search(finding)).is_err() {
+            tracing::debug!("a machine was found after the app ended");
+        }
+    };
+    let search = Search::default();
+    let ask = async |(index, known): (usize, &Known)| {
+        let answers = known
+            .addresses
+            .iter()
+            .map(|address| search.identify(address));
+        let reachable = join_all(answers).await.iter().any(Option::is_some);
+        tell(Finding::Connection { index, reachable });
     };
     loop {
-        let (found, mut answers) = mpsc::unbounded_channel();
-        let look = async move { discovery::search(&found).await };
-        let take = async {
-            let mut answered = Vec::new();
-            while let Some(machine) = answers.recv().await {
-                change(&mut |machines| machines.add(&machine));
-                answered.push(machine);
-            }
-            // The others are gone.
-            change(&mut |machines| {
-                machines.found.retain(|machine| answered.contains(machine));
-                machines.searched = true;
-            });
-        };
-        let ask = async |(index, known): (usize, &Known)| {
-            let mut answers = false;
-            for address in &known.addresses {
-                answers = answers || discovery::identify(address).await.is_some();
-            }
-            change(&mut |machines| {
-                if let Some((_, reachable)) = machines.connections.get_mut(index) {
-                    *reachable = Some(answers);
-                }
-            });
-        };
         tokio::join!(
-            look,
-            take,
-            join_all(connections.iter().enumerate().map(ask))
+            join_all(connections.iter().enumerate().map(ask)),
+            search.look_around(|machine| tell(Finding::Machine(machine))),
         );
+        tell(Finding::Everywhere);
         tokio::time::sleep(PAUSE).await;
     }
 }
@@ -323,8 +338,8 @@ struct View {
     typed: String,
     /// What is wrong with the last one.
     problem: Option<String>,
-    /// Whether the field was given the keyboard, which it gets first.
-    focused: bool,
+    /// Whether the field was given the keyboard as the window opened.
+    opened: bool,
 }
 
 impl View {
@@ -366,9 +381,6 @@ impl View {
         let response = ui
             .new_child(inside)
             .add_sized(rect.shrink2(vec2(PADDING, 0.0)).size(), field);
-        if !std::mem::replace(&mut self.focused, true) {
-            response.request_focus();
-        }
         if response.changed() {
             self.problem = None;
         }
@@ -382,11 +394,10 @@ impl View {
                 palette.trouble_ink,
             );
         }
-        let entered =
-            response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-        if entered {
-            // Back to the field, where the address is corrected if it is wrong.
-            self.focused = false;
+        let entered = response.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
+        // It keeps the keyboard after an address, to correct one that is wrong.
+        if entered || !std::mem::replace(&mut self.opened, true) {
+            response.request_focus();
         }
         (entered && !self.typed.trim().is_empty()).then(|| self.typed.trim().to_owned())
     }
@@ -398,7 +409,7 @@ fn choose(ui: &mut Ui, machines: &Machines, palette: &Palette) -> Option<String>
     let connections: Vec<_> = machines
         .connections
         .iter()
-        .map(|(known, reachable)| Row {
+        .map(|Connection { known, reachable }| Row {
             name: &known.name,
             state: match reachable {
                 Some(false) => "Not reachable",
@@ -407,26 +418,17 @@ fn choose(ui: &mut Ui, machines: &Machines, palette: &Palette) -> Option<String>
             target: known.name.clone(),
         })
         .collect();
-    let found = |network| -> Vec<_> {
-        let machines = machines.found.iter();
-        machines
-            .filter(|machine| machine.network == network)
-            .map(|machine| Row {
-                name: &machine.name,
-                state: match machine.kind {
-                    Kind::JetKvm => "JetKVM",
-                    Kind::Computer => "Computer",
-                },
-                target: machine.address.to_string(),
-            })
-            .collect()
-    };
+    let found = machines.found.iter().map(|machine| Row {
+        name: &machine.name,
+        state: match machine.kind {
+            Kind::JetKvm => "JetKVM",
+            Kind::Computer => "Computer",
+        },
+        target: machine.address.to_string(),
+    });
+    let found: Vec<_> = found.collect();
     let nothing = connections.is_empty() && machines.found.is_empty();
-    for (title, rows) in [
-        ("Connections", connections),
-        ("Tailnet", found(Network::Tailnet)),
-        ("Local network", found(Network::Local)),
-    ] {
+    for (title, rows) in [("Connections", connections), ("Found", found)] {
         if rows.is_empty() {
             continue;
         }
@@ -455,7 +457,7 @@ struct Row<'a> {
     name: &'a str,
     /// What is worth knowing about it.
     state: &'a str,
-    /// What it is found by in the settings.
+    /// The connection's name, or the machine's address.
     target: String,
 }
 
@@ -465,6 +467,9 @@ impl Row<'_> {
         let id = Id::unique(("machine", &self.target));
         let whole = frame.expand2(vec2(PADDING, 0.0));
         let response = ui.interact(whole, id, Sense::click());
+        if response.gained_focus() {
+            response.scroll_to_me(None);
+        }
         let chosen = response.hovered() || response.has_focus();
         let shade = ui.ctx().animate_bool_with_time(id, chosen, 0.12);
         let highlight = whole.shrink2(vec2(4.0, 3.0));
@@ -499,20 +504,20 @@ mod tests {
     use jetkvm_desktop_offscreen::Gpu;
     use std::path::Path;
 
-    fn machine(name: &str, address: &str, network: Network) -> eyre::Result<Machine> {
+    fn machine(name: &str, address: &str, by_name: Option<&str>) -> eyre::Result<Machine> {
         Ok(Machine {
             name: name.into(),
             address: address.parse()?,
+            by_name: by_name.map(str::parse).transpose()?,
             kind: if address.ends_with(":8080") {
                 Kind::Computer
             } else {
                 Kind::JetKvm
             },
-            network,
         })
     }
 
-    /// One connection that answers, one that does not, and two machines that were found.
+    /// One connection that may answer, one that does not, and two machines that were found.
     fn machines() -> eyre::Result<Machines> {
         let known = |name: &str, addresses: &[&str]| -> eyre::Result<Known> {
             let addresses = addresses.iter().map(|address| address.parse());
@@ -523,31 +528,33 @@ mod tests {
         };
         let office = known("office", &["192.0.2.50", "office.example.ts.net:8080"])?;
         let mut machines = Machines::new(&[office, known("attic", &["192.0.2.60"])?]);
-        for (_, reachable) in machines.connections.iter_mut().skip(1) {
-            *reachable = Some(false);
+        for connection in machines.connections.iter_mut().skip(1) {
+            connection.reachable = Some(false);
         }
-        machines.add(&machine(
-            "lab",
-            "lab.example.ts.net:8080",
-            Network::Tailnet,
-        )?);
-        machines.add(&machine("192.0.2.77", "192.0.2.77", Network::Local)?);
+        machines.add(machine("lab", "100.64.0.7:8080", None)?);
+        machines.add(machine("192.0.2.77", "192.0.2.77", None)?);
         Ok(machines)
     }
 
-    /// A machine shows once: by its connection if it has one, whichever of its addresses answered.
+    /// A machine shows once: by its connection if it has one, whichever of its addresses answered,
+    /// and in its place when it answers again.
     #[gtest]
     fn a_machine_shows_once() -> eyre::Result<()> {
         let mut machines = machines()?;
-        let found = machines.found.clone();
+        let shown = machines.found.clone();
+        assert_that!(shown, len(eq(2)));
         for again in [
-            machine("office", "office.example.ts.net:8080", Network::Tailnet)?,
-            machine("192.0.2.50", "192.0.2.50", Network::Local)?,
-            machine("lab", "lab.example.ts.net:8080", Network::Tailnet)?,
+            machine(
+                "office",
+                "100.64.0.9:8080",
+                Some("office.example.ts.net:8080"),
+            )?,
+            machine("192.0.2.50", "192.0.2.50", None)?,
+            machine("lab-renamed", "100.64.0.7:8080", None)?,
         ] {
-            machines.add(&again);
+            machines.add(again);
         }
-        expect_that!(machines.found, eq(&found));
+        expect_that!(machines.found, eq(&shown));
         Ok(())
     }
 
@@ -567,7 +574,7 @@ mod tests {
         let refused = View {
             typed: "https://office".into(),
             problem: Some("The client reaches devices over http, not https.".into()),
-            focused: false,
+            opened: false,
         };
         for (theme, name) in [(egui::Theme::Light, "light"), (egui::Theme::Dark, "dark")] {
             for (state, view, machines) in [

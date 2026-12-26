@@ -13,23 +13,31 @@ across a tailnet, which carries no multicast.
 - **The app asks each candidate for `/device/status`**, which a JetKVM answers without a login and
   without disturbing whoever is connected to it.
   OS Services answers it too, with `"source": "guest"`, which tells a computer from a JetKVM.
-- **On the local network, the candidates are the 254 addresses around this computer's own.**
-  A larger network is not searched as a whole: that takes minutes and looks like an attack.
+- **On the local network, the candidates are the addresses of each private network this computer is
+  in**, or the 254 around its own where the network is larger.
+  To search such a network as a whole takes minutes and looks like an attack.
 - **On a tailnet, they are the computers that `tailscale status --json` lists as online**, at port 80
   and at 8080, where the instructions of OS Services put it.
   The command needs no key and no rights, unlike Tailscale's web API.
-- **The search runs only while its window is open**, and again every 30 seconds.
-- **The window ends before the viewer's opens**, on the same event loop.
-  The viewer and everything behind it still start with one known target.
+  They are reached by the IP address that Tailscale vouches for: a name could lead elsewhere where
+  another DNS than the tailnet's answers.
+- **What was found stays where it is** while the window is open, and new machines come last.
+  A list in order would move a row away under the pointer.
+- **The window and the viewer are two stages of one event loop.**
+  The viewer starts with one known target, as it does when that is named on the command line.
+- **All windows share one instance of the graphics driver.**
+  On Wayland, NVIDIA's crashes when one instance goes while another begins.
 
 ## Consequences
 
-- A connection whose settings name it by a host name appears a second time under the address it was
-  found at: before a login, a JetKVM says nothing that tells which one it is.
+- A machine that is in both networks shows once for each, and one that a connection names by a host
+  name of the local network shows a second time under its IP address: before a login, a JetKVM says
+  nothing that tells which one it is.
 - A JetKVM in another subnet, or a computer at another port, needs its address typed in or a
   connection in the settings file.
 - macOS asks for the Local Network permission as soon as the search starts.
 
 ## References
 
-- `crates/jetkvm-desktop-client/src/discovery.rs`, `crates/jetkvm-desktop/src/picker.rs`
+- `crates/jetkvm-desktop-client/src/discovery.rs`, `crates/jetkvm-desktop/src/picker.rs`,
+  `crates/jetkvm-desktop/src/stages.rs`

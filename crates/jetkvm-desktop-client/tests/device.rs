@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use googletest::prelude::*;
 use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::auth::{self, Login, LoginError};
-use jetkvm_desktop_client::discovery::{Kind, identify};
+use jetkvm_desktop_client::discovery::{Kind, Search};
 use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage};
 use jetkvm_desktop_client::rpc::RpcError;
 use jetkvm_desktop_client::session::{
@@ -327,7 +327,7 @@ async fn pictures_arrive_as_they_were_sent() -> googletest::Result<()> {
     }
 }
 
-/// A device says what it is before any login, and nothing else does.
+/// A device says what it is before any login, and one that is gone says nothing.
 #[gtest]
 #[tokio::test]
 async fn a_device_is_recognized() -> googletest::Result<()> {
@@ -336,10 +336,11 @@ async fn a_device_is_recognized() -> googletest::Result<()> {
         ..DeviceOptions::default()
     })
     .await?;
-    let address = device.address().to_string().parse()?;
-    expect_that!(identify(&address).await, some(eq(Kind::JetKvm)));
+    let address = device.address().into();
+    let search = Search::default();
+    expect_that!(search.identify(&address).await, some(eq(Kind::JetKvm)));
     drop(device);
-    expect_that!(identify(&address).await, none());
+    expect_that!(search.identify(&address).await, none());
     Ok(())
 }
 

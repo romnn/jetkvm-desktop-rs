@@ -21,8 +21,6 @@ use tokio::task::block_in_place;
 use toml_edit::de::{Error, from_document};
 use toml_edit::{Document, DocumentMut, Item, Table, TableLike};
 
-use crate::picker::Known;
-
 /// The file in the working directory.
 const LOCAL_FILE: &str = "jetkvm-desktop.toml";
 
@@ -205,6 +203,13 @@ pub struct Place {
     connection: Option<String>,
 }
 
+/// A connection's name, and the addresses its machine answers at.
+#[derive(Debug, Clone)]
+pub struct Known {
+    pub name: String,
+    pub addresses: Vec<DeviceAddress>,
+}
+
 impl Config {
     /// Reads the file `named`, or else the one in the working directory, or else the user's own,
     /// which may not exist.
@@ -243,7 +248,7 @@ impl Config {
         })
     }
 
-    /// The connections by their names, and where each one's machine answers.
+    /// The connections in the file.
     pub fn connections(&self) -> Vec<Known> {
         let connections = self.contents.connections.iter();
         connections

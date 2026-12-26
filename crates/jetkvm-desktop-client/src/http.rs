@@ -2,6 +2,7 @@
 
 use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::body::Bytes;
+use hyper::client::conn::http1;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
@@ -10,6 +11,9 @@ use crate::address::DeviceAddress;
 
 /// The longest answer that is read, far more than a device ever sends.
 const LONGEST_ANSWER: usize = 64 * 1024;
+
+/// The longest head of an answer.
+const LONGEST_HEAD: usize = 16 * 1024;
 
 /// A request that got no answer.
 #[derive(Debug, thiserror::Error)]
@@ -34,8 +38,10 @@ pub(crate) async fn exchange(
     let stream = TcpStream::connect(address.host_and_port())
         .await
         .map_err(ExchangeError::Connect)?;
-    let (mut sender, connection) =
-        hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+    let (mut sender, connection) = http1::Builder::new()
+        .max_buf_size(LONGEST_HEAD)
+        .handshake(TokioIo::new(stream))
+        .await?;
     let answer = async {
         let (head, body) = sender.send_request(request).await?.into_parts();
         let body = Limited::new(body, LONGEST_ANSWER).collect().await;
