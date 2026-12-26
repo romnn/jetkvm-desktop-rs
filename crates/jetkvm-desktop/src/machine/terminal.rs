@@ -5,11 +5,10 @@ use std::io::{IsTerminal as _, Write as _};
 use std::time::Duration;
 
 use color_eyre::eyre::{self, WrapErr as _};
-use jetkvm_desktop_client::discovery::{Kind, identify};
 use jetkvm_desktop_client::guest::{
     Terminal, TerminalOutput, TerminalReader, TerminalWriter, set_video_paused,
 };
-use jetkvm_desktop_client::session::{Session, VideoCodecs};
+use jetkvm_desktop_client::session::Session;
 use tokio::sync::mpsc;
 
 use super::command;
@@ -41,19 +40,9 @@ pub fn run(target: &Target, runtime: &tokio::runtime::Runtime) -> eyre::Result<(
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         eyre::bail!("the target's shell needs a terminal on stdin and stdout");
     }
-    // A computer captures its screen for whoever takes video, so the terminal takes none of it.
-    let computer = runtime.block_on(identify(&target.address)) == Some(Kind::Computer);
-    let codecs = if computer {
-        VideoCodecs {
-            h265: false,
-            h264: false,
-        }
-    } else {
-        command::ALL_CODECS
-    };
-    let session = command::open(target, codecs, true, runtime)
+    let session = command::open(target, true, runtime)
         .wrap_err_with(|| format!("connecting to {} failed", target.address))?;
-    let result = runtime.block_on(attach(&session, computer));
+    let result = runtime.block_on(attach(&session));
     session.close();
     runtime.block_on(session.closed());
     let reason = result?;
@@ -65,11 +54,12 @@ pub fn run(target: &Target, runtime: &tokio::runtime::Runtime) -> eyre::Result<(
 
 /// Connects the local terminal to a new shell, and returns why the shell ended, as far as the
 /// device says.
-async fn attach(session: &Session, computer: bool) -> eyre::Result<String> {
+async fn attach(session: &Session) -> eyre::Result<String> {
     wait_for_offer(session).await?;
-    // Nobody watches the video of a JetKVM's session, which may last for hours.
-    if !computer && let Err(err) = set_video_paused(session, true).await {
-        tracing::debug!(%err, "the device keeps encoding video beside the terminal");
+    // Nobody watches a JetKVM's video in this session, which may last for hours.
+    // OS Services itself sends none, and refuses.
+    if let Err(err) = set_video_paused(session, true).await {
+        tracing::debug!(%err, "the device did not pause its video");
     }
     let size = Size::of_terminal()?;
     let mut terminal = Terminal::open(session, size.rows, size.columns)

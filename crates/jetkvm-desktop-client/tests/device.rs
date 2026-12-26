@@ -50,6 +50,7 @@ impl Client {
                 h265: true,
                 h264: true,
             },
+            video_from_computer: true,
             cipher: Cipher::default(),
             login,
             statistics: false,

@@ -55,6 +55,17 @@ pub enum Kind {
     Computer,
 }
 
+impl Kind {
+    /// Tells what a machine is from the source it names for its picture, which only OS Services
+    /// does before a session.
+    pub(crate) fn from_source(source: Option<&str>) -> Self {
+        match source {
+            Some("guest") => Self::Computer,
+            _ => Self::JetKvm,
+        }
+    }
+}
+
 /// A machine that was found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Machine {
@@ -138,15 +149,11 @@ fn kind(status: &[u8]) -> Option<Kind> {
             reason = "its presence tells a device from other web servers"
         )]
         is_setup: bool,
-        /// Where its picture comes from, which only OS Services says here.
         source: Option<String>,
     }
 
     let status: Status = serde_json::from_slice(status).ok()?;
-    Some(match status.source.as_deref() {
-        Some("guest") => Kind::Computer,
-        _ => Kind::JetKvm,
-    })
+    Some(Kind::from_source(status.source.as_deref()))
 }
 
 /// A machine that may be one to connect to.

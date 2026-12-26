@@ -10,6 +10,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::discovery::Kind;
+
 /// An ICE candidate in the browser's `RTCIceCandidateInit` shape.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,10 +39,12 @@ struct SessionDescription {
 /// A message from the device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeviceSignal {
-    /// The first message after the upgrade, with the firmware version.
+    /// The first message after the upgrade.
     Metadata {
         /// The device's build version, such as `0.5.12`.
         device_version: String,
+        /// Whether it is a JetKVM or a computer.
+        kind: Kind,
     },
     /// The device's answer SDP to the client's offer.
     Answer {
@@ -86,9 +90,16 @@ impl DeviceSignal {
                 #[serde(rename_all = "camelCase")]
                 struct Metadata {
                     device_version: String,
+                    source: Option<String>,
                 }
-                let Metadata { device_version } = serde_json::from_value(raw.data)?;
-                Ok(Self::Metadata { device_version })
+                let Metadata {
+                    device_version,
+                    source,
+                } = serde_json::from_value(raw.data)?;
+                Ok(Self::Metadata {
+                    device_version,
+                    kind: Kind::from_source(source.as_deref()),
+                })
             }
             Some("answer") => {
                 let encoded: String = serde_json::from_value(raw.data)?;
@@ -141,7 +152,8 @@ mod tests {
                 r#"{"type":"device-metadata","data":{"deviceVersion":"0.5.12"}}"#
             )?,
             eq(&DeviceSignal::Metadata {
-                device_version: "0.5.12".into()
+                device_version: "0.5.12".into(),
+                kind: Kind::JetKvm,
             })
         );
 

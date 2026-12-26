@@ -417,6 +417,7 @@ impl Link<'_> {
                 h265: !only_h264,
                 h264: true,
             },
+            video_from_computer: true,
             cipher: self.shared.cipher,
             login,
             statistics: true,

@@ -36,6 +36,7 @@ async fn main() -> eyre::Result<()> {
             h265: true,
             h264: true,
         },
+        video_from_computer: true,
         login: None,
         statistics: false,
         tap: None,
