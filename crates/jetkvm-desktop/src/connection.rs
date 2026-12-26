@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::audio::{self, UsbIdentity};
 use jetkvm_desktop_client::auth::{self, Login, LoginError};
+use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::guest;
 use jetkvm_desktop_client::power::{Power, Reading};
 use jetkvm_desktop_client::session::{
@@ -242,7 +243,7 @@ impl Link<'_> {
             }
             let attempt = self.attempt(login.clone()).await;
             let (next, stable) = match attempt {
-                Attempt::Ended { stable, reason } => (next_after(reason), stable),
+                Attempt::Ended { stable, reason } => (next_after(&reason), stable),
                 Attempt::NoInput => (
                     Next::Stop("OS Services does not take the keyboard and mouse there".into()),
                     false,
@@ -498,8 +499,10 @@ impl Link<'_> {
                     match way {
                         Way::JetKvm => {
                             shared.report(News::InputReady(way));
-                            let served = serve_jetkvm(shared, session);
-                            jetkvm.get_or_insert_with(|| Box::pin(served));
+                            if session.kind() == Kind::JetKvm {
+                                let served = serve_jetkvm(shared, session);
+                                jetkvm.get_or_insert_with(|| Box::pin(served));
+                            }
                         }
                         Way::Direct => {
                             let shows = shows_and_takes_input(session);
@@ -527,11 +530,12 @@ struct Media {
 }
 
 /// Decides from how a session ended whether to connect again on its own.
-fn next_after(reason: CloseReason) -> Next {
+fn next_after(reason: &CloseReason) -> Next {
+    let text = reason.to_string();
     match reason {
-        CloseReason::Disconnected(detail) => Next::Retry(detail),
-        CloseReason::TakenOver => Next::Stop("another client took over the device".into()),
-        CloseReason::SessionExpired => Next::LogIn(Some("the login expired".into())),
+        CloseReason::Disconnected(_) => Next::Retry(text),
+        CloseReason::TakenOver => Next::Stop(text),
+        CloseReason::SessionExpired => Next::LogIn(Some(text)),
         CloseReason::Closed => Next::Again,
     }
 }
@@ -760,11 +764,17 @@ mod tests {
     }
 
     impl StandIn {
-        /// Starts one at `address` that reports `state` as its video state.
-        async fn start(address: SocketAddr, state: serde_json::Value) -> googletest::Result<Self> {
+        /// Starts one at `address`, a `computer` or a JetKVM, that reports `state` as its video
+        /// state.
+        async fn start(
+            address: SocketAddr,
+            computer: bool,
+            state: serde_json::Value,
+        ) -> googletest::Result<Self> {
             let options = DeviceOptions {
                 address,
                 password: None,
+                computer,
             };
             let mut device = Device::start(options).await?;
             let address = device.address();
@@ -785,7 +795,7 @@ mod tests {
 
         async fn jetkvm() -> googletest::Result<Self> {
             let state = json!({"ready": true, "source": "physical"});
-            Self::start(any_port(), state).await
+            Self::start(any_port(), false, state).await
         }
 
         /// Starts OS Services that shows a picture if it is `ready`, and moves the mouse if it
@@ -797,7 +807,7 @@ mod tests {
         ) -> googletest::Result<Self> {
             let input = json!({"keyboard": true, "mouse": mouse});
             let state = json!({"ready": ready, "source": "guest", "guestInput": input});
-            Self::start(address, state).await
+            Self::start(address, true, state).await
         }
 
         async fn next(&mut self) -> googletest::Result<Seen> {
@@ -1079,6 +1089,26 @@ mod tests {
 
         expect_that!(reconnect.or_fail()?.send(()), ok(eq(())));
         expect_that!(direct.next().await?, eq(&Seen::Viewer));
+        Ok(())
+    }
+
+    /// A computer without a JetKVM is not asked for the power, the temperature or anything else that
+    /// only a JetKVM has.
+    #[gtest]
+    #[tokio::test]
+    async fn a_computer_alone_has_no_hardware() -> googletest::Result<()> {
+        for alone in [true, false] {
+            let device = if alone {
+                StandIn::os_services(any_port(), true, true).await?
+            } else {
+                StandIn::jetkvm().await?
+            };
+            let mut app = App::connect(device.address, None)?;
+            app.session(Way::JetKvm).await?;
+            app.next(|event| matches!(event, UserEvent::Statistics).then_some(()))
+                .await?;
+            expect_that!(app.hardware.is_none(), eq(alone));
+        }
         Ok(())
     }
 

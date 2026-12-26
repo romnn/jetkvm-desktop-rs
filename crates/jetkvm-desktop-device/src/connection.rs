@@ -24,6 +24,7 @@ use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, 
 use tokio_tungstenite::tungstenite::http::header::COOKIE;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{self, Message};
 
 use crate::hid::{HANDSHAKE, HidInput};
@@ -41,13 +42,17 @@ const LEAVE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) struct Seat {
     taken: Mutex<Option<mpsc::UnboundedSender<Command>>>,
     entered: mpsc::UnboundedSender<Viewer>,
+    /// What the device names as the source of its picture before a session, which only a computer
+    /// does.
+    pub(crate) source: Option<&'static str>,
 }
 
 impl Seat {
-    pub(crate) fn new(entered: mpsc::UnboundedSender<Viewer>) -> Self {
+    pub(crate) fn new(entered: mpsc::UnboundedSender<Viewer>, computer: bool) -> Self {
         Self {
             taken: Mutex::default(),
             entered,
+            source: computer.then_some("guest"),
         }
     }
 
@@ -100,7 +105,8 @@ pub(crate) async fn serve(stream: TcpStream, lock: Arc<Lock>, seat: &Seat) -> ey
         Err(tungstenite::Error::Http(_)) => return Ok(()),
         Err(err) => return Err(err.into()),
     };
-    let metadata = json!({"type": "device-metadata", "data": {"deviceVersion": "0.0.0"}});
+    let metadata = json!({"deviceVersion": "0.0.0", "source": seat.source});
+    let metadata = json!({"type": "device-metadata", "data": metadata});
     signaling.send(Message::text(metadata.to_string())).await?;
 
     let offer = loop {
@@ -246,13 +252,9 @@ impl Session {
                     Command::FallSilent => return std::future::pending().await,
                     Command::ExpireLogin => {
                         self.lock.expire();
-                        let frame = CloseFrame {
-                            code: LOGIN_EXPIRED.into(),
-                            reason: "".into(),
-                        };
-                        self.signaling.close(Some(frame)).await?;
-                        return Ok(());
+                        return self.close(LOGIN_EXPIRED.into(), String::new()).await;
                     }
+                    Command::Fail(reason) => return self.close(CloseCode::Error, reason).await,
                 },
                 message = self.signaling.next() => match message {
                     Some(Ok(Message::Text(signal))) => {
@@ -272,6 +274,15 @@ impl Session {
                 },
             }
         }
+    }
+
+    /// Closes signaling with this code and reason.
+    async fn close(mut self, code: CloseCode, reason: String) -> eyre::Result<()> {
+        let reason = reason.into();
+        self.signaling
+            .close(Some(CloseFrame { code, reason }))
+            .await?;
+        Ok(())
     }
 
     fn receive(&mut self, packet: &[u8], source: SocketAddr) -> eyre::Result<()> {

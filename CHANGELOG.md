@@ -40,6 +40,9 @@
   `--direct` or as `direct` in the settings file.
   The JetKVM powers the target meanwhile, and takes over as soon as the direct connection fails, or
   when you choose it in the settings.
+  While the target does not take your keyboard and mouse yet, a line below the picture says so and how
+  to allow them.
+  A target whose screen sleeps wakes with a key or a mouse move.
 - **The pointer stays on the monitor you see** when the target has several and OS Services sends one
   of them, instead of moving across all of them.
   OS Services has to say where that monitor is, which so far only
@@ -68,6 +71,7 @@
   is saved there.
 - **Reconnecting on its own** after the network fails, and at the press of a button after another
   client took the device over.
+  The window says why the connection ended, in the target's own words where it has some.
 - **Devices with a password.** The window asks for it, logs in, and asks again when the device
   ends the login.
 - **Scaling algorithms to choose from,** in the settings or with `--scaling`: `bilinear`, the

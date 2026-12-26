@@ -47,17 +47,23 @@ impl Viewport {
         }
     }
 
-    /// Returns where `(x, y)` lies in the viewport, as fractions from `0.0` to `1.0` per
-    /// axis, or `None` when it lies outside or the viewport is empty.
+    /// Whether `(x, y)` lies in the viewport.
     #[must_use]
-    pub fn fraction_at(&self, x: f64, y: f64) -> Option<(f64, f64)> {
-        if self.width <= 0.0 || self.height <= 0.0 {
-            return None;
-        }
-        let fraction_x = (x - f64::from(self.x)) / f64::from(self.width);
-        let fraction_y = (y - f64::from(self.y)) / f64::from(self.height);
-        let inside = (0.0..=1.0).contains(&fraction_x) && (0.0..=1.0).contains(&fraction_y);
-        inside.then_some((fraction_x, fraction_y))
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        let along = |at: f64, start: f32, length: f32| {
+            (0.0..length.into()).contains(&(at - f64::from(start)))
+        };
+        along(x, self.x, self.width) && along(y, self.y, self.height)
+    }
+
+    /// Returns which of the viewport's pixels `(x, y)` lies in, as fractions per axis: `0.0` for the
+    /// first pixel, `1.0` for the last one, and beyond them outside the viewport.
+    #[must_use]
+    pub fn fraction_at(&self, x: f64, y: f64) -> (f64, f64) {
+        let along = |at: f64, start: f32, length: f32| {
+            (at - f64::from(start)).floor() / (f64::from(length) - 1.0)
+        };
+        (along(x, self.x, self.width), along(y, self.y, self.height))
     }
 }
 
@@ -1255,7 +1261,8 @@ mod tests {
         }
     }
 
-    /// A 16:9 picture in a wider target gets bars left and right, and positions map back.
+    /// A 16:9 picture in a wider target gets bars left and right, and its first and last pixels are
+    /// the ends of the positions in it.
     #[test]
     fn fit_letterboxes_and_maps_positions() {
         let frame = FrameSize {
@@ -1267,17 +1274,15 @@ mod tests {
         assert_that!(viewport.width, eq(1600.0));
         assert_that!(viewport.x, eq(200.0));
 
-        // The bars are outside the picture; its centre is in the middle.
-        assert_that!(viewport.fraction_at(100.0, 450.0), none());
-        assert_that!(viewport.fraction_at(1000.0, 450.0), some(eq((0.5, 0.5))));
-
-        // A collapsed viewport returns None rather than NaN or infinity.
-        let empty = Viewport {
-            x: 0.0,
-            y: 0.0,
-            width: 0.0,
-            height: 100.0,
-        };
-        assert_that!(empty.fraction_at(0.0, 50.0), none());
+        for (x, y, inside) in [
+            (199.9, 450.0, false),
+            (200.0, 0.0, true),
+            (1799.9, 899.9, true),
+            (1800.0, 450.0, false),
+        ] {
+            assert_that!(viewport.contains(x, y), eq(inside), "{x}, {y}");
+        }
+        assert_that!(viewport.fraction_at(200.9, 0.0), eq((0.0, 0.0)));
+        assert_that!(viewport.fraction_at(1799.0, 899.0), eq((1.0, 1.0)));
     }
 }

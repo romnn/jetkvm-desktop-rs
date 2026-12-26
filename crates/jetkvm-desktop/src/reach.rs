@@ -49,8 +49,8 @@ impl Reach {
         })
     }
 
-    /// Returns the position of the mouse for a point of the picture, given as fractions of
-    /// its width and height; a point outside goes to the nearest edge.
+    /// Returns the position of the mouse for a pixel of the picture, given as fractions of the way
+    /// from its first to its last one; a pixel outside goes to the nearest edge.
     pub fn position(self, x: f64, y: f64) -> (AbsoluteCoordinate, AbsoluteCoordinate) {
         (self.horizontal.at(x), self.vertical.at(y))
     }
@@ -98,6 +98,7 @@ impl Drag {
 mod tests {
     use super::*;
     use googletest::prelude::*;
+    use jetkvm_desktop_video::{FrameSize, Viewport};
 
     /// The left and the right one of two equal displays, as OS Services names them.
     const LEFT: [u8; 8] = [0x80, 0x00, 0xbf, 0xff, 0x80, 0x00, 0xff, 0xff];
@@ -129,6 +130,28 @@ mod tests {
         expect_that!(sent(left, 1.0, 1.0), eq((16383, 32767)));
         expect_that!(sent(left, 1.7, -0.2), eq((16383, 0)));
         expect_that!(sent(Reach::of(&unit(RIGHT)), 0.0, 0.5), eq((16384, 16384)));
+    }
+
+    /// In a picture shown at its own size, the pointer reaches the very pixel it is on, from the first
+    /// to the last, whether the target rounds the position down to a pixel, as it does with a USB
+    /// mouse, or to the nearest one, as OS Services does with X11.
+    #[gtest]
+    fn every_pixel_can_be_reached() {
+        for size in [800, 1920, 3840] {
+            let frame = FrameSize {
+                width: size,
+                height: size,
+            };
+            let length = f32::from(u16::try_from(size).unwrap_or(u16::MAX));
+            let viewport = Viewport::fit(frame, length, length);
+            for pixel in 0..size {
+                let (x, y) = viewport.fraction_at(pixel.into(), pixel.into());
+                let (position, _) = sent(Reach::ALL, x, y);
+                let position = u32::from(position);
+                expect_that!(position * size / 32768, eq(pixel));
+                expect_that!((position * (size - 1) + 16383) / 32767, eq(pixel));
+            }
+        }
     }
 
     /// Without a message, and with one that makes no sense, the picture is the whole desktop.

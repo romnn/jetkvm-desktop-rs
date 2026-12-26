@@ -154,7 +154,7 @@ fn act(
     if yes && action == MachineAction::Wake && device.is_none() {
         eyre::bail!("wake with --yes needs --device to name the machine");
     }
-    let session = open(target, interactive, runtime)
+    let (session, _) = open(target, interactive, runtime)
         .wrap_err_with(|| format!("connecting to {} failed", target.address))?;
     let result = confirm_and_send(action, &target.address, yes, device, &session, runtime);
     session.close();
@@ -168,7 +168,7 @@ pub(super) fn open(
     target: &Target,
     interactive: bool,
     runtime: &tokio::runtime::Runtime,
-) -> eyre::Result<Session> {
+) -> eyre::Result<(Session, mpsc::UnboundedReceiver<SessionEvent>)> {
     let (session, mut events) = match runtime.block_on(connect(target, None)) {
         Err(ConnectError::PasswordRequired) => {
             let login = log_in(&target.address, interactive, runtime)?;
@@ -181,14 +181,14 @@ pub(super) fn open(
             match events.recv().await {
                 Some(SessionEvent::InputReady) => return Ok(()),
                 Some(SessionEvent::Closed(reason)) => {
-                    eyre::bail!("the session ended: {reason:?}")
+                    eyre::bail!("the session ended: {reason}")
                 }
                 Some(_) => {}
                 None => eyre::bail!("the session ended"),
             }
         }
     })?;
-    Ok(session)
+    Ok((session, events))
 }
 
 async fn connect(

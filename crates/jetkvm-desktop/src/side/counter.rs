@@ -55,24 +55,26 @@ impl Counter {
         }
     }
 
-    /// Goes at most one step towards the goal, and slows down as it arrives.
-    pub fn step(&mut self, now: Instant) {
-        let Some(goal) = self.goal else {
-            return;
-        };
-        let left = whole(goal.value) - self.shown;
-        if left == 0 {
-            return;
-        }
-        let steps = u32::try_from(left.unsigned_abs()).unwrap_or(u32::MAX);
-        let pause = (LAST_STEP / steps).max(FASTEST_STEP);
-        if self
-            .moved
-            .is_none_or(|moved| now.saturating_duration_since(moved) >= pause)
-        {
-            self.shown += left.signum();
+    /// Goes at most one step towards the goal, and slows down as it arrives; returns how long the
+    /// next step waits, or `None` at the goal.
+    pub fn step(&mut self, now: Instant) -> Option<Duration> {
+        if self.wait(now)?.is_zero() {
+            self.shown += self.left().signum();
             self.moved = Some(now);
         }
+        self.wait(now)
+    }
+
+    fn wait(&self, now: Instant) -> Option<Duration> {
+        let steps = u32::try_from(self.left().unsigned_abs()).unwrap_or(u32::MAX);
+        let pause = LAST_STEP.checked_div(steps)?.max(FASTEST_STEP);
+        let moved = self.moved.map(|moved| now.saturating_duration_since(moved));
+        Some(moved.map_or(Duration::ZERO, |moved| pause.saturating_sub(moved)))
+    }
+
+    /// How far it is from the goal.
+    fn left(&self) -> i64 {
+        self.goal.map_or(0, |goal| whole(goal.value) - self.shown)
     }
 
     /// The value it heads for, which decides whether it is in trouble.

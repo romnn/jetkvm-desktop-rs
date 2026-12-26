@@ -202,7 +202,10 @@ impl Metrics {
             history: &snapshot.history,
             now,
         };
-        let sections = f32::from(3_u8);
+        let shown = SECTIONS
+            .iter()
+            .filter(|section| section.owner != Owner::Device || snapshot.has_jetkvm);
+        let sections = if snapshot.has_jetkvm { 3.0 } else { 2.0 };
         let least = HERO
             + BAR
             + LATENCY_MIN_HEIGHT
@@ -230,7 +233,7 @@ impl Metrics {
         latency_graph(&frame, row(LATENCY_MIN_HEIGHT + 5.0 * share), &parts);
         row(LATENCY_MARGIN);
         let from_hdmi = matches!(&snapshot.stream, Stream::Picture(picture) if picture.from_hdmi);
-        for section in &SECTIONS {
+        for section in shown {
             let rect = row(SECTION + GRAPH_MIN_HEIGHT + share);
             let color = match section.owner {
                 // The JetKVM has a color of its own only while it works on the picture.
@@ -247,14 +250,20 @@ impl Metrics {
         }
     }
 
-    /// Gives every number its newest goal and moves it a step; returns what is in trouble.
+    /// Gives every number its newest goal and moves it a step, and asks for the frame of the next
+    /// one; returns what is in trouble.
     fn measure(&mut self, frame: &Frame<'_>) -> Option<Trouble> {
         let Frame { history, now, .. } = *frame;
+        let step = |counter: &mut Counter| {
+            if let Some(wait) = counter.step(now) {
+                frame.ui.ctx().request_repaint_after(wait);
+            }
+        };
         let recent = |metric| history.recent(now, |values| values.get(metric));
         let mut live = |number, value| {
             let counter = self.numbers.entry(number).or_default();
             counter.aim(value, now);
-            counter.step(now);
+            step(counter);
         };
         for section in &SECTIONS {
             for &metric in section.metrics {
@@ -272,7 +281,7 @@ impl Metrics {
                 .entry(Number::Average(part.metric))
                 .or_default();
             counter.follow(history.average(now, |values| part.stacked(values)), now);
-            counter.step(now);
+            step(counter);
         }
 
         if worries(Metric::Temperature, recent(Metric::Temperature)) {
@@ -371,16 +380,19 @@ impl Metrics {
         }
     }
 
-    /// The frames shown of those the target's picture has, right-aligned at `position`.
+    /// The frames shown, of those the target's picture has where that is known, right-aligned at
+    /// `position`.
     fn frames(&self, ui: &Ui, position: egui::Pos2, palette: &Palette) {
         let mut job = egui::text::LayoutJob::default();
         let number = Face::Number.format(TEXT, palette.quiet);
         let word = Face::Regular.format(TEXT, palette.quiet);
         let (shown, _) = self.text(Number::Live(Metric::Shown), "");
-        let (sent, _) = self.text(Number::Live(Metric::Sent), "");
         job.append(&shown, 0.0, number.clone());
-        job.append(" of ", 0.0, word.clone());
-        job.append(&sent, 0.0, number);
+        let sent = self.numbers.get(&Number::Live(Metric::Sent));
+        if let Some(sent) = sent.and_then(Counter::text) {
+            job.append(" of ", 0.0, word.clone());
+            job.append(&sent, 0.0, number);
+        }
         job.append(" fps", 0.0, word);
         let galley = ui.painter().layout_job(job);
         let corner = Align2::RIGHT_TOP.anchor_size(position, galley.size()).min;

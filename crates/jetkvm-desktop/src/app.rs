@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use jetkvm_desktop_client::address::DeviceAddress;
+use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_client::hid::{ClientMessage, Modifiers, MouseButtons};
 use jetkvm_desktop_client::power::{Action as PowerAction, Offer};
@@ -39,7 +40,7 @@ use crate::keymap;
 use crate::machine::{Machine, Picked};
 use crate::measure::{Counts, Latency, Meter, Shown, Timing, milliseconds};
 use crate::pipeline::{DecoderOutput, Fate, PictureReport, ReadyFrame};
-use crate::reach::Drag;
+use crate::reach::{Drag, Reach};
 use crate::side::history::{History, Values};
 use crate::side::snapshot::{Action, Snapshot, Stream, WayState, Ways, device_problem};
 use crate::side::{Graphics, Next, Side, SideWindow};
@@ -79,6 +80,8 @@ pub struct App {
     input_ready: bool,
     /// What the current session's decoder hands over.
     output: Arc<DecoderOutput>,
+    /// Whether the target has a JetKVM, which it counts as having until a computer itself answers.
+    has_jetkvm: bool,
     /// The JetKVM, while it is connected and says how it powers the target.
     hardware: Option<Hardware>,
     view: Option<View>,
@@ -154,6 +157,8 @@ struct View {
     /// How often the surface was configured again, for the latency log.
     reconfigures: u32,
     video: VideoRenderer,
+    /// The height below the picture that is taken, in pixels.
+    below: f32,
     egui: egui::Context,
     egui_input: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
@@ -257,6 +262,7 @@ impl App {
             session: None,
             input_ready: false,
             output: Arc::default(),
+            has_jetkvm: true,
             hardware: None,
             view: None,
             password: String::new(),
@@ -408,7 +414,10 @@ impl App {
                     .into_iter()
                     .sum(),
                 shown: rates.shown.filter(|_| self.video_state.ready),
-                sent: self.video_state.ready.then_some(self.video_state.fps),
+                sent: self
+                    .video_state
+                    .frame_rate()
+                    .filter(|_| self.video_state.ready),
             },
         );
     }
@@ -464,6 +473,7 @@ impl App {
             scaling: self.scaling,
             decoder: self.picture.as_ref().and_then(|picture| picture.backend),
             address: self.address.to_string(),
+            has_jetkvm: self.has_jetkvm,
             ways: self.ways(),
             device_problem: self
                 .hardware
@@ -604,23 +614,31 @@ impl App {
 
     /// Releases every key and button on the target, for example when the window loses focus.
     fn release_all(&mut self) {
-        self.pointer.buttons = MouseButtons::default();
+        let held = std::mem::take(&mut self.pointer.buttons);
         self.scroll.reset();
         self.send(ClientMessage::KeyboardReport {
             modifiers: Modifiers::default(),
             keys: Vec::new(),
         });
-        self.send_pointer(true);
+        // Without a button to release, the report would only wake a target that sleeps.
+        if held != MouseButtons::default() {
+            self.send_pointer(true);
+        }
     }
 
-    /// Returns the part of the window whose clicks and moves go to the target.
+    /// Returns the part of the window whose moves go to the target, and the positions they reach.
     ///
     /// There is none until the session takes input and its first picture is on screen: until then
     /// the window can still have the size of a picture from the session before, which may have
     /// shown another monitor.
-    fn input_viewport(&self) -> Option<Viewport> {
-        self.picture.filter(|_| self.input_ready)?;
-        self.view.as_ref()?.viewport()
+    /// Where the device says that there is no picture, any move will do, as it may wake the target.
+    fn pointer_area(&self) -> Option<(Viewport, Reach)> {
+        let view = self.view.as_ref().filter(|_| self.input_ready)?;
+        match self.picture {
+            Some(picture) => Some((view.viewport()?, picture.reach)),
+            None if self.video_state.error.is_some() => Some((view.area(), Reach::ALL)),
+            None => None,
+        }
     }
 
     /// Sends the pointer position and buttons.
@@ -628,23 +646,17 @@ impl App {
     /// Outside the picture nothing is sent, unless `always` is set, in which case the
     /// position is clamped to the picture's edge so that a release is never lost.
     fn send_pointer(&mut self, always: bool) {
-        let Some((viewport, picture)) = self.input_viewport().zip(self.picture) else {
+        let Some((viewport, reach)) = self.pointer_area() else {
             return;
         };
         let Some(position) = self.pointer.position else {
             return;
         };
-        let fraction = viewport.fraction_at(position.x, position.y);
-        if fraction.is_none() && !always {
+        if !always && !viewport.contains(position.x, position.y) {
             return;
         }
-        let (fraction_x, fraction_y) = fraction.unwrap_or_else(|| {
-            (
-                (position.x - f64::from(viewport.x)) / f64::from(viewport.width),
-                (position.y - f64::from(viewport.y)) / f64::from(viewport.height),
-            )
-        });
-        let reach = self.pointer.drag.reach(self.pointer.buttons, picture.reach);
+        let (fraction_x, fraction_y) = viewport.fraction_at(position.x, position.y);
+        let reach = self.pointer.drag.reach(self.pointer.buttons, reach);
         let (x, y) = reach.position(fraction_x, fraction_y);
         self.send(ClientMessage::Pointer {
             x,
@@ -727,13 +739,12 @@ impl App {
         };
         let pressed = state == ElementState::Pressed;
         let inside = self
-            .input_viewport()
+            .pointer_area()
+            .filter(|_| self.picture.is_some())
             .zip(self.pointer.position)
-            .is_some_and(|(viewport, position)| {
-                viewport.fraction_at(position.x, position.y).is_some()
-            });
-        // A press in the bars around the picture does nothing; a release always counts
-        // when that button was actually pressed on the target.
+            .is_some_and(|((viewport, _), position)| viewport.contains(position.x, position.y));
+        // A press in the bars around the picture, or before there is one, does nothing; a release
+        // always counts when that button was actually pressed on the target.
         if pressed && !inside {
             return;
         }
@@ -950,6 +961,7 @@ impl App {
     /// `viewport`; returns what the user chose there.
     fn panels(&mut self, context: &egui::Context, viewport: Option<Viewport>) -> Option<Choice> {
         let mut choice = None;
+        let mut below = 0.0;
         if let Status::PasswordRequired { reason, password } = self.statuses.of(self.shown_way()) {
             if let Some(entered) = prompts::password(
                 context,
@@ -968,6 +980,11 @@ impl App {
             if prompts::absence(context, &absence, text) {
                 choice = remedy;
             }
+        } else if let Some(input) = self.video_state.guest_input {
+            below = prompts::missing_input(context, input);
+        }
+        if let Some(view) = &mut self.view {
+            view.leave_below(below * context.pixels_per_point());
         }
         if prompts::files(context, &self.transfers) {
             self.transfers.retain(|transfer| transfer.outcome.is_none());
@@ -1136,6 +1153,7 @@ impl View {
                 repair: None,
                 reconfigures: 0,
                 video,
+                below: 0.0,
                 egui,
                 egui_input,
                 egui_renderer,
@@ -1312,15 +1330,34 @@ impl View {
             .unwrap_or(Duration::MAX)
     }
 
+    /// Leaves this `height` free below the picture, in pixels.
+    fn leave_below(&mut self, height: f32) {
+        if self.below.total_cmp(&height).is_ne() {
+            self.below = height;
+            self.window.request_redraw();
+        }
+    }
+
     /// Returns where the picture is drawn, once a picture exists.
     fn viewport(&self) -> Option<Viewport> {
-        let frame = self.video.frame_size()?;
+        let Viewport { width, height, .. } = self.area();
+        Some(Viewport::fit(self.video.frame_size()?, width, height))
+    }
+
+    /// Returns where a picture can be drawn.
+    fn area(&self) -> Viewport {
         #[expect(
             clippy::cast_precision_loss,
             reason = "surface sizes are far below f32's exact integer range"
         )]
         let (width, height) = (self.config.width as f32, self.config.height as f32);
-        Some(Viewport::fit(frame, width, height))
+        Viewport {
+            x: 0.0,
+            y: 0.0,
+            width,
+            // There is always a pixel to draw, however low the window is.
+            height: (height - self.below).max(1.0),
+        }
     }
 
     fn resize(&mut self, size: PhysicalSize<u32>) {
@@ -1461,6 +1498,7 @@ impl ApplicationHandler<UserEvent> for App {
                 audio,
             } => {
                 self.way = Some(way);
+                self.has_jetkvm = way == Way::Direct || session.kind() == Kind::JetKvm;
                 self.device_state = Some(session.device_state());
                 self.statistics = Some(session.statistics());
                 self.session = Some(session);

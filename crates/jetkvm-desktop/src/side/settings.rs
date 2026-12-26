@@ -254,7 +254,7 @@ fn hint(status: &Status) -> Option<String> {
         let name = &playing.tv.name;
         return match playing.stage {
             Stage::Connecting if playing.needs_h264 => Some(format!(
-                "{name} takes only H.264, so the JetKVM is connected to anew."
+                "{name} takes only H.264, so the stream begins anew."
             )),
             Stage::Connecting => Some(format!("Connecting to {name}…")),
             Stage::Streaming => None,

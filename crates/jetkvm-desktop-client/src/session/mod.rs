@@ -31,6 +31,7 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::header::COOKIE;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::{self, Message};
 
 use crate::address::DeviceAddress;
@@ -269,21 +270,46 @@ pub enum SessionEvent {
     Connected,
     /// The HID handshake completed, so input reaches the target from now on.
     InputReady,
-    /// The session ended; nothing more follows.
+    /// The session ended; nothing more follows, and its calls and channels end after it.
     Closed(CloseReason),
 }
 
-/// Why a session ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Why a session ended, in words for the user.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CloseReason {
     /// The client closed it.
+    #[error("this side closed the connection")]
     Closed,
     /// Another client connected to the device, which serves one session at a time.
+    #[error("another client took over the device")]
     TakenOver,
-    /// The network path failed; a new session may succeed.
+    /// The device ended it for this reason, or the network path failed; a new session may succeed.
+    #[error("{0}")]
     Disconnected(String),
     /// The device ended the login; reconnecting needs a new login.
+    #[error("the login expired")]
     SessionExpired,
+}
+
+impl CloseReason {
+    /// The connection broke, and the device gave no reason.
+    ///
+    /// The `cause` goes to the log alone, as it means nothing to the user.
+    fn lost(cause: impl std::fmt::Display) -> Self {
+        tracing::info!(%cause, "the connection broke");
+        Self::Disconnected("the connection was lost".into())
+    }
+
+    /// The device closed signaling with this `frame`.
+    fn of_signaling(frame: Option<CloseFrame>) -> Self {
+        match frame {
+            Some(frame) if u16::from(frame.code) == LOGIN_EXPIRED => Self::SessionExpired,
+            Some(frame) if !frame.reason.is_empty() => {
+                Self::Disconnected(frame.reason.as_str().to_owned())
+            }
+            _ => Self::lost("signaling closed"),
+        }
+    }
 }
 
 /// A session that could not be established.
@@ -302,8 +328,11 @@ pub enum ConnectError {
     /// it.
     #[error("the device requires a password")]
     PasswordRequired,
-    /// The signaling WebSocket failed.
-    #[error("signaling failed")]
+    /// Nothing answers at the device's address.
+    #[error("failed to reach the device")]
+    Connect(#[source] std::io::Error),
+    /// What answers there did not open the signaling WebSocket.
+    #[error("the device did not accept the connection")]
     Signaling(#[from] tungstenite::Error),
     /// A signaling message was malformed.
     #[error("malformed signaling message")]
@@ -311,9 +340,9 @@ pub enum ConnectError {
     /// A step of the setup did not finish in time.
     #[error("the connection setup stalled for {SETUP_STEP_TIMEOUT:?}")]
     Timeout,
-    /// The WebSocket closed before the answer.
-    #[error("the device closed signaling before answering")]
-    SignalingClosed,
+    /// Signaling ended before the answer.
+    #[error(transparent)]
+    Ended(CloseReason),
     /// The local UDP socket could not be set up.
     #[error("failed to set up the udp socket")]
     Socket(#[source] std::io::Error),
@@ -393,6 +422,7 @@ enum Command {
 /// Cloning the handle does not clone the session; every clone talks to the same task.
 #[derive(Debug, Clone)]
 pub struct Session {
+    kind: Kind,
     commands: mpsc::UnboundedSender<Command>,
     /// Asks for a keyframe, once however often it is asked before the task sends the request.
     keyframe: Arc<Notify>,
@@ -514,7 +544,7 @@ impl Session {
             pending,
         }) = create_offer(&mut rtc, takes_video, audio)
         else {
-            return Err(ConnectError::SignalingClosed);
+            return Err(ConnectError::Ended(CloseReason::lost("nothing to offer")));
         };
         let offer = Message::text(signaling::encode_offer(&sdp.to_sdp_string()));
         setup.step(async { Ok(socket.send(offer).await?) }).await?;
@@ -559,6 +589,7 @@ impl Session {
         tokio::spawn(peer.run(socket, udp, command_receiver));
         Ok((
             Self {
+                kind,
                 commands,
                 keyframe,
                 requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
@@ -568,6 +599,12 @@ impl Session {
             },
             event_receiver,
         ))
+    }
+
+    /// Returns what the session is with.
+    #[must_use]
+    pub fn kind(&self) -> Kind {
+        self.kind
     }
 
     /// Sends a HID report to the target.
@@ -691,6 +728,7 @@ impl Session {
         let (commands, _) = mpsc::unbounded_channel();
         let (_, statistics) = watch::channel(None);
         Self {
+            kind: Kind::JetKvm,
             commands,
             keyframe: Arc::default(),
             requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
@@ -879,13 +917,13 @@ impl Peer {
             self.graceful_close(&udp, &mut buffer).await;
         }
         tracing::info!(?reason, "session closed");
-        // Fail outstanding calls, close data channels and notify listeners before closing
+        // Notify listeners, fail outstanding calls and close data channels before closing
         // the WebSocket, so a stalled TCP teardown cannot hang callers or reconnection.
+        self.emit(SessionEvent::Closed(reason));
         drop(std::mem::take(&mut self.calls));
         for (_, opened) in self.opened.drain() {
             opened.end(ChannelEnd::Closed);
         }
-        self.emit(SessionEvent::Closed(reason));
         // The decoder and the player wait for more media until its senders go.
         // ast-grep-ignore: no-explicit-drop
         drop(self);
@@ -936,13 +974,13 @@ impl Peer {
                         self.handle_udp(buffer, length, source);
                         Ok(())
                     }
-                    Err(err) => Err(CloseReason::Disconnected(err.to_string())),
+                    Err(err) => Err(CloseReason::lost(err)),
                 },
                 () = tokio::time::sleep_until(wake.into()) => {
                     let now = Instant::now();
                     if setup_deadline.is_some_and(|deadline| deadline <= now) {
                         Err(CloseReason::Disconnected(format!(
-                            "the session setup stalled for {SETUP_STEP_TIMEOUT:?}"
+                            "the connection setup stalled for {SETUP_STEP_TIMEOUT:?}"
                         )))
                     } else if silence_deadline.is_some_and(|deadline| deadline <= now) {
                         // After a time in which this task did not run, what arrived meanwhile
@@ -959,7 +997,7 @@ impl Peer {
                     } else if sleep_deadline <= now {
                         self.rtc
                             .handle_input(Input::Timeout(now))
-                            .map_err(|err| CloseReason::Disconnected(err.to_string()))
+                            .map_err(CloseReason::lost)
                     } else {
                         // A call's deadline, which the drain that follows answers.
                         Ok(())
@@ -1056,7 +1094,7 @@ impl Peer {
     fn drain(&mut self, udp: &UdpSocket) -> Result<Instant, CloseReason> {
         loop {
             if !self.rtc.is_alive() {
-                return Err(CloseReason::Disconnected("peer closed".into()));
+                return Err(CloseReason::lost("the peer connection closed"));
             }
             match self.rtc.poll_output() {
                 // Queued channel messages go out once nothing else is pending.
@@ -1076,7 +1114,7 @@ impl Peer {
                     }
                 }
                 Ok(Output::Event(event)) => self.on_event(event)?,
-                Err(err) => return Err(CloseReason::Disconnected(err.to_string())),
+                Err(err) => return Err(CloseReason::lost(err)),
             }
         }
     }
@@ -1088,7 +1126,7 @@ impl Peer {
                 self.emit(SessionEvent::Connected);
             }
             Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
-                return Err(CloseReason::Disconnected("ice disconnected".into()));
+                return Err(CloseReason::lost("ice disconnected"));
             }
             Event::MediaData(media) if Some(media.mid) == self.video_mid => self.on_video(media),
             Event::MediaData(media) => self.on_audio(media),
@@ -1126,7 +1164,7 @@ impl Peer {
                 if let Some(opened) = self.opened.remove(&id) {
                     opened.end(ChannelEnd::Closed);
                 } else if id == self.channels.rpc || id == self.channels.hid {
-                    return Err(CloseReason::Disconnected("control channel closed".into()));
+                    return Err(CloseReason::lost("a control channel closed"));
                 }
             }
             _ => {}
@@ -1354,8 +1392,8 @@ impl Peer {
         message: Option<Result<Message, tungstenite::Error>>,
     ) -> Result<(), CloseReason> {
         let message = match message {
-            None => return Err(CloseReason::Disconnected("signaling closed".into())),
-            Some(Err(err)) => return Err(CloseReason::Disconnected(err.to_string())),
+            None => return Err(CloseReason::of_signaling(None)),
+            Some(Err(err)) => return Err(CloseReason::lost(err)),
             Some(Ok(message)) => message,
         };
         match message {
@@ -1366,14 +1404,7 @@ impl Peer {
                 Ok(_) => {}
                 Err(err) => tracing::warn!(%err, "ignored signaling message"),
             },
-            Message::Close(frame) => {
-                let expired = frame.is_some_and(|frame| u16::from(frame.code) == LOGIN_EXPIRED);
-                return Err(if expired {
-                    CloseReason::SessionExpired
-                } else {
-                    CloseReason::Disconnected("signaling closed".into())
-                });
-            }
+            Message::Close(frame) => return Err(CloseReason::of_signaling(frame)),
             _ => {}
         }
         Ok(())
@@ -1454,9 +1485,6 @@ impl Peer {
     fn flush(&mut self) -> Result<bool, CloseReason> {
         self.calls.expire(Instant::now());
         let mut wrote = false;
-        let control_failed = |err: str0m::RtcError| {
-            CloseReason::Disconnected(format!("control channel write failed: {err}"))
-        };
         if self.open_channels.contains(&self.channels.hid)
             && let Some(mut channel) = self.rtc.channel(self.channels.hid)
         {
@@ -1465,7 +1493,7 @@ impl Peer {
                 .flush(&mut self.delivered, Instant::now(), |report| {
                     channel.write(true, report)
                 })
-                .map_err(control_failed)?;
+                .map_err(CloseReason::lost)?;
         }
         if self.open_channels.contains(&self.channels.rpc)
             && let Some(mut channel) = self.rtc.channel(self.channels.rpc)
@@ -1473,7 +1501,7 @@ impl Peer {
             wrote |= self
                 .calls
                 .flush(|request| channel.write(false, request))
-                .map_err(control_failed)?;
+                .map_err(CloseReason::lost)?;
         }
 
         // Bulk channels take only what leaves the control reserve free, which is worth
@@ -1595,7 +1623,7 @@ async fn open_signaling(
         request.headers_mut().insert(COOKIE, login.cookie.clone());
     }
     let stream = TcpStream::connect(resolved).await;
-    let stream = stream.map_err(tungstenite::Error::Io)?;
+    let stream = stream.map_err(ConnectError::Connect)?;
     match tokio_tungstenite::client_async(request, stream).await {
         Ok((socket, _)) => Ok(socket),
         Err(tungstenite::Error::Http(response)) if response.status() == 401 => {
@@ -1606,18 +1634,19 @@ async fn open_signaling(
 }
 
 async fn next_signal(socket: &mut WebSocket) -> Result<DeviceSignal, ConnectError> {
-    loop {
+    let ended = loop {
         match socket.next().await {
             Some(Ok(Message::Text(text))) => return Ok(DeviceSignal::decode(&text)?),
-            // The device closes with 4003 when the login expired or another replaced it.
-            Some(Ok(Message::Close(Some(frame)))) if u16::from(frame.code) == LOGIN_EXPIRED => {
-                return Err(ConnectError::PasswordRequired);
-            }
-            Some(Ok(Message::Close(_))) | None => return Err(ConnectError::SignalingClosed),
+            Some(Ok(Message::Close(frame))) => break CloseReason::of_signaling(frame),
             Some(Ok(_)) => {}
-            Some(Err(err)) => return Err(err.into()),
+            Some(Err(err)) => break CloseReason::lost(err),
+            None => break CloseReason::of_signaling(None),
         }
-    }
+    };
+    Err(match ended {
+        CloseReason::SessionExpired => ConnectError::PasswordRequired,
+        reason => ConnectError::Ended(reason),
+    })
 }
 
 fn add_remote_candidate(rtc: &mut Rtc, line: &str) {
@@ -1885,7 +1914,7 @@ mod tests {
         );
 
         let (signal, _) = signal_through_stand_in(Ok, 1000).await?;
-        assert_that!(signal, err(matches_pattern!(ConnectError::SignalingClosed)));
+        assert_that!(signal, err(matches_pattern!(ConnectError::Ended(_))));
         Ok(())
     }
 }

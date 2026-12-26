@@ -55,6 +55,8 @@ pub(crate) enum Command {
     Video(VideoFrame),
     /// Ends the session and the login it began with.
     ExpireLogin,
+    /// Ends the session for this reason.
+    Fail(String),
     /// Tells the viewer that another one took over, and lets it leave.
     TakeOver,
     /// Says nothing more, and leaves the session open.
@@ -91,6 +93,11 @@ impl Viewer {
     /// Ends the session because its login expired; the viewer needs a new one.
     pub fn expire_login(&self) {
         self.send(Command::ExpireLogin);
+    }
+
+    /// Ends the session because the device cannot go on, for a `reason` it tells the viewer.
+    pub fn fail(&self, reason: &str) {
+        self.send(Command::Fail(reason.into()));
     }
 
     /// Says nothing more until the [`Device`](crate::Device) is dropped, like one whose network
