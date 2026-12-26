@@ -154,6 +154,8 @@ struct View {
     /// How often the surface was configured again, for the latency log.
     reconfigures: u32,
     video: VideoRenderer,
+    /// The height below the picture that is taken, in pixels.
+    below: f32,
     egui: egui::Context,
     egui_input: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
@@ -942,6 +944,7 @@ impl App {
     /// `viewport`; returns what the user chose there.
     fn panels(&mut self, context: &egui::Context, viewport: Option<Viewport>) -> Option<Choice> {
         let mut choice = None;
+        let mut below = 0.0;
         if let Status::PasswordRequired { reason, password } = self.statuses.of(self.shown_way()) {
             if let Some(entered) = prompts::password(
                 context,
@@ -960,6 +963,11 @@ impl App {
             if prompts::absence(context, &absence, text) {
                 choice = remedy;
             }
+        } else if let Some(input) = self.video_state.guest_input {
+            below = prompts::missing_input(context, input);
+        }
+        if let Some(view) = &mut self.view {
+            view.leave_below(below * context.pixels_per_point());
         }
         if prompts::files(context, &self.transfers) {
             self.transfers.retain(|transfer| transfer.outcome.is_none());
@@ -1128,6 +1136,7 @@ impl View {
                 repair: None,
                 reconfigures: 0,
                 video,
+                below: 0.0,
                 egui,
                 egui_input,
                 egui_renderer,
@@ -1304,6 +1313,14 @@ impl View {
             .unwrap_or(Duration::MAX)
     }
 
+    /// Leaves this `height` free below the picture, in pixels.
+    fn leave_below(&mut self, height: f32) {
+        if self.below.total_cmp(&height).is_ne() {
+            self.below = height;
+            self.window.request_redraw();
+        }
+    }
+
     /// Returns where the picture is drawn, once a picture exists.
     fn viewport(&self) -> Option<Viewport> {
         let frame = self.video.frame_size()?;
@@ -1312,7 +1329,8 @@ impl View {
             reason = "surface sizes are far below f32's exact integer range"
         )]
         let (width, height) = (self.config.width as f32, self.config.height as f32);
-        Some(Viewport::fit(frame, width, height))
+        // There is always a pixel to draw, however low the window is.
+        Some(Viewport::fit(frame, width, (height - self.below).max(1.0)))
     }
 
     fn resize(&mut self, size: PhysicalSize<u32>) {

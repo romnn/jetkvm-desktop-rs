@@ -40,6 +40,8 @@
   `--direct` or as `direct` in the settings file.
   The JetKVM powers the target meanwhile, and takes over as soon as the direct connection fails, or
   when you choose it in the settings.
+  While the target does not take your keyboard and mouse yet, a line below the picture says so and how
+  to allow them.
 - **The pointer stays on the monitor you see** when the target has several and OS Services sends one
   of them, instead of moving across all of them.
   OS Services has to say where that monitor is, which so far only
