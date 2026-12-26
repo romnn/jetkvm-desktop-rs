@@ -4,6 +4,12 @@
 //! further zero bytes.
 //! The decoder reads the IDs and references of parameter sets, and from the first slice of
 //! each picture the picture parameter set it uses, to know which sets are active.
+//!
+//! No crate reads only these.
+//! `h264-reader` for H.264 and `hevc_parser` for H.265 read whole parameter sets and slice headers
+//! for them, which takes 10 to 100 times as long, and `hevc_parser` fails on streams that FFmpeg
+//! decodes.
+//! The tests compare the fields with FFmpeg's reading of the same units.
 
 use crate::frame::Codec;
 
@@ -303,6 +309,7 @@ impl<'a> BitReader<'a> {
 mod tests {
     use super::*;
     use googletest::prelude::*;
+    use std::collections::BTreeMap;
 
     fn units(data: &[u8]) -> Vec<Vec<u8>> {
         nal_units(data).map(<[u8]>::to_vec).collect()
@@ -558,5 +565,154 @@ mod tests {
             parsed(Codec::H265, &h265_sei),
             elements_are![some(eq(&Nal::Other))]
         );
+    }
+
+    /// A NAL unit, or its first bytes, and what FFmpeg's reading of it means to the decoder.
+    struct Traced {
+        codec: Codec,
+        unit: Vec<u8>,
+        nal: Nal,
+    }
+
+    /// Returns the units recorded in `testdata/trace_headers.txt`.
+    fn traced() -> Vec<Traced> {
+        include_str!("../../testdata/trace_headers.txt")
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(|line| {
+                let mut words = line.split(' ');
+                let codec = match words.next() {
+                    Some("h264") => Codec::H264,
+                    Some("hevc") => Codec::H265,
+                    other => panic!("no codec: {other:?}"),
+                };
+                let hex = words.next().unwrap();
+                let unit = (0..hex.len())
+                    .step_by(2)
+                    .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+                    .collect();
+                let fields: BTreeMap<&str, u32> = words
+                    .map(|field| {
+                        let (name, value) = field.split_once('=').unwrap();
+                        (name, value.parse().unwrap())
+                    })
+                    .collect();
+                Traced {
+                    codec,
+                    unit,
+                    nal: meaning(codec, &fields),
+                }
+            })
+            .collect()
+    }
+
+    /// Returns what the `fields` of a NAL unit, under the names both standards give them, mean
+    /// to the decoder.
+    fn meaning(codec: Codec, fields: &BTreeMap<&str, u32>) -> Nal {
+        let first_slice = |picture_parameter_set, kind| {
+            Nal::FirstSlice(FirstSlice {
+                picture_parameter_set,
+                kind,
+            })
+        };
+        match (codec, fields["nal_unit_type"]) {
+            (Codec::H264, 7) => Nal::ParameterSet(ParameterSet::Sequence {
+                id: fields["seq_parameter_set_id"],
+                video: None,
+            }),
+            (Codec::H264, 8) => Nal::ParameterSet(ParameterSet::Picture {
+                id: fields["pic_parameter_set_id"],
+                sequence: fields["seq_parameter_set_id"],
+            }),
+            (Codec::H264, 1 | 5) if fields["first_mb_in_slice"] != 0 => Nal::Slice,
+            (Codec::H264, 1) => first_slice(fields["pic_parameter_set_id"], PictureKind::Trailing),
+            (Codec::H264, 5) => {
+                first_slice(fields["pic_parameter_set_id"], PictureKind::RandomAccess)
+            }
+            (Codec::H265, 32) => Nal::ParameterSet(ParameterSet::Video {
+                id: fields["vps_video_parameter_set_id"],
+            }),
+            (Codec::H265, 33) => Nal::ParameterSet(ParameterSet::Sequence {
+                id: fields["sps_seq_parameter_set_id"],
+                video: Some(fields["sps_video_parameter_set_id"]),
+            }),
+            (Codec::H265, 34) => Nal::ParameterSet(ParameterSet::Picture {
+                id: fields["pps_pic_parameter_set_id"],
+                sequence: fields["pps_seq_parameter_set_id"],
+            }),
+            (Codec::H265, 0..=31) if fields["first_slice_segment_in_pic_flag"] == 0 => Nal::Slice,
+            // Table 7-1: RASL_N and RASL_R, then IDR_W_RADL, IDR_N_LP and CRA_NUT.
+            (Codec::H265, kind @ 0..=31) => first_slice(
+                fields["slice_pic_parameter_set_id"],
+                match kind {
+                    8 | 9 => PictureKind::SkippedLeading,
+                    19..=21 => PictureKind::RandomAccess,
+                    _ => PictureKind::Trailing,
+                },
+            ),
+            _ => Nal::Other,
+        }
+    }
+
+    /// The reader agrees with FFmpeg on the units of several encoders, those in OS Services
+    /// among them.
+    #[gtest]
+    fn reads_what_ffmpeg_reads() {
+        for Traced { codec, unit, nal } in traced() {
+            expect_that!(parse(codec, &unit), some(eq(nal)), "{codec:?} {unit:02x?}");
+        }
+    }
+
+    /// A unit that lost its end gives the same as the whole one or nothing, never other fields.
+    #[test]
+    fn a_unit_cut_short_never_reads_differently() {
+        for Traced { codec, unit, nal } in traced() {
+            for length in 1..unit.len() {
+                let read = parse(codec, &unit[..length]);
+                assert!(
+                    read.is_none_or(|read| read == nal),
+                    "{length} bytes of {codec:?} {unit:02x?} read as {read:?}"
+                );
+            }
+        }
+    }
+
+    /// No input stops the reader: every recorded unit with any bit changed, every header in
+    /// front of the longest and the shortest numbers, and every short run of the bytes that
+    /// mean something to Annex B.
+    #[cfg_attr(
+        miri,
+        ignore = "it reads too many units for Miri, and none with unsafe code"
+    )]
+    #[test]
+    fn reads_or_refuses_any_bytes() {
+        for Traced { codec, unit, .. } in traced() {
+            for bit in 0..unit.len() * 8 {
+                let mut changed = unit.clone();
+                changed[bit / 8] ^= 0x80 >> (bit % 8);
+                parse(codec, &changed);
+            }
+        }
+        for header in 0..=u16::MAX {
+            for rest in [0x00, 0xFF] {
+                let mut unit = [rest; 34];
+                unit[..2].copy_from_slice(&header.to_be_bytes());
+                parse(Codec::H264, &unit);
+                parse(Codec::H265, &unit);
+            }
+        }
+        // Eight bytes, each one of four, which two bits of `choices` pick.
+        for choices in 0..=u16::MAX {
+            let bytes: Vec<u8> = (0..8)
+                .map(|place| [0, 1, 3, 0x42][usize::from(choices >> (2 * place) & 3)])
+                .collect();
+            for unit in nal_units(&bytes) {
+                parse(Codec::H264, unit);
+                parse(Codec::H265, unit);
+                // What is left between the start codes is one whole unit.
+                assert!(find_start_code(unit).is_none(), "{bytes:02x?}");
+                assert_ne!(unit.last(), Some(&0), "{bytes:02x?}");
+            }
+        }
     }
 }
