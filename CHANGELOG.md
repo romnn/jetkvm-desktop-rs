@@ -68,6 +68,7 @@
   is saved there.
 - **Reconnecting on its own** after the network fails, and at the press of a button after another
   client took the device over.
+  The window says why the connection ended, in the target's own words where it has some.
 - **Devices with a password.** The window asks for it, logs in, and asks again when the device
   ends the login.
 - **Scaling algorithms to choose from,** in the settings or with `--scaling`: `bilinear`, the

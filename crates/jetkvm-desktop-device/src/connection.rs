@@ -24,6 +24,7 @@ use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, 
 use tokio_tungstenite::tungstenite::http::header::COOKIE;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{self, Message};
 
 use crate::hid::{HANDSHAKE, HidInput};
@@ -246,13 +247,9 @@ impl Session {
                     Command::FallSilent => return std::future::pending().await,
                     Command::ExpireLogin => {
                         self.lock.expire();
-                        let frame = CloseFrame {
-                            code: LOGIN_EXPIRED.into(),
-                            reason: "".into(),
-                        };
-                        self.signaling.close(Some(frame)).await?;
-                        return Ok(());
+                        return self.close(LOGIN_EXPIRED.into(), String::new()).await;
                     }
+                    Command::Fail(reason) => return self.close(CloseCode::Error, reason).await,
                 },
                 message = self.signaling.next() => match message {
                     Some(Ok(Message::Text(signal))) => {
@@ -272,6 +269,15 @@ impl Session {
                 },
             }
         }
+    }
+
+    /// Closes signaling with this code and reason.
+    async fn close(mut self, code: CloseCode, reason: String) -> eyre::Result<()> {
+        let reason = reason.into();
+        self.signaling
+            .close(Some(CloseFrame { code, reason }))
+            .await?;
+        Ok(())
     }
 
     fn receive(&mut self, packet: &[u8], source: SocketAddr) -> eyre::Result<()> {

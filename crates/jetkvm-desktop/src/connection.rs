@@ -242,7 +242,7 @@ impl Link<'_> {
             }
             let attempt = self.attempt(login.clone()).await;
             let (next, stable) = match attempt {
-                Attempt::Ended { stable, reason } => (next_after(reason), stable),
+                Attempt::Ended { stable, reason } => (next_after(&reason), stable),
                 Attempt::NoInput => (
                     Next::Stop("OS Services does not take the keyboard and mouse there".into()),
                     false,
@@ -527,11 +527,12 @@ struct Media {
 }
 
 /// Decides from how a session ended whether to connect again on its own.
-fn next_after(reason: CloseReason) -> Next {
+fn next_after(reason: &CloseReason) -> Next {
+    let text = reason.to_string();
     match reason {
-        CloseReason::Disconnected(detail) => Next::Retry(detail),
-        CloseReason::TakenOver => Next::Stop("another client took over the device".into()),
-        CloseReason::SessionExpired => Next::LogIn(Some("the login expired".into())),
+        CloseReason::Disconnected(_) => Next::Retry(text),
+        CloseReason::TakenOver => Next::Stop(text),
+        CloseReason::SessionExpired => Next::LogIn(Some(text)),
         CloseReason::Closed => Next::Again,
     }
 }
