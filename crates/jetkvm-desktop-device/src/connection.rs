@@ -88,12 +88,7 @@ struct Link {
 }
 
 /// Lets a viewer in and serves its session until one of them ends it.
-pub(crate) async fn serve(
-    stream: TcpStream,
-    lock: Arc<Lock>,
-    seat: &Seat,
-    ice_lite: bool,
-) -> eyre::Result<()> {
+pub(crate) async fn serve(stream: TcpStream, lock: Arc<Lock>, seat: &Seat) -> eyre::Result<()> {
     // A listener for IPv6 can give an IPv4 address in IPv6 form, which no candidate has.
     let udp = UdpSocket::bind((stream.local_addr()?.ip().to_canonical(), 0)).await?;
     let upgraded = tokio_tungstenite::accept_hdr_async(stream, |request: &Request, response| {
@@ -120,7 +115,8 @@ pub(crate) async fn serve(
     };
     let mut rtc = Box::new(
         Rtc::builder()
-            .set_ice_lite(ice_lite)
+            // A viewer hears of it this often even while it sends no video, as from OS Services.
+            .set_rtcp_report_interval_video(Duration::from_millis(250))
             .clear_codecs()
             .enable_h264(true)
             .enable_h265(true)

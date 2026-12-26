@@ -160,11 +160,11 @@ pub struct SessionOptions {
     pub statistics: bool,
     /// What takes the session's media too, beside its decoder and player.
     pub tap: Option<Arc<dyn Tap>>,
-    /// How long the device may be silent before the session ends with
+    /// How long nothing at all may arrive from the device before the session ends with
     /// [`CloseReason::Disconnected`]; without a limit, that takes about half a minute.
     ///
-    /// It holds for a device that leaves it to this side to check the connection (ICE lite), as OS
-    /// Services does; a JetKVM checks it too, and has at least 15 seconds after its last check.
+    /// It is for a device that always has something to say, as OS Services, which reports on its
+    /// video four times a second even when there is none.
     pub silence_limit: Option<Duration>,
 }
 
@@ -531,6 +531,8 @@ impl Session {
             device_state: device_state.clone(),
             events,
             tap: options.tap,
+            silence_limit: options.silence_limit,
+            heard: Instant::now(),
             tapped: false,
         };
         tokio::spawn(peer.run(socket, udp, command_receiver));
@@ -787,6 +789,10 @@ struct Peer {
     tap: Option<Arc<dyn Tap>>,
     /// Whether the tap has taken an access unit of this session.
     tapped: bool,
+    /// How long nothing may arrive before the device counts as gone.
+    silence_limit: Option<Duration>,
+    /// When something last arrived from the device.
+    heard: Instant,
 }
 
 struct OpenedChannel {
@@ -888,12 +894,12 @@ impl Peer {
                 .hid
                 .held_until()
                 .map_or(sleep_deadline, |due| sleep_deadline.min(due));
-            let setup_deadline = match &self.phase {
-                Phase::Establishing(setup) => Some(setup.deadline),
-                Phase::Ready => None,
+            let (setup_deadline, silence_deadline) = match &self.phase {
+                Phase::Establishing(setup) => (Some(setup.deadline), None),
+                Phase::Ready => (None, self.silence_limit.map(|limit| self.heard + limit)),
             };
             // One timer for every deadline.
-            let wake = [setup_deadline, self.calls.next_deadline()]
+            let wake = [setup_deadline, silence_deadline, self.calls.next_deadline()]
                 .into_iter()
                 .flatten()
                 .fold(sleep_deadline, Instant::min);
@@ -912,6 +918,18 @@ impl Peer {
                         Err(CloseReason::Disconnected(format!(
                             "the session setup stalled for {SETUP_STEP_TIMEOUT:?}"
                         )))
+                    } else if silence_deadline.is_some_and(|deadline| deadline <= now) {
+                        // After a time in which this task did not run, what arrived meanwhile
+                        // still waits in the socket.
+                        match udp.try_recv_from(buffer) {
+                            Ok((length, source)) => {
+                                self.handle_udp(buffer, length, source);
+                                Ok(())
+                            }
+                            Err(_) => Err(CloseReason::Disconnected(
+                                "nothing arrives from it any more".into(),
+                            )),
+                        }
                     } else if sleep_deadline <= now {
                         self.rtc
                             .handle_input(Input::Timeout(now))
@@ -969,8 +987,9 @@ impl Peer {
                 contents,
             },
         );
-        if let Err(err) = self.rtc.handle_input(input) {
-            tracing::warn!(%err, "dropped a datagram");
+        match self.rtc.handle_input(input) {
+            Ok(()) => self.heard = now,
+            Err(err) => tracing::warn!(%err, "dropped a datagram"),
         }
     }
 
@@ -1526,13 +1545,6 @@ fn peer_connection(
                 FormatParams::default(),
             );
         }
-    }
-    if let Some(limit) = options.silence_limit {
-        // str0m asks the device for a sign of life once in each interval, and gives it up when
-        // the last nine have passed without one, after waiting one more for the answer.
-        let interval = limit / 10;
-        config.set_initial_stun_rto(interval);
-        config.set_max_stun_rto(interval);
     }
     let mut rtc = config.build(Instant::now());
     rtc.add_local_candidate(Candidate::host(local_address, "udp")?);

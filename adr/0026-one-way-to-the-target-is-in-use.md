@@ -62,9 +62,11 @@ miss a change that is over before they look.
   another viewer takes its place, or when the user says so.
 - A target that falls silent, as one that freezes or whose cable is cut, loses the direct session after
   two seconds.
-  WebRTC checks the connection anyway; the app has it do so every 200 ms there instead of every 3 s,
-  which finds a silent peer without a message of our own.
-  An interval this short leaves room for ten checks, so that a few lost packets change nothing.
+  OS Services always has something to send: its pictures, and a report on them four times a second even
+  while there are none.
+  So the app gives it up once nothing at all has arrived for that long, whatever the round trip takes.
+  WebRTC's own checks could be sent more often instead, but str0m has one interval for these and for
+  connecting, and a slow path would then never get connected.
   OS Services lets go of the keys by itself after 250 ms, and of the mouse buttons after 4 s.
 - Another client that takes the JetKVM over stops only that way; the direct one goes on, without power
   control and sound.

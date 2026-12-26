@@ -326,30 +326,26 @@ async fn pictures_arrive_as_they_were_sent() -> googletest::Result<()> {
     }
 }
 
-/// A device that has nothing to say keeps its session, and one that is gone without a word loses
-/// it after the limit.
+/// A device without a picture keeps its session, and one that is gone without a word loses it
+/// after the limit.
 #[gtest]
 #[tokio::test]
 async fn a_silent_device_is_given_up() -> googletest::Result<()> {
     let limit = Duration::from_secs(1);
-    // A device that checks the connection itself has 15 seconds after its last check.
-    let options = DeviceOptions {
-        ice_lite: true,
-        ..DeviceOptions::default()
-    };
-    let mut device = Device::start(options).await?;
+    let mut device = Device::start(DeviceOptions::default()).await?;
     let address = device.address().to_string().parse()?;
     let mut client = Client::connect_within(Some(limit), &address, None).await?;
     let viewer = within(device.accept()).await?.or_fail()?;
     client.ready().await?;
 
-    let ended = tokio::time::timeout(2 * limit, client.closed()).await;
+    let ended = tokio::time::timeout(3 * limit, client.closed()).await;
     expect_that!(ended.is_err(), eq(true));
 
-    viewer.fall_silent();
     let silent_since = Instant::now();
+    viewer.fall_silent();
     let reason = client.closed().await?;
     expect_that!(reason, matches_pattern!(CloseReason::Disconnected(_)));
-    expect_that!(silent_since.elapsed(), lt(2 * limit));
+    // Its last word came at most a quarter of a second before.
+    expect_that!(silent_since.elapsed(), gt(limit / 2));
     Ok(())
 }

@@ -720,6 +720,8 @@ mod tests {
 
     /// How long a step of a test may take before it counts as failed.
     const STEP_LIMIT: Duration = Duration::from_secs(10);
+    /// The key that freezes a [`StandIn`].
+    const FREEZE: u8 = 0x48;
 
     /// What a stand-in for a device saw.
     #[derive(Debug, PartialEq)]
@@ -750,7 +752,6 @@ mod tests {
             let options = DeviceOptions {
                 address,
                 password: None,
-                ice_lite: state["source"] == "guest",
             };
             let mut device = Device::start(options).await?;
             let address = device.address();
@@ -808,6 +809,7 @@ mod tests {
         while let Some(event) = viewer.next().await {
             match event {
                 Event::Ready => viewer.notify("videoInputState", state),
+                Event::Input(HidInput::Key { key: FREEZE, .. }) => viewer.fall_silent(),
                 Event::Input(HidInput::Key { key, .. }) => {
                     tell(Seen::Key(key))?;
                     // Else it is pressed again and again.
@@ -988,6 +990,22 @@ mod tests {
         expect_that!(jetkvm.next().await?, eq(&Seen::Left));
         expect_that!(jetkvm.next().await?, eq(&Seen::Viewer));
         expect_that!(jetkvm.next().await?, eq(&Seen::VideoPaused(true)));
+        Ok(())
+    }
+
+    /// The JetKVM also takes over from a computer that freezes, which closes no connection.
+    #[gtest]
+    #[tokio::test]
+    async fn the_jetkvm_stands_in_for_a_frozen_computer() -> googletest::Result<()> {
+        let jetkvm = StandIn::jetkvm().await?;
+        let direct = StandIn::os_services(any_port(), true, true).await?;
+        let mut app = App::connect(jetkvm.address, Some(direct.address))?;
+
+        let session = app.session(Way::Direct).await?;
+        let frozen_since = Instant::now();
+        press(&session, FREEZE);
+        app.session(Way::JetKvm).await?;
+        expect_that!(frozen_since.elapsed(), gt(SILENCE_LIMIT / 2));
         Ok(())
     }
 

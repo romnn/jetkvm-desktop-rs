@@ -19,6 +19,3 @@ extend-ignore-re = [
 [default.extend-identifiers]
 # High Definition Audio, as the kernel names its sound cards
 HDA = "HDA"
-# The retransmission timeout, as str0m names it
-set_initial_stun_rto = "set_initial_stun_rto"
-set_max_stun_rto = "set_max_stun_rto"
