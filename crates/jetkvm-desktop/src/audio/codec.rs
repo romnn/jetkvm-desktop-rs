@@ -1,17 +1,22 @@
-//! Decodes the device's G.722 and PCMU packets to samples in `-1.0..1.0`.
+//! Decodes the G.722, PCMU and Opus packets to stereo frames of samples in `-1.0..1.0`.
 
 use std::sync::LazyLock;
 
 use jetkvm_desktop_client::audio::AudioCodec;
 use nanoaudio_g722::G722Decoder;
+use opus_rs::OpusDecoder;
 
-/// The decoder of one stream; G.722 keeps state from packet to packet.
-#[derive(Debug)]
+/// The frames of the longest Opus packet, 120 ms.
+const MOST_OPUS_FRAMES: usize = 5_760;
+
+/// The decoder of one stream; G.722 and Opus keep state from packet to packet.
 pub enum Decoder {
     /// G.722 at 64 kbit/s, the device's only rate.
     G722(Box<G722Decoder>),
     /// G.711 μ-law, which has no state.
     Pcmu,
+    /// Opus, missing when its decoder did not start.
+    Opus(Option<Box<OpusDecoder>>),
 }
 
 impl Decoder {
@@ -19,6 +24,12 @@ impl Decoder {
         match codec {
             AudioCodec::G722 => Self::G722(Box::default()),
             AudioCodec::Pcmu => Self::Pcmu,
+            AudioCodec::Opus => {
+                let rate = i32::try_from(codec.sample_rate()).unwrap_or(0);
+                let decoder = OpusDecoder::new(rate, 2)
+                    .inspect_err(|err| tracing::error!(%err, "the Opus decoder failed to start"));
+                Self::Opus(decoder.ok().map(Box::new))
+            }
         }
     }
 
@@ -26,19 +37,31 @@ impl Decoder {
         match self {
             Self::G722(_) => AudioCodec::G722,
             Self::Pcmu => AudioCodec::Pcmu,
+            Self::Opus(_) => AudioCodec::Opus,
         }
     }
 
-    /// Decodes `payload` and appends its samples to `samples`.
-    pub fn decode(&mut self, payload: &[u8], samples: &mut Vec<f32>) {
+    /// Decodes `payload` and appends its frames to `frames`, mono sound the same on both sides.
+    pub fn decode(&mut self, payload: &[u8], frames: &mut Vec<[f32; 2]>) {
+        let both = |sample: i16| [pcm(sample); 2];
         match self {
             Self::G722(decoder) => {
                 for &byte in payload {
                     let [first, second] = decoder.decode_byte(byte);
-                    samples.extend([pcm(first), pcm(second)]);
+                    frames.extend([both(first), both(second)]);
                 }
             }
-            Self::Pcmu => samples.extend(payload.iter().map(|&byte| pcm(ulaw(byte)))),
+            Self::Pcmu => frames.extend(payload.iter().map(|&byte| both(ulaw(byte)))),
+            Self::Opus(None) => {}
+            Self::Opus(Some(opus)) => {
+                let start = frames.len();
+                frames.resize(start + MOST_OPUS_FRAMES, [0.0; 2]);
+                let output = frames.get_mut(start..).unwrap_or_default();
+                let decoded = opus
+                    .decode(payload, MOST_OPUS_FRAMES, output.as_flattened_mut())
+                    .inspect_err(|err| tracing::debug!(%err, "ignored a broken Opus packet"));
+                frames.truncate(start + decoded.unwrap_or(0));
+            }
         }
     }
 }
@@ -99,7 +122,7 @@ mod tests {
         g722.decode(&G722_TONE, &mut samples);
         let decoded: Vec<i16> = samples
             .iter()
-            .map(|sample| {
+            .map(|[sample, _]| {
                 #[expect(
                     clippy::cast_possible_truncation,
                     reason = "the samples came from i16 values, scaled exactly"
@@ -109,6 +132,40 @@ mod tests {
             })
             .collect();
         assert_that!(decoded, eq(&G722_TONE_DECODED));
+    }
+
+    /// A packet of a tone on the left alone decodes to 10 ms of it there,
+    /// and one that is broken to nothing.
+    #[test]
+    fn opus_keeps_left_and_right_apart() -> color_eyre::eyre::Result<()> {
+        let mut encoder =
+            opus_rs::OpusEncoder::new(48_000, 2, opus_rs::Application::RestrictedLowDelay)
+                .map_err(|err| color_eyre::eyre::eyre!(err))?;
+        encoder.bitrate_bps = 160_000;
+        let mut opus = Decoder::new(AudioCodec::Opus);
+        let mut frames = Vec::new();
+        for packet in 0..20_u16 {
+            let tone: Vec<[f32; 2]> = (0..480)
+                .map(|index| f32::from(packet * 480 + index) / 48_000.0)
+                .map(|time| [0.5 * (std::f32::consts::TAU * 1_000.0 * time).sin(), 0.0])
+                .collect();
+            let mut data = [0; 1_275];
+            let length = encoder
+                .encode(tone.as_flattened(), 480, &mut data)
+                .map_err(|err| color_eyre::eyre::eyre!(err))?;
+            opus.decode(data.get(..length).unwrap_or_default(), &mut frames);
+        }
+        assert_that!(frames, len(eq(20 * 480)));
+        let level = |side: fn(&[f32; 2]) -> f32| {
+            let steady = frames.iter().skip(4_800).map(side);
+            steady.map(|sample| sample * sample).sum::<f32>() / 4_800.0
+        };
+        assert_that!(level(|[left, _]| *left), near(0.125, 0.01));
+        assert_that!(level(|[_, right]| *right), lt(0.000_01));
+
+        opus.decode(&[0xff; 3], &mut frames);
+        assert_that!(frames, len(eq(20 * 480)));
+        Ok(())
     }
 
     /// The first 160 bytes, one packet, that FFmpeg 8 encodes from a 1 kHz sine at 16 kHz

@@ -129,8 +129,20 @@ const G722_PAYLOAD_TYPE: u8 = 9;
 /// The payload type the offer gives PCMU, its static one (RFC 3551).
 const PCMU_PAYLOAD_TYPE: u8 = 0;
 
+/// The payload type the offer gives Opus, the one str0m gives it.
+const OPUS_PAYLOAD_TYPE: u8 = 111;
+
+/// The payload type the offer gives Opus with the packet before repeated in each, the one str0m
+/// gives it.
+const OPUS_TWICE_PAYLOAD_TYPE: u8 = 63;
+
 /// Every payload type the offer gives audio.
-const AUDIO_PAYLOAD_TYPES: [u8; 2] = [G722_PAYLOAD_TYPE, PCMU_PAYLOAD_TYPE];
+const AUDIO_PAYLOAD_TYPES: [u8; 4] = [
+    G722_PAYLOAD_TYPE,
+    PCMU_PAYLOAD_TYPE,
+    OPUS_PAYLOAD_TYPE,
+    OPUS_TWICE_PAYLOAD_TYPE,
+];
 
 /// How often the session reports the audio packets dropped at the full queue, at most.
 const AUDIO_DROP_REPORT_INTERVAL: Duration = Duration::from_secs(10);
@@ -1182,6 +1194,7 @@ impl Peer {
         let (codec, rate) = match media.params.spec().codec {
             Codec::G722 => (AudioCodec::G722, Frequency::SIXTEEN_KHZ),
             Codec::PCMU => (AudioCodec::Pcmu, Frequency::EIGHT_KHZ),
+            Codec::Opus => (AudioCodec::Opus, Frequency::FORTY_EIGHT_KHZ),
             other => {
                 tracing::warn!(?other, "ignored audio in an unexpected codec");
                 return;
@@ -1545,6 +1558,10 @@ fn peer_connection(
                 FormatParams::default(),
             );
         }
+        // Last, as only a computer without a JetKVM sends it.
+        // Its packets repeat the one before, which costs little beside the video and makes good
+        // a lost packet with the next.
+        config.codec_config().enable_opus(true, true);
     }
     let mut rtc = config.build(Instant::now());
     rtc.add_local_candidate(Candidate::host(local_address, "udp")?);

@@ -9,7 +9,7 @@ use etcetera::BaseStrategy as _;
 use jetkvm_desktop_cast::{
     Cast, Codec, Event, Feed, Options, Picture, PinRequest, Sound, Status, Tv as Device,
 };
-use jetkvm_desktop_client::audio::{AudioCodec, EncodedAudio};
+use jetkvm_desktop_client::audio::EncodedAudio;
 use jetkvm_desktop_client::session::{EncodedFrame, Tap, VideoCodec};
 use parking_lot::Mutex;
 use tokio::sync::watch;
@@ -236,7 +236,7 @@ impl Outlet {
     }
 }
 
-/// Hands the media of one session to the TVs, its video only while it is the one in use.
+/// Hands the media of one session to the TVs while it is the one in use.
 #[derive(Debug)]
 pub struct SessionTap {
     outlet: Arc<Outlet>,
@@ -268,7 +268,9 @@ impl Tap for SessionTap {
     }
 
     fn audio(&self, packet: &EncodedAudio) {
-        self.outlet.audio(packet);
+        if self.in_use.load(Ordering::Relaxed) {
+            self.outlet.audio(packet);
+        }
     }
 }
 
@@ -298,13 +300,11 @@ impl Decoding {
         }
         self.decoder.take_if(|decoder| decoder.codec() != codec);
         let decoder = self.decoder.get_or_insert_with(|| Decoder::new(codec));
-        let mut samples = Vec::new();
-        decoder.decode(&packet.data, &mut samples);
-        let own = match codec {
-            AudioCodec::G722 => 16_000,
-            AudioCodec::Pcmu => 8_000,
-        };
+        let mut frames = Vec::new();
+        decoder.decode(&packet.data, &mut frames);
+        let own = codec.sample_rate();
         let Some(rate) = rate else {
+            let samples = frames.into_iter().map(mono).collect();
             return Sound { samples, rate: own };
         };
         let rates = Rates {
@@ -312,13 +312,13 @@ impl Decoding {
             tv: rate,
         };
         Sound {
-            samples: self.resample(&samples, rates),
+            samples: self.resample(&frames, rates),
             rate,
         }
     }
 
-    /// Converts `samples`, which are silence when there is no resampler for the `rates`.
-    fn resample(&mut self, samples: &[f32], rates: Rates) -> Vec<f32> {
+    /// Converts `frames`, which are silence when there is no resampler for the `rates`.
+    fn resample(&mut self, frames: &[[f32; 2]], rates: Rates) -> Vec<f32> {
         self.resampler.take_if(|(known, _)| *known != rates);
         if self.resampler.is_none() {
             self.resampler = Resampler::new(rates.codec, rates.tv)
@@ -328,16 +328,22 @@ impl Decoding {
         }
         let mut converted = Vec::new();
         if let Some((_, resampler)) = &mut self.resampler {
-            resampler.process(samples, |sample| converted.push(sample));
+            resampler.process(frames, |frame| converted.push(mono(frame)));
         }
         converted
     }
+}
+
+/// Both sides of `frame` in one channel.
+fn mono([left, right]: [f32; 2]) -> f32 {
+    f32::midpoint(left, right)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use googletest::prelude::*;
+    use jetkvm_desktop_client::audio::AudioCodec;
     use std::time::Instant;
 
     /// G.722 predicts each packet from the one before, so a packet the TV gets after others

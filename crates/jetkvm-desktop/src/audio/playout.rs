@@ -131,7 +131,7 @@ impl Shared {
 
 /// The output's end of the ring, which its callback fills each period from.
 pub struct Feed {
-    samples: Consumer<f32>,
+    stereo: Consumer<[f32; 2]>,
     shared: Arc<Shared>,
     /// Frames taken from the ring, as `Shared::taken` publishes them.
     taken: u64,
@@ -150,9 +150,11 @@ impl Feed {
         Arc::clone(&self.shared)
     }
 
-    /// Fills `output`, interleaved with `channels` channels, with the next frames, each
-    /// mono sample copied to every channel through `convert`; silence where the ring runs
-    /// out.
+    /// Fills `output`, interleaved with `channels` channels, with the next frames through
+    /// `convert`; silence where the ring runs out.
+    ///
+    /// The first two channels are left and right, and any others stay silent.
+    /// A single one plays both.
     ///
     /// Every sample of `output` is written, a partial frame at its end included, and none
     /// is read.
@@ -173,8 +175,8 @@ impl Feed {
             .saturating_sub(self.taken);
         let skip = usize::try_from(behind)
             .unwrap_or(usize::MAX)
-            .min(self.samples.slots());
-        if let Ok(skipped) = self.samples.read_chunk(skip) {
+            .min(self.stereo.slots());
+        if let Ok(skipped) = self.stereo.read_chunk(skip) {
             skipped.commit_all();
             self.shared
                 .skipped
@@ -186,21 +188,23 @@ impl Feed {
         } else {
             GAIN
         };
-        let available = self.samples.slots().min(frames);
-        let mut samples = self
-            .samples
-            .read_chunk(available)
-            .ok()
-            .into_iter()
-            .flatten();
+        let available = self.stereo.slots().min(frames);
+        let mut stereo = self.stereo.read_chunk(available).ok().into_iter().flatten();
         let mut starved = 0_u64;
         let mut frames = output.chunks_exact_mut(channels);
         for frame in &mut frames {
-            let sample = samples.next().unwrap_or_else(|| {
+            let [left, right] = stereo.next().unwrap_or_else(|| {
                 starved += 1;
-                0.0
+                [0.0; 2]
             });
-            frame.fill(convert(sample * gain));
+            if let [only] = frame {
+                *only = convert(f32::midpoint(left, right) * gain);
+                continue;
+            }
+            let samples = [left, right].into_iter().chain(std::iter::repeat(0.0));
+            for (output, sample) in frame.iter_mut().zip(samples) {
+                *output = convert(sample * gain);
+            }
         }
         frames.into_remainder().fill(convert(0.0));
         self.taken += (skip + available) as u64;
@@ -245,7 +249,7 @@ enum Placement {
 
 /// The player's end of the ring, which keeps the reserve near its target.
 pub struct Playout {
-    ring: Producer<f32>,
+    ring: Producer<[f32; 2]>,
     shared: Arc<Shared>,
     /// The output's frames per second.
     rate: u32,
@@ -264,8 +268,8 @@ pub struct Playout {
     stable_since: Instant,
     /// The callback's starved frames counted so far.
     starved_seen: u64,
-    /// Decoded samples of the current packet, kept to reuse its allocation.
-    decoded: Vec<f32>,
+    /// Decoded frames of the current packet, kept to reuse its allocation.
+    decoded: Vec<[f32; 2]>,
     counts: Counts,
 }
 
@@ -274,7 +278,7 @@ impl Playout {
     /// not, and the feed its callback reads from.
     pub fn new(rate: u32, muted: bool, now: Instant) -> (Self, Feed) {
         let capacity = usize::try_from(frames(RING, rate)).unwrap_or(usize::MAX);
-        let (ring, samples) = RingBuffer::new(capacity);
+        let (ring, stereo) = RingBuffer::new(capacity);
         let shared = Arc::new(Shared::default());
         shared.set_muted(muted);
         let playout = Self {
@@ -293,7 +297,7 @@ impl Playout {
             counts: Counts::default(),
         };
         let feed = Feed {
-            samples,
+            stereo,
             shared,
             taken: 0,
         };
@@ -355,7 +359,6 @@ impl Playout {
                 .ok();
             self.next = None;
         }
-        let length = codec.samples(packet.data.len()) as u64;
         // A late packet never reaches the decoder, whose state follows the stream.
         let Some(placement) = place(self.next, packet, input_rate) else {
             self.counts.late += 1;
@@ -403,14 +406,14 @@ impl Playout {
         else {
             return;
         };
-        resampler.process(decoded, |sample| {
-            if ring.push(sample).is_ok() {
+        resampler.process(decoded, |frame| {
+            if ring.push(frame).is_ok() {
                 *written += 1;
             } else {
                 counts.overflowed += 1;
             }
         });
-        self.next = Some(packet.position + length);
+        self.next = Some(packet.position + self.decoded.len() as u64);
     }
 
     /// Fills the ring with silence up to the target, less the frames the packet `waited`
@@ -473,7 +476,7 @@ impl Playout {
 
     fn write_silence(&mut self, frames: u64) {
         for _ in 0..frames {
-            if self.ring.push(0.0).is_ok() {
+            if self.ring.push([0.0; 2]).is_ok() {
                 self.written += 1;
             } else {
                 self.counts.overflowed += 1;
@@ -756,7 +759,7 @@ mod tests {
     /// Writes `frames` samples of `value` into the ring, as the player would.
     fn write(playout: &mut Playout, frames: u64, value: f32) {
         for _ in 0..frames {
-            assert_that!(playout.ring.push(value), ok(anything()));
+            assert_that!(playout.ring.push([value; 2]), ok(anything()));
             playout.written += 1;
         }
     }
@@ -783,6 +786,22 @@ mod tests {
         assert_that!(playout.shared().starved.load(Ordering::Relaxed), eq(1));
         assert_that!(playout.shared().played(), eq(4));
         assert_that!(playout.counts().skipped, eq(1));
+    }
+
+    /// Left and right go to the first two channels, and others stay silent; an output of one
+    /// channel plays both sides.
+    #[test]
+    fn the_callback_keeps_left_and_right_apart() {
+        let play = |channels: usize| {
+            let (mut playout, mut feed) = Playout::new(OUTPUT_RATE, false, Instant::now());
+            assert_that!(playout.ring.push([1.0, 0.5]), ok(anything()));
+            let mut output = vec![9.0_f32; channels];
+            feed.fill(&mut output, channels, |sample| sample);
+            output
+        };
+        assert_that!(play(1), eq(&[0.75 * GAIN]));
+        assert_that!(play(2), eq(&[GAIN, 0.5 * GAIN]));
+        assert_that!(play(4), eq(&[GAIN, 0.5 * GAIN, 0.0, 0.0]));
     }
 
     /// The callback writes every sample it is handed, a partial frame at the end included,

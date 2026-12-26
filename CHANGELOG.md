@@ -43,6 +43,7 @@
   It plays on this computer's own sound hardware, USB speakers and headsets included, unless the
   output presents a JetKVM's USB identity, and stays off while a JetKVM is attached to this
   computer, to keep it from looping back through the device.
+  A target connected to directly plays in stereo and full quality, on any output.
 - **The clipboard and dropped files on targets that run IP-KVM OS Services,** and their shell in
   your own terminal with `jetkvm-desktop machine terminal`.
   The settings also set the bitrate and frame rate of their video, where a lower rate can keep the picture and the input from falling behind over a slow path.

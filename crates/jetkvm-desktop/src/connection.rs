@@ -22,7 +22,7 @@ use jetkvm_desktop_client::system_state::{self, Broker, Feed};
 use jetkvm_desktop_video::VideoContext;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::audio::{AudioControl, Control, DeviceSettings};
+use crate::audio::{AudioControl, Control, DeviceSettings, Identity, Queues};
 use crate::pipeline::{DecoderWorker, VIDEO_QUEUE};
 use crate::tv::{Outlet, SessionTap};
 use crate::ways::{News, Preference, Standby, Switch, Way};
@@ -193,10 +193,11 @@ impl Shared {
 
     /// Offers the session of this `way` to the [`Switch`], once: `media` goes with it.
     fn offer(&self, way: Way, session: &Session, media: &mut Option<Media>, input_ready: bool) {
-        if let Some(Media { video, tap }) = media.take() {
+        if let Some(Media { video, sound, tap }) = media.take() {
             let standby = Standby {
                 session: session.clone(),
                 video,
+                sound,
                 tap,
                 started: Instant::now(),
                 input_ready,
@@ -361,12 +362,8 @@ impl Link<'_> {
 
     /// Runs one session, from connecting until it ends.
     async fn attempt(&mut self, login: Option<Login>) -> Attempt {
-        let window = &self.shared.window;
         let (video_sender, video) = std::sync::mpsc::sync_channel(VIDEO_QUEUE);
-        // OS Services has no sound, for which the JetKVM lends its own.
-        let (audio_sender, audio_queues) = (self.shared.audio && self.way == Way::JetKvm)
-            .then(crate::audio::queues)
-            .unzip();
+        let (audio_sender, sound) = self.shared.audio.then(crate::audio::queues).unzip();
         let only_h264 = *self.needs_h264.borrow_and_update();
         let tap = Arc::new(SessionTap::new(Arc::clone(&self.shared.outlet)));
         let options = self.options(login, only_h264, Arc::clone(&tap));
@@ -378,24 +375,11 @@ impl Link<'_> {
                 return Attempt::Failed(err);
             }
         };
-        // Each attempt has its own player, which starts after the window knows its controls, so
-        // its reports follow them, and no audio of one session plays in another.
-        let player = audio_queues.and_then(|queues| {
-            let sound = UserEvent::Sound(Some(queues.control.clone()));
-            window.send_event(sound).ok()?;
-            queues.spawn(window.clone())
-        });
-        let sound = player.as_ref().map(|player| player.control.clone());
-        let media = Media { video, tap };
-        let ended = self.follow(&session, events, media, sound, only_h264).await;
+        let media = Media { video, sound, tap };
+        let ended = self.follow(&session, events, media, only_h264).await;
         self.shared.report(News::Ended(self.way));
         if self.way == Way::JetKvm {
             self.shared.window.tell(UserEvent::Hardware(None));
-            self.shared.window.tell(UserEvent::Sound(None));
-        }
-        // Joining the player keeps two from overlapping across reconnects.
-        if let Some(player) = player {
-            player.join().await;
         }
         ended
     }
@@ -431,12 +415,12 @@ impl Link<'_> {
         session: &Session,
         mut events: mpsc::UnboundedReceiver<SessionEvent>,
         media: Media,
-        sound: Option<AudioControl>,
         only_h264: bool,
     ) -> Attempt {
         let shared = self.shared;
         let way = self.way;
         let unwanted = |preference: &Preference| !way.is_wanted(*preference);
+        let sound = media.sound.as_ref().map(|sound| sound.control.clone());
         let mut media = Some(media);
         let mut connected_at: Option<Instant> = None;
         let mut no_input = false;
@@ -444,6 +428,7 @@ impl Link<'_> {
         // These run beside the events, so that what comes of them reaches the window before the
         // session's end.
         let mut news = Some(Box::pin(announce_news(shared, session)));
+        let mut audio_settings = None;
         let mut jetkvm = None;
         let mut takes_input = None;
         let reason = loop {
@@ -451,6 +436,7 @@ impl Link<'_> {
                 biased;
                 event = events.recv() => event,
                 () = finished(&mut news) => continue,
+                () = finished(&mut audio_settings) => continue,
                 () = finished(&mut jetkvm) => continue,
                 takes_input = finished(&mut takes_input) => {
                     if takes_input {
@@ -484,17 +470,22 @@ impl Link<'_> {
                         shared.offer(way, session, &mut media, false);
                     }
                 }
-                Some(SessionEvent::InputReady) => match way {
-                    Way::JetKvm => {
-                        shared.report(News::InputReady(way));
-                        let served = serve_jetkvm(shared, session, sound.clone());
-                        jetkvm.get_or_insert_with(|| Box::pin(served));
+                Some(SessionEvent::InputReady) => {
+                    audio_settings = sound
+                        .clone()
+                        .map(|control| Box::pin(read_audio_settings(session, control)));
+                    match way {
+                        Way::JetKvm => {
+                            shared.report(News::InputReady(way));
+                            let served = serve_jetkvm(shared, session);
+                            jetkvm.get_or_insert_with(|| Box::pin(served));
+                        }
+                        Way::Direct => {
+                            let shows = shows_and_takes_input(session);
+                            takes_input.get_or_insert_with(|| Box::pin(shows));
+                        }
                     }
-                    Way::Direct => {
-                        let shows = shows_and_takes_input(session);
-                        takes_input.get_or_insert_with(|| Box::pin(shows));
-                    }
-                },
+                }
                 Some(SessionEvent::Closed(reason)) => break reason,
                 None => break CloseReason::Closed,
             }
@@ -507,9 +498,10 @@ impl Link<'_> {
     }
 }
 
-/// Where the video of a session comes out.
+/// Where the media of a session comes out.
 struct Media {
     video: Receiver<EncodedFrame>,
+    sound: Option<Queues>,
     tap: Arc<SessionTap>,
 }
 
@@ -571,7 +563,7 @@ async fn announce_statistics(window: &WindowProxy, session: &Session) {
 
 /// Does what only a JetKVM needs, from when its session takes input until it ends: hands it to the
 /// window, reads its settings, follows its own state, and rests its video beside the direct way.
-async fn serve_jetkvm(shared: &Shared, session: &Session, sound: Option<AudioControl>) {
+async fn serve_jetkvm(shared: &Shared, session: &Session) {
     let device = watch::Sender::new(Feed::Waiting);
     shared.window.tell(UserEvent::Hardware(Some(Hardware {
         session: session.clone(),
@@ -579,7 +571,7 @@ async fn serve_jetkvm(shared: &Shared, session: &Session, sound: Option<AudioCon
         device: device.subscribe(),
     })));
     tokio::join!(
-        read_settings(session, &shared.window, sound),
+        read_settings(session, &shared.window),
         system_state::follow(session, shared.broker.clone(), &device),
         rest_beside_direct(session, shared.in_use.clone())
     );
@@ -644,14 +636,8 @@ async fn read_power(session: &Session, window: &WindowProxy) {
     }
 }
 
-/// Reads the power controls and the rate of the target's video for the window, and the audio
-/// settings for the player, if there is one, side by side.
-async fn read_settings(session: &Session, window: &WindowProxy, audio: Option<AudioControl>) {
-    let audio = async {
-        if let Some(control) = audio {
-            read_audio_settings(session, control).await;
-        }
-    };
+/// Reads the power controls and the rate of the target's video for the window, side by side.
+async fn read_settings(session: &Session, window: &WindowProxy) {
     let video_rate = async {
         // A device without OS Services has none, and the settings then offer no choice.
         if let Err(err) = guest::read_video_rate(session).await {
@@ -661,7 +647,7 @@ async fn read_settings(session: &Session, window: &WindowProxy, audio: Option<Au
             );
         }
     };
-    tokio::join!(read_power(session, window), audio, video_rate);
+    tokio::join!(read_power(session, window), video_rate);
 }
 
 /// Reads the device's audio settings and hands them to the player.
@@ -679,7 +665,9 @@ async fn read_audio_settings(session: &Session, control: AudioControl) {
         .inspect_err(
             |err| tracing::warn!(reason = %error_chain(err), "reading the USB identity failed"),
         )
-        .ok();
+        .map_or(Identity::Unknown, |usb| {
+            usb.map_or(Identity::NoJetkvm, Identity::Usb)
+        });
     tracing::debug!(?enabled, ?identity, "read the audio settings");
     control.send(Control::Settings(DeviceSettings { enabled, identity }));
 }

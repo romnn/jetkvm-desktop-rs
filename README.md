@@ -201,7 +201,7 @@ jetkvm-desktop 192.168.1.50 --direct office.example.ts.net:8080
 
 - **The JetKVM stands in** whenever the direct connection fails or the target's desktop does not run,
   as in the BIOS, and gives way once the direct connection is back.
-- **Power control and sound** come from the JetKVM meanwhile.
+- **Power control** comes from the JetKVM meanwhile.
 - **Settings → Preferred** switches to the JetKVM by hand, until you change it back.
   The two lines below it say how each connection is doing.
 - **A target without a JetKVM** needs only its own address: `jetkvm-desktop office.example.ts.net:8080`.
@@ -257,6 +257,8 @@ The window plays what the target plays into the JetKVM's USB sound card, once au
 JetKVM's web interface, under Audio & Camera; the settings say when it is off.
 It plays on this computer's default output, at a moderate volume, and **Audio** in the settings
 mutes it.
+Connected directly, it plays what the target plays on its default output, in stereo and full quality,
+on any output of this computer.
 
 The window keeps the audio from looping back through a JetKVM, as it would when the window runs
 on the target itself and plays into the JetKVM's sound card.

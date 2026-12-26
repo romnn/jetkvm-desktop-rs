@@ -24,22 +24,22 @@ const CUTOFF: f32 = 0.94;
 /// How far the ratio may be trimmed either way, just beyond the playback buffer's ±0.1%.
 const MAX_RELATIVE_RATIO: f64 = 1.002;
 
-/// Packets per second, whose samples the resampler takes at once.
-const PACKETS_PER_SECOND: u32 = 50;
+/// How often a second the resampler takes samples: once for every 10 ms, the shortest packet.
+const CHUNKS_PER_SECOND: u32 = 100;
 
-/// A mono resampler from a codec's rate to the output's, with its buffers.
+/// A stereo resampler from a codec's rate to the output's, with its buffers.
 pub struct Resampler {
     sinc: Async<f32>,
-    /// Samples that wait for a whole chunk.
-    pending: Vec<f32>,
+    /// Frames that wait for a whole chunk.
+    pending: Vec<[f32; 2]>,
     /// One chunk's output.
-    output: Vec<f32>,
+    output: Vec<[f32; 2]>,
 }
 
 impl Resampler {
     /// Starts a resampler from `input_rate` to `output_rate`, as if silence came before.
     pub fn new(input_rate: u32, output_rate: u32) -> Result<Self, ResamplerConstructionError> {
-        let chunk = usize::try_from(input_rate / PACKETS_PER_SECOND).unwrap_or(usize::MAX);
+        let chunk = usize::try_from(input_rate / CHUNKS_PER_SECOND).unwrap_or(usize::MAX);
         let parameters =
             SincInterpolationParameters::new(SINC_LENGTH, WindowFunction::BlackmanHarris2)
                 .f_cutoff(CUTOFF);
@@ -48,10 +48,10 @@ impl Resampler {
             MAX_RELATIVE_RATIO,
             &parameters,
             chunk,
-            1,
+            2,
             FixedAsync::Input,
         )?;
-        let output = vec![0.0; sinc.output_frames_max()];
+        let output = vec![[0.0; 2]; sinc.output_frames_max()];
         Ok(Self {
             sinc,
             pending: Vec::with_capacity(chunk * 2),
@@ -76,9 +76,9 @@ impl Resampler {
         }
     }
 
-    /// Converts `input`, handing each output sample to `emit`; samples short of a whole
-    /// chunk wait for the next call.
-    pub fn process(&mut self, input: &[f32], mut emit: impl FnMut(f32)) {
+    /// Converts `input`, handing each output frame to `emit`; frames short of a whole chunk
+    /// wait for the next call.
+    pub fn process(&mut self, input: &[[f32; 2]], mut emit: impl FnMut([f32; 2])) {
         self.pending.extend_from_slice(input);
         let mut consumed = 0;
         loop {
@@ -87,11 +87,11 @@ impl Resampler {
                 break;
             };
             let output_length = self.output.len();
-            let converted = InterleavedSlice::new(chunk, 1, needed)
+            let converted = InterleavedSlice::new(chunk.as_flattened(), 2, needed)
                 .ok()
                 .and_then(|chunk| {
-                    let mut output =
-                        InterleavedSlice::new_mut(&mut self.output, 1, output_length).ok()?;
+                    let output = self.output.as_flattened_mut();
+                    let mut output = InterleavedSlice::new_mut(output, 2, output_length).ok()?;
                     self.sinc
                         .process_into_buffer(&chunk, &mut output, None)
                         .ok()
@@ -165,7 +165,7 @@ mod tests {
     fn response(input_rate: u32, frequency: f64) -> color_eyre::eyre::Result<Response> {
         let mut resampler = Resampler::new(input_rate, OUTPUT_RATE)?;
         let mut output = Vec::new();
-        let tone: Vec<f32> = (0..input_rate)
+        let tone: Vec<[f32; 2]> = (0..input_rate)
             .map(|index| {
                 #[expect(
                     clippy::cast_possible_truncation,
@@ -173,10 +173,13 @@ mod tests {
                 )]
                 let sample =
                     (TAU * frequency * f64::from(index) / f64::from(input_rate)).sin() as f32;
-                sample
+                [sample, 0.0]
             })
             .collect();
-        resampler.process(&tone, |sample| output.push(sample));
+        resampler.process(&tone, |[left, right]| {
+            assert_that!(right, eq(0.0));
+            output.push(left);
+        });
         // Past the filter's start
         let steady = output.get(4_800..33_600).unwrap_or_default();
         let level = |frequency| 20.0 * amplitude(steady, frequency).log10();
@@ -233,10 +236,10 @@ mod tests {
     fn partial_chunks_wait_for_the_rest() -> color_eyre::eyre::Result<()> {
         let mut resampler = Resampler::new(16_000, 48_000)?;
         let mut made = 0;
-        resampler.process(&[0.0; 200], |_| made += 1);
+        resampler.process(&[[0.0; 2]; 100], |_| made += 1);
         assert_that!(made, eq(0));
-        // Two chunks, of nearly 960 frames each
-        resampler.process(&[0.0; 440], |_| made += 1);
+        // Four chunks, of nearly 480 frames each
+        resampler.process(&[[0.0; 2]; 540], |_| made += 1);
         assert_that!(made, ge(1_900));
         assert_that!(made, le(1_920));
         Ok(())

@@ -112,7 +112,7 @@ impl System {
         mut feed: Feed,
     ) -> eyre::Result<Stream> {
         let Endpoint { key, rate, .. } = endpoint.endpoint();
-        let bytes_per_second = rate * 4;
+        let bytes_per_second = rate * 8;
         let bytes = |duration: Duration| {
             u32::try_from(u128::from(bytes_per_second) * duration.as_millis() / 1000)
                 .unwrap_or(u32::MAX)
@@ -120,10 +120,10 @@ impl System {
         let params = PlaybackStreamParams {
             sample_spec: SampleSpec {
                 format: SampleFormat::Float32Le,
-                channels: 1,
+                channels: 2,
                 sample_rate: *rate,
             },
-            channel_map: ChannelMap::mono(),
+            channel_map: ChannelMap::stereo(),
             sink_index: Some(*key),
             buffer_attr: BufferAttr {
                 target_length: bytes(SERVER_BUFFER),
@@ -141,8 +141,8 @@ impl System {
         // The sound server's reactor thread calls this for every request, which asks for
         // whole frames, and it must never return 0, which would end the stream.
         let source = move |buffer: &mut [u8]| {
-            let (frames, rest) = buffer.as_chunks_mut::<4>();
-            feed.fill(frames, 1, f32::to_le_bytes);
+            let (samples, rest) = buffer.as_chunks_mut::<4>();
+            feed.fill(samples, 2, f32::to_le_bytes);
             rest.fill(0);
             buffer.len()
         };

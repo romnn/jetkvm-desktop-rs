@@ -313,6 +313,8 @@ impl App {
         // The ended session's decoder and pictures are its connection's to retire; the window
         // draws from them no more.
         self.output = Arc::default();
+        self.audio = None;
+        self.audio_status = None;
         if let Some(hud) = &mut self.hud {
             hud.reset();
         }
@@ -1456,6 +1458,7 @@ impl ApplicationHandler<UserEvent> for App {
                 session,
                 input_ready,
                 output,
+                audio,
             } => {
                 self.way = Some(way);
                 self.device_state = Some(session.device_state());
@@ -1465,6 +1468,10 @@ impl ApplicationHandler<UserEvent> for App {
                 // A wake-up still queued from the last session stands in for this one's first.
                 self.take_device_state();
                 self.output = output;
+                self.audio = audio;
+                if let Some(audio) = &self.audio {
+                    audio.send(Control::SetMuted(self.muted));
+                }
             }
             UserEvent::InputReady => self.input_ready = true,
             UserEvent::SessionEnded => self.forget_session(),
@@ -1477,14 +1484,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Status(way, status) => *self.statuses.of_mut(way) = status,
-            UserEvent::Sound(audio) => {
-                self.audio = audio;
-                self.audio_status = None;
-                if let Some(audio) = &self.audio {
-                    audio.send(Control::SetMuted(self.muted));
-                }
-            }
-            // Only one player is running: the connection joins each before the next one starts.
+            // Only one player is running: each waits for the one before to end.
             UserEvent::Audio(status) => {
                 if self.audio.is_some() {
                     self.audio_status = Some(status);

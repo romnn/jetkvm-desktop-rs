@@ -171,9 +171,9 @@ pub enum UserEvent {
         input_ready: bool,
         /// What its decoder hands over.
         output: Arc<DecoderOutput>,
+        /// The player of its sound.
+        audio: Option<AudioControl>,
     },
-    /// The player of the target's audio, or that there is none any more.
-    Sound(Option<AudioControl>),
     /// The audio changed.
     Audio(AudioStatus),
     /// The current session has new statistics, which it holds.

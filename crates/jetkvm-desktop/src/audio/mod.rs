@@ -1,4 +1,5 @@
-//! Plays the target's audio, which the device captures from its USB sound card.
+//! Plays the target's audio, which the device captures from its USB sound card, or which a
+//! computer the app is connected to directly captures itself.
 //!
 //! Each connection attempt has a player thread of its own, fed by the session through a
 //! bounded queue of encoded packets, so nothing of one attempt's audio reaches the next.
@@ -40,8 +41,8 @@ use jetkvm_desktop_client::audio::{AudioCodec, EncodedAudio, UsbIdentity};
 
 use crate::WindowProxy;
 
-/// How many encoded packets wait for the player at most, 80 ms of audio.
-const PACKET_QUEUE: usize = 4;
+/// How many encoded packets wait for the player at most, 80 ms of the shortest.
+const PACKET_QUEUE: usize = 8;
 
 /// How many controls wait for the player at most; it takes them every 20 ms.
 const CONTROL_QUEUE: usize = 8;
@@ -51,8 +52,18 @@ const CONTROL_QUEUE: usize = 8;
 pub struct DeviceSettings {
     /// Whether the device sends audio, `None` when that could not be read.
     pub enabled: Option<bool>,
-    /// The USB identity the device presents, `None` when it could not be read.
-    pub identity: Option<UsbIdentity>,
+    pub identity: Identity,
+}
+
+/// What the connected device presents to the computer it is plugged into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Identity {
+    /// The USB identity of a JetKVM.
+    Usb(UsbIdentity),
+    /// Nothing: it is a computer without a JetKVM.
+    NoJetkvm,
+    /// That could not be read.
+    Unknown,
 }
 
 /// What the player is told.
@@ -145,7 +156,6 @@ pub struct Queues {
 
 /// A running player.
 pub struct Player {
-    pub control: AudioControl,
     thread: std::thread::JoinHandle<()>,
 }
 
@@ -153,11 +163,11 @@ impl Queues {
     /// Starts the player on a thread of its own, which plays until the session drops its
     /// packet sender, and reports to the `window`; returns `None` when the
     /// thread cannot start, which leaves the audio silent.
-    pub fn spawn(self, window: WindowProxy) -> Option<Player> {
+    ///
+    /// It waits for the player `before` to end, so that no two ever play at once.
+    pub fn spawn(self, window: WindowProxy, before: Option<Player>) -> Option<Player> {
         let Self {
-            control,
-            packets,
-            controls,
+            packets, controls, ..
         } = self;
         // The Linux backend waits for the sound server's answers on the runtime.
         let runtime = tokio::runtime::Handle::current();
@@ -165,30 +175,31 @@ impl Queues {
             .name("audio".into())
             .spawn(move || {
                 let _entered = runtime.enter();
+                if let Some(before) = before {
+                    before.join();
+                }
+                // What arrived until now is too old to play.
+                while packets.try_recv().is_ok() {}
                 player::run(&packets, &controls, window);
             })
             .inspect_err(|err| tracing::error!(%err, "failed to start the audio thread"))
             .ok()?;
-        Some(Player { control, thread })
+        Some(Player { thread })
     }
 }
 
 impl Player {
     /// Waits for the player to end, which it does once the session ended, silencing its
     /// output.
-    pub async fn join(self) {
-        let Self { thread, .. } = self;
-        match tokio::task::spawn_blocking(move || thread.join()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(panic)) => {
-                let message = panic
-                    .downcast_ref::<&str>()
-                    .copied()
-                    .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-                    .unwrap_or("no message");
-                tracing::error!(message, "the audio thread panicked");
-            }
-            Err(err) => tracing::warn!(%err, "failed to join the audio thread"),
+    fn join(self) {
+        let Self { thread } = self;
+        if let Err(panic) = thread.join() {
+            let message = panic
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("no message");
+            tracing::error!(message, "the audio thread panicked");
         }
     }
 }
