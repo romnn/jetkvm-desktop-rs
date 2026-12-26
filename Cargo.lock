@@ -2130,7 +2130,6 @@ dependencies = [
  "objc2-core-audio-types",
  "objc2-core-foundation",
  "parking_lot 0.13.0",
- "png",
  "pulseaudio",
  "rpassword",
  "rtrb",
@@ -2239,6 +2238,7 @@ dependencies = [
 name = "jetkvm-desktop-offscreen"
 version = "0.1.0"
 dependencies = [
+ "png",
  "thiserror 2.0.21",
  "tokio",
  "wgpu",

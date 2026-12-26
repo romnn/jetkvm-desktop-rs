@@ -1,11 +1,10 @@
 //! Draws the side window in its states to image files, to look at without a device.
 
-use std::fs::File;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre;
-use egui::{Color32, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Ui, pos2};
+use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Ui, pos2};
 use jetkvm_desktop_cast::{Failure, PinRequest, Playing, Stage, Status as TvStatus, Tv, TvError};
 use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_client::power::{Extension, Power, WakeOnLanDevice};
@@ -225,17 +224,7 @@ pub fn draw(
             &jobs,
             &screen,
         );
-        let pixels = target.pixels(gpu, encoder)?;
-        // The GPU leaves colors multiplied by their opacity, and a PNG holds them as they are.
-        let pixels = pixels.into_iter().flat_map(|[red, green, blue, alpha]| {
-            Color32::from_rgba_premultiplied(red, green, blue, alpha).to_srgba_unmultiplied()
-        });
-        let mut image = png::Encoder::new(File::create(file)?, width, height);
-        image.set_color(png::ColorType::Rgba);
-        image.set_compression(png::Compression::High);
-        image
-            .write_header()?
-            .write_image_data(&pixels.collect::<Vec<_>>())?;
+        target.save(gpu, encoder, file)?;
     }
     Ok(())
 }

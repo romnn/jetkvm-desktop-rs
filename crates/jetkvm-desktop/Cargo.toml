@@ -53,7 +53,6 @@ googletest = "0.14.4"
 indoc = "2.0.8"
 jetkvm-desktop-device = { path = "../jetkvm-desktop-device" }
 jetkvm-desktop-offscreen = { path = "../jetkvm-desktop-offscreen" }
-png = "0.18.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 pulseaudio = "0.3.2"

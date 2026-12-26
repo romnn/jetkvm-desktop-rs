@@ -12,7 +12,8 @@
 - `crates/jetkvm-desktop`: the viewer, its input and the side window, the only crate that knows winit
   and egui.
 - `crates/jetkvm-desktop-offscreen`: draws with wgpu into an offscreen target and reads it back,
-  for the renderer's GPU tests and its scaling benchmark only.
+  or saves it as a picture, for the renderer's GPU tests, its scaling benchmark and the previews of
+  the app's windows only.
 - `crates/jetkvm-desktop-device`: stands in for a device, for tests of whole sessions and to try the
   app without one.
 
