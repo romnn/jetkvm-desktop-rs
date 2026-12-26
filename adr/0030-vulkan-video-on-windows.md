@@ -66,9 +66,20 @@ Nothing in ADR 8 is particular to Linux:
 - Decoding or copying that fails, a copy past its deadline included, does so after three restarts in
   a row without progress (ADR 11).
 
-One failure cannot: a driver that loses the device takes the renderer with it, as on Linux, and
-the app ends with an error in the log.
-`--software-decoding` opens the ordinary device, and is the way around such a driver.
+Three failures no fallback can catch, on Linux either:
+
+- **A driver that loses the device** takes the renderer with it, and the app ends with an error in the
+  log.
+- **A driver that crashes or hangs inside a call:** a crash ends the app, and a hang stops the picture
+  while the window keeps working (ADR 22).
+- **A driver that reports success with a wrong picture:** the app shows it.
+  Intel's Windows driver has done so: FFmpeg's Vulkan decoder gave corrupted 8-bit H.264 and H.265
+  on an Arc A380, which Intel saw too when it tried an A770 and a B580
+  ([the report](https://github.com/IGCIT/Intel-GPU-Community-Issue-Tracker-IGCIT/issues/1488),
+  still open in December 2026).
+
+`--software-decoding` opens the ordinary device and no hardware decoder, and is the way around all
+three.
 
 ## Consequences
 
@@ -79,8 +90,9 @@ the app ends with an error in the log.
   backend, as the HUD does.
 - On a laptop with two GPUs, Vulkan video decodes on the GPU that renders, the discrete one, where
   `d3d11va` decodes on the system's first adapter.
-- A Vulkan driver that decodes wrongly without an error shows a wrong picture, which nothing here can
-  notice.
+- Vulkan video stays on by default everywhere, so a machine whose driver decodes wrongly, as Intel's
+  did on Arc, shows a broken picture where `d3d11va` showed a right one, until its user passes
+  `--software-decoding`, which is slower.
 
 ## References
 
