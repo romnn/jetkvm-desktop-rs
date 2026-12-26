@@ -1,15 +1,16 @@
 //! The images the decoder thread copies pictures into and the renderer samples.
 //!
-//! They come in sets of a luma and a chroma image, and each set has one holder at a time:
-//! the decoder thread while it copies into the set, the frame slot, or the renderer while it
-//! draws the set.
-//! Dropping a set gives it back to its pool, from which the next copy of the same size takes
-//! it again.
+//! They come in sets of a luma and a chroma image, and the decoder thread owns every set.
+//! A picture refers to the set it was copied into, and so do the `wgpu` textures it is drawn
+//! through, which `wgpu` keeps until the GPU has finished the draws.
+//! The next copy of the same size takes a set that nothing else refers to.
+//!
+//! So the thread that draws lets go of a picture without a lock, and while there is a decoder,
+//! it alone destroys the sets, in a driver call that may never return.
 
 use std::sync::Arc;
 
 use ash::vk;
-use parking_lot::Mutex;
 use wgpu::hal;
 
 use super::{SharedVulkan, vulkan_error};
@@ -40,90 +41,43 @@ fn layouts(size: FrameSize) -> [Layout; 2] {
     ]
 }
 
-/// The sets no one holds.
-#[derive(Clone, Default)]
+/// The sets of images of one decoder thread.
+#[derive(Default)]
 pub(super) struct PlanePool {
-    free: Arc<Mutex<Vec<Set>>>,
+    sets: Vec<Arc<PlaneSet>>,
 }
 
 impl PlanePool {
-    /// Takes a free set for pictures of `size`, or creates one, and lets go of free sets of
-    /// other sizes.
+    /// Returns a set for pictures of `size` that no one refers to, creating one when there is
+    /// none, and destroys such sets of other sizes.
     ///
-    /// With one holder per set, a size never has more than three sets.
+    /// The decoder copies into one set while the frame slot refers to another and the renderer
+    /// to a third, so a size never has more than three.
     pub(super) fn take(
-        &self,
+        &mut self,
         shared: &Arc<SharedVulkan>,
         size: FrameSize,
-    ) -> Result<PlaneSet, DecodeError> {
-        let free = {
-            let mut free = self.free.lock();
-            free.retain(|set| set.images.size == size);
-            free.pop()
-        };
-        let set = match free {
-            Some(set) => set,
-            None => Set {
-                images: Arc::new(Images::new(shared, size)?),
-                bind_group: None,
-            },
-        };
-        Ok(PlaneSet {
-            set,
-            pool: self.clone(),
-        })
-    }
-}
-
-/// A set held by one holder, which goes back to its pool when dropped.
-pub(super) struct PlaneSet {
-    set: Set,
-    pool: PlanePool,
-}
-
-/// A set's images, with the bind group the renderer samples them through once it made one.
-struct Set {
-    images: Arc<Images>,
-    bind_group: Option<wgpu::BindGroup>,
-}
-
-impl PlaneSet {
-    /// Returns the luma and chroma images.
-    pub(super) fn images(&self) -> [vk::Image; 2] {
-        self.set.images.planes.each_ref().map(|plane| plane.image)
-    }
-
-    /// Returns the bind group the renderer samples the set through, which `bind` makes from
-    /// the set's textures the first time the renderer asks.
-    ///
-    /// The textures wrap the images for `wgpu` as sampled textures, which they are after
-    /// every completed copy; `wgpu` only ever samples them.
-    pub(super) fn bind_group(
-        &mut self,
-        device: &wgpu::Device,
-        bind: impl FnOnce(&PlaneTextures) -> wgpu::BindGroup,
-    ) -> Result<wgpu::BindGroup, DecodeError> {
-        if let Some(bind_group) = &self.set.bind_group {
-            return Ok(bind_group.clone());
+    ) -> Result<Arc<PlaneSet>, DecodeError> {
+        self.sets
+            .retain_mut(|set| set.size == size || !is_free(set));
+        for set in &mut self.sets {
+            if set.size == size && is_free(set) {
+                return Ok(Arc::clone(set));
+            }
         }
-        let bind_group = bind(&import(&self.set.images, device)?);
-        self.set.bind_group = Some(bind_group.clone());
-        Ok(bind_group)
+        let set = Arc::new(PlaneSet::new(shared, size)?);
+        self.sets.push(Arc::clone(&set));
+        Ok(set)
     }
 }
 
-impl Drop for PlaneSet {
-    fn drop(&mut self) {
-        let set = Set {
-            images: Arc::clone(&self.set.images),
-            bind_group: self.set.bind_group.take(),
-        };
-        self.pool.free.lock().push(set);
-    }
+/// Whether nothing but the pool refers to `set`.
+fn is_free(set: &mut Arc<PlaneSet>) -> bool {
+    Arc::get_mut(set).is_some()
 }
 
-/// A set's two images, destroyed once neither a set nor a `wgpu` texture refers to them.
-struct Images {
+/// The two images a picture is copied into, destroyed once nothing refers to them.
+pub(super) struct PlaneSet {
     shared: Arc<SharedVulkan>,
     size: FrameSize,
     /// Luma, then chroma.
@@ -137,17 +91,17 @@ struct PlaneImage {
     memory: vk::DeviceMemory,
 }
 
-impl Images {
+impl PlaneSet {
     /// Creates the images for pictures of `size`, which the decoder thread's compute family
     /// writes and `wgpu`'s family samples.
     fn new(shared: &Arc<SharedVulkan>, size: FrameSize) -> Result<Self, DecodeError> {
-        let mut images = Self {
+        let mut set = Self {
             shared: Arc::clone(shared),
             size,
             planes: Default::default(),
         };
         let families = [shared.queues.compute, 0];
-        let Self { shared, planes, .. } = &mut images;
+        let Self { shared, planes, .. } = &mut set;
         for (plane, layout) in planes.iter_mut().zip(layouts(size)) {
             let info = vk::ImageCreateInfo::default()
                 .image_type(vk::ImageType::TYPE_2D)
@@ -183,16 +137,20 @@ impl Images {
             unsafe { shared.raw.bind_image_memory(plane.image, plane.memory, 0) }
                 .map_err(vulkan_error("vkBindImageMemory"))?;
         }
-        Ok(images)
+        Ok(set)
+    }
+
+    /// Returns the luma and chroma images.
+    pub(super) fn images(&self) -> [vk::Image; 2] {
+        self.planes.each_ref().map(|plane| plane.image)
     }
 }
 
-impl Drop for Images {
+impl Drop for PlaneSet {
     fn drop(&mut self) {
         for PlaneImage { image, memory } in &self.planes {
-            // SAFETY: no GPU work uses the image any more: a copy into it finished before
-            // its set went to the next holder, and `wgpu` lets go of it only after the last
-            // submission that sampled it.
+            // SAFETY: no GPU work uses the image any more: a copy into it refers to the set
+            // until it has finished, and `wgpu` until the last submission that sampled it has.
             // Destroying null handles does nothing.
             unsafe {
                 self.shared.raw.destroy_image(*image, None);
@@ -215,25 +173,28 @@ fn device_local_type(memory: &vk::PhysicalDeviceMemoryProperties, allowed: u32) 
         .map(|(index, _)| index)
 }
 
-/// Wraps `images` as `wgpu` textures in the sampled state, each keeping the images alive.
-fn import(images: &Arc<Images>, device: &wgpu::Device) -> Result<PlaneTextures, DecodeError> {
+/// Wraps the images of `set` as `wgpu` textures in the sampled state, which they are in after
+/// every completed copy; each texture refers to the set for as long as `wgpu` uses it.
+pub(super) fn import(
+    set: &Arc<PlaneSet>,
+    device: &wgpu::Device,
+) -> Result<PlaneTextures, DecodeError> {
     let wrong_device = || DecodeError::Gpu {
         step: "vulkan_device",
         message: "the picture was decoded on another device".into(),
     };
-    if *device != images.shared.device {
+    if *device != set.shared.device {
         return Err(wrong_device());
     }
-    let [luma, chroma] = layouts(images.size).map(descriptor);
-    let [luma_image, chroma_image] = images.planes.each_ref().map(|plane| plane.image);
+    let [luma, chroma] = layouts(set.size).map(descriptor);
+    let [luma_image, chroma_image] = set.images();
     // The HAL guard ends before `create_texture_from_hal` takes the device again.
     let (luma_texture, chroma_texture) = {
         // SAFETY: the images are only wrapped, on the device they were created on.
         let hal_device = unsafe { device.as_hal::<hal::api::Vulkan>() }.ok_or_else(wrong_device)?;
         let wrap = |image: vk::Image, descriptor: &wgpu::TextureDescriptor<'_>| {
-            let owner = Arc::clone(images);
-            // `wgpu` calls this once it destroyed the texture, which then lets go of the
-            // images.
+            let owner = Arc::clone(set);
+            // `wgpu` calls this once it destroyed the texture, which then lets go of the set.
             // ast-grep-ignore: no-explicit-drop
             let release: hal::DropCallback = Box::new(move || drop(owner));
             let hal_descriptor = hal::TextureDescriptor {
@@ -248,8 +209,8 @@ fn import(images: &Arc<Images>, device: &wgpu::Device) -> Result<PlaneTextures, 
                 view_formats: Vec::new(),
             };
             // SAFETY: the image was created as the descriptor says, without a mutable
-            // format, and stays valid until the callback runs, as the callback holds the
-            // images; the memory stays theirs.
+            // format, and stays valid until the callback runs, as the callback refers to the
+            // set; the memory stays the set's.
             unsafe {
                 hal_device.texture_from_raw(
                     image,

@@ -149,17 +149,17 @@ impl Backend for VulkanBackend {
     }
 }
 
-/// A decoded picture in the set of images the decoder copied it into; dropping it gives the
-/// set back to the decoder.
+/// A decoded picture in the set of images the decoder copied it into.
 pub(crate) struct GpuPicture {
-    planes: PlaneSet,
+    planes: Arc<PlaneSet>,
     size: FrameSize,
     color_space: ColorSpace,
 }
 
 impl GpuPicture {
-    /// Dropping a Vulkan picture returns its image set to the decoder's pool for the next
-    /// copy, so the renderer replaces it only once the GPU has finished sampling it.
+    /// The decoder copies into a picture's images again once nothing refers to them, so the
+    /// renderer replaces it only once the GPU has finished sampling it: any sooner, the decoder
+    /// would find no set of images free and create another.
     pub(crate) const REUSES_IMAGES: bool = true;
 
     pub(crate) fn size(&self) -> FrameSize {
@@ -170,19 +170,19 @@ impl GpuPicture {
         self.color_space
     }
 
-    /// Returns the bind group the renderer samples the picture through, which `bind` makes
-    /// from the picture's textures the first time the renderer meets its set of images.
+    /// Builds the bind group the renderer samples the picture through, which `bind` makes from
+    /// the picture's textures.
     ///
     /// # Errors
     ///
     /// Returns [`DecodeError::Gpu`] when `device` is not the Vulkan device the picture was
     /// decoded on.
     pub(crate) fn bind_group(
-        &mut self,
+        &self,
         device: &wgpu::Device,
         bind: impl FnOnce(&PlaneTextures) -> wgpu::BindGroup,
     ) -> Result<wgpu::BindGroup, DecodeError> {
-        self.planes.bind_group(device, bind)
+        Ok(bind(&planes::import(&self.planes, device)?))
     }
 }
 

@@ -58,7 +58,7 @@ impl GpuPicture {
     }
 
     pub(crate) fn bind_group(
-        &mut self,
+        &self,
         _device: &wgpu::Device,
         _bind: impl FnOnce(&PlaneTextures) -> wgpu::BindGroup,
     ) -> Result<wgpu::BindGroup, DecodeError> {
