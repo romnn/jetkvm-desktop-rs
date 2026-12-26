@@ -269,10 +269,10 @@ impl VideoRenderer {
     /// Whether the picture drawn is in images the decoder reuses when the picture is
     /// replaced, as the Vulkan pool does.
     ///
-    /// Such a picture may be replaced only once the GPU has finished every draw submitted
-    /// so far, as the decoder writes the images again.
-    /// Pictures whose backing stays alive through `wgpu`'s own resource lifetime tracking,
-    /// such as macOS's Metal textures, return `false`.
+    /// Such a picture should be replaced only once the GPU has finished every draw submitted
+    /// so far, as the decoder has to create other images as long as one still samples these.
+    /// Pictures that each have a backing of their own, such as macOS's Metal textures, return
+    /// `false`.
     #[must_use]
     pub fn draws_decoder_images(&self) -> bool {
         platform::GpuPicture::REUSES_IMAGES
@@ -293,7 +293,7 @@ impl VideoRenderer {
     /// is sampled where it is.
     /// A picture without pixels, or larger than `device` takes textures, is dropped and the
     /// previous picture stays.
-    /// When [`Self::draws_decoder_images`], the GPU must have finished every draw submitted
+    /// When [`Self::draws_decoder_images`], the GPU should have finished every draw submitted
     /// so far.
     ///
     /// # Errors
@@ -318,7 +318,7 @@ impl VideoRenderer {
         let color_space = frame.color_space();
         match frame.picture {
             Picture::Host(picture) => self.install_host(device, queue, size, &picture.planes()),
-            Picture::Gpu(mut picture) => {
+            Picture::Gpu(picture) => {
                 let bind_group = picture.bind_group(device, |PlaneTextures { luma, chroma }| {
                     self.create_bind_group(device, Planes::Nv12([luma, chroma]))
                 })?;
