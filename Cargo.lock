@@ -2238,6 +2238,7 @@ dependencies = [
 name = "jetkvm-desktop-offscreen"
 version = "0.1.0"
 dependencies = [
+ "png",
  "thiserror 2.0.21",
  "tokio",
  "wgpu",

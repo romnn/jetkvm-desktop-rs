@@ -4,6 +4,8 @@
 //! [`Gpu::new`] takes the adapter `WGPU_ADAPTER_NAME` names, if any, so a run can pick a
 //! CPU adapter such as lavapipe by name.
 
+use std::fs::File;
+use std::path::Path;
 use std::time::Duration;
 
 /// How long a readback waits for the GPU before it gives up.
@@ -27,6 +29,12 @@ pub enum Error {
     /// The readback buffer did not map.
     #[error("the readback did not map")]
     Map(#[from] wgpu::MapRangeError),
+    /// The image file could not be created.
+    #[error("failed to create the image file")]
+    File(#[source] std::io::Error),
+    /// The image could not be written.
+    #[error("failed to write the image")]
+    Image(#[from] png::EncodingError),
 }
 
 /// A device to draw with and its queue.
@@ -180,4 +188,32 @@ impl Target {
             .flat_map(|row| row.as_chunks::<4>().0.iter().take(width as usize).copied())
             .collect())
     }
+
+    /// Writes the target's [`pixels`](Self::pixels) after what `encoder` draws, in a format of
+    /// red, green, blue and alpha, to `file` as a PNG.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the pixels cannot be read or the file cannot be written.
+    pub fn save(&self, gpu: &Gpu, encoder: wgpu::CommandEncoder, file: &Path) -> Result<(), Error> {
+        let wgpu::Extent3d { width, height, .. } = self.texture.size();
+        let pixels: Vec<u8> = self
+            .pixels(gpu, encoder)?
+            .into_iter()
+            .flat_map(without_opacity)
+            .collect();
+        let mut image = png::Encoder::new(File::create(file).map_err(Error::File)?, width, height);
+        image.set_color(png::ColorType::Rgba);
+        image.set_compression(png::Compression::High);
+        Ok(image.write_header()?.write_image_data(&pixels)?)
+    }
+}
+
+/// Undoes that drawing multiplies the colors by their opacity, which a PNG holds beside them.
+fn without_opacity([red, green, blue, alpha]: [u8; 4]) -> [u8; 4] {
+    let [red, green, blue] = [red, green, blue].map(|color| {
+        let whole = (u32::from(color) * 255 + u32::from(alpha) / 2).checked_div(alpha.into());
+        u8::try_from(whole.unwrap_or(0)).unwrap_or(u8::MAX)
+    });
+    [red, green, blue, alpha]
 }

@@ -26,6 +26,24 @@
     /></a>
 </p>
 
+<p align="center">
+    <br />
+    <picture>
+        <source
+            media="(prefers-color-scheme: light)"
+            srcset="https://raw.githubusercontent.com/romnn/jetkvm-desktop-rs/main/docs/screenshots/hero-light.png"
+        />
+        <img
+            width="90%"
+            alt="A remote computer's desktop in the viewer, and beside it the side window with the latency, the JetKVM, the network and this computer"
+            src="https://raw.githubusercontent.com/romnn/jetkvm-desktop-rs/main/docs/screenshots/hero.png"
+        />
+    </picture>
+    <br />
+    A remote computer's screen in the viewer, and the side window with the stream's latency.
+    <br /><br />
+</p>
+
 `jetkvm-desktop` shows a [JetKVM](https://jetkvm.com)'s screen in a native window, plays the
 target's audio, and forwards the keyboard and mouse.
 It decodes the video on the GPU and draws each frame as soon as it arrives, which keeps a 4K stream
