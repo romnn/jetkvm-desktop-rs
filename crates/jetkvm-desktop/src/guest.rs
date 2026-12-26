@@ -129,19 +129,37 @@ async fn share_clipboard<T: Clipboard + Clone>(
     }
 }
 
+/// What a clipboard says it holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Content {
+    /// Nothing at all, so that nothing is lost when a text takes its place.
+    Nothing,
+    /// This text, or something it gives none of, such as a picture or a password, when that is
+    /// empty.
+    Text(String),
+}
+
+impl Content {
+    fn into_text(self) -> String {
+        match self {
+            Self::Nothing => String::new(),
+            Self::Text(text) => text,
+        }
+    }
+}
+
 /// One side's clipboard.
 trait Clipboard {
-    /// Returns its text, empty while it holds none it gives away, or `None` when it cannot be
-    /// read.
-    async fn text(&mut self) -> Option<String>;
+    /// Returns what it holds, or `None` when it cannot be read.
+    async fn read(&mut self) -> Option<Content>;
 
     /// Puts `text` on it, and returns whether it took it.
     async fn put(&mut self, text: &str) -> bool;
 }
 
 impl Clipboard for arboard::Clipboard {
-    fn text(&mut self) -> impl Future<Output = Option<String>> {
-        ready(block_in_place(|| self.get_text()).ok())
+    fn read(&mut self) -> impl Future<Output = Option<Content>> {
+        ready(block_in_place(|| self.get_text()).ok().map(Content::Text))
     }
 
     fn put(&mut self, text: &str) -> impl Future<Output = bool> {
@@ -161,7 +179,7 @@ struct TargetClipboard {
 }
 
 impl Clipboard for TargetClipboard {
-    async fn text(&mut self) -> Option<String> {
+    async fn read(&mut self) -> Option<Content> {
         if !self.allows.read {
             return None;
         }
@@ -169,9 +187,12 @@ impl Clipboard for TargetClipboard {
             .await
             .inspect_err(|err| tracing::warn!(%err, "reading the target's clipboard failed"))
             .ok()?;
+        if content.nothing {
+            return Some(Content::Nothing);
+        }
         match content.status {
             ClipboardStatus::Ok | ClipboardStatus::Empty | ClipboardStatus::Denied => {
-                Some(content.text)
+                Some(Content::Text(content.text))
             }
             status => {
                 tracing::debug!(?status, "no clipboard text");
@@ -210,27 +231,48 @@ struct Exchange {
 impl Exchange {
     /// Sends the local clipboard to the target as the viewer comes into use, unless it is the
     /// shared one or `moot` tells of a newer change by the time it is read.
+    ///
+    /// A target that holds nothing gets the shared one again, which it lost, as in a restart.
     async fn begin(
         &mut self,
         local: &mut impl Clipboard,
         target: &mut impl Clipboard,
         moot: impl Fn() -> bool,
     ) {
-        let text = local.text().await.filter(|text| !text.is_empty());
+        let text = local.read().await.map(Content::into_text);
+        let text = text.filter(|text| !text.is_empty());
         if moot() {
             return;
         }
-        // Once sent, the target may take the text, so even a newer change waits for the answer.
-        // Without it, the text would later pass for the target's own and replace what was copied
-        // here meanwhile.
-        if let Some(text) = text.filter(|text| *text != self.shared)
-            && target.put(&text).await
+        if let Some(new) = text.as_ref().filter(|text| **text != self.shared)
+            && self.send(new, target).await
         {
-            self.before = Some(text.clone());
-            self.shared = text;
-        } else if self.before.is_none() {
-            self.before = target.text().await;
+            return;
         }
+        let Some(held) = target.read().await else {
+            return;
+        };
+        if held == Content::Nothing
+            && let Some(text) = &text
+            && self.send(text, target).await
+        {
+            return;
+        }
+        self.before.get_or_insert(held.into_text());
+    }
+
+    /// Puts `text` on the target, and returns whether it took it.
+    ///
+    /// Once sent, the target may take the text, so even a newer change waits for the answer.
+    /// Without it, the text would later pass for the target's own and replace what was copied
+    /// here meanwhile.
+    async fn send(&mut self, text: &str, target: &mut impl Clipboard) -> bool {
+        let sent = target.put(text).await;
+        if sent {
+            self.before = Some(text.into());
+            self.shared = text.into();
+        }
+        sent
     }
 
     /// Brings back what was copied on the target since the viewer came into use, as the focus
@@ -242,7 +284,7 @@ impl Exchange {
         let Some(before) = &self.before else {
             return;
         };
-        let Some(text) = target.text().await else {
+        let Some(text) = target.read().await.map(Content::into_text) else {
             return;
         };
         if !text.is_empty() && text != *before {
@@ -389,7 +431,12 @@ pub fn start_transfer(
 mod tests {
     use super::*;
     use googletest::prelude::*;
+    use jetkvm_desktop_client::session::{Cipher, SessionOptions, VideoCodecs};
+    use jetkvm_desktop_device::{Device, DeviceOptions, Event};
     use parking_lot::Mutex;
+    use serde_json::json;
+    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+    use tokio::task::JoinSet;
 
     /// A clipboard with a text, which is empty while it holds something else, or `None` while it
     /// cannot be read.
@@ -411,8 +458,8 @@ mod tests {
     }
 
     impl Clipboard for Text {
-        fn text(&mut self) -> impl Future<Output = Option<String>> {
-            ready(self.get())
+        fn read(&mut self) -> impl Future<Output = Option<Content>> {
+            ready(self.get().map(Content::Text))
         }
 
         fn put(&mut self, text: &str) -> impl Future<Output = bool> {
@@ -517,5 +564,204 @@ mod tests {
         shared.set(true, true).await;
         shared.set(false, true).await;
         shared.assert("copied", "copied");
+    }
+
+    /// How long a step of a test with a session may take before it counts as failed.
+    const STEP_LIMIT: Duration = Duration::from_secs(10);
+
+    /// What is on the clipboard of a [`Computer`].
+    #[derive(Debug, Clone, PartialEq)]
+    enum Held {
+        Nothing,
+        Picture,
+        Text(String),
+    }
+
+    /// Who answers for a [`Computer`].
+    #[derive(Debug, Clone, Copy)]
+    enum Through {
+        OsServices,
+        JetKvm,
+    }
+
+    /// A stand-in for a computer that is connected to, until it is dropped.
+    struct Computer {
+        clipboard: TargetClipboard,
+        held: Arc<Mutex<Held>>,
+        /// The calls it has answered.
+        calls: UnboundedReceiver<String>,
+        #[expect(
+            dead_code,
+            reason = "held, never read: dropping the set ends the stand-in"
+        )]
+        playing: JoinSet<()>,
+    }
+
+    impl Computer {
+        async fn start(through: Through, held: Held) -> googletest::Result<Self> {
+            let mut device = Device::start(DeviceOptions::default()).await?;
+            let options = SessionOptions {
+                address: device.address().to_string().parse()?,
+                codecs: VideoCodecs {
+                    h265: true,
+                    h264: true,
+                },
+                video_from_computer: true,
+                cipher: Cipher::default(),
+                login: None,
+                statistics: false,
+                tap: None,
+                silence_limit: None,
+            };
+            let (video, _) = std::sync::mpsc::sync_channel(1);
+            let (session, _) = Session::connect(options, video, None).await?;
+            let mut viewer = device.accept().await.or_fail()?;
+            let held = Arc::new(Mutex::new(held));
+            let (answered, calls) = unbounded_channel();
+            let mut playing = JoinSet::new();
+            playing.spawn({
+                let held = Arc::clone(&held);
+                async move {
+                    // It lives as long as this task.
+                    let _device = device;
+                    while let Some(event) = viewer.next().await {
+                        let Event::Call(call) = event else { continue };
+                        let answer = match (call.method(), &mut *held.lock()) {
+                            ("guestClipboardSet", held) => {
+                                let text = call.params()["text"].as_str().unwrap_or_default();
+                                *held = Held::Text(text.into());
+                                json!({"status": "ok"})
+                            }
+                            (_, Held::Text(text)) => json!({"status": "ok", "text": text}),
+                            (_, held) => match through {
+                                Through::OsServices => {
+                                    json!({"status": "empty", "nothing": *held == Held::Nothing})
+                                }
+                                Through::JetKvm => json!({"status": "empty"}),
+                            },
+                        };
+                        let method = call.method().to_owned();
+                        call.succeed(&answer);
+                        if answered.send(method).is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+            let allows = GuestClipboard {
+                read: true,
+                write: true,
+            };
+            Ok(Self {
+                clipboard: TargetClipboard { session, allows },
+                held,
+                calls,
+                playing,
+            })
+        }
+
+        /// Waits until it was asked for its clipboard.
+        async fn asked(&mut self) -> googletest::Result<()> {
+            self.answered("guestClipboardGet").await
+        }
+
+        /// Waits until it was given a text.
+        async fn given(&mut self) -> googletest::Result<()> {
+            self.answered("guestClipboardSet").await
+        }
+
+        async fn answered(&mut self, method: &str) -> googletest::Result<()> {
+            loop {
+                let call = tokio::time::timeout(STEP_LIMIT, self.calls.recv()).await?;
+                if call.or_fail()? == method {
+                    return Ok(());
+                }
+            }
+        }
+
+        fn held(&self) -> Held {
+            self.held.lock().clone()
+        }
+    }
+
+    /// The viewer, which shares `local`, with a [`Computer`] or without one.
+    struct Viewer {
+        local: Text,
+        usage: watch::Sender<Usage<TargetClipboard>>,
+    }
+
+    impl Viewer {
+        fn new(local: &str) -> Self {
+            let local = Text::new(local);
+            let usage = watch::Sender::new(Usage {
+                focused: false,
+                target: None,
+            });
+            tokio::spawn(share_clipboard(local.clone(), usage.subscribe()));
+            Self { local, usage }
+        }
+
+        fn set(&self, focused: bool, computer: Option<&Computer>) {
+            self.usage.send_replace(Usage {
+                focused,
+                target: computer.map(|computer| computer.clipboard.clone()),
+            });
+        }
+    }
+
+    /// The local text reaches the computer as the viewer gets the focus, and what was copied there
+    /// comes back as it loses it.
+    #[gtest]
+    #[tokio::test]
+    async fn the_clipboard_follows_the_focus() -> googletest::Result<()> {
+        let viewer = Viewer::new("here");
+        let mut computer = Computer::start(Through::OsServices, Held::Nothing).await?;
+        viewer.set(true, Some(&computer));
+        computer.given().await?;
+        assert_that!(computer.held(), eq(&Held::Text("here".into())));
+
+        *computer.held.lock() = Held::Text("there".into());
+        viewer.set(false, Some(&computer));
+        let came_back = async {
+            while viewer.local.get().as_deref() != Some("there") {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(STEP_LIMIT, came_back).await?;
+        Ok(())
+    }
+
+    /// A computer that restarted gets the text again that both shared before, unless something was
+    /// copied there since, or a JetKVM leaves open whether there was.
+    #[gtest]
+    #[tokio::test]
+    async fn a_restart_does_not_lose_the_shared_text() -> googletest::Result<()> {
+        use Through::{JetKvm, OsServices};
+        let here = Held::Text("here".into());
+        let theirs = Held::Text("theirs".into());
+        for (through, held, after) in [
+            (OsServices, Held::Nothing, &here),
+            (OsServices, Held::Picture, &Held::Picture),
+            (OsServices, theirs.clone(), &theirs),
+            (JetKvm, Held::Nothing, &Held::Nothing),
+        ] {
+            let viewer = Viewer::new("here");
+            let mut computer = Computer::start(through, Held::Nothing).await?;
+            viewer.set(true, Some(&computer));
+            computer.given().await?;
+
+            // The computer restarts while the viewer keeps the focus.
+            viewer.set(true, None);
+            let case = format!("{through:?} {held:?}");
+            let mut computer = Computer::start(through, held).await?;
+            viewer.set(true, Some(&computer));
+            computer.asked().await?;
+            // What the exchange still does comes before what the next one asks.
+            viewer.set(false, Some(&computer));
+            computer.asked().await?;
+            expect_that!(computer.held(), eq(after), "{case}");
+            expect_that!(viewer.local.get(), some(eq("here")), "{case}");
+        }
+        Ok(())
     }
 }
