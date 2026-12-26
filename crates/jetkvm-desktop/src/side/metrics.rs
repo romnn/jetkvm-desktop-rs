@@ -250,14 +250,20 @@ impl Metrics {
         }
     }
 
-    /// Gives every number its newest goal and moves it a step; returns what is in trouble.
+    /// Gives every number its newest goal and moves it a step, and asks for the frame of the next
+    /// one; returns what is in trouble.
     fn measure(&mut self, frame: &Frame<'_>) -> Option<Trouble> {
         let Frame { history, now, .. } = *frame;
+        let step = |counter: &mut Counter| {
+            if let Some(wait) = counter.step(now) {
+                frame.ui.ctx().request_repaint_after(wait);
+            }
+        };
         let recent = |metric| history.recent(now, |values| values.get(metric));
         let mut live = |number, value| {
             let counter = self.numbers.entry(number).or_default();
             counter.aim(value, now);
-            counter.step(now);
+            step(counter);
         };
         for section in &SECTIONS {
             for &metric in section.metrics {
@@ -275,7 +281,7 @@ impl Metrics {
                 .entry(Number::Average(part.metric))
                 .or_default();
             counter.follow(history.average(now, |values| part.stacked(values)), now);
-            counter.step(now);
+            step(counter);
         }
 
         if worries(Metric::Temperature, recent(Metric::Temperature)) {

@@ -5,6 +5,7 @@ use std::time::Instant;
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Response, Sense, Ui, pos2, vec2};
 
+use super::history::SPAN;
 use super::metrics::Metrics;
 use super::snapshot::{Action, Snapshot};
 use super::theme::{Face, Palette, mix};
@@ -78,7 +79,10 @@ impl View {
                 });
         });
         if self.tab == Tab::Metrics && snapshot.history.moves(now) {
-            ui.ctx().request_repaint();
+            // The graphs glide by one pixel at a time, which takes much longer than a frame.
+            let pixels = window.width() * ui.pixels_per_point();
+            ui.ctx()
+                .request_repaint_after(SPAN.div_f32(pixels.max(1.0)));
         }
 
         if let Some(question) = &snapshot.machine.question
