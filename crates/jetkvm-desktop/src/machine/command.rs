@@ -154,7 +154,7 @@ fn act(
     if yes && action == MachineAction::Wake && device.is_none() {
         eyre::bail!("wake with --yes needs --device to name the machine");
     }
-    let session = open(target, interactive, runtime)
+    let session = open(target, ALL_CODECS, interactive, runtime)
         .wrap_err_with(|| format!("connecting to {} failed", target.address))?;
     let result = confirm_and_send(action, &target.address, yes, device, &session, runtime);
     session.close();
@@ -162,17 +162,24 @@ fn act(
     result
 }
 
-/// Opens a session without video, logging in on the terminal to a device with a password,
-/// and waits until it takes calls.
+/// The codecs of a session with a JetKVM, whose video nobody here watches.
+pub(super) const ALL_CODECS: VideoCodecs = VideoCodecs {
+    h265: true,
+    h264: true,
+};
+
+/// Opens a session that discards its video, logging in on the terminal to a device with a
+/// password, and waits until it takes calls.
 pub(super) fn open(
     target: &Target,
+    codecs: VideoCodecs,
     interactive: bool,
     runtime: &tokio::runtime::Runtime,
 ) -> eyre::Result<Session> {
-    let (session, mut events) = match runtime.block_on(connect(target, None)) {
+    let (session, mut events) = match runtime.block_on(connect(target, codecs, None)) {
         Err(ConnectError::PasswordRequired) => {
             let login = log_in(&target.address, interactive, runtime)?;
-            runtime.block_on(connect(target, login))?
+            runtime.block_on(connect(target, codecs, login))?
         }
         connected => connected?,
     };
@@ -193,6 +200,7 @@ pub(super) fn open(
 
 async fn connect(
     target: &Target,
+    codecs: VideoCodecs,
     login: Option<Login>,
 ) -> Result<(Session, mpsc::UnboundedReceiver<SessionEvent>), ConnectError> {
     // A closed receiver makes the session discard the video.
@@ -200,10 +208,7 @@ async fn connect(
     let options = SessionOptions {
         cipher: target.settings.cipher.unwrap_or_default(),
         address: target.address.clone(),
-        codecs: VideoCodecs {
-            h265: true,
-            h264: true,
-        },
+        codecs,
         login,
         statistics: false,
         tap: None,

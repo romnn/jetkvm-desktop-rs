@@ -444,7 +444,6 @@ impl Link<'_> {
         let mut media = Some(media);
         let mut connected_at: Option<Instant> = None;
         let mut no_input = false;
-        let mut no_capture = None;
         let mut closing = false;
         // These run beside the events, so that what comes of them reaches the window before the
         // session's end.
@@ -452,7 +451,6 @@ impl Link<'_> {
         let mut audio_settings = None;
         let mut jetkvm = None;
         let mut takes_input = None;
-        let mut capture_error = Some(Box::pin(capture_error(session)));
         let reason = loop {
             let event = tokio::select! {
                 biased;
@@ -467,11 +465,6 @@ impl Link<'_> {
                         no_input = true;
                         session.close();
                     }
-                    continue;
-                }
-                error = finished(&mut capture_error) => {
-                    no_capture = Some(error);
-                    session.close();
                     continue;
                 }
                 // A session has the codecs it began with, so the TV needs a new one.
@@ -520,7 +513,6 @@ impl Link<'_> {
         if no_input {
             return Attempt::NoInput;
         }
-        let reason = no_capture.map_or(reason, CloseReason::Disconnected);
         let stable = connected_at.is_some_and(|at| at.elapsed() >= stable_session(way));
         Attempt::Ended { stable, reason }
     }
@@ -614,22 +606,6 @@ async fn shows_and_takes_input(session: &Session) -> bool {
         let input = state.video.guest_input;
         input.is_none_or(|input| input.keyboard && input.mouse)
     })
-}
-
-/// Waits until OS Services itself captures nothing any more, which leaves a window nothing to show,
-/// and returns why.
-async fn capture_error(session: &Session) -> String {
-    let mut states = session.device_state();
-    let failed = states.wait_for(|state| state.video.capture_error.is_some());
-    let error = failed
-        .await
-        .ok()
-        .and_then(|state| state.video.capture_error.clone());
-    match error {
-        Some(error) => error,
-        // The session ends, which its events tell.
-        None => std::future::pending().await,
-    }
 }
 
 /// Stops the JetKVM's video, which nobody sees, once the direct way is in use, and has it go on
@@ -758,8 +734,6 @@ mod tests {
     const STEP_LIMIT: Duration = Duration::from_secs(10);
     /// The key that freezes a [`StandIn`].
     const FREEZE: u8 = 0x48;
-    /// The key that ends the capture of a [`StandIn`].
-    const FAIL: u8 = 0x47;
 
     /// What a stand-in for a device saw.
     #[derive(Debug, PartialEq)]
@@ -848,10 +822,6 @@ mod tests {
             match event {
                 Event::Ready => viewer.notify("videoInputState", state),
                 Event::Input(HidInput::Key { key: FREEZE, .. }) => viewer.fall_silent(),
-                Event::Input(HidInput::Key { key: FAIL, .. }) => {
-                    let state = json!({"source": "guest", "captureError": "no encoder"});
-                    viewer.notify("videoInputState", &state);
-                }
                 Event::Input(HidInput::Key { key, .. }) => {
                     tell(Seen::Key(key))?;
                     // Else it is pressed again and again.
@@ -1051,36 +1021,6 @@ mod tests {
         press(&session, FREEZE);
         app.session(Way::JetKvm).await?;
         expect_that!(frozen_since.elapsed(), gt(SILENCE_LIMIT / 2));
-        Ok(())
-    }
-
-    /// The JetKVM takes over once OS Services captures nothing any more; the window learns why, and
-    /// the direct way is tried again.
-    #[gtest]
-    #[tokio::test]
-    async fn the_jetkvm_stands_in_for_a_failed_capture() -> googletest::Result<()> {
-        let jetkvm = StandIn::jetkvm().await?;
-        let direct = StandIn::os_services(any_port(), true, true).await?;
-        let mut app = App::connect(jetkvm.address, Some(direct.address))?;
-
-        let session = app.session(Way::Direct).await?;
-        press(&session, FAIL);
-        let mut stood_in = false;
-        let mut why = None;
-        app.next(|event| match event {
-            UserEvent::Status(Way::Direct, Status::Retrying { reason, .. }) => {
-                why = Some(reason);
-                None
-            }
-            UserEvent::Session { way, .. } => {
-                stood_in |= way == Way::JetKvm;
-                (way == Way::Direct).then_some(())
-            }
-            _ => None,
-        })
-        .await?;
-        expect_that!(stood_in, eq(true));
-        expect_that!(why, some(eq("no encoder")));
         Ok(())
     }
 

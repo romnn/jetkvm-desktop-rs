@@ -161,7 +161,7 @@ pub struct VideoCodecs {
 pub struct SessionOptions {
     /// The device's address.
     pub address: DeviceAddress,
-    /// The codecs to offer.
+    /// The codecs to offer; without any, the offer has no video at all.
     pub codecs: VideoCodecs,
     /// The SRTP protection profile to ask for first.
     pub cipher: Cipher,
@@ -503,7 +503,7 @@ impl Session {
             channels,
             sdp,
             pending,
-        }) = create_offer(&mut rtc, audio)
+        }) = create_offer(&mut rtc, options.codecs, audio)
         else {
             return Err(ConnectError::SignalingClosed);
         };
@@ -714,18 +714,23 @@ struct AudioStream {
 
 /// What the offer asks for, and what the answer completes.
 struct Offer {
-    video_mid: Mid,
+    video_mid: Option<Mid>,
     audio: Option<AudioStream>,
     channels: Channels,
     sdp: SdpOffer,
     pending: SdpPendingOffer,
 }
 
-/// Adds the media lines and the control channels to `rtc`, the audio line only with
-/// `audio`, and creates the offer.
-fn create_offer(rtc: &mut Rtc, audio: Option<SyncSender<EncodedAudio>>) -> Option<Offer> {
+/// Adds the media lines and the control channels to `rtc`, the video line only with one of the
+/// `codecs` and the audio line only with `audio`, and creates the offer.
+fn create_offer(
+    rtc: &mut Rtc,
+    codecs: VideoCodecs,
+    audio: Option<SyncSender<EncodedAudio>>,
+) -> Option<Offer> {
     let mut change = rtc.sdp_api();
-    let video_mid = change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+    let video_mid = (codecs.h265 || codecs.h264)
+        .then(|| change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None));
     let audio = audio.map(|packets| AudioStream {
         mid: change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None),
         packets,
@@ -776,7 +781,7 @@ struct Peer {
     rtc: Rtc,
     phase: Phase,
     local_address: SocketAddr,
-    video_mid: Mid,
+    video_mid: Option<Mid>,
     channels: Channels,
     open_channels: HashSet<ChannelId>,
     /// The HID reports the session's handles admitted, shared with them.
@@ -1076,7 +1081,7 @@ impl Peer {
             Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
                 return Err(CloseReason::Disconnected("ice disconnected".into()));
             }
-            Event::MediaData(media) if media.mid == self.video_mid => self.on_video(media),
+            Event::MediaData(media) if Some(media.mid) == self.video_mid => self.on_video(media),
             Event::MediaData(media) => self.on_audio(media),
             Event::ChannelOpen(id, label) => {
                 tracing::debug!(%label, "data channel open");
@@ -1102,7 +1107,7 @@ impl Peer {
                     statistics.on_peer(&peer);
                 }
             }
-            Event::MediaIngressStats(media) if media.mid == self.video_mid => {
+            Event::MediaIngressStats(media) if Some(media.mid) == self.video_mid => {
                 if let Some(statistics) = &mut self.statistics {
                     statistics.on_video(&media);
                 }
@@ -1253,8 +1258,8 @@ impl Peer {
     /// negotiated PLI, is dropped; the decoder asks again after [`KEYFRAME_RETRY`].
     fn send_keyframe_request(&mut self) {
         let written = self
-            .rtc
-            .writer(self.video_mid)
+            .video_mid
+            .and_then(|mid| self.rtc.writer(mid))
             .map(|mut writer| writer.request_keyframe(None, KeyframeRequestKind::Pli));
         match written {
             Some(Ok(())) => tracing::debug!("keyframe requested"),
@@ -1701,6 +1706,20 @@ mod tests {
         assert_that!(state.has_changed(), ok(eq(&true)));
         assert_that!(state.borrow_and_update().video_rate, some(eq(&reported)));
         assert_that!(state.has_changed(), ok(eq(&false)));
+    }
+
+    /// Without a codec, the offer asks for no video, from which OS Services tells that it need not
+    /// capture the screen.
+    #[gtest]
+    fn an_offer_without_codecs_has_no_video() -> googletest::Result<()> {
+        for h264 in [true, false] {
+            let codecs = VideoCodecs { h265: false, h264 };
+            let mut rtc = Rtc::builder().enable_h264(h264).build(Instant::now());
+            let offer = create_offer(&mut rtc, codecs, None).or_fail()?;
+            let sdp = offer.sdp.to_sdp_string();
+            expect_that!(sdp.contains("m=video "), eq(h264));
+        }
+        Ok(())
     }
 
     /// Media is offered at the address signaling reached the device from, also when the device's

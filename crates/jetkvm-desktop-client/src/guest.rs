@@ -266,7 +266,7 @@ impl Terminal {
             owed: waits_for_credit.then_some(0),
             reason: String::new(),
         };
-        // The device opens the shell at 0 by 0 and waits for the first size.
+        // The first message gives the terminal's dimensions.
         let (writer, reader) = terminal.split();
         writer
             .resize(rows, columns)
