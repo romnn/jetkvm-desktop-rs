@@ -578,9 +578,9 @@ mod tests {
                 ("nothing", View::default(), &nothing),
                 ("refused", refused.clone(), &searched),
             ] {
-                let file = directory.join(format!("{name}-{state}.ppm"));
-                let (mut view, size) = (view, vec2(340.0, 480.0));
-                draw(&gpu, &file, theme, size, &[], |ui, _| {
+                let file = directory.join(format!("{name}-{state}.png"));
+                let mut view = view;
+                draw(&gpu, &file, [340, 480], theme, &[], |ui, _| {
                     view.show(ui, machines);
                 })?;
             }
