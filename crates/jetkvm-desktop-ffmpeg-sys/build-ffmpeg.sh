@@ -3,8 +3,8 @@
 # `build.rs` runs it once for each version of this recipe, target and C compiler.
 #
 # It holds only `libavcodec` and `libavutil` with the H.264 and H.265 decoders, their x86 and ARM
-# SIMD, and the hardware decoders of the target's system: NVDEC, Vulkan video and VAAPI on Linux,
-# D3D11VA on Windows.
+# SIMD, and the hardware decoders of the target's system: Vulkan video, on Linux also NVDEC and
+# VAAPI, and on Windows D3D11VA.
 # None of them adds a library the binary needs to start: FFmpeg loads the CUDA driver, the Vulkan
 # loader and Direct3D 11 when it runs, and its calls into libva go through stubs that find libva's
 # functions only once `jetkvm-desktop-video` has loaded the system's libva.
@@ -74,21 +74,26 @@ if [ "$arch" = x86_64 ]; then
     x86asm="--x86asmexe=$work/nasm-$nasm_version/nasm"
 fi
 
-# The hardware decoders of the target's system, with what configure needs to find them.
+# FFmpeg decodes with Vulkan video through these headers, and `build.rs` generates the bindings
+# with them beside FFmpeg's.
+vulkan_headers=https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags
+fetch "$vulkan_headers/v$vulkan_headers_version.tar.gz" vulkan-headers.tar.gz \
+    "$vulkan_headers_sha256"
+deps="$work/deps"
+mkdir -p "$deps/include" "$work/prefix/lib" "$work/prefix/include"
+cp -R "$work/Vulkan-Headers-$vulkan_headers_version/include/." "$deps/include/"
+cp -R "$deps/include/vulkan" "$deps/include/vk_video" "$work/prefix/include/"
+
+# The other hardware decoders of the target's system, with what configure needs to find them.
 if [ "$os" = linux ]; then
-    deps="$work/deps"
     mkdir -p "$deps/include/va" "$deps/lib/pkgconfig"
     fetch "https://github.com/FFmpeg/nv-codec-headers/archive/refs/tags/$nvcodec_version.tar.gz" \
         nvcodec.tar.gz "$nvcodec_sha256"
-    vulkan_headers=https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags
-    fetch "$vulkan_headers/v$vulkan_headers_version.tar.gz" vulkan-headers.tar.gz \
-        "$vulkan_headers_sha256"
     fetch "https://github.com/intel/libva/archive/refs/tags/$libva_version.tar.gz" \
         libva.tar.gz "$libva_sha256"
     fetch "https://github.com/yugr/Implib.so/archive/$implib_commit.tar.gz" \
         implib.tar.gz "$implib_sha256"
     make -C "$work/nv-codec-headers-$nvcodec_version" PREFIX="$deps" install
-    cp -R "$work/Vulkan-Headers-$vulkan_headers_version/include/." "$deps/include/"
 
     # libva has to be the system's, the one its drivers were built for, so FFmpeg is built
     # against libva's headers and links stubs in place of the library.
@@ -167,19 +172,14 @@ Version: $libva_api_version
 Requires: libva
 EOF
 
-    # `build.rs` links the stubs after libavcodec and libavutil, and generates the bindings with
-    # the Vulkan headers beside FFmpeg's.
-    mkdir -p "$work/prefix/lib" "$work/prefix/include"
+    # `build.rs` links the stubs after libavcodec and libavutil.
     cp "$deps/lib/libva.a" "$work/prefix/lib/libva_stubs.a"
-    cp -R "$deps/include/vulkan" "$deps/include/vk_video" "$work/prefix/include/"
 
-    system="--target-os=linux --extra-cflags=-I$deps/include --enable-pic --enable-pthreads
-        --enable-ffnvcodec --enable-nvdec --enable-vulkan --enable-vaapi"
-    hwaccels=h264_nvdec,hevc_nvdec,h264_vulkan,hevc_vulkan,h264_vaapi,hevc_vaapi
-    # configure drops a hardware decoder whose dependencies it does not find, and only warns.
-    required="CONFIG_H264_NVDEC_HWACCEL CONFIG_HEVC_NVDEC_HWACCEL CONFIG_H264_VULKAN_HWACCEL
-        CONFIG_HEVC_VULKAN_HWACCEL CONFIG_H264_VAAPI_HWACCEL CONFIG_HEVC_VAAPI_HWACCEL
-        HAVE_VAAPI_DRM"
+    system="--target-os=linux --enable-pic --enable-pthreads --enable-ffnvcodec --enable-nvdec
+        --enable-vaapi"
+    hwaccels=h264_nvdec,hevc_nvdec,h264_vaapi,hevc_vaapi
+    required="CONFIG_H264_NVDEC_HWACCEL CONFIG_HEVC_NVDEC_HWACCEL CONFIG_H264_VAAPI_HWACCEL
+        CONFIG_HEVC_VAAPI_HWACCEL HAVE_VAAPI_DRM"
 else
     # FFmpeg loads d3d11.dll and dxgi.dll when it opens a device; the headers it decodes with
     # come with the compiler's MinGW.
@@ -199,13 +199,15 @@ cd "$work/ffmpeg-$ffmpeg_version"
 ./configure \
     --prefix="$work/prefix" \
     --enable-cross-compile --arch="$arch" $system \
+    --extra-cflags="-I$deps/include" --enable-vulkan \
     --cc="$CC" --ar="$AR" --ranlib="$RANLIB" --host-cc="$HOST_CC" ${x86asm:+"$x86asm"} \
     --enable-static --disable-shared \
     --disable-autodetect --disable-everything --disable-programs --disable-doc \
     --disable-avdevice --disable-avformat --disable-avfilter --disable-swscale \
     --disable-swresample --disable-network \
-    --enable-decoder=h264,hevc --enable-hwaccel="$hwaccels"
-for define in $required; do
+    --enable-decoder=h264,hevc --enable-hwaccel="h264_vulkan,hevc_vulkan,$hwaccels"
+# configure drops a hardware decoder whose dependencies it does not find, and only warns.
+for define in CONFIG_H264_VULKAN_HWACCEL CONFIG_HEVC_VULKAN_HWACCEL $required; do
     if ! grep -q "^#define $define 1$" config.h config_components.h; then
         echo "build-ffmpeg.sh: configure left out $define" >&2
         exit 1
