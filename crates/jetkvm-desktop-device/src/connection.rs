@@ -141,6 +141,8 @@ pub(crate) async fn serve(stream: TcpStream, lock: Arc<Lock>, seat: &Seat) -> ey
         rpc: Channel::default(),
         hid: Channel::default(),
         terminal: Channel::default(),
+        file: Channel::default(),
+        loss: None,
         handshake: None,
         leave_by: None,
     };
@@ -194,6 +196,31 @@ struct Channel {
     waiting: VecDeque<Vec<u8>>,
 }
 
+/// The first packet of a picture, which the network loses however often it is sent.
+struct Loss {
+    /// The time of the picture, which all its packets have.
+    time: [u8; 4],
+    /// Its time and stream when it was sent first; it is sent again in another stream.
+    first: Option<[u8; 8]>,
+}
+
+impl Loss {
+    /// Whether `datagram` is that packet.
+    fn takes(&mut self, datagram: &[u8]) -> bool {
+        // SRTP leaves the header of a packet readable, with its time and stream after four bytes.
+        let origin = datagram.split_first_chunk::<4>();
+        let origin = origin.and_then(|(_, rest)| rest.first_chunk::<8>());
+        let Some(origin) = origin.filter(|origin| origin.starts_with(&self.time)) else {
+            return false;
+        };
+        if let Some(first) = self.first {
+            return *origin != first;
+        }
+        self.first = Some(*origin);
+        true
+    }
+}
+
 struct Session {
     local: SocketAddr,
     udp: UdpSocket,
@@ -209,6 +236,10 @@ struct Session {
     /// Open once the viewer's handshake arrived.
     hid: Channel,
     terminal: Channel,
+    /// The channel of the file that is dropped, or was last.
+    file: Channel,
+    /// The packet that never arrives.
+    loss: Option<Loss>,
     /// The channel the handshake has to come on.
     handshake: Option<ChannelId>,
     /// When the session ends even if the viewer has not left.
@@ -236,6 +267,7 @@ impl Session {
                     Command::Rpc(text) => self.rpc.waiting.push_back(text.into_bytes()),
                     Command::Hid(message) => self.hid.waiting.push_back(message),
                     Command::Terminal(output) => self.terminal.waiting.push_back(output),
+                    Command::File(text) => self.file.waiting.push_back(text.into_bytes()),
                     Command::Video(picture) => self.pictures.push_back(picture),
                     Command::TakeOver => {
                         let notification =
@@ -293,9 +325,12 @@ impl Session {
                 match self.rtc.poll_output()? {
                     Output::Timeout(wake) => break wake,
                     Output::Transmit(packet) => {
-                        self.udp
-                            .send_to(&packet.contents, packet.destination)
-                            .await?;
+                        let loss = self.loss.as_mut();
+                        if !loss.is_some_and(|loss| loss.takes(&packet.contents)) {
+                            self.udp
+                                .send_to(&packet.contents, packet.destination)
+                                .await?;
+                        }
                     }
                     Output::Event(event) => self.on_event(event),
                 }
@@ -304,6 +339,7 @@ impl Session {
             let wrote = write(&mut self.rtc, &mut self.rpc, false)?
                 || write(&mut self.rtc, &mut self.hid, true)?
                 || write(&mut self.rtc, &mut self.terminal, true)?
+                || write(&mut self.rtc, &mut self.file, false)?
                 || self.write_picture()?;
             if !wrote {
                 return Ok(wake);
@@ -327,6 +363,10 @@ impl Session {
         });
         if let Some((writer, payload_type)) = writer {
             let time = MediaTime::from_90khz(picture.time_90khz);
+            if picture.loses_a_packet {
+                let [_, _, _, _, time @ ..] = picture.time_90khz.to_be_bytes();
+                self.loss = Some(Loss { time, first: None });
+            }
             writer.write(payload_type, Instant::now(), time, picture.data)?;
         } else {
             tracing::debug!("the viewer takes no H.265");
@@ -345,7 +385,8 @@ impl Session {
                 "rpc" => self.rpc.id = Some(id),
                 "hidrpc" => self.handshake = Some(id),
                 "guest-terminal" => self.terminal.id = Some(id),
-                _ => {}
+                // The test chose the name.
+                _ => self.file.id = Some(id),
             },
             str0m::Event::ChannelData(data) => self.on_message(&data),
             _ => {}
@@ -368,6 +409,8 @@ impl Session {
             } else {
                 Event::TerminalText(data)
             });
+        } else if self.file.id == Some(message.id) {
+            self.tell(Event::FileData(message.data.clone()));
         } else if self.handshake == Some(message.id) && message.binary && message.data == HANDSHAKE
         {
             self.hid.id = Some(message.id);

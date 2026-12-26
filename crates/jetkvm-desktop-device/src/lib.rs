@@ -1,13 +1,13 @@
 //! A stand-in for a JetKVM device, for tests and to try the app without one.
 //!
 //! It speaks the device's side of what the client crate implements: the login, signaling, WebRTC
-//! with video, JSON-RPC and HID input.
+//! with video, JSON-RPC, HID input, the terminal and dropped files.
 //! [`Device`] listens and lets viewers in, one at a time as a device does, and each [`Viewer`]
 //! hands over what its viewer sends.
 //!
 //! It holds no state of a device beyond who is connected and logged in.
-//! The video state, the settings or the keys held belong to the test that plays the device, which
-//! answers each [`Call`] itself.
+//! The video state, the settings, the clipboard or the keys held belong to the test that plays the
+//! device, which answers each [`Call`] itself.
 //!
 //! The messages are written out here a second time, apart from the client's own types: with
 //! shared types, a mistake in the format would agree with itself.

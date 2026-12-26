@@ -32,6 +32,8 @@ pub enum Event {
     TerminalInput(Vec<u8>),
     /// It sent this text on the channel of its terminal, such as the terminal's size.
     TerminalText(Vec<u8>),
+    /// It sent this on the channel of a file: the number of the transfer, then bytes of the file.
+    FileData(Vec<u8>),
 }
 
 /// A picture for the viewer, in H.265.
@@ -41,6 +43,8 @@ pub struct VideoFrame {
     pub time_90khz: u64,
     /// Its access unit, as Annex B.
     pub data: Arc<[u8]>,
+    /// Whether the network loses its first packet, however often that is sent.
+    pub loses_a_packet: bool,
 }
 
 /// What the session is told to do.
@@ -52,6 +56,8 @@ pub(crate) enum Command {
     Hid(Vec<u8>),
     /// Sends output on the `guest-terminal` channel.
     Terminal(Vec<u8>),
+    /// Sends a text on the channel of a file.
+    File(String),
     Video(VideoFrame),
     /// Ends the session and the login it began with.
     ExpireLogin,
@@ -81,6 +87,14 @@ impl Viewer {
     /// Prints this in the terminal that the viewer opens, or has opened last.
     pub fn print(&self, output: &[u8]) {
         self.send(Command::Terminal(output.into()));
+    }
+
+    /// Sends a message about a file, such as credit for its bytes, on the channel that the viewer
+    /// opens for it, or has opened last.
+    ///
+    /// The name of that channel is the test's to choose, in its answer to `guestFileDrop`.
+    pub fn tell_of_file(&self, message: &Value) {
+        self.send(Command::File(message.to_string()));
     }
 
     /// Sends a picture, which a viewer that takes no H.265 misses.
