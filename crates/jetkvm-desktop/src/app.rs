@@ -6,7 +6,7 @@
 //! moved is never left held there.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use jetkvm_desktop_client::address::DeviceAddress;
@@ -29,7 +29,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::KeyCode;
 use winit::window::{Window, WindowId};
 
-use crate::audio::{AudioControl, AudioStatus, Control};
+use crate::audio::SessionAudio;
 use crate::config::Settings;
 use crate::connection::{self, Answer, Status};
 use crate::guest::{self, ClipboardSync, Services, Transfer};
@@ -128,16 +128,14 @@ pub struct App {
     /// How media plays; whether video may be decoded in hardware decides the graphics
     /// device too.
     playback: Playback,
-    /// Whether the user muted the audio, across sessions.
-    muted: bool,
+    /// Whether the user muted the audio, across sessions; the player reads it.
+    muted: Arc<AtomicBool>,
     /// How the video is scaled to the window.
     scaling: Scaling,
     /// The SRTP cipher every session asks the device for first.
     cipher: Cipher,
-    /// The player of the target's audio, while there is one.
-    audio: Option<AudioControl>,
-    /// What that player last reported.
-    audio_status: Option<AudioStatus>,
+    /// What the current session's audio player reports.
+    audio: Arc<SessionAudio>,
 }
 
 /// What exists only while the window does.
@@ -283,11 +281,10 @@ impl App {
             hud: hud.then(|| Hud::new(state_source.login_ignored)),
             broker: Some(state_source.broker),
             playback,
-            muted,
+            muted: Arc::new(AtomicBool::new(muted)),
             scaling,
             cipher,
-            audio: None,
-            audio_status: None,
+            audio: Arc::default(),
         }
     }
 
@@ -313,6 +310,7 @@ impl App {
         // The ended session's decoder and pictures are its connection's to retire; the window
         // draws from them no more.
         self.output = Arc::default();
+        self.audio = Arc::default();
         if let Some(hud) = &mut self.hud {
             hud.reset();
         }
@@ -459,7 +457,8 @@ impl App {
                 .as_ref()
                 .map(|_| Services::of(&self.video_state)),
             video_rate: self.video_rate.clone(),
-            audio: self.audio_status.clone(),
+            audio: self.audio.status(),
+            muted: self.muted.load(Ordering::Relaxed),
             scaling: self.scaling,
             decoder: self.picture.as_ref().and_then(|picture| picture.backend),
             address: self.address.to_string(),
@@ -901,10 +900,7 @@ impl App {
                 }
             }
             Action::SetMuted(muted) => {
-                self.muted = muted;
-                if let Some(audio) = &self.audio {
-                    audio.send(Control::SetMuted(muted));
-                }
+                self.muted.store(muted, Ordering::Relaxed);
                 self.save(Settings {
                     audio: Some(!muted),
                     ..Settings::default()
@@ -1419,7 +1415,7 @@ impl ApplicationHandler<UserEvent> for App {
                     preference: self.preference.subscribe(),
                     cipher: self.cipher,
                     broker,
-                    audio: self.playback.audio,
+                    audio: self.playback.audio.then(|| Arc::clone(&self.muted)),
                     tv: self.tv.link(),
                 };
                 let window = self.proxy.clone().into();
@@ -1456,6 +1452,7 @@ impl ApplicationHandler<UserEvent> for App {
                 session,
                 input_ready,
                 output,
+                audio,
             } => {
                 self.way = Some(way);
                 self.device_state = Some(session.device_state());
@@ -1465,6 +1462,7 @@ impl ApplicationHandler<UserEvent> for App {
                 // A wake-up still queued from the last session stands in for this one's first.
                 self.take_device_state();
                 self.output = output;
+                self.audio = audio;
             }
             UserEvent::InputReady => self.input_ready = true,
             UserEvent::SessionEnded => self.forget_session(),
@@ -1477,19 +1475,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Status(way, status) => *self.statuses.of_mut(way) = status,
-            UserEvent::Sound(audio) => {
-                self.audio = audio;
-                self.audio_status = None;
-                if let Some(audio) = &self.audio {
-                    audio.send(Control::SetMuted(self.muted));
-                }
-            }
-            // Only one player is running: the connection joins each before the next one starts.
-            UserEvent::Audio(status) => {
-                if self.audio.is_some() {
-                    self.audio_status = Some(status);
-                }
-            }
+            UserEvent::Audio => {}
             UserEvent::Transfer(update) => {
                 if let Some(transfer) = self
                     .transfers

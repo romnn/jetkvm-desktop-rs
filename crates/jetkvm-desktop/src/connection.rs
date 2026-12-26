@@ -22,7 +22,7 @@ use jetkvm_desktop_client::system_state::{self, Broker, Feed};
 use jetkvm_desktop_video::VideoContext;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::audio::{AudioControl, Control, DeviceSettings};
+use crate::audio::{AudioWorker, DeviceSettings, Identity, Sound};
 use crate::pipeline::{DecoderWorker, VIDEO_QUEUE};
 use crate::tv::{Outlet, SessionTap};
 use crate::ways::{News, Preference, Standby, Switch, Way};
@@ -99,8 +99,8 @@ pub struct Options {
     pub cipher: Cipher,
     /// Where the JetKVM's own state comes from.
     pub broker: Broker,
-    /// Whether to ask for the target's audio and play it.
-    pub audio: bool,
+    /// Whether the user muted the target's audio, or `None` not to ask for any.
+    pub audio: Option<Arc<AtomicBool>>,
     /// What streaming to TVs needs of the sessions.
     pub tv: crate::tv::Link,
 }
@@ -130,6 +130,11 @@ pub async fn run(options: Options, video_context: VideoContext, window: WindowPr
             return;
         }
     };
+    let player = audio.and_then(|muted| {
+        AudioWorker::spawn(muted, window.clone())
+            .inspect_err(|err| tracing::error!(%err, "failed to start the audio thread"))
+            .ok()
+    });
     let in_use = watch::Sender::new(None);
     let (reports, news) = mpsc::unbounded_channel();
     let shared = Shared {
@@ -137,7 +142,7 @@ pub async fn run(options: Options, video_context: VideoContext, window: WindowPr
         window: window.clone(),
         device_state_waiting: Arc::default(),
         broker,
-        audio,
+        audio: player.is_some(),
         outlet: tv.outlet,
         reports,
         in_use: in_use.subscribe(),
@@ -149,8 +154,11 @@ pub async fn run(options: Options, video_context: VideoContext, window: WindowPr
         needs_h264: tv.needs_h264.clone(),
         shared: &shared,
     };
-    let switch =
-        Switch::new(decoder, window, in_use).run(news, preference.clone(), direct.is_some());
+    let switch = Switch::new(decoder, player, window, in_use).run(
+        news,
+        preference.clone(),
+        direct.is_some(),
+    );
     let jetkvm = link(Way::JetKvm, address);
     let direct = direct.map(|address| link(Way::Direct, address));
     let direct = async {
@@ -193,10 +201,11 @@ impl Shared {
 
     /// Offers the session of this `way` to the [`Switch`], once: `media` goes with it.
     fn offer(&self, way: Way, session: &Session, media: &mut Option<Media>, input_ready: bool) {
-        if let Some(Media { video, tap }) = media.take() {
+        if let Some(Media { video, sound, tap }) = media.take() {
             let standby = Standby {
                 session: session.clone(),
                 video,
+                sound,
                 tap,
                 started: Instant::now(),
                 input_ready,
@@ -361,12 +370,8 @@ impl Link<'_> {
 
     /// Runs one session, from connecting until it ends.
     async fn attempt(&mut self, login: Option<Login>) -> Attempt {
-        let window = &self.shared.window;
         let (video_sender, video) = std::sync::mpsc::sync_channel(VIDEO_QUEUE);
-        // OS Services has no sound, for which the JetKVM lends its own.
-        let (audio_sender, audio_queues) = (self.shared.audio && self.way == Way::JetKvm)
-            .then(crate::audio::queues)
-            .unzip();
+        let (audio_sender, packets) = self.shared.audio.then(crate::audio::packets).unzip();
         let only_h264 = *self.needs_h264.borrow_and_update();
         let tap = Arc::new(SessionTap::new(Arc::clone(&self.shared.outlet)));
         let options = self.options(login, only_h264, Arc::clone(&tap));
@@ -378,24 +383,22 @@ impl Link<'_> {
                 return Attempt::Failed(err);
             }
         };
-        // Each attempt has its own player, which starts after the window knows its controls, so
-        // its reports follow them, and no audio of one session plays in another.
-        let player = audio_queues.and_then(|queues| {
-            let sound = UserEvent::Sound(Some(queues.control.clone()));
-            window.send_event(sound).ok()?;
-            queues.spawn(window.clone())
-        });
-        let sound = player.as_ref().map(|player| player.control.clone());
-        let media = Media { video, tap };
-        let ended = self.follow(&session, events, media, sound, only_h264).await;
+        let (audio_settings, settings) = oneshot::channel();
+        let media = Media {
+            video,
+            sound: packets.map(|packets| Sound {
+                packets,
+                settings,
+                shared: Arc::default(),
+            }),
+            tap,
+        };
+        let ended = self
+            .follow(&session, events, media, audio_settings, only_h264)
+            .await;
         self.shared.report(News::Ended(self.way));
         if self.way == Way::JetKvm {
             self.shared.window.tell(UserEvent::Hardware(None));
-            self.shared.window.tell(UserEvent::Sound(None));
-        }
-        // Joining the player keeps two from overlapping across reconnects.
-        if let Some(player) = player {
-            player.join().await;
         }
         ended
     }
@@ -431,12 +434,13 @@ impl Link<'_> {
         session: &Session,
         mut events: mpsc::UnboundedReceiver<SessionEvent>,
         media: Media,
-        sound: Option<AudioControl>,
+        audio_settings: oneshot::Sender<DeviceSettings>,
         only_h264: bool,
     ) -> Attempt {
         let shared = self.shared;
         let way = self.way;
         let unwanted = |preference: &Preference| !way.is_wanted(*preference);
+        let mut unread_audio_settings = shared.audio.then_some(audio_settings);
         let mut media = Some(media);
         let mut connected_at: Option<Instant> = None;
         let mut no_input = false;
@@ -444,6 +448,7 @@ impl Link<'_> {
         // These run beside the events, so that what comes of them reaches the window before the
         // session's end.
         let mut news = Some(Box::pin(announce_news(shared, session)));
+        let mut audio_settings = None;
         let mut jetkvm = None;
         let mut takes_input = None;
         let reason = loop {
@@ -451,6 +456,7 @@ impl Link<'_> {
                 biased;
                 event = events.recv() => event,
                 () = finished(&mut news) => continue,
+                () = finished(&mut audio_settings) => continue,
                 () = finished(&mut jetkvm) => continue,
                 takes_input = finished(&mut takes_input) => {
                     if takes_input {
@@ -484,17 +490,22 @@ impl Link<'_> {
                         shared.offer(way, session, &mut media, false);
                     }
                 }
-                Some(SessionEvent::InputReady) => match way {
-                    Way::JetKvm => {
-                        shared.report(News::InputReady(way));
-                        let served = serve_jetkvm(shared, session, sound.clone());
-                        jetkvm.get_or_insert_with(|| Box::pin(served));
+                Some(SessionEvent::InputReady) => {
+                    if let Some(settings) = unread_audio_settings.take() {
+                        audio_settings = Some(Box::pin(read_audio_settings(session, settings)));
                     }
-                    Way::Direct => {
-                        let shows = shows_and_takes_input(session);
-                        takes_input.get_or_insert_with(|| Box::pin(shows));
+                    match way {
+                        Way::JetKvm => {
+                            shared.report(News::InputReady(way));
+                            let served = serve_jetkvm(shared, session);
+                            jetkvm.get_or_insert_with(|| Box::pin(served));
+                        }
+                        Way::Direct => {
+                            let shows = shows_and_takes_input(session);
+                            takes_input.get_or_insert_with(|| Box::pin(shows));
+                        }
                     }
-                },
+                }
                 Some(SessionEvent::Closed(reason)) => break reason,
                 None => break CloseReason::Closed,
             }
@@ -507,9 +518,10 @@ impl Link<'_> {
     }
 }
 
-/// Where the video of a session comes out.
+/// Where the media of a session comes out.
 struct Media {
     video: Receiver<EncodedFrame>,
+    sound: Option<Sound>,
     tap: Arc<SessionTap>,
 }
 
@@ -571,7 +583,7 @@ async fn announce_statistics(window: &WindowProxy, session: &Session) {
 
 /// Does what only a JetKVM needs, from when its session takes input until it ends: hands it to the
 /// window, reads its settings, follows its own state, and rests its video beside the direct way.
-async fn serve_jetkvm(shared: &Shared, session: &Session, sound: Option<AudioControl>) {
+async fn serve_jetkvm(shared: &Shared, session: &Session) {
     let device = watch::Sender::new(Feed::Waiting);
     shared.window.tell(UserEvent::Hardware(Some(Hardware {
         session: session.clone(),
@@ -579,7 +591,7 @@ async fn serve_jetkvm(shared: &Shared, session: &Session, sound: Option<AudioCon
         device: device.subscribe(),
     })));
     tokio::join!(
-        read_settings(session, &shared.window, sound),
+        read_settings(session, &shared.window),
         system_state::follow(session, shared.broker.clone(), &device),
         rest_beside_direct(session, shared.in_use.clone())
     );
@@ -644,14 +656,8 @@ async fn read_power(session: &Session, window: &WindowProxy) {
     }
 }
 
-/// Reads the power controls and the rate of the target's video for the window, and the audio
-/// settings for the player, if there is one, side by side.
-async fn read_settings(session: &Session, window: &WindowProxy, audio: Option<AudioControl>) {
-    let audio = async {
-        if let Some(control) = audio {
-            read_audio_settings(session, control).await;
-        }
-    };
+/// Reads the power controls and the rate of the target's video for the window, side by side.
+async fn read_settings(session: &Session, window: &WindowProxy) {
     let video_rate = async {
         // A device without OS Services has none, and the settings then offer no choice.
         if let Err(err) = guest::read_video_rate(session).await {
@@ -661,27 +667,33 @@ async fn read_settings(session: &Session, window: &WindowProxy, audio: Option<Au
             );
         }
     };
-    tokio::join!(read_power(session, window), audio, video_rate);
+    tokio::join!(read_power(session, window), video_rate);
 }
 
 /// Reads the device's audio settings and hands them to the player.
 ///
 /// A device that cannot answer leaves a setting unknown, which never fails the session.
-async fn read_audio_settings(session: &Session, control: AudioControl) {
-    let enabled = audio::playback_enabled(session)
-        .await
+async fn read_audio_settings(session: &Session, settings: oneshot::Sender<DeviceSettings>) {
+    let (enabled, identity) = tokio::join!(
+        audio::playback_enabled(session),
+        UsbIdentity::fetch(session)
+    );
+    let enabled = enabled
         .inspect_err(
             |err| tracing::warn!(reason = %error_chain(err), "reading the audio setting failed"),
         )
         .ok();
-    let identity = UsbIdentity::fetch(session)
-        .await
+    let identity = identity
         .inspect_err(
             |err| tracing::warn!(reason = %error_chain(err), "reading the USB identity failed"),
         )
-        .ok();
+        .map_or(Identity::Unknown, |usb| {
+            usb.map_or(Identity::NoJetkvm, Identity::Usb)
+        });
     tracing::debug!(?enabled, ?identity, "read the audio settings");
-    control.send(Control::Settings(DeviceSettings { enabled, identity }));
+    if settings.send(DeviceSettings { enabled, identity }).is_err() {
+        tracing::debug!("the player ended before the audio settings were read");
+    }
 }
 
 /// Completes with the output of `future` once it is running and has finished, which
@@ -870,7 +882,7 @@ mod tests {
                 preference: preference.subscribe(),
                 cipher: Cipher::default(),
                 broker: Broker::Device,
-                audio: false,
+                audio: None,
                 tv: crate::tv::Link {
                     outlet: Arc::default(),
                     needs_h264: needs_h264.subscribe(),

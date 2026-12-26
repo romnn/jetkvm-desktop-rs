@@ -15,12 +15,18 @@
 //!   A USB device plays unless its own identity may be the connected JetKVM's.
 //!   Anything else gets no audio, without an override; Bluetooth, virtual, remote and Intel
 //!   Smart Sound outputs among it.
-//! - [`Identities::check`], a best-effort backstop, gives no audio for the session while the
+//! - [`Guard::check`], a best-effort backstop, gives no audio for the session while the
 //!   connected JetKVM may be attached to this computer, or while that cannot be told.
+//!
+//! Both hold for a JetKVM only.
+//! A computer the client is connected to directly says that it is none: it captures what it plays
+//! itself, and hears nothing of what plays here.
 //!
 //! A stream opens only on a [`SafeEndpoint`], which only [`select`] makes.
 
 use jetkvm_desktop_client::audio::UsbIdentity;
+
+use super::Identity;
 
 /// The USB IDs every JetKVM presents by default: the Linux Foundation's multifunction
 /// composite gadget, which other Linux gadgets may share.
@@ -58,29 +64,32 @@ pub struct Descriptor {
     pub manufacturer: Option<String>,
 }
 
-/// The identities the connected JetKVM may present over USB: the one its settings
-/// configure, and the default one, which a failed reconfiguration leaves live.
+/// What the audio is kept away from.
 #[derive(Debug, Clone, Copy)]
-pub struct Identities {
-    configured: UsbIds,
+pub enum Guard {
+    /// The connected JetKVM, wherever it turns up.
+    JetKvm(Identities),
+    /// Nothing, as there is no JetKVM.
+    Nothing,
 }
 
-impl Identities {
+impl Guard {
     /// Decides whether the session may have audio, from the connected device's configured
-    /// identity, `None` when it could not be read, and the `devices` attached here, or why
-    /// they could not be listed; returns the identities to watch for, or why not.
+    /// identity and the `devices` attached here, or why they could not be listed; returns what to
+    /// watch for, or why not.
     pub fn check<'a>(
-        identity: Option<UsbIdentity>,
+        identity: Identity,
         devices: Result<impl IntoIterator<Item = &'a Descriptor>, &str>,
     ) -> Result<Self, String> {
-        let Some(UsbIdentity {
+        let UsbIdentity {
             vendor_id,
             product_id,
-        }) = identity
-        else {
-            return Err("the device's USB identity could not be read".into());
+        } = match identity {
+            Identity::Usb(identity) => identity,
+            Identity::NoJetkvm => return Ok(Self::Nothing),
+            Identity::Unknown => return Err("the device's USB identity could not be read".into()),
         };
-        let identities = Self {
+        let identities = Identities {
             configured: UsbIds {
                 vendor: vendor_id,
                 product: product_id,
@@ -92,9 +101,18 @@ impl Identities {
         if devices.any(|device| identities.matches(device)) {
             return Err(ATTACHED.into());
         }
-        Ok(identities)
+        Ok(Self::JetKvm(identities))
     }
+}
 
+/// The identities the connected JetKVM may present over USB: the one its settings
+/// configure, and the default one, which a failed reconfiguration leaves live.
+#[derive(Debug, Clone, Copy)]
+pub struct Identities {
+    configured: UsbIds,
+}
+
+impl Identities {
     /// Whether `device` may be the connected JetKVM.
     pub fn matches(self, device: &Descriptor) -> bool {
         device.ids == self.configured
@@ -138,14 +156,14 @@ impl<K> SafeEndpoint<K> {
     }
 }
 
-/// Decides whether to play on the system's default output, which must not be a device with
-/// one of the connected JetKVM's `identities`; returns why not otherwise.
-pub fn select<K>(
-    default: Option<Endpoint<K>>,
-    identities: Identities,
-) -> Result<SafeEndpoint<K>, String> {
+/// Decides whether to play on the system's default output, which must be nothing the `guard`
+/// keeps the audio away from; returns why not otherwise.
+pub fn select<K>(default: Option<Endpoint<K>>, guard: Guard) -> Result<SafeEndpoint<K>, String> {
     let Some(endpoint) = default else {
         return Err("there is no default output".into());
+    };
+    let Guard::JetKvm(identities) = guard else {
+        return Ok(SafeEndpoint(endpoint));
     };
     match &endpoint.hardware {
         Hardware::LocalUsb(device) if identities.matches(device) => {
@@ -176,12 +194,19 @@ mod tests {
         product_id: 0xc31c,
     };
 
+    /// What a JetKVM with the [`CUSTOM`] identity may present.
+    const IDENTITIES: Identities = Identities {
+        configured: UsbIds {
+            vendor: CUSTOM.vendor_id,
+            product: CUSTOM.product_id,
+        },
+    };
+
     /// Local hardware off USB plays, and so does a USB device that is no JetKVM; one that
     /// may be the connected JetKVM, anything unidentified, or no output stays silent.
     #[test]
-    fn local_hardware_plays_unless_it_may_be_the_jetkvm() -> color_eyre::eyre::Result<()> {
-        let identities = Identities::check(Some(CUSTOM), Ok(&[] as &[Descriptor]))
-            .map_err(|reason| color_eyre::eyre::eyre!(reason))?;
+    fn local_hardware_plays_unless_it_may_be_the_jetkvm() {
+        let guard = Guard::JetKvm(IDENTITIES);
         let output = |hardware| Endpoint {
             key: 7,
             name: "Speakers".into(),
@@ -192,10 +217,10 @@ mod tests {
             |selected: Result<SafeEndpoint<u32>, String>| selected.map(|safe| safe.endpoint().key);
 
         // This computer's own hardware, and a USB speaker
-        let built_in = select(Some(output(Hardware::LocalNotUsb)), identities);
+        let built_in = select(Some(output(Hardware::LocalNotUsb)), guard);
         assert_that!(key(built_in), ok(eq(&7)));
         let speaker = Hardware::LocalUsb(device(0x2717, 0x5086, Some("MV-SILICON")));
-        assert_that!(key(select(Some(output(speaker)), identities)), ok(eq(&7)));
+        assert_that!(key(select(Some(output(speaker)), guard)), ok(eq(&7)));
 
         // A USB device with any identity of the connected JetKVM
         for jetkvm in [
@@ -203,7 +228,7 @@ mod tests {
             device(0x1d6b, 0x0104, None),
             device(0x1234, 0x5678, Some("JetKVM")),
         ] {
-            let selected = select(Some(output(Hardware::LocalUsb(jetkvm.clone()))), identities);
+            let selected = select(Some(output(Hardware::LocalUsb(jetkvm.clone()))), guard);
             assert_that!(
                 key(selected),
                 err(contains_substring("JetKVM's sound card")),
@@ -214,14 +239,13 @@ mod tests {
         // Anything unidentified, or no output
         let other = select(
             Some(output(Hardware::Other("it is no sound card".into()))),
-            identities,
+            guard,
         );
         assert_that!(key(other), err(contains_substring("it is no sound card")));
         assert_that!(
-            key(select(None, identities)),
+            key(select(None, guard)),
             err(eq("there is no default output"))
         );
-        Ok(())
     }
 
     /// The session has audio only with the device's identity known, the USB devices listed,
@@ -232,15 +256,21 @@ mod tests {
             device(0x0499, 0x1509, Some("Yamaha")),
             device(0x046d, 0xc52b, None),
         ];
-        assert_that!(Identities::check(Some(CUSTOM), Ok(&others)), ok(anything()));
+        assert_that!(
+            Guard::check(Identity::Usb(CUSTOM), Ok(&others)),
+            ok(anything())
+        );
 
         // The identity could not be read, or the devices could not be listed
         assert_that!(
-            Identities::check(None, Ok(&others)),
+            Guard::check(Identity::Unknown, Ok(&others)),
             err(contains_substring("identity"))
         );
         assert_that!(
-            Identities::check(Some(CUSTOM), Err::<&[Descriptor], _>("permission denied")),
+            Guard::check(
+                Identity::Usb(CUSTOM),
+                Err::<&[Descriptor], _>("permission denied")
+            ),
             err(contains_substring("permission denied"))
         );
     }
@@ -259,20 +289,40 @@ mod tests {
         ] {
             let devices = [device(0x0499, 0x1509, None), attached.clone()];
             assert_that!(
-                Identities::check(Some(CUSTOM), Ok(&devices)),
+                Guard::check(Identity::Usb(CUSTOM), Ok(&devices)),
                 err(eq(ATTACHED)),
                 "{attached:?}"
             );
         }
     }
 
+    /// Without a JetKVM there is no loop to keep out of: every output plays, the sound card of a
+    /// JetKVM attached here for something else among them.
+    #[test]
+    fn without_a_jetkvm_every_output_plays() -> color_eyre::eyre::Result<()> {
+        let jetkvm = device(0x1d6b, 0x0104, Some("JetKVM"));
+        let attached = [jetkvm.clone()];
+        let guard = Guard::check(Identity::NoJetkvm, Ok(&attached))
+            .map_err(|reason| color_eyre::eyre::eyre!(reason))?;
+        for hardware in [
+            Hardware::LocalUsb(jetkvm),
+            Hardware::Other("it is a Bluetooth headset".into()),
+        ] {
+            let output = Endpoint {
+                key: 7,
+                name: "Headset".into(),
+                rate: 48_000,
+                hardware,
+            };
+            assert_that!(select(Some(output), guard), ok(anything()));
+        }
+        Ok(())
+    }
+
     /// A JetKVM attached later is recognized, other devices are not.
     #[test]
-    fn a_jetkvm_attached_later_is_recognized() -> color_eyre::eyre::Result<()> {
-        let identities = Identities::check(Some(CUSTOM), Ok(&[] as &[Descriptor]))
-            .map_err(|reason| color_eyre::eyre::eyre!(reason))?;
-        assert_that!(identities.matches(&device(0x0499, 0x1509, None)), eq(false));
-        assert_that!(identities.matches(&device(0x046d, 0xc31c, None)), eq(true));
-        Ok(())
+    fn a_jetkvm_attached_later_is_recognized() {
+        assert_that!(IDENTITIES.matches(&device(0x0499, 0x1509, None)), eq(false));
+        assert_that!(IDENTITIES.matches(&device(0x046d, 0xc31c, None)), eq(true));
     }
 }

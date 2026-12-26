@@ -3,6 +3,8 @@
 //!
 //! The device captures what the target plays into its USB sound card and sends it as G.722,
 //! or as PCMU when the offer lacks G.722, in packets of 20 ms.
+//! A computer the client is connected to directly sends what it plays as Opus, in packets of
+//! 10 ms.
 //! The client never changes the device's audio settings; it only reads them.
 
 use std::sync::Arc;
@@ -20,6 +22,8 @@ pub enum AudioCodec {
     G722,
     /// G.711 μ-law: 8 kHz mono, one byte per sample.
     Pcmu,
+    /// Opus: 48 kHz stereo.
+    Opus,
 }
 
 impl AudioCodec {
@@ -29,15 +33,7 @@ impl AudioCodec {
         match self {
             Self::G722 => 16_000,
             Self::Pcmu => 8_000,
-        }
-    }
-
-    /// The samples one payload of `bytes` bytes decodes to.
-    #[must_use]
-    pub fn samples(self, bytes: usize) -> usize {
-        match self {
-            Self::G722 => bytes * 2,
-            Self::Pcmu => bytes,
+            Self::Opus => 48_000,
         }
     }
 }
@@ -47,7 +43,7 @@ impl AudioCodec {
 pub struct EncodedAudio {
     /// The codec of the payload.
     pub codec: AudioCodec,
-    /// The payload, 20 ms of audio.
+    /// The payload, 20 ms of audio, or 10 ms of Opus.
     pub data: Arc<[u8]>,
     /// Where its first sample lies on the stream's timeline, counted in samples at the codec's
     /// [`sample_rate`](AudioCodec::sample_rate).
@@ -81,12 +77,13 @@ pub struct UsbIdentity {
 }
 
 impl UsbIdentity {
-    /// Reads the identity from the device's USB settings.
+    /// Reads the identity from the device's USB settings, `None` when it says that it is no USB
+    /// device, as a computer the client is connected to directly does.
     ///
     /// # Errors
     ///
     /// Returns [`CallError`] when the call fails or its answer is not understood.
-    pub async fn fetch(session: &Session) -> Result<Self, CallError> {
+    pub async fn fetch(session: &Session) -> Result<Option<Self>, CallError> {
         let result = session.call("getUsbConfig", json!({})).await?;
         serde_json::from_value(result).map_err(CallError::Answer)
     }

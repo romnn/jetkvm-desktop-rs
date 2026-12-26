@@ -319,8 +319,8 @@ pub struct DecoderAttempt {
     pub started: Instant,
 }
 
-/// The attempt that waits for the worker, and whether the worker is to end.
-struct NextAttempt<T> {
+/// The attempt that waits for a worker thread, and whether that is to end.
+pub struct NextAttempt<T> {
     state: Mutex<Waiting<T>>,
     changed: Condvar,
 }
@@ -344,13 +344,13 @@ impl<T> Default for NextAttempt<T> {
 
 impl<T> NextAttempt<T> {
     /// Puts `attempt` in place of one that still waits.
-    fn put(&self, attempt: T) {
+    pub fn put(&self, attempt: T) {
         self.state.lock().attempt = Some(attempt);
         self.changed.notify_one();
     }
 
     /// Drops the attempt that waits if `ended` says it is one that ended.
-    fn remove_if(&self, ended: impl FnOnce(&T) -> bool) {
+    pub fn remove_if(&self, ended: impl FnOnce(&T) -> bool) {
         let mut waiting = self.state.lock();
         if waiting.attempt.as_ref().is_some_and(ended) {
             waiting.attempt = None;
@@ -358,7 +358,7 @@ impl<T> NextAttempt<T> {
     }
 
     /// Ends the worker once its current attempt returns, dropping an attempt that waits.
-    fn close(&self) {
+    pub fn close(&self) {
         let mut waiting = self.state.lock();
         waiting.closed = true;
         waiting.attempt = None;
@@ -366,7 +366,7 @@ impl<T> NextAttempt<T> {
     }
 
     /// Waits for the next attempt, or returns `None` once the worker is to end.
-    fn take(&self) -> Option<T> {
+    pub fn take(&self) -> Option<T> {
         let mut waiting = self.state.lock();
         loop {
             if waiting.closed {

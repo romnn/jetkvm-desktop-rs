@@ -84,11 +84,11 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
         });
     }
     let audio_problem = snapshot.audio.as_ref().and_then(AudioStatus::problem);
-    if let Some(audio) = &snapshot.audio {
+    if snapshot.audio.is_some() {
         stream.push(Row {
             name: "Audio",
             value: Value::Switch {
-                on: !audio.muted,
+                on: !snapshot.muted,
                 change: |on| Action::SetMuted(!on),
             },
         });

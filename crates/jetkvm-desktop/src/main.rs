@@ -38,7 +38,7 @@ use jetkvm_desktop_video::{Acceleration, Scaling};
 use tokio::sync::watch;
 use winit::event_loop::{DeviceEvents, EventLoop, EventLoopProxy};
 
-use crate::audio::{AudioControl, AudioStatus};
+use crate::audio::SessionAudio;
 use crate::config::{Config, Settings};
 use crate::connection::Status;
 use crate::guest::TransferUpdate;
@@ -171,11 +171,12 @@ pub enum UserEvent {
         input_ready: bool,
         /// What its decoder hands over.
         output: Arc<DecoderOutput>,
+        /// What its audio player reports.
+        audio: Arc<SessionAudio>,
     },
-    /// The player of the target's audio, or that there is none any more.
-    Sound(Option<AudioControl>),
-    /// The audio changed.
-    Audio(AudioStatus),
+    /// The current session's audio player reported something new, which the session's
+    /// [`SessionAudio`] holds.
+    Audio,
     /// The current session has new statistics, which it holds.
     Statistics,
     /// The current session takes input from now on.

@@ -9,7 +9,7 @@ use etcetera::BaseStrategy as _;
 use jetkvm_desktop_cast::{
     Cast, Codec, Event, Feed, Options, Picture, PinRequest, Sound, Status, Tv as Device,
 };
-use jetkvm_desktop_client::audio::{AudioCodec, EncodedAudio};
+use jetkvm_desktop_client::audio::EncodedAudio;
 use jetkvm_desktop_client::session::{EncodedFrame, Tap, VideoCodec};
 use parking_lot::Mutex;
 use tokio::sync::watch;
@@ -229,20 +229,25 @@ impl Outlet {
         }
     }
 
-    fn audio(&self, packet: &EncodedAudio) {
+    fn audio(&self, packet: &EncodedAudio, contiguous: bool) {
         if let Some(feed) = self.feed.get() {
-            feed.sound(packet.clone());
+            feed.sound(EncodedAudio {
+                contiguous,
+                ..packet.clone()
+            });
         }
     }
 }
 
-/// Hands the media of one session to the TVs, its video only while it is the one in use.
+/// Hands the media of one session to the TVs while it is the one in use.
 #[derive(Debug)]
 pub struct SessionTap {
     outlet: Arc<Outlet>,
     in_use: AtomicBool,
     /// Whether this session has handed over a picture already.
-    started: AtomicBool,
+    video_started: AtomicBool,
+    /// Whether it has handed over sound already.
+    audio_started: AtomicBool,
 }
 
 impl SessionTap {
@@ -250,7 +255,8 @@ impl SessionTap {
         Self {
             outlet,
             in_use: AtomicBool::new(false),
-            started: AtomicBool::new(false),
+            video_started: AtomicBool::new(false),
+            audio_started: AtomicBool::new(false),
         }
     }
 
@@ -262,13 +268,16 @@ impl SessionTap {
 impl Tap for SessionTap {
     fn video(&self, unit: &EncodedFrame, contiguous: bool) {
         if self.in_use.load(Ordering::Relaxed) {
-            let follows = self.started.swap(true, Ordering::Relaxed);
+            let follows = self.video_started.swap(true, Ordering::Relaxed);
             self.outlet.video(unit, contiguous && follows);
         }
     }
 
     fn audio(&self, packet: &EncodedAudio) {
-        self.outlet.audio(packet);
+        if self.in_use.load(Ordering::Relaxed) {
+            let follows = self.audio_started.swap(true, Ordering::Relaxed);
+            self.outlet.audio(packet, packet.contiguous && follows);
+        }
     }
 }
 
@@ -298,13 +307,11 @@ impl Decoding {
         }
         self.decoder.take_if(|decoder| decoder.codec() != codec);
         let decoder = self.decoder.get_or_insert_with(|| Decoder::new(codec));
-        let mut samples = Vec::new();
-        decoder.decode(&packet.data, &mut samples);
-        let own = match codec {
-            AudioCodec::G722 => 16_000,
-            AudioCodec::Pcmu => 8_000,
-        };
-        let Some(rate) = rate else {
+        let mut frames = Vec::new();
+        decoder.decode(&packet.data, &mut frames);
+        let own = codec.sample_rate();
+        let Some(rate) = rate.filter(|&rate| rate != own) else {
+            let samples = frames.into_iter().map(mono).collect();
             return Sound { samples, rate: own };
         };
         let rates = Rates {
@@ -312,13 +319,13 @@ impl Decoding {
             tv: rate,
         };
         Sound {
-            samples: self.resample(&samples, rates),
+            samples: self.resample(&frames, rates),
             rate,
         }
     }
 
-    /// Converts `samples`, which are silence when there is no resampler for the `rates`.
-    fn resample(&mut self, samples: &[f32], rates: Rates) -> Vec<f32> {
+    /// Converts `frames`, which are silence when there is no resampler for the `rates`.
+    fn resample(&mut self, frames: &[[f32; 2]], rates: Rates) -> Vec<f32> {
         self.resampler.take_if(|(known, _)| *known != rates);
         if self.resampler.is_none() {
             self.resampler = Resampler::new(rates.codec, rates.tv)
@@ -328,16 +335,22 @@ impl Decoding {
         }
         let mut converted = Vec::new();
         if let Some((_, resampler)) = &mut self.resampler {
-            resampler.process(samples, |sample| converted.push(sample));
+            resampler.process(frames, |frame| converted.push(mono(frame)));
         }
         converted
     }
+}
+
+/// Both sides of `frame` in one channel.
+fn mono([left, right]: [f32; 2]) -> f32 {
+    f32::midpoint(left, right)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use googletest::prelude::*;
+    use jetkvm_desktop_client::audio::AudioCodec;
     use std::time::Instant;
 
     /// G.722 predicts each packet from the one before, so a packet the TV gets after others
@@ -361,7 +374,8 @@ mod tests {
         expect_that!(decoding.decode(&next, false, None).samples, eq(&afresh));
     }
 
-    /// A TV that takes one rate only gets as much sound at that as there was at the codec's.
+    /// A TV that takes one rate only gets as much sound at that as there was at the codec's, and
+    /// what the codec has if that is the same.
     #[gtest]
     fn sound_has_the_rate_the_tv_takes() {
         for (codec, bytes) in [(AudioCodec::G722, 160), (AudioCodec::Pcmu, 160)] {
@@ -380,6 +394,16 @@ mod tests {
                 let expected = usize::try_from(rate).unwrap();
                 expect_that!(samples.abs_diff(expected), lt(100));
             }
+
+            let packet = EncodedAudio {
+                codec,
+                data: (0..bytes).collect(),
+                position: 0,
+                contiguous: true,
+                received: Instant::now(),
+            };
+            let decode = |rate| Decoding::default().decode(&packet, true, rate).samples;
+            expect_that!(decode(Some(codec.sample_rate())), eq(&decode(None)));
         }
     }
 }
