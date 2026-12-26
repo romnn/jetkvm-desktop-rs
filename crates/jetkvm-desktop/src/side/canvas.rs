@@ -75,8 +75,9 @@ impl Canvas {
     }
 
     pub fn replace_surface(&mut self, surface: wgpu::Surface<'static>) {
-        surface.configure(&self.device, &self.config);
+        // The old one goes first: a window has only one at a time.
         self.surface = surface;
+        self.surface.configure(&self.device, &self.config);
     }
 
     pub fn resize(&mut self, size: PhysicalSize<u32>) {
