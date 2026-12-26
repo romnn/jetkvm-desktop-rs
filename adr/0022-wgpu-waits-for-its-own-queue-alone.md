@@ -105,10 +105,15 @@ Every picture would pay for it:
 - **In memory the two devices share,** it costs no copy, but an extension of its own on Linux and on
   Windows, which a driver need not offer for these images, and unsafe code for both.
 
-No one has reported such a hang, and it ends by itself: Linux and Windows reset a GPU that hangs, on
-Linux with AMD's driver after two seconds.
+No one has reported such a hang.
+Where the GPU itself hangs, Linux and Windows reset it, on Linux with AMD's driver after two seconds.
 The device is then lost, and the app ends with an error in its log.
+A driver that waits for itself forever is not reset.
 So the window may block there.
+
+The window also destroys images itself in one case: the last picture of a session outlives its
+decoder, and goes when the next picture replaces it or the window closes.
+A driver that never returns from that blocks the window.
 
 ## References
 

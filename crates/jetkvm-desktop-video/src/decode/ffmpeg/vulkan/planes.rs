@@ -52,7 +52,8 @@ impl PlanePool {
     /// none, and destroys such sets of other sizes.
     ///
     /// The decoder copies into one set while the frame slot refers to another and the renderer
-    /// to a third, so a size never has more than three.
+    /// to a third, so a size mostly has three.
+    /// It has a fourth when the renderer takes a new picture and still holds the last one.
     pub(super) fn take(
         &mut self,
         shared: &Arc<SharedVulkan>,
