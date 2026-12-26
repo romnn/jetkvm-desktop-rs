@@ -51,7 +51,8 @@ enum MachineCommand {
     Terminal {
         /// The name of a connection in the settings file, or the device's address, such as
         /// `192.168.1.50`, `jetkvm.local:8080` or the URL of its web page,
-        /// `http://jetkvm.local/`.
+        /// `http://jetkvm.local/`; or that of a target that runs OS Services without a JetKVM,
+        /// such as `office.example.ts.net:8080`.
         address: String,
     },
 }
@@ -161,8 +162,8 @@ fn act(
     result
 }
 
-/// Opens a session without video, logging in on the terminal to a device with a password,
-/// and waits until it takes calls.
+/// Opens a session for a machine command, logging in on the terminal to a device with a
+/// password, and waits until it takes calls.
 pub(super) fn open(
     target: &Target,
     interactive: bool,
@@ -203,6 +204,7 @@ async fn connect(
             h265: true,
             h264: true,
         },
+        video_from_computer: false,
         login,
         statistics: false,
         tap: None,

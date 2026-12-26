@@ -28,6 +28,10 @@ const INPUT_QUEUE: usize = 16;
 
 /// Runs the shell of the machine behind the device `target` in the local terminal until it ends.
 ///
+/// The device may be OS Services on the machine itself.
+/// For a saved connection with both addresses, the terminal uses the JetKVM.
+/// A window using the direct connection stays connected.
+///
 /// # Errors
 ///
 /// Fails without a terminal on stdin and stdout, when the device cannot be reached, or when the
@@ -52,8 +56,9 @@ pub fn run(target: &Target, runtime: &tokio::runtime::Runtime) -> eyre::Result<(
 /// device says.
 async fn attach(session: &Session) -> eyre::Result<String> {
     wait_for_offer(session).await?;
-    // Nobody watches the video of this session, which may last for hours.
-    if let Err(err) = set_video_paused(session, true).await {
+    // Nobody watches a JetKVM's video in this session, which may last for hours.
+    let has_jetkvm = session.device_state().borrow().video.guest_terminal;
+    if has_jetkvm && let Err(err) = set_video_paused(session, true).await {
         tracing::debug!(%err, "the device keeps encoding video beside the terminal");
     }
     let size = Size::of_terminal()?;
@@ -78,21 +83,27 @@ async fn wait_for_offer(session: &Session) -> eyre::Result<()> {
     let mut states = session.device_state();
     let offered = tokio::time::timeout(
         OFFER_TIMEOUT,
-        states.wait_for(|state| state.video.guest_terminal),
+        states.wait_for(|state| state.video.offers_terminal()),
     )
     .await
     .is_ok_and(|offered| offered.is_ok());
     if offered {
         return Ok(());
     }
-    let services = Services::of(&states.borrow().video);
-    eyre::bail!(match services {
+    let video = states.borrow().video.clone();
+    eyre::bail!(match Services::of(&video) {
         Services::Off => "OS Services is off in the device's settings".to_owned(),
         Services::AwaitingApproval { fingerprint } => format!(
             "OS Services waits for approval on the target, for the device with the \
              fingerprint {fingerprint}"
         ),
         Services::NotConnected => "OS Services is not connected to the device".to_owned(),
+        // Without a JetKVM in between, nothing reports the state of OS Services.
+        Services::Connected if video.os_services.is_none() => {
+            "OS Services on the target offers no terminal: it has to be started with --terminal, \
+             which older versions lack"
+                .to_owned()
+        }
         Services::Connected => "the target's OS Services offers no terminal".to_owned(),
     })
 }

@@ -26,6 +26,10 @@ const TERMINAL_LABEL: &str = "guest-terminal";
 /// The largest terminal input message.
 const TERMINAL_CHUNK_BYTES: usize = 16 * 1024;
 
+/// How much output is taken before its credit goes back, an eighth of what OS Services sends
+/// ahead of it.
+const TERMINAL_CREDIT_BYTES: usize = 16 * 1024;
+
 /// The largest file message: the device forwards each one as one USB chunk.
 const FILE_CHUNK_BYTES: usize = 32 * 1024;
 
@@ -197,6 +201,8 @@ pub async fn set_video_paused(session: &Session, paused: bool) -> Result<(), Cal
 #[derive(Debug)]
 pub struct Terminal {
     channel: DataChannel,
+    /// The bytes read since the last credit, if the target waits for credit.
+    owed: Option<usize>,
     /// The device's last text line, which is its reason when it closes the terminal; kept
     /// here so a read that is cancelled midway loses none of it.
     reason: String,
@@ -241,6 +247,8 @@ pub struct TerminalWriter<'a> {
 #[derive(Debug)]
 pub struct TerminalReader<'a> {
     receiver: &'a mut ChannelReceiver,
+    sender: &'a ChannelSender,
+    owed: &'a mut Option<usize>,
     reason: &'a mut String,
 }
 
@@ -252,11 +260,13 @@ impl Terminal {
     /// Returns [`CallError::Timeout`] when the device does not open the terminal in time, and
     /// [`CallError::SessionClosed`] when the session has ended or the device refused.
     pub async fn open(session: &Session, rows: u16, columns: u16) -> Result<Self, CallError> {
+        let waits_for_credit = session.device_state().borrow().video.guest_credit_terminal;
         let mut terminal = Self {
             channel: session.open_channel(TERMINAL_LABEL).await?,
+            owed: waits_for_credit.then_some(0),
             reason: String::new(),
         };
-        // The device opens the shell at 0 by 0 and waits for the first size.
+        // The first message gives the terminal's dimensions.
         let (writer, reader) = terminal.split();
         writer
             .resize(rows, columns)
@@ -279,6 +289,8 @@ impl Terminal {
             TerminalWriter { sender },
             TerminalReader {
                 receiver,
+                sender,
+                owed: &mut self.owed,
                 reason: &mut self.reason,
             },
         )
@@ -314,11 +326,26 @@ impl TerminalWriter<'_> {
 
 impl TerminalReader<'_> {
     /// Returns the next output, or `None` after [`TerminalOutput::Closed`].
+    ///
+    /// Calling it again acknowledges consumption of the previous output, for which OS Services
+    /// itself then sends more.
     pub async fn recv(&mut self) -> Option<TerminalOutput> {
+        if let Some(owed) = self.owed
+            && *owed >= TERMINAL_CREDIT_BYTES
+        {
+            let credit = json!({"credit": *owed}).to_string();
+            // A closed channel takes none, and says so below.
+            if self.sender.send_text(credit).await.is_ok() {
+                *owed = 0;
+            }
+        }
         loop {
             let (message, share) = self.receiver.recv().await?.into_parts();
             match message {
                 ChannelMessage::Binary(bytes) => {
+                    if let Some(owed) = self.owed {
+                        *owed += bytes.len();
+                    }
                     return Some(TerminalOutput::Bytes(TerminalBytes { bytes, share }));
                 }
                 // The device sends a refusal or exit reason as one text line before closing.

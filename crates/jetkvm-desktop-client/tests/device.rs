@@ -9,6 +9,7 @@ use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::audio::UsbIdentity;
 use jetkvm_desktop_client::auth::{self, Login, LoginError};
 use jetkvm_desktop_client::discovery::{Kind, identify};
+use jetkvm_desktop_client::guest::{Terminal, TerminalOutput};
 use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage};
 use jetkvm_desktop_client::rpc::RpcError;
 use jetkvm_desktop_client::session::{
@@ -49,6 +50,7 @@ impl Client {
                 h265: true,
                 h264: true,
             },
+            video_from_computer: true,
             cipher: Cipher::default(),
             login,
             statistics: false,
@@ -314,6 +316,50 @@ async fn the_state_of_the_video_is_followed() -> googletest::Result<()> {
     let state = within(state.wait_for(|state| state.video.ready)).await??;
     assert_that!(state.video.source, eq("guest"));
     assert_that!(state.video.height, eq(1080));
+    Ok(())
+}
+
+/// OS Services itself gets credit for the terminal output that was read, and a JetKVM, which does not
+/// know it, gets none.
+#[gtest]
+#[tokio::test]
+async fn only_a_terminal_that_waits_for_credit_gets_it() -> googletest::Result<()> {
+    let size = r#"{"cols":80,"rows":24}"#;
+    let credit = r#"{"credit":40000}"#;
+    for (offer, expected) in [
+        ("guestTerminal", vec![size]),
+        ("guestCreditTerminal", vec![size, credit]),
+    ] {
+        let mut device = Device::start(DeviceOptions::default()).await?;
+        let (client, mut viewer) = session(&mut device).await?;
+        let mut state = client.session.device_state();
+        viewer.notify("videoInputState", &json!({offer: true}));
+        within(state.wait_for(|state| state.video.offers_terminal())).await??;
+
+        let mut terminal = within(Terminal::open(&client.session, 24, 80)).await??;
+        let (writer, mut reader) = terminal.split();
+        for output in [vec![b'a'; 40_000], vec![b'b'; 40_000]] {
+            viewer.print(&output);
+            let read = within(reader.recv()).await?;
+            let Some(TerminalOutput::Bytes(bytes)) = read else {
+                return fail!("expected output and got {read:?}");
+            };
+            assert_that!(bytes.bytes() == output, eq(true));
+        }
+        writer.write(b"typed").await?;
+
+        // The texts come before what was typed after them.
+        let mut texts = Vec::new();
+        let typed = loop {
+            match within(viewer.next()).await?.or_fail()? {
+                Event::TerminalText(text) => texts.push(String::from_utf8(text)?),
+                Event::TerminalInput(typed) => break typed,
+                _ => {}
+            }
+        };
+        expect_that!(texts, eq(&expected));
+        expect_that!(typed, eq(b"typed"));
+    }
     Ok(())
 }
 

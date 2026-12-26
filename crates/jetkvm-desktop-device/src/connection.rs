@@ -140,6 +140,7 @@ pub(crate) async fn serve(stream: TcpStream, lock: Arc<Lock>, seat: &Seat) -> ey
         connected: false,
         rpc: Channel::default(),
         hid: Channel::default(),
+        terminal: Channel::default(),
         handshake: None,
         leave_by: None,
     };
@@ -207,6 +208,7 @@ struct Session {
     rpc: Channel,
     /// Open once the viewer's handshake arrived.
     hid: Channel,
+    terminal: Channel,
     /// The channel the handshake has to come on.
     handshake: Option<ChannelId>,
     /// When the session ends even if the viewer has not left.
@@ -233,6 +235,7 @@ impl Session {
                 Some(command) = self.link.commands.recv() => match command {
                     Command::Rpc(text) => self.rpc.waiting.push_back(text.into_bytes()),
                     Command::Hid(message) => self.hid.waiting.push_back(message),
+                    Command::Terminal(output) => self.terminal.waiting.push_back(output),
                     Command::Video(picture) => self.pictures.push_back(picture),
                     Command::TakeOver => {
                         let notification =
@@ -300,6 +303,7 @@ impl Session {
             // Each write needs a round of output before the next one.
             let wrote = write(&mut self.rtc, &mut self.rpc, false)?
                 || write(&mut self.rtc, &mut self.hid, true)?
+                || write(&mut self.rtc, &mut self.terminal, true)?
                 || self.write_picture()?;
             if !wrote {
                 return Ok(wake);
@@ -340,6 +344,7 @@ impl Session {
             str0m::Event::ChannelOpen(id, label) => match label.as_str() {
                 "rpc" => self.rpc.id = Some(id),
                 "hidrpc" => self.handshake = Some(id),
+                "guest-terminal" => self.terminal.id = Some(id),
                 _ => {}
             },
             str0m::Event::ChannelData(data) => self.on_message(&data),
@@ -356,6 +361,13 @@ impl Session {
             }
         } else if self.hid.id == Some(message.id) {
             self.tell(Event::Input(HidInput::decode(&message.data)));
+        } else if self.terminal.id == Some(message.id) {
+            let data = message.data.clone();
+            self.tell(if message.binary {
+                Event::TerminalInput(data)
+            } else {
+                Event::TerminalText(data)
+            });
         } else if self.handshake == Some(message.id) && message.binary && message.data == HANDSHAKE
         {
             self.hid.id = Some(message.id);

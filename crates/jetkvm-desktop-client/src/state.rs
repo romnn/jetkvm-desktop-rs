@@ -80,8 +80,10 @@ pub struct VideoState {
     pub os_services: Option<OsServices>,
     /// What the target's clipboard allows, while OS Services offers it.
     pub guest_clipboard: Option<GuestClipboard>,
-    /// Whether the target offers a terminal.
+    /// Whether a JetKVM offers a terminal on the target.
     pub guest_terminal: bool,
+    /// Whether OS Services itself offers a terminal, whose output waits for the viewer's credit.
+    pub guest_credit_terminal: bool,
     /// What the target accepts as files, while OS Services offers it.
     pub guest_file: Option<GuestFile>,
     /// Which input OS Services takes from a viewer connected straight to it; `None` from a
@@ -142,6 +144,12 @@ pub struct GuestInput {
 }
 
 impl VideoState {
+    /// Whether [`Terminal::open`](crate::guest::Terminal::open) can open a terminal on the target.
+    #[must_use]
+    pub fn offers_terminal(&self) -> bool {
+        self.guest_terminal || self.guest_credit_terminal
+    }
+
     /// Parses the payload of a `videoInputState` event or a `getVideoState` result.
     ///
     /// # Errors

@@ -36,6 +36,7 @@ use tokio_tungstenite::tungstenite::{self, Message};
 use crate::address::DeviceAddress;
 use crate::audio::{AudioCodec, EncodedAudio};
 use crate::auth::Login;
+use crate::discovery::Kind;
 use crate::guest::VideoRate;
 use crate::hid::{ClientMessage, DeviceMessage};
 use crate::rpc::{Incoming, RpcError};
@@ -163,6 +164,11 @@ pub struct SessionOptions {
     pub address: DeviceAddress,
     /// The codecs to offer.
     pub codecs: VideoCodecs,
+    /// Whether to take video from a computer that OS Services itself serves, which captures its
+    /// screen for that; without it, the offer to one has no video at all.
+    ///
+    /// The offer to a JetKVM always has it.
+    pub video_from_computer: bool,
     /// The SRTP protection profile to ask for first.
     pub cipher: Cipher,
     /// The login for a device with a password, from [`login`](crate::auth::login).
@@ -476,13 +482,15 @@ impl Session {
                 options.login.as_ref(),
             )))
             .await?;
-        let device_version = setup
+        let (device_version, kind) = setup
             .step(async {
                 loop {
-                    if let DeviceSignal::Metadata { device_version } =
-                        next_signal(&mut socket).await?
+                    if let DeviceSignal::Metadata {
+                        device_version,
+                        kind,
+                    } = next_signal(&mut socket).await?
                     {
-                        break Ok(device_version);
+                        break Ok((device_version, kind));
                     }
                 }
             })
@@ -497,13 +505,14 @@ impl Session {
             .await
             .map_err(ConnectError::Socket)?;
         let mut rtc = peer_connection(&options, audio.is_some(), local_address)?;
+        let takes_video = kind == Kind::JetKvm || options.video_from_computer;
         let Some(Offer {
             video_mid,
             audio,
             channels,
             sdp,
             pending,
-        }) = create_offer(&mut rtc, audio)
+        }) = create_offer(&mut rtc, takes_video, audio)
         else {
             return Err(ConnectError::SignalingClosed);
         };
@@ -714,18 +723,23 @@ struct AudioStream {
 
 /// What the offer asks for, and what the answer completes.
 struct Offer {
-    video_mid: Mid,
+    video_mid: Option<Mid>,
     audio: Option<AudioStream>,
     channels: Channels,
     sdp: SdpOffer,
     pending: SdpPendingOffer,
 }
 
-/// Adds the media lines and the control channels to `rtc`, the audio line only with
-/// `audio`, and creates the offer.
-fn create_offer(rtc: &mut Rtc, audio: Option<SyncSender<EncodedAudio>>) -> Option<Offer> {
+/// Adds the media lines and the control channels to `rtc`, the video line only when it
+/// `takes_video` and the audio line only with `audio`, and creates the offer.
+fn create_offer(
+    rtc: &mut Rtc,
+    takes_video: bool,
+    audio: Option<SyncSender<EncodedAudio>>,
+) -> Option<Offer> {
     let mut change = rtc.sdp_api();
-    let video_mid = change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+    let video_mid = takes_video
+        .then(|| change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None));
     let audio = audio.map(|packets| AudioStream {
         mid: change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None),
         packets,
@@ -776,7 +790,7 @@ struct Peer {
     rtc: Rtc,
     phase: Phase,
     local_address: SocketAddr,
-    video_mid: Mid,
+    video_mid: Option<Mid>,
     channels: Channels,
     open_channels: HashSet<ChannelId>,
     /// The HID reports the session's handles admitted, shared with them.
@@ -1076,7 +1090,7 @@ impl Peer {
             Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
                 return Err(CloseReason::Disconnected("ice disconnected".into()));
             }
-            Event::MediaData(media) if media.mid == self.video_mid => self.on_video(media),
+            Event::MediaData(media) if Some(media.mid) == self.video_mid => self.on_video(media),
             Event::MediaData(media) => self.on_audio(media),
             Event::ChannelOpen(id, label) => {
                 tracing::debug!(%label, "data channel open");
@@ -1102,7 +1116,7 @@ impl Peer {
                     statistics.on_peer(&peer);
                 }
             }
-            Event::MediaIngressStats(media) if media.mid == self.video_mid => {
+            Event::MediaIngressStats(media) if Some(media.mid) == self.video_mid => {
                 if let Some(statistics) = &mut self.statistics {
                     statistics.on_video(&media);
                 }
@@ -1253,8 +1267,8 @@ impl Peer {
     /// negotiated PLI, is dropped; the decoder asks again after [`KEYFRAME_RETRY`].
     fn send_keyframe_request(&mut self) {
         let written = self
-            .rtc
-            .writer(self.video_mid)
+            .video_mid
+            .and_then(|mid| self.rtc.writer(mid))
             .map(|mut writer| writer.request_keyframe(None, KeyframeRequestKind::Pli));
         match written {
             Some(Ok(())) => tracing::debug!("keyframe requested"),
@@ -1683,6 +1697,7 @@ mod tests {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as BASE64;
     use googletest::prelude::*;
+    use serde_json::json;
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
     use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
@@ -1703,28 +1718,30 @@ mod tests {
         assert_that!(state.has_changed(), ok(eq(&false)));
     }
 
-    /// Media is offered at the address signaling reached the device from, also when the device's
-    /// name lists one first that nothing listens at, as `localhost` can with `::1`.
-    #[tokio::test]
-    async fn media_follows_signaling() -> googletest::Result<()> {
+    /// What a client offered a device.
+    struct Offered {
+        sdp: String,
+        /// Where the client connected from.
+        client: IpAddr,
+    }
+
+    /// Connects to a stand-in whose first message is `metadata`, and returns the offer.
+    async fn offer_to(metadata: &Value, video_from_computer: bool) -> googletest::Result<Offered> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = format!("localhost:{}", listener.local_addr()?.port());
         let device = async {
             let (stream, client) = listener.accept().await?;
             let mut socket = tokio_tungstenite::accept_async(stream).await?;
-            let metadata = r#"{"type":"device-metadata","data":{"deviceVersion":"0.0.0"}}"#;
-            socket.send(Message::text(metadata)).await?;
+            let metadata = json!({"type": "device-metadata", "data": metadata});
+            socket.send(Message::text(metadata.to_string())).await?;
             let offer = socket.next().await.or_fail()??.into_text()?;
             let offer = serde_json::from_str::<Value>(&offer)?;
             let offer = BASE64.decode(offer["data"]["sd"].as_str().or_fail()?)?;
             let offer = serde_json::from_slice::<Value>(&offer)?;
-            let sdp = offer["sdp"].as_str().or_fail()?;
-            let candidate = sdp
-                .lines()
-                .find_map(|line| line.strip_prefix("a=candidate:"));
-            // The address comes after the foundation, component, protocol and priority.
-            let offered = candidate.or_fail()?.split(' ').nth(4).or_fail()?;
-            Ok((offered.parse::<IpAddr>()?, client.ip()))
+            Ok(Offered {
+                sdp: offer["sdp"].as_str().or_fail()?.into(),
+                client: client.ip(),
+            })
         };
         let options = SessionOptions {
             address: address.parse()?,
@@ -1732,6 +1749,7 @@ mod tests {
                 h265: true,
                 h264: true,
             },
+            video_from_computer,
             cipher: Cipher::default(),
             login: None,
             statistics: false,
@@ -1743,8 +1761,38 @@ mod tests {
             tokio::join!(Session::connect(options, video, None), device);
         // The stand-in hangs up on the offer, which is all it is there for.
         assert_that!(session.err(), some(anything()));
-        let (offered, client) = offered?;
-        assert_that!(offered, eq(client));
+        offered
+    }
+
+    /// Media is offered at the address signaling reached the device from, also when the device's
+    /// name lists one first that nothing listens at, as `localhost` can with `::1`.
+    #[tokio::test]
+    async fn media_follows_signaling() -> googletest::Result<()> {
+        let Offered { sdp, client } = offer_to(&json!({"deviceVersion": "0.0.0"}), true).await?;
+        let candidate = sdp
+            .lines()
+            .find_map(|line| line.strip_prefix("a=candidate:"));
+        // The address comes after the foundation, component, protocol and priority.
+        let offered = candidate.or_fail()?.split(' ').nth(4).or_fail()?;
+        assert_that!(offered.parse::<IpAddr>()?, eq(client));
+        Ok(())
+    }
+
+    /// A computer says in its first message that it is one, and is then asked for no video unless
+    /// the caller takes it; a JetKVM always is.
+    #[gtest]
+    #[tokio::test]
+    async fn a_computer_is_asked_for_video_only_if_it_is_taken() -> googletest::Result<()> {
+        let jetkvm = json!({"deviceVersion": "0.0.0"});
+        let computer = json!({"deviceVersion": "0.0.0", "source": "guest"});
+        for (metadata, video_from_computer, has_video) in [
+            (&jetkvm, false, true),
+            (&computer, false, false),
+            (&computer, true, true),
+        ] {
+            let Offered { sdp, .. } = offer_to(metadata, video_from_computer).await?;
+            expect_that!(sdp.contains("m=video "), eq(has_video), "{metadata}");
+        }
         Ok(())
     }
 
