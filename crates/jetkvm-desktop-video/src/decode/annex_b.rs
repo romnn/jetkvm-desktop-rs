@@ -17,8 +17,8 @@ pub(super) enum Nal {
     /// Any other unit of a picture's coded samples, such as a later slice, which goes with
     /// the picture as it is.
     Slice,
-    /// A unit that holds no coded samples, such as an SEI message, which goes with the
-    /// picture as it is.
+    /// A unit that holds no coded samples of the picture, such as an SEI message or a unit of
+    /// a further H.265 layer, which goes with the picture as it is.
     Other,
 }
 
@@ -150,8 +150,14 @@ pub(super) fn parse(codec: Codec, unit: &[u8]) -> Option<Nal> {
             }
         }
         // H.265 7.3.1.2: a two-byte header whose type is the six bits after the forbidden
-        // zero bit.
+        // zero bit, before the six bits of nuh_layer_id.
         Codec::H265 => {
+            let layer = (header & 1) << 5 | *unit.get(1)? >> 3;
+            // Layer 0 is a whole stream by itself, and all that the decoder shows.
+            // Further layers have parameter sets of their own, some in the form of annex F.
+            if layer != 0 {
+                return Some(Nal::Other);
+            }
             let mut reader = BitReader::new(unit.get(2..)?);
             match (header >> 1) & 0x3F {
                 // 7.3.2.1: vps_video_parameter_set_id is the first four bits.
@@ -512,6 +518,23 @@ mod tests {
         assert_that!(
             parsed(Codec::H265, &later),
             elements_are![some(eq(&Nal::Slice))]
+        );
+    }
+
+    /// A further layer, as of a stream for two eyes, is no part of the picture, and its
+    /// sequence parameter set does not even have the form of the first layer's.
+    #[test]
+    fn leaves_out_further_h265_layers() {
+        // An SPS and the first slice of an IDR picture, both of layer 1.
+        let sps = [0, 0, 1, 0x42, 0x09, 0x0F, 0xA0];
+        let idr = [0, 0, 1, 0x26, 0x09, 0b1001_1000];
+        assert_that!(
+            parsed(Codec::H265, &sps),
+            elements_are![some(eq(&Nal::Other))]
+        );
+        assert_that!(
+            parsed(Codec::H265, &idr),
+            elements_are![some(eq(&Nal::Other))]
         );
     }
 
