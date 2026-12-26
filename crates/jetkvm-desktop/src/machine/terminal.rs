@@ -28,6 +28,10 @@ const INPUT_QUEUE: usize = 16;
 
 /// Runs the shell of the machine behind the device `target` in the local terminal until it ends.
 ///
+/// The device may be OS Services on the machine itself.
+/// A connection with a direct address beside its JetKVM's uses the JetKVM, which leaves a window its
+/// direct way.
+///
 /// # Errors
 ///
 /// Fails without a terminal on stdin and stdout, when the device cannot be reached, or when the

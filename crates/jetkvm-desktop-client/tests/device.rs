@@ -9,6 +9,7 @@ use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::audio::UsbIdentity;
 use jetkvm_desktop_client::auth::{self, Login, LoginError};
 use jetkvm_desktop_client::discovery::{Kind, identify};
+use jetkvm_desktop_client::guest::{Terminal, TerminalOutput};
 use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage};
 use jetkvm_desktop_client::rpc::RpcError;
 use jetkvm_desktop_client::session::{
@@ -314,6 +315,49 @@ async fn the_state_of_the_video_is_followed() -> googletest::Result<()> {
     let state = within(state.wait_for(|state| state.video.ready)).await??;
     assert_that!(state.video.source, eq("guest"));
     assert_that!(state.video.height, eq(1080));
+    Ok(())
+}
+
+/// A target that waits for credit for its terminal's output gets it for what was read, and a JetKVM,
+/// which does not know it, gets none.
+#[gtest]
+#[tokio::test]
+async fn a_terminal_that_waits_for_credit_gets_it() -> googletest::Result<()> {
+    for waits in [false, true] {
+        let mut device = Device::start(DeviceOptions::default()).await?;
+        let (client, mut viewer) = session(&mut device).await?;
+        let mut state = client.session.device_state();
+        let video = json!({"guestTerminal": true, "guestTerminalCredit": waits});
+        viewer.notify("videoInputState", &video);
+        within(state.wait_for(|state| state.video.guest_terminal)).await??;
+
+        let mut terminal = within(Terminal::open(&client.session, 24, 80)).await??;
+        let (writer, mut reader) = terminal.split();
+        for output in [vec![b'a'; 40_000], vec![b'b'; 40_000]] {
+            viewer.print(&output);
+            let read = within(reader.recv()).await?;
+            let Some(TerminalOutput::Bytes(bytes)) = read else {
+                return fail!("expected output and got {read:?}");
+            };
+            assert_that!(bytes.bytes() == output, eq(true));
+        }
+        writer.write(b"typed").await?;
+
+        let mut messages = Vec::new();
+        while messages.last().is_none_or(|last| last != "typed") {
+            if let Event::Terminal(message) = within(viewer.next()).await?.or_fail()? {
+                messages.push(String::from_utf8(message)?);
+            }
+        }
+        let size = r#"{"cols":80,"rows":24}"#;
+        let credit = r#"{"credit":40000}"#;
+        let expected: &[&str] = if waits {
+            &[size, credit, "typed"]
+        } else {
+            &[size, "typed"]
+        };
+        expect_that!(messages, eq(expected));
+    }
     Ok(())
 }
 

@@ -50,7 +50,7 @@
   computer, to keep it from looping back through the device.
   A target connected to directly plays in stereo and full quality, on any output.
 - **The clipboard and dropped files on targets that run IP-KVM OS Services,** and their shell in
-  your own terminal with `jetkvm-desktop machine terminal`.
+  your own terminal with `jetkvm-desktop machine terminal`, with or without a JetKVM in between.
   The settings also set the bitrate and frame rate of their video, where a lower rate can keep the picture and the input from falling behind over a slow path.
   That rate is the device's own setting and stays until it is changed again.
 - **Power the target on and off** through the ATX or DC power extension or Wake-on-LAN, from the

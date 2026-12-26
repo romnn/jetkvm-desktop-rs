@@ -843,7 +843,7 @@ mod tests {
                     }
                     _ => {}
                 },
-                Event::Input(_) | Event::KeyframeRequest => {}
+                Event::Input(_) | Event::KeyframeRequest | Event::Terminal(_) => {}
             }
         }
         tell(Seen::Left)?;

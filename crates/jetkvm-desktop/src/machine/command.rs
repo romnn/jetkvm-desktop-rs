@@ -51,7 +51,8 @@ enum MachineCommand {
     Terminal {
         /// The name of a connection in the settings file, or the device's address, such as
         /// `192.168.1.50`, `jetkvm.local:8080` or the URL of its web page,
-        /// `http://jetkvm.local/`.
+        /// `http://jetkvm.local/`; or that of a target that runs OS Services without a JetKVM,
+        /// such as `office.example.ts.net:8080`.
         address: String,
     },
 }

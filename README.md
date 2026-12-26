@@ -365,8 +365,13 @@ It also opens the target's shell in your own terminal:
 jetkvm-desktop machine terminal 192.168.1.50
 ```
 
-The JetKVM serves one client at a time, so this takes over from an open window, which offers to
-reconnect afterwards.
+- **Without a JetKVM** it works the same, at the address of a computer that takes a
+  [direct connection](#direct-connection): `jetkvm-desktop machine terminal office.example.ts.net:8080`.
+- **It takes over from an open window** at the same address, as a JetKVM and OS Services each serve one
+  client at a time; the window offers to reconnect afterwards.
+- **For a connection with a `direct` address too**, the terminal goes through the JetKVM, so an open
+  window keeps its direct picture.
+  Name the direct address itself where OS Services is not connected to the JetKVM.
 
 ## Power control
 

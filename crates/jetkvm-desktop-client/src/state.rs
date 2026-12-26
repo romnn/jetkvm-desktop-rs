@@ -82,6 +82,9 @@ pub struct VideoState {
     pub guest_clipboard: Option<GuestClipboard>,
     /// Whether the target offers a terminal.
     pub guest_terminal: bool,
+    /// Whether the terminal waits for credit for its output, as that of OS Services itself does; a
+    /// JetKVM paces it instead.
+    pub guest_terminal_credit: bool,
     /// What the target accepts as files, while OS Services offers it.
     pub guest_file: Option<GuestFile>,
     /// Which input OS Services takes from a viewer connected straight to it; `None` from a

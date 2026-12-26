@@ -28,6 +28,8 @@ pub enum Event {
     Call(Call),
     /// It asked for a keyframe.
     KeyframeRequest,
+    /// It sent this message on the channel of a terminal, which is typed text, or JSON.
+    Terminal(Vec<u8>),
 }
 
 /// A picture for the viewer, in H.265.
@@ -46,6 +48,8 @@ pub(crate) enum Command {
     Rpc(String),
     /// Sends a message on the `hidrpc` channel.
     Hid(Vec<u8>),
+    /// Sends output on the `guest-terminal` channel.
+    Terminal(Vec<u8>),
     Video(VideoFrame),
     /// Ends the session and the login it began with.
     ExpireLogin,
@@ -70,6 +74,11 @@ impl Viewer {
     /// Says which keys the device holds down on the target.
     pub fn keys_down(&self, modifiers: u8, keys: &[u8]) {
         self.send(Command::Hid(hid::keys_down(modifiers, keys)));
+    }
+
+    /// Prints this in the terminal that the viewer opens, or has opened last.
+    pub fn print(&self, output: &[u8]) {
+        self.send(Command::Terminal(output.into()));
     }
 
     /// Sends a picture, which a viewer that takes no H.265 misses.
