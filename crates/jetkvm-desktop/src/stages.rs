@@ -71,7 +71,7 @@ struct Start<'a> {
     proxy: EventLoopProxy<UserEvent>,
     runtime: tokio::runtime::Handle,
     /// The one instance of the graphics driver, for every window but the side window with OpenGL.
-    /// On Wayland, NVIDIA's Vulkan crashes when one instance goes while another begins.
+    /// On Wayland, NVIDIA's crashes when one instance goes while another begins.
     instance: wgpu::Instance,
 }
 

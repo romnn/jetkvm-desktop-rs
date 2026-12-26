@@ -17,13 +17,13 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::Window;
 
-use crate::UserEvent;
 use crate::config::{Config, Known, Target};
 use crate::connection::error_chain;
 use crate::side::canvas::{Acquired, Canvas};
 use crate::side::snapshot::sentence;
 use crate::side::theme::{self, Face, Palette, mix};
 use crate::side::view::{INSET, PADDING, TEXT, list, write, write_short};
+use crate::{UserEvent, graphics};
 
 const SIZE: LogicalSize<f64> = LogicalSize::new(340.0, 480.0);
 const LEAST_SIZE: LogicalSize<f64> = LogicalSize::new(300.0, 260.0);
@@ -80,6 +80,8 @@ struct Open {
     canvas: Canvas,
     input: egui_winit::State,
     window: Arc<Window>,
+    /// See [`graphics::needs_frame_callbacks`].
+    needs_frame_callbacks: bool,
     /// While nothing of it shows, a frame could wait for the display without an end.
     occluded: bool,
 }
@@ -180,9 +182,9 @@ impl<'a> Picker<'a> {
         });
         let platform = std::mem::take(&mut output.platform_output);
         open.input.handle_platform_output(&open.window, platform);
-        // Under Wayland, the next redraw waits until the display has shown this one, for which
-        // OpenGL would otherwise block this thread, without an end while the window is covered.
-        open.window.pre_present_notify();
+        if open.needs_frame_callbacks {
+            open.window.pre_present_notify();
+        }
         redraw_after(event_loop, open.canvas.draw(texture, &context, output));
 
         // Without a menu bar, nothing else takes these keys on a Mac.
@@ -252,6 +254,7 @@ impl Open {
         Ok(Self {
             canvas,
             input,
+            needs_frame_callbacks: graphics::needs_frame_callbacks(&adapter, &window),
             window,
             occluded: false,
         })

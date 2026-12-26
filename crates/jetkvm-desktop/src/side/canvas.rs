@@ -5,6 +5,8 @@ use std::time::Duration;
 use color_eyre::eyre;
 use winit::dpi::PhysicalSize;
 
+use crate::graphics;
+
 /// What there is to draw on.
 pub enum Acquired {
     Texture(wgpu::SurfaceTexture),
@@ -47,11 +49,12 @@ impl Canvas {
             .find(|format| !format.is_srgb())
             .or_else(|| capabilities.formats.first().copied())
             .ok_or_else(|| eyre::eyre!("the surface supports no format"))?;
+        let size = graphics::surface_size(&device, size).unwrap_or(PhysicalSize::new(1, 1));
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
-            width: size.width.max(1),
-            height: size.height.max(1),
+            width: size.width,
+            height: size.height,
             present_mode: crate::app::present_mode(&capabilities),
             desired_maximum_frame_latency: 1,
             alpha_mode: wgpu::CompositeAlphaMode::Auto,
@@ -83,10 +86,10 @@ impl Canvas {
     }
 
     pub fn resize(&mut self, size: PhysicalSize<u32>) {
-        let most = self.device.limits().max_texture_dimension_2d;
-        let (width, height) = (size.width.min(most), size.height.min(most));
         // A minimized window has no size, and keeps the one it had.
-        if width > 0 && height > 0 && (width, height) != (self.config.width, self.config.height) {
+        if let Some(PhysicalSize { width, height }) = graphics::surface_size(&self.device, size)
+            && (width, height) != (self.config.width, self.config.height)
+        {
             (self.config.width, self.config.height) = (width, height);
             self.surface.configure(&self.device, &self.config);
         }

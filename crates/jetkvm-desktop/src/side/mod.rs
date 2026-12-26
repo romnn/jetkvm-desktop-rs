@@ -106,7 +106,6 @@ impl SideWindow {
         );
         let inbox = Arc::new(Inbox::new(snapshot, window.inner_size()));
         // The surface is created here, as macOS allows it on the main thread only.
-        // With OpenGL, windows that share an instance wait for each other's display.
         let (surface, adapter) = if graphics.adapter.get_info().backend == wgpu::Backend::Gl {
             let instance = graphics::opengl(event_loop.owned_display_handle());
             let surface = instance.create_surface(Arc::clone(&window))?;
@@ -122,7 +121,8 @@ impl SideWindow {
         };
         Worker {
             inbox: Arc::clone(&inbox),
-            window: Arc::clone(&window),
+            redraws: graphics::needs_frame_callbacks(&adapter, &window)
+                .then(|| Arc::clone(&window)),
             surface,
             adapter,
             runtime: runtime.clone(),
@@ -172,7 +172,11 @@ impl SideWindow {
     pub fn on_event(&mut self, event: &WindowEvent) {
         match event {
             WindowEvent::Resized(size) => self.inbox.put_size(*size),
-            WindowEvent::RedrawRequested => return self.inbox.display_is_ready(),
+            // Only this thread registers frame callbacks, as winit's choice of the redraws to
+            // deliver depends on them.
+            WindowEvent::RedrawRequested => {
+                return self.inbox.permit_frame(|| self.window.pre_present_notify());
+            }
             // The viewer takes the files.
             WindowEvent::HoveredFile(_)
             | WindowEvent::HoveredFileCancelled
