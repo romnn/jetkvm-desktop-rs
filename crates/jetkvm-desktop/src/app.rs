@@ -634,16 +634,10 @@ impl App {
         let Some(position) = self.pointer.position else {
             return;
         };
-        let fraction = viewport.fraction_at(position.x, position.y);
-        if fraction.is_none() && !always {
+        if !always && !viewport.contains(position.x, position.y) {
             return;
         }
-        let (fraction_x, fraction_y) = fraction.unwrap_or_else(|| {
-            (
-                (position.x - f64::from(viewport.x)) / f64::from(viewport.width),
-                (position.y - f64::from(viewport.y)) / f64::from(viewport.height),
-            )
-        });
+        let (fraction_x, fraction_y) = viewport.fraction_at(position.x, position.y);
         let reach = self.pointer.drag.reach(self.pointer.buttons, picture.reach);
         let (x, y) = reach.position(fraction_x, fraction_y);
         self.send(ClientMessage::Pointer {
@@ -729,9 +723,7 @@ impl App {
         let inside = self
             .input_viewport()
             .zip(self.pointer.position)
-            .is_some_and(|(viewport, position)| {
-                viewport.fraction_at(position.x, position.y).is_some()
-            });
+            .is_some_and(|(viewport, position)| viewport.contains(position.x, position.y));
         // A press in the bars around the picture does nothing; a release always counts
         // when that button was actually pressed on the target.
         if pressed && !inside {

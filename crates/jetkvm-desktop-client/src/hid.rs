@@ -100,13 +100,15 @@ impl AbsoluteCoordinate {
             return first;
         }
         let (first, last) = (f64::from(first.0), f64::from(last.0));
+        // Rounded up, as a target finds the pixel of a position by rounding down: a picture shown at
+        // its own size then has each of its pixels under the pointer.
         // The clamp keeps the value between two coordinates, so the cast cannot truncate.
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
             reason = "the value lies between two values of 0..=32767"
         )]
-        let value = (first + fraction.clamp(0.0, 1.0) * (last - first)).round() as u16;
+        let value = (first + fraction.clamp(0.0, 1.0) * (last - first)).ceil() as u16;
         Self(value)
     }
 
