@@ -684,6 +684,39 @@ mod tests {
     use googletest::prelude::*;
     use std::sync::atomic::AtomicUsize;
 
+    /// The FFmpeg linked has every hardware decoder of the system for both codecs, which it
+    /// lists on a machine without a GPU too.
+    #[test]
+    fn ffmpeg_has_the_hardware_decoders() {
+        let devices = if cfg!(windows) {
+            &[
+                ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN,
+                ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA,
+            ][..]
+        } else {
+            &[
+                ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN,
+                ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA,
+                ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
+            ]
+        };
+        for codec in [
+            ffi::AVCodecID::AV_CODEC_ID_H264,
+            ffi::AVCodecID::AV_CODEC_ID_HEVC,
+        ] {
+            // SAFETY: the call takes any codec and returns a static descriptor or null.
+            let decoder = unsafe { ffi::avcodec_find_decoder(codec) };
+            assert_that!(decoder.is_null(), eq(false));
+            for &device in devices {
+                assert_that!(
+                    hardware_format(decoder, device),
+                    some(anything()),
+                    "{codec:?} on {device:?}"
+                );
+            }
+        }
+    }
+
     /// Empty access units are ignored instead of flushing the decoder into EOF.
     #[test]
     fn empty_access_unit_is_ignored() -> googletest::Result<()> {
