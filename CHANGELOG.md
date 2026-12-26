@@ -29,6 +29,8 @@
   a 4K keyframe, and a decoder that falls behind skips to a fresh keyframe rather than let the
   picture lag.
   The window redraws only when something changed, so a still screen costs next to nothing.
+- **Runs without a Vulkan driver on Linux,** as on an old computer or in a virtual machine, where it
+  draws with OpenGL instead.
 - **Pointer moves go out at most 60 times a second,** the newest position each time, so the device
   does not queue fast motion and play it back late; a key, wheel or button goes out at once.
   A device too busy to take that many, as one sending 4K OS Services video over its own Tailscale,

@@ -34,6 +34,8 @@ impl Canvas {
                 label: Some("egui window"),
                 // The window draws a few thousand triangles, so memory counts more than speed.
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
+                // An old GPU with OpenGL has less than the default.
+                required_limits: wgpu::Limits::default().or_worse_values_from(&adapter.limits()),
                 ..wgpu::DeviceDescriptor::default()
             }))?;
         let capabilities = surface.get_capabilities(adapter);

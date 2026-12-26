@@ -31,12 +31,12 @@ use winit::window::{UserAttentionType, Window, WindowId, WindowLevel};
 
 use self::snapshot::Snapshot;
 use self::worker::{Inbox, Worker};
-use crate::UserEvent;
+use crate::{UserEvent, graphics};
 
 const SIZE: LogicalSize<f64> = LogicalSize::new(312.0, 790.0);
 const LEAST_SIZE: LogicalSize<f64> = LogicalSize::new(312.0, 420.0);
 
-/// What the side window is drawn with, shared with the viewer.
+/// What the viewer is drawn with, which the side window shares unless it is OpenGL.
 pub struct Graphics<'a> {
     pub instance: &'a wgpu::Instance,
     pub adapter: &'a wgpu::Adapter,
@@ -106,10 +106,25 @@ impl SideWindow {
         );
         let inbox = Arc::new(Inbox::new(snapshot, window.inner_size()));
         // The surface is created here, as macOS allows it on the main thread only.
+        // With OpenGL, windows that share an instance wait for each other's display.
+        let (surface, adapter) = if graphics.adapter.get_info().backend == wgpu::Backend::Gl {
+            let instance = graphics::opengl(event_loop.owned_display_handle());
+            let surface = instance.create_surface(Arc::clone(&window))?;
+            let options = wgpu::RequestAdapterOptions {
+                compatible_surface: Some(&surface),
+                ..wgpu::RequestAdapterOptions::default()
+            };
+            let adapter = runtime.block_on(instance.request_adapter(&options))?;
+            (surface, adapter)
+        } else {
+            let surface = graphics.instance.create_surface(Arc::clone(&window))?;
+            (surface, graphics.adapter.clone())
+        };
         Worker {
             inbox: Arc::clone(&inbox),
-            surface: graphics.instance.create_surface(Arc::clone(&window))?,
-            adapter: graphics.adapter.clone(),
+            window: Arc::clone(&window),
+            surface,
+            adapter,
             runtime: runtime.clone(),
             proxy: proxy.clone(),
         }
@@ -157,9 +172,9 @@ impl SideWindow {
     pub fn on_event(&mut self, event: &WindowEvent) {
         match event {
             WindowEvent::Resized(size) => self.inbox.put_size(*size),
-            // The thread that draws asks for no redraws, and the viewer takes the files.
-            WindowEvent::RedrawRequested
-            | WindowEvent::HoveredFile(_)
+            WindowEvent::RedrawRequested => return self.inbox.display_is_ready(),
+            // The viewer takes the files.
+            WindowEvent::HoveredFile(_)
             | WindowEvent::HoveredFileCancelled
             | WindowEvent::DroppedFile(_) => return,
             // The window has no use for the other buttons and keys, some of which make

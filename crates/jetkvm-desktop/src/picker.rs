@@ -180,6 +180,9 @@ impl<'a> Picker<'a> {
         });
         let platform = std::mem::take(&mut output.platform_output);
         open.input.handle_platform_output(&open.window, platform);
+        // Under Wayland, the next redraw waits until the display has shown this one, for which
+        // OpenGL would otherwise block this thread, without an end while the window is covered.
+        open.window.pre_present_notify();
         redraw_after(event_loop, open.canvas.draw(texture, &context, output));
 
         // Without a menu bar, nothing else takes these keys on a Mac.

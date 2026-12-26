@@ -14,6 +14,7 @@ use egui::RawInput;
 use parking_lot::{Condvar, Mutex};
 use winit::dpi::PhysicalSize;
 use winit::event_loop::EventLoopProxy;
+use winit::window::Window;
 
 use super::canvas::{Acquired, Canvas};
 use super::snapshot::Snapshot;
@@ -43,6 +44,8 @@ struct Waiting {
     input: RawInput,
     /// The question on the screen.
     question: Option<QuestionId>,
+    /// Whether the display has yet to show the last frame before the next may follow.
+    awaits_display: bool,
     /// Whether anything changed since the thread last looked.
     changed: bool,
     close: bool,
@@ -56,6 +59,7 @@ impl Inbox {
                 size,
                 input: RawInput::default(),
                 question: None,
+                awaits_display: false,
                 changed: true,
                 close: false,
             }),
@@ -78,6 +82,18 @@ impl Inbox {
         });
     }
 
+    /// Holds back the next frame until [`Self::display_is_ready`].
+    fn await_display(&self) {
+        self.waiting.lock().awaits_display = true;
+    }
+
+    /// Lets the thread draw the frame it held back, if any.
+    pub fn display_is_ready(&self) {
+        if std::mem::take(&mut self.waiting.lock().awaits_display) {
+            self.changed.notify_one();
+        }
+    }
+
     /// Ends the thread at its next step.
     pub fn close(&self) {
         self.change(|waiting| waiting.close = true);
@@ -92,10 +108,13 @@ impl Inbox {
         self.changed.notify_one();
     }
 
-    /// Waits until something changes or `patience` has passed; returns the window's size, or
-    /// `None` once the thread shall end.
+    /// Waits until the display is ready, and something changes or `patience` has passed; returns
+    /// the window's size, or `None` once the thread shall end.
     fn wait(&self, patience: Duration) -> Option<PhysicalSize<u32>> {
         let mut waiting = self.waiting.lock();
+        while waiting.awaits_display && !waiting.close {
+            self.changed.wait(&mut waiting);
+        }
         if !waiting.changed {
             // An endless wait has no deadline to compute.
             match Instant::now().checked_add(patience) {
@@ -176,6 +195,7 @@ fn drop_stale_moves(events: &mut Vec<egui::Event>) {
 /// What the thread needs to draw a window.
 pub struct Worker {
     pub inbox: Arc<Inbox>,
+    pub window: Arc<Window>,
     pub surface: wgpu::Surface<'static>,
     pub adapter: wgpu::Adapter,
     pub runtime: tokio::runtime::Handle,
@@ -211,6 +231,7 @@ impl Worker {
     fn run(self) -> eyre::Result<()> {
         let Self {
             inbox,
+            window,
             surface,
             adapter,
             runtime,
@@ -220,6 +241,7 @@ impl Worker {
             return Ok(());
         };
         let mut canvas = Canvas::create(surface, &adapter, size, &runtime)?;
+        let is_opengl = adapter.get_info().backend == wgpu::Backend::Gl;
         let context = egui::Context::default();
         context.set_fonts(theme::fonts());
         let started = Instant::now();
@@ -243,6 +265,14 @@ impl Worker {
             let output = context.run_ui(input, |ui| {
                 actions = view.show(ui, &snapshot, Instant::now());
             });
+            // OpenGL presents a frame only once the display has shown the last one, which under
+            // Wayland takes until a covered window is seen again.
+            // The redraw comes when that wait is over, and closing the window ends the wait for it.
+            if is_opengl {
+                window.pre_present_notify();
+                inbox.await_display();
+                window.request_redraw();
+            }
             patience = canvas.draw(texture, &context, output);
             inbox.shown(&snapshot);
             for action in actions {
@@ -266,6 +296,7 @@ mod tests {
     use crate::machine::Question;
     use egui::{Event, Modifiers, PointerButton, pos2};
     use googletest::prelude::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn inbox() -> Inbox {
         Inbox::new(
@@ -344,6 +375,29 @@ mod tests {
                 is_empty(),
             ]
         );
+    }
+
+    /// A frame waits until the display has shown the last one, and closing the window ends the
+    /// wait of one that is covered.
+    #[gtest]
+    fn a_frame_waits_for_the_display_or_the_end() {
+        let inbox = inbox();
+        inbox.await_display();
+        let is_ready = AtomicBool::new(false);
+        let waited = std::thread::scope(|scope| {
+            let frame = scope.spawn(|| {
+                inbox.wait(Duration::ZERO);
+                is_ready.load(Ordering::Acquire)
+            });
+            is_ready.store(true, Ordering::Release);
+            inbox.display_is_ready();
+            frame.join()
+        });
+        expect_that!(waited, ok(eq(&true)));
+
+        inbox.await_display();
+        inbox.close();
+        expect_that!(inbox.wait(Duration::MAX), none());
     }
 
     /// The window as the thread draws it, without a display.

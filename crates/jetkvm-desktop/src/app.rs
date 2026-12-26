@@ -1297,9 +1297,13 @@ impl View {
         }
         commands.push(encoder.finish());
         self.queue.submit(commands);
-        // Without winit's `pre_present_notify`, which under Wayland withholds every redraw until
-        // the compositor asks for the next frame.
-        // A picture decoded before that would wait for it, and a hidden window is never asked.
+        // Under Wayland, `pre_present_notify` withholds every redraw until the compositor asks for
+        // the next frame, which it never does for a hidden window.
+        // With `Fifo`, presenting would wait for the same and block this thread, but with `Mailbox`
+        // a picture decoded before that shows at once.
+        if self.config.present_mode == wgpu::PresentMode::Fifo {
+            self.window.pre_present_notify();
+        }
         self.queue.present(surface_texture);
         for id in &textures_delta.free {
             self.egui_renderer.free_texture(id);

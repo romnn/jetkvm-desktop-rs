@@ -12,7 +12,7 @@ use winit::window::WindowId;
 use crate::app::App;
 use crate::config::{Config, Target};
 use crate::picker::{Next, Picker};
-use crate::{Options, QUIT_PATIENCE, UserEvent};
+use crate::{Options, QUIT_PATIENCE, UserEvent, graphics};
 
 /// Shows the screen of `target` until the user closes the viewer, or of the machine they pick when
 /// there is none.
@@ -28,7 +28,7 @@ pub fn run(
         config,
         proxy: event_loop.create_proxy(),
         runtime: runtime.handle().clone(),
-        instance: wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle()),
+        instance: graphics::instance(event_loop.owned_display_handle(), runtime),
     };
     let stage = if let Some(target) = target {
         Stage::View(Box::new(start.viewer(target)?))
@@ -70,8 +70,8 @@ struct Start<'a> {
     config: &'a Config,
     proxy: EventLoopProxy<UserEvent>,
     runtime: tokio::runtime::Handle,
-    /// The one instance of the graphics driver, for every window.
-    /// On Wayland, NVIDIA's crashes when one instance goes while another begins.
+    /// The one instance of the graphics driver, for every window but the side window with OpenGL.
+    /// On Wayland, NVIDIA's Vulkan crashes when one instance goes while another begins.
     instance: wgpu::Instance,
 }
 
