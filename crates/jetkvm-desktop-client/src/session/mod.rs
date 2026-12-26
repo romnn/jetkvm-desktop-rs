@@ -1558,7 +1558,8 @@ fn peer_connection(
                 FormatParams::default(),
             );
         }
-        // Last, as only a computer without a JetKVM sends it.
+        // Last, as only OS Services sends it, over a direct connection.
+        // It gets str0m's default payload types.
         // Its packets repeat the one before, which costs little beside the video and makes good
         // a lost packet with the next.
         config.codec_config().enable_opus(true, true);

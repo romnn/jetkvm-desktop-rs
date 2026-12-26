@@ -29,7 +29,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::KeyCode;
 use winit::window::{Window, WindowId};
 
-use crate::audio::AudioStatus;
+use crate::audio::SessionAudio;
 use crate::config::Settings;
 use crate::connection::{self, Answer, Status};
 use crate::guest::{self, ClipboardSync, Services, Transfer};
@@ -134,8 +134,8 @@ pub struct App {
     scaling: Scaling,
     /// The SRTP cipher every session asks the device for first.
     cipher: Cipher,
-    /// What the player last reported of the session in use.
-    audio_status: Option<AudioStatus>,
+    /// What the current session's audio player reports.
+    audio: Arc<SessionAudio>,
 }
 
 /// What exists only while the window does.
@@ -284,7 +284,7 @@ impl App {
             muted: Arc::new(AtomicBool::new(muted)),
             scaling,
             cipher,
-            audio_status: None,
+            audio: Arc::default(),
         }
     }
 
@@ -310,7 +310,7 @@ impl App {
         // The ended session's decoder and pictures are its connection's to retire; the window
         // draws from them no more.
         self.output = Arc::default();
-        self.audio_status = None;
+        self.audio = Arc::default();
         if let Some(hud) = &mut self.hud {
             hud.reset();
         }
@@ -457,7 +457,7 @@ impl App {
                 .as_ref()
                 .map(|_| Services::of(&self.video_state)),
             video_rate: self.video_rate.clone(),
-            audio: self.audio_status.clone(),
+            audio: self.audio.status(),
             muted: self.muted.load(Ordering::Relaxed),
             scaling: self.scaling,
             decoder: self.picture.as_ref().and_then(|picture| picture.backend),
@@ -1452,6 +1452,7 @@ impl ApplicationHandler<UserEvent> for App {
                 session,
                 input_ready,
                 output,
+                audio,
             } => {
                 self.way = Some(way);
                 self.device_state = Some(session.device_state());
@@ -1461,6 +1462,7 @@ impl ApplicationHandler<UserEvent> for App {
                 // A wake-up still queued from the last session stands in for this one's first.
                 self.take_device_state();
                 self.output = output;
+                self.audio = audio;
             }
             UserEvent::InputReady => self.input_ready = true,
             UserEvent::SessionEnded => self.forget_session(),
@@ -1473,12 +1475,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Status(way, status) => *self.statuses.of_mut(way) = status,
-            // The player can still report on a session that has just ended.
-            UserEvent::Audio(status) => {
-                if self.session.is_some() {
-                    self.audio_status = Some(status);
-                }
-            }
+            UserEvent::Audio => {}
             UserEvent::Transfer(update) => {
                 if let Some(transfer) = self
                     .transfers

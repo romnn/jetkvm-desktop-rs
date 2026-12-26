@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use jetkvm_desktop_client::session::{EncodedFrame, Session};
 use tokio::sync::{mpsc, watch};
 
-use crate::audio::{AudioWorker, Sound};
+use crate::audio::{AudioWorker, SessionAudio, Sound};
 use crate::pipeline::{DecoderAttempt, DecoderOutput, DecoderWorker};
 use crate::tv::SessionTap;
 use crate::{UserEvent, WindowProxy};
@@ -118,6 +118,8 @@ struct Active {
     tap: Arc<SessionTap>,
     /// What its decoder hands over.
     output: Arc<DecoderOutput>,
+    /// What its audio player reports.
+    audio: Arc<SessionAudio>,
     /// Whether it was closed to make room.
     leaving: bool,
 }
@@ -190,6 +192,9 @@ impl Switch {
                 active.leaving = true;
                 active.tap.set_in_use(false);
                 self.decoder.end(&active.output);
+                if let Some(player) = &self.player {
+                    player.end(&active.audio);
+                }
                 active.session.close();
             }
         } else if let Some(way) = wanted
@@ -210,11 +215,16 @@ impl Switch {
             input_ready,
         } = standby;
         let output = Arc::new(DecoderOutput::default());
+        let audio = sound
+            .as_ref()
+            .map(|sound| Arc::clone(&sound.shared))
+            .unwrap_or_default();
         self.window.tell(UserEvent::Session {
             way,
             session: session.clone(),
             input_ready,
             output: Arc::clone(&output),
+            audio: Arc::clone(&audio),
         });
         if let (Some(player), Some(sound)) = (&self.player, sound) {
             player.play(sound);
@@ -232,6 +242,7 @@ impl Switch {
             session,
             tap,
             output,
+            audio,
             leaving: false,
         });
     }
@@ -246,9 +257,12 @@ impl Switch {
 
     fn ended(&mut self, way: Way) {
         *self.standby.of_mut(way) = None;
-        if let Some(Active { output, .. }) = self.active.take_if(|active| active.way == way) {
-            // The decoder stops this session's work at its next step, or never starts it.
-            self.decoder.end(&output);
+        if let Some(active) = self.active.take_if(|active| active.way == way) {
+            // Both stop this session's work at their next step, or never start it.
+            self.decoder.end(&active.output);
+            if let Some(player) = &self.player {
+                player.end(&active.audio);
+            }
             self.in_use.send_replace(None);
             self.window.tell(UserEvent::SessionEnded);
         }

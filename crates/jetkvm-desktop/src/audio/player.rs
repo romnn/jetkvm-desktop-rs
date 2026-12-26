@@ -1,6 +1,7 @@
 //! The player of one session: decodes its audio into the playback buffer, and opens, watches and
 //! reopens the output.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
@@ -11,7 +12,7 @@ use super::playout::Playout;
 use super::safety::{self, Guard};
 use super::system::{Stream, System};
 use super::usb::Usb;
-use super::{AudioStatus, DeviceSettings, Output, Sound};
+use super::{AudioStatus, DeviceSettings, Output, SessionAudio, Sound};
 use crate::{UserEvent, WindowProxy};
 
 /// How long the player waits for a packet before it looks after the output.
@@ -97,7 +98,7 @@ struct Player<'a> {
     codec: Option<AudioCodec>,
     state: State,
     retry: Backoff,
-    published: Option<AudioStatus>,
+    shared: Arc<SessionAudio>,
 }
 
 /// Plays the `sound` of a session until that ends, silently while `muted`, and reports to the
@@ -106,6 +107,7 @@ pub fn run(sound: Sound, muted: &AtomicBool, window: &WindowProxy) {
     let Sound {
         packets,
         mut settings,
+        shared,
     } = sound;
     // What arrived until now is too old to play.
     while packets.try_recv().is_ok() {}
@@ -121,13 +123,17 @@ pub fn run(sound: Sound, muted: &AtomicBool, window: &WindowProxy) {
             reason: None,
         },
         retry: Backoff::new(),
-        published: None,
+        shared,
     };
     loop {
-        match packets.recv_timeout(TICK) {
+        let packet = packets.recv_timeout(TICK);
+        // Dropping the player silences the output.
+        if player.shared.ended.load(Ordering::Relaxed) {
+            break;
+        }
+        match packet {
             Ok(packet) => player.on_packet(&packet),
             Err(RecvTimeoutError::Timeout) => {}
-            // The session ended; dropping the player silences the output.
             Err(RecvTimeoutError::Disconnected) => break,
         }
         if let Ok(settings) = settings.try_recv() {
@@ -285,9 +291,12 @@ impl Player<'_> {
             codec: self.codec,
             output,
         };
-        if self.published.as_ref() != Some(&status) {
-            self.published = Some(status.clone());
-            if self.window.send_event(UserEvent::Audio(status)).is_err() {
+        let news = Some(status);
+        let mut published = self.shared.status.lock();
+        if *published != news {
+            *published = news;
+            drop(published);
+            if self.window.send_event(UserEvent::Audio).is_err() {
                 tracing::debug!("audio status after the window closed");
             }
         }

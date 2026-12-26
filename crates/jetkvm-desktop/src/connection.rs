@@ -386,7 +386,11 @@ impl Link<'_> {
         let (audio_settings, settings) = oneshot::channel();
         let media = Media {
             video,
-            sound: packets.map(|packets| Sound { packets, settings }),
+            sound: packets.map(|packets| Sound {
+                packets,
+                settings,
+                shared: Arc::default(),
+            }),
             tap,
         };
         let ended = self

@@ -36,14 +36,16 @@ cfg_select! {
 
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::{Receiver, Sender, SyncSender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender};
 use std::time::Duration;
 
 use jetkvm_desktop_client::audio::{AudioCodec, EncodedAudio, UsbIdentity};
+use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
 use crate::WindowProxy;
+use crate::pipeline::NextAttempt;
 
 /// How many encoded packets wait for the player at most: 160 ms from a JetKVM, and 80 ms of the
 /// shorter packets of Opus.
@@ -121,13 +123,31 @@ pub struct Sound {
     pub packets: Receiver<EncodedAudio>,
     /// The device's settings, once they are read.
     pub settings: oneshot::Receiver<DeviceSettings>,
+    pub shared: Arc<SessionAudio>,
+}
+
+/// What the player shares with the window for one session.
+#[derive(Debug, Default)]
+pub struct SessionAudio {
+    status: Mutex<Option<AudioStatus>>,
+    /// Whether the session is over, which ends its audio at the player's next step.
+    ended: AtomicBool,
+}
+
+impl SessionAudio {
+    /// Returns what the player last reported, `None` until it plays the session.
+    pub fn status(&self) -> Option<AudioStatus> {
+        self.status.lock().clone()
+    }
 }
 
 /// The thread that plays each session's audio in turn, so that no two ever play at once.
 ///
+/// The newest session waits for the thread in place of any that waited before it, as an attempt
+/// does for the [`DecoderWorker`](crate::pipeline::DecoderWorker).
 /// Dropping the worker ends the thread once its session ended.
 pub struct AudioWorker {
-    sessions: Sender<Sound>,
+    next: Arc<NextAttempt<Sound>>,
 }
 
 impl AudioWorker {
@@ -137,14 +157,14 @@ impl AudioWorker {
     ///
     /// Returns the error of starting the thread.
     pub fn spawn(muted: Arc<AtomicBool>, window: WindowProxy) -> std::io::Result<Self> {
-        let (sessions, queued) = std::sync::mpsc::channel();
+        let next: Arc<NextAttempt<Sound>> = Arc::default();
         // The Linux backend waits for the sound server's answers on the runtime.
         let runtime = tokio::runtime::Handle::current();
-        std::thread::Builder::new()
-            .name("audio".into())
-            .spawn(move || {
+        std::thread::Builder::new().name("audio".into()).spawn({
+            let next = Arc::clone(&next);
+            move || {
                 let _entered = runtime.enter();
-                for sound in queued {
+                while let Some(sound) = next.take() {
                     // A panic costs its session, not the thread.
                     let played = std::panic::catch_unwind(AssertUnwindSafe(|| {
                         player::run(sound, &muted, &window);
@@ -153,71 +173,79 @@ impl AudioWorker {
                         tracing::error!("the audio player panicked");
                     }
                 }
-            })?;
-        Ok(Self { sessions })
+            }
+        })?;
+        Ok(Self { next })
     }
 
-    /// Plays `sound` until its session ends, once the sessions before it have ended.
+    /// Plays `sound` until its session ends, once the one that plays now has ended.
     pub fn play(&self, sound: Sound) {
-        if self.sessions.send(sound).is_err() {
-            tracing::error!("the audio thread is gone");
-        }
+        self.next.put(sound);
+    }
+
+    /// Ends the audio of the session that shares `shared`, whether it plays or still waits.
+    pub fn end(&self, shared: &Arc<SessionAudio>) {
+        shared.ended.store(true, Ordering::Relaxed);
+        self.next
+            .remove_if(|sound| Arc::ptr_eq(&sound.shared, shared));
+    }
+}
+
+impl Drop for AudioWorker {
+    fn drop(&mut self) {
+        self.next.close();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{UserEvent, WindowGone};
     use googletest::prelude::*;
-    use std::time::Instant;
 
-    /// The next session is played once the one before has ended, and nothing said of that one
-    /// comes after.
+    /// A session is played once the one before has ended, the newest in place of one that waited,
+    /// and each reports for itself.
     #[gtest]
     #[tokio::test(flavor = "multi_thread")]
     async fn sessions_are_played_one_after_the_other() -> googletest::Result<()> {
-        let (reports, reported) = std::sync::mpsc::channel();
-        let window = WindowProxy::new(move |event| match event {
-            UserEvent::Audio(status) => reports.send(status).map_err(|_| WindowGone),
-            _ => Ok(()),
-        });
-        let worker = AudioWorker::spawn(Arc::default(), window)?;
-        let play = |enabled: bool| {
+        let worker = AudioWorker::spawn(Arc::default(), WindowProxy::new(|_| Ok(())))?;
+        let play = || {
             let (session, packets) = packets();
             let (read, settings) = oneshot::channel();
             // With an unknown identity, no output is opened.
             read.send(DeviceSettings {
-                enabled: Some(enabled),
+                enabled: Some(true),
                 identity: Identity::Unknown,
             })
             .ok();
-            worker.play(Sound { packets, settings });
-            session
+            let shared: Arc<SessionAudio> = Arc::default();
+            worker.play(Sound {
+                packets,
+                settings,
+                shared: Arc::clone(&shared),
+            });
+            (session, shared)
         };
-        // Until the session's settings are in, its status says nothing of them.
-        let settled = || -> googletest::Result<bool> {
-            let limit = Instant::now() + Duration::from_secs(10);
-            loop {
-                let left = limit.saturating_duration_since(Instant::now());
-                let status: AudioStatus = reported.recv_timeout(left)?;
-                if let Some(enabled) = status.enabled {
-                    return Ok(enabled);
+        let reports = async |shared: &SessionAudio, within: Duration| {
+            let report = async {
+                while shared.status().is_none() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-            }
+            };
+            tokio::time::timeout(within, report).await.is_ok()
         };
+        let soon = Duration::from_secs(10);
+        let a_while = Duration::from_millis(200);
 
-        let _second = {
-            let _first = play(true);
-            let second = play(false);
-            expect_that!(settled()?, eq(true));
-            expect_that!(
-                reported.recv_timeout(Duration::from_millis(200)),
-                err(anything())
-            );
-            second
-        };
-        expect_that!(settled()?, eq(false));
+        let (_first_session, first) = play();
+        expect_that!(reports(&first, soon).await, eq(true));
+        let (_second_session, second) = play();
+        let (_third_session, third) = play();
+        expect_that!(reports(&third, a_while).await, eq(false));
+
+        // Its session is still there, but not in use any more.
+        worker.end(&first);
+        expect_that!(reports(&third, soon).await, eq(true));
+        expect_that!(reports(&second, a_while).await, eq(false));
         Ok(())
     }
 }
