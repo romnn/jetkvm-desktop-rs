@@ -15,8 +15,7 @@ display, which the app did not pass.
 
 OpenGL in `wgpu` 30 differs from Vulkan in three ways that matter to two windows on two threads:
 
-- Everything of one instance shares one OpenGL context and its lock, which is held while a window's
-  buffers are swapped.
+- Devices opened on one OpenGL adapter share a lock, which is held during buffer swaps.
 - It presents with `Fifo` only.
   Under Wayland, Mesa's swap then waits for the last frame's callback, with which the compositor asks
   for another frame, and a covered window gets none.
@@ -32,15 +31,17 @@ Covering the viewer hung the app.
   The app lists Vulkan's adapters as it starts, one probe more than before, and opens OpenGL only if
   there are none.
   Left to choose, `wgpu` would take OpenGL over some Vulkan adapters, such as a virtual GPU's.
-- **With OpenGL, the side window has an instance of its own**, and with it a context and a lock.
-  All other windows are drawn on one thread and share one instance, and with Vulkan all of them do.
+- **With OpenGL, the side window has an instance of its own**, which gives it its own EGL context and
+  lock.
+  The picker and the viewer share a thread and an instance, and with Vulkan the side window shares
+  their instance too.
 - **With OpenGL under Wayland, a window presents only what the compositor asked for.**
-  Only the event loop registers the frame callbacks, since winit delivers no redraw while one is
-  outstanding.
-  The viewer and the picker register one just before they present.
-  The side window's thread asks for a redraw once it has something to draw on, and as the event loop
-  handles that redraw, it registers the callback and permits the one frame.
-  Closing the window ends that wait too.
+  Each window registers a frame callback before it presents, and winit withholds its redraws until
+  that arrives.
+  A redraw that winit chose before then can still reach the side window, whose own thread presents, so
+  the first one after a frame only makes the event loop ask for another, and that one permits the
+  next frame.
+  The thread waits for it before it reads the window's size, and closing the window ends the wait.
 - **On X11 nothing withholds a frame**, as winit has no frame callbacks there.
   The side window's thread paces itself, and a swap waits as long as the driver and the X server want,
   which for a hidden window can be long.
@@ -55,8 +56,7 @@ Covering the viewer hung the app.
   With the listing of its three adapters, that took about 110 ms instead of 150 ms on the one machine
   it was measured on.
 - With OpenGL, a picture may wait for the compositor or the driver before it shows.
-- The driver may still block a thread that presents: under Wayland not for a frame callback, but for
-  anything else it waits for.
+- Under Wayland, the compositor paces what the app submits, and a driver can still block in a swap.
 - `wgpu` asks EGL for a single buffer on Wayland, which NVIDIA's `egl-wayland` refuses, so a computer
   with NVIDIA's EGL but no Vulkan driver still cannot open a window there until `wgpu` changes that.
 - A video decoder that keeps its pictures on the GPU needs Vulkan, so with OpenGL they pass through

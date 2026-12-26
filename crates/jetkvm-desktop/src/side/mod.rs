@@ -172,10 +172,11 @@ impl SideWindow {
     pub fn on_event(&mut self, event: &WindowEvent) {
         match event {
             WindowEvent::Resized(size) => self.inbox.put_size(*size),
-            // Only this thread registers frame callbacks, as winit's choice of the redraws to
-            // deliver depends on them.
             WindowEvent::RedrawRequested => {
-                return self.inbox.permit_frame(|| self.window.pre_present_notify());
+                if self.inbox.take_redraw() {
+                    self.window.request_redraw();
+                }
+                return;
             }
             // The viewer takes the files.
             WindowEvent::HoveredFile(_)

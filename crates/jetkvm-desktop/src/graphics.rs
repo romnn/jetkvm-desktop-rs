@@ -47,8 +47,7 @@ pub fn surface_size(device: &wgpu::Device, size: PhysicalSize<u32>) -> Option<Ph
 /// Whether `window` may present only what the compositor asked for with a frame callback, which
 /// winit's `pre_present_notify` registers and the next redraw waits for.
 ///
-/// OpenGL waits for that callback itself when it presents, and under Wayland a covered window gets
-/// none.
+/// On Wayland, Mesa can block in a buffer swap until the compositor asks for another frame.
 pub fn needs_frame_callbacks(adapter: &wgpu::Adapter, window: &Window) -> bool {
     adapter.get_info().backend == wgpu::Backend::Gl && is_on_wayland(window)
 }
