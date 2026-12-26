@@ -22,7 +22,7 @@ use jetkvm_desktop_client::system_state::{self, Broker, Feed};
 use jetkvm_desktop_video::VideoContext;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::audio::{AudioControl, Control, DeviceSettings, Identity, Queues};
+use crate::audio::{AudioWorker, DeviceSettings, Identity, Sound};
 use crate::pipeline::{DecoderWorker, VIDEO_QUEUE};
 use crate::tv::{Outlet, SessionTap};
 use crate::ways::{News, Preference, Standby, Switch, Way};
@@ -99,8 +99,8 @@ pub struct Options {
     pub cipher: Cipher,
     /// Where the JetKVM's own state comes from.
     pub broker: Broker,
-    /// Whether to ask for the target's audio and play it.
-    pub audio: bool,
+    /// Whether the user muted the target's audio, or `None` not to ask for any.
+    pub audio: Option<Arc<AtomicBool>>,
     /// What streaming to TVs needs of the sessions.
     pub tv: crate::tv::Link,
 }
@@ -130,6 +130,11 @@ pub async fn run(options: Options, video_context: VideoContext, window: WindowPr
             return;
         }
     };
+    let player = audio.and_then(|muted| {
+        AudioWorker::spawn(muted, window.clone())
+            .inspect_err(|err| tracing::error!(%err, "failed to start the audio thread"))
+            .ok()
+    });
     let in_use = watch::Sender::new(None);
     let (reports, news) = mpsc::unbounded_channel();
     let shared = Shared {
@@ -137,7 +142,7 @@ pub async fn run(options: Options, video_context: VideoContext, window: WindowPr
         window: window.clone(),
         device_state_waiting: Arc::default(),
         broker,
-        audio,
+        audio: player.is_some(),
         outlet: tv.outlet,
         reports,
         in_use: in_use.subscribe(),
@@ -149,8 +154,11 @@ pub async fn run(options: Options, video_context: VideoContext, window: WindowPr
         needs_h264: tv.needs_h264.clone(),
         shared: &shared,
     };
-    let switch =
-        Switch::new(decoder, window, in_use).run(news, preference.clone(), direct.is_some());
+    let switch = Switch::new(decoder, player, window, in_use).run(
+        news,
+        preference.clone(),
+        direct.is_some(),
+    );
     let jetkvm = link(Way::JetKvm, address);
     let direct = direct.map(|address| link(Way::Direct, address));
     let direct = async {
@@ -363,7 +371,7 @@ impl Link<'_> {
     /// Runs one session, from connecting until it ends.
     async fn attempt(&mut self, login: Option<Login>) -> Attempt {
         let (video_sender, video) = std::sync::mpsc::sync_channel(VIDEO_QUEUE);
-        let (audio_sender, sound) = self.shared.audio.then(crate::audio::queues).unzip();
+        let (audio_sender, packets) = self.shared.audio.then(crate::audio::packets).unzip();
         let only_h264 = *self.needs_h264.borrow_and_update();
         let tap = Arc::new(SessionTap::new(Arc::clone(&self.shared.outlet)));
         let options = self.options(login, only_h264, Arc::clone(&tap));
@@ -375,8 +383,15 @@ impl Link<'_> {
                 return Attempt::Failed(err);
             }
         };
-        let media = Media { video, sound, tap };
-        let ended = self.follow(&session, events, media, only_h264).await;
+        let (audio_settings, settings) = oneshot::channel();
+        let media = Media {
+            video,
+            sound: packets.map(|packets| Sound { packets, settings }),
+            tap,
+        };
+        let ended = self
+            .follow(&session, events, media, audio_settings, only_h264)
+            .await;
         self.shared.report(News::Ended(self.way));
         if self.way == Way::JetKvm {
             self.shared.window.tell(UserEvent::Hardware(None));
@@ -415,12 +430,13 @@ impl Link<'_> {
         session: &Session,
         mut events: mpsc::UnboundedReceiver<SessionEvent>,
         media: Media,
+        audio_settings: oneshot::Sender<DeviceSettings>,
         only_h264: bool,
     ) -> Attempt {
         let shared = self.shared;
         let way = self.way;
         let unwanted = |preference: &Preference| !way.is_wanted(*preference);
-        let sound = media.sound.as_ref().map(|sound| sound.control.clone());
+        let mut unread_audio_settings = shared.audio.then_some(audio_settings);
         let mut media = Some(media);
         let mut connected_at: Option<Instant> = None;
         let mut no_input = false;
@@ -471,9 +487,9 @@ impl Link<'_> {
                     }
                 }
                 Some(SessionEvent::InputReady) => {
-                    audio_settings = sound
-                        .clone()
-                        .map(|control| Box::pin(read_audio_settings(session, control)));
+                    if let Some(settings) = unread_audio_settings.take() {
+                        audio_settings = Some(Box::pin(read_audio_settings(session, settings)));
+                    }
                     match way {
                         Way::JetKvm => {
                             shared.report(News::InputReady(way));
@@ -501,7 +517,7 @@ impl Link<'_> {
 /// Where the media of a session comes out.
 struct Media {
     video: Receiver<EncodedFrame>,
-    sound: Option<Queues>,
+    sound: Option<Sound>,
     tap: Arc<SessionTap>,
 }
 
@@ -653,15 +669,17 @@ async fn read_settings(session: &Session, window: &WindowProxy) {
 /// Reads the device's audio settings and hands them to the player.
 ///
 /// A device that cannot answer leaves a setting unknown, which never fails the session.
-async fn read_audio_settings(session: &Session, control: AudioControl) {
-    let enabled = audio::playback_enabled(session)
-        .await
+async fn read_audio_settings(session: &Session, settings: oneshot::Sender<DeviceSettings>) {
+    let (enabled, identity) = tokio::join!(
+        audio::playback_enabled(session),
+        UsbIdentity::fetch(session)
+    );
+    let enabled = enabled
         .inspect_err(
             |err| tracing::warn!(reason = %error_chain(err), "reading the audio setting failed"),
         )
         .ok();
-    let identity = UsbIdentity::fetch(session)
-        .await
+    let identity = identity
         .inspect_err(
             |err| tracing::warn!(reason = %error_chain(err), "reading the USB identity failed"),
         )
@@ -669,7 +687,9 @@ async fn read_audio_settings(session: &Session, control: AudioControl) {
             usb.map_or(Identity::NoJetkvm, Identity::Usb)
         });
     tracing::debug!(?enabled, ?identity, "read the audio settings");
-    control.send(Control::Settings(DeviceSettings { enabled, identity }));
+    if settings.send(DeviceSettings { enabled, identity }).is_err() {
+        tracing::debug!("the player ended before the audio settings were read");
+    }
 }
 
 /// Completes with the output of `future` once it is running and has finished, which
@@ -858,7 +878,7 @@ mod tests {
                 preference: preference.subscribe(),
                 cipher: Cipher::default(),
                 broker: Broker::Device,
-                audio: false,
+                audio: None,
                 tv: crate::tv::Link {
                     outlet: Arc::default(),
                     needs_h264: needs_h264.subscribe(),

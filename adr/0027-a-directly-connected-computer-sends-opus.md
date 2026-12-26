@@ -21,7 +21,7 @@ A computer that captures its sound itself has no such card: what plays here does
 ## Decision
 
 - The sound is that of the way in use, like the picture and the input.
-  Its player starts when the way is put in use, and waits for the one before to end.
+  One thread plays the sessions put in use one after the other, so no two are heard at once.
 - The offer has Opus too, after G.722 and PCMU, with RED: each packet repeats the one before.
   A JetKVM goes on sending G.722.
 - `opus-rs` decodes it, which already encodes the sound for a TV ([ADR 23](0023-a-tv-plays-the-stream-with-moonlight.md)).
@@ -29,8 +29,9 @@ A computer that captures its sound itself has no such card: what plays here does
   G.722 and PCMU play the same on both sides, and a TV still gets one channel.
 - The resampler takes Opus as well, though most outputs run at its 48 kHz: it also follows the
   output's clock, which no other part does.
-- A device that answers `getUsbConfig` with "method not found" is no JetKVM.
+- OS Services answers `getUsbConfig` with `null`, as it is no USB device.
   With it, neither rule applies, and the sound plays on every output.
+  A device that cannot answer may be a JetKVM, and there is no sound.
 
 ## Consequences
 
@@ -41,6 +42,8 @@ A computer that captures its sound itself has no such card: what plays here does
   That costs 160 kbit/s, and a lost packet arrives 10 ms later.
 - A client on the computer it shows, connected through `127.0.0.1` to try it, hears itself: an echo
   12 dB quieter each time.
+- The offer leaves out that the client prefers stereo, which str0m cannot say of a codec with RED.
+  OS Services sends stereo all the same.
 - Whether a JetKVM's firmware is content with the longer offer is to be tried on a device.
 
 ## References

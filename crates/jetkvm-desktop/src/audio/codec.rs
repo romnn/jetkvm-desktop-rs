@@ -25,8 +25,7 @@ impl Decoder {
             AudioCodec::G722 => Self::G722(Box::default()),
             AudioCodec::Pcmu => Self::Pcmu,
             AudioCodec::Opus => {
-                let rate = i32::try_from(codec.sample_rate()).unwrap_or(0);
-                let decoder = OpusDecoder::new(rate, 2)
+                let decoder = OpusDecoder::new(48_000, 2)
                     .inspect_err(|err| tracing::error!(%err, "the Opus decoder failed to start"));
                 Self::Opus(decoder.ok().map(Box::new))
             }
@@ -52,8 +51,8 @@ impl Decoder {
                 }
             }
             Self::Pcmu => frames.extend(payload.iter().map(|&byte| both(ulaw(byte)))),
-            Self::Opus(None) => {}
-            Self::Opus(Some(opus)) => {
+            // The decoder would make up 120 ms for an empty payload.
+            Self::Opus(Some(opus)) if !payload.is_empty() => {
                 let start = frames.len();
                 frames.resize(start + MOST_OPUS_FRAMES, [0.0; 2]);
                 let output = frames.get_mut(start..).unwrap_or_default();
@@ -62,6 +61,7 @@ impl Decoder {
                     .inspect_err(|err| tracing::debug!(%err, "ignored a broken Opus packet"));
                 frames.truncate(start + decoded.unwrap_or(0));
             }
+            Self::Opus(_) => {}
         }
     }
 }
@@ -135,7 +135,7 @@ mod tests {
     }
 
     /// A packet of a tone on the left alone decodes to 10 ms of it there,
-    /// and one that is broken to nothing.
+    /// and one that is broken or empty to nothing.
     #[test]
     fn opus_keeps_left_and_right_apart() -> color_eyre::eyre::Result<()> {
         let mut encoder =
@@ -164,6 +164,7 @@ mod tests {
         assert_that!(level(|[_, right]| *right), lt(0.000_01));
 
         opus.decode(&[0xff; 3], &mut frames);
+        opus.decode(&[], &mut frames);
         assert_that!(frames, len(eq(20 * 480)));
         Ok(())
     }

@@ -132,16 +132,16 @@ const PCMU_PAYLOAD_TYPE: u8 = 0;
 /// The payload type the offer gives Opus, the one str0m gives it.
 const OPUS_PAYLOAD_TYPE: u8 = 111;
 
-/// The payload type the offer gives Opus with the packet before repeated in each, the one str0m
-/// gives it.
-const OPUS_TWICE_PAYLOAD_TYPE: u8 = 63;
+/// The payload type the offer gives RED, which repeats in each Opus packet the one before
+/// (RFC 2198), the one str0m gives it.
+const OPUS_RED_PAYLOAD_TYPE: u8 = 63;
 
 /// Every payload type the offer gives audio.
 const AUDIO_PAYLOAD_TYPES: [u8; 4] = [
     G722_PAYLOAD_TYPE,
     PCMU_PAYLOAD_TYPE,
     OPUS_PAYLOAD_TYPE,
-    OPUS_TWICE_PAYLOAD_TYPE,
+    OPUS_RED_PAYLOAD_TYPE,
 ];
 
 /// How often the session reports the audio packets dropped at the full queue, at most.

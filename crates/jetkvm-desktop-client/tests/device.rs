@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use googletest::prelude::*;
 use jetkvm_desktop_client::address::DeviceAddress;
+use jetkvm_desktop_client::audio::UsbIdentity;
 use jetkvm_desktop_client::auth::{self, Login, LoginError};
 use jetkvm_desktop_client::discovery::{Kind, identify};
 use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage};
@@ -260,6 +261,26 @@ async fn answers_find_their_calls() -> googletest::Result<()> {
             }
         ))))
     );
+    Ok(())
+}
+
+/// Only a computer that says so is no USB device; one that knows no such call may be a JetKVM.
+#[gtest]
+#[tokio::test]
+async fn a_refused_call_tells_no_usb_identity() -> googletest::Result<()> {
+    let mut device = Device::start(DeviceOptions::default()).await?;
+    let (client, mut viewer) = session(&mut device).await?;
+    let (says_so, ()) = tokio::join!(UsbIdentity::fetch(&client.session), async {
+        if let Some(Event::Call(call)) = viewer.next().await {
+            call.succeed(&json!(null));
+        }
+    });
+    assert_that!(says_so, ok(none()));
+    // Dropping the call refuses it.
+    let (refused, ()) = tokio::join!(UsbIdentity::fetch(&client.session), async {
+        drop(viewer.next().await);
+    });
+    assert_that!(refused, err(matches_pattern!(CallError::Rpc(_))));
     Ok(())
 }
 

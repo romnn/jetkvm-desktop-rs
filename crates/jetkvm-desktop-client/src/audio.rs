@@ -15,9 +15,6 @@ use serde_json::json;
 
 use crate::session::{CallError, Session};
 
-/// The JSON-RPC error of a device that does not have the method called.
-const METHOD_NOT_FOUND: i64 = -32601;
-
 /// An audio codec the device sends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioCodec {
@@ -80,20 +77,15 @@ pub struct UsbIdentity {
 }
 
 impl UsbIdentity {
-    /// Reads the identity from the device's USB settings, `None` when it has no such settings:
-    /// a computer the client is connected to directly, without a JetKVM.
+    /// Reads the identity from the device's USB settings, `None` when it says that it is no USB
+    /// device, as a computer the client is connected to directly does.
     ///
     /// # Errors
     ///
     /// Returns [`CallError`] when the call fails or its answer is not understood.
     pub async fn fetch(session: &Session) -> Result<Option<Self>, CallError> {
-        match session.call("getUsbConfig", json!({})).await {
-            Ok(result) => serde_json::from_value(result)
-                .map(Some)
-                .map_err(CallError::Answer),
-            Err(CallError::Rpc(error)) if error.code == METHOD_NOT_FOUND => Ok(None),
-            Err(error) => Err(error),
-        }
+        let result = session.call("getUsbConfig", json!({})).await?;
+        serde_json::from_value(result).map_err(CallError::Answer)
     }
 }
 

@@ -112,10 +112,9 @@ impl System {
         mut feed: Feed,
     ) -> eyre::Result<Stream> {
         let Endpoint { key, rate, .. } = endpoint.endpoint();
-        let bytes_per_second = rate * 8;
+        // Whole frames of 8 bytes, or the server could begin a request between left and right.
         let bytes = |duration: Duration| {
-            u32::try_from(u128::from(bytes_per_second) * duration.as_millis() / 1000)
-                .unwrap_or(u32::MAX)
+            u32::try_from(u128::from(*rate) * duration.as_millis() / 1000 * 8).unwrap_or(u32::MAX)
         };
         let params = PlaybackStreamParams {
             sample_spec: SampleSpec {

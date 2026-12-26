@@ -29,6 +29,8 @@ pub struct Snapshot {
     /// The rate the device asks OS Services for, where the device has that setting.
     pub video_rate: Option<VideoRate>,
     pub audio: Option<AudioStatus>,
+    /// Whether the user muted the audio.
+    pub muted: bool,
     pub scaling: Scaling,
     /// The backend that decodes, once it decoded a picture.
     pub decoder: Option<&'static str>,

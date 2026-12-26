@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use jetkvm_desktop_client::session::{EncodedFrame, Session};
 use tokio::sync::{mpsc, watch};
 
-use crate::audio::{Player, Queues};
+use crate::audio::{AudioWorker, Sound};
 use crate::pipeline::{DecoderAttempt, DecoderOutput, DecoderWorker};
 use crate::tv::SessionTap;
 use crate::{UserEvent, WindowProxy};
@@ -86,8 +86,8 @@ pub enum News {
 pub struct Standby {
     pub session: Session,
     pub video: Receiver<EncodedFrame>,
-    /// What a player takes its sound from, unless the app is to play none.
-    pub sound: Option<Queues>,
+    /// Its sound, unless the app is to play none.
+    pub sound: Option<Sound>,
     pub tap: Arc<SessionTap>,
     /// When its device began to send video, which it does with a keyframe.
     pub started: Instant,
@@ -95,18 +95,18 @@ pub struct Standby {
 }
 
 /// Puts one session at a time in use: hands it to the window, its video to the decoder, its sound
-/// to a player, and both to the TVs.
+/// to the player, and both to the TVs.
 ///
 /// A session that has to make room is closed first, and the next one waits for its end.
 /// So the target has let go of every key and button before the next one takes input, and never do
 /// two feed the decoder, the TVs or the window.
 pub struct Switch {
     decoder: DecoderWorker,
+    /// `None` when the app is to play no sound.
+    player: Option<AudioWorker>,
     window: WindowProxy,
     standby: ByWay<Option<Standby>>,
     active: Option<Active>,
-    /// The player that started last.
-    player: Option<Player>,
     /// Tells the connections which way is in use.
     in_use: watch::Sender<Option<Way>>,
 }
@@ -125,15 +125,16 @@ struct Active {
 impl Switch {
     pub fn new(
         decoder: DecoderWorker,
+        player: Option<AudioWorker>,
         window: WindowProxy,
         in_use: watch::Sender<Option<Way>>,
     ) -> Self {
         Self {
             decoder,
+            player,
             window,
             standby: ByWay::default(),
             active: None,
-            player: None,
             in_use,
         }
     }
@@ -214,10 +215,9 @@ impl Switch {
             session: session.clone(),
             input_ready,
             output: Arc::clone(&output),
-            audio: sound.as_ref().map(|sound| sound.control.clone()),
         });
-        if let Some(sound) = sound {
-            self.player = sound.spawn(self.window.clone(), self.player.take());
+        if let (Some(player), Some(sound)) = (&self.player, sound) {
+            player.play(sound);
         }
         tap.set_in_use(true);
         self.decoder.attach(DecoderAttempt {

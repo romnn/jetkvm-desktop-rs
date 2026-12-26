@@ -1,8 +1,8 @@
 //! Plays the target's audio, which the device captures from its USB sound card, or which a
 //! computer the app is connected to directly captures itself.
 //!
-//! Each connection attempt has a player thread of its own, fed by the session through a
-//! bounded queue of encoded packets, so nothing of one attempt's audio reaches the next.
+//! One thread plays the audio of one session after the other, each from a bounded queue of its
+//! own, so nothing of one session's audio reaches the next.
 //! [`safety`] decides whether and where audio may play, so it never loops back through a
 //! JetKVM.
 //! See [ADR 13](../../../../adr/0013-audio-plays-only-where-it-cannot-loop.md).
@@ -34,18 +34,20 @@ cfg_select! {
     }
 }
 
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{Receiver, Sender, SyncSender};
 use std::time::Duration;
 
 use jetkvm_desktop_client::audio::{AudioCodec, EncodedAudio, UsbIdentity};
+use tokio::sync::oneshot;
 
 use crate::WindowProxy;
 
-/// How many encoded packets wait for the player at most, 80 ms of the shortest.
+/// How many encoded packets wait for the player at most: 160 ms from a JetKVM, and 80 ms of the
+/// shorter packets of Opus.
 const PACKET_QUEUE: usize = 8;
-
-/// How many controls wait for the player at most; it takes them every 20 ms.
-const CONTROL_QUEUE: usize = 8;
 
 /// What the connected device's settings say about its audio, as read once per session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,34 +62,10 @@ pub struct DeviceSettings {
 pub enum Identity {
     /// The USB identity of a JetKVM.
     Usb(UsbIdentity),
-    /// Nothing: it is a computer without a JetKVM.
+    /// Nothing, as it says: it is a computer the app is connected to directly.
     NoJetkvm,
     /// That could not be read.
     Unknown,
-}
-
-/// What the player is told.
-#[derive(Debug)]
-pub enum Control {
-    /// The device's settings were read.
-    Settings(DeviceSettings),
-    /// The user muted or unmuted playback.
-    SetMuted(bool),
-}
-
-/// A handle to a connection attempt's player.
-#[derive(Debug, Clone)]
-pub struct AudioControl {
-    controls: SyncSender<Control>,
-}
-
-impl AudioControl {
-    /// Tells the player `control`, unless it ended, which leaves nothing to control.
-    pub fn send(&self, control: Control) {
-        if let Err(TrySendError::Full(control)) = self.controls.try_send(control) {
-            tracing::warn!(?control, "the audio player is behind; dropped a control");
-        }
-    }
 }
 
 /// Where the audio goes.
@@ -103,7 +81,7 @@ pub enum Output {
     Off(String),
 }
 
-/// The state of a connection attempt's audio, for the settings.
+/// The state of a session's audio, for the settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioStatus {
     /// Whether the device sends audio, as its settings say.
@@ -111,8 +89,6 @@ pub struct AudioStatus {
     /// The codec the device sends, once audio arrived.
     pub codec: Option<AudioCodec>,
     pub output: Output,
-    /// Whether the user muted playback.
-    pub muted: bool,
 }
 
 impl AudioStatus {
@@ -120,8 +96,8 @@ impl AudioStatus {
     pub fn problem(&self) -> Option<String> {
         if self.enabled == Some(false) && self.codec.is_none() {
             return Some(
-                "Audio is off on the device. Turn it on in the JetKVM web interface, under \
-                 Audio & Camera."
+                "The target sends no audio. A JetKVM does once that is on in its web interface, \
+                 under Audio & Camera."
                     .into(),
             );
         }
@@ -133,73 +109,115 @@ impl AudioStatus {
     }
 }
 
-/// Creates the queues of one connection attempt's audio: the session's sender of packets,
-/// which is the only one, so the player ends with the session, and the player's queues.
-pub fn queues() -> (SyncSender<EncodedAudio>, Queues) {
-    let (packets, packet_receiver) = std::sync::mpsc::sync_channel(PACKET_QUEUE);
-    let (controls, control_receiver) = std::sync::mpsc::sync_channel(CONTROL_QUEUE);
-    let queues = Queues {
-        control: AudioControl { controls },
-        packets: packet_receiver,
-        controls: control_receiver,
-    };
-    (packets, queues)
+/// Creates the queue of one session's packets.
+///
+/// The session gets the only sender, so its audio ends with it.
+pub fn packets() -> (SyncSender<EncodedAudio>, Receiver<EncodedAudio>) {
+    std::sync::mpsc::sync_channel(PACKET_QUEUE)
 }
 
-/// The queues of a player that has not started yet.
-pub struct Queues {
-    /// What the connection and the window control the player through.
-    pub control: AudioControl,
-    packets: Receiver<EncodedAudio>,
-    controls: Receiver<Control>,
+/// One session's audio, for the [`AudioWorker`].
+pub struct Sound {
+    pub packets: Receiver<EncodedAudio>,
+    /// The device's settings, once they are read.
+    pub settings: oneshot::Receiver<DeviceSettings>,
 }
 
-/// A running player.
-pub struct Player {
-    thread: std::thread::JoinHandle<()>,
+/// The thread that plays each session's audio in turn, so that no two ever play at once.
+///
+/// Dropping the worker ends the thread once its session ended.
+pub struct AudioWorker {
+    sessions: Sender<Sound>,
 }
 
-impl Queues {
-    /// Starts the player on a thread of its own, which plays until the session drops its
-    /// packet sender, and reports to the `window`; returns `None` when the
-    /// thread cannot start, which leaves the audio silent.
+impl AudioWorker {
+    /// Starts the thread, which is silent while `muted` and reports to the `window`.
     ///
-    /// It waits for the player `before` to end, so that no two ever play at once.
-    pub fn spawn(self, window: WindowProxy, before: Option<Player>) -> Option<Player> {
-        let Self {
-            packets, controls, ..
-        } = self;
+    /// # Errors
+    ///
+    /// Returns the error of starting the thread.
+    pub fn spawn(muted: Arc<AtomicBool>, window: WindowProxy) -> std::io::Result<Self> {
+        let (sessions, queued) = std::sync::mpsc::channel();
         // The Linux backend waits for the sound server's answers on the runtime.
         let runtime = tokio::runtime::Handle::current();
-        let thread = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("audio".into())
             .spawn(move || {
                 let _entered = runtime.enter();
-                if let Some(before) = before {
-                    before.join();
+                for sound in queued {
+                    // A panic costs its session, not the thread.
+                    let played = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                        player::run(sound, &muted, &window);
+                    }));
+                    if played.is_err() {
+                        tracing::error!("the audio player panicked");
+                    }
                 }
-                // What arrived until now is too old to play.
-                while packets.try_recv().is_ok() {}
-                player::run(&packets, &controls, window);
-            })
-            .inspect_err(|err| tracing::error!(%err, "failed to start the audio thread"))
-            .ok()?;
-        Some(Player { thread })
+            })?;
+        Ok(Self { sessions })
+    }
+
+    /// Plays `sound` until its session ends, once the sessions before it have ended.
+    pub fn play(&self, sound: Sound) {
+        if self.sessions.send(sound).is_err() {
+            tracing::error!("the audio thread is gone");
+        }
     }
 }
 
-impl Player {
-    /// Waits for the player to end, which it does once the session ended, silencing its
-    /// output.
-    fn join(self) {
-        let Self { thread } = self;
-        if let Err(panic) = thread.join() {
-            let message = panic
-                .downcast_ref::<&str>()
-                .copied()
-                .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-                .unwrap_or("no message");
-            tracing::error!(message, "the audio thread panicked");
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{UserEvent, WindowGone};
+    use googletest::prelude::*;
+    use std::time::Instant;
+
+    /// The next session is played once the one before has ended, and nothing said of that one
+    /// comes after.
+    #[gtest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sessions_are_played_one_after_the_other() -> googletest::Result<()> {
+        let (reports, reported) = std::sync::mpsc::channel();
+        let window = WindowProxy::new(move |event| match event {
+            UserEvent::Audio(status) => reports.send(status).map_err(|_| WindowGone),
+            _ => Ok(()),
+        });
+        let worker = AudioWorker::spawn(Arc::default(), window)?;
+        let play = |enabled: bool| {
+            let (session, packets) = packets();
+            let (read, settings) = oneshot::channel();
+            // With an unknown identity, no output is opened.
+            read.send(DeviceSettings {
+                enabled: Some(enabled),
+                identity: Identity::Unknown,
+            })
+            .ok();
+            worker.play(Sound { packets, settings });
+            session
+        };
+        // Until the session's settings are in, its status says nothing of them.
+        let settled = || -> googletest::Result<bool> {
+            let limit = Instant::now() + Duration::from_secs(10);
+            loop {
+                let left = limit.saturating_duration_since(Instant::now());
+                let status: AudioStatus = reported.recv_timeout(left)?;
+                if let Some(enabled) = status.enabled {
+                    return Ok(enabled);
+                }
+            }
+        };
+
+        let _second = {
+            let _first = play(true);
+            let second = play(false);
+            expect_that!(settled()?, eq(true));
+            expect_that!(
+                reported.recv_timeout(Duration::from_millis(200)),
+                err(anything())
+            );
+            second
+        };
+        expect_that!(settled()?, eq(false));
+        Ok(())
     }
 }
