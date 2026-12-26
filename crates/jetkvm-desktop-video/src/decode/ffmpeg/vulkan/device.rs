@@ -18,6 +18,9 @@ const VIDEO_DECODE_H264: &CStr = c"VK_KHR_video_decode_h264";
 const VIDEO_DECODE_H265: &CStr = c"VK_KHR_video_decode_h265";
 const VIDEO_MAINTENANCE1: &CStr = c"VK_KHR_video_maintenance1";
 
+/// Intel's PCI vendor ID.
+const INTEL: u32 = 0x8086;
+
 /// `wgpu`'s family and each planned family get one queue.
 const QUEUE_PRIORITIES: [f32; 1] = [1.0];
 
@@ -72,6 +75,12 @@ fn probe(adapter: &hal::vulkan::Adapter) -> Option<VideoSupport> {
     let properties = unsafe { raw_instance.get_physical_device_properties(physical) };
     if properties.api_version < vk::API_VERSION_1_3 {
         tracing::debug!("vulkan device below 1.3; no vulkan video");
+        return None;
+    }
+    // Intel's driver for Windows decodes H.264 and H.265 to corrupted pictures and reports no error:
+    // <https://github.com/IGCIT/Intel-GPU-Community-Issue-Tracker-IGCIT/issues/1488>.
+    if cfg!(windows) && properties.vendor_id == INTEL {
+        tracing::debug!("no vulkan video with intel's driver for windows");
         return None;
     }
 

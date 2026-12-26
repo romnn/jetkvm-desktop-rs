@@ -37,6 +37,12 @@ Direct3D 12 is what it takes only where Vulkan offers no adapter of the best kin
   Any other, a Direct3D 12 one among them, gives the ordinary device and `d3d11va`, as before.
   Nothing about the choice of adapter, the surface or presenting changes, so a machine without
   Vulkan video keeps exactly what it had.
+- **Intel's GPUs keep `d3d11va`.**
+  FFmpeg's Vulkan decoder gives corrupted 8-bit H.264 and H.265 with Intel's Windows driver, without
+  an error, on an Arc A380, and Intel saw it on an A770 and a B580 too
+  ([the report](https://github.com/IGCIT/Intel-GPU-Community-Issue-Tracker-IGCIT/issues/1488), open
+  in December 2026).
+  Once a driver is out that decodes them right, the check in `device.rs` can go.
 - **One implementation:** the `vulkan` module moves from `decode/ffmpeg/linux/` to `decode/ffmpeg/`,
   unchanged.
   The modules of the two systems now list only the backends that read pictures back.
@@ -72,11 +78,7 @@ Three failures no fallback can catch, on Linux either:
   log.
 - **A driver that crashes or hangs inside a call:** a crash ends the app, and a hang stops the picture
   while the window keeps working (ADR 22).
-- **A driver that reports success with a wrong picture:** the app shows it.
-  Intel's Windows driver has done so: FFmpeg's Vulkan decoder gave corrupted 8-bit H.264 and H.265
-  on an Arc A380, which Intel saw too when it tried an A770 and a B580
-  ([the report](https://github.com/IGCIT/Intel-GPU-Community-Issue-Tracker-IGCIT/issues/1488),
-  still open in December 2026).
+- **A driver that reports success with a wrong picture:** the app shows it, as it would with Intel's.
 
 `--software-decoding` opens the ordinary device and no hardware decoder, and is the way around all
 three.
@@ -90,9 +92,8 @@ three.
   backend, as the HUD does.
 - On a laptop with two GPUs, Vulkan video decodes on the GPU that renders, the discrete one, where
   `d3d11va` decodes on the system's first adapter.
-- Vulkan video stays on by default everywhere, so a machine whose driver decodes wrongly, as Intel's
-  did on Arc, shows a broken picture where `d3d11va` showed a right one, until its user passes
-  `--software-decoding`, which is slower.
+- Another driver that decodes wrongly would show a broken picture where `d3d11va` showed a right one,
+  until its user passes `--software-decoding`, which is slower.
 
 ## References
 
