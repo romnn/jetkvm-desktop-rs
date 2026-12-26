@@ -57,9 +57,9 @@ pub fn run(target: &Target, runtime: &tokio::runtime::Runtime) -> eyre::Result<(
 async fn attach(session: &Session) -> eyre::Result<String> {
     wait_for_offer(session).await?;
     // Nobody watches a JetKVM's video in this session, which may last for hours.
-    // OS Services itself sends none, and refuses.
-    if let Err(err) = set_video_paused(session, true).await {
-        tracing::debug!(%err, "the device did not pause its video");
+    let has_jetkvm = session.device_state().borrow().video.guest_terminal;
+    if has_jetkvm && let Err(err) = set_video_paused(session, true).await {
+        tracing::debug!(%err, "the device keeps encoding video beside the terminal");
     }
     let size = Size::of_terminal()?;
     let mut terminal = Terminal::open(session, size.rows, size.columns)

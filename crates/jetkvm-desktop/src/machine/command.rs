@@ -162,8 +162,8 @@ fn act(
     result
 }
 
-/// Opens a session without video, logging in on the terminal to a device with a password,
-/// and waits until it takes calls.
+/// Opens a session for a machine command, logging in on the terminal to a device with a
+/// password, and waits until it takes calls.
 pub(super) fn open(
     target: &Target,
     interactive: bool,
