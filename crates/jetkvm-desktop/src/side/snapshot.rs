@@ -11,6 +11,7 @@ use jetkvm_desktop_video::{FrameSize, Scaling, TooLarge};
 
 use super::history::History;
 use crate::audio::AudioStatus;
+use crate::audio::microphone::{MicrophoneId, MicrophoneView};
 use crate::connection::Status;
 use crate::guest::Services;
 use crate::machine::{Controls, QuestionId};
@@ -33,6 +34,7 @@ pub struct Snapshot {
     pub audio: Option<AudioStatus>,
     /// Whether the user muted the audio.
     pub muted: bool,
+    pub microphone: MicrophoneView,
     pub scaling: Scaling,
     /// The backend that decodes, once it decoded a picture.
     pub decoder: Option<&'static str>,
@@ -134,6 +136,9 @@ pub enum Action {
     Scale(Scaling),
     SetVideoRate(VideoRate),
     SetMuted(bool),
+    /// Turns the microphone on for the session that the window showed.
+    TurnMicrophoneOn(MicrophoneId),
+    TurnMicrophoneOff,
     KeepOnTop(bool),
     /// Changes which way to the target the user wants.
     Prefer(Preference),

@@ -62,6 +62,11 @@ only = ["jetkvm-desktop"]
 reason = "Core Audio stays inside the app crate's audio module"
 
 [[tool.cargo.restrict]]
+crate = "objc2-av-foundation"
+only = ["jetkvm-desktop"]
+reason = "only the app crate records, and asks for the permission to"
+
+[[tool.cargo.restrict]]
 crate = "objc2-audio-toolbox"
 only = ["jetkvm-desktop"]
 reason = "Core Audio stays inside the app crate's audio module"

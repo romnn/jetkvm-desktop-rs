@@ -31,6 +31,8 @@ pub enum Event {
     Call(Call),
     /// It asked for a keyframe.
     KeyframeRequest,
+    /// It sent a bit of its microphone.
+    Voice(VoicePacket),
     /// It typed this in its terminal.
     TerminalInput(Vec<u8>),
     /// It sent this text on the channel of its terminal, such as the terminal's size.
@@ -48,6 +50,15 @@ pub struct VideoFrame {
     pub data: Arc<[u8]>,
     /// Whether the network loses its last packet, however often that is sent.
     pub loses_last_packet: bool,
+}
+
+/// A packet of a viewer's microphone.
+#[derive(Debug, Clone)]
+pub struct VoicePacket {
+    /// The place of its first sample in the session's voice, in samples of 48 kHz.
+    pub position: u64,
+    /// The payload.
+    pub data: Arc<[u8]>,
 }
 
 /// What the session is told to do.

@@ -20,11 +20,14 @@ pub fn encode_request(id: RequestId, method: &str, params: &Value) -> String {
     json!({"jsonrpc": "2.0", "method": method, "params": params, "id": id.0}).to_string()
 }
 
+/// The code of the error for a method that the device does not know.
+pub const METHOD_NOT_FOUND: i64 = -32601;
+
 /// The error object of a failed request.
 #[derive(Debug, Clone, PartialEq, Deserialize, thiserror::Error)]
 #[error("rpc error {code}: {message}")]
 pub struct RpcError {
-    /// The JSON-RPC error code, such as `-32601` for an unknown method.
+    /// The JSON-RPC error code, such as [`METHOD_NOT_FOUND`].
     pub code: i64,
     /// The error's short description.
     pub message: String,

@@ -21,6 +21,7 @@ use super::snapshot::Snapshot;
 use super::theme;
 use super::view::View;
 use crate::UserEvent;
+use crate::audio::microphone::{Light, MicrophoneId};
 use crate::machine::QuestionId;
 
 /// How long a frame that found nothing to draw on, as while the window is covered, waits
@@ -42,13 +43,20 @@ struct Waiting {
     snapshot: Arc<Snapshot>,
     size: PhysicalSize<u32>,
     input: RawInput,
-    /// The question on the screen.
-    question: Option<QuestionId>,
+    /// What is on the screen that a click must not be meant for by mistake.
+    shown: Shown,
     /// Whether the next frame may be presented, which only OpenGL under Wayland withholds.
     permission: Permission,
     /// Whether anything changed since the thread last looked.
     changed: bool,
     close: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Shown {
+    question: Option<QuestionId>,
+    /// Whose switch, and what a click on it does.
+    microphone: (Option<MicrophoneId>, Light),
 }
 
 /// Whether the next frame may be presented, where the compositor has to ask for it first.
@@ -68,7 +76,7 @@ impl Inbox {
                 snapshot: Arc::new(snapshot),
                 size,
                 input: RawInput::default(),
-                question: None,
+                shown: Shown::default(),
                 permission: Permission::Granted,
                 changed: true,
                 close: false,
@@ -170,12 +178,15 @@ impl Inbox {
     }
 
     /// Notes that `snapshot` is on the screen now. What was pressed before a question was there
-    /// to read is no answer to it.
+    /// to read is no answer to it, and turns no microphone on that was on or another session's then.
     fn shown(&self, snapshot: &Snapshot) {
         let question = snapshot.machine.question.as_ref();
-        let question = question.map(|question| question.id);
-        let before = std::mem::replace(&mut self.waiting.lock().question, question);
-        if before != question {
+        let shown = Shown {
+            question: question.map(|question| question.id),
+            microphone: (snapshot.microphone.switch, snapshot.microphone.light),
+        };
+        let before = std::mem::replace(&mut self.waiting.lock().shown, shown);
+        if before != shown {
             self.forget_presses();
         }
     }
@@ -466,9 +477,29 @@ mod tests {
             self.inbox.put_snapshot(snapshot);
         }
 
+        /// Shows a session with a microphone.
+        fn offer_microphone(&self, id: u64, light: Light) {
+            let mut snapshot = preview::snapshot(preview::State::Normal, Instant::now());
+            snapshot.microphone.switch = Some(MicrophoneId(id));
+            snapshot.microphone.light = light;
+            self.inbox.put_snapshot(snapshot);
+        }
+
         /// Draws until all input was used, and returns the answers given.
         fn answers(&mut self) -> Vec<(u64, bool)> {
-            let mut answers = Vec::new();
+            let answers = self
+                .actions()
+                .into_iter()
+                .filter_map(|action| match action {
+                    Action::Answer { question, send } => Some((question.0, send)),
+                    _ => None,
+                });
+            answers.collect()
+        }
+
+        /// Draws until all input was used, and returns what it did.
+        fn actions(&mut self) -> Vec<Action> {
+            let mut done = Vec::new();
             for _ in 0..8 {
                 let (snapshot, mut input) = self.inbox.take();
                 input.screen_rect = Some(egui::Rect::from_min_size(
@@ -481,17 +512,16 @@ mod tests {
                 });
                 output.textures_delta.clear();
                 self.inbox.shown(&snapshot);
-                for action in actions {
-                    if let Action::Answer { question, send } = action {
-                        answers.push((question.0, send));
-                    }
-                }
+                done.extend(actions);
             }
-            answers
+            done
         }
 
         fn place(&self, name: &str, id: u64) -> Option<egui::Pos2> {
-            let id = egui::Id::unique((name, QuestionId(id)));
+            self.place_of(egui::Id::unique((name, QuestionId(id))))
+        }
+
+        fn place_of(&self, id: egui::Id) -> Option<egui::Pos2> {
             Some(self.context.read_response(id)?.rect.center())
         }
 
@@ -551,5 +581,59 @@ mod tests {
         expect_that!(drawn.answers(), is_empty());
         drawn.input(vec![button(send, true), button(send, false)]);
         expect_that!(drawn.answers(), elements_are![eq(&(3, true))]);
+    }
+
+    /// A press on the switch of a session that is gone turns on no other session's microphone, and one that
+    /// was to turn it off never turns it on after it ended by itself.
+    /// Neither does it where the click comes just before the change is there to see.
+    #[gtest]
+    fn a_click_never_turns_on_what_it_was_not_made_for() {
+        let clicked = |before: (u64, Light), straddles: bool| {
+            let mut drawn = Drawn::new();
+            let (id, light) = before;
+            drawn.offer_microphone(id, light);
+            assert_that!(drawn.actions(), is_empty());
+            let Some(settings) = drawn.place_of(egui::Id::unique(("tab", "Settings"))) else {
+                panic!("the window has a tab for the settings");
+            };
+            drawn.input(vec![Event::PointerMoved(settings)]);
+            drawn.input(vec![button(settings, true), button(settings, false)]);
+            assert_that!(drawn.actions(), is_empty());
+            // The bar that says that it is on moves the settings down.
+            let place = |drawn: &Drawn, id, light| {
+                let id = egui::Id::unique(("microphone", MicrophoneId(id), light == Light::On));
+                let Some(place) = drawn.place_of(id) else {
+                    panic!("the settings have a switch for the microphone");
+                };
+                place
+            };
+            let switch = place(&drawn, id, light);
+            drawn.input(vec![Event::PointerMoved(switch), button(switch, true)]);
+            if straddles {
+                assert_that!(drawn.actions(), is_empty());
+            }
+            drawn.offer_microphone(2, Light::Off);
+            let released = if straddles {
+                // Where the new switch is, wherever that is.
+                assert_that!(drawn.actions(), is_empty());
+                place(&drawn, 2, Light::Off)
+            } else {
+                switch
+            };
+            drawn.input(vec![Event::PointerMoved(released), button(released, false)]);
+            assert_that!(drawn.actions(), is_empty());
+
+            // On the switch that is there to see, it counts.
+            let switch = place(&drawn, 2, Light::Off);
+            drawn.input(vec![Event::PointerMoved(switch)]);
+            drawn.input(vec![button(switch, true), button(switch, false)]);
+            drawn.actions()
+        };
+        for before in [(1, Light::Off), (1, Light::On), (2, Light::On)] {
+            for straddles in [true, false] {
+                let switched = matches_pattern!(Action::TurnMicrophoneOn(eq(&MicrophoneId(2))));
+                expect_that!(clicked(before, straddles), elements_are![switched]);
+            }
+        }
     }
 }

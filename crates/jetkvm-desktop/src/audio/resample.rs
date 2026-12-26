@@ -1,5 +1,5 @@
-//! Converts the codec's rate to the output's with rubato's windowed sinc resampler, at a
-//! ratio the playback buffer trims to follow the output's clock.
+//! Converts the codec's rate to the output's, and the microphone's to its codec's, with rubato's
+//! windowed sinc resampler, at a ratio the playback buffer trims to follow the output's clock.
 //!
 //! The filter is short, so it delays the audio by 2 ms for G.722 and 4 ms for PCMU, while it
 //! keeps the codec's band flat and removes the images that raising the rate leaves above it.
@@ -10,10 +10,10 @@ use rubato::{
     SincInterpolationParameters, WindowFunction,
 };
 
-/// The length of the sinc filter, in input samples, which sets the delay.
+/// The length of the sinc filter, in samples of the lower rate, which sets the delay.
 const SINC_LENGTH: usize = 64;
 
-/// The filter's cutoff, relative to the codec's Nyquist frequency.
+/// The filter's cutoff, relative to the Nyquist frequency of the lower rate, which is the codec's.
 ///
 /// rubato's automatic cutoff for this length, about 0.79, loses 29 dB at 7 kHz, the top of
 /// G.722's band.
@@ -27,34 +27,58 @@ const MAX_RELATIVE_RATIO: f64 = 1.002;
 /// How often a second the resampler takes samples: once for every 10 ms, the shortest packet.
 const CHUNKS_PER_SECOND: u32 = 100;
 
-/// A stereo resampler from a codec's rate to the output's, with its buffers.
-pub struct Resampler {
+/// A resampler for this many `CHANNELS`, with its buffers.
+pub struct Resampler<const CHANNELS: usize = 2> {
     sinc: Async<f32>,
     /// Frames that wait for a whole chunk.
-    pending: Vec<[f32; 2]>,
+    pending: Vec<[f32; CHANNELS]>,
     /// One chunk's output.
-    output: Vec<[f32; 2]>,
+    output: Vec<[f32; CHANNELS]>,
 }
 
-impl Resampler {
+impl<const CHANNELS: usize> Resampler<CHANNELS> {
     /// Starts a resampler from `input_rate` to `output_rate`, as if silence came before.
     pub fn new(input_rate: u32, output_rate: u32) -> Result<Self, ResamplerConstructionError> {
         let chunk = usize::try_from(input_rate / CHUNKS_PER_SECOND).unwrap_or(usize::MAX);
-        let parameters =
-            SincInterpolationParameters::new(SINC_LENGTH, WindowFunction::BlackmanHarris2)
-                .f_cutoff(CUTOFF);
+        Self::with_chunk(input_rate, output_rate, chunk, FixedAsync::Input)
+    }
+
+    /// The same, for packets of this many output `frames`: each comes as soon as there is input for
+    /// all of it.
+    pub fn for_packets(
+        input_rate: u32,
+        output_rate: u32,
+        frames: usize,
+    ) -> Result<Self, ResamplerConstructionError> {
+        Self::with_chunk(input_rate, output_rate, frames, FixedAsync::Output)
+    }
+
+    /// Takes or gives `chunk` frames at a time, depending on which side is `fixed`.
+    fn with_chunk(
+        input_rate: u32,
+        output_rate: u32,
+        chunk: usize,
+        fixed: FixedAsync,
+    ) -> Result<Self, ResamplerConstructionError> {
+        // The filter covers a span of the input, which has more samples in the same time at a
+        // higher rate.
+        let lowered = input_rate.div_ceil(output_rate).max(1);
+        let length = SINC_LENGTH * usize::try_from(lowered).unwrap_or(1);
+        let parameters = SincInterpolationParameters::new(length, WindowFunction::BlackmanHarris2)
+            .f_cutoff(CUTOFF);
         let sinc = Async::new_sinc(
             f64::from(output_rate) / f64::from(input_rate),
             MAX_RELATIVE_RATIO,
             &parameters,
             chunk,
-            2,
-            FixedAsync::Input,
+            CHANNELS,
+            fixed,
         )?;
-        let output = vec![[0.0; 2]; sinc.output_frames_max()];
+        let output = vec![[0.0; CHANNELS]; sinc.output_frames_max()];
+        let pending = Vec::with_capacity(sinc.input_frames_max() * 2);
         Ok(Self {
             sinc,
-            pending: Vec::with_capacity(chunk * 2),
+            pending,
             output,
         })
     }
@@ -78,7 +102,7 @@ impl Resampler {
 
     /// Converts `input`, handing each output frame to `emit`; frames short of a whole chunk
     /// wait for the next call.
-    pub fn process(&mut self, input: &[[f32; 2]], mut emit: impl FnMut([f32; 2])) {
+    pub fn process(&mut self, input: &[[f32; CHANNELS]], mut emit: impl FnMut([f32; CHANNELS])) {
         self.pending.extend_from_slice(input);
         let mut consumed = 0;
         loop {
@@ -87,11 +111,12 @@ impl Resampler {
                 break;
             };
             let output_length = self.output.len();
-            let converted = InterleavedSlice::new(chunk.as_flattened(), 2, needed)
+            let converted = InterleavedSlice::new(chunk.as_flattened(), CHANNELS, needed)
                 .ok()
                 .and_then(|chunk| {
                     let output = self.output.as_flattened_mut();
-                    let mut output = InterleavedSlice::new_mut(output, 2, output_length).ok()?;
+                    let mut output =
+                        InterleavedSlice::new_mut(output, CHANNELS, output_length).ok()?;
                     self.sinc
                         .process_into_buffer(&chunk, &mut output, None)
                         .ok()
@@ -226,8 +251,40 @@ mod tests {
     /// The filter delays G.722 by 2 ms and PCMU by 4 ms.
     #[test]
     fn the_filter_delays_a_few_milliseconds() -> color_eyre::eyre::Result<()> {
-        assert_that!(Resampler::new(16_000, 48_000)?.delay(), eq(96));
-        assert_that!(Resampler::new(8_000, 48_000)?.delay(), eq(192));
+        assert_that!(<Resampler>::new(16_000, 48_000)?.delay(), eq(96));
+        assert_that!(<Resampler>::new(8_000, 48_000)?.delay(), eq(192));
+        Ok(())
+    }
+
+    /// Lowering the rate of a microphone keeps what the lower one has room for, and folds nothing
+    /// above that back into it.
+    #[test]
+    fn lowering_the_rate_folds_nothing_back() -> color_eyre::eyre::Result<()> {
+        let level = |frequency: f64| -> color_eyre::eyre::Result<f64> {
+            let mut resampler = Resampler::for_packets(96_000, 48_000, 480)?;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "a tone's samples need only f32's precision"
+            )]
+            let tone: Vec<[f32; 1]> = (0..96_000)
+                .map(|index| [(TAU * frequency * f64::from(index) / 96_000.0).sin() as f32])
+                .collect();
+            let (mut loudest, mut made) = (0.0_f32, 0);
+            resampler.process(&tone, |[sample]| {
+                made += 1;
+                // Past the filter's start
+                if made > 4_800 {
+                    loudest = loudest.max(sample.abs());
+                }
+            });
+            Ok(20.0 * f64::from(loudest).log10())
+        };
+        for heard in [300.0, 3_000.0, 19_500.0] {
+            assert_that!(level(heard)?.abs(), lt(1.0), "{heard} Hz");
+        }
+        for folded in [27_000.0, 36_000.0, 45_000.0] {
+            assert_that!(level(folded)?, lt(-60.0), "{folded} Hz");
+        }
         Ok(())
     }
 

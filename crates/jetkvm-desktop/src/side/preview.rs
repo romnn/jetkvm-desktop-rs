@@ -15,6 +15,7 @@ use super::history::{History, Values};
 use super::snapshot::{Absence, Picture, Snapshot, Stream, WayState, Ways};
 use super::theme;
 use super::view::View;
+use crate::audio::microphone::{Light, MicrophoneId, MicrophoneView};
 use crate::audio::{AudioStatus, Output};
 use crate::guest::{Services, TOO_LONG_THERE};
 use crate::machine::{Controls, Question, QuestionId};
@@ -140,6 +141,10 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
             output: Output::Waiting,
         }),
         muted: false,
+        microphone: MicrophoneView {
+            switch: Some(MicrophoneId::default()),
+            ..MicrophoneView::default()
+        },
         scaling: Scaling::Bilinear,
         decoder: Some("vulkan"),
         address: "192.168.1.50".into(),
@@ -241,6 +246,16 @@ pub fn draw(
     Ok(())
 }
 
+/// The window without a TV, and with its microphone in this state.
+fn without_tv(normal: &Snapshot, light: Light, note: Option<&str>) -> Snapshot {
+    let mut snapshot = normal.clone();
+    snapshot.tv = tv::State::Off;
+    snapshot.tv_on = false;
+    snapshot.microphone.light = light;
+    snapshot.microphone.note = note.map(Into::into);
+    snapshot
+}
+
 /// Writes every state and tab, light and dark, to `target/side-window`.
 #[test]
 #[ignore = "draws on a GPU, for a person to look at"]
@@ -291,9 +306,10 @@ fn draw_the_side_window() -> eyre::Result<()> {
     let mut computer = snapshot(State::WithoutJetkvm, start);
     computer.tv = tv::State::Off;
     computer.tv_on = false;
-    let mut both = normal.clone();
-    both.tv = tv::State::Off;
-    both.tv_on = false;
+    let heard = "The target hears Built-in Audio Analog Stereo.";
+    let heard = without_tv(&normal, Light::On, Some(heard));
+    let ending = without_tv(&normal, Light::Stopping, None);
+    let mut both = without_tv(&normal, Light::Off, None);
     both.ways = Some(Ways {
         preference: Preference::Automatic,
         direct: WayState {
@@ -329,6 +345,9 @@ fn draw_the_side_window() -> eyre::Result<()> {
         write("settings-playing", &[settings], &plays)?;
         write("settings-failed", &[settings], &fails)?;
         write_at(LEAST_SIZE, "settings-unsaved", &[settings], &unsaved)?;
+        write("microphone", &[], &heard)?;
+        write("settings-microphone", &[settings], &heard)?;
+        write("settings-microphone-ending", &[settings], &ending)?;
         write("confirmation", &[], &asking)?;
         write("without-jetkvm", &[], &computer)?;
         write("settings-without-jetkvm", &[pos2(215.0, 22.0)], &computer)?;

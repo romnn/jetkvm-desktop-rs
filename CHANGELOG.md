@@ -57,6 +57,10 @@
 - **A hint when macOS may keep the video off the local network:** through a VPN such as Tailscale, it
   arrives later, so the log and the side window say what to allow before you connect again.
   Nobody has tried it on a Mac yet.
+- **Your microphone reaches the target,** for a call there, when you turn it on in the settings.
+  It is off again with every new connection and once you close the side window, which says in red while
+  it is on.
+  It works with a direct connection to Linux.
 - **The clipboard and dropped files on targets that run IP-KVM OS Services,** and their shell in
   your own terminal with `jetkvm-desktop machine terminal`, with or without a JetKVM in between.
   The settings also set the bitrate and frame rate of their video, where a lower rate can keep the picture and the input from falling behind over a slow path.

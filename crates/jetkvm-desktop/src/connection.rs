@@ -948,7 +948,8 @@ mod tests {
                 | Event::KeyframeRequest
                 | Event::TerminalInput(_)
                 | Event::TerminalText(_)
-                | Event::FileData(_) => {}
+                | Event::FileData(_)
+                | Event::Voice(_) => {}
             }
         }
         tell(Seen::Left)?;

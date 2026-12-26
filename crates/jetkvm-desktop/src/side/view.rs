@@ -8,8 +8,9 @@ use egui::{Align2, Color32, CornerRadius, Id, Rect, Response, Sense, Ui, pos2, v
 use super::history::SPAN;
 use super::metrics::Metrics;
 use super::snapshot::{Action, Snapshot};
-use super::theme::{Face, Palette, mix};
+use super::theme::{Face, Palette, ink_on, mix};
 use super::{power, settings};
+use crate::audio::microphone::Light;
 use crate::machine::Question;
 
 /// The space between the window's edge and its text, in points.
@@ -22,6 +23,9 @@ pub const TEXT: f32 = 13.0;
 pub const SMALL: f32 = 11.0;
 
 const TABS_HEIGHT: f32 = 29.0;
+
+/// The bar that says the microphone is on.
+const BAR_HEIGHT: f32 = 28.0;
 
 const ROW_HEIGHT: f32 = 38.0;
 
@@ -72,7 +76,17 @@ impl View {
         );
         self.tabs(ui, tabs, snapshot.has_jetkvm, &palette);
 
-        let page = Rect::from_min_max(pos2(window.left(), tabs.bottom() + 8.0), window.max);
+        let mut top = tabs.bottom() + 8.0;
+        if let Some(text) = snapshot.microphone.light.text() {
+            let size = vec2(tabs.width(), BAR_HEIGHT);
+            let bar = Rect::from_min_size(pos2(tabs.left(), top), size);
+            let can_end = snapshot.microphone.light == Light::On;
+            if microphone_bar(ui, bar, text, can_end, &palette) {
+                actions.push(Action::TurnMicrophoneOff);
+            }
+            top = bar.bottom() + 8.0;
+        }
+        let page = Rect::from_min_max(pos2(window.left(), top), window.max);
         ui.scope_builder(egui::UiBuilder::new().max_rect(page), |ui| {
             ui.set_clip_rect(page);
             if self.tab == Tab::Settings {
@@ -150,6 +164,41 @@ impl View {
             );
         }
     }
+}
+
+/// Draws in `rect`, whichever tab is open, what the microphone does; returns whether the user clicked
+/// it to turn the microphone off, where it `can_end`.
+fn microphone_bar(ui: &Ui, rect: Rect, text: &str, can_end: bool, palette: &Palette) -> bool {
+    let fill = palette.trouble;
+    let ink = ink_on(fill);
+    ui.painter().rect_filled(rect, CornerRadius::same(9), fill);
+    let left = rect.left_center() + vec2(14.0, 0.0);
+    ui.painter().circle_filled(left, 4.0, ink);
+    let start = left + vec2(12.0, 0.0);
+    write(
+        ui,
+        start,
+        Align2::LEFT_CENTER,
+        text,
+        Face::Semibold,
+        TEXT,
+        ink,
+    );
+    if !can_end {
+        return false;
+    }
+    let end = rect.right_center() - vec2(14.0, 0.0);
+    write(
+        ui,
+        end,
+        Align2::RIGHT_CENTER,
+        "Turn off",
+        Face::Regular,
+        TEXT,
+        ink,
+    );
+    let id = Id::unique("microphone bar");
+    ui.interact(rect, id, Sense::click()).clicked()
 }
 
 /// Writes `text` in one style, with its `anchor` at `position`; returns where it is.

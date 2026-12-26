@@ -1,7 +1,7 @@
 //! A stand-in for a JetKVM device, for tests and to try the app without one.
 //!
 //! It speaks the device's side of what the client crate implements: the login, signaling, WebRTC
-//! with video, JSON-RPC, HID input, the terminal and dropped files.
+//! with video, the viewer's microphone, JSON-RPC, HID input, the terminal and dropped files.
 //! [`Device`] listens and lets viewers in, one at a time as a device does, and each [`Viewer`]
 //! hands over what its viewer sends.
 //!
@@ -27,7 +27,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 pub use hid::HidInput;
-pub use viewer::{Call, Event, FILE_CHANNEL, VideoFrame, Viewer};
+pub use viewer::{Call, Event, FILE_CHANNEL, VideoFrame, Viewer, VoicePacket};
 
 use connection::Seat;
 use login::Lock;

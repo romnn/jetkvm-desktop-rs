@@ -1,4 +1,4 @@
-//! Audio output on Windows, through WASAPI.
+//! Audio output and the microphone on Windows, through WASAPI.
 //!
 //! The default endpoint qualifies only when the device it belongs to is a codec on the
 //! computer's High Definition Audio link, onboard or the GPU's HDMI and DisplayPort, whose
@@ -9,22 +9,32 @@
 //! The stream is opened on that endpoint itself, so a later change of the default cannot
 //! move it.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use color_eyre::eyre::{self, OptionExt as _};
 use cpal::traits::{DeviceTrait as _, HostTrait as _, StreamTrait as _};
-use cpal::{BufferSize, FromSample, SampleFormat, SizedSample, StreamConfig, SupportedBufferSize};
+use cpal::{
+    BufferSize, ErrorKind, FromSample, InputStreamTimestamp, Sample as _, SampleFormat,
+    SizedSample, StreamConfig, SupportedBufferSize, SupportedStreamConfig,
+};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_Get_Device_IDW, CM_Get_Parent, CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CR_SUCCESS,
     MAX_DEVICE_ID_LEN,
 };
 use windows::core::PCWSTR;
 
+use super::microphone::{Input, Sink};
 use super::playout::Feed;
 use super::safety::{Descriptor, Endpoint, Hardware, SafeEndpoint, UsbIds, usb_id};
 
 /// The instance ID prefix of devices on the computer's own audio controller.
 const LOCAL_NOT_USB: &str = r"HDAUDIO\";
+
+/// The instance ID prefix of Intel's Smart Sound devices, and what those have in it that are on USB; the
+/// others are the computer's own, such as the microphones of a laptop.
+const SMART_SOUND: &str = r"INTELAUDIO\";
+const SMART_SOUND_USB: &str = "LINKTYPE_06";
 
 /// The instance ID prefix of USB devices and their interfaces.
 const USB: &str = r"USB\";
@@ -39,6 +49,24 @@ const START_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct Stream {
     #[expect(dead_code, reason = "dropping the stream stops it")]
     stream: cpal::Stream,
+}
+
+/// A recording, which holds its microphone until dropped.
+pub type Recording = cpal::Stream;
+
+impl Input for Recording {
+    fn start(&self) -> eyre::Result<()> {
+        Ok(self.play()?)
+    }
+}
+
+/// Lets the user decide whether the app may use a microphone, where the system asks for that.
+#[expect(
+    clippy::unused_async,
+    reason = "every platform shares this signature, and macOS asks the user"
+)]
+pub async fn permission() -> eyre::Result<()> {
+    Ok(())
 }
 
 /// An audio endpoint, pinned to itself rather than to the default.
@@ -62,28 +90,45 @@ impl System {
 
     /// Returns the default endpoint, with the sound hardware of this computer it plays on.
     pub fn default_output(&self) -> eyre::Result<Option<Endpoint<EndpointKey>>> {
-        let Some(default) = self.host.default_output_device() else {
-            return Ok(None);
-        };
+        let default = self.host.default_output_device();
+        default
+            .map(|default| self.endpoint(&default, cpal::Device::default_output_config))
+            .transpose()
+    }
+
+    /// Returns the default microphone, with the sound hardware of this computer it belongs to.
+    pub fn default_microphone(&self) -> eyre::Result<Option<Endpoint<EndpointKey>>> {
+        let default = self.host.default_input_device();
+        default
+            .map(|default| self.endpoint(&default, cpal::Device::default_input_config))
+            .transpose()
+    }
+
+    /// Identifies the endpoint that is the `default` now, whose `config` this reads.
+    fn endpoint(
+        &self,
+        default: &cpal::Device,
+        config: fn(&cpal::Device) -> Result<SupportedStreamConfig, cpal::Error>,
+    ) -> eyre::Result<Endpoint<EndpointKey>> {
         // The default device follows the system's default; the enumerated one with its ID
         // stays on this endpoint.
         let id = default.id()?;
         let device = self
             .host
             .device_by_id(&id)
-            .ok_or_eyre("the default output went away")?;
-        let config = device.default_output_config()?;
+            .ok_or_eyre("the default device went away")?;
+        let rate = config(&device)?.sample_rate();
         let name = device.description()?.name().to_owned();
         let hardware = match parent_instance(id.id()) {
             Some(parent) => classify(&parent),
-            None => Hardware::Other("its device could not be found".into()),
+            None => Hardware::Unidentified("its device could not be found".into()),
         };
-        Ok(Some(Endpoint {
+        Ok(Endpoint {
             key: device,
             name,
-            rate: config.sample_rate(),
+            rate,
             hardware,
-        }))
+        })
     }
 
     /// Plays `feed` on `endpoint`.
@@ -96,17 +141,7 @@ impl System {
             key: device, rate, ..
         } = endpoint.endpoint();
         let supported = device.default_output_config()?;
-        let period =
-            u32::try_from(u128::from(*rate) * PERIOD.as_millis() / 1000).unwrap_or(u32::MAX);
-        let buffer_size = match supported.buffer_size() {
-            SupportedBufferSize::Range { min, max } => BufferSize::Fixed(period.clamp(*min, *max)),
-            SupportedBufferSize::Unknown => BufferSize::Default,
-        };
-        let config = StreamConfig {
-            channels: supported.channels(),
-            sample_rate: *rate,
-            buffer_size,
-        };
+        let config = config(&supported, *rate);
         let stream = match supported.sample_format() {
             SampleFormat::F32 => build::<f32>(device, config, feed),
             SampleFormat::I16 => build::<i16>(device, config, feed),
@@ -116,6 +151,44 @@ impl System {
         }?;
         stream.play()?;
         Ok(Stream { stream })
+    }
+
+    /// Prepares to record the first channel of `microphone` into `sink`.
+    #[expect(
+        clippy::unused_self,
+        reason = "every platform shares this signature, and on Linux the connection opens it"
+    )]
+    pub fn record(
+        self,
+        microphone: &SafeEndpoint<EndpointKey>,
+        sink: Sink,
+    ) -> eyre::Result<Recording> {
+        let Endpoint {
+            key: device, rate, ..
+        } = microphone.endpoint();
+        let supported = device.default_input_config()?;
+        let config = config(&supported, *rate);
+        Ok(match supported.sample_format() {
+            SampleFormat::F32 => build_recording::<f32>(device, config, sink),
+            SampleFormat::I16 => build_recording::<i16>(device, config, sink),
+            SampleFormat::I32 => build_recording::<i32>(device, config, sink),
+            SampleFormat::I24 => build_recording::<cpal::I24>(device, config, sink),
+            other => eyre::bail!("the microphone's sample format {other} is not supported"),
+        }?)
+    }
+}
+
+/// The configuration that the system `supported` at this `rate`, with a short period.
+fn config(supported: &SupportedStreamConfig, rate: u32) -> StreamConfig {
+    let period = u32::try_from(u128::from(rate) * PERIOD.as_millis() / 1000).unwrap_or(u32::MAX);
+    let buffer_size = match supported.buffer_size() {
+        SupportedBufferSize::Range { min, max } => BufferSize::Fixed(period.clamp(*min, *max)),
+        SupportedBufferSize::Unknown => BufferSize::Default,
+    };
+    StreamConfig {
+        channels: supported.channels(),
+        sample_rate: rate,
+        buffer_size,
     }
 }
 
@@ -135,8 +208,38 @@ fn build<T: SizedSample + FromSample<f32>>(
     )
 }
 
+fn build_recording<T: SizedSample>(
+    device: &cpal::Device,
+    config: StreamConfig,
+    mut sink: Sink,
+) -> Result<cpal::Stream, cpal::Error>
+where
+    f32: FromSample<T>,
+{
+    let channels = usize::from(config.channels).max(1);
+    let rate = config.sample_rate;
+    let signs = Arc::clone(&sink.signs);
+    device.build_input_stream(
+        config,
+        move |input: &[T], info| {
+            let InputStreamTimestamp { callback, capture } = info.timestamp();
+            let first = input.iter().step_by(channels);
+            let first = first.map(|&sample| f32::from_sample(sample));
+            sink.write(rate, Some(callback.duration_since(capture)), first);
+        },
+        move |err| match err.kind() {
+            // The recording goes on after these.
+            ErrorKind::Xrun | ErrorKind::RealtimeDenied => {
+                tracing::debug!(%err, "the microphone stumbled");
+            }
+            _ => signs.fail(err),
+        },
+        Some(START_TIMEOUT),
+    )
+}
+
 /// Decides what sound hardware of this computer an endpoint of the device with instance ID
-/// `parent` plays on.
+/// `parent` is.
 fn classify(parent: &str) -> Hardware {
     let upper = parent.to_ascii_uppercase();
     if upper.starts_with(LOCAL_NOT_USB) {
@@ -145,7 +248,7 @@ fn classify(parent: &str) -> Hardware {
     if let Some(device) = upper.strip_prefix(USB) {
         // Windows keeps no manufacturer string of a USB device.
         return usb_ids(device).map_or_else(
-            || Hardware::Other(format!("its USB device {parent} names no IDs")),
+            || Hardware::Unidentified(format!("its USB device {parent} names no IDs")),
             |ids| {
                 Hardware::LocalUsb(Descriptor {
                     ids,
@@ -153,6 +256,11 @@ fn classify(parent: &str) -> Hardware {
                 })
             },
         );
+    }
+    if upper.starts_with(SMART_SOUND) && upper.contains(SMART_SOUND_USB) {
+        return Hardware::Unidentified(format!(
+            "Intel's driver for USB audio, {parent}, does not say which device it is"
+        ));
     }
     Hardware::Other(format!(
         "it belongs to {parent}, neither the computer's audio controller nor USB"
@@ -233,17 +341,27 @@ mod tests {
             eq(&usb(0x2717, 0x5086))
         );
 
+        // A laptop's own microphones, a headset and a virtual device
         for parent in [
-            r"INTELAUDIO\CTLR_DEV_51C8&LINKTYPE_06&DEVTYPE_06&VEN_8086&DEV_AE50\5&2b5a&0&0600",
+            r"INTELAUDIO\CTLR_DEV_51C8&LINKTYPE_02&DEVTYPE_00&VEN_8086&DEV_AE20\5&2b5a&0&0000",
             r"BTHHFENUM\{0000111e-0000-1000-8000-00805f9b34fb}",
             r"ROOT\MEDIA\0000",
+        ] {
+            assert_that!(
+                classify(parent),
+                matches_pattern!(Hardware::Other(anything()))
+            );
+        }
+
+        for parent in [
+            r"INTELAUDIO\CTLR_DEV_51C8&LINKTYPE_06&DEVTYPE_06&VEN_8086&DEV_AE50\5&2b5a&0&0600",
             r"USB\ROOT_HUB30\4&1b8d&0&0",
             r"USB\VID_1D6B&PID_+104\1",
             r"USB\VID_1D6B&PID_0104",
         ] {
             assert_that!(
                 classify(parent),
-                matches_pattern!(Hardware::Other(anything()))
+                matches_pattern!(Hardware::Unidentified(anything()))
             );
         }
     }

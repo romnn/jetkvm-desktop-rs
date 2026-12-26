@@ -3,7 +3,8 @@
 //! [`Session::connect`] opens the signaling WebSocket, exchanges the offer and answer, and
 //! spawns one task that owns the UDP socket, the str0m peer connection, the data channels,
 //! the HID queue and the pending calls.
-//! Video and audio leave the task encoded, each through a bounded queue of its own.
+//! Video and audio leave the task encoded, each through a bounded queue of its own, and the user's
+//! voice enters it through another.
 //! Everything of the session ends with that task: a reconnect is a new [`Session`].
 
 mod calls;
@@ -26,7 +27,9 @@ use serde_json::Value;
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 use str0m::channel::{ChannelConfig, ChannelData, ChannelId, Reliability};
 use str0m::format::{Codec, FormatParams};
-use str0m::media::{Direction, Frequency, KeyframeRequestKind, MediaData, MediaKind, Mid, Pt};
+use str0m::media::{
+    Direction, Frequency, KeyframeRequestKind, MediaData, MediaKind, MediaTime, Mid, Pt,
+};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 use tokio::net::{TcpStream, UdpSocket};
@@ -44,6 +47,7 @@ use crate::discovery::Kind;
 use crate::guest::VideoRate;
 use crate::hid::{ClientMessage, DeviceMessage};
 use crate::http;
+use crate::microphone::{Carried, Voice, VoicePacket, VoiceTime};
 use crate::rpc::{Incoming, RpcError};
 use crate::signaling::{self, DeviceSignal};
 use crate::state::DeviceState;
@@ -455,6 +459,7 @@ enum Command {
         permit: Option<OwnedSemaphorePermit>,
     },
     Close(CloseReason),
+    Voice(Carried),
 }
 
 /// A handle to a running session.
@@ -466,6 +471,7 @@ pub struct Session {
     commands: mpsc::UnboundedSender<Command>,
     /// Asks for a keyframe, once however often it is asked before the task sends the request.
     keyframe: Arc<Notify>,
+    takes_voice: bool,
     /// The calls and channels that may still be started, of [`MAX_REQUESTS`].
     requests: Arc<Semaphore>,
     hid: Arc<HidQueue>,
@@ -489,6 +495,7 @@ impl std::fmt::Debug for Command {
             Self::ChannelSend { id, .. } => write!(formatter, "ChannelSend({id:?})"),
             Self::CloseChannel { id, .. } => write!(formatter, "CloseChannel({id:?})"),
             Self::Close(reason) => write!(formatter, "Close({reason:?})"),
+            Self::Voice(_) => write!(formatter, "Voice"),
         }
     }
 }
@@ -535,7 +542,8 @@ impl Session {
     ///
     /// With `audio`, the offer asks the device for its audio, which goes to `audio` without
     /// ever blocking either: when the queue is full, the session drops the newest packet.
-    /// Without it, the offer has no audio at all.
+    /// The same line of the offer takes the user's voice to a computer.
+    /// Without `audio`, the offer has neither.
     ///
     /// # Errors
     ///
@@ -559,19 +567,7 @@ impl Session {
                 options.login.as_ref(),
             )))
             .await?;
-        let (device_version, kind) = setup
-            .step(async {
-                loop {
-                    if let DeviceSignal::Metadata {
-                        device_version,
-                        kind,
-                    } = next_signal(&mut socket).await?
-                    {
-                        break Ok((device_version, kind));
-                    }
-                }
-            })
-            .await?;
+        let (device_version, kind) = setup.step(introduction(&mut socket)).await?;
         tracing::info!(%device_version, "signaling connected");
         // The version of a JetKVM is that of its firmware, which says nothing about this.
         if kind == Kind::Computer {
@@ -593,7 +589,7 @@ impl Session {
             channels,
             sdp,
             pending,
-        }) = create_offer(&mut rtc, takes_video, audio)
+        }) = create_offer(&mut rtc, kind, takes_video, audio)
         else {
             return Err(ConnectError::Ended(CloseReason::lost("nothing to offer")));
         };
@@ -604,6 +600,7 @@ impl Session {
             .step(accept_answer(&mut socket, &mut rtc, pending))
             .await?;
 
+        let voice_payload_type = voice_payload_type(&rtc, audio.as_ref());
         let (commands, command_receiver) = mpsc::unbounded_channel();
         let (events, event_receiver) = mpsc::unbounded_channel();
         let keyframe = Arc::new(Notify::new());
@@ -629,6 +626,9 @@ impl Session {
             video,
             lost: false,
             audio,
+            voice_payload_type,
+            voice: None,
+            voice_time: VoiceTime::new(),
             statistics: options.statistics.then(|| Collector::new(published)),
             device_state: device_state.clone(),
             events,
@@ -645,6 +645,7 @@ impl Session {
                 kind,
                 commands,
                 keyframe,
+                takes_voice: voice_payload_type.is_some(),
                 requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
                 hid,
                 statistics: statistics_cell,
@@ -668,6 +669,22 @@ impl Session {
     /// [`CloseReason::Disconnected`] rather than queue reports without bound.
     pub fn send_hid(&self, message: ClientMessage) {
         self.hid.admit(message);
+    }
+
+    /// Whether the device agreed to take the user's voice.
+    #[must_use]
+    pub fn takes_voice(&self) -> bool {
+        self.takes_voice
+    }
+
+    /// Opens a way for the user's voice to the device, and ends the one before.
+    ///
+    /// It has ended already when the session has.
+    #[must_use]
+    pub fn open_voice(&self) -> Voice {
+        let voice = Voice::new();
+        self.send(Command::Voice(Carried(voice.clone())));
+        voice
     }
 
     /// Calls a JSON-RPC method on the device.
@@ -789,6 +806,7 @@ impl Session {
             kind: Kind::JetKvm,
             commands,
             keyframe: Arc::default(),
+            takes_voice: false,
             requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
             hid: Arc::default(),
             statistics,
@@ -826,18 +844,42 @@ struct Offer {
     pending: SdpPendingOffer,
 }
 
+/// Waits for a packet of the user's voice, for ever while there is no way for one.
+async fn packet_arrived(voice: Option<Voice>) {
+    match voice {
+        Some(voice) => voice.arrived().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Returns the payload type for the user's voice, if the answer took Opus and listens on the audio
+/// line.
+fn voice_payload_type(rtc: &Rtc, audio: Option<&AudioStream>) -> Option<Pt> {
+    let line = rtc.media(audio?.mid)?;
+    let opus = Pt::from(OPUS_PAYLOAD_TYPE);
+    let listens = line.direction().is_sending() && !line.disabled();
+    (listens && line.remote_pts().contains(&opus)).then_some(opus)
+}
+
 /// Adds the media lines and the control channels to `rtc`, the video line only when it
 /// `takes_video` and the audio line only with `audio`, and creates the offer.
+///
+/// Only a computer is offered the user's voice on the audio line.
 fn create_offer(
     rtc: &mut Rtc,
+    kind: Kind,
     takes_video: bool,
     audio: Option<SyncSender<EncodedAudio>>,
 ) -> Option<Offer> {
     let mut change = rtc.sdp_api();
     let video_mid = takes_video
         .then(|| change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None));
+    let direction = match kind {
+        Kind::JetKvm => Direction::RecvOnly,
+        Kind::Computer => Direction::SendRecv,
+    };
     let audio = audio.map(|packets| AudioStream {
-        mid: change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None),
+        mid: change.add_media(MediaKind::Audio, direction, None, None, None),
         packets,
         lost: false,
         dropped: 0,
@@ -903,6 +945,10 @@ struct Peer {
     /// Whether frames were lost since the last one the decoder took.
     lost: bool,
     audio: Option<AudioStream>,
+    /// How the device wants the user's voice marked, if it takes any.
+    voice_payload_type: Option<Pt>,
+    voice: Option<Carried>,
+    voice_time: VoiceTime,
     /// What the session collects for its [`Statistics`], while it does.
     statistics: Option<Collector>,
     /// What the device last reported.
@@ -975,6 +1021,7 @@ impl Peer {
             opened.end(ChannelEnd::SessionEnded(reason.clone()));
         }
         self.hid.close();
+        self.voice = None;
         // A session this side or another client ended can still release what it holds.
         if matches!(
             reason,
@@ -1031,6 +1078,7 @@ impl Peer {
                 .flatten()
                 .fold(sleep_deadline, Instant::min);
             let keys_held = self.delivered.keys_held();
+            let voice = self.voice.as_ref().map(|Carried(voice)| voice.clone());
             let result = tokio::select! {
                 received = udp.recv_from(buffer) => match received {
                     Ok((length, source)) => {
@@ -1072,6 +1120,10 @@ impl Peer {
                     // Every handle is gone.
                     None => Err(CloseReason::Closed),
                 },
+                () = packet_arrived(voice) => {
+                    self.send_voice();
+                    Ok(())
+                }
                 // The request goes to the device with the loop's next drain.
                 () = keyframe.notified() => {
                     self.send_keyframe_request();
@@ -1368,6 +1420,32 @@ impl Peer {
         }
     }
 
+    /// Hands the next packet of the user's voice to str0m, which sends it with the loop's next drain.
+    ///
+    /// Once one cannot be sent, the voice has ended.
+    fn send_voice(&mut self) {
+        let Some(Carried(voice)) = &self.voice else {
+            return;
+        };
+        let mut failed = false;
+        voice.hand_over(|VoicePacket { data, recorded }| {
+            let place = self.voice_time.place(recorded);
+            let time = MediaTime::new(place, Frequency::FORTY_EIGHT_KHZ);
+            let mid = self.audio.as_ref().map(|audio| audio.mid);
+            let writer = mid.and_then(|mid| self.rtc.writer(mid));
+            let sent = writer
+                .zip(self.voice_payload_type)
+                .map(|(writer, payload)| writer.write(payload, Instant::now(), time, data));
+            failed = !matches!(sent, Some(Ok(())));
+            if failed {
+                tracing::warn!(?sent, "the voice cannot be sent any more");
+            }
+        });
+        if failed {
+            self.voice = None;
+        }
+    }
+
     /// Asks the device for a keyframe with PLI.
     ///
     /// A request str0m refuses, before the video has a source or from a peer that never
@@ -1539,6 +1617,7 @@ impl Peer {
                 }
             }
             Command::Close(reason) => return Err(reason),
+            Command::Voice(voice) => self.voice = Some(voice),
         }
         Ok(())
     }
@@ -1736,6 +1815,19 @@ fn check_protocol(service: &str, viewer: &str) -> Result<(), ConnectError> {
         viewer,
         outdated,
     })
+}
+
+/// Waits until the device has told its version and what it is.
+async fn introduction(socket: &mut WebSocket) -> Result<(String, Kind), ConnectError> {
+    loop {
+        if let DeviceSignal::Metadata {
+            device_version,
+            kind,
+        } = next_signal(socket).await?
+        {
+            return Ok((device_version, kind));
+        }
+    }
 }
 
 async fn next_signal(socket: &mut WebSocket) -> Result<DeviceSignal, ConnectError> {
