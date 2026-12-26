@@ -29,8 +29,8 @@ const INPUT_QUEUE: usize = 16;
 /// Runs the shell of the machine behind the device `target` in the local terminal until it ends.
 ///
 /// The device may be OS Services on the machine itself.
-/// A connection with a direct address beside its JetKVM's uses the JetKVM, which leaves a window its
-/// direct way.
+/// For a saved connection with both addresses, the terminal uses the JetKVM.
+/// A window using the direct connection stays connected.
 ///
 /// # Errors
 ///
@@ -82,7 +82,7 @@ async fn wait_for_offer(session: &Session) -> eyre::Result<()> {
     let mut states = session.device_state();
     let offered = tokio::time::timeout(
         OFFER_TIMEOUT,
-        states.wait_for(|state| state.video.guest_terminal),
+        states.wait_for(|state| state.video.offers_terminal()),
     )
     .await
     .is_ok_and(|offered| offered.is_ok());

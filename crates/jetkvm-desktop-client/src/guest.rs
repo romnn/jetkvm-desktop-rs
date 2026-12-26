@@ -260,7 +260,7 @@ impl Terminal {
     /// Returns [`CallError::Timeout`] when the device does not open the terminal in time, and
     /// [`CallError::SessionClosed`] when the session has ended or the device refused.
     pub async fn open(session: &Session, rows: u16, columns: u16) -> Result<Self, CallError> {
-        let waits_for_credit = session.device_state().borrow().video.guest_terminal_credit;
+        let waits_for_credit = session.device_state().borrow().video.guest_credit_terminal;
         let mut terminal = Self {
             channel: session.open_channel(TERMINAL_LABEL).await?,
             owed: waits_for_credit.then_some(0),
@@ -327,7 +327,8 @@ impl TerminalWriter<'_> {
 impl TerminalReader<'_> {
     /// Returns the next output, or `None` after [`TerminalOutput::Closed`].
     ///
-    /// It takes the output before as shown, so that OS Services itself sends more.
+    /// Calling it again acknowledges consumption of the previous output, for which OS Services
+    /// itself then sends more.
     pub async fn recv(&mut self) -> Option<TerminalOutput> {
         if let Some(owed) = self.owed
             && *owed >= TERMINAL_CREDIT_BYTES

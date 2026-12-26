@@ -362,7 +362,12 @@ impl Session {
         } else if self.hid.id == Some(message.id) {
             self.tell(Event::Input(HidInput::decode(&message.data)));
         } else if self.terminal.id == Some(message.id) {
-            self.tell(Event::Terminal(message.data.clone()));
+            let data = message.data.clone();
+            self.tell(if message.binary {
+                Event::TerminalInput(data)
+            } else {
+                Event::TerminalText(data)
+            });
         } else if self.handshake == Some(message.id) && message.binary && message.data == HANDSHAKE
         {
             self.hid.id = Some(message.id);

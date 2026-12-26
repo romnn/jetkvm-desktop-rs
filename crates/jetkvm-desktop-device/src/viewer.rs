@@ -28,8 +28,10 @@ pub enum Event {
     Call(Call),
     /// It asked for a keyframe.
     KeyframeRequest,
-    /// It sent this message on the channel of a terminal, which is typed text, or JSON.
-    Terminal(Vec<u8>),
+    /// It typed this in its terminal.
+    TerminalInput(Vec<u8>),
+    /// It sent this text on the channel of its terminal, such as the terminal's size.
+    TerminalText(Vec<u8>),
 }
 
 /// A picture for the viewer, in H.265.

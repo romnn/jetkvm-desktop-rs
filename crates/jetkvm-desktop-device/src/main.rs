@@ -80,7 +80,11 @@ async fn main() -> eyre::Result<()> {
                     next_picture = 0;
                 }
                 // It offers no terminal.
-                Some(Event::Input(HidInput::KeepAlive) | Event::Terminal(_)) => {}
+                Some(
+                    Event::Input(HidInput::KeepAlive)
+                    | Event::TerminalInput(_)
+                    | Event::TerminalText(_),
+                ) => {}
                 Some(Event::Input(input)) => println!("{input:?}"),
                 Some(Event::Call(call)) => println!("refused {} {}", call.method(), call.params()),
                 None => {

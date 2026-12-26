@@ -369,9 +369,9 @@ jetkvm-desktop machine terminal 192.168.1.50
   [direct connection](#direct-connection): `jetkvm-desktop machine terminal office.example.ts.net:8080`.
 - **It takes over from an open window** at the same address, as a JetKVM and OS Services each serve one
   client at a time; the window offers to reconnect afterwards.
-- **For a connection with a `direct` address too**, the terminal goes through the JetKVM, so an open
-  window keeps its direct picture.
-  Name the direct address itself where OS Services is not connected to the JetKVM.
+- **For a saved connection with both addresses**, the terminal uses the JetKVM, and a window using the
+  direct connection stays connected.
+  To open the shell directly, pass the target's address.
 
 ## Power control
 

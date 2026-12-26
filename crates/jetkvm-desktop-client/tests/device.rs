@@ -318,18 +318,22 @@ async fn the_state_of_the_video_is_followed() -> googletest::Result<()> {
     Ok(())
 }
 
-/// A target that waits for credit for its terminal's output gets it for what was read, and a JetKVM,
-/// which does not know it, gets none.
+/// OS Services itself gets credit for the terminal output that was read, and a JetKVM, which does not
+/// know it, gets none.
 #[gtest]
 #[tokio::test]
-async fn a_terminal_that_waits_for_credit_gets_it() -> googletest::Result<()> {
-    for waits in [false, true] {
+async fn only_a_terminal_that_waits_for_credit_gets_it() -> googletest::Result<()> {
+    let size = r#"{"cols":80,"rows":24}"#;
+    let credit = r#"{"credit":40000}"#;
+    for (offer, expected) in [
+        ("guestTerminal", vec![size]),
+        ("guestCreditTerminal", vec![size, credit]),
+    ] {
         let mut device = Device::start(DeviceOptions::default()).await?;
         let (client, mut viewer) = session(&mut device).await?;
         let mut state = client.session.device_state();
-        let video = json!({"guestTerminal": true, "guestTerminalCredit": waits});
-        viewer.notify("videoInputState", &video);
-        within(state.wait_for(|state| state.video.guest_terminal)).await??;
+        viewer.notify("videoInputState", &json!({offer: true}));
+        within(state.wait_for(|state| state.video.offers_terminal())).await??;
 
         let mut terminal = within(Terminal::open(&client.session, 24, 80)).await??;
         let (writer, mut reader) = terminal.split();
@@ -343,20 +347,17 @@ async fn a_terminal_that_waits_for_credit_gets_it() -> googletest::Result<()> {
         }
         writer.write(b"typed").await?;
 
-        let mut messages = Vec::new();
-        while messages.last().is_none_or(|last| last != "typed") {
-            if let Event::Terminal(message) = within(viewer.next()).await?.or_fail()? {
-                messages.push(String::from_utf8(message)?);
+        // The texts come before what was typed after them.
+        let mut texts = Vec::new();
+        let typed = loop {
+            match within(viewer.next()).await?.or_fail()? {
+                Event::TerminalText(text) => texts.push(String::from_utf8(text)?),
+                Event::TerminalInput(typed) => break typed,
+                _ => {}
             }
-        }
-        let size = r#"{"cols":80,"rows":24}"#;
-        let credit = r#"{"credit":40000}"#;
-        let expected: &[&str] = if waits {
-            &[size, credit, "typed"]
-        } else {
-            &[size, "typed"]
         };
-        expect_that!(messages, eq(expected));
+        expect_that!(texts, eq(&expected));
+        expect_that!(typed, eq(b"typed"));
     }
     Ok(())
 }
