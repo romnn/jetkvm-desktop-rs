@@ -14,8 +14,8 @@
 //!   5 ms after 20 seconds without that, between 20 ms and 100 ms.
 //! - The device's and the output's sample clocks differ slightly, so the resampling ratio
 //!   follows the smoothed reserve by at most ±0.1%, and audio too far behind is skipped.
-//!   That also ends the delay after a stall whose audio arrives in a burst, while audio that
-//!   comes later for good just plays later.
+//!   Skipping also ends the delay after a stall whose audio arrives in a burst.
+//!   Audio that comes later for good just plays later.
 //! - A packet that waited longer than the largest reserve since it arrived, as while the
 //!   player stalled, is dropped before decoding, and the stream starts over after it.
 //!
@@ -45,7 +45,8 @@ const MIN_TARGET: Duration = Duration::from_millis(20);
 /// arrived and still be played.
 const MAX_TARGET: Duration = Duration::from_millis(100);
 
-/// How much audio the ring holds at most, which is what a stalled network hands over at once.
+/// How much audio the ring holds at most.
+/// A stalled network hands over what it held at once, and what does not fit is the newest.
 const RING: Duration = Duration::from_secs(1);
 
 /// How much the reserve grows after the output ran dry in a running stream.
@@ -306,7 +307,7 @@ impl Playout {
 
     pub fn counts(&self) -> Counts {
         Counts {
-            skipped: self.counts.skipped + self.shared.skipped.load(Ordering::Relaxed),
+            skipped: self.shared.skipped.load(Ordering::Relaxed),
             ..self.counts
         }
     }
@@ -1104,8 +1105,8 @@ mod tests {
         assert_that!(counts.concealed, eq(0));
     }
 
-    /// A network that takes longer from one packet on, and one that does so again and again until
-    /// the reserve is at its largest, cost a moment of sound each time, and it goes on.
+    /// A network that takes longer from one packet on, or does so again and again, costs no more
+    /// sound than it got slower by, with jitter and an output whose clock runs fast.
     #[test]
     fn the_sound_goes_on_after_the_network_got_slower() {
         for steps in [
@@ -1113,19 +1114,25 @@ mod tests {
             &[30.0, 60.0, 90.0, 120.0, 150.0],
             &[50.0, 100.0, 150.0, 200.0, 250.0, 300.0],
         ] {
-            let mut simulation = Simulation::new(0.0);
+            let mut simulation = Simulation::new(200.0);
             // Two seconds at each delay
             simulation.stream(steps.len() as u64 * 100 + 100, 0, |index| {
                 let step = usize::try_from(index / 100).unwrap_or(0).checked_sub(1);
                 let delay = step.and_then(|step| steps.get(step)).copied();
-                Fate::Arrives(delay.unwrap_or(0.0))
+                Fate::Arrives(delay.unwrap_or(0.0) + noise(index, 7) * 10.0)
             });
 
             let counts = simulation.playout.counts();
-            assert_that!(counts.underruns, le(steps.len() as u64 * 2), "{steps:?}");
-            // At most 40 ms each time
-            assert_that!(counts.skipped, le(steps.len() as u64 * 1_920), "{steps:?}");
+            assert_that!(counts.skipped, eq(0), "{steps:?}");
             assert_that!(counts.overflowed, eq(0), "{steps:?}");
+            let silent = simulation.playout.shared().starved.load(Ordering::Relaxed);
+            let slower = steps.iter().copied().fold(0.0, f64::max);
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "frame counts are far below f64's exact range"
+            )]
+            let silent = silent as f64 / 48.0;
+            assert_that!(silent, le(slower), "{steps:?}");
         }
     }
 }
