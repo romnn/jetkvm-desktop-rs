@@ -39,7 +39,7 @@ use crate::keymap;
 use crate::machine::{Machine, Picked};
 use crate::measure::{Counts, Latency, Meter, Shown, Timing, milliseconds};
 use crate::pipeline::{DecoderOutput, Fate, PictureReport, ReadyFrame};
-use crate::reach::Drag;
+use crate::reach::{Drag, Reach};
 use crate::side::history::{History, Values};
 use crate::side::snapshot::{Action, Snapshot, Stream, WayState, Ways, device_problem};
 use crate::side::{Graphics, Next, Side, SideWindow};
@@ -606,23 +606,31 @@ impl App {
 
     /// Releases every key and button on the target, for example when the window loses focus.
     fn release_all(&mut self) {
-        self.pointer.buttons = MouseButtons::default();
+        let held = std::mem::take(&mut self.pointer.buttons);
         self.scroll.reset();
         self.send(ClientMessage::KeyboardReport {
             modifiers: Modifiers::default(),
             keys: Vec::new(),
         });
-        self.send_pointer(true);
+        // Without a button to release, the report would only wake a target that sleeps.
+        if held != MouseButtons::default() {
+            self.send_pointer(true);
+        }
     }
 
-    /// Returns the part of the window whose clicks and moves go to the target.
+    /// Returns the part of the window whose moves go to the target, and the positions they reach.
     ///
     /// There is none until the session takes input and its first picture is on screen: until then
     /// the window can still have the size of a picture from the session before, which may have
     /// shown another monitor.
-    fn input_viewport(&self) -> Option<Viewport> {
-        self.picture.filter(|_| self.input_ready)?;
-        self.view.as_ref()?.viewport()
+    /// Where the device says that there is no picture, any move will do, as it may wake the target.
+    fn pointer_area(&self) -> Option<(Viewport, Reach)> {
+        let view = self.view.as_ref().filter(|_| self.input_ready)?;
+        match self.picture {
+            Some(picture) => Some((view.viewport()?, picture.reach)),
+            None if self.video_state.error.is_some() => Some((view.area(), Reach::ALL)),
+            None => None,
+        }
     }
 
     /// Sends the pointer position and buttons.
@@ -630,7 +638,7 @@ impl App {
     /// Outside the picture nothing is sent, unless `always` is set, in which case the
     /// position is clamped to the picture's edge so that a release is never lost.
     fn send_pointer(&mut self, always: bool) {
-        let Some((viewport, picture)) = self.input_viewport().zip(self.picture) else {
+        let Some((viewport, reach)) = self.pointer_area() else {
             return;
         };
         let Some(position) = self.pointer.position else {
@@ -640,7 +648,7 @@ impl App {
             return;
         }
         let (fraction_x, fraction_y) = viewport.fraction_at(position.x, position.y);
-        let reach = self.pointer.drag.reach(self.pointer.buttons, picture.reach);
+        let reach = self.pointer.drag.reach(self.pointer.buttons, reach);
         let (x, y) = reach.position(fraction_x, fraction_y);
         self.send(ClientMessage::Pointer {
             x,
@@ -723,11 +731,12 @@ impl App {
         };
         let pressed = state == ElementState::Pressed;
         let inside = self
-            .input_viewport()
+            .pointer_area()
+            .filter(|_| self.picture.is_some())
             .zip(self.pointer.position)
-            .is_some_and(|(viewport, position)| viewport.contains(position.x, position.y));
-        // A press in the bars around the picture does nothing; a release always counts
-        // when that button was actually pressed on the target.
+            .is_some_and(|((viewport, _), position)| viewport.contains(position.x, position.y));
+        // A press in the bars around the picture, or before there is one, does nothing; a release
+        // always counts when that button was actually pressed on the target.
         if pressed && !inside {
             return;
         }
@@ -1323,14 +1332,24 @@ impl View {
 
     /// Returns where the picture is drawn, once a picture exists.
     fn viewport(&self) -> Option<Viewport> {
-        let frame = self.video.frame_size()?;
+        let Viewport { width, height, .. } = self.area();
+        Some(Viewport::fit(self.video.frame_size()?, width, height))
+    }
+
+    /// Returns where a picture can be drawn.
+    fn area(&self) -> Viewport {
         #[expect(
             clippy::cast_precision_loss,
             reason = "surface sizes are far below f32's exact integer range"
         )]
         let (width, height) = (self.config.width as f32, self.config.height as f32);
-        // There is always a pixel to draw, however low the window is.
-        Some(Viewport::fit(frame, width, (height - self.below).max(1.0)))
+        Viewport {
+            x: 0.0,
+            y: 0.0,
+            width,
+            // There is always a pixel to draw, however low the window is.
+            height: (height - self.below).max(1.0),
+        }
     }
 
     fn resize(&mut self, size: PhysicalSize<u32>) {

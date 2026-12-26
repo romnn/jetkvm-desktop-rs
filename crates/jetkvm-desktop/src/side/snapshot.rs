@@ -183,7 +183,10 @@ impl Stream {
             Status::Stopped { reason, .. } => absent("Disconnected", &sentence(reason)),
             Status::PasswordRequired { .. } => absent("Locked", "The JetKVM requires a password."),
             Status::Connected => match (source.error.as_deref(), picture) {
-                (Some("no_signal"), _) => absent("No signal", "The target is not sending video."),
+                (Some("no_signal"), _) => absent(
+                    "No signal",
+                    "The target is not sending video. A key or a mouse move may wake it.",
+                ),
                 (Some(error), _) if !source.ready => {
                     absent("No picture", &sentence(&error.replace('_', " ")))
                 }
@@ -376,7 +379,7 @@ mod tests {
                 &source("physical", Some("no_signal")),
                 Some(&last)
             ),
-            eq("No signal: The target is not sending video.")
+            eq("No signal: The target is not sending video. A key or a mouse move may wake it.")
         );
         expect_that!(
             headline(&Status::Connected, &live, None),
