@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::audio::{self, UsbIdentity};
 use jetkvm_desktop_client::auth::{self, Login, LoginError};
+use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::guest;
 use jetkvm_desktop_client::power::{Power, Reading};
 use jetkvm_desktop_client::session::{
@@ -498,8 +499,10 @@ impl Link<'_> {
                     match way {
                         Way::JetKvm => {
                             shared.report(News::InputReady(way));
-                            let served = serve_jetkvm(shared, session);
-                            jetkvm.get_or_insert_with(|| Box::pin(served));
+                            if session.kind() == Kind::JetKvm {
+                                let served = serve_jetkvm(shared, session);
+                                jetkvm.get_or_insert_with(|| Box::pin(served));
+                            }
                         }
                         Way::Direct => {
                             let shows = shows_and_takes_input(session);
@@ -1086,6 +1089,26 @@ mod tests {
 
         expect_that!(reconnect.or_fail()?.send(()), ok(eq(())));
         expect_that!(direct.next().await?, eq(&Seen::Viewer));
+        Ok(())
+    }
+
+    /// A computer without a JetKVM is not asked for the power, the temperature or anything else that
+    /// only a JetKVM has.
+    #[gtest]
+    #[tokio::test]
+    async fn a_computer_alone_has_no_hardware() -> googletest::Result<()> {
+        for alone in [true, false] {
+            let device = if alone {
+                StandIn::os_services(any_port(), true, true).await?
+            } else {
+                StandIn::jetkvm().await?
+            };
+            let mut app = App::connect(device.address, None)?;
+            app.session(Way::JetKvm).await?;
+            app.next(|event| matches!(event, UserEvent::Statistics).then_some(()))
+                .await?;
+            expect_that!(app.hardware.is_none(), eq(alone));
+        }
         Ok(())
     }
 

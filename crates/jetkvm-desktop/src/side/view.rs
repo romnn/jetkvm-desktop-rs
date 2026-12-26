@@ -60,7 +60,7 @@ impl View {
             window.min + vec2(INSET, 8.0),
             vec2(window.width() - 2.0 * INSET, TABS_HEIGHT),
         );
-        self.tabs(ui, tabs, &palette);
+        self.tabs(ui, tabs, snapshot.has_jetkvm, &palette);
 
         let page = Rect::from_min_max(pos2(window.left(), tabs.bottom() + 8.0), window.max);
         ui.scope_builder(egui::UiBuilder::new().max_rect(page), |ui| {
@@ -92,15 +92,18 @@ impl View {
         actions
     }
 
-    fn tabs(&mut self, ui: &Ui, rect: Rect, palette: &Palette) {
+    /// Draws the tabs, of which the one for power exists only where a JetKVM is there for it.
+    fn tabs(&mut self, ui: &Ui, rect: Rect, has_jetkvm: bool, palette: &Palette) {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(9), palette.raised);
-        let width = (rect.width() - 4.0) / 3.0;
-        let tabs = [
-            (Tab::Metrics, "Metrics"),
-            (Tab::Power, "Power"),
-            (Tab::Settings, "Settings"),
-        ];
+        let mut tabs = vec![(Tab::Metrics, "Metrics"), (Tab::Settings, "Settings")];
+        if has_jetkvm {
+            tabs.insert(1, (Tab::Power, "Power"));
+        } else if self.tab == Tab::Power {
+            self.tab = Tab::Metrics;
+        }
+        #[expect(clippy::cast_precision_loss, reason = "there are two or three tabs")]
+        let width = (rect.width() - 4.0) / tabs.len() as f32;
         let mut left = rect.left() + 2.0;
         for (tab, name) in tabs {
             let button = Rect::from_min_size(

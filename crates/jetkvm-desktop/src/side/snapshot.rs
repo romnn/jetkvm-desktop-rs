@@ -36,6 +36,8 @@ pub struct Snapshot {
     pub decoder: Option<&'static str>,
     /// The device's address.
     pub address: String,
+    /// Whether the target has a JetKVM, which powers it and has numbers of its own.
+    pub has_jetkvm: bool,
     /// The two ways to the target, where there are two.
     pub ways: Option<Ways>,
     /// Why the JetKVM's own numbers are missing, if they are.
@@ -178,7 +180,7 @@ impl Stream {
             })
         };
         match status {
-            Status::Connecting => absent("Connecting", "Waiting for the JetKVM."),
+            Status::Connecting => absent("Connecting", "Waiting for an answer."),
             Status::Retrying { reason, .. } => absent("Reconnecting", &sentence(reason)),
             Status::Stopped { reason, .. } => absent("Disconnected", &sentence(reason)),
             Status::PasswordRequired { .. } => absent("Locked", "The JetKVM requires a password."),
@@ -205,6 +207,9 @@ impl Picture {
             2160 => "4K".to_owned(),
             height => format!("{height}p"),
         };
+        let rate = source
+            .frame_rate()
+            .map_or_else(String::new, |rate| format!(", {rate:.0} Hz"));
         let codec = report.codec.map_or("", |codec| match codec {
             VideoCodec::H264 => ", H.264",
             VideoCodec::H265 => ", H.265",
@@ -216,7 +221,7 @@ impl Picture {
                 Way::JetKvm if from_hdmi => format!("{size} via HDMI"),
                 Way::JetKvm => format!("{size} via OS Services"),
             },
-            format: format!("{width} × {height}, {:.0} Hz{codec}", source.fps),
+            format: format!("{width} × {height}{rate}{codec}"),
         }
     }
 }
@@ -296,6 +301,18 @@ mod tests {
                 matches_pattern!(Stream::Picture(field!(Picture.name, eq(name))))
             );
         }
+    }
+
+    /// OS Services itself does not say how many pictures a second its screen has, and the format then
+    /// does without.
+    #[gtest]
+    fn a_picture_without_a_rate_names_none() {
+        let guest = VideoState {
+            fps: 0.0,
+            ..source("guest", None)
+        };
+        let picture = Picture::of(Way::JetKvm, &report(1920, 1080), &guest);
+        expect_that!(picture.format, eq("1920 × 1080, H.265"));
     }
 
     /// What the user chose and what is in use win over how the connection is doing, and a way

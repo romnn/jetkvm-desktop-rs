@@ -69,7 +69,7 @@ pub struct VideoState {
     pub width: u32,
     /// The picture's height in pixels, `0` while there is none.
     pub height: u32,
-    /// The source frame rate.
+    /// The source frame rate, `0` when the device names none, as OS Services itself does.
     pub fps: f64,
     /// Where the picture comes from: `physical` for HDMI capture, `guest` for OS Services,
     /// or a `switching_to_*` state between the two.
@@ -148,6 +148,12 @@ impl VideoState {
     #[must_use]
     pub fn offers_terminal(&self) -> bool {
         self.guest_terminal || self.guest_credit_terminal
+    }
+
+    /// Returns the source frame rate, if the device names one.
+    #[must_use]
+    pub fn frame_rate(&self) -> Option<f64> {
+        (self.fps > 0.0).then_some(self.fps)
     }
 
     /// Parses the payload of a `videoInputState` event or a `getVideoState` result.

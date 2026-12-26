@@ -38,6 +38,7 @@ pub enum State {
     Overheating,
     SlowClient,
     Disconnected,
+    WithoutJetkvm,
 }
 
 fn tv(name: &str) -> Tv {
@@ -74,7 +75,7 @@ fn history(state: State, start: Instant) -> History {
             cpu: Some(5.0 + 3.0 * busy + slow_client * 60.0),
             dropped: Some(slow_client * 24.0),
             shown: Some(60.0 - 14.0 * slow_network - 26.0 * slow_client),
-            sent: Some(60.0),
+            sent: (state != State::WithoutJetkvm).then_some(60.0),
         };
         let values = if state == State::Disconnected {
             Values::default()
@@ -134,6 +135,7 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         scaling: Scaling::Bilinear,
         decoder: Some("vulkan"),
         address: "192.168.1.50".into(),
+        has_jetkvm: state != State::WithoutJetkvm,
         ways: None,
         device_problem: None,
         on_top: Some(false),
@@ -271,6 +273,9 @@ fn draw_the_side_window() -> eyre::Result<()> {
         });
     });
     fails.tvs_unforgotten = Some("another window of this app has the TVs".into());
+    let mut computer = snapshot(State::WithoutJetkvm, start);
+    computer.tv = tv::State::Off;
+    computer.tv_on = false;
     let mut both = normal.clone();
     both.tv = tv::State::Off;
     both.tv_on = false;
@@ -306,6 +311,8 @@ fn draw_the_side_window() -> eyre::Result<()> {
         write("settings-playing", &[settings], &plays)?;
         write("settings-failed", &[settings], &fails)?;
         write("confirmation", &[], &asking)?;
+        write("without-jetkvm", &[], &computer)?;
+        write("settings-without-jetkvm", &[pos2(215.0, 22.0)], &computer)?;
     }
     Ok(())
 }

@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use jetkvm_desktop_client::address::DeviceAddress;
+use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_client::hid::{ClientMessage, Modifiers, MouseButtons};
 use jetkvm_desktop_client::power::{Action as PowerAction, Offer};
@@ -79,6 +80,8 @@ pub struct App {
     input_ready: bool,
     /// What the current session's decoder hands over.
     output: Arc<DecoderOutput>,
+    /// Whether the target has a JetKVM, which it counts as having until a computer itself answers.
+    has_jetkvm: bool,
     /// The JetKVM, while it is connected and says how it powers the target.
     hardware: Option<Hardware>,
     view: Option<View>,
@@ -259,6 +262,7 @@ impl App {
             session: None,
             input_ready: false,
             output: Arc::default(),
+            has_jetkvm: true,
             hardware: None,
             view: None,
             password: String::new(),
@@ -410,7 +414,10 @@ impl App {
                     .into_iter()
                     .sum(),
                 shown: rates.shown.filter(|_| self.video_state.ready),
-                sent: self.video_state.ready.then_some(self.video_state.fps),
+                sent: self
+                    .video_state
+                    .frame_rate()
+                    .filter(|_| self.video_state.ready),
             },
         );
     }
@@ -466,6 +473,7 @@ impl App {
             scaling: self.scaling,
             decoder: self.picture.as_ref().and_then(|picture| picture.backend),
             address: self.address.to_string(),
+            has_jetkvm: self.has_jetkvm,
             ways: self.ways(),
             device_problem: self
                 .hardware
@@ -1490,6 +1498,7 @@ impl ApplicationHandler<UserEvent> for App {
                 audio,
             } => {
                 self.way = Some(way);
+                self.has_jetkvm = way == Way::Direct || session.kind() == Kind::JetKvm;
                 self.device_state = Some(session.device_state());
                 self.statistics = Some(session.statistics());
                 self.session = Some(session);
