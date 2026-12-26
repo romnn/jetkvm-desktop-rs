@@ -21,7 +21,7 @@ use jetkvm_desktop_video::{
 };
 use tokio::sync::{mpsc, watch};
 use winit::application::ApplicationHandler;
-use winit::dpi::PhysicalPosition;
+use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{
     ElementState, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent,
 };
@@ -45,7 +45,7 @@ use crate::side::snapshot::{Action, Snapshot, Stream, WayState, Ways, device_pro
 use crate::side::{Graphics, Next, Side, SideWindow};
 use crate::tv::Tv;
 use crate::ways::{ByWay, Preference, Way};
-use crate::{Hardware, Playback, Preferences, UserEvent, prompts};
+use crate::{Hardware, Playback, Preferences, UserEvent, graphics, prompts};
 
 /// How long a redraw that has to wait for the GPU lets pass before it looks again.
 const GPU_POLL_INTERVAL: Duration = Duration::from_millis(1);
@@ -147,6 +147,8 @@ struct View {
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
+    /// See [`graphics::needs_frame_callbacks`].
+    needs_frame_callbacks: bool,
     /// What the surface needs before the next draw, if anything.
     repair: Option<SurfaceRepair>,
     /// How often the surface was configured again, for the latency log.
@@ -470,7 +472,8 @@ impl App {
             on_top: self
                 .view
                 .as_ref()
-                .filter(|view| !view.on_wayland())
+                // On Wayland, no window can stay above the others.
+                .filter(|view| !graphics::is_on_wayland(&view.window))
                 .map(|_| self.side_on_top),
             tv_on: self.tv.is_switched_on(),
             tv: self.tv.state().clone(),
@@ -1088,12 +1091,13 @@ impl View {
             api = ?info.backend,
             "surface ready"
         );
-        let size = window.inner_size();
+        let size =
+            graphics::surface_size(&device, window.inner_size()).unwrap_or(PhysicalSize::new(1, 1));
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
-            width: size.width.max(1),
-            height: size.height.max(1),
+            width: size.width,
+            height: size.height,
             present_mode,
             desired_maximum_frame_latency: 1,
             alpha_mode: wgpu::CompositeAlphaMode::Auto,
@@ -1122,6 +1126,7 @@ impl View {
             egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
         Ok((
             Self {
+                needs_frame_callbacks: graphics::needs_frame_callbacks(&adapter, &window),
                 window,
                 adapter,
                 surface,
@@ -1137,14 +1142,6 @@ impl View {
             },
             video_context,
         ))
-    }
-
-    /// Whether the window is on Wayland, where no window can stay above the others.
-    fn on_wayland(&self) -> bool {
-        use winit::raw_window_handle::{HasDisplayHandle as _, RawDisplayHandle};
-        self.window
-            .display_handle()
-            .is_ok_and(|handle| matches!(handle.as_raw(), RawDisplayHandle::Wayland(_)))
     }
 
     /// Makes `frame` the picture to draw, and returns whether it is.
@@ -1297,9 +1294,10 @@ impl View {
         }
         commands.push(encoder.finish());
         self.queue.submit(commands);
-        // Without winit's `pre_present_notify`, which under Wayland withholds every redraw until
-        // the compositor asks for the next frame.
-        // A picture decoded before that would wait for it, and a hidden window is never asked.
+        // With `Mailbox`, a newer picture is submitted without waiting for the compositor.
+        if self.needs_frame_callbacks {
+            self.window.pre_present_notify();
+        }
         self.queue.present(surface_texture);
         for id in &textures_delta.free {
             self.egui_renderer.free_texture(id);
@@ -1325,10 +1323,11 @@ impl View {
         Some(Viewport::fit(frame, width, height))
     }
 
-    fn resize(&mut self, width: u32, height: u32) {
-        let max_dim = self.device.limits().max_texture_dimension_2d.max(1);
-        let (width, height) = (width.clamp(1, max_dim), height.clamp(1, max_dim));
-        if (width, height) != (self.config.width, self.config.height) {
+    fn resize(&mut self, size: PhysicalSize<u32>) {
+        // A minimized window has no size, and keeps the one it had.
+        if let Some(PhysicalSize { width, height }) = graphics::surface_size(&self.device, size)
+            && (width, height) != (self.config.width, self.config.height)
+        {
             self.config.width = width;
             self.config.height = height;
             self.needs(SurfaceRepair::Resized);
@@ -1578,7 +1577,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::Resized(size) => {
-                view.resize(size.width, size.height);
+                view.resize(size);
                 view.window.request_redraw();
             }
             WindowEvent::Focused(focused) => {

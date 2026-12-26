@@ -79,6 +79,8 @@ Prebuilt archives for Linux, macOS and Windows are attached to every
 It needs:
 
 - **Linux** with glibc 2.30 or newer.
+  The windows are drawn with Vulkan or, without a driver for it, as on an old computer or in a
+  virtual machine, with OpenGL 3.3 or OpenGL ES 3.0.
   A GPU that decodes the video through Vulkan video, an NVIDIA GPU through NVDEC, or an Intel or
   AMD GPU through VAAPI with the system's libva, decodes it in hardware.
   Without one, the CPU decodes it, which for a 4K stream at 60 frames per second takes a fast core

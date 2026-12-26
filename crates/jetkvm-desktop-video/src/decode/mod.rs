@@ -83,6 +83,8 @@ async fn plain_device(
     adapter
         .request_device(&wgpu::DeviceDescriptor {
             label: Some("jetkvm"),
+            // An old GPU with OpenGL has less than the default.
+            required_limits: wgpu::Limits::default().or_worse_values_from(&adapter.limits()),
             ..wgpu::DeviceDescriptor::default()
         })
         .await

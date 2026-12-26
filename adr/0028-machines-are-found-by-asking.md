@@ -1,6 +1,6 @@
 # 28. Machines are found by asking them
 
-**Status:** proposed · **Date:** 2026-12-26
+**Status:** proposed, partly superseded by [ADR 29](0029-opengl-where-there-is-no-vulkan.md) · **Date:** 2026-12-26
 
 ## Context
 

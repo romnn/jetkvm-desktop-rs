@@ -7,6 +7,7 @@ mod app;
 mod audio;
 mod config;
 mod connection;
+mod graphics;
 mod guest;
 mod hud;
 mod input;

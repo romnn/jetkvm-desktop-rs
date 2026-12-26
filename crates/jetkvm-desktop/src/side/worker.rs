@@ -14,6 +14,7 @@ use egui::RawInput;
 use parking_lot::{Condvar, Mutex};
 use winit::dpi::PhysicalSize;
 use winit::event_loop::EventLoopProxy;
+use winit::window::Window;
 
 use super::canvas::{Acquired, Canvas};
 use super::snapshot::Snapshot;
@@ -43,9 +44,21 @@ struct Waiting {
     input: RawInput,
     /// The question on the screen.
     question: Option<QuestionId>,
+    /// Whether the next frame may be presented, which only OpenGL under Wayland withholds.
+    permission: Permission,
     /// Whether anything changed since the thread last looked.
     changed: bool,
     close: bool,
+}
+
+/// Whether the next frame may be presented, where the compositor has to ask for it first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Permission {
+    Granted,
+    /// A frame was presented, and winit may have chosen a redraw before that.
+    Presented,
+    /// The next redraw is one that winit withheld until the compositor asked for another frame.
+    Requested,
 }
 
 impl Inbox {
@@ -56,6 +69,7 @@ impl Inbox {
                 size,
                 input: RawInput::default(),
                 question: None,
+                permission: Permission::Granted,
                 changed: true,
                 close: false,
             }),
@@ -78,6 +92,31 @@ impl Inbox {
         });
     }
 
+    /// Takes a redraw of the window, which may permit the next frame; returns whether the event loop
+    /// has to ask for another redraw.
+    pub fn take_redraw(&self) -> bool {
+        let mut waiting = self.waiting.lock();
+        match waiting.permission {
+            Permission::Granted => false,
+            Permission::Presented => {
+                // Winit chooses the next redraw only after this one was handled, and so after the
+                // frame callback was registered.
+                waiting.permission = Permission::Requested;
+                true
+            }
+            Permission::Requested => {
+                waiting.permission = Permission::Granted;
+                self.changed.notify_one();
+                false
+            }
+        }
+    }
+
+    /// Withholds the next frame until [`Self::take_redraw`] permits it.
+    fn presented(&self) {
+        self.waiting.lock().permission = Permission::Presented;
+    }
+
     /// Ends the thread at its next step.
     pub fn close(&self) {
         self.change(|waiting| waiting.close = true);
@@ -92,10 +131,13 @@ impl Inbox {
         self.changed.notify_one();
     }
 
-    /// Waits until something changes or `patience` has passed; returns the window's size, or
-    /// `None` once the thread shall end.
+    /// Waits until the next frame is permitted, and something changes or `patience` has passed;
+    /// returns the window's size, or `None` once the thread shall end.
     fn wait(&self, patience: Duration) -> Option<PhysicalSize<u32>> {
         let mut waiting = self.waiting.lock();
+        while waiting.permission != Permission::Granted && !waiting.close {
+            self.changed.wait(&mut waiting);
+        }
         if !waiting.changed {
             // An endless wait has no deadline to compute.
             match Instant::now().checked_add(patience) {
@@ -176,6 +218,8 @@ fn drop_stale_moves(events: &mut Vec<egui::Event>) {
 /// What the thread needs to draw a window.
 pub struct Worker {
     pub inbox: Arc<Inbox>,
+    /// The window, if each frame has to wait for one of its redraws.
+    pub redraws: Option<Arc<Window>>,
     pub surface: wgpu::Surface<'static>,
     pub adapter: wgpu::Adapter,
     pub runtime: tokio::runtime::Handle,
@@ -211,6 +255,7 @@ impl Worker {
     fn run(self) -> eyre::Result<()> {
         let Self {
             inbox,
+            redraws,
             surface,
             adapter,
             runtime,
@@ -243,15 +288,21 @@ impl Worker {
             let output = context.run_ui(input, |ui| {
                 actions = view.show(ui, &snapshot, Instant::now());
             });
+            if let Some(window) = &redraws {
+                window.pre_present_notify();
+            }
             patience = canvas.draw(texture, &context, output);
+            if let Some(window) = &redraws {
+                inbox.presented();
+                window.request_redraw();
+            }
             inbox.shown(&snapshot);
             for action in actions {
                 if proxy.send_event(UserEvent::Side(action)).is_err() {
                     return Ok(());
                 }
             }
-            // The display does not pace the frames, so neither the animation nor input may ask for
-            // more of them.
+            // Neither the animation nor input may ask for more frames.
             std::thread::sleep(FRAME.saturating_sub(begun.elapsed()));
         }
         Ok(())
@@ -344,6 +395,44 @@ mod tests {
                 is_empty(),
             ]
         );
+    }
+
+    /// A redraw that winit chose before the frame was presented permits no other frame, only the one
+    /// that the event loop asked for after it.
+    #[gtest]
+    fn a_redraw_under_way_permits_no_frame() {
+        let inbox = inbox();
+        let permission = || inbox.waiting.lock().permission;
+
+        // A redraw that nobody waits for
+        expect_that!(inbox.take_redraw(), eq(false));
+        expect_that!(permission(), eq(Permission::Granted));
+
+        // Under way as the frame was presented
+        inbox.presented();
+        expect_that!(inbox.take_redraw(), eq(true));
+        expect_that!(permission(), eq(Permission::Requested));
+
+        // Asked for by the event loop
+        expect_that!(inbox.take_redraw(), eq(false));
+        assert_that!(permission(), eq(Permission::Granted));
+
+        // The next frame has the size the window got meanwhile
+        let size = PhysicalSize::new(624, 1580);
+        inbox.put_size(size);
+        expect_that!(inbox.wait(Duration::MAX), some(eq(size)));
+        expect_that!(permission(), eq(Permission::Granted));
+    }
+
+    /// Closing the window ends the thread's wait for either of the two redraws.
+    #[gtest]
+    fn closing_needs_no_redraw() {
+        for permission in [Permission::Presented, Permission::Requested] {
+            let inbox = inbox();
+            inbox.waiting.lock().permission = permission;
+            inbox.close();
+            expect_that!(inbox.wait(Duration::MAX), none());
+        }
     }
 
     /// The window as the thread draws it, without a display.
