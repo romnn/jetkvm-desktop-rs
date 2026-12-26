@@ -101,6 +101,8 @@ Every surface reconfigure logs its reason and how long it took, and every keyfra
 To see the side window without a device, run
 `cargo nextest run -p jetkvm-desktop --run-ignored only side::preview`, which draws each of its tabs
 and states, light and dark, to `target/side-window`.
+`cargo nextest run -p jetkvm-desktop --run-ignored only side::hero` draws the README's picture of
+both windows again, to `docs/screenshots`; run it after a change to how the side window looks.
 
 To measure the GPU time of each scaling algorithm, run
 `cargo run --release -p jetkvm-desktop-video --example scaling -- clip.h265 [dir]`, which also

@@ -1,10 +1,11 @@
 //! Draws the side window in its states to image files, to look at without a device.
 
+use std::fs::File;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre;
-use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
+use egui::{Color32, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Ui, pos2};
 use jetkvm_desktop_cast::{Failure, PinRequest, Playing, Stage, Status as TvStatus, Tv, TvError};
 use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_client::power::{Extension, Power, WakeOnLanDevice};
@@ -21,8 +22,11 @@ use crate::machine::{Controls, Question, QuestionId};
 use crate::tv;
 use crate::ways::Preference;
 
-const SIZE: egui::Vec2 = vec2(312.0, 790.0);
-const SCALE: f32 = 2.0;
+/// The side window's size, in points.
+const SIZE: [u16; 2] = [312, 790];
+
+/// The pixels to a point.
+const SCALE: u8 = 2;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 /// How long the measurements shown go back.
@@ -50,20 +54,22 @@ fn history(state: State, start: Instant) -> History {
     for second in 1..=36_u32 {
         let age = 36 - second;
         // Something moves on the target's screen now and then.
-        let busy = (f64::from(age) * 0.7).sin().max(0.0) * (f64::from(age) * 0.23).cos().abs();
+        let busy = ((f64::from(age) * 0.53).sin() * (f64::from(age) * 0.19).cos()).max(0.0);
+        // What each end has to do besides.
+        let working = (f64::from(age) * 0.47 + 2.0 * (f64::from(age) * 0.29).sin()).sin();
         let state = if age < 16 { state } else { State::Normal };
         let slow_network = f64::from(u8::from(state == State::SlowNetwork));
         let slow_client = f64::from(u8::from(state == State::SlowClient));
         let hot = f64::from(u8::from(state == State::Overheating));
         let round_trip = 1.8 + busy + slow_network * (30.0 + 22.0 * busy);
         let values = Values {
-            network: Some(round_trip / 2.0 + 2.2 + busy + slow_network * 18.0),
-            decode: Some(8.0 + 2.5 * busy + slow_client * 26.0),
+            network: Some(round_trip / 2.0 + 2.5 + busy + slow_network * 18.0),
+            decode: Some(9.0 + 0.6 * working + slow_client * 26.0),
             bitrate: Some((18.0 + 26.0 * busy) * (1.0 - 0.5 * slow_network)),
             round_trip: Some(round_trip),
             jitter: Some(0.6 + 0.5 * busy + slow_network * (9.0 + 9.0 * busy)),
             loss: Some(slow_network * (1.4 + 2.0 * busy)),
-            load: Some(38.0 + 20.0 * busy + 30.0 * hot),
+            load: Some(44.0 + 9.0 * working + 30.0 * hot),
             temperature: Some(52.0 + busy + hot * 31.0),
             memory: Some(56.0),
             cpu: Some(5.0 + 3.0 * busy + slow_client * 60.0),
@@ -148,35 +154,34 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
     }
 }
 
-/// Draws two seconds of the window, clicking at `clicks` on the way, and writes its last frame
-/// to `file`.
-fn draw(
+/// Draws two seconds of what `show` shows as of each time given to it, clicking at `clicks` on
+/// the way, and writes the last frame, of `size` in points, to `file` as a PNG.
+pub fn draw(
     gpu: &Gpu,
     file: &Path,
+    size: [u16; 2],
     theme: egui::Theme,
     clicks: &[Pos2],
-    start: Instant,
-    snapshot: &Snapshot,
+    mut show: impl FnMut(&mut Ui, Duration),
 ) -> eyre::Result<()> {
     let context = egui::Context::default();
     context.set_fonts(theme::fonts());
     context.set_theme(theme);
     let mut renderer =
         egui_wgpu::Renderer::new(&gpu.device, FORMAT, egui_wgpu::RendererOptions::default());
-    let (width, height) = (624, 1580);
+    let [width, height] = size.map(|points| u32::from(points) * u32::from(SCALE));
     let target = Target::new(gpu, width, height, FORMAT);
-    let mut view = View::new();
     let mut clicks = clicks.iter();
     for frame in 0..120_u32 {
         let elapsed = frame * Duration::from_micros(16_667);
         let mut input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size.map(f32::from).into())),
             time: Some(elapsed.as_secs_f64()),
             focused: true,
             ..RawInput::default()
         };
         if let Some(viewport) = input.viewports.get_mut(&egui::ViewportId::ROOT) {
-            viewport.native_pixels_per_point = Some(SCALE);
+            viewport.native_pixels_per_point = Some(SCALE.into());
         }
         if frame % 10 == 5
             && let Some(&position) = clicks.next()
@@ -192,7 +197,7 @@ fn draw(
             }
         }
         let output = context.run_ui(input, |ui| {
-            view.show(ui, snapshot, start + HISTORY + elapsed);
+            show(ui, HISTORY + elapsed);
         });
         let mut textures_delta = output.textures_delta;
         for (id, deltas) in &textures_delta.set {
@@ -221,11 +226,16 @@ fn draw(
             &screen,
         );
         let pixels = target.pixels(gpu, encoder)?;
-        let mut image = format!("P6 {width} {height} 255\n").into_bytes();
-        for [red, green, blue, _] in pixels {
-            image.extend([red, green, blue]);
-        }
-        std::fs::write(file, image)?;
+        // The GPU leaves colors multiplied by their opacity, and a PNG holds them as they are.
+        let pixels = pixels.into_iter().flat_map(|[red, green, blue, alpha]| {
+            Color32::from_rgba_premultiplied(red, green, blue, alpha).to_srgba_unmultiplied()
+        });
+        let mut image = png::Encoder::new(File::create(file)?, width, height);
+        image.set_color(png::ColorType::Rgba);
+        image.set_compression(png::Compression::High);
+        image
+            .write_header()?
+            .write_image_data(&pixels.collect::<Vec<_>>())?;
     }
     Ok(())
 }
@@ -290,8 +300,11 @@ fn draw_the_side_window() -> eyre::Result<()> {
     });
     for (theme, name) in [(egui::Theme::Light, "light"), (egui::Theme::Dark, "dark")] {
         let write = |what: &str, clicks: &[Pos2], snapshot: &Snapshot| {
-            let file = directory.join(format!("{name}-{what}.ppm"));
-            draw(&gpu, &file, theme, clicks, start, snapshot)
+            let file = directory.join(format!("{name}-{what}.png"));
+            let mut view = View::new();
+            draw(&gpu, &file, SIZE, theme, clicks, |ui, elapsed| {
+                view.show(ui, snapshot, start + elapsed);
+            })
         };
         write("normal", &[], &normal)?;
         write("slow-network", &[], &snapshot(State::SlowNetwork, start))?;
