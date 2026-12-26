@@ -4,6 +4,7 @@
 //! The thread of the windows owns the window, its input and everything it tells, and hands
 //! each to the thread of [`worker`], which draws it.
 
+pub mod canvas;
 mod counter;
 mod graph;
 #[cfg(test)]
@@ -12,11 +13,11 @@ pub mod history;
 mod metrics;
 mod power;
 #[cfg(test)]
-mod preview;
+pub mod preview;
 mod settings;
 pub mod snapshot;
 pub mod theme;
-mod view;
+pub mod view;
 mod worker;
 
 use std::sync::Arc;

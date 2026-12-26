@@ -21,6 +21,8 @@ use tokio::task::block_in_place;
 use toml_edit::de::{Error, from_document};
 use toml_edit::{Document, DocumentMut, Item, Table, TableLike};
 
+use crate::picker::Known;
+
 /// The file in the working directory.
 const LOCAL_FILE: &str = "jetkvm-desktop.toml";
 
@@ -239,6 +241,20 @@ impl Config {
             found_locally,
             contents,
         })
+    }
+
+    /// The connections by their names, and where each one's machine answers.
+    pub fn connections(&self) -> Vec<Known> {
+        let connections = self.contents.connections.iter();
+        connections
+            .map(|(name, connection)| Known {
+                name: name.clone(),
+                addresses: std::iter::once(&connection.address)
+                    .chain(&connection.direct)
+                    .cloned()
+                    .collect(),
+            })
+            .collect()
     }
 
     /// Finds the connection called `target`, or else the one to the address `target`, which

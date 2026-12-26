@@ -9,8 +9,10 @@
 pub mod address;
 pub mod audio;
 pub mod auth;
+pub mod discovery;
 pub mod guest;
 pub mod hid;
+pub mod http;
 pub mod power;
 pub mod rpc;
 pub mod session;

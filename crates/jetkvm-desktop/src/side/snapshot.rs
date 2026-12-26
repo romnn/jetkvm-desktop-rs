@@ -227,7 +227,7 @@ pub fn device_problem(feed: &Feed) -> Option<String> {
 }
 
 /// A lowercase reason as a sentence.
-fn sentence(reason: &str) -> String {
+pub fn sentence(reason: &str) -> String {
     let mut characters = reason.chars();
     let Some(first) = characters.next() else {
         return String::new();

@@ -11,11 +11,11 @@ use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper::header::{CONTENT_TYPE, HOST, RETRY_AFTER, SET_COOKIE};
 use hyper::{Request, StatusCode};
-use hyper_util::rt::TokioIo;
-use tokio::net::TcpStream;
-use tokio_tungstenite::tungstenite::http::{self, HeaderValue};
+use tokio_tungstenite::tungstenite;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
 
 use crate::address::DeviceAddress;
+use crate::http::{self, ExchangeError};
 
 /// How long a login may take, from connecting to the device's answer.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -69,15 +69,12 @@ pub enum LoginError {
     /// The device did not answer in time.
     #[error("the device did not answer the login in time")]
     Timeout,
-    /// The device could not be reached.
-    #[error("failed to reach the device")]
-    Connect(#[source] std::io::Error),
     /// The address does not make a valid request.
     #[error("invalid device address")]
-    Address(#[source] http::Error),
-    /// The HTTP exchange failed.
-    #[error("the login request failed")]
-    Http(#[from] hyper::Error),
+    Address(#[source] tungstenite::http::Error),
+    /// The device could not be reached, or its answer broke off.
+    #[error(transparent)]
+    Exchange(#[from] ExchangeError),
 }
 
 /// Logs in to the device at `address` with `password`.
@@ -88,36 +85,19 @@ pub enum LoginError {
 /// while the device refuses logins after failed attempts, and [`LoginError::NoPassword`]
 /// when the device has no password to log in with.
 pub async fn login(address: &DeviceAddress, password: &str) -> Result<Login, LoginError> {
-    tokio::time::timeout(LOGIN_TIMEOUT, exchange(address, password))
+    tokio::time::timeout(LOGIN_TIMEOUT, log_in(address, password))
         .await
         .map_err(|_| LoginError::Timeout)?
 }
 
-async fn exchange(address: &DeviceAddress, password: &str) -> Result<Login, LoginError> {
-    let stream = TcpStream::connect(address.host_and_port())
-        .await
-        .map_err(LoginError::Connect)?;
-    let (mut sender, connection) =
-        hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+async fn log_in(address: &DeviceAddress, password: &str) -> Result<Login, LoginError> {
     let body = serde_json::json!({ "password": password }).to_string();
     let request = Request::post("/auth/login-local")
         .header(HOST, address.to_string())
         .header(CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from(body)))
         .map_err(LoginError::Address)?;
-
-    // The connection makes progress only while it is polled, and closes when it is dropped
-    // here, after the response.
-    // A connection that ends first fails the pending request.
-    let response = sender.send_request(request);
-    tokio::pin!(connection, response);
-    let response = tokio::select! {
-        response = &mut response => response?,
-        ended = &mut connection => {
-            ended?;
-            response.await?
-        }
-    };
+    let response = http::exchange(address, request).await?;
     match response.status() {
         StatusCode::OK => response
             .headers()

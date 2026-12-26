@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use googletest::prelude::*;
 use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::auth::{self, Login, LoginError};
+use jetkvm_desktop_client::discovery::{Kind, identify};
 use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage};
 use jetkvm_desktop_client::rpc::RpcError;
 use jetkvm_desktop_client::session::{
@@ -324,6 +325,22 @@ async fn pictures_arrive_as_they_were_sent() -> googletest::Result<()> {
             return Ok(());
         }
     }
+}
+
+/// A device says what it is before any login, and nothing else does.
+#[gtest]
+#[tokio::test]
+async fn a_device_is_recognized() -> googletest::Result<()> {
+    let device = Device::start(DeviceOptions {
+        password: Some("secret".into()),
+        ..DeviceOptions::default()
+    })
+    .await?;
+    let address = device.address().to_string().parse()?;
+    expect_that!(identify(&address).await, some(eq(Kind::JetKvm)));
+    drop(device);
+    expect_that!(identify(&address).await, none());
+    Ok(())
 }
 
 /// A device without a picture keeps its session, and one that is gone without a word loses it

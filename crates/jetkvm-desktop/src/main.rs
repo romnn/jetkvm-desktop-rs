@@ -13,6 +13,7 @@ mod input;
 mod keymap;
 mod machine;
 mod measure;
+mod picker;
 mod pipeline;
 mod prompts;
 mod reach;
@@ -35,6 +36,7 @@ use jetkvm_desktop_client::system_state::{Broker, Feed, Login};
 use jetkvm_desktop_video::{Acceleration, Scaling};
 use tokio::sync::{mpsc, watch};
 use winit::event_loop::{DeviceEvents, EventLoop, EventLoopProxy};
+use winit::platform::run_on_demand::EventLoopExtRunOnDemand as _;
 
 use crate::app::App;
 use crate::audio::{AudioControl, AudioStatus};
@@ -61,6 +63,7 @@ struct Options {
     config: Option<PathBuf>,
     /// The name of a connection in the settings file, or the device's address, such as
     /// `192.168.1.50`, `jetkvm.local:8080` or the URL of its web page, `http://jetkvm.local/`.
+    /// Without it, a window shows the machines there are to choose from.
     #[arg(env = "JETKVM_ADDRESS")]
     address: Option<String>,
     /// The address of OS Services on the computer behind the JetKVM, such as
@@ -242,16 +245,25 @@ fn main() -> eyre::Result<()> {
         .thread_name("network")
         .enable_all()
         .build()?;
-    let result = match (command, address) {
-        (Some(Command::Machine(options)), _) => machine::command::run(&options, &config, &runtime),
+    let result = match command {
+        Some(Command::Machine(options)) => machine::command::run(&options, &config, &runtime),
         // Looked up only here, so a `JETKVM_ADDRESS` set for the window cannot fail a subcommand.
-        (None, Some(address)) => {
-            let Target {
+        None => 'viewer: {
+            let mut event_loop = event_loop()?;
+            let target = match address {
+                Some(address) => Some(config.find(&address)?),
+                None => picker::pick(&mut event_loop, &config, runtime.handle())?,
+            };
+            let Some(Target {
                 address,
                 direct: known,
                 settings,
                 place,
-            } = config.find(&address)?;
+            }) = target
+            else {
+                // The user closed the window without picking a machine.
+                break 'viewer Ok(());
+            };
             let login_allowed = mqtt_broker.is_some() || !config.found_locally;
             let chosen = Settings {
                 scaling,
@@ -271,6 +283,7 @@ fn main() -> eyre::Result<()> {
                 tv,
             } = chosen.or(settings);
             show(
+                event_loop,
                 address,
                 direct.or(known),
                 Preferences {
@@ -295,9 +308,6 @@ fn main() -> eyre::Result<()> {
                 &runtime,
             )
         }
-        (None, None) => Err(eyre::eyre!(
-            "pass the device's address or the name of a connection, or set JETKVM_ADDRESS"
-        )),
     };
     runtime.shutdown_timeout(QUIT_PATIENCE);
     end(result.report() != ExitCode::SUCCESS)
@@ -394,22 +404,28 @@ pub struct Preferences {
     pub tv: bool,
 }
 
-/// Shows the device's screen in the viewer, with the side window beside it, until the viewer is
-/// closed, and saves the settings the user changes in `place`.
-fn show(
-    address: DeviceAddress,
-    direct: Option<DeviceAddress>,
-    preferences: Preferences,
-    place: Place,
-    runtime: &tokio::runtime::Runtime,
-) -> eyre::Result<()> {
-    let mut event_loop = EventLoop::<UserEvent>::with_user_event();
+/// The one event loop there can be, for every window the app opens.
+fn event_loop() -> eyre::Result<EventLoop<UserEvent>> {
+    let mut event_loop = EventLoop::with_user_event();
     machine::prepare_event_loop(&mut event_loop);
     let event_loop = event_loop.build()?;
     // Input comes from the window's own events; raw device input, which winit otherwise
     // delivers on Windows and X11 while the window has focus, would wake the loop a second
     // time for every mouse movement.
     event_loop.listen_device_events(DeviceEvents::Never);
+    Ok(event_loop)
+}
+
+/// Shows the device's screen in the viewer, with the side window beside it, until the viewer is
+/// closed, and saves the settings the user changes in `place`.
+fn show(
+    mut event_loop: EventLoop<UserEvent>,
+    address: DeviceAddress,
+    direct: Option<DeviceAddress>,
+    preferences: Preferences,
+    place: Place,
+    runtime: &tokio::runtime::Runtime,
+) -> eyre::Result<()> {
     let (changes, to_save) = mpsc::unbounded_channel();
     let saving = runtime.spawn(place.save_all(to_save));
     let mut app = App::new(
@@ -420,7 +436,8 @@ fn show(
         preferences,
         changes,
     );
-    event_loop.run_app(&mut app)?;
+    // Only this way of running starts again after the window that asked for the machine.
+    event_loop.run_app_on_demand(&mut app)?;
     // Closing releases every key and button the target holds, which stopping the runtime
     // first would cut short.
     for session in app.take_sessions() {
