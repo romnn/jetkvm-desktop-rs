@@ -16,7 +16,8 @@
 //! Neither waits for the other's queues: where `wgpu` would wait for the whole device to go
 //! idle, it waits for its own queue alone, as [`own_queue`] has it.
 //!
-//! See [ADR 8](../../../../../../adr/0008-vulkan-video-on-linux.md).
+//! See [ADR 8](../../../../../../adr/0008-vulkan-video-on-linux.md), and
+//! [ADR 30](../../../../../../adr/0030-vulkan-video-on-windows.md) for Windows.
 
 mod copy;
 mod device;

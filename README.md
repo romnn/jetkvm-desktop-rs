@@ -84,8 +84,8 @@ It needs:
   Without one, the CPU decodes it, which for a 4K stream at 60 frames per second takes a fast core
   (see [ADR 11](adr/0011-software-decoding-is-the-last-backend.md)).
 - **macOS**, which decodes the video through VideoToolbox, in hardware where it can.
-- **Windows**, which decodes the video through Direct3D 11 where the GPU can, and on the CPU
-  otherwise, like Linux.
+- **Windows**, which decodes the video through Vulkan video or Direct3D 11 where the GPU can, and
+  on the CPU otherwise, like Linux.
 - **The device's web interface over plain HTTP**, which it serves by default.
   For a device with a password, the window asks for it and logs in once; the login lasts until
   the device ends it, or a login in a browser replaces it.

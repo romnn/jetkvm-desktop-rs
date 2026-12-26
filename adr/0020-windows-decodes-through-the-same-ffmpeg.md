@@ -1,6 +1,6 @@
 # 20. Windows decodes through the same static FFmpeg as Linux: D3D11VA, then software
 
-**Status:** proposed · **Date:** 2026-12-22
+**Status:** proposed, extended by [ADR 30](0030-vulkan-video-on-windows.md) · **Date:** 2026-12-22
 
 Supersedes the Windows decoder of [ADR 3](0003-hardware-decoding-per-platform.md), Media
 Foundation's transforms and their need for the HEVC Video Extensions; the rule of

@@ -20,29 +20,33 @@ wgpu = "30"
 
 [features]
 default = ["vulkan", "nvdec", "vaapi"]
-# Linux hardware decode backends, tried in this order before FFmpeg's software decoders,
-# which every build has.
-# Vulkan video, with each picture copied on the GPU into images the renderer samples.
+# Hardware decode backends, tried in this order before FFmpeg's software decoders, which every
+# Linux and Windows build has; Windows' Direct3D 11 backend, tried after `vulkan`, has no feature.
+# Vulkan video on Linux and Windows, with each picture copied on the GPU into images the
+# renderer samples.
 vulkan = ["dep:ash", "dep:parking_lot"]
-# NVDEC through CUDA, with each picture read back to host memory.
+# NVDEC through CUDA on Linux, with each picture read back to host memory.
 nvdec = []
-# VAAPI, with each picture read back to host memory.
+# VAAPI on Linux, with each picture read back to host memory.
 vaapi = []
 
-# The hardware backends exist only on Linux.
+# These backends exist only on Linux, and Vulkan video on Windows too.
 [package.metadata.cargo-fc.target.'cfg(not(target_os = "linux"))']
-exclude_features = ["vulkan", "nvdec", "vaapi"]
+exclude_features = { add = ["nvdec", "vaapi"] }
+
+[package.metadata.cargo-fc.target.'cfg(target_os = "macos")']
+exclude_features = { add = ["vulkan"] }
 
 [lints]
 workspace = true
 
 [target.'cfg(any(target_os = "linux", windows))'.dependencies]
+ash = { version = "0.38.0", optional = true }
 jetkvm-desktop-ffmpeg-sys.workspace = true
+parking_lot = { version = "0.13.0", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ash = { version = "0.38.0", optional = true }
 libc = "0.2"
-parking_lot = { version = "0.13.0", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { version = "0.6.5", default-features = false, features = ["std"] }

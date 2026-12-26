@@ -1,9 +1,9 @@
 //! Decoding on Linux and Windows through FFmpeg: in hardware with the platform's backends, and
 //! in software, which every build has.
 //!
-//! The decoder walks the backends in the order it prefers them: the platform's hardware
-//! backends, those of `linux` or `windows`, then `software`, FFmpeg's own decoders on the
-//! CPU, each picture in host memory.
+//! The decoder walks the backends in the order it prefers them: `vulkan`, which keeps each
+//! picture on the GPU, then the platform's hardware backends that read each picture back,
+//! those of `linux` or `windows`, then `software`, FFmpeg's own decoders on the CPU.
 //! The hardware backends are skipped when the context allows no hardware.
 //! [`Fallback`] decides when the next backend takes over: at once when a backend does not
 //! open or cannot take the stream's format, and after three failed restarts in a row
@@ -20,6 +20,16 @@ mod host;
 mod owned;
 mod software;
 mod visible;
+
+cfg_select! {
+    feature = "vulkan" => {
+        mod vulkan;
+    }
+    _ => {
+        mod vulkan_disabled;
+        use vulkan_disabled as vulkan;
+    }
+}
 
 // The backends that read each picture back to host memory.
 #[cfg(any(windows, feature = "nvdec", feature = "vaapi"))]
@@ -51,8 +61,8 @@ use crate::decode::stream::Feed;
 use crate::frame::{AccessUnit, Codec, DecodedFrame, Picture};
 
 pub(crate) use self::host::HostPicture;
-pub(crate) use self::system::GpuPicture;
-pub use self::system::{VideoContext, request_device};
+pub(crate) use self::vulkan::GpuPicture;
+pub use self::vulkan::{VideoContext, request_device};
 
 /// A decoding failure.
 #[derive(Debug, thiserror::Error)]
@@ -145,12 +155,13 @@ struct Hardware {
 /// backend's device and nothing initialized yet.
 type FramesSetup = unsafe fn(frames: *mut ffi::AVBufferRef) -> Result<(), DecodeError>;
 
-/// Returns the backends that can run here, in the order the decoder prefers them: the
-/// platform's hardware backends, unless `video` allows no hardware, then software.
+/// Returns the backends that can run here, in the order the decoder prefers them: unless
+/// `video` allows no hardware, Vulkan video and then the platform's, and software last.
 fn backends(video: &VideoContext) -> Vec<Box<dyn Backend>> {
-    let mut backends = Vec::new();
+    let mut backends: Vec<Box<dyn Backend>> = Vec::new();
     if video.acceleration() == Acceleration::Hardware {
-        backends = system::hardware_backends(video);
+        backends.extend(vulkan::backend(video));
+        backends.extend(system::readback_backends());
     }
     backends.push(Box::new(software::Software));
     backends
