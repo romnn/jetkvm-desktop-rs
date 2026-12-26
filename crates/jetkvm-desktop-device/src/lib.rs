@@ -116,11 +116,13 @@ async fn listen(socket: TcpListener, lock: Arc<Lock>, seat: Arc<Seat>) {
     }
 }
 
-/// Serves a login or a session, whichever the connection begins with.
+/// Serves a session, or a login or a question before it, whichever the connection begins with.
 async fn serve(stream: TcpStream, lock: Arc<Lock>, seat: Arc<Seat>) {
-    let mut method = [0; 4];
-    let served = match stream.peek(&mut method).await {
-        Ok(_) if method == *b"POST" => login::serve(stream, &lock).await,
+    let mut start = [0; 8];
+    let served = match stream.peek(&mut start).await {
+        Ok(_) if start.starts_with(b"POST") || start == *b"GET /dev" => {
+            login::serve(stream, &lock).await
+        }
         Ok(_) => connection::serve(stream, lock, &seat).await,
         Err(err) => Err(err.into()),
     };

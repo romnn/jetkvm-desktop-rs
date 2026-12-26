@@ -203,6 +203,13 @@ pub struct Place {
     connection: Option<String>,
 }
 
+/// A connection's name, and the addresses its machine answers at.
+#[derive(Debug, Clone)]
+pub struct Known {
+    pub name: String,
+    pub addresses: Vec<DeviceAddress>,
+}
+
 impl Config {
     /// Reads the file `named`, or else the one in the working directory, or else the user's own,
     /// which may not exist.
@@ -239,6 +246,20 @@ impl Config {
             found_locally,
             contents,
         })
+    }
+
+    /// The connections in the file.
+    pub fn connections(&self) -> Vec<Known> {
+        let connections = self.contents.connections.iter();
+        connections
+            .map(|(name, connection)| Known {
+                name: name.clone(),
+                addresses: std::iter::once(&connection.address)
+                    .chain(&connection.direct)
+                    .cloned()
+                    .collect(),
+            })
+            .collect()
     }
 
     /// Finds the connection called `target`, or else the one to the address `target`, which

@@ -22,6 +22,11 @@ pub const SMALL: f32 = 11.0;
 
 const TABS_HEIGHT: f32 = 29.0;
 
+const ROW_HEIGHT: f32 = 38.0;
+
+/// The space between the edge of a list and its rows.
+pub const PADDING: f32 = 12.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Metrics,
@@ -168,6 +173,44 @@ fn write_job(ui: &Ui, position: egui::Pos2, anchor: Align2, job: LayoutJob) -> R
     let rect = anchor.anchor_size(position, galley.size());
     ui.painter().galley(rect.min, galley, Color32::PLACEHOLDER);
     rect
+}
+
+/// Draws `title` and below it one background for `count` rows; returns where each row's content
+/// goes, from the first to the last.
+pub fn list(ui: &mut Ui, title: &str, count: usize, palette: &Palette) -> Vec<Rect> {
+    let (heading, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+    write(
+        ui,
+        pos2(heading.left() + INSET + 14.0, heading.bottom() - 7.0),
+        Align2::LEFT_BOTTOM,
+        title,
+        Face::Regular,
+        12.0,
+        palette.quiet,
+    );
+    let mut top = ui.cursor().top();
+    let height = f32::from(u16::try_from(count).unwrap_or(u16::MAX)) * ROW_HEIGHT;
+    let (whole, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    let whole = whole.shrink2(vec2(INSET, 0.0));
+    ui.painter()
+        .rect_filled(whole, CornerRadius::same(10), palette.raised);
+    let mut rows = Vec::with_capacity(count);
+    for index in 0..count {
+        let row = Rect::from_min_size(
+            pos2(whole.left() + PADDING, top),
+            vec2(whole.width() - 2.0 * PADDING, ROW_HEIGHT),
+        );
+        top += ROW_HEIGHT;
+        if index > 0 {
+            ui.painter().hline(
+                row.x_range(),
+                row.top(),
+                egui::Stroke::new(1.0, palette.line),
+            );
+        }
+        rows.push(row);
+    }
+    rows
 }
 
 /// A filled button in `rect`, faded and dead unless `enabled`.

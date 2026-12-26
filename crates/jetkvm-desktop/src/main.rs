@@ -13,10 +13,12 @@ mod input;
 mod keymap;
 mod machine;
 mod measure;
+mod picker;
 mod pipeline;
 mod prompts;
 mod reach;
 mod side;
+mod stages;
 mod tv;
 mod ways;
 
@@ -33,12 +35,11 @@ use jetkvm_desktop_client::session::{Cipher, Session};
 use jetkvm_desktop_client::state::DeviceState;
 use jetkvm_desktop_client::system_state::{Broker, Feed, Login};
 use jetkvm_desktop_video::{Acceleration, Scaling};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use winit::event_loop::{DeviceEvents, EventLoop, EventLoopProxy};
 
-use crate::app::App;
 use crate::audio::{AudioControl, AudioStatus};
-use crate::config::{Config, Place, Settings, Target};
+use crate::config::{Config, Settings};
 use crate::connection::Status;
 use crate::guest::TransferUpdate;
 use crate::machine::MenuPick;
@@ -61,6 +62,7 @@ struct Options {
     config: Option<PathBuf>,
     /// The name of a connection in the settings file, or the device's address, such as
     /// `192.168.1.50`, `jetkvm.local:8080` or the URL of its web page, `http://jetkvm.local/`.
+    /// Without it, a window shows the machines there are to choose from.
     #[arg(env = "JETKVM_ADDRESS")]
     address: Option<String>,
     /// The address of OS Services on the computer behind the JetKVM, such as
@@ -193,6 +195,8 @@ pub enum UserEvent {
     Power(jetkvm_desktop_client::power::Power),
     /// What its power extension reported as its session connected.
     PowerReading(jetkvm_desktop_client::power::Reading),
+    /// News of the search for machines to connect to.
+    Search(picker::Finding),
     /// The user pressed Caps Lock, whose release goes unreported.
     CapsLock,
     /// The user picked an item of the Machine menu.
@@ -224,83 +228,66 @@ fn main() -> eyre::Result<()> {
         .unwrap_or_else(|_| "info".into())
         .add_directive("tungstenite::handshake::client=off".parse()?);
     tracing_subscriber::fmt().with_env_filter(filter).init();
-    let Options {
-        command,
-        config,
-        address,
-        direct,
-        hud,
-        mqtt_broker,
-        software_decoding,
-        scaling,
-        cipher,
-        no_audio,
-    } = Options::parse();
-    let config = Config::read(config)?;
+    let mut options = Options::parse();
+    let config = Config::read(options.config.take())?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .thread_name("network")
         .enable_all()
         .build()?;
-    let result = match (command, address) {
-        (Some(Command::Machine(options)), _) => machine::command::run(&options, &config, &runtime),
+    let result = match options.command.take() {
+        Some(Command::Machine(options)) => machine::command::run(&options, &config, &runtime),
         // Looked up only here, so a `JETKVM_ADDRESS` set for the window cannot fail a subcommand.
-        (None, Some(address)) => {
-            let Target {
-                address,
-                direct: known,
-                settings,
-                place,
-            } = config.find(&address)?;
-            let login_allowed = mqtt_broker.is_some() || !config.found_locally;
-            let chosen = Settings {
-                scaling,
-                software_decoding: software_decoding.then_some(true),
-                cipher,
-                mqtt_broker,
-                ..Settings::default()
-            };
-            let Settings {
-                scaling,
-                audio,
-                software_decoding,
-                cipher,
-                mqtt_broker,
-                always_on_top,
-                side_window,
-                tv,
-            } = chosen.or(settings);
-            show(
-                address,
-                direct.or(known),
-                Preferences {
-                    hud,
-                    state_source: state_source(mqtt_broker, login_allowed)?,
-                    playback: Playback {
-                        acceleration: if software_decoding.unwrap_or(false) {
-                            Acceleration::Off
-                        } else {
-                            Acceleration::Hardware
-                        },
-                        audio: !no_audio,
-                    },
-                    muted: !audio.unwrap_or(true),
-                    scaling: scaling.unwrap_or_default(),
-                    cipher: cipher.unwrap_or_default(),
-                    always_on_top: always_on_top.unwrap_or(false),
-                    side_window: side_window.unwrap_or(true),
-                    tv: tv.unwrap_or(false),
-                },
-                place,
-                &runtime,
-            )
+        None => {
+            let address = options.address.take();
+            let target = address.map(|address| config.find(&address)).transpose()?;
+            stages::run(event_loop()?, target, &options, &config, &runtime)
         }
-        (None, None) => Err(eyre::eyre!(
-            "pass the device's address or the name of a connection, or set JETKVM_ADDRESS"
-        )),
     };
     runtime.shutdown_timeout(QUIT_PATIENCE);
     end(result.report() != ExitCode::SUCCESS)
+}
+
+impl Options {
+    /// What the viewer is started with: the command line, or else these `settings` from the file.
+    fn preferences(&self, settings: Settings, config: &Config) -> eyre::Result<Preferences> {
+        let login_allowed = self.mqtt_broker.is_some() || !config.found_locally;
+        let chosen = Settings {
+            scaling: self.scaling,
+            software_decoding: self.software_decoding.then_some(true),
+            cipher: self.cipher,
+            mqtt_broker: self.mqtt_broker.clone(),
+            ..Settings::default()
+        };
+        let Settings {
+            scaling,
+            audio,
+            software_decoding,
+            cipher,
+            mqtt_broker,
+            always_on_top,
+            side_window,
+            tv,
+        } = chosen.or(settings);
+        Ok(Preferences {
+            hud: self.hud,
+            state_source: state_source(mqtt_broker, login_allowed)?,
+            playback: Playback {
+                acceleration: if software_decoding.unwrap_or(false) {
+                    Acceleration::Off
+                } else {
+                    Acceleration::Hardware
+                },
+                audio: !self.no_audio,
+            },
+            muted: !audio.unwrap_or(true),
+            scaling: scaling.unwrap_or_default(),
+            cipher: cipher.unwrap_or_default(),
+            always_on_top: always_on_top.unwrap_or(false),
+            side_window: side_window.unwrap_or(true),
+            tv: tv.unwrap_or(false),
+        })
+    }
 }
 
 /// Ends the process at once, from any thread.
@@ -394,46 +381,15 @@ pub struct Preferences {
     pub tv: bool,
 }
 
-/// Shows the device's screen in the viewer, with the side window beside it, until the viewer is
-/// closed, and saves the settings the user changes in `place`.
-fn show(
-    address: DeviceAddress,
-    direct: Option<DeviceAddress>,
-    preferences: Preferences,
-    place: Place,
-    runtime: &tokio::runtime::Runtime,
-) -> eyre::Result<()> {
-    let mut event_loop = EventLoop::<UserEvent>::with_user_event();
+fn event_loop() -> eyre::Result<EventLoop<UserEvent>> {
+    let mut event_loop = EventLoop::with_user_event();
     machine::prepare_event_loop(&mut event_loop);
     let event_loop = event_loop.build()?;
     // Input comes from the window's own events; raw device input, which winit otherwise
     // delivers on Windows and X11 while the window has focus, would wake the loop a second
     // time for every mouse movement.
     event_loop.listen_device_events(DeviceEvents::Never);
-    let (changes, to_save) = mpsc::unbounded_channel();
-    let saving = runtime.spawn(place.save_all(to_save));
-    let mut app = App::new(
-        runtime.handle().clone(),
-        event_loop.create_proxy(),
-        address,
-        direct,
-        preferences,
-        changes,
-    );
-    event_loop.run_app(&mut app)?;
-    // Closing releases every key and button the target holds, which stopping the runtime
-    // first would cut short.
-    for session in app.take_sessions() {
-        session.close();
-        runtime.block_on(session.closed());
-    }
-    // Without the app nothing changes any more, so the saving ends with the last change.
-    drop(app);
-    let saved = runtime.block_on(async { tokio::time::timeout(QUIT_PATIENCE, saving).await });
-    if saved.is_err() {
-        tracing::warn!("the last change of the settings was not saved in time");
-    }
-    Ok(())
+    Ok(event_loop)
 }
 
 #[cfg(test)]

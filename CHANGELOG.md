@@ -7,6 +7,8 @@
   On a Mac, <kbd>Command</kbd>+<kbd>C</kbd> copies on the target, since <kbd>Command</kbd> acts as
   Control, and <kbd>Control</kbd> becomes the target's Super key.
   The address may be the device's URL as the browser shows it, such as `http://jetkvm.local/`.
+- **Starts without an address:** a window lists your connections, the JetKVMs on the local network,
+  and the JetKVMs and computers on your tailnet, to pick one or type an address.
 - **A side window with live metrics, power control and settings.** It shows the latency and which
   part of it comes from the network and from this computer, with graphs of the last 30 seconds, and
   what is in trouble turns red.

@@ -104,6 +104,8 @@ To see the side window without a device, run
 and states, light and dark, to `target/side-window`.
 `cargo nextest run -p jetkvm-desktop --run-ignored only side::hero` draws the README's picture of
 both windows again, to `docs/screenshots`; run it after a change to how the side window looks.
+`cargo nextest run -p jetkvm-desktop --run-ignored only draw_the_picker` draws the window that asks
+for the machine, to `target/picker`.
 
 To measure the GPU time of each scaling algorithm, run
 `cargo run --release -p jetkvm-desktop-video --example scaling -- clip.h265 [dir]`, which also

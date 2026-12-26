@@ -7,14 +7,12 @@ use jetkvm_desktop_video::Scaling;
 
 use super::snapshot::{Action, Snapshot, Stream};
 use super::theme::{self, Face, Palette, mix};
-use super::view::{INSET, TEXT, floating, write, write_short};
+use super::view::{INSET, TEXT, floating, list, write, write_short};
 use crate::audio::AudioStatus;
 use crate::guest::{LOW_VIDEO_RATE, Services, video_rate_name};
 use crate::tv;
 use crate::ways::{Preference, Way};
 
-const ROW_HEIGHT: f32 = 38.0;
-const PADDING: f32 = 12.0;
 const CHOICE_MIN_WIDTH: f32 = 84.0;
 /// The field for a TV's PIN, and how many digits that has.
 const PIN: &str = "pin";
@@ -304,38 +302,8 @@ fn group(
     palette: &Palette,
     actions: &mut Vec<Action>,
 ) {
-    let (heading, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
-    write(
-        ui,
-        pos2(heading.left() + INSET + 14.0, heading.bottom() - 7.0),
-        Align2::LEFT_BOTTOM,
-        title,
-        Face::Regular,
-        12.0,
-        palette.quiet,
-    );
-    let mut top = ui.cursor().top();
-    let count = f32::from(u16::try_from(rows.len()).unwrap_or(u16::MAX));
-    let (whole, _) = ui.allocate_exact_size(
-        vec2(ui.available_width(), count * ROW_HEIGHT),
-        Sense::hover(),
-    );
-    let whole = whole.shrink2(vec2(INSET, 0.0));
-    ui.painter()
-        .rect_filled(whole, CornerRadius::same(10), palette.raised);
-    for (index, Row { name, value }) in rows.into_iter().enumerate() {
-        let row = Rect::from_min_size(
-            pos2(whole.left() + PADDING, top),
-            vec2(whole.width() - 2.0 * PADDING, ROW_HEIGHT),
-        );
-        top += ROW_HEIGHT;
-        if index > 0 {
-            ui.painter().hline(
-                row.x_range(),
-                row.top(),
-                egui::Stroke::new(1.0, palette.line),
-            );
-        }
+    let frames = list(ui, title, rows.len(), palette);
+    for (Row { name, value }, row) in rows.into_iter().zip(frames) {
         write_short(ui, row.left_center(), name, row.width() * 0.7, palette.ink);
         match value {
             Value::Text(text) => {

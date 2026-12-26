@@ -15,6 +15,7 @@ futures-util = "0.3.34"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.1", default-features = false, features = ["client", "http1"] }
 hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"] }
+if-addrs = "0.15.0"
 parking_lot = "0.13.0"
 rumqttc = { version = "0.25.1", default-features = false }
 serde = { version = "1.0.228", features = ["derive"] }
@@ -23,7 +24,7 @@ socket2 = "0.6.7"
 str0m = { version = "0.26.0", default-features = false, features = ["aws-lc-rs"] }
 strum = { version = "0.28.0", features = ["derive"] }
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["rt", "net", "time", "sync", "macros", "fs", "io-util"] }
+tokio = { version = "1.54.1", features = ["rt", "net", "time", "sync", "macros", "fs", "io-util", "process"] }
 tokio-tungstenite = "0.30.0"
 tracing = "0.1.44"
 url = "2.5.9"

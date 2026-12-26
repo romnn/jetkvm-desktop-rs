@@ -1,7 +1,7 @@
 //! The login of a device with a password.
 
 use color_eyre::eyre;
-use http_body_util::{BodyExt as _, Empty};
+use http_body_util::{BodyExt as _, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::SET_COOKIE;
 use hyper::service::service_fn;
@@ -48,7 +48,7 @@ impl Lock {
     }
 
     /// Answers a login, which replaces the one before it.
-    fn log_in(&self, body: &[u8]) -> hyper::http::Result<Response<Empty<Bytes>>> {
+    fn log_in(&self, body: &[u8]) -> hyper::http::Result<Response<Full<Bytes>>> {
         let given: Option<Value> = serde_json::from_slice(body).ok();
         let given = given.as_ref().and_then(|body| body.get("password"));
         let status = match &self.password {
@@ -62,26 +62,26 @@ impl Lock {
                 let cookie = format!("authToken=login-{}", login.count);
                 let answer = Response::builder()
                     .header(SET_COOKIE, format!("{cookie}; Path=/; HttpOnly"))
-                    .body(Empty::new());
+                    .body(Full::default());
                 login.cookie = Some(cookie);
                 return answer;
             }
         };
-        Response::builder().status(status).body(Empty::new())
+        Response::builder().status(status).body(Full::default())
     }
 }
 
-/// Answers the logins of a connection.
+/// Answers what a connection asks for before a session: a login, or what this is.
 pub(crate) async fn serve(stream: TcpStream, lock: &Lock) -> eyre::Result<()> {
     let answer = service_fn(async |request: Request<Incoming>| {
-        let is_login = request.uri().path() == "/auth/login-local";
-        let body = request.into_body().collect().await?.to_bytes();
-        let answer = if is_login {
-            lock.log_in(&body)
-        } else {
-            Response::builder()
+        let (head, body) = request.into_parts();
+        let body = body.collect().await?.to_bytes();
+        let answer = match head.uri.path() {
+            "/auth/login-local" => lock.log_in(&body),
+            "/device/status" => Response::builder().body(r#"{"isSetup": true}"#.into()),
+            _ => Response::builder()
                 .status(StatusCode::NOT_FOUND)
-                .body(Empty::new())
+                .body(Full::default()),
         };
         Ok::<_, eyre::Report>(answer?)
     });

@@ -109,12 +109,24 @@ rustup default stable-x86_64-pc-windows-gnu
 
 ## Usage
 
-Start it with the device's address or its name in your [settings file](#settings-file), or set
-`JETKVM_ADDRESS`:
+Start it and pick a machine, or name one by its address or its name in your
+[settings file](#settings-file), also through `JETKVM_ADDRESS`:
 
 ```bash
+# Shows the machines there are
+jetkvm-desktop
+
+# Connects to this one
 jetkvm-desktop 192.168.1.50
 ```
+
+The window to pick from lists:
+
+- **Connections** from your settings file, and which of them do not answer.
+- **JetKVMs** on your local network, up to 254 addresses around this computer's own, and on your
+  [Tailscale](https://tailscale.com/) network.
+- **Computers** on your Tailscale network that take a [direct connection](#direct-connection) at port
+  8080.
 
 The address is a host name or IP address with an optional port, or the URL of the device's web
 page as the browser shows it, such as `http://jetkvm.local/`.
@@ -181,7 +193,7 @@ list cannot allow, and connecting fails with "No route to host"; run the client 
 The target can send its screen straight to this computer, without the JetKVM in between, which is
 faster.
 It needs [this fork of OS Services](https://github.com/romnn/os-services) on the target, started with
-`--serve` on its [Tailscale](https://tailscale.com/) address, and that address here:
+`--serve` on its Tailscale address, and that address here:
 
 ```bash
 jetkvm-desktop 192.168.1.50 --direct office.example.ts.net:8080

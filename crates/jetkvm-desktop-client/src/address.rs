@@ -1,7 +1,7 @@
 //! The address a device is reached at.
 
 use std::fmt;
-use std::net::Ipv6Addr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 
 use tokio_tungstenite::tungstenite::http::uri::Authority;
@@ -28,6 +28,18 @@ impl DeviceAddress {
     /// Returns the `host:port` to resolve or connect to.
     pub(crate) fn host_and_port(&self) -> String {
         format!("{}:{}", self.host, self.port)
+    }
+}
+
+impl From<SocketAddr> for DeviceAddress {
+    fn from(address: SocketAddr) -> Self {
+        Self {
+            host: match address.ip() {
+                IpAddr::V4(ip) => ip.to_string(),
+                IpAddr::V6(ip) => format!("[{ip}]"),
+            },
+            port: address.port(),
+        }
     }
 }
 
