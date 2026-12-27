@@ -202,13 +202,18 @@ async fn a_second_viewer_takes_over() -> googletest::Result<()> {
     Ok(())
 }
 
-/// A device that cannot go on says why, and one that says nothing leaves no words of a library.
+/// A device that cannot go on says why, on one line, and one that says nothing leaves no words of a
+/// library.
 #[gtest]
 #[tokio::test]
 async fn a_device_says_why_it_ends_the_session() -> googletest::Result<()> {
     let mut device = Device::start(DeviceOptions::default()).await?;
-    let told = "the screen cannot be captured: permission denied";
-    for (reason, expected) in [(told, told), ("", "the connection was lost")] {
+    let lost = "the connection was lost";
+    for (reason, expected) in [
+        ("the screen is\r\n  gone\u{1b}", "the screen is gone"),
+        ("\t", lost),
+        ("", lost),
+    ] {
         let (mut client, viewer) = session(&mut device).await?;
         viewer.fail(reason);
         expect_that!(client.closed().await?, displays_as(eq(expected)));

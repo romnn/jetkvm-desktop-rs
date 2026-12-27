@@ -32,6 +32,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch}
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::header::COOKIE;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{self, Message};
 
 use crate::address::DeviceAddress;
@@ -301,15 +302,26 @@ impl CloseReason {
     }
 
     /// The device closed signaling with this `frame`.
-    fn of_signaling(frame: Option<CloseFrame>) -> Self {
-        match frame {
-            Some(frame) if u16::from(frame.code) == LOGIN_EXPIRED => Self::SessionExpired,
-            Some(frame) if !frame.reason.is_empty() => {
-                Self::Disconnected(frame.reason.as_str().to_owned())
+    fn of_signaling(frame: Option<&CloseFrame>) -> Self {
+        if let Some(CloseFrame { code, reason }) = frame {
+            if u16::from(*code) == LOGIN_EXPIRED {
+                return Self::SessionExpired;
             }
-            _ => Self::lost("signaling closed"),
+            // OS Services ends with this code and a sentence for the user.
+            let reason = one_line(reason);
+            if *code == CloseCode::Error && !reason.is_empty() {
+                return Self::Disconnected(reason);
+            }
         }
+        Self::lost(format_args!("signaling closed: {frame:?}"))
     }
+}
+
+/// Returns the words of `text` on one line, without any control characters.
+fn one_line(text: &str) -> String {
+    let words = text.split(|character: char| character.is_whitespace() || character.is_control());
+    let words: Vec<_> = words.filter(|word| !word.is_empty()).collect();
+    words.join(" ")
 }
 
 /// A session that could not be established.
@@ -1404,7 +1416,7 @@ impl Peer {
                 Ok(_) => {}
                 Err(err) => tracing::warn!(%err, "ignored signaling message"),
             },
-            Message::Close(frame) => return Err(CloseReason::of_signaling(frame)),
+            Message::Close(frame) => return Err(CloseReason::of_signaling(frame.as_ref())),
             _ => {}
         }
         Ok(())
@@ -1637,7 +1649,7 @@ async fn next_signal(socket: &mut WebSocket) -> Result<DeviceSignal, ConnectErro
     let ended = loop {
         match socket.next().await {
             Some(Ok(Message::Text(text))) => return Ok(DeviceSignal::decode(&text)?),
-            Some(Ok(Message::Close(frame))) => break CloseReason::of_signaling(frame),
+            Some(Ok(Message::Close(frame))) => break CloseReason::of_signaling(frame.as_ref()),
             Some(Ok(_)) => {}
             Some(Err(err)) => break CloseReason::lost(err),
             None => break CloseReason::of_signaling(None),
