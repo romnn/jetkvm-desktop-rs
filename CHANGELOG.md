@@ -6,13 +6,13 @@
   your keyboard, mouse and scroll wheel there.
   On a Mac, <kbd>Command</kbd>+<kbd>C</kbd> copies on the target, since <kbd>Command</kbd> acts as
   Control, and <kbd>Control</kbd> becomes the target's Super key.
-  The address may be the device's URL as the browser shows it, such as `http://jetkvm.local/`.
+  The address may be the URL of the device's web page over plain HTTP, such as `http://jetkvm.local/`.
 - **Starts without an address:** a window lists your connections, the JetKVMs on the local network,
   and the JetKVMs and computers on your tailnet, to pick one or type an address.
 - **A side window with live metrics, power control and settings.** It shows the latency and which
   part of it comes from the network and from this computer, with graphs of the last 30 seconds, and
   what is in trouble turns red.
-  The viewer keeps nothing but the picture.
+  The viewer shows the picture, and otherwise only what needs you, such as a lost connection.
 - **H.265 and H.264 decoded on the GPU:** on Linux through Vulkan video, without a round trip
   through main memory, or else NVDEC or VAAPI, on Windows through Direct3D 11, and on macOS through
   VideoToolbox.
@@ -24,7 +24,7 @@
   from the decoder to the window.
   Direct3D 11 decodes everywhere else, and on Intel's graphics, some of whose drivers get the
   pictures wrong.
-  It has not been tried on a Windows GPU yet.
+  Nobody has tried either of them on a Windows GPU yet.
 - **A picture that stays current.** Lost packets are repaired where they still can be, even during
   a 4K keyframe, and a decoder that falls behind skips to a fresh keyframe rather than let the
   picture lag.
@@ -59,7 +59,7 @@
   It plays on this computer's own sound hardware, USB speakers and headsets included, unless the
   output presents a JetKVM's USB identity, and stays off while a JetKVM is attached to this
   computer, to keep it from looping back through the device.
-  A target connected to directly plays in stereo and full quality, on any output.
+  A target connected to directly plays in stereo, on any output.
 - **A hint when macOS may keep the video off the local network:** through a VPN such as Tailscale, it
   arrives later, so the log and the side window say what to allow before you connect again.
   Nobody has tried it on a Mac yet.
@@ -70,7 +70,8 @@
   Through a JetKVM whose USB microphone is on, nobody has tried it on a real one yet.
 - **The clipboard and dropped files on targets that run IP-KVM OS Services,** and their shell in
   your own terminal with `jetkvm-desktop machine terminal`, with or without a JetKVM in between.
-  The settings also set the bitrate and frame rate of their video, where a lower rate can keep the picture and the input from falling behind over a slow path.
+  Through a JetKVM, the settings also set the bitrate and frame rate of their video, where a lower rate can keep
+  the picture and the input from falling behind over a slow path.
   That rate is the device's own setting and stays until it is changed again.
 - **The clipboard outlasts a restart of a target that is connected to directly:** when the connection
   comes back and nothing is on the target's clipboard, it gets the text again that both shared.
@@ -105,7 +106,7 @@
   once MQTT is on in its settings.
   Plain MQTT only; a login from `JETKVM_MQTT_USERNAME` and `JETKVM_MQTT_PASSWORD` goes only to a
   broker named with `--mqtt-broker`, `JETKVM_MQTT_BROKER` or your own settings file, in cleartext.
-- **Prebuilt binaries for Linux, macOS and Windows, and a Homebrew cask.** On macOS, they run on
-  Apple silicon and on Intel processors, from macOS 11 on.
+- **Prebuilt binaries for Linux, macOS and Windows, each for x86-64 and ARM,** and a Homebrew cask.
+  On macOS, they run from macOS 11 on.
   Building from source on Linux and Windows compiles the static FFmpeg it links, and on Windows
   needs Rust's GNU toolchain in MSYS2.

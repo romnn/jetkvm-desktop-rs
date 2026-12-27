@@ -47,7 +47,8 @@ builds from its pinned recipe, `build-ffmpeg.sh`, into `target/ffmpeg` the first
 recipe changes ([ADR 19](adr/0019-every-linux-build-links-one-static-ffmpeg.md),
 [ADR 20](adr/0020-windows-decodes-through-the-same-ffmpeg.md)); `task deps:linux` installs the
 packages that needs, libclang included.
-On Windows, build with Rust's GNU toolchain in an MSYS2 MINGW64 shell, as the README describes.
+On Windows, build with Rust's GNU toolchain in an MSYS2 MINGW64 shell, as
+[`docs/install.md`](docs/install.md#build-from-source) describes.
 `task build:goreleaser` cross-builds every release target in a container, the static FFmpeg of
 [ADR 6](adr/0006-releases-link-everything-they-can-statically.md) included; the `build` workflow runs it
 on every pull request.
