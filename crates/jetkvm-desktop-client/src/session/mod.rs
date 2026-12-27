@@ -361,7 +361,7 @@ pub enum ConnectError {
         service: Version,
         /// The version of this viewer.
         viewer: Version,
-        /// The one of the two with the lower version, in words.
+        /// The one of the two with the lower version, and what follows its update, in words.
         outdated: &'static str,
     },
     /// A step of the setup did not finish in time.
@@ -1682,7 +1682,7 @@ fn check_protocol(service: &str, viewer: &str) -> Result<(), ConnectError> {
     };
     let outdated = match service.major.cmp(&viewer.major) {
         Ordering::Equal => return Ok(()),
-        Ordering::Less => "OS Services there",
+        Ordering::Less => "OS Services there, then reconnect",
         Ordering::Greater => "the viewer",
     };
     Err(ConnectError::OtherProtocol {
@@ -1880,7 +1880,11 @@ mod tests {
         for (service, viewer, expected) in [
             ("1.4.0", "1.0.3", None),
             ("2.1.0", "1.0.3", Some("the viewer")),
-            ("1.0.3-dev202612222231", "2.1.0", Some("OS Services there")),
+            (
+                "1.0.3-dev202612222231",
+                "2.1.0",
+                Some("OS Services there, then reconnect"),
+            ),
             ("unknown", "1.0.3", None),
         ] {
             let refused = match check_protocol(service, viewer) {
