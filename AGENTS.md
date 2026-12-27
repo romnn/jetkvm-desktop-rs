@@ -126,8 +126,17 @@ limit the cores; `--hardware` decodes through the hardware backends instead.
 
 ## Releases and the changelog
 
-The user-facing surfaces are the `jetkvm-desktop` command line and its `JETKVM_ADDRESS` variable.
+The user-facing surfaces are the `jetkvm-desktop` command line, its environment variables such as
+`JETKVM_ADDRESS`, the settings file, and the behaviour and defaults that users rely on.
 The library crates are internal layers of the binary and make no promise of their own.
+
+A change that breaks one of those surfaces makes the next release a minor one, and everything else,
+new features included, a patch.
+The viewer releases at its own pace.
+Its major version is the protocol of a direct connection and moves only together with that of
+[OS Services](https://github.com/romnn/os-services)
+([ADR 33](adr/0033-one-major-version-speaks-one-direct-protocol.md)).
+The first release is 1.0.0, made with `bumpversion major`.
 
 A change users notice adds one bullet under `## Unreleased` in `CHANGELOG.md`; a breaking one
 starts with `**Breaking:**`.
