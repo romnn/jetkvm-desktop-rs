@@ -80,6 +80,7 @@ async fn main() -> eyre::Result<()> {
                         println!("terminal closed: {reason}");
                         break;
                     }
+                    Some(TerminalOutput::SessionEnded(reason)) => return Err(reason.into()),
                     None => break,
                 },
             }

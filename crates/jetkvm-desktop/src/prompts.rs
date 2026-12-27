@@ -1,7 +1,9 @@
-//! What the viewer shows besides the picture: why there is none and what helps, the password
-//! prompt, and the files on their way to the target.
+//! What the viewer shows besides the picture: why there is none and what helps, that the target
+//! takes no input, the password prompt, and the files on their way to the target.
 
 use egui::{Align2, Color32, Id, Order, Ui, vec2};
+
+use jetkvm_desktop_client::state::GuestInput;
 
 use crate::guest::Transfer;
 use crate::side::snapshot::Absence;
@@ -40,6 +42,42 @@ pub fn absence(context: &egui::Context, absence: &Absence, remedy: Option<&str>)
             });
         });
     clicked
+}
+
+/// Says below the picture that the target does not take all input, and what helps; returns the
+/// height that takes at the bottom edge, in points.
+pub fn missing_input(context: &egui::Context, input: GuestInput) -> f32 {
+    let (problem, remedy) = match input {
+        GuestInput {
+            keyboard: true,
+            mouse: true,
+        } => return 0.0,
+        GuestInput { keyboard: true, .. } => (
+            "The mouse does not work on this display.",
+            "On Linux, OS Services cannot move it on one that is rotated.",
+        ),
+        GuestInput {
+            keyboard: false, ..
+        } => (
+            "The target takes no keyboard or mouse yet.",
+            "On Linux, run OS Services there with sudo and --install-linux-input-access, then \
+             sign in again. On a Mac, allow it under Accessibility.",
+        ),
+    };
+    let palette = Palette::of(egui::Theme::Dark);
+    let screen = context.content_rect();
+    let mut job = egui::text::LayoutJob::default();
+    job.append(problem, 0.0, Face::Medium.format(13.0, palette.ink));
+    job.append(remedy, 8.0, Face::Regular.format(13.0, palette.quiet));
+    job.halign = egui::Align::Center;
+    job.wrap.max_width = screen.width() - 32.0;
+    let painter = context.layer_painter(egui::LayerId::background());
+    let galley = painter.layout_job(job);
+    let height = galley.size().y + 16.0;
+    let strip = screen.with_min_y(screen.bottom() - height);
+    painter.rect_filled(strip, 0.0, palette.raised);
+    painter.galley(strip.center_top() + vec2(0.0, 8.0), galley, palette.ink);
+    height
 }
 
 fn line(ui: &mut Ui, text: &str, face: Face, size: f32, color: Color32) {

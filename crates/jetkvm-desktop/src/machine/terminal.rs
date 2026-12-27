@@ -5,10 +5,12 @@ use std::io::{IsTerminal as _, Write as _};
 use std::time::Duration;
 
 use color_eyre::eyre::{self, WrapErr as _};
+use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::guest::{
     Terminal, TerminalOutput, TerminalReader, TerminalWriter, set_video_paused,
 };
 use jetkvm_desktop_client::session::Session;
+use jetkvm_desktop_client::state::DeviceState;
 use tokio::sync::mpsc;
 
 use super::command;
@@ -34,8 +36,8 @@ const INPUT_QUEUE: usize = 16;
 ///
 /// # Errors
 ///
-/// Fails without a terminal on stdin and stdout, when the device cannot be reached, or when the
-/// target offers no shell.
+/// Fails without a terminal on stdin and stdout, when the device cannot be reached, when the target
+/// offers no shell, or when the session ends before the shell does.
 pub fn run(target: &Target, runtime: &tokio::runtime::Runtime) -> eyre::Result<()> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         eyre::bail!("the target's shell needs a terminal on stdin and stdout");
@@ -80,17 +82,20 @@ async fn attach(session: &Session) -> eyre::Result<String> {
 
 /// Waits until the device reports that the target offers a terminal.
 async fn wait_for_offer(session: &Session) -> eyre::Result<()> {
+    // OS Services may still connect to a JetKVM, while the first report of a computer is final.
+    let is_final = |state: &DeviceState| match session.kind() {
+        Kind::JetKvm => state.video.offers_terminal(),
+        Kind::Computer => !state.video.source.is_empty(),
+    };
     let mut states = session.device_state();
-    let offered = tokio::time::timeout(
-        OFFER_TIMEOUT,
-        states.wait_for(|state| state.video.offers_terminal()),
-    )
-    .await
-    .is_ok_and(|offered| offered.is_ok());
-    if offered {
-        return Ok(());
+    let reported = tokio::time::timeout(OFFER_TIMEOUT, states.wait_for(is_final));
+    if reported.await.is_err() {
+        tracing::debug!("the target offers no terminal in time");
     }
     let video = states.borrow().video.clone();
+    if video.offers_terminal() {
+        return Ok(());
+    }
     eyre::bail!(match Services::of(&video) {
         Services::Off => "OS Services is off in the device's settings".to_owned(),
         Services::AwaitingApproval { fingerprint } => format!(
@@ -187,7 +192,41 @@ async fn show_output(mut reader: TerminalReader<'_>) -> eyre::Result<String> {
                 .and_then(|()| stdout.flush())
                 .wrap_err("writing to the terminal failed")?,
             TerminalOutput::Closed(reason) => return Ok(reason),
+            TerminalOutput::SessionEnded(reason) => eyre::bail!("the session ended: {reason}"),
         }
     }
     Ok(String::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    use googletest::prelude::*;
+    use jetkvm_desktop_client::session::Cipher;
+    use jetkvm_desktop_device::{Device, DeviceOptions};
+    use serde_json::json;
+
+    /// A computer that offers no terminal is not waited for, as it would have said so by then.
+    #[gtest]
+    #[tokio::test]
+    async fn a_computer_refuses_at_once() -> googletest::Result<()> {
+        let mut device = Device::start(DeviceOptions {
+            computer: true,
+            ..DeviceOptions::default()
+        })
+        .await?;
+        let address = device.address().into();
+        let (session, _events) = command::connect(&address, Cipher::default(), None).await?;
+        let viewer = device.accept().await.or_fail()?;
+        viewer.notify("videoInputState", &json!({"source": "guest"}));
+        let asked = Instant::now();
+        expect_that!(
+            wait_for_offer(&session).await,
+            err(displays_as(contains_substring("--terminal")))
+        );
+        expect_that!(asked.elapsed(), lt(OFFER_TIMEOUT / 2));
+        Ok(())
+    }
 }

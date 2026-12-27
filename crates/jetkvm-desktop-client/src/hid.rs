@@ -100,13 +100,16 @@ impl AbsoluteCoordinate {
             return first;
         }
         let (first, last) = (f64::from(first.0), f64::from(last.0));
+        // Each of the coordinates has an equal share of the way, the last one too.
         // The clamp keeps the value between two coordinates, so the cast cannot truncate.
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
             reason = "the value lies between two values of 0..=32767"
         )]
-        let value = (first + fraction.clamp(0.0, 1.0) * (last - first)).round() as u16;
+        let value = (first + fraction * (last - first + 1.0))
+            .floor()
+            .clamp(first, last) as u16;
         Self(value)
     }
 

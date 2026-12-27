@@ -204,6 +204,8 @@ jetkvm-desktop 192.168.1.50 --direct office.example.ts.net:8080
 - **The JetKVM stands in** whenever the direct connection fails or the target's desktop does not run,
   as in the BIOS, and gives way once the direct connection is back.
 - **Power control** comes from the JetKVM meanwhile.
+- **Your keyboard and mouse** need one more step on a Wayland desktop or a Mac, and a line below the
+  picture names it for as long as it is missing.
 - **Settings → Preferred** switches to the JetKVM by hand, until you change it back.
   The two lines below it say how each connection is doing.
 - **A target without a JetKVM** needs only its own address: `jetkvm-desktop office.example.ts.net:8080`.

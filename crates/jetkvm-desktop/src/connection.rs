@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::audio::{self, UsbIdentity};
 use jetkvm_desktop_client::auth::{self, Login, LoginError};
+use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::guest;
 use jetkvm_desktop_client::power::{Power, Reading};
 use jetkvm_desktop_client::session::{
@@ -48,12 +49,10 @@ const fn stable_session(way: Way) -> Duration {
 /// What the connection is doing, for the status display.
 #[derive(Debug)]
 pub enum Status {
-    /// Connecting for the first time or after a failure.
-    Connecting,
-    /// Connected and streaming.
-    Connected,
-    /// Waiting before the next attempt.
-    Retrying { after: Duration, reason: String },
+    /// Connecting, or waiting to do so again after `failure`.
+    Connecting { failure: Option<String> },
+    /// Connected, after `failure` until a picture shows that this time it works.
+    Connected { failure: Option<String> },
     /// Not reconnecting until the user answers `reconnect`.
     Stopped {
         reason: String,
@@ -152,6 +151,7 @@ pub async fn run(options: Options, video_context: VideoContext, window: WindowPr
         address,
         preference: preference.clone(),
         needs_h264: tv.needs_h264.clone(),
+        failure: None,
         shared: &shared,
     };
     let switch = Switch::new(decoder, player, window, in_use).run(
@@ -221,6 +221,8 @@ struct Link<'a> {
     address: DeviceAddress,
     preference: watch::Receiver<Preference>,
     needs_h264: watch::Receiver<bool>,
+    /// Why the last attempt failed, which the window shows until there is something better.
+    failure: Option<String>,
     shared: &'a Shared,
 }
 
@@ -235,14 +237,12 @@ impl Link<'_> {
         loop {
             let way = self.way;
             let wanted = |preference: &Preference| way.is_wanted(*preference);
-            if self.preference.wait_for(wanted).await.is_err()
-                || self.show(Status::Connecting).is_err()
-            {
+            if self.preference.wait_for(wanted).await.is_err() || self.show_connecting().is_err() {
                 return;
             }
             let attempt = self.attempt(login.clone()).await;
             let (next, stable) = match attempt {
-                Attempt::Ended { stable, reason } => (next_after(reason), stable),
+                Attempt::Ended { stable, reason } => (next_after(&reason), stable),
                 Attempt::NoInput => (
                     Next::Stop("OS Services does not take the keyboard and mouse there".into()),
                     false,
@@ -268,6 +268,7 @@ impl Link<'_> {
                     (Next::Retry(reason), false)
                 }
             };
+            self.failure = None;
             match next {
                 Next::Again => {}
                 Next::Retry(reason) => {
@@ -275,11 +276,8 @@ impl Link<'_> {
                     if stable {
                         retry = FIRST_RETRY;
                     }
-                    let status = Status::Retrying {
-                        after: retry,
-                        reason,
-                    };
-                    if self.show(status).is_err() {
+                    self.failure = Some(reason);
+                    if self.show_connecting().is_err() {
                         return;
                     }
                     // Whatever the user chooses meanwhile takes effect at once.
@@ -310,6 +308,11 @@ impl Link<'_> {
         }
     }
 
+    fn show_connecting(&self) -> Result<(), WindowGone> {
+        let failure = self.failure.clone();
+        self.show(Status::Connecting { failure })
+    }
+
     /// Shows `status` in the window.
     fn show(&self, status: Status) -> Result<(), WindowGone> {
         let event = UserEvent::Status(self.way, status);
@@ -337,7 +340,7 @@ impl Link<'_> {
             // The password lives only for its one login, not through the waits that follow.
             let outcome = {
                 let password = answer.await.map_err(|_| WindowGone)?;
-                self.show(Status::Connecting)?;
+                self.show_connecting()?;
                 auth::login(&self.address, &password).await
             };
             let refused = match outcome {
@@ -484,9 +487,10 @@ impl Link<'_> {
             match event {
                 Some(SessionEvent::Connected) => {
                     connected_at.get_or_insert_with(Instant::now);
+                    let failure = self.failure.clone();
                     shared
                         .window
-                        .tell(UserEvent::Status(way, Status::Connected));
+                        .tell(UserEvent::Status(way, Status::Connected { failure }));
                     if way == Way::JetKvm {
                         shared.offer(way, session, &mut media, false);
                     }
@@ -498,8 +502,10 @@ impl Link<'_> {
                     match way {
                         Way::JetKvm => {
                             shared.report(News::InputReady(way));
-                            let served = serve_jetkvm(shared, session);
-                            jetkvm.get_or_insert_with(|| Box::pin(served));
+                            if session.kind() == Kind::JetKvm {
+                                let served = serve_jetkvm(shared, session);
+                                jetkvm.get_or_insert_with(|| Box::pin(served));
+                            }
                         }
                         Way::Direct => {
                             let shows = shows_and_takes_input(session);
@@ -527,11 +533,12 @@ struct Media {
 }
 
 /// Decides from how a session ended whether to connect again on its own.
-fn next_after(reason: CloseReason) -> Next {
+fn next_after(reason: &CloseReason) -> Next {
+    let text = reason.to_string();
     match reason {
-        CloseReason::Disconnected(detail) => Next::Retry(detail),
-        CloseReason::TakenOver => Next::Stop("another client took over the device".into()),
-        CloseReason::SessionExpired => Next::LogIn(Some("the login expired".into())),
+        CloseReason::Disconnected(_) => Next::Retry(text),
+        CloseReason::TakenOver => Next::Stop(text),
+        CloseReason::SessionExpired => Next::LogIn(Some(text)),
         CloseReason::Closed => Next::Again,
     }
 }
@@ -761,11 +768,17 @@ mod tests {
     }
 
     impl StandIn {
-        /// Starts one at `address` that reports `state` as its video state.
-        async fn start(address: SocketAddr, state: serde_json::Value) -> googletest::Result<Self> {
+        /// Starts one at `address`, a `computer` or a JetKVM, that reports `state` as its video
+        /// state.
+        async fn start(
+            address: SocketAddr,
+            computer: bool,
+            state: serde_json::Value,
+        ) -> googletest::Result<Self> {
             let options = DeviceOptions {
                 address,
                 password: None,
+                computer,
             };
             let mut device = Device::start(options).await?;
             let address = device.address();
@@ -786,7 +799,7 @@ mod tests {
 
         async fn jetkvm() -> googletest::Result<Self> {
             let state = json!({"ready": true, "source": "physical"});
-            Self::start(any_port(), state).await
+            Self::start(any_port(), false, state).await
         }
 
         /// Starts OS Services that shows a picture if it is `ready`, and moves the mouse if it
@@ -798,7 +811,7 @@ mod tests {
         ) -> googletest::Result<Self> {
             let input = json!({"keyboard": true, "mouse": mouse});
             let state = json!({"ready": ready, "source": "guest", "guestInput": input});
-            Self::start(address, state).await
+            Self::start(address, true, state).await
         }
 
         async fn next(&mut self) -> googletest::Result<Seen> {
@@ -1081,6 +1094,59 @@ mod tests {
 
         expect_that!(reconnect.or_fail()?.send(()), ok(eq(())));
         expect_that!(direct.next().await?, eq(&Seen::Viewer));
+        Ok(())
+    }
+
+    /// A computer without a JetKVM is not asked for the power, the temperature or anything else that
+    /// only a JetKVM has.
+    #[gtest]
+    #[tokio::test]
+    async fn a_computer_alone_has_no_hardware() -> googletest::Result<()> {
+        for alone in [true, false] {
+            let device = if alone {
+                StandIn::os_services(any_port(), true, true).await?
+            } else {
+                StandIn::jetkvm().await?
+            };
+            let mut app = App::connect(device.address, None)?;
+            app.session(Way::JetKvm).await?;
+            app.next(|event| matches!(event, UserEvent::Statistics).then_some(()))
+                .await?;
+            expect_that!(app.hardware.is_none(), eq(alone));
+        }
+        Ok(())
+    }
+
+    /// Why a computer cannot serve stays in the window while it is tried again, although each attempt
+    /// connects before it fails.
+    #[gtest]
+    #[tokio::test]
+    async fn a_failure_shows_until_something_better() -> googletest::Result<()> {
+        let mut device = Device::start(DeviceOptions::default()).await?;
+        let mut app = App::connect(device.address(), None)?;
+        let mut failures = JoinSet::new();
+        failures.spawn(async move {
+            while let Some(mut viewer) = device.accept().await {
+                if matches!(viewer.next().await, Some(Event::Ready)) {
+                    viewer.fail("the screen cannot be captured");
+                }
+            }
+        });
+        let mut shown = Vec::new();
+        for _ in 0..6 {
+            let status = app
+                .next(|event| match event {
+                    UserEvent::Status(_, status) => Some(status),
+                    _ => None,
+                })
+                .await?;
+            let (Status::Connecting { failure } | Status::Connected { failure }) = status else {
+                return fail!("expected another attempt and got {status:?}");
+            };
+            shown.push(failure);
+        }
+        expect_that!(shown[..2], each(none()));
+        expect_that!(shown[2..], each(some(eq("the screen cannot be captured"))));
         Ok(())
     }
 

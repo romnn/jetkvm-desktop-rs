@@ -163,11 +163,10 @@ fn render(
     } else {
         source.error.clone().unwrap_or_else(dash)
     };
-    let source_rate = if source.ready {
-        format!("{:.1} Hz", source.fps)
-    } else {
-        dash()
-    };
+    let source_rate = source
+        .frame_rate()
+        .filter(|_| source.ready)
+        .map_or_else(dash, |rate| format!("{rate:.1} Hz"));
     let source_kind = if source.source.is_empty() {
         "–"
     } else {

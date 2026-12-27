@@ -47,7 +47,7 @@ async fn main() -> eyre::Result<()> {
     );
     let options = DeviceOptions {
         address: address.parse()?,
-        password: None,
+        ..DeviceOptions::default()
     };
     let mut device = Device::start(options).await?;
     println!(

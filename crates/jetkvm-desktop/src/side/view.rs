@@ -5,6 +5,7 @@ use std::time::Instant;
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Response, Sense, Ui, pos2, vec2};
 
+use super::history::SPAN;
 use super::metrics::Metrics;
 use super::snapshot::{Action, Snapshot};
 use super::theme::{Face, Palette, mix};
@@ -34,6 +35,15 @@ enum Tab {
     Settings,
 }
 
+const TABS: [(Tab, &str); 3] = [
+    (Tab::Metrics, "Metrics"),
+    (Tab::Power, "Power"),
+    (Tab::Settings, "Settings"),
+];
+
+const TABS_WITHOUT_JETKVM: [(Tab, &str); 2] =
+    [(Tab::Metrics, "Metrics"), (Tab::Settings, "Settings")];
+
 /// What the side window remembers between frames.
 pub struct View {
     tab: Tab,
@@ -60,7 +70,7 @@ impl View {
             window.min + vec2(INSET, 8.0),
             vec2(window.width() - 2.0 * INSET, TABS_HEIGHT),
         );
-        self.tabs(ui, tabs, &palette);
+        self.tabs(ui, tabs, snapshot.has_jetkvm, &palette);
 
         let page = Rect::from_min_max(pos2(window.left(), tabs.bottom() + 8.0), window.max);
         ui.scope_builder(egui::UiBuilder::new().max_rect(page), |ui| {
@@ -78,7 +88,10 @@ impl View {
                 });
         });
         if self.tab == Tab::Metrics && snapshot.history.moves(now) {
-            ui.ctx().request_repaint();
+            // The graphs glide by one pixel at a time, which takes much longer than a frame.
+            let pixels = window.width() * ui.pixels_per_point();
+            ui.ctx()
+                .request_repaint_after(SPAN.div_f32(pixels.max(1.0)));
         }
 
         if let Some(question) = &snapshot.machine.question
@@ -92,17 +105,20 @@ impl View {
         actions
     }
 
-    fn tabs(&mut self, ui: &Ui, rect: Rect, palette: &Palette) {
+    fn tabs(&mut self, ui: &Ui, rect: Rect, has_jetkvm: bool, palette: &Palette) {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(9), palette.raised);
-        let width = (rect.width() - 4.0) / 3.0;
-        let tabs = [
-            (Tab::Metrics, "Metrics"),
-            (Tab::Power, "Power"),
-            (Tab::Settings, "Settings"),
-        ];
+        let (tabs, count) = if has_jetkvm {
+            (TABS.as_slice(), 3.0)
+        } else {
+            if self.tab == Tab::Power {
+                self.tab = Tab::Metrics;
+            }
+            (TABS_WITHOUT_JETKVM.as_slice(), 2.0)
+        };
+        let width = (rect.width() - 4.0) / count;
         let mut left = rect.left() + 2.0;
-        for (tab, name) in tabs {
+        for &(tab, name) in tabs {
             let button = Rect::from_min_size(
                 pos2(left, rect.top() + 2.0),
                 vec2(width, rect.height() - 4.0),

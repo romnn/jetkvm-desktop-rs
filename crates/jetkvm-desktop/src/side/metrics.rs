@@ -92,6 +92,7 @@ enum Owner {
     Client,
 }
 
+/// The sections of the tab, the first of them only for a target that has a JetKVM.
 const SECTIONS: [Section; 3] = [
     Section {
         name: "JetKVM",
@@ -202,19 +203,23 @@ impl Metrics {
             history: &snapshot.history,
             now,
         };
-        let sections = f32::from(3_u8);
+        let [_, without_jetkvm @ ..] = &SECTIONS;
+        let (sections, count) = if snapshot.has_jetkvm {
+            (SECTIONS.as_slice(), 3.0)
+        } else {
+            (without_jetkvm.as_slice(), 2.0)
+        };
         let least = HERO
             + BAR
             + LATENCY_MIN_HEIGHT
             + 2.0 * LATENCY_MARGIN
-            + sections * (SECTION + GRAPH_MIN_HEIGHT);
-        let share = (visible - least).max(0.0) / (5.0 + sections);
+            + count * (SECTION + GRAPH_MIN_HEIGHT);
+        let share = (visible - least).max(0.0) / (5.0 + count);
 
         let width = frame.ui.available_width();
-        let (page, _) = frame.ui.allocate_exact_size(
-            vec2(width, least + share * (5.0 + sections)),
-            Sense::hover(),
-        );
+        let (page, _) = frame
+            .ui
+            .allocate_exact_size(vec2(width, least + share * (5.0 + count)), Sense::hover());
         let mut top = page.top();
         let mut row = |height: f32| {
             let rect = Rect::from_min_size(pos2(page.left(), top), vec2(width, height));
@@ -222,7 +227,7 @@ impl Metrics {
             rect
         };
 
-        let trouble = self.measure(&frame);
+        let trouble = self.measure(&frame, sections);
         self.hero(&frame, row(HERO), snapshot, trouble.as_ref());
         let parts = part_colors(&frame, trouble.as_ref());
         self.bar(&frame, row(BAR), &parts);
@@ -230,7 +235,7 @@ impl Metrics {
         latency_graph(&frame, row(LATENCY_MIN_HEIGHT + 5.0 * share), &parts);
         row(LATENCY_MARGIN);
         let from_hdmi = matches!(&snapshot.stream, Stream::Picture(picture) if picture.from_hdmi);
-        for section in &SECTIONS {
+        for section in sections {
             let rect = row(SECTION + GRAPH_MIN_HEIGHT + share);
             let color = match section.owner {
                 // The JetKVM has a color of its own only while it works on the picture.
@@ -247,16 +252,22 @@ impl Metrics {
         }
     }
 
-    /// Gives every number its newest goal and moves it a step; returns what is in trouble.
-    fn measure(&mut self, frame: &Frame<'_>) -> Option<Trouble> {
+    /// Gives every number its newest goal and moves it a step, and asks for the frame of the next
+    /// one; returns what is in trouble.
+    fn measure(&mut self, frame: &Frame<'_>, sections: &[Section]) -> Option<Trouble> {
         let Frame { history, now, .. } = *frame;
+        let step = |counter: &mut Counter| {
+            if let Some(wait) = counter.step(now) {
+                frame.ui.ctx().request_repaint_after(wait);
+            }
+        };
         let recent = |metric| history.recent(now, |values| values.get(metric));
         let mut live = |number, value| {
             let counter = self.numbers.entry(number).or_default();
             counter.aim(value, now);
-            counter.step(now);
+            step(counter);
         };
-        for section in &SECTIONS {
+        for section in sections {
             for &metric in section.metrics {
                 live(Number::Live(metric), recent(metric));
             }
@@ -272,7 +283,7 @@ impl Metrics {
                 .entry(Number::Average(part.metric))
                 .or_default();
             counter.follow(history.average(now, |values| part.stacked(values)), now);
-            counter.step(now);
+            step(counter);
         }
 
         if worries(Metric::Temperature, recent(Metric::Temperature)) {
@@ -371,16 +382,19 @@ impl Metrics {
         }
     }
 
-    /// The frames shown of those the target's picture has, right-aligned at `position`.
+    /// The frames shown, of those the target's picture has where that is known, right-aligned at
+    /// `position`.
     fn frames(&self, ui: &Ui, position: egui::Pos2, palette: &Palette) {
         let mut job = egui::text::LayoutJob::default();
         let number = Face::Number.format(TEXT, palette.quiet);
         let word = Face::Regular.format(TEXT, palette.quiet);
         let (shown, _) = self.text(Number::Live(Metric::Shown), "");
-        let (sent, _) = self.text(Number::Live(Metric::Sent), "");
         job.append(&shown, 0.0, number.clone());
-        job.append(" of ", 0.0, word.clone());
-        job.append(&sent, 0.0, number);
+        let sent = self.numbers.get(&Number::Live(Metric::Sent));
+        if let Some(sent) = sent.and_then(Counter::text) {
+            job.append(" of ", 0.0, word.clone());
+            job.append(&sent, 0.0, number);
+        }
         job.append(" fps", 0.0, word);
         let galley = ui.painter().layout_job(job);
         let corner = Align2::RIGHT_TOP.anchor_size(position, galley.size()).min;

@@ -223,7 +223,11 @@ pub enum UserEvent {
 }
 
 fn main() -> eyre::Result<()> {
-    color_eyre::install()?;
+    // Where in the code an error arose, and how to get a backtrace, tell the user nothing.
+    color_eyre::config::HookBuilder::default()
+        .display_location_section(false)
+        .display_env_section(false)
+        .install()?;
     // tungstenite logs the signaling upgrade request at trace level, and with it the login
     // cookie, so its handshake never logs.
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()

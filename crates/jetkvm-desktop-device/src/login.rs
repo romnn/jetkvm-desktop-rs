@@ -8,7 +8,7 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use parking_lot::Mutex;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
 /// The password of a device, and the one login that is valid.
@@ -72,13 +72,18 @@ impl Lock {
 }
 
 /// Answers what a connection asks for before a session: a login, or what this is.
-pub(crate) async fn serve(stream: TcpStream, lock: &Lock) -> eyre::Result<()> {
+pub(crate) async fn serve(
+    stream: TcpStream,
+    lock: &Lock,
+    source: Option<&str>,
+) -> eyre::Result<()> {
+    let status = json!({"isSetup": true, "source": source}).to_string();
     let answer = service_fn(async |request: Request<Incoming>| {
         let (head, body) = request.into_parts();
         let body = body.collect().await?.to_bytes();
         let answer = match head.uri.path() {
             "/auth/login-local" => lock.log_in(&body),
-            "/device/status" => Response::builder().body(r#"{"isSetup": true}"#.into()),
+            "/device/status" => Response::builder().body(status.clone().into()),
             _ => Response::builder()
                 .status(StatusCode::NOT_FOUND)
                 .body(Full::default()),

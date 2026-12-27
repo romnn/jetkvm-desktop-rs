@@ -14,7 +14,7 @@ use tokio::io::AsyncReadExt as _;
 
 use crate::session::{
     CallError, ChannelClosed, ChannelEnd, ChannelMessage, ChannelReceiver, ChannelSender,
-    DataChannel, Delivery, InboxShare, RPC_TIMEOUT, Session,
+    CloseReason, DataChannel, Delivery, InboxShare, RPC_TIMEOUT, Session,
 };
 
 /// The largest clipboard text the device relays, in bytes of UTF-8.
@@ -228,6 +228,8 @@ pub enum TerminalOutput {
     Bytes(TerminalBytes),
     /// The terminal ended, with the device's reason if it gave one.
     Closed(String),
+    /// The session ended before the terminal did.
+    SessionEnded(CloseReason),
 }
 
 /// Bytes for the terminal emulator, which hold their share of the channel's inbox until
@@ -338,7 +340,7 @@ impl TerminalWriter<'_> {
 }
 
 impl TerminalReader<'_> {
-    /// Returns the next output, or `None` after [`TerminalOutput::Closed`].
+    /// Returns the next output, or `None` once the terminal ended.
     ///
     /// Calling it again acknowledges consumption of the previous output, for which OS Services
     /// itself then sends more.
@@ -365,6 +367,9 @@ impl TerminalReader<'_> {
                 ChannelMessage::Text(text) => *self.reason = text.trim().to_owned(),
                 ChannelMessage::Closed(ChannelEnd::Closed) => {
                     return Some(TerminalOutput::Closed(std::mem::take(self.reason)));
+                }
+                ChannelMessage::Closed(ChannelEnd::SessionEnded(reason)) => {
+                    return Some(TerminalOutput::SessionEnded(reason));
                 }
                 ChannelMessage::Closed(ChannelEnd::Overflowed) => {
                     return Some(TerminalOutput::Closed(
