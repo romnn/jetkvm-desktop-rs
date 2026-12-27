@@ -97,8 +97,8 @@ pub struct VideoState {
     pub guest_credit_terminal: bool,
     /// What the target accepts as files, while OS Services offers it.
     pub guest_file: Option<GuestFile>,
-    /// Which input OS Services takes from a viewer connected straight to it; `None` from a
-    /// JetKVM, which always takes all.
+    /// Which input OS Services takes from a viewer connected straight to it, which is none until it
+    /// says so; `None` from a JetKVM too, which always takes all.
     pub guest_input: Option<GuestInput>,
 }
 

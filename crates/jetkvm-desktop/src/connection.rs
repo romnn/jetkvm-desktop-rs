@@ -689,7 +689,7 @@ fn takes_input(state: &DeviceState) -> Option<bool> {
     let video = &state.video;
     video.ready.then(|| {
         let input = video.guest_input;
-        input.is_none_or(|input| input.keyboard && input.mouse)
+        input.is_some_and(|input| input.keyboard && input.mouse)
     })
 }
 
@@ -1194,13 +1194,21 @@ mod tests {
         Ok(())
     }
 
-    /// A computer whose mouse OS Services cannot move is controlled through the JetKVM; the window
-    /// learns why, and can ask for another try.
+    /// A computer is controlled through the JetKVM unless OS Services says that it takes the keyboard
+    /// and the mouse; the window learns why, and can ask for another try.
     #[gtest]
     #[tokio::test]
     async fn a_direct_way_without_input_is_not_used() -> googletest::Result<()> {
+        for input in [json!({"keyboard": true, "mouse": false}), json!(null)] {
+            falls_back_without(input).await?;
+        }
+        Ok(())
+    }
+
+    async fn falls_back_without(input: serde_json::Value) -> googletest::Result<()> {
         let jetkvm = StandIn::jetkvm().await?;
-        let mut direct = StandIn::os_services(any_port(), true, false).await?;
+        let state = json!({"ready": true, "source": "guest", "guestInput": input});
+        let mut direct = StandIn::start(any_port(), true, state).await?;
         let mut app = App::connect(jetkvm.address, Some(direct.address))?;
 
         app.session(Way::JetKvm).await?;
