@@ -125,17 +125,19 @@ async fn ask_all(
 }
 
 async fn ask(address: &DeviceAddress, patience: Duration) -> Option<Kind> {
-    let status = tokio::time::timeout(patience, status(address)).await.ok()?;
+    let status = tokio::time::timeout(patience, status(address, patience))
+        .await
+        .ok()?;
     kind(&status?)
 }
 
 /// Reads what the machine at `address` says about itself before a login.
-async fn status(address: &DeviceAddress) -> Option<Bytes> {
+async fn status(address: &DeviceAddress, patience: Duration) -> Option<Bytes> {
     let request = Request::get("/device/status")
         .header(HOST, address.to_string())
         .body(Full::new(Bytes::new()))
         .ok()?;
-    let answer = exchange(address, request).await.ok()?;
+    let answer = exchange(address, request, patience).await.ok()?;
     (answer.status() == StatusCode::OK).then(|| answer.into_body())
 }
 

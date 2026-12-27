@@ -98,7 +98,7 @@ async fn log_in(address: &DeviceAddress, password: &str) -> Result<Login, LoginE
         .header(CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from(body)))
         .map_err(LoginError::Address)?;
-    let response = http::exchange(address, request).await?;
+    let response = http::exchange(address, request, LOGIN_TIMEOUT).await?;
     match response.status() {
         StatusCode::OK => response
             .headers()

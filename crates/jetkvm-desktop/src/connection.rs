@@ -19,12 +19,13 @@ use jetkvm_desktop_client::session::{
     CallError, Cipher, CloseReason, ConnectError, EncodedFrame, Session, SessionEvent,
     SessionOptions, VideoCodecs,
 };
+use jetkvm_desktop_client::state::DeviceState;
 use jetkvm_desktop_client::system_state::{self, Broker, Feed};
 use jetkvm_desktop_video::VideoContext;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::audio::{AudioWorker, DeviceSettings, Identity, Sound};
-use crate::pipeline::{DecoderWorker, VIDEO_QUEUE};
+use crate::pipeline::{DecoderAttempt, DecoderOutput, DecoderWorker, VIDEO_QUEUE};
 use crate::tv::{Outlet, SessionTap};
 use crate::ways::{News, Preference, Standby, Switch, Way};
 use crate::{Hardware, UserEvent, WindowGone, WindowProxy};
@@ -32,8 +33,10 @@ use crate::{Hardware, UserEvent, WindowGone, WindowProxy};
 const FIRST_RETRY: Duration = Duration::from_millis(500);
 const LAST_RETRY: Duration = Duration::from_secs(10);
 
-/// How long OS Services may be silent before the JetKVM takes over.
-const SILENCE_LIMIT: Duration = Duration::from_secs(2);
+/// How long OS Services may say that it takes no input before the JetKVM takes over.
+///
+/// It says so for a moment when a monitor changes, while it does not know where that is.
+const INPUT_LOSS_LIMIT: Duration = Duration::from_secs(2);
 
 /// How long a session must stay connected before a disconnect resets the reconnect backoff.
 ///
@@ -115,20 +118,25 @@ pub async fn run(options: Options, video_context: VideoContext, window: WindowPr
         audio,
         tv,
     } = options;
-    // One decoder thread serves every attempt, so a decoder stuck in a driver call never
+    // One decoder thread serves every attempt on a way, so a decoder stuck in a driver call never
     // keeps the connection from reconnecting.
-    let decoder = match DecoderWorker::spawn(video_context, window.clone()) {
-        Ok(decoder) => decoder,
-        Err(err) => {
-            tracing::error!(%err, "failed to start the decoder thread");
-            let status = Status::Stopped {
-                reason: format!("the decoder thread did not start: {err}"),
-                reconnect: None,
-            };
-            window.tell(UserEvent::Status(Way::JetKvm, status));
-            return;
-        }
+    let decoder = |way| {
+        DecoderWorker::spawn(video_context.clone(), window.clone())
+            .map(Arc::new)
+            .inspect_err(|err| {
+                tracing::error!(?way, %err, "failed to start the decoder thread");
+                let status = Status::Stopped {
+                    reason: format!("the decoder thread did not start: {err}"),
+                    reconnect: None,
+                };
+                window.tell(UserEvent::Status(way, status));
+            })
+            .ok()
     };
+    let Some(jetkvm) = decoder(Way::JetKvm) else {
+        return;
+    };
+    let direct = direct.and_then(|address| Some((address, decoder(Way::Direct)?)));
     let player = audio.and_then(|muted| {
         AudioWorker::spawn(muted, window.clone())
             .inspect_err(|err| tracing::error!(%err, "failed to start the audio thread"))
@@ -146,21 +154,19 @@ pub async fn run(options: Options, video_context: VideoContext, window: WindowPr
         reports,
         in_use: in_use.subscribe(),
     };
-    let link = |way, address| Link {
+    let link = |way, address, decoder| Link {
         way,
         address,
+        decoder,
         preference: preference.clone(),
         needs_h264: tv.needs_h264.clone(),
         failure: None,
         shared: &shared,
     };
-    let switch = Switch::new(decoder, player, window, in_use).run(
-        news,
-        preference.clone(),
-        direct.is_some(),
-    );
-    let jetkvm = link(Way::JetKvm, address);
-    let direct = direct.map(|address| link(Way::Direct, address));
+    let switch =
+        Switch::new(player, window.clone(), in_use).run(news, preference.clone(), direct.is_some());
+    let jetkvm = link(Way::JetKvm, address, jetkvm);
+    let direct = direct.map(|(address, decoder)| link(Way::Direct, address, decoder));
     let direct = async {
         match direct {
             Some(direct) => direct.run().await,
@@ -198,27 +204,13 @@ impl Shared {
             tracing::debug!("the switch ended before the session");
         }
     }
-
-    /// Offers the session of this `way` to the [`Switch`], once: `media` goes with it.
-    fn offer(&self, way: Way, session: &Session, media: &mut Option<Media>, input_ready: bool) {
-        if let Some(Media { video, sound, tap }) = media.take() {
-            let standby = Standby {
-                session: session.clone(),
-                video,
-                sound,
-                tap,
-                started: Instant::now(),
-                input_ready,
-            };
-            self.report(News::Ready(way, standby));
-        }
-    }
 }
 
 /// The connection on one way.
 struct Link<'a> {
     way: Way,
     address: DeviceAddress,
+    decoder: Arc<DecoderWorker>,
     preference: watch::Receiver<Preference>,
     needs_h264: watch::Receiver<bool>,
     /// Why the last attempt failed, which the window shows until there is something better.
@@ -391,8 +383,10 @@ impl Link<'_> {
             }
         };
         let (audio_settings, settings) = oneshot::channel();
+        let output = Arc::new(DecoderOutput::default());
         let media = Media {
             video,
+            output: Arc::clone(&output),
             sound: packets.map(|packets| Sound {
                 packets,
                 settings,
@@ -403,6 +397,7 @@ impl Link<'_> {
         let ended = self
             .follow(&session, events, media, audio_settings, only_h264)
             .await;
+        self.decoder.end(&output);
         self.shared.report(News::Ended(self.way));
         if self.way == Way::JetKvm {
             self.shared.window.tell(UserEvent::Hardware(None));
@@ -429,13 +424,44 @@ impl Link<'_> {
             login,
             statistics: true,
             tap: Some(tap),
-            // Without the other way to go to, giving up early gains nothing.
-            silence_limit: (self.way == Way::Direct).then_some(SILENCE_LIMIT),
+        }
+    }
+
+    /// Makes the session ready for the [`Switch`], with its `media`.
+    ///
+    /// The video of OS Services is decoded from now on, to show that it can be before it is in use.
+    fn stand_by(&self, session: &Session, media: Media) -> Standby {
+        let Media {
+            video,
+            output,
+            sound,
+            tap,
+        } = media;
+        let video = DecoderAttempt {
+            video,
+            session: session.clone(),
+            output: Arc::clone(&output),
+            started: Instant::now(),
+        };
+        let video = match self.way {
+            Way::Direct => {
+                self.decoder.attach(video);
+                None
+            }
+            Way::JetKvm => Some((Arc::clone(&self.decoder), video)),
+        };
+        Standby {
+            session: session.clone(),
+            output,
+            video,
+            sound,
+            tap,
+            input_ready: false,
         }
     }
 
     /// Follows the session until it ends, and offers it to the [`Switch`] as soon as it is of
-    /// use: a JetKVM's once it is connected, and that of OS Services once it shows a picture and
+    /// use: a JetKVM's once it is connected, and that of OS Services once its picture is decoded and it
     /// takes input.
     async fn follow(
         &mut self,
@@ -458,7 +484,9 @@ impl Link<'_> {
         let mut news = Some(Box::pin(announce_news(shared, session)));
         let mut audio_settings = None;
         let mut jetkvm = None;
-        let mut takes_input = None;
+        let mut waiting = None;
+        let mut works = None;
+        let mut refuses_input = None;
         let reason = loop {
             let event = tokio::select! {
                 biased;
@@ -466,13 +494,13 @@ impl Link<'_> {
                 () = finished(&mut news) => continue,
                 () = finished(&mut audio_settings) => continue,
                 () = finished(&mut jetkvm) => continue,
-                takes_input = finished(&mut takes_input) => {
-                    if takes_input {
-                        shared.offer(way, session, &mut media, true);
-                    } else {
-                        no_input = true;
-                        session.close();
-                    }
+                standby = finished(&mut works) => {
+                    shared.report(News::Ready(way, Box::new(standby)));
+                    continue;
+                }
+                () = finished(&mut refuses_input) => {
+                    no_input = true;
+                    session.close();
                     continue;
                 }
                 // A session has the codecs it began with, so the TV needs a new one.
@@ -495,8 +523,12 @@ impl Link<'_> {
                     shared
                         .window
                         .tell(UserEvent::Status(way, Status::Connected { failure }));
-                    if way == Way::JetKvm {
-                        shared.offer(way, session, &mut media, false);
+                    if let Some(media) = media.take() {
+                        let standby = self.stand_by(session, media);
+                        match way {
+                            Way::JetKvm => shared.report(News::Ready(way, Box::new(standby))),
+                            Way::Direct => waiting = Some(standby),
+                        }
                     }
                 }
                 Some(SessionEvent::InputReady) => {
@@ -512,8 +544,11 @@ impl Link<'_> {
                             }
                         }
                         Way::Direct => {
-                            let shows = shows_and_takes_input(session);
-                            takes_input.get_or_insert_with(|| Box::pin(shows));
+                            if let Some(mut standby) = waiting.take() {
+                                standby.input_ready = true;
+                                works = Some(Box::pin(self::works(standby)));
+                                refuses_input = Some(Box::pin(self::refuses_input(session)));
+                            }
                         }
                     }
                 }
@@ -532,6 +567,8 @@ impl Link<'_> {
 /// Where the media of a session comes out.
 struct Media {
     video: Receiver<EncodedFrame>,
+    /// Where its pictures go.
+    output: Arc<DecoderOutput>,
     sound: Option<Sound>,
     tap: Arc<SessionTap>,
 }
@@ -609,13 +646,49 @@ async fn serve_jetkvm(shared: &Shared, session: &Session) {
     );
 }
 
-/// Waits until OS Services shows a picture, and returns whether it takes the keyboard and the
-/// mouse too.
-async fn shows_and_takes_input(session: &Session) -> bool {
+/// Returns `standby` once a picture of what OS Services shows has been decoded and it takes input.
+async fn works(standby: Standby) -> Standby {
+    let output = &standby.output;
+    let mut states = standby.session.device_state();
+    loop {
+        let handed_out = output.slot.peek(|picture| picture.handed_out);
+        let works = {
+            let state = states.borrow_and_update();
+            // One from before the last time without a picture may be of another screen.
+            let is_current = |at| state.video_since.is_none_or(|since| at >= since);
+            handed_out.is_some_and(is_current) && takes_input(&state) == Some(true)
+        };
+        if works {
+            return standby;
+        }
+        tokio::select! {
+            _ = states.changed() => {}
+            () = output.arrived.notified() => {}
+        }
+    }
+}
+
+/// Completes once OS Services has taken no input for [`INPUT_LOSS_LIMIT`].
+async fn refuses_input(session: &Session) {
     let mut states = session.device_state();
-    let shows = states.wait_for(|state| state.video.ready).await;
-    shows.is_ok_and(|state| {
-        let input = state.video.guest_input;
+    let refuses = |state: &DeviceState| takes_input(state) == Some(false);
+    while states.wait_for(refuses).await.is_ok() {
+        let recovers = states.wait_for(|state| !refuses(state));
+        if tokio::time::timeout(INPUT_LOSS_LIMIT, recovers)
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+/// Returns whether OS Services takes the keyboard and the mouse, which counts only while it shows a
+/// picture: the desktop has no place for the mouse on a screen that sleeps.
+fn takes_input(state: &DeviceState) -> Option<bool> {
+    let video = &state.video;
+    video.ready.then(|| {
+        let input = video.guest_input;
         input.is_none_or(|input| input.keyboard && input.mouse)
     })
 }
@@ -627,15 +700,16 @@ async fn rest_beside_direct(session: &Session, mut in_use: watch::Receiver<Optio
     if in_use.wait_for(direct).await.is_err() {
         return;
     }
-    if let Err(err) = guest::set_video_paused(session, true).await {
-        tracing::debug!(reason = %error_chain(&err), "pausing the video failed");
-        if matches!(err, CallError::Rpc(_)) {
-            // The device cannot do that, so its video goes on.
+    // The device takes the calls in order, so its answer to the first need not come before the next.
+    tokio::select! {
+        // The device cannot do that, so its video goes on.
+        Err(CallError::Rpc(err)) = guest::set_video_paused(session, true) => {
+            tracing::debug!(%err, "the device does not pause the video");
             return;
         }
-    }
-    if in_use.wait_for(|in_use| !direct(in_use)).await.is_err() {
-        return;
+        needed = in_use.wait_for(|in_use| !direct(in_use)) => if needed.is_err() {
+            return;
+        },
     }
     match guest::set_video_paused(session, false).await {
         Ok(()) => session.request_keyframe(),
@@ -737,7 +811,7 @@ mod tests {
     use googletest::prelude::*;
     use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage};
     use jetkvm_desktop_client::power::Offer;
-    use jetkvm_desktop_device::{Device, DeviceOptions, Event, HidInput, VideoFrame, Viewer};
+    use jetkvm_desktop_device::{Call, Device, DeviceOptions, Event, HidInput, VideoFrame, Viewer};
     use serde_json::json;
     use std::net::SocketAddr;
     use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -813,9 +887,7 @@ mod tests {
             ready: bool,
             mouse: bool,
         ) -> googletest::Result<Self> {
-            let input = json!({"keyboard": true, "mouse": mouse});
-            let state = json!({"ready": ready, "source": "guest", "guestInput": input});
-            Self::start(address, true, state).await
+            Self::start(address, true, report(ready, mouse)).await
         }
 
         async fn next(&mut self) -> googletest::Result<Seen> {
@@ -839,7 +911,12 @@ mod tests {
         tell(Seen::Viewer)?;
         while let Some(event) = viewer.next().await {
             match event {
-                Event::Ready => viewer.notify("videoInputState", state),
+                Event::Ready => {
+                    viewer.notify("videoInputState", state);
+                    if state["ready"] == true {
+                        viewer.send_video(picture(0, &KEYFRAME, false));
+                    }
+                }
                 Event::Input(HidInput::Key { key: FREEZE, .. }) => viewer.fall_silent(),
                 Event::Input(HidInput::Key { key, .. }) => {
                     tell(Seen::Key(key))?;
@@ -879,6 +956,10 @@ mod tests {
         /// What the events said of the JetKVM so far.
         hardware: Option<Hardware>,
         offers: Vec<Offer>,
+        /// Where the pictures of the session in use go.
+        output: Arc<DecoderOutput>,
+        /// Where they go for a TV.
+        outlet: Arc<Outlet>,
         preference: watch::Sender<Preference>,
         #[expect(
             dead_code,
@@ -897,6 +978,7 @@ mod tests {
             let (sender, events) = unbounded_channel();
             let preference = watch::Sender::default();
             let needs_h264 = watch::Sender::new(false);
+            let outlet = Arc::<Outlet>::default();
             let options = Options {
                 address: jetkvm.to_string().parse()?,
                 direct: direct
@@ -907,7 +989,7 @@ mod tests {
                 broker: Broker::Device,
                 audio: None,
                 tv: crate::tv::Link {
-                    outlet: Arc::default(),
+                    outlet: Arc::clone(&outlet),
                     needs_h264: needs_h264.subscribe(),
                 },
             };
@@ -918,6 +1000,8 @@ mod tests {
                 events,
                 hardware: None,
                 offers: Vec::new(),
+                output: Arc::default(),
+                outlet,
                 preference,
                 needs_h264,
                 connections,
@@ -948,14 +1032,34 @@ mod tests {
 
         /// Waits until a session is put in use, and returns it if that is on `wanted`.
         async fn session(&mut self, wanted: Way) -> googletest::Result<Session> {
-            let (way, session) = self
+            let (way, session, output) = self
                 .next(|event| match event {
-                    UserEvent::Session { way, session, .. } => Some((way, session)),
+                    UserEvent::Session {
+                        way,
+                        session,
+                        output,
+                        ..
+                    } => Some((way, session, output)),
                     _ => None,
                 })
                 .await?;
             verify_that!(way, eq(wanted))?;
+            self.output = output;
             Ok(session)
+        }
+
+        /// Waits for the next picture and returns its tag, which counts the pictures that arrived
+        /// before it.
+        async fn picture(&self) -> googletest::Result<Option<u64>> {
+            within(async {
+                loop {
+                    if let Some(picture) = self.output.slot.take() {
+                        return picture.frame.tag();
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
         }
     }
 
@@ -965,6 +1069,13 @@ mod tests {
 
     fn any_port() -> SocketAddr {
         ([127, 0, 0, 1], 0).into()
+    }
+
+    /// What OS Services reports while it shows a picture, if it is `ready`, and moves the mouse, if
+    /// it has a `mouse`.
+    fn report(ready: bool, mouse: bool) -> serde_json::Value {
+        let input = json!({"keyboard": true, "mouse": mouse});
+        json!({"ready": ready, "source": "guest", "guestInput": input})
     }
 
     fn press(session: &Session, key: u8) {
@@ -1040,7 +1151,7 @@ mod tests {
         let frozen_since = Instant::now();
         press(&session, FREEZE);
         app.session(Way::JetKvm).await?;
-        expect_that!(frozen_since.elapsed(), gt(SILENCE_LIMIT / 2));
+        expect_that!(frozen_since.elapsed(), gt(Duration::from_secs(1)));
         Ok(())
     }
 
@@ -1080,18 +1191,15 @@ mod tests {
         let mut direct = StandIn::os_services(any_port(), true, false).await?;
         let mut app = App::connect(jetkvm.address, Some(direct.address))?;
 
-        let mut gave_up = None;
-        app.next(|event| match event {
-            UserEvent::Status(Way::Direct, Status::Stopped { reason, reconnect }) => {
-                gave_up = Some((reason, reconnect));
-                None
-            }
-            UserEvent::Session { way, .. } => Some(way),
-            _ => None,
-        })
-        .await
-        .and_then(|way| verify_that!(way, eq(Way::JetKvm)))?;
-        let (reason, reconnect) = gave_up.or_fail()?;
+        app.session(Way::JetKvm).await?;
+        let (reason, reconnect) = app
+            .next(|event| match event {
+                UserEvent::Status(Way::Direct, Status::Stopped { reason, reconnect }) => {
+                    Some((reason, reconnect))
+                }
+                _ => None,
+            })
+            .await?;
         expect_that!(reason, contains_substring("keyboard and mouse"));
         expect_that!(direct.next().await?, eq(&Seen::Viewer));
         expect_that!(direct.next().await?, eq(&Seen::Left));
@@ -1222,10 +1330,22 @@ mod tests {
         0xc4, 0xc2, 0xa9, 0x2f, 0x9c,
     ];
 
+    /// How many of its bytes come before those of the picture.
+    const PARAMETER_SETS: usize = 83;
+
     /// A picture that follows it, and needs only that one.
     const NEXT_PICTURE: [u8; 12] = [
         0x02, 0x01, 0xd0, 0x09, 0x78, 0xa4, 0x98, 0x15, 0x18, 0x8c, 0xc8, 0xa0,
     ];
+
+    /// The picture with this `number`, at 60 a second.
+    fn picture(number: u64, nal_unit: &[u8], loses_last_packet: bool) -> VideoFrame {
+        VideoFrame {
+            time_90khz: number * 1500,
+            data: [&[0, 0, 0, 1], nal_unit].concat().into(),
+            loses_last_packet,
+        }
+    }
 
     /// A picture that misses a packet costs a keyframe: the app asks for one, asks again when none
     /// comes, and shows no other picture until then.
@@ -1235,31 +1355,9 @@ mod tests {
         let mut device = Device::start(DeviceOptions::default()).await?;
         let mut app = App::connect(device.address(), None)?;
         let mut viewer = within(device.accept()).await?.or_fail()?;
-        let output = app
-            .next(|event| match event {
-                UserEvent::Session { output, .. } => Some(output),
-                _ => None,
-            })
-            .await?;
-        // The decoder counts the pictures that arrive, so the count says which one is shown.
-        let shown = async || {
-            within(async {
-                loop {
-                    if let Some(picture) = output.slot.take() {
-                        return picture.frame.tag();
-                    }
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-            })
-            .await
-        };
-        let picture = |number: u64, nal_unit: &[u8], loses_last_packet| VideoFrame {
-            time_90khz: number * 1500,
-            data: [&[0, 0, 0, 1], nal_unit].concat().into(),
-            loses_last_packet,
-        };
+        app.session(Way::JetKvm).await?;
         viewer.send_video(picture(0, &KEYFRAME, false));
-        verify_that!(shown().await?, some(eq(0)))?;
+        verify_that!(app.picture().await?, some(eq(0)))?;
         // A slow start may have asked for a keyframe already.
         while let Some(Some(_)) = viewer.next().now_or_never() {}
 
@@ -1271,10 +1369,185 @@ mod tests {
             let event = within(viewer.next()).await?.or_fail()?;
             requests += usize::from(matches!(event, Event::KeyframeRequest));
         }
-        expect_that!(output.slot.is_waiting(), eq(false));
+        expect_that!(app.output.slot.is_waiting(), eq(false));
 
         viewer.send_video(picture(3, &KEYFRAME, false));
-        expect_that!(shown().await?, some(eq(2)));
+        expect_that!(app.picture().await?, some(eq(2)));
+        Ok(())
+    }
+
+    /// Starts OS Services that the test plays, beside a JetKVM, and connects the app to both.
+    async fn beside_a_jetkvm() -> googletest::Result<(StandIn, App, Device, Viewer)> {
+        let jetkvm = StandIn::jetkvm().await?;
+        let options = DeviceOptions {
+            computer: true,
+            ..DeviceOptions::default()
+        };
+        let mut direct = Device::start(options).await?;
+        let app = App::connect(jetkvm.address, Some(direct.address()))?;
+        let viewer = within(direct.accept()).await?.or_fail()?;
+        Ok((jetkvm, app, direct, viewer))
+    }
+
+    /// The JetKVM stays in use until a picture of OS Services has been decoded, which nothing gives that
+    /// arrives without its last packet, its parameter sets or the pictures before it.
+    #[gtest]
+    #[tokio::test]
+    async fn the_jetkvm_stays_until_a_picture_is_decoded() -> googletest::Result<()> {
+        let (_jetkvm, mut app, _direct, mut viewer) = beside_a_jetkvm().await?;
+        viewer.notify("videoInputState", &report(true, true));
+        viewer.send_video(picture(0, &KEYFRAME, true));
+        viewer.send_video(picture(1, KEYFRAME.split_at(PARAMETER_SETS).1, false));
+        viewer.send_video(picture(2, &NEXT_PICTURE, false));
+        app.session(Way::JetKvm).await?;
+
+        let answers = async {
+            let mut numbers = 3..;
+            while let Some(event) = viewer.next().await {
+                if matches!(event, Event::KeyframeRequest)
+                    && let Some(number) = numbers.next()
+                {
+                    viewer.send_video(picture(number, &KEYFRAME, false));
+                }
+            }
+        };
+        tokio::select! {
+            session = app.session(Way::Direct) => session?,
+            () = answers => return fail!("the viewer left"),
+        };
+        app.picture().await?;
+        Ok(())
+    }
+
+    /// A picture that is decoded before OS Services has said anything puts the direct way in use once it
+    /// says that it works, and only a TV that plays needs another one to start at.
+    #[gtest]
+    #[tokio::test]
+    async fn an_early_picture_waits_for_the_input() -> googletest::Result<()> {
+        for watched in [false, true] {
+            let (_jetkvm, mut app, _direct, mut viewer) = beside_a_jetkvm().await?;
+            app.outlet.watched.store(watched, Ordering::Relaxed);
+            viewer.send_video(picture(0, &KEYFRAME, false));
+            app.session(Way::JetKvm).await?;
+            viewer.notify("videoInputState", &report(true, true));
+            let session = app.session(Way::Direct).await?;
+            app.picture().await?;
+
+            if watched {
+                while !matches!(within(viewer.next()).await?, Some(Event::KeyframeRequest)) {}
+            }
+            press(&session, 4);
+            loop {
+                match within(viewer.next()).await?.or_fail()? {
+                    Event::Input(HidInput::Key { key: 4, .. }) => break,
+                    Event::KeyframeRequest => return fail!("it asked for another picture"),
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Once OS Services had no picture, however shortly, one that was decoded before does not put the
+    /// direct way in use.
+    #[gtest]
+    #[tokio::test]
+    async fn a_picture_from_before_the_screen_slept_does_not_count() -> googletest::Result<()> {
+        let (_jetkvm, mut app, _direct, viewer) = beside_a_jetkvm().await?;
+        viewer.send_video(picture(0, &KEYFRAME, false));
+        app.session(Way::JetKvm).await?;
+        for (ready, mouse) in [(true, false), (false, false), (true, true)] {
+            viewer.notify("videoInputState", &report(ready, mouse));
+        }
+        let too_early = tokio::time::timeout(Duration::from_secs(1), app.session(Way::Direct));
+        expect_that!(too_early.await.is_err(), eq(true));
+
+        viewer.send_video(picture(1, &KEYFRAME, false));
+        app.session(Way::Direct).await?;
+        expect_that!(app.picture().await?, some(eq(1)));
+        Ok(())
+    }
+
+    /// The JetKVM takes over from OS Services that has lost the mouse for good, and stays; that it has
+    /// none for a moment, or while the screen sleeps, is no reason.
+    #[gtest]
+    #[tokio::test]
+    async fn the_jetkvm_takes_over_the_input() -> googletest::Result<()> {
+        let (_jetkvm, mut app, _direct, mut viewer) = beside_a_jetkvm().await?;
+        app.session(Way::JetKvm).await?;
+        viewer.notify("videoInputState", &report(true, true));
+        viewer.send_video(picture(0, &KEYFRAME, false));
+        let session = app.session(Way::Direct).await?;
+        let mut states = session.device_state();
+        for state in [(true, false), (true, true), (true, false), (false, false)] {
+            let (ready, mouse) = state;
+            viewer.notify("videoInputState", &report(ready, mouse));
+            let arrived = |state: &DeviceState| {
+                let input = state.video.guest_input;
+                state.video.ready == ready && input.is_some_and(|input| input.mouse == mouse)
+            };
+            within(states.wait_for(arrived)).await??;
+        }
+        tokio::time::sleep(INPUT_LOSS_LIMIT).await;
+        viewer.notify("videoInputState", &report(true, true));
+        press(&session, 4);
+        let is_key = |event: &Event| matches!(event, Event::Input(HidInput::Key { key: 4, .. }));
+        while !is_key(&within(viewer.next()).await?.or_fail()?) {}
+
+        viewer.notify("videoInputState", &report(true, false));
+        let reason = app
+            .next(|event| match event {
+                UserEvent::Status(Way::Direct, Status::Stopped { reason, .. }) => Some(reason),
+                _ => None,
+            })
+            .await?;
+        expect_that!(reason, contains_substring("keyboard and mouse"));
+        app.session(Way::JetKvm).await?;
+        Ok(())
+    }
+
+    /// The JetKVM's video goes on as soon as it is needed, although the device has not yet answered
+    /// that it is paused.
+    #[gtest]
+    #[tokio::test]
+    async fn the_video_goes_on_before_its_pause_is_answered() -> googletest::Result<()> {
+        async fn pause(viewer: &mut Viewer) -> googletest::Result<Call> {
+            within(async {
+                loop {
+                    if let Event::Call(call) = viewer.next().await.or_fail()?
+                        && call.method() == "setVideoStreamPaused"
+                    {
+                        return Ok(call);
+                    }
+                }
+            })
+            .await?
+        }
+        let mut jetkvm = Device::start(DeviceOptions::default()).await?;
+        let direct = StandIn::os_services(any_port(), true, true).await?;
+        let mut app = App::connect(jetkvm.address(), Some(direct.address))?;
+        app.session(Way::Direct).await?;
+        let mut viewer = within(jetkvm.accept()).await?.or_fail()?;
+        let paused = pause(&mut viewer).await?;
+        expect_that!(paused.params()["paused"], eq(true));
+        direct.stop();
+        let goes_on = pause(&mut viewer).await?;
+        expect_that!(goes_on.params()["paused"], eq(false));
+        Ok(())
+    }
+
+    /// A computer that is the only way and freezes is given up as soon.
+    #[gtest]
+    #[tokio::test]
+    async fn a_frozen_computer_alone_is_given_up() -> googletest::Result<()> {
+        let computer = StandIn::os_services(any_port(), true, true).await?;
+        let mut app = App::connect(computer.address, None)?;
+        let session = app.session(Way::JetKvm).await?;
+        app.next(|event| matches!(event, UserEvent::InputReady).then_some(()))
+            .await?;
+        press(&session, FREEZE);
+        app.next(|event| matches!(event, UserEvent::SessionEnded).then_some(()))
+            .await?;
         Ok(())
     }
 }

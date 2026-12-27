@@ -213,7 +213,6 @@ pub(super) async fn connect(
         login,
         statistics: false,
         tap: None,
-        silence_limit: None,
     };
     Session::connect(options, video, None).await
 }

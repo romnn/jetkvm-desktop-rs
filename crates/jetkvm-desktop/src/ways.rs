@@ -6,10 +6,9 @@
 //! See [ADR 26](../../../adr/0026-one-way-to-the-target-is-in-use.md).
 
 use std::sync::Arc;
-use std::sync::mpsc::Receiver;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use jetkvm_desktop_client::session::{EncodedFrame, Session};
+use jetkvm_desktop_client::session::Session;
 use tokio::sync::{mpsc, watch};
 
 use crate::audio::{AudioWorker, SessionAudio, Sound};
@@ -75,7 +74,7 @@ impl<T> ByWay<T> {
 /// What a connection tells the [`Switch`].
 pub enum News {
     /// The session of this way can be put in use.
-    Ready(Way, Standby),
+    Ready(Way, Box<Standby>),
     /// The session of this way takes input from now on.
     InputReady(Way),
     /// An attempt at a session on this way ended, whether or not there was one.
@@ -85,23 +84,23 @@ pub enum News {
 /// A session that can be put in use, and what goes with it.
 pub struct Standby {
     pub session: Session,
-    pub video: Receiver<EncodedFrame>,
+    /// Where its pictures go.
+    pub output: Arc<DecoderOutput>,
+    /// Its video and what is to decode it, unless that does already.
+    pub video: Option<(Arc<DecoderWorker>, DecoderAttempt)>,
     /// Its sound, unless the app is to play none.
     pub sound: Option<Sound>,
     pub tap: Arc<SessionTap>,
-    /// When its device began to send video, which it does with a keyframe.
-    pub started: Instant,
     pub input_ready: bool,
 }
 
-/// Puts one session at a time in use: hands it to the window, its video to the decoder, its sound
-/// to the player, and both to the TVs.
+/// Puts one session at a time in use: hands it and its pictures to the window, its sound to the
+/// player, and both to the TVs.
 ///
 /// A session that has to make room is closed first, and the next one waits for its end.
 /// So the target has let go of every key and button before the next one takes input, and never do
-/// two feed the decoder, the TVs or the window.
+/// two feed the TVs or the window.
 pub struct Switch {
-    decoder: DecoderWorker,
     /// `None` when the app is to play no sound.
     player: Option<AudioWorker>,
     window: WindowProxy,
@@ -116,8 +115,6 @@ struct Active {
     way: Way,
     session: Session,
     tap: Arc<SessionTap>,
-    /// What its decoder hands over.
-    output: Arc<DecoderOutput>,
     /// What its audio player reports.
     audio: Arc<SessionAudio>,
     /// Whether it was closed to make room.
@@ -126,13 +123,11 @@ struct Active {
 
 impl Switch {
     pub fn new(
-        decoder: DecoderWorker,
         player: Option<AudioWorker>,
         window: WindowProxy,
         in_use: watch::Sender<Option<Way>>,
     ) -> Self {
         Self {
-            decoder,
             player,
             window,
             standby: ByWay::default(),
@@ -158,7 +153,7 @@ impl Switch {
             patient &= self.active.is_none();
             tokio::select! {
                 news = news.recv() => match news {
-                    Some(News::Ready(way, standby)) => *self.standby.of_mut(way) = Some(standby),
+                    Some(News::Ready(way, standby)) => *self.standby.of_mut(way) = Some(*standby),
                     Some(News::InputReady(way)) => self.input_ready(way),
                     Some(News::Ended(way)) => {
                         // A direct way that failed is not worth waiting for.
@@ -191,7 +186,6 @@ impl Switch {
             if wanted != Some(active.way) && !active.leaving {
                 active.leaving = true;
                 active.tap.set_in_use(false);
-                self.decoder.end(&active.output);
                 if let Some(player) = &self.player {
                     player.end(&active.audio);
                 }
@@ -208,13 +202,12 @@ impl Switch {
         tracing::info!(?way, "the way to the target is in use");
         let Standby {
             session,
+            output,
             video,
             sound,
             tap,
-            started,
             input_ready,
         } = standby;
-        let output = Arc::new(DecoderOutput::default());
         let audio = sound
             .as_ref()
             .map(|sound| Arc::clone(&sound.shared))
@@ -223,25 +216,24 @@ impl Switch {
             way,
             session: session.clone(),
             input_ready,
-            output: Arc::clone(&output),
+            output,
             audio: Arc::clone(&audio),
         });
         if let (Some(player), Some(sound)) = (&self.player, sound) {
             player.play(sound);
         }
         tap.set_in_use(true);
-        self.decoder.attach(DecoderAttempt {
-            video,
-            session: session.clone(),
-            output: Arc::clone(&output),
-            started,
-        });
+        match video {
+            Some((decoder, video)) => decoder.attach(video),
+            // Its decoder has asked for the keyframe it began with, which no TV got.
+            None if tap.is_watched() => session.request_keyframe(),
+            None => {}
+        }
         self.in_use.send_replace(Some(way));
         self.active = Some(Active {
             way,
             session,
             tap,
-            output,
             audio,
             leaving: false,
         });
@@ -258,8 +250,7 @@ impl Switch {
     fn ended(&mut self, way: Way) {
         *self.standby.of_mut(way) = None;
         if let Some(active) = self.active.take_if(|active| active.way == way) {
-            // Both stop this session's work at their next step, or never start it.
-            self.decoder.end(&active.output);
+            // It stops this session's work at its next step, or never starts it.
             if let Some(player) = &self.player {
                 player.end(&active.audio);
             }
