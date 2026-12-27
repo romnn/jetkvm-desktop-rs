@@ -10,8 +10,8 @@ A check connects to port 8081, and each line is one message as JSON:
     {"ready": {"width": 1280, "height": 720}}    the window has the focus and fills a monitor of this
                                                  many pixels
     "unready"                                    it has not, or not any more
-    {"show": 2}                                  the one request there is: paint this number
-    {"shown": 2}                                 the desktop took the picture with this number
+    {"show": 77}                                 the one request there is: paint this number
+    {"shown": 77}                                the desktop took the picture with this number
     {"key": {"name": "a", "pressed": true}}      a key went down or up
 """
 
@@ -24,6 +24,8 @@ gi.require_version("Gtk", "4.0")
 from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
 
 PORT = 8081
+# What it shows first, which the launcher looks for.
+START = 0xB2
 
 
 class Scene(Gtk.ApplicationWindow):
@@ -36,7 +38,9 @@ class Scene(Gtk.ApplicationWindow):
         keys.connect("key-released", self.on_key, False)
         self.add_controller(keys)
         self.check = self.reported = None
-        self.show_number(1)
+        self.show_number(START)
+        # The focus is reported as it changes; the rest settles while the desktop starts.
+        self.connect("notify::is-active", lambda *_: self.report_state())
         GLib.timeout_add(100, self.report_state)
         self.fullscreen()
         self.present()

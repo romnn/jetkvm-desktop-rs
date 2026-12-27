@@ -68,7 +68,6 @@ tasks:
 
     e2e:
         desc: "run a whole session with OS Services in a virtual machine: `SERVICE=<AppImage> task e2e`"
-        platforms: [linux]
         cmds:
             - python3 e2e/run.py
 

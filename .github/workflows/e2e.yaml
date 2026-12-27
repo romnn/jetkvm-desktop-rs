@@ -22,8 +22,6 @@ env:
     MISE_GITHUB_TOKEN: ${{ github.token }}
     MISE_AUTO_INSTALL: "0"
     MISE_HTTP_RETRIES: "12"
-    # The static FFmpeg that jetkvm-desktop-ffmpeg-sys builds lives outside `target/`, whose
-    # rest rust-cache prunes before actions/cache would save it.
     JETKVM_DESKTOP_FFMPEG_CACHE: ${{ github.workspace }}/.ffmpeg
 
 jobs:
@@ -32,6 +30,7 @@ jobs:
         runs-on: ubuntu-24.04
         timeout-minutes: 60
         steps:
+            # Up to QEMU, the setup is that of the test workflow, which says why it is as it is.
             - uses: actions/checkout@v7
             - uses: jdx/mise-action@v5
               with:
@@ -40,7 +39,6 @@ jobs:
                   cache: true
                   env: false
             - run: mise install task
-            # The static FFmpeg, rebuilt only when its recipe changes.
             - uses: actions/cache@v6
               with:
                   path: .ffmpeg
@@ -48,8 +46,6 @@ jobs:
             - name: Install system libraries
               run: task deps:linux
             - uses: dtolnay/rust-toolchain@stable
-            # The cache holds bindings generated with the image's libclang and system headers, which
-            # their build scripts never regenerate, so every runner image gets its own cache.
             - name: Name the runner image
               run: echo "RUNNER_IMAGE=$ImageOS" >> "$GITHUB_ENV"
             - uses: Swatinem/rust-cache@v2
@@ -61,7 +57,7 @@ jobs:
                   sudo apt-get install -y --no-install-recommends qemu-system-x86
                   # Where there is no such device, the run itself says so.
                   sudo chmod o+rw /dev/kvm || true
-            # Until OS Services has a release to name here.
+            # Until OS Services has a release to name here; then only the nightly run takes the newest.
             - name: Get the newest build of OS Services
               env:
                   GH_TOKEN: ${{ github.token }}
@@ -70,6 +66,10 @@ jobs:
                       --status success --limit 1 --json databaseId --jq '.[0].databaseId')
                   gh run download "$run" --repo romnn/os-services --name linux-x86_64 --dir os-services
                   echo "SERVICE=$(realpath os-services/*.AppImage)" >> "$GITHUB_ENV"
+            - uses: actions/cache@v6
+              with:
+                  path: ~/.cache/jetkvm-desktop-e2e
+                  key: e2e-image-${{ hashFiles('e2e/sway.digest') }}
             - name: Run the session
               run: task e2e
             - uses: actions/upload-artifact@v7

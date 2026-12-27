@@ -21,11 +21,14 @@ that fails for no reason is worse than none: people learn to run it again.
   checksum, reaches no network, and is thrown away.
   The check runs inside it and connects over the loopback address, as OS Services allows, so no
   address is rewritten and no port of the two programs is forwarded.
-- **A run ends in one of three outcomes.**
+- **A run ends in one of three outcomes**, which the exit code of the check names.
+  Any other code is inconclusive.
   - *Passed*: the behaviour was seen.
   - *Failed*: everything it needs was there, and the behaviour was not.
   - *Inconclusive*: something it needs was missing, such as KVM, the image, the desktop or the focus
-    of the window under test, whenever in the run that shows.
+    of the window under test, or it is not known which of the two it was.
+- **A failure is held against what QEMU has on the screen**, which does not pass through OS Services.
+  What the desktop did not show cannot be the programs' fault.
 - **An inconclusive run is red and counts against the check like a failed one.**
   Nothing is run again by itself, and nobody runs it again without a note of why.
 - **Time is never a verdict.**
@@ -42,5 +45,6 @@ that fails for no reason is worse than none: people learn to run it again.
 - 300 clean runs say, with 95 % confidence, that fewer than 1 run in 100 is red without a reason.
   Only removed causes make it fewer.
 - The image is made and published by hand, with `e2e/image.sh`, when the desktop needs another package.
+  It counts only once a whole session passed on it.
 - Linux is the only target that these checks control so far, and the viewer runs there without its
   window.

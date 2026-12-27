@@ -7,55 +7,58 @@ inconclusive, and leaves what explains that in a folder under `target/e2e`.
 import hashlib
 import json
 import os
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 from pathlib import Path
 
-from guest import HERE, Guest, Inconclusive, new_folder
+from guest import HERE, Guest, Inconclusive
 
 IMAGES = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache", "jetkvm-desktop-e2e")
-# The public package that `image.sh` says how to fill.
+# The public package that the README says how to fill.
 PACKAGE = "romnn/jetkvm-desktop-e2e"
 
-# Python itself ends with 1 when the launcher is broken.
-EXIT_CODES = {"passed": 0, "failed": 2, "inconclusive": 3}
+# The verdicts, which are the exit codes of what runs in the guest and of this program.
+# Whatever else one of them ends with is a mistake in it, and no verdict on the programs.
+PASSED, FAILED, INCONCLUSIVE = 0, 2, 3
+NAMES = {PASSED: "passed", FAILED: "failed", INCONCLUSIVE: "inconclusive"}
 
-INSTALL = """
-set -e
-cd /opt/e2e
-runuser -u test -- ./os-services.AppImage --appimage-extract > /dev/null
-for access in --install-linux-access --install-linux-input-access; do
-    runuser -u test -- sudo ./squashfs-root/AppRun $access
-done
-"""
-CHECK = (
-    "SWAYSOCK=/tmp/sway.sock runuser -u test -- /opt/e2e/session /opt/e2e/evidence"
-    " 2> /opt/e2e/evidence/viewer.log"
+UNPACK = (
+    "cd /opt/e2e && chmod +x os-services.AppImage"
+    " && runuser -u test -- ./os-services.AppImage --appimage-extract > /dev/null"
 )
+ACCESS = (
+    "cd /opt/e2e && for access in --install-linux-access --install-linux-input-access; do"
+    f" runuser -u test -- sudo ./squashfs-root/AppRun $access 2>&1 || exit {FAILED}; done"
+)
+CHECK = "SWAYSOCK=/tmp/sway.sock runuser -u test -- /opt/e2e/session 2> /opt/e2e/evidence/viewer.log"
+# The number that the scene was last asked for.
+LAST_NUMBER = r"grep -oP '\"shown\": \K\d+' /opt/e2e/evidence/scene.log | tail -n 1"
 
 
 def image():
-    """The image with the checksum in `image.digest`, pulled when it is not here yet."""
-    digest = (HERE / "image.digest").read_text().strip()
+    """The image with the checksum in `sway.digest`, pulled when it is not here yet."""
+    digest = (HERE / "sway.digest").read_text().strip()
     file = IMAGES / digest
-    if not file.exists():
-        pull(digest, file)
-    with file.open("rb") as content:
-        found = hashlib.file_digest(content, "sha256").hexdigest()
-    if found != digest:
-        raise Inconclusive(f"{file} has the checksum {found}")
+    IMAGES.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=IMAGES) as scratch:
+        found = file if file.exists() else pull(digest, Path(scratch, digest))
+        with found.open("rb") as content:
+            if hashlib.file_digest(content, "sha256").hexdigest() != digest:
+                raise Inconclusive(f"{found} does not have the checksum in its name")
+        # Does nothing to the one that is there already.
+        found.rename(file)
     return file
 
 
 def pull(digest, file):
     token = curl(f"https://ghcr.io/token?scope=repository:{PACKAGE}:pull")
-    IMAGES.mkdir(parents=True, exist_ok=True)
-    part = file.with_suffix(".part")
     header = f"Authorization: Bearer {json.loads(token)['token']}"
-    curl("--header", header, "--output", part, f"https://ghcr.io/v2/{PACKAGE}/blobs/sha256:{digest}")
-    part.rename(file)
+    curl("--header", header, "--output", file, f"https://ghcr.io/v2/{PACKAGE}/blobs/sha256:{digest}")
+    return file
 
 
 def curl(*arguments):
@@ -80,8 +83,16 @@ def built_check():
     return next(item["executable"] for item in built if item.get("target", {}).get("name") == "session")
 
 
+def judged(guest, command):
+    """Returns the verdict of a command in the guest, and what it says about it."""
+    done = guest.run(command)
+    if done.returncode not in NAMES:
+        raise Inconclusive(f"{command} ended with {done.returncode}: {done.stdout}{done.stderr}")
+    return done.returncode, done.stdout.strip()
+
+
 def run(folder):
-    """Returns the verdict of one run, whose evidence goes to `folder`."""
+    """Returns the verdict of one run and the reason for it, and leaves the evidence in `folder`."""
     service = os.environ.get("SERVICE", "")
     if not Path(service).is_file():
         raise Inconclusive(f"SERVICE has to name an AppImage of OS Services, not {service!r}")
@@ -89,7 +100,8 @@ def run(folder):
         os.close(os.open("/dev/kvm", os.O_RDWR))
     except OSError as error:
         raise Inconclusive(f"no virtual machine starts here: {error}") from None
-    disk, check = image(), built_check()
+    # `image.sh` tries a new one before it gets its name.
+    disk, check = os.environ.get("IMAGE") or image(), built_check()
     with Guest(disk, folder) as guest:
         try:
             guest.start()
@@ -98,32 +110,40 @@ def run(folder):
             stripped = Path(guest.scratch.name, "session")
             subprocess.run(["strip", "-o", stripped, check], check=True)
             guest.copy(stripped, "guest:/opt/e2e/")
+            guest.ssh(UNPACK)
             # Comes before the sign-in, as the rights count from the next one on.
-            installed = guest.ssh(INSTALL)
-            if installed.returncode != 0:
-                return f"failed: OS Services does not install its access: {installed.stderr.strip()}"
+            verdict, reason = judged(guest, ACCESS)
+            if verdict != PASSED:
+                return verdict, reason
             guest.sign_in()
-            checked = guest.ssh(CHECK)
-            return checked.stdout.strip() or f"inconclusive: the check ended with {checked.returncode}"
+            verdict, reason = judged(guest, CHECK)
+            # The programs cannot show what the desktop does not.
+            if verdict == FAILED and not guest.shows(int(guest.ssh(LAST_NUMBER))):
+                raise Inconclusive(f"the scene was not on the screen: {reason}")
+            return verdict, reason
         finally:
             guest.collect()
 
 
 def main():
-    folder = new_folder()
+    # Ends as with Ctrl-C, which takes the guest and its files along.
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    runs = HERE.parent / "target/e2e"
+    runs.mkdir(parents=True, exist_ok=True)
+    folder = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=runs))
     started = time.monotonic()
     try:
-        verdict = run(folder)
-    except Inconclusive as reason:
-        verdict = f"inconclusive: {reason}"
+        verdict, reason = run(folder)
+    except Inconclusive as error:
+        verdict, reason = INCONCLUSIVE, str(error)
     except Exception:
-        verdict = f"inconclusive: the launcher broke: {traceback.format_exc()}"
-    print(f"{verdict}\nafter {time.monotonic() - started:.0f} s, with the evidence in {folder}")
-    (folder / "verdict.txt").write_text(verdict + "\n")
-    outcome = verdict.partition(":")[0]
-    if outcome != "passed" and "GITHUB_ACTIONS" in os.environ:
-        print(f"::error title=The session {outcome}::{verdict.splitlines()[0]}")
-    sys.exit(EXIT_CODES[outcome])
+        verdict, reason = INCONCLUSIVE, f"the launcher broke: {traceback.format_exc()}"
+    text = f"{NAMES[verdict]}: {reason}"
+    print(f"{text}\nafter {time.monotonic() - started:.0f} s, with the evidence in {folder}")
+    if verdict != PASSED and "GITHUB_ACTIONS" in os.environ:
+        print(f"::error title=The session {NAMES[verdict]}::{text.splitlines()[0]}")
+    (folder / "verdict.txt").write_text(text + "\n")
+    sys.exit(verdict)
 
 
 if __name__ == "__main__":
