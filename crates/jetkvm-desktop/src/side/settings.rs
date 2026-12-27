@@ -5,7 +5,7 @@ use jetkvm_desktop_cast::{Failure, PinRequest, Playing, Stage, Status};
 use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_video::Scaling;
 
-use super::snapshot::{Action, Snapshot, Stream};
+use super::snapshot::{Action, Remedy, Snapshot, Stream};
 use super::theme::{self, Face, Palette, mix};
 use super::view::{INSET, TEXT, floating, list, write, write_short};
 use crate::NAME;
@@ -204,14 +204,15 @@ fn connection(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut
             ("Direct", Way::Direct, &ways.direct),
             ("JetKVM", Way::JetKvm, &ways.jetkvm),
         ] {
-            let value = if state.gave_up {
-                Value::Button {
-                    id: Id::unique(("reconnect", name)),
-                    label: "Reconnect",
-                    action: Action::Reconnect(way),
-                }
-            } else {
-                Value::Text(state.name)
+            let button = |label, action| Value::Button {
+                id: Id::unique((label, name)),
+                label,
+                action,
+            };
+            let value = match state.remedy {
+                Some(Remedy::Reconnect) => button("Reconnect", Action::Reconnect(way)),
+                Some(Remedy::LogIn) => button("Enter password", Action::AskPassword),
+                None => Value::Text(state.name),
             };
             rows.push(Row { name, value });
             problems.extend(state.problem.as_ref().map(|problem| (name, problem)));

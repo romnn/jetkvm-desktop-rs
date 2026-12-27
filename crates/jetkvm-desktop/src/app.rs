@@ -41,6 +41,7 @@ use crate::keymap;
 use crate::machine::{Machine, Picked};
 use crate::measure::{Counts, Latency, Meter, Shown, Timing, milliseconds};
 use crate::pipeline::{DecoderOutput, Fate, PictureReport, ReadyFrame};
+use crate::prompts::{self, LogIn};
 use crate::reach::{Drag, Reach};
 use crate::side::history::{History, Values};
 use crate::side::snapshot::{
@@ -49,7 +50,7 @@ use crate::side::snapshot::{
 use crate::side::{Graphics, Next, Side, SideWindow};
 use crate::tv::Tv;
 use crate::ways::{ByWay, Preference, Way};
-use crate::{Hardware, Playback, Preferences, UserEvent, graphics, prompts};
+use crate::{Hardware, Playback, Preferences, UserEvent, graphics};
 
 /// How long a redraw that has to wait for the GPU lets pass before it looks again.
 const GPU_POLL_INTERVAL: Duration = Duration::from_millis(1);
@@ -90,6 +91,8 @@ pub struct App {
     view: Option<View>,
     /// What the password prompt holds until the user submits it.
     password: String,
+    /// Whether the user wants to enter the JetKVM's password beside the direct way.
+    asks_password: bool,
     /// What the current session's device reports, until its session ends.
     device_state: Option<watch::Receiver<DeviceState>>,
     /// The current session's statistics.
@@ -283,6 +286,7 @@ impl App {
             hardware: None,
             view: None,
             password: String::new(),
+            asks_password: false,
             device_state: None,
             statistics: None,
             video_state: VideoState::default(),
@@ -938,12 +942,12 @@ impl App {
     fn act(&mut self, event_loop: &ActiveEventLoop, choice: Choice) {
         match choice {
             Choice::Reconnect => self.reconnect(self.shown_way()),
-            Choice::LogIn(entered) => {
-                let status = self.statuses.of_mut(self.shown_way());
-                if let Status::PasswordRequired { password, .. } = status {
+            Choice::LogIn(LogIn::With(entered)) => {
+                if let Status::PasswordRequired { password, .. } = &mut self.statuses.jetkvm {
                     answer(password, entered);
                 }
             }
+            Choice::LogIn(LogIn::Cancel) => self.asks_password = false,
             Choice::Power(offer) => self.ask(event_loop, offer),
             Choice::ShowSide => self.show_side(event_loop, true),
         }
@@ -1013,6 +1017,12 @@ impl App {
                 self.preference.send_replace(preference);
             }
             Action::Reconnect(way) => self.reconnect(way),
+            Action::AskPassword => {
+                self.asks_password = true;
+                if let Some(view) = &self.view {
+                    view.window.focus_window();
+                }
+            }
             Action::Ask(offer) => self.ask(event_loop, offer),
             Action::Answer { question, send } => {
                 if let Some(offer) = self.machine.answer(question, send)
@@ -1030,15 +1040,13 @@ impl App {
     fn panels(&mut self, context: &egui::Context) -> Option<Choice> {
         let mut choice = None;
         let mut below = 0.0;
-        if let Status::PasswordRequired { reason, password } = self.statuses.of(self.shown_way()) {
-            if let Some(entered) = prompts::password(
-                context,
-                reason.as_deref(),
-                password.is_some(),
-                &mut self.password,
-            ) {
-                choice = Some(Choice::LogIn(entered));
-            }
+        let optional = self.shown_way() == Way::Direct;
+        if let Status::PasswordRequired { reason, password } = &self.statuses.jetkvm
+            && (self.asks_password || !optional)
+        {
+            let (reason, enabled) = (reason.as_deref(), password.is_some());
+            choice = prompts::password(context, reason, enabled, optional, &mut self.password)
+                .map(Choice::LogIn);
         } else if let Stream::Absent(absence) = self.stream() {
             let remedy = self.remedy();
             let text = remedy.as_ref().map(|remedy| match remedy {
@@ -1113,7 +1121,7 @@ fn fresh(feed: &Feed, now: Instant) -> Option<&SystemState> {
 /// What the user chose in the viewer.
 enum Choice {
     Reconnect,
-    LogIn(String),
+    LogIn(LogIn),
     Power(Offer),
     ShowSide,
 }
@@ -1580,7 +1588,13 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
             }
-            UserEvent::Status(way, status) => *self.statuses.of_mut(way) = status,
+            UserEvent::Status(way, status) => {
+                // Once the JetKVM is locked again, the user has not asked for the prompt yet.
+                if matches!((way, &status), (Way::JetKvm, Status::Connected { .. })) {
+                    self.asks_password = false;
+                }
+                *self.statuses.of_mut(way) = status;
+            }
             UserEvent::Audio => {}
             #[cfg(target_os = "linux")]
             UserEvent::DroppedFile(path) => self.on_dropped_file(path),

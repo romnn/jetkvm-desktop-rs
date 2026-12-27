@@ -73,8 +73,17 @@ pub struct WayState {
     pub name: &'static str,
     /// What keeps it from being ready, if anything does.
     pub problem: Option<String>,
-    /// Whether it tries again only when the user asks it to.
-    pub gave_up: bool,
+    /// What it waits for the user to do, if anything.
+    pub remedy: Option<Remedy>,
+}
+
+/// What a connection waits for the user to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Remedy {
+    /// To have it try again, as it gave up.
+    Reconnect,
+    /// To enter the JetKVM's password.
+    LogIn,
 }
 
 /// What the viewer shows.
@@ -144,6 +153,8 @@ pub enum Action {
     Prefer(Preference),
     /// Has the connection on this way, which gave up, try again.
     Reconnect(Way),
+    /// Has the viewer ask for the JetKVM's password.
+    AskPassword,
     StreamToTvs(bool),
     /// Enters the PIN the TV of this request shows.
     EnterPin {
@@ -171,7 +182,7 @@ impl WayState {
         let state = |name| Self {
             name,
             problem: None,
-            gave_up: false,
+            remedy: None,
         };
         let with_problem = |name, reason: &str| Self {
             problem: Some(sentence(reason)),
@@ -194,12 +205,13 @@ impl WayState {
                 failure: Some(reason),
             } => with_problem("Reconnecting", reason),
             Status::Stopped { reason, .. } => Self {
-                gave_up: true,
+                remedy: Some(Remedy::Reconnect),
                 ..with_problem("Disconnected", reason)
             },
-            Status::PasswordRequired { .. } => {
-                with_problem("Locked", "it asks for its password once you choose it")
-            }
+            Status::PasswordRequired { .. } => Self {
+                remedy: Some(Remedy::LogIn),
+                ..with_problem("Locked", "it needs its password")
+            },
         }
     }
 }
@@ -363,7 +375,7 @@ mod tests {
     }
 
     /// What the user chose and what is in use win over how the connection is doing, and a way
-    /// that is not ready says why.
+    /// that is not ready says why, and what it waits for.
     #[gtest]
     fn a_way_says_whether_it_is_ready() {
         use Preference::{Automatic, JetKvm};
@@ -374,10 +386,30 @@ mod tests {
             reason: None,
             password: None,
         };
-        for (way, status, in_use, preference, name, problem) in [
-            (Way::Direct, &CONNECTED, true, Automatic, "In use", None),
-            (Way::JetKvm, &CONNECTED, false, Automatic, "Ready", None),
-            (Way::Direct, &refused, false, JetKvm, "Off", None),
+        let stopped = Status::Stopped {
+            reason: "another client took over the device".into(),
+            reconnect: None,
+        };
+        for (way, status, in_use, preference, name, problem, remedy) in [
+            (
+                Way::Direct,
+                &CONNECTED,
+                true,
+                Automatic,
+                "In use",
+                None,
+                None,
+            ),
+            (
+                Way::JetKvm,
+                &CONNECTED,
+                false,
+                Automatic,
+                "Ready",
+                None,
+                None,
+            ),
+            (Way::Direct, &refused, false, JetKvm, "Off", None, None),
             (
                 Way::Direct,
                 &refused,
@@ -385,6 +417,16 @@ mod tests {
                 Automatic,
                 "Reconnecting",
                 Some("Connection refused."),
+                None,
+            ),
+            (
+                Way::Direct,
+                &stopped,
+                false,
+                Automatic,
+                "Disconnected",
+                Some("Another client took over the device."),
+                Some(Remedy::Reconnect),
             ),
             (
                 Way::JetKvm,
@@ -392,13 +434,14 @@ mod tests {
                 false,
                 Automatic,
                 "Locked",
-                Some("It asks for its password once you choose it."),
+                Some("It needs its password."),
+                Some(Remedy::LogIn),
             ),
         ] {
             let expected = WayState {
                 name,
                 problem: problem.map(Into::into),
-                gave_up: false,
+                remedy,
             };
             expect_that!(
                 WayState::of(way, status, in_use, preference),

@@ -134,45 +134,57 @@ pub fn side_window_button(context: &egui::Context, offered: &mut bool) -> bool {
         .inner
 }
 
-/// Asks for the device's password in a window of its own, and returns it once the user
-/// submits it.
+/// What the user does with the prompt for the password.
+pub enum LogIn {
+    With(String),
+    Cancel,
+}
+
+/// Asks for the device's password in a window of its own, and returns what the user did.
 ///
 /// While the device refuses logins, `enabled` is false and only `reason` explains why.
+/// Where the prompt covers a picture, it is `optional`, and the user can cancel it.
 pub fn password(
     context: &egui::Context,
     reason: Option<&str>,
     enabled: bool,
+    optional: bool,
     password: &mut String,
-) -> Option<String> {
-    let mut submitted = None;
+) -> Option<LogIn> {
+    let mut done = None;
     egui::Window::new("Password")
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(context, |ui| {
-            ui.label("The device requires a password.");
+            ui.label("The JetKVM requires a password.");
             if let Some(reason) = reason {
                 ui.colored_label(ui.visuals().warn_fg_color, reason);
             }
-            ui.add_enabled_ui(enabled, |ui| {
-                let field = ui.add(
-                    egui::TextEdit::singleline(password)
-                        .password(true)
-                        .hint_text("password"),
-                );
-                let entered =
-                    field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                let clicked = ui.button("Log in").clicked();
-                if (entered || clicked) && !password.is_empty() {
-                    submitted = Some(std::mem::take(password));
-                    // The field's undo history holds what was typed, in plain text.
-                    ui.data_mut(|data| data.remove::<egui::text_edit::TextEditState>(field.id));
-                } else if ui.memory(|memory| memory.focused().is_none()) {
-                    field.request_focus();
+            let field = egui::TextEdit::singleline(password)
+                .password(true)
+                .hint_text("password");
+            let field = ui.add_enabled(enabled, field);
+            let entered =
+                field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            ui.horizontal(|ui| {
+                let log_in = ui.add_enabled(enabled, egui::Button::new("Log in"));
+                if (entered || log_in.clicked()) && !password.is_empty() {
+                    done = Some(LogIn::With(std::mem::take(password)));
+                }
+                if optional && ui.button("Cancel").clicked() {
+                    password.clear();
+                    done = Some(LogIn::Cancel);
                 }
             });
+            if done.is_some() {
+                // The field's undo history holds what was typed, in plain text.
+                ui.data_mut(|data| data.remove::<egui::text_edit::TextEditState>(field.id));
+            } else if ui.memory(|memory| memory.focused().is_none()) {
+                field.request_focus();
+            }
         });
-    submitted
+    done
 }
 
 /// Shows the dropped files while any exist; returns whether the user cleared the finished ones.
