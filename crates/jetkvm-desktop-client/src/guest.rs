@@ -45,7 +45,8 @@ pub enum ClipboardStatus {
     Empty,
     /// The target refused, for example for a password manager's entry.
     Denied,
-    /// The target tried and failed.
+    /// The target tried and failed, or answered with something that only newer clients know.
+    #[serde(other)]
     Failed,
 }
 
@@ -96,11 +97,11 @@ pub async fn clipboard_set(session: &Session, text: &str) -> Result<ClipboardSta
     struct Answer {
         status: ClipboardStatus,
     }
-    let result = session
     // Escaped for the message, it only gets longer, so a huge one need not be encoded to see that.
     if text.len() > MAX_MESSAGE_BYTES {
         return Err(CallError::TooLarge { bytes: text.len() });
     }
+    let result = session
         .call("guestClipboardSet", json!({"text": text}))
         .await?;
     let Answer { status } = serde_json::from_value(result).map_err(CallError::Answer)?;
