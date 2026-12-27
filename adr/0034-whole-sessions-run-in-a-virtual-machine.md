@@ -1,0 +1,53 @@
+# 34. Whole sessions run in a virtual machine and end in one of three outcomes
+
+**Status:** proposed · **Date:** 2026-12-27
+
+## Context
+
+The viewer and [OS Services](https://github.com/romnn/os-services) have bugs that show only when both
+run on a real desktop: a pointer on the wrong monitor, a sleeping screen that shuts the viewer out.
+They were found by hand, in virtual machines that nobody else had
+([#124](https://github.com/romnn/jetkvm-desktop-rs/issues/124)).
+A check of a whole session has many parts that can fail without either program being at fault, and one
+that fails for no reason is worse than none: people learn to run it again.
+
+## Decision
+
+- **The viewer's repository owns these checks**, in `e2e/`, and takes OS Services as a finished
+  program.
+  They cover only what needs both programs or a real desktop; everything else stays a unit test or a
+  session with `jetkvm-desktop-device`.
+- **Each run gets a computer of its own**: a virtual machine that starts from the same image, reaches
+  no network, and is thrown away.
+  The check runs inside it and connects over the loopback address, as OS Services allows, so no
+  address is rewritten and no port of the two programs is forwarded.
+- **A run ends in one of three outcomes**, which the exit code of the check names.
+  Any other code is inconclusive.
+  - *Passed*: the behaviour was seen.
+  - *Failed*: everything it needs was there, and the behaviour was not.
+  - *Inconclusive*: something it needs was missing, such as KVM, the image, the desktop or the focus
+    of the window under test, or it is not known which of the two it was.
+- **A failure needs a sign that a program did wrong while the desktop worked.**
+  A program that says no or breaks off is one.
+  A wait that ran out is one only while the window under test still answers and never stood still.
+  For both, QEMU's own picture of the screen has to show what the viewer should have shown.
+- **An inconclusive run is red and counts against the check like a failed one.**
+  Nothing is run again by itself, and nobody runs it again without a note of why.
+- **Time is never a verdict.**
+  Every wait is for a fact, and its limit only ends what would never end.
+  Delay and pictures per second are measured elsewhere.
+- **A check may block a merge** once the job it is part of has run at least 300 times, over at least
+  two weeks and on different runners, without a failed or inconclusive run whose cause was not found
+  and removed.
+  The workflow's list of runs is the record.
+  Until then the job blocks nothing.
+
+## Consequences
+
+- 300 clean runs say, with 95 % confidence, that fewer than 1 run in 100 is red without a reason.
+  Only removed causes make it fewer.
+- Nobody publishes an image.
+  Who has none of the recipe makes one, from Ubuntu's cloud image by its checksum and packages as of one
+  day, so that all have the same.
+- Linux is the only target that these checks control so far, and the viewer runs there without its
+  window.

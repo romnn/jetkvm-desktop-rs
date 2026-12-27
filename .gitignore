@@ -5,3 +5,4 @@
 goreleaser-dist/
 .intentionally-empty-file.o
 *_compiler_family.o
+__pycache__/

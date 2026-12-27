@@ -66,6 +66,11 @@ tasks:
             - rustup toolchain install {{.MIRI_TOOLCHAIN}} --profile minimal --component miri,rust-src --no-self-update
             - cargo +{{.MIRI_TOOLCHAIN}} miri test -p jetkvm-desktop-video --lib {{.CLI_ARGS}}
 
+    e2e:
+        desc: "run a whole session with OS Services in a virtual machine: `SERVICE=<AppImage> task e2e`"
+        cmds:
+            - python3 e2e/run.py
+
     lint:
         desc: "lint the workspace with clippy, ast-grep and depfence"
         cmds:

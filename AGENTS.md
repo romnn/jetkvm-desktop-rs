@@ -74,6 +74,11 @@ A second one at another address stands in for OS Services on the target, named w
 Tests of whole sessions use the same crate as a library, as in
 `crates/jetkvm-desktop-client/tests/device.rs`; the answers to calls are the test's.
 
+`SERVICE=<AppImage of OS Services> task e2e` runs a whole session with OS Services in a virtual machine
+and says whether it passed, failed or was inconclusive
+([ADR 34](adr/0034-whole-sessions-run-in-a-virtual-machine.md)); [`e2e/README.md`](e2e/README.md) says how to
+read its evidence and how to write a further check.
+
 To try only the stream to a TV, run
 `cargo run --release --example clip -p jetkvm-desktop-cast -- <clip> <folder> [name of a TV]`, which
 keeps its pairings in the folder and asks for a PIN when a TV shows one.
