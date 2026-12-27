@@ -61,8 +61,10 @@ on every pull request.
   end.
   It replaces the target's clipboard for a moment, runs a command in a terminal, and saves a test
   file of 8.7 MB in the target's Downloads folder.
+- `cargo run --example input -p jetkvm-desktop-client -- <address>` moves the pointer, clicks and
+  presses keys as the lines of its standard input say, such as `move 0.5 0.5` and `click`.
 
-Both take over the device from any other client while they run.
+They take over the device from any other client while they run.
 
 Without a device, `cargo run -p jetkvm-desktop-device -- <clip.h265>` stands in for one that sends a
 video file in a loop, for the app to connect to at `127.0.0.1:8080`.
