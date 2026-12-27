@@ -67,6 +67,9 @@ pub fn takes_files(state: &VideoState) -> Result<(), String> {
     if state.guest_file.is_some_and(|file| file.receive) {
         return Ok(());
     }
+    if *state == VideoState::default() {
+        return Err("the target has not said yet whether it takes files".into());
+    }
     let problem = Services::of(state).problem();
     Err(problem.unwrap_or_else(|| "OS Services on the target takes no files".into()))
 }
@@ -644,6 +647,10 @@ mod tests {
             ..VideoState::default()
         };
         for (state, reason) in [
+            (
+                VideoState::default(),
+                Some("the target has not said yet whether it takes files"),
+            ),
             (direct(true), None),
             (
                 direct(false),

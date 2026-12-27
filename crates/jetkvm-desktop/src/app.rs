@@ -736,13 +736,11 @@ impl App {
     fn on_dropped_file(&mut self, path: std::path::PathBuf) {
         let id = self.next_transfer;
         self.next_transfer += 1;
-        let session = self.session.as_ref().ok_or("there is no connection".into());
-        let ready = session.and_then(|session| {
-            guest::takes_files(&self.video_state)?;
-            Ok(session)
-        });
-        self.transfers.push(match ready {
-            Ok(session) => guest::start_transfer(
+        let taken = guest::takes_files(&self.video_state);
+        self.transfers.push(match (&self.session, taken) {
+            (None, _) => Transfer::refused(id, &path, "there is no connection".into()),
+            (Some(_), Err(reason)) => Transfer::refused(id, &path, reason),
+            (Some(session), Ok(())) => guest::start_transfer(
                 id,
                 path,
                 &self.transfer_turns,
@@ -750,7 +748,6 @@ impl App {
                 &self.runtime,
                 &self.proxy,
             ),
-            Err(reason) => Transfer::refused(id, &path, reason),
         });
     }
 
