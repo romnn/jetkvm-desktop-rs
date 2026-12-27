@@ -66,7 +66,7 @@ Compare the fingerprint that it shows with the one in **Settings**.
 Drop files on the viewer, and they are saved in the other computer's Downloads folder.
 The viewer shows how far each one is, and where it was saved.
 Folders are refused.
-When OS Services does not run there, nothing happens.
+When OS Services does not run there, or takes no files, the viewer says so.
 
 ### Terminal
 

@@ -42,8 +42,7 @@ The free [Moonlight](https://moonlight-stream.org) app is available for Apple TV
 Fire TV devices that run Android.
 
 1. Install Moonlight on the TV, and open it on the same network.
-2. Choose **JetKVM**, which appears by itself.
-   This is the viewer, whichever way it is connected.
+2. Choose **jetkvm-desktop**, which appears by itself.
 3. The first time, the TV shows a PIN.
    Enter it in the settings of the side window.
 

@@ -20,7 +20,7 @@ jetkvm-desktop
   another port.
 
 The viewer looks again every 30 seconds.
-What you turn off stays under **Found** until you start the viewer again.
+What you turn off stays under **Found**, and the next search marks it **Not reachable**.
 What is in both networks is there twice.
 
 With `JETKVM_ADDRESS` set, the viewer connects there and does not open this window.
@@ -98,10 +98,9 @@ Each change cancels file transfers and turns the microphone off.
   This lasts until you change it back or close the viewer.
 - **Direct** and **JetKVM** say how each connection is doing, and what is wrong with it.
 
-A JetKVM with a password is **Locked** there at first.
-It then has no power control, and asks for the password when it takes over.
-To enter it before that, choose **JetKVM** under **Preferred**, enter the password, and choose
-**Direct** again.
+A JetKVM with a password has <kbd>Enter password</kbd> there at first.
+Until you enter it, there is no power control, and the viewer asks for it when the JetKVM takes
+over.
 
 ## Versions
 

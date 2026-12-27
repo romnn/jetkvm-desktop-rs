@@ -135,9 +135,6 @@ Install [Rust](https://rustup.rs) first, then what your system needs:
   # The shell does not look where Rust is
   export PATH="$PATH:$(cygpath -u "$USERPROFILE")/.cargo/bin"
   rustup default stable-x86_64-pc-windows-gnu
-
-  # Saves you from installing the assembler NASM
-  export AWS_LC_SYS_PREBUILT_NASM=1
   ```
 
 Then build and install the viewer:
