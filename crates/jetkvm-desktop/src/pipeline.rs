@@ -406,12 +406,15 @@ impl DecoderWorker {
                     if output.ended.load(Ordering::Relaxed) {
                         continue;
                     }
-                    // A panic costs its attempt, not the thread, as a thread of its own did.
+                    // A panic costs its attempt, not the thread, and the session with it, whose
+                    // picture nothing would change any more.
+                    let session = attempt.session.clone();
                     let decoded = std::panic::catch_unwind(AssertUnwindSafe(|| {
                         decode(attempt, &video_context, &window)
                     }));
                     let window_open = decoded.unwrap_or_else(|_| {
                         tracing::error!("the decoder panicked");
+                        session.fail("the video decoder crashed");
                         true
                     });
                     // The attempt has ended, so a picture still waiting in its slot is its
