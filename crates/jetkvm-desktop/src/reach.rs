@@ -135,6 +135,8 @@ mod tests {
     /// In a picture shown at its own size, the pointer reaches the very pixel it is on, from the first
     /// to the last, wherever the display is among others of any width: a target that spreads the mouse
     /// over all of them rounds down to a pixel, and OS Services with X11 rounds to the nearest one.
+    ///
+    /// That holds for a desktop of up to 16384 pixels, where each has two positions of the mouse.
     #[gtest]
     fn every_pixel_can_be_reached() -> googletest::Result<()> {
         for (before, width, after) in [
@@ -144,6 +146,7 @@ mod tests {
             (0, 3840, 1920),
             (3840, 1920, 0),
             (1366, 2560, 1080),
+            (7680, 1024, 7680),
         ] {
             let desktop = before + width + after;
             // As OS Services names the display
