@@ -333,7 +333,9 @@ Without an app on the TV:
     ```
 
 - **An AirPlay password is not supported**; a PIN is.
-- **Google Cast has not been tried on a real device yet.**
+- **Google Cast has not been tried on a Chromecast or a TV yet**, only with the
+  [receiver](https://chromium.googlesource.com/openscreen) that Chromium has for tests.
+  That one played 1080p at 60 frames per second and 4K at 30, with the sound.
 
 With Moonlight:
 

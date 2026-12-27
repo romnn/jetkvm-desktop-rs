@@ -18,7 +18,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::{Instant, timeout};
-use tvpipe::Device;
+use tvpipe::{Device, ErrorKind};
 
 use crate::pictures::Pictures;
 use crate::playback::Order;
@@ -239,8 +239,13 @@ impl Receivers {
     fn end_stream(&mut self) {
         if let Some(stream) = self.stream.take() {
             self.work = Some(spawn_blocking(move || {
+                let played = stream.started().is_some();
                 let ended = stream.stop();
-                ended.map(|_| ()).map_err(|err| TvError::new(&err))
+                ended.map(|_| ()).map_err(|err| match err.kind() {
+                    // tvpipe ends with this whichever way it lost a TV that played.
+                    ErrorKind::Protocol if played => TvError::Gone,
+                    _ => TvError::new(&err),
+                })
             }));
         }
     }

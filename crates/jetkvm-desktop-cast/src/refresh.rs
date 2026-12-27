@@ -9,7 +9,8 @@ use tokio::time::Instant;
 ///
 /// Each one makes the JetKVM hold back its pictures until it sent it, which pauses the
 /// computer's own view for some 300 ms, so a TV on a bad network may not do that all the time.
-/// A TV that starts asks again soon, as it drops what arrives before its decoder is ready.
+/// A TV that starts asks again soon, as it drops what arrives before its decoder is ready, and so
+/// does one that has not asked for a while.
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
 const LAST_PAUSE: Duration = Duration::from_secs(10);
 
@@ -81,6 +82,10 @@ impl Refresh {
         let now = Instant::now();
         let due = self.lost.is_some() && now >= self.next;
         if due {
+            // What it missed long ago says nothing about the network now.
+            if now - self.next > LAST_PAUSE {
+                self.pause = FIRST_PAUSE;
+            }
             self.next = now + self.pause;
             self.pause = (self.pause * 2).min(LAST_PAUSE);
         }
@@ -127,6 +132,11 @@ mod tests {
         );
         refresh.start();
         assert_that!(due(&mut refresh, Duration::from_secs(20)).await, is_empty());
+
+        // It has played for a while since, so another loss is not one more on a bad network.
+        refresh.lose();
+        let at = due(&mut refresh, Duration::from_secs(3)).await;
+        assert_that!(at, elements_are![eq(&0), eq(&1000)]);
     }
 
     /// Whoever feeds the pictures asks for a keyframe after a gap at the source, so the TV gives

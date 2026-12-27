@@ -72,7 +72,8 @@ It was first released in November 2026, after ADR 23 had found no maintained one
 
 - An Apple TV 4K of the third generation with tvOS 27 played 1080p60 through tvpipe without FairPlay,
   although it announces it.
-  Google Cast has not been tried on a device yet.
+  Google Cast has not been tried on a device yet, only with Chromium's
+  [standalone receiver](https://chromium.googlesource.com/openscreen).
 - The delay is larger than with Moonlight: Google Cast holds 300 ms of the stream back, and tvpipe's
   authors measured about a quarter of a second from screen to screen over AirPlay.
 - Picking a TV interrupts the viewer for the moment the new connection takes, unless the JetKVM sends
