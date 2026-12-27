@@ -28,9 +28,9 @@ of [ADR 7](0007-macos-api-tiers-are-features.md).
   buffer and flushes the cache so VideoToolbox reclaims it.
   Because replacing the drawn picture never recycles an in-use buffer, macOS does not wait for the
   prior draw before uploading.
-- **Fallback:** cropped pictures (non-zero origin, left or top extended pixels, or a clean
-  aperture smaller than the planes), Metal import failures, non-Metal adapters and software
-  decoding take the CPU upload path without error; binding on another device returns an error.
+- **Fallback:** cropped pictures (non-zero origin or a clean aperture smaller than the planes),
+  Metal import failures, non-Metal adapters and `--software-decoding` take the CPU upload path
+  without error; binding on another device returns an error.
   CoreVideo and Metal calls run inside an autorelease pool so the decoder thread does not leak.
 
 ## Consequences

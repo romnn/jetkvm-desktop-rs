@@ -43,12 +43,11 @@ use objc2_core_media::{
 };
 use objc2_core_video::{
     CVImageBuffer, CVImageBufferGetCleanRect, CVPixelBuffer, CVPixelBufferGetBaseAddressOfPlane,
-    CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetExtendedPixels, CVPixelBufferGetHeight,
-    CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType, CVPixelBufferGetPlaneCount,
-    CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
-    CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey,
-    kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey,
-    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+    CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane,
+    CVPixelBufferGetPixelFormatType, CVPixelBufferGetPlaneCount, CVPixelBufferGetWidthOfPlane,
+    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
+    kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey,
+    kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
 };
 use objc2_video_toolbox::{
@@ -738,28 +737,16 @@ pub(crate) struct HostPicture {
 // picture only reads the locked planes and unlocks them once, from whichever thread drops it.
 unsafe impl Send for HostPicture {}
 
-/// Whether `visible` covers both planes of `buffer` from `(0, 0)` with no left or top
-/// extended-pixel padding, so Metal can sample the IOSurface planes directly.
+/// Whether `visible` covers both planes of `buffer`, so Metal can sample the IOSurface planes
+/// directly.
+///
+/// The extended pixels that VideoToolbox's software decoder puts around a picture lie outside
+/// its planes, and Metal's textures leave them out too.
 fn is_uncropped(buffer: &CVPixelBuffer, visible: Visible) -> bool {
-    let mut extra_left = 0;
-    let mut extra_top = 0;
-    // SAFETY: `buffer` is a valid planar pixel buffer, the non-null out-pointers are valid
-    // stack locals, and CoreVideo accepts null for unused right and bottom outputs.
-    unsafe {
-        CVPixelBufferGetExtendedPixels(
-            buffer,
-            &raw mut extra_left,
-            ptr::null_mut(),
-            &raw mut extra_top,
-            ptr::null_mut(),
-        );
-    }
     let size = visible.size();
     let chroma = size.chroma();
     visible.left == 0
         && visible.top == 0
-        && extra_left == 0
-        && extra_top == 0
         && size.width as usize == CVPixelBufferGetWidthOfPlane(buffer, 0)
         && size.height as usize == CVPixelBufferGetHeightOfPlane(buffer, 0)
         && chroma.width as usize == CVPixelBufferGetWidthOfPlane(buffer, 1)
@@ -1339,16 +1326,22 @@ mod tests {
 
     /// Decoded H.264 limited-range and H.265 full-range keyframes stay on the Metal GPU and
     /// render identically to the CPU upload path, preserving colours and orientation.
+    ///
+    /// The software decoder also covers a picture with extended pixels around it.
     #[test]
     fn metal_path_matches_cpu_path() -> googletest::Result<()> {
         let (video, gpu) = open_metal()?;
-        let cases = [
-            (Codec::H264, &H264_LIMITED[..], ColorMatrix::Bt709, false),
-            (Codec::H265, &H265_FULL[..], ColorMatrix::Bt601, true),
-        ];
-        for (codec, data, matrix, full_range) in cases {
+        let h264 = (Codec::H264, &H264_LIMITED[..], ColorMatrix::Bt709, false);
+        let h265 = (Codec::H265, &H265_FULL[..], ColorMatrix::Bt601, true);
+        let cases = [Engine::Hardware, Engine::Software]
+            .into_iter()
+            .flat_map(|engine| [(engine, h264), (engine, h265)]);
+        for (engine, (codec, data, matrix, full_range)) in cases {
             let decode = |context: &VideoContext| -> googletest::Result<DecodedFrame> {
-                let mut decoder = Decoder::with_context(context, Arc::default());
+                let mut decoder = Decoder {
+                    fallback: Fallback::new(vec![engine]),
+                    ..Decoder::with_context(context, Arc::default())
+                };
                 decoder.decode(AccessUnit {
                     codec,
                     data,
@@ -1359,7 +1352,11 @@ mod tests {
             };
             let on_gpu = decode(&video)?;
             let in_host_memory = decode(&VideoContext::default())?;
-            assert_that!(matches!(on_gpu.picture, FramePicture::Gpu(_)), eq(true));
+            assert_that!(
+                matches!(on_gpu.picture, FramePicture::Gpu(_)),
+                eq(true),
+                "{codec:?} in {engine:?}"
+            );
             assert_that!(
                 matches!(in_host_memory.picture, FramePicture::Host(_)),
                 eq(true)
@@ -1388,7 +1385,7 @@ mod tests {
                 assert_that!(
                     shows_quadrant,
                     eq(true),
-                    "{codec:?} pixel {index}: [{red},{green},{blue}]"
+                    "{codec:?} in {engine:?} pixel {index}: [{red},{green},{blue}]"
                 );
             }
         }
