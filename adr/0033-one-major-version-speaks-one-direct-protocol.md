@@ -56,8 +56,7 @@ whichever of the two is the older one.
   Whatever can be added so that an older one ignores it should be.
 - The first message, with the version and the source in it, has to stay readable in every major version.
 - After an update of OS Services, the user presses <kbd>Reconnect</kbd> or starts the viewer again.
-- OS Services gives its one place to each viewer that connects, before the viewer has compared
-  anything, so one that then refuses has already sent the viewer before it away.
+- OS Services gives its one place away only for an offer, so a viewer that refuses sends nobody away.
 
 ## References
 
