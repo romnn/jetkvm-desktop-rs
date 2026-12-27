@@ -1,0 +1,123 @@
+//! Uses the mouse and the keyboard of a device as the lines of the standard input say.
+//!
+//! Usage: `cargo run --example input -- <address>`
+//!
+//! - `move <x> <y>` moves the pointer, from `0 0` in the top left corner to `1 1`.
+//! - `click` clicks with the primary button where the pointer was moved to.
+//! - `press <usage>...` presses these keys one after the other and then releases them.
+//!   The numbers are their USB usages, so `press 227 6` is Command+C.
+//!
+//! It prints `ready` once the device takes both, and leaves when the standard input ends.
+//! Leaving drops what is not sent yet, so a script keeps the input open until its last line has
+//! had its effect.
+
+use color_eyre::eyre::{self, OptionExt as _};
+use jetkvm_desktop_client::hid::{AbsoluteCoordinate, ClientMessage, KeyUsage, MouseButtons};
+use jetkvm_desktop_client::session::{Cipher, Session, SessionEvent, SessionOptions, VideoCodecs};
+use tokio::sync::mpsc;
+
+#[tokio::main]
+async fn main() -> eyre::Result<()> {
+    color_eyre::install()?;
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+    let address = std::env::args()
+        .nth(1)
+        .ok_or_eyre("usage: input <address>")?
+        .parse()?;
+
+    // OS Services takes the pointer only while it shows its screen, so ask for the video too.
+    // A closed receiver makes the session discard it.
+    let (video, _) = std::sync::mpsc::sync_channel(1);
+    let options = SessionOptions {
+        cipher: Cipher::default(),
+        address,
+        codecs: VideoCodecs {
+            h265: true,
+            h264: true,
+        },
+        video_from_computer: true,
+        login: None,
+        statistics: false,
+        tap: None,
+        silence_limit: None,
+    };
+    let (session, mut events) = Session::connect(options, video, None).await?;
+    while let Some(event) = events.recv().await {
+        if matches!(event, SessionEvent::InputReady) {
+            break;
+        }
+    }
+    session
+        .device_state()
+        .wait_for(|state| {
+            let input = state.video.guest_input;
+            state.video.ready && input.is_none_or(|input| input.keyboard && input.mouse)
+        })
+        .await?;
+    println!("ready");
+
+    let mut lines = lines();
+    let mut pointer = (AbsoluteCoordinate::FIRST, AbsoluteCoordinate::FIRST);
+    loop {
+        tokio::select! {
+            () = session.closed() => eyre::bail!("the session ended"),
+            line = lines.recv() => {
+                let Some(line) = line else { break };
+                for message in messages(&line, &mut pointer)? {
+                    session.send_hid(message);
+                }
+            }
+        }
+    }
+    session.close();
+    session.closed().await;
+    Ok(())
+}
+
+/// Reads the standard input on a thread, which does not keep the program from ending while it
+/// waits for a line.
+fn lines() -> mpsc::UnboundedReceiver<String> {
+    let (sender, receiver) = mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines().map_while(Result::ok) {
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    receiver
+}
+
+/// Returns the input that `line` asks for, and keeps where it moves the `pointer`.
+fn messages(
+    line: &str,
+    pointer: &mut (AbsoluteCoordinate, AbsoluteCoordinate),
+) -> eyre::Result<Vec<ClientMessage>> {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    if let ["move", x, y] = words[..] {
+        *pointer = (
+            AbsoluteCoordinate::from_fraction(x.parse()?),
+            AbsoluteCoordinate::from_fraction(y.parse()?),
+        );
+    }
+    let (x, y) = *pointer;
+    let point = |buttons| ClientMessage::Pointer { x, y, buttons };
+    Ok(match &words[..] {
+        ["move", _, _] => vec![point(MouseButtons::default())],
+        ["click"] => vec![point(MouseButtons::PRIMARY), point(MouseButtons::default())],
+        ["press", usages @ ..] => {
+            let keys = usages
+                .iter()
+                .map(|usage| usage.parse().map(KeyUsage))
+                .collect::<Result<Vec<_>, _>>()?;
+            let set = |pressed| move |&key| ClientMessage::Keypress { key, pressed };
+            let presses = keys.iter().map(set(true));
+            presses.chain(keys.iter().rev().map(set(false))).collect()
+        }
+        _ => eyre::bail!("{line:?} is no command"),
+    })
+}
