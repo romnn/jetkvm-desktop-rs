@@ -35,7 +35,8 @@ const LAST_RETRY: Duration = Duration::from_secs(10);
 
 /// How long OS Services may say that it takes no input before the JetKVM takes over.
 ///
-/// It says so for a moment when a monitor changes, while it does not know where that is.
+/// It says so for a moment when a monitor changes, while it does not know where that is, or when
+/// somebody at the computer answers at once what Windows asks.
 const INPUT_LOSS_LIMIT: Duration = Duration::from_secs(2);
 
 /// How long a session must stay connected before a disconnect resets the reconnect backoff.
@@ -234,8 +235,7 @@ impl Link<'_> {
             }
             let attempt = self.attempt(login.clone()).await;
             let (next, stable) = match attempt {
-                Attempt::Ended { stable, reason } => (next_after(&reason), stable),
-                Attempt::NoInput(reason) => (Next::Stop(reason.into()), false),
+                Attempt::Ended { stable, next } => (next, stable),
                 // OS Services has no password, so whatever answers there is something else.
                 Attempt::Failed(ConnectError::PasswordRequired) if way == Way::Direct => (
                     Next::Stop("what answers there asks for a password".into()),
@@ -479,7 +479,7 @@ impl Link<'_> {
         let mut unread_audio_settings = shared.audio.then_some(audio_settings);
         let mut media = Some(media);
         let mut connected_at: Option<Instant> = None;
-        let mut no_input = None;
+        let mut given_up = None;
         let mut closing = false;
         // These run beside the events, so that what comes of them reaches the window before the
         // session's end.
@@ -489,6 +489,7 @@ impl Link<'_> {
         let mut waiting = None;
         let mut works = None;
         let mut refuses_input = None;
+        let mut goes_dark = None;
         let reason = loop {
             let event = tokio::select! {
                 biased;
@@ -498,10 +499,18 @@ impl Link<'_> {
                 () = finished(&mut jetkvm) => continue,
                 standby = finished(&mut works) => {
                     shared.report(News::Ready(way, Box::new(standby)));
+                    // Before, it only stands by, and may do so for as long as the target is dark.
+                    goes_dark = Some(Box::pin(lasting(session, darkness)));
                     continue;
                 }
                 Some(reason) = finished(&mut refuses_input) => {
-                    no_input = Some(reason);
+                    given_up = Some(Next::Stop(reason));
+                    session.close();
+                    continue;
+                }
+                // Unlike missing rights, this passes, so the next session stands by until it has.
+                Some(reason) = finished(&mut goes_dark) => {
+                    given_up = Some(Next::Retry(reason));
                     session.close();
                     continue;
                 }
@@ -549,7 +558,7 @@ impl Link<'_> {
                             if let Some(mut standby) = waiting.take() {
                                 standby.input_ready = true;
                                 works = Some(Box::pin(self::works(standby)));
-                                refuses_input = Some(Box::pin(self::refuses_input(session)));
+                                refuses_input = Some(Box::pin(lasting(session, input_refusal)));
                             }
                         }
                     }
@@ -558,11 +567,9 @@ impl Link<'_> {
                 None => break CloseReason::Closed,
             }
         };
-        if let Some(reason) = no_input {
-            return Attempt::NoInput(reason);
-        }
         let stable = connected_at.is_some_and(|at| at.elapsed() >= stable_session(way));
-        Attempt::Ended { stable, reason }
+        let next = given_up.unwrap_or_else(|| next_after(&reason));
+        Attempt::Ended { stable, next }
     }
 }
 
@@ -591,11 +598,9 @@ enum Attempt {
     /// the backoff.
     Ended {
         stable: bool,
-        reason: CloseReason,
+        next: Next,
     },
     Failed(ConnectError),
-    /// OS Services takes no input, for this reason, and the JetKVM does.
-    NoInput(&'static str),
 }
 
 /// Wakes the window for what the session has to tell besides its events.
@@ -672,17 +677,23 @@ async fn works(standby: Standby) -> Standby {
     }
 }
 
-/// Returns why OS Services takes no input once that has been so for [`INPUT_LOSS_LIMIT`], or `None`
-/// when the session ends before.
-async fn refuses_input(session: &Session) -> Option<&'static str> {
+/// Returns the `refusal` of the session's state once there has been one for [`INPUT_LOSS_LIMIT`], or
+/// `None` when the session ends before.
+async fn lasting(
+    session: &Session,
+    refusal: impl Fn(&DeviceState) -> Option<String>,
+) -> Option<String> {
     let mut states = session.device_state();
-    let refuses = |state: &DeviceState| input_refusal(state).is_some();
-    while states.wait_for(refuses).await.is_ok() {
-        let recovers = states.wait_for(|state| !refuses(state));
+    while states
+        .wait_for(|state| refusal(state).is_some())
+        .await
+        .is_ok()
+    {
+        let recovers = states.wait_for(|state| refusal(state).is_none());
         let lasts = tokio::time::timeout(INPUT_LOSS_LIMIT, recovers)
             .await
             .is_err();
-        if lasts && let Some(reason) = input_refusal(&states.borrow()) {
+        if lasts && let Some(reason) = refusal(&states.borrow()) {
             return Some(reason);
         }
     }
@@ -691,14 +702,25 @@ async fn refuses_input(session: &Session) -> Option<&'static str> {
 
 /// Returns why OS Services does not take both the keyboard and the mouse, which counts only while it
 /// shows a picture: the desktop has no place for the mouse on a screen that sleeps.
-fn input_refusal(state: &DeviceState) -> Option<&'static str> {
+fn input_refusal(state: &DeviceState) -> Option<String> {
     let video = &state.video;
     if !video.ready {
         return None;
     }
     // It takes none until it says so.
     let input = video.guest_input.unwrap_or_default();
-    crate::guest::input_problem(input).map(|problem| problem.reason)
+    crate::guest::input_problem(input).map(|problem| problem.reason.into())
+}
+
+/// Returns why there is no picture where no key can change that, as while the computer is locked.
+///
+/// A screen that sleeps takes the keyboard, and wakes with it.
+fn darkness(state: &DeviceState) -> Option<String> {
+    let video = &state.video;
+    if video.ready || video.guest_input?.keyboard {
+        return None;
+    }
+    video.error.clone()
 }
 
 /// Stops the JetKVM's video, which nobody sees, once the direct way is in use, and has it go on
@@ -1590,6 +1612,63 @@ mod tests {
             .await?;
         expect_that!(reason, contains_substring("The mouse does not work"));
         app.session(Way::JetKvm).await?;
+        Ok(())
+    }
+
+    /// The JetKVM takes over while the computer is locked, where no key on the direct way helps, and
+    /// gives way by itself once that is over; that it is locked for a moment, or that its screen sleeps
+    /// until a key wakes it, is no reason.
+    #[gtest]
+    #[tokio::test]
+    async fn the_jetkvm_takes_over_a_locked_computer() -> googletest::Result<()> {
+        let (_jetkvm, mut app, mut direct, mut viewer) = beside_a_jetkvm().await?;
+        let dark = |error, keyboard| {
+            let input = json!({"keyboard": keyboard, "mouse": false});
+            json!({"ready": false, "source": "guest", "error": error, "guestInput": input})
+        };
+        let locked = dark("the computer is locked", false);
+        let show = |viewer: &Viewer| {
+            viewer.notify("videoInputState", &report(true, true));
+            viewer.send_video(picture(0, &KEYFRAME, false));
+        };
+        app.session(Way::JetKvm).await?;
+        show(&viewer);
+        let session = app.session(Way::Direct).await?;
+
+        // Locked for a moment, then asleep
+        viewer.notify("videoInputState", &locked);
+        let mut states = session.device_state();
+        within(states.wait_for(|state| !state.video.ready)).await??;
+        viewer.notify("videoInputState", &dark("the screen is off", true));
+        tokio::time::sleep(INPUT_LOSS_LIMIT).await;
+        press(&session, 4);
+        let is_key = |event: &Event| matches!(event, Event::Input(HidInput::Key { key: 4, .. }));
+        while !is_key(&within(viewer.next()).await?.or_fail()?) {}
+        viewer.notify("videoInputState", &report(true, true));
+
+        // Locked for longer
+        viewer.notify("videoInputState", &locked);
+        app.session(Way::JetKvm).await?;
+
+        // The next session stands by for as long as that lasts, and the settings say why.
+        let mut viewer = within(direct.accept()).await?.or_fail()?;
+        while !matches!(within(viewer.next()).await?.or_fail()?, Event::Ready) {}
+        viewer.notify("videoInputState", &locked);
+        let status = app
+            .next(|event| match event {
+                UserEvent::Status(Way::Direct, status @ Status::Connected { .. }) => Some(status),
+                _ => None,
+            })
+            .await?;
+        let shown = WayState::of(Way::Direct, &status, false, Preference::Automatic);
+        expect_that!(shown.problem, some(eq("The computer is locked.")));
+        expect_that!(shown.gave_up, eq(false));
+        let left = async { while viewer.next().await.is_some() {} };
+        let left = tokio::time::timeout(2 * INPUT_LOSS_LIMIT, left).await;
+        expect_that!(left.is_err(), eq(true), "it is given up while it stands by");
+
+        show(&viewer);
+        app.session(Way::Direct).await?;
         Ok(())
     }
 

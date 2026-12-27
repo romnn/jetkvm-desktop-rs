@@ -59,8 +59,15 @@ input, clipboard and files.
   so the two never go back and forth.
   A shorter time is no reason, as OS Services loses the place of the mouse for a moment when a monitor
   changes.
-  Neither is a screen that sleeps, where the mouse has none: what OS Services says about the input counts
+  Neither is a screen that sleeps, where the mouse has none: what OS Services says about the mouse counts
   only while it shows a picture.
+- **A picture that is gone while OS Services takes no keyboard comes back by itself.**
+  So it is while the computer is locked, while Windows asks for permission, or while another user has the
+  screen: no key on the direct way helps there, unlike at a screen that sleeps, but one of the JetKVM's
+  does.
+  After the same two seconds, the JetKVM is in use.
+  The direct way does not wait for the user, since this passes, while missing rights do not.
+  Its next session stands by, however long that takes, and is in use again once it works.
 - **One address needs none of this.**
   Its session is in use as soon as it is connected, whether a JetKVM or OS Services answers there.
 

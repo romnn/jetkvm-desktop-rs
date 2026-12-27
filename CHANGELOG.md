@@ -39,7 +39,7 @@
   [this fork of OS Services](https://github.com/romnn/os-services) runs there: name its address with
   `--direct` or as `direct` in the settings file.
   The JetKVM powers the target meanwhile, and takes over as soon as the direct connection fails or no
-  longer takes your keyboard and mouse, or when you choose it in the settings.
+  longer takes your keyboard and mouse, as while Windows is locked, or when you choose it in the settings.
   The settings say how to allow your keyboard and mouse where the target does not take them yet.
   A target whose screen sleeps wakes with a key or a mouse move.
 - **The viewer says what changed, and then gets out of the way:** that the connection went from the
