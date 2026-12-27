@@ -48,9 +48,7 @@ use crate::side::snapshot::{
 use crate::side::{Graphics, Next, Side, SideWindow};
 use crate::tv::Tv;
 use crate::ways::{ByWay, Preference, Way};
-use crate::{
-    Hardware, Playback, Preferences, UserEvent, WindowProxy, graphics, prompts, wayland_drops,
-};
+use crate::{Hardware, Playback, Preferences, UserEvent, graphics, prompts};
 
 /// How long a redraw that has to wait for the GPU lets pass before it looks again.
 const GPU_POLL_INTERVAL: Duration = Duration::from_millis(1);
@@ -1464,10 +1462,13 @@ impl ApplicationHandler<UserEvent> for App {
         ) {
             Ok((view, video_context)) => {
                 view.window.request_redraw();
-                let proxy = WindowProxy::from(self.proxy.clone());
-                wayland_drops::watch(&view.window, event_loop, move |file| {
-                    proxy.tell(UserEvent::DroppedFile(file));
-                });
+                #[cfg(target_os = "linux")]
+                crate::wayland_drops::watch(
+                    &view.window,
+                    event_loop,
+                    self.runtime.clone(),
+                    self.proxy.clone().into(),
+                );
                 self.view = Some(view);
                 let Some(broker) = self.broker.take() else {
                     return;
@@ -1540,6 +1541,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Status(way, status) => *self.statuses.of_mut(way) = status,
             UserEvent::Audio => {}
+            #[cfg(target_os = "linux")]
             UserEvent::DroppedFile(path) => self.on_dropped_file(path),
             UserEvent::Transfer(update) => {
                 if let Some(transfer) = self

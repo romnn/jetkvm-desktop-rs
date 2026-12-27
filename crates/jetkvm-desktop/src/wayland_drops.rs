@@ -9,12 +9,15 @@
 //! and on GNOME needs Xwayland.
 
 use std::convert::Infallible;
-use std::io::PipeReader;
 use std::os::fd::AsFd as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use color_eyre::eyre;
+use tokio::io::AsyncReadExt as _;
+use tokio::net::unix::pipe;
+use tokio::runtime::Handle;
 use url::Url;
 use wayland_client::backend::Backend;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
@@ -24,7 +27,7 @@ use wayland_client::protocol::wl_data_offer::{self, WlDataOffer};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::{
-    Connection, Dispatch, Proxy as _, QueueHandle, delegate_noop, event_created_child,
+    Connection, Dispatch, Proxy as _, QueueHandle, WEnum, delegate_noop, event_created_child,
 };
 use winit::event_loop::{ActiveEventLoop, OwnedDisplayHandle};
 use winit::raw_window_handle::{
@@ -32,23 +35,28 @@ use winit::raw_window_handle::{
 };
 use winit::window::Window;
 
+use crate::{UserEvent, WindowProxy};
+
 /// The format in which every file manager offers the files of a drag.
 const FILE_LIST: &str = "text/uri-list";
 
-/// Hands `dropped` each file that is dropped on `window` from now on, if that is on Wayland.
+/// How long an app may take to send the list of its files.
+const LIST_PATIENCE: Duration = Duration::from_secs(5);
+
+/// How large that list may be, which is enough for ten thousand files.
+const LIST_LIMIT: u64 = 1 << 20;
+
+/// Tells `proxy` of each file that is dropped on `window` from now on, if that is on Wayland.
 ///
 /// A thread waits for them, as winit's loop does not wake for the events of others.
-pub fn watch(
-    window: &Window,
-    event_loop: &ActiveEventLoop,
-    dropped: impl Fn(PathBuf) + Send + 'static,
-) {
+pub fn watch(window: &Window, event_loop: &ActiveEventLoop, runtime: Handle, proxy: WindowProxy) {
     let Ok(RawWindowHandle::Wayland(handle)) = window.window_handle().map(|it| it.as_raw()) else {
         return;
     };
     let drops = Drops {
         viewer: handle.surface.addr().get(),
-        dropped: Box::new(dropped),
+        runtime,
+        proxy,
         drag: None,
     };
     let display = event_loop.owned_display_handle();
@@ -66,7 +74,8 @@ pub fn watch(
 struct Drops {
     /// The address of the viewer's surface, the only one that takes files.
     viewer: usize,
-    dropped: Box<dyn Fn(PathBuf) + Send>,
+    runtime: Handle,
+    proxy: WindowProxy,
     /// The drag that is over one of the app's windows.
     drag: Option<Drag>,
 }
@@ -77,18 +86,27 @@ struct Drag {
     serial: u32,
     /// Whether it has files and is over the viewer.
     wanted: bool,
+    /// Whether the desktop settled on a copy, without which `finish` is an error that ends the
+    /// whole app.
+    copies: bool,
 }
 
 impl Drag {
-    /// Tells the desktop that a drop would be taken, without which it brings none.
+    /// Tells the desktop that the viewer takes the files, without which there is no drop.
     ///
-    /// On GNOME, the window that the drag left can still answer for it a moment later and undo this,
-    /// so it is told again whenever the pointer moves.
+    /// Mutter, GNOME's compositor, applies a late answer of the window that the drag was over before
+    /// to the whole drag, so the viewer's answer is repeated.
     fn accept(&self) {
-        if self.wanted {
-            self.offer.accept(self.serial, Some(FILE_LIST.into()));
-            self.offer.set_actions(DndAction::Copy, DndAction::Copy);
+        if !self.wanted {
+            return;
         }
+        self.offer.accept(self.serial, Some(FILE_LIST.into()));
+        if !self.copies {
+            // Mutter tells only of a change, and there is none if the other window chose a copy too.
+            self.offer
+                .set_actions(DndAction::empty(), DndAction::empty());
+        }
+        self.offer.set_actions(DndAction::Copy, DndAction::Copy);
     }
 }
 
@@ -119,24 +137,29 @@ impl Drops {
         }
     }
 
-    /// Takes the files of the `offer` that was dropped.
-    ///
-    /// An app that never sends their list holds up later drops, and nothing else.
-    fn take(&self, offer: &WlDataOffer, connection: &Connection) -> eyre::Result<()> {
-        let list = std::io::read_to_string(request_list(offer, connection)?)?;
-        offer.finish();
+    /// Takes the files of a drag that was dropped.
+    fn take(&self, drag: &Drag, connection: &Connection) -> eyre::Result<()> {
+        let list = self.runtime.block_on(read_list(&drag.offer, connection))?;
+        // The other window may have answered during the read.
+        drag.accept();
+        drag.offer.finish();
         for file in files(&list) {
-            (self.dropped)(file);
+            self.proxy.tell(UserEvent::DroppedFile(file));
         }
         Ok(())
     }
 }
 
-/// Asks for the list of files in `offer`, which ends once the other app has written it.
-fn request_list(offer: &WlDataOffer, connection: &Connection) -> eyre::Result<PipeReader> {
-    let (list, writer) = std::io::pipe()?;
+/// Reads the list of files in `offer`, which ends once the other app has written it.
+async fn read_list(offer: &WlDataOffer, connection: &Connection) -> eyre::Result<String> {
+    let (reader, writer) = std::io::pipe()?;
     offer.receive(FILE_LIST.into(), writer.as_fd());
+    drop(writer);
     connection.flush()?;
+    let mut list = String::new();
+    let mut reader = pipe::Receiver::from_owned_fd(reader.into())?.take(LIST_LIMIT);
+    tokio::time::timeout(LIST_PATIENCE, reader.read_to_string(&mut list)).await??;
+    eyre::ensure!(reader.limit() > 0, "the list of files is too long");
     Ok(list)
 }
 
@@ -150,7 +173,7 @@ fn files(list: &str) -> impl Iterator<Item = PathBuf> {
                 .filter(|url| url.scheme() == "file");
             let path = url.and_then(|url| url.to_file_path().ok());
             if path.is_none() {
-                tracing::warn!(address, "only local files can be dropped");
+                tracing::warn!("only local files can be dropped");
             }
             path
         })
@@ -184,6 +207,7 @@ impl Dispatch<WlDataDevice, ()> for Drops {
                     offer,
                     serial,
                     wanted: over_viewer && has_files,
+                    copies: false,
                 };
                 drag.accept();
                 drops.drag = Some(drag);
@@ -194,17 +218,20 @@ impl Dispatch<WlDataDevice, ()> for Drops {
                 }
             }
             wl_data_device::Event::Leave => {
-                if let Some(Drag { offer, .. }) = drops.drag.take() {
-                    offer.destroy();
+                if let Some(drag) = drops.drag.take() {
+                    drag.offer.destroy();
                 }
             }
             wl_data_device::Event::Drop => {
-                if let Some(Drag { offer, wanted, .. }) = drops.drag.take() {
-                    // GNOME can drop what only the window before this one accepted.
-                    if wanted && let Err(err) = drops.take(&offer, connection) {
+                if let Some(drag) = drops.drag.take() {
+                    // Mutter can drop files that only the window before accepted.
+                    if drag.wanted
+                        && drag.copies
+                        && let Err(err) = drops.take(&drag, connection)
+                    {
                         tracing::warn!(%err, "taking the dropped files failed");
                     }
-                    offer.destroy();
+                    drag.offer.destroy();
                 }
             }
             // The clipboard is `arboard`'s.
@@ -216,17 +243,25 @@ impl Dispatch<WlDataDevice, ()> for Drops {
 
 impl Dispatch<WlDataOffer, HasFiles> for Drops {
     fn event(
-        _: &mut Self,
-        _: &WlDataOffer,
+        drops: &mut Self,
+        offer: &WlDataOffer,
         event: wl_data_offer::Event,
         HasFiles(files): &HasFiles,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_data_offer::Event::Offer { mime_type } = event
-            && mime_type == FILE_LIST
-        {
-            files.store(true, Ordering::Relaxed);
+        match event {
+            wl_data_offer::Event::Offer { mime_type } if mime_type == FILE_LIST => {
+                files.store(true, Ordering::Relaxed);
+            }
+            wl_data_offer::Event::Action { dnd_action } => {
+                if let Some(drag) = &mut drops.drag
+                    && drag.offer == *offer
+                {
+                    drag.copies = dnd_action == WEnum::Value(DndAction::Copy);
+                }
+            }
+            _ => {}
         }
     }
 }

@@ -46,7 +46,7 @@ rubato = { version = "5.1.1", default-features = false }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.154"
 tempfile = "3.27.0"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "time", "sync", "macros", "signal"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "io-util", "macros", "net", "signal", "sync", "time"] }
 toml_edit = { version = "0.25.21", features = ["serde"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
