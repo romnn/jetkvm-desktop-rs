@@ -179,7 +179,10 @@ enum SurfaceRepair {
 
 #[derive(Default)]
 struct Pointer {
+    /// Where it was last, as Windows does not say so again when it comes back to the same place.
     position: Option<PhysicalPosition<f64>>,
+    /// Whether it is over the window.
+    inside: bool,
     buttons: MouseButtons,
     drag: Drag,
 }
@@ -1650,6 +1653,14 @@ impl ApplicationHandler<UserEvent> for App {
                     self.release_all();
                 }
                 self.focused = focused;
+                // The pointer may have moved meanwhile, and neither the wheel nor a key says where.
+                if focused
+                    && self.pointer.inside
+                    && !over_panel
+                    && let Some(viewport) = self.picture_at_pointer()
+                {
+                    self.send_pointer(viewport);
+                }
                 self.share_clipboard();
             }
             WindowEvent::DroppedFile(path) => self.on_dropped_file(path),
@@ -1664,19 +1675,23 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.pointer.position = Some(position);
-                if !over_panel {
+                if !over_panel && self.focused {
                     self.on_pointer_move();
                 }
             }
+            WindowEvent::CursorEntered { .. } => self.pointer.inside = true,
             WindowEvent::CursorLeft { .. } => {
                 self.scroll.reset();
+                self.pointer.inside = false;
             }
+            // A click needs no focus, unlike moves and the wheel: the one that gives the viewer the
+            // focus can arrive before the event that says so.
             WindowEvent::MouseInput { state, button, .. }
                 if !over_panel || state == ElementState::Released =>
             {
                 self.on_mouse_button(state, button);
             }
-            WindowEvent::MouseWheel { delta, .. } if !over_panel => {
+            WindowEvent::MouseWheel { delta, .. } if !over_panel && self.focused => {
                 self.on_wheel(delta, scale_factor);
             }
             _ => {}
