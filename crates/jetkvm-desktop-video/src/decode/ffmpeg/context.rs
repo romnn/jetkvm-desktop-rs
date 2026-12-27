@@ -1,8 +1,9 @@
 //! An open FFmpeg decoder, and the hardware format it settles on with FFmpeg.
 
-use std::ffi::c_int;
+use std::ffi::{c_int, c_void};
 use std::mem;
 use std::ptr::{self, NonNull};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use jetkvm_desktop_ffmpeg_sys as ffi;
@@ -15,8 +16,8 @@ use crate::frame::Codec;
 pub(super) struct CodecContext {
     raw: NonNull<ffi::AVCodecContext>,
     /// Read by `select_hardware_format` through the raw context's `opaque`, for a decoder on
-    /// a hardware device; boxed so its address stays fixed.
-    negotiation: Option<Box<Negotiation>>,
+    /// a hardware device.
+    negotiation: Option<Arc<Negotiation>>,
     /// Carries each access unit to the decoder.
     packet: Packet,
     /// Where the decoder writes the next picture it completes.
@@ -38,6 +39,16 @@ struct Negotiation {
     /// frames for it, or the backend's own frames could not be set up.
     /// It is the one decoding failure that proves a backend incompatible.
     refused: AtomicBool,
+}
+
+impl Negotiation {
+    /// Returns the pointer that `select_hardware_format` reads the negotiation through, valid
+    /// for as long as an `Arc` of it lives.
+    ///
+    /// It has to stay valid while its owner moves, which a pointer into a `Box` does not.
+    fn as_opaque(self: &Arc<Self>) -> *mut c_void {
+        Arc::as_ptr(self).cast_mut().cast()
+    }
 }
 
 impl CodecContext {
@@ -72,7 +83,7 @@ impl CodecContext {
                     frames,
                     refused: AtomicBool::new(false),
                 };
-                (Some(device), Some(Box::new(negotiation)))
+                (Some(device), Some(Arc::new(negotiation)))
             }
             None => (None, None),
         };
@@ -103,7 +114,7 @@ impl CodecContext {
         settings.apply_cropping = 0;
         if let (Some(device), Some(negotiation)) = (device, &context.negotiation) {
             settings.hw_device_ctx = device.into_raw();
-            settings.opaque = ptr::from_ref::<Negotiation>(negotiation).cast_mut().cast();
+            settings.opaque = negotiation.as_opaque();
             settings.get_format = Some(select_hardware_format);
             settings.thread_count = 1;
         } else {
@@ -129,8 +140,12 @@ impl CodecContext {
         Ok(context)
     }
 
-    /// Returns the raw context, for what FFmpeg has read from the stream.
-    pub(super) fn get(&self) -> &ffi::AVCodecContext {
+    /// Returns how many pictures the stream has the decoder hold back for reordering.
+    pub(super) fn reorder_depth(&self) -> c_int {
+        self.get().has_b_frames
+    }
+
+    fn get(&self) -> &ffi::AVCodecContext {
         // SAFETY: the raw context lives as long as `self`, and FFmpeg writes it only in calls
         // that borrow `self` mutably.
         unsafe { self.raw.as_ref() }
@@ -288,7 +303,8 @@ unsafe fn accept_frames(
         )
     })?;
     // `frames` owns the reference from here on, and `raw` stays valid while it lives.
-    let frames = BufferRef::new(raw, "avcodec_get_hw_frames_parameters")?;
+    // SAFETY: the call succeeded, so `raw` is a new reference, which is the caller's to release.
+    let frames = unsafe { BufferRef::new(raw, "avcodec_get_hw_frames_parameters") }?;
     // SAFETY: a frames reference's data is its `AVHWFramesContext`.
     let sw_format = unsafe {
         #[expect(
@@ -314,15 +330,40 @@ unsafe fn accept_frames(
     Ok(())
 }
 
-// FFmpeg lists its decoders here, which Miri cannot call.
-#[cfg(all(test, not(miri)))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use googletest::prelude::*;
 
+    /// The callback finds the negotiation after its owner has moved, as it does when `open`
+    /// returns, and records there that FFmpeg did not offer the wanted format.
+    #[test]
+    fn the_callback_reads_a_negotiation_that_moved() {
+        let negotiation = Arc::new(Negotiation {
+            wanted: ffi::AVPixelFormat::AV_PIX_FMT_VULKAN,
+            frames: None,
+            refused: AtomicBool::new(false),
+        });
+        // SAFETY: an `AVCodecContext` is plain data, for which all zeroes is a valid value.
+        let mut raw: ffi::AVCodecContext = unsafe { mem::zeroed() };
+        raw.opaque = negotiation.as_opaque();
+        let moved = std::convert::identity(negotiation);
+
+        let offered = [
+            ffi::AVPixelFormat::AV_PIX_FMT_YUV420P,
+            ffi::AVPixelFormat::AV_PIX_FMT_NONE,
+        ];
+        // SAFETY: `opaque` points at the negotiation `moved` keeps, and the list ends in
+        // `AV_PIX_FMT_NONE`.
+        let chosen = unsafe { select_hardware_format(&raw mut raw, offered.as_ptr()) };
+        assert_that!(chosen, eq(ffi::AVPixelFormat::AV_PIX_FMT_NONE));
+        assert_that!(moved.refused.load(Ordering::Relaxed), eq(true));
+    }
+
     /// FFmpeg lists the hardware decoders it was built with even without a GPU, and has all of the
     /// system's for both codecs.
     #[test]
+    #[cfg_attr(miri, ignore = "FFmpeg lists its decoders")]
     fn ffmpeg_has_the_hardware_decoders() {
         let devices = if cfg!(windows) {
             &[

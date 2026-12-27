@@ -36,7 +36,9 @@ impl Backend for HostReadback {
         })?;
         Ok(Some(Hardware {
             device_type: self.device_type,
-            device: BufferRef::new(device, "av_hwdevice_ctx_create")?,
+            // SAFETY: the call succeeded, so `device` is a new reference, which is the caller's to
+            // release.
+            device: unsafe { BufferRef::new(device, "av_hwdevice_ctx_create") }?,
             frames: None,
         }))
     }

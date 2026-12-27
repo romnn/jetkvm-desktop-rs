@@ -78,9 +78,6 @@ impl Drop for Frame {
 /// An owned FFmpeg packet.
 pub(super) struct Packet(NonNull<ffi::AVPacket>);
 
-// SAFETY: the packet is owned exclusively and carries no thread affinity.
-unsafe impl Send for Packet {}
-
 impl Packet {
     pub(super) fn alloc() -> Result<Self, DecodeError> {
         // SAFETY: `av_packet_alloc` returns a new packet or null.
@@ -130,8 +127,15 @@ impl Drop for Packet {
 pub(super) struct BufferRef(NonNull<ffi::AVBufferRef>);
 
 impl BufferRef {
-    /// Takes ownership of a reference FFmpeg returned.
-    pub(super) fn new(raw: *mut ffi::AVBufferRef, step: &'static str) -> Result<Self, DecodeError> {
+    /// Takes ownership of the reference FFmpeg returned from `step`, which null says failed.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be null, or a reference that nothing else releases.
+    pub(super) unsafe fn new(
+        raw: *mut ffi::AVBufferRef,
+        step: &'static str,
+    ) -> Result<Self, DecodeError> {
         NonNull::new(raw).map(Self).ok_or_else(|| alloc_error(step))
     }
 

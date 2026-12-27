@@ -132,6 +132,9 @@ trait Backend: Send {
 
     /// Creates the hardware device a decoder of the backend runs on, or returns `None` for
     /// a backend that decodes on the CPU.
+    ///
+    /// The device, its type and the setup of its frames belong together: FFmpeg goes by the type
+    /// for what it lays out on the device, and the setup reads that.
     fn hardware(&self) -> Result<Option<Hardware>, DecodeError>;
 
     /// Turns a decoded frame into a picture for the renderer.
@@ -391,8 +394,8 @@ impl OpenDecoder {
             self.unanswered = 0;
         }
         // With the low-delay flag and no frame threading, FFmpeg holds pictures back only
-        // as far as the stream's reorder depth asks, which it keeps in `has_b_frames`.
-        if self.unanswered > self.codec_context.get().has_b_frames {
+        // as far as the stream's reorder depth asks.
+        if self.unanswered > self.codec_context.reorder_depth() {
             return Err(DecodeError::NoPicture);
         }
         Ok(())
@@ -950,10 +953,7 @@ mod tests {
         sequence: &[u8],
         picture: &[u8],
     ) -> googletest::Result<()> {
-        assert_that!(
-            software_decode(codec, &[picture.to_vec()]).ok().flatten(),
-            none()
-        );
+        assert_that!(software_decode(codec, picture).ok().flatten(), none());
 
         let mut feed = Feed::new(codec);
         feed.decoder_opened();
@@ -963,9 +963,11 @@ mod tests {
                 sent.push(feed.packet(slice, unit)?.into_owned());
             }
         }
-        assert_that!(sent, len(eq(1)));
+        let [packet] = sent.as_slice() else {
+            return fail!("{} packets sent", sent.len());
+        };
         assert_that!(
-            software_decode(codec, &sent)?,
+            software_decode(codec, packet)?,
             some(eq(FrameSize {
                 width: 16,
                 height: 16
@@ -974,16 +976,11 @@ mod tests {
         Ok(())
     }
 
-    /// Decodes `packets` with FFmpeg's software decoder for `codec` and returns the size of
-    /// the last picture it completed.
-    fn software_decode(
-        codec: Codec,
-        packets: &[Vec<u8>],
-    ) -> Result<Option<FrameSize>, DecodeError> {
+    /// Decodes `packet` with FFmpeg's software decoder for `codec` and returns the size of its
+    /// picture.
+    fn software_decode(codec: Codec, packet: &[u8]) -> Result<Option<FrameSize>, DecodeError> {
         let mut decoder = OpenDecoder::open(codec, &software::Software)?;
-        for (tag, packet) in (0..).zip(packets) {
-            decoder.send(packet, tag, &AtomicU64::new(0))?;
-        }
+        decoder.send(packet, 0, &AtomicU64::new(0))?;
         let picture = decoder.take_picture(&mut software::Software)?;
         Ok(picture.map(|picture| picture.size()))
     }

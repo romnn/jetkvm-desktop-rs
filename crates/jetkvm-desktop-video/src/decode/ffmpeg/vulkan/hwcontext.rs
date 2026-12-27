@@ -30,7 +30,8 @@ pub(super) fn create(shared: &Arc<SharedVulkan>) -> Result<BufferRef, DecodeErro
     // SAFETY: `av_hwdevice_ctx_alloc` returns a new reference or null.
     let raw = unsafe { ffi::av_hwdevice_ctx_alloc(ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN) };
     // `device` owns the reference from here on, and `raw` stays valid while it lives.
-    let device = BufferRef::new(raw, "av_hwdevice_ctx_alloc")?;
+    // SAFETY: `raw` is null or a new reference, which is the caller's to release.
+    let device = unsafe { BufferRef::new(raw, "av_hwdevice_ctx_alloc") }?;
     let mut data = Box::new(DeviceData {
         shared: Arc::clone(shared),
         instance_extensions: shared
