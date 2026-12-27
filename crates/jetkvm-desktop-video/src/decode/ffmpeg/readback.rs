@@ -48,7 +48,8 @@ impl Backend for HostReadback {
         check("av_hwframe_transfer_data", unsafe {
             ffi::av_hwframe_transfer_data(host.as_ptr(), frame.as_ptr(), 0)
         })?;
-        // SAFETY: as above; this copies the colour metadata.
+        // SAFETY: both frames are valid, and the call copies only what describes the picture,
+        // its colours and cropping, not the picture.
         check("av_frame_copy_props", unsafe {
             ffi::av_frame_copy_props(host.as_ptr(), frame.as_ptr())
         })?;

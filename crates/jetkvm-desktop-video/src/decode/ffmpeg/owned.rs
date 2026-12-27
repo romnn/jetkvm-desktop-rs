@@ -32,20 +32,6 @@ impl Frame {
         unsafe { self.0.as_ref() }
     }
 
-    /// Whether the frame holds no picture.
-    pub(super) fn is_empty(&self) -> bool {
-        self.get().buf.first().is_none_or(|buffer| buffer.is_null())
-    }
-
-    /// Moves the picture out of `self` into a new frame, leaving `self` empty.
-    pub(super) fn take(&mut self) -> Result<Self, DecodeError> {
-        let taken = Self::alloc()?;
-        // SAFETY: both frames are valid; the new frame is empty, and moving leaves `self`
-        // empty.
-        unsafe { ffi::av_frame_move_ref(taken.as_ptr(), self.as_ptr()) };
-        Ok(taken)
-    }
-
     /// Returns how the samples map to colours.
     pub(super) fn color_space(&self) -> ColorSpace {
         let raw = self.get();
@@ -103,11 +89,11 @@ impl Packet {
             .ok_or_else(|| alloc_error("av_packet_alloc"))
     }
 
-    /// Replaces the packet's payload with a padded copy of `data`.
+    /// Replaces what the packet holds with a padded copy of `data` and its time, `pts`.
     ///
     /// FFmpeg's bitstream readers may read `AV_INPUT_BUFFER_PADDING_SIZE` bytes past the
     /// end, which `av_new_packet` allocates and zeroes.
-    pub(super) fn fill(&mut self, data: &[u8]) -> Result<(), DecodeError> {
+    pub(super) fn fill(&mut self, data: &[u8], pts: i64) -> Result<(), DecodeError> {
         let size = c_int::try_from(data.len()).map_err(|_| DecodeError::Ffmpeg {
             step: "av_new_packet",
             message: "access unit too large".into(),
@@ -120,6 +106,7 @@ impl Packet {
             let code = ffi::av_new_packet(packet, size);
             if code == 0 {
                 std::ptr::copy_nonoverlapping(data.as_ptr(), (*packet).data, data.len());
+                (*packet).pts = pts;
             }
             code
         };
@@ -136,40 +123,6 @@ impl Drop for Packet {
         let mut packet = self.0.as_ptr();
         // SAFETY: the packet was allocated by `av_packet_alloc` and is owned here.
         unsafe { ffi::av_packet_free(&raw mut packet) };
-    }
-}
-
-/// An owned FFmpeg codec context, which also owns its hardware device reference.
-pub(super) struct CodecContext(NonNull<ffi::AVCodecContext>);
-
-// SAFETY: the context is used by one thread at a time; FFmpeg decoders are not tied to the
-// thread that opened them.
-unsafe impl Send for CodecContext {}
-
-impl CodecContext {
-    pub(super) fn alloc(decoder: *const ffi::AVCodec) -> Result<Self, DecodeError> {
-        // SAFETY: `decoder` is a valid descriptor from `avcodec_find_decoder`.
-        NonNull::new(unsafe { ffi::avcodec_alloc_context3(decoder) })
-            .map(Self)
-            .ok_or_else(|| alloc_error("avcodec_alloc_context3"))
-    }
-
-    pub(super) fn as_ptr(&self) -> *mut ffi::AVCodecContext {
-        self.0.as_ptr()
-    }
-
-    pub(super) fn get(&self) -> &ffi::AVCodecContext {
-        // SAFETY: the context is valid for as long as `self` lives.
-        unsafe { self.0.as_ref() }
-    }
-}
-
-impl Drop for CodecContext {
-    fn drop(&mut self) {
-        let mut context = self.0.as_ptr();
-        // SAFETY: the context was allocated by `avcodec_alloc_context3` and is owned here;
-        // freeing it also releases `hw_device_ctx`.
-        unsafe { ffi::avcodec_free_context(&raw mut context) };
     }
 }
 
