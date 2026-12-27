@@ -1263,9 +1263,7 @@ mod tests {
         );
         expect_that!(reason, eq(expected));
 
-        // Its address is free once the runtime has ended the listener.
-        drop(direct);
-        tokio::task::yield_now().await;
+        direct.stop().await;
         let _updated = StandIn::os_services(address, true, true).await?;
         expect_that!(reconnect.send(()), ok(eq(())));
         app.session(Way::Direct).await?;

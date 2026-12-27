@@ -62,10 +62,7 @@ impl Default for DeviceOptions {
 pub struct Device {
     address: SocketAddr,
     viewers: mpsc::UnboundedReceiver<Viewer>,
-    #[expect(
-        dead_code,
-        reason = "held, never read: dropping the set ends the listener and its sessions"
-    )]
+    /// Dropping it ends the listener and its sessions.
     listener: JoinSet<()>,
 }
 
@@ -99,6 +96,11 @@ impl Device {
     /// Waits for the next viewer that starts a session, which ends the session before it.
     ///
     /// Viewers get in without this being called; it returns `None` only when the listener failed.
+    /// Ends every session and waits until the address is free again.
+    pub async fn stop(mut self) {
+        self.listener.shutdown().await;
+    }
+
     pub async fn accept(&mut self) -> Option<Viewer> {
         self.viewers.recv().await
     }
