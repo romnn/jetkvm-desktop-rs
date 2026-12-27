@@ -19,3 +19,7 @@ extend-ignore-re = [
 [default.extend-identifiers]
 # High Definition Audio, as the kernel names its sound cards
 HDA = "HDA"
+
+[default.extend-words]
+# GObject introspection, in the names of Debian's packages
+gir = "gir"
