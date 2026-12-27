@@ -44,6 +44,8 @@ pub struct DeviceOptions {
     /// The version it names, of its firmware or of OS Services; by default that of this crate, which
     /// a viewer of the same build gets along with.
     pub version: String,
+    /// Whether it turns every viewer away after its offer, as if another one had overtaken it.
+    pub overtakes: bool,
 }
 
 impl Default for DeviceOptions {
@@ -53,6 +55,7 @@ impl Default for DeviceOptions {
             password: None,
             computer: false,
             version: env!("CARGO_PKG_VERSION").into(),
+            overtakes: false,
         }
     }
 }
@@ -76,8 +79,8 @@ impl Device {
         let socket = TcpListener::bind(options.address).await?;
         let address = socket.local_addr()?;
         let (entered, viewers) = mpsc::unbounded_channel();
+        let seat = Arc::new(Seat::new(entered, &options));
         let lock = Arc::new(Lock::new(options.password));
-        let seat = Arc::new(Seat::new(entered, options.computer, options.version));
         let mut listener = JoinSet::new();
         listener.spawn(listen(socket, lock, seat));
         Ok(Self {
@@ -93,14 +96,14 @@ impl Device {
         self.address
     }
 
-    /// Waits for the next viewer that starts a session, which ends the session before it.
-    ///
-    /// Viewers get in without this being called; it returns `None` only when the listener failed.
     /// Ends every session and waits until the address is free again.
     pub async fn stop(mut self) {
         self.listener.shutdown().await;
     }
 
+    /// Waits for the next viewer that starts a session, which ends the session before it.
+    ///
+    /// Viewers get in without this being called; it returns `None` only when the listener failed.
     pub async fn accept(&mut self) -> Option<Viewer> {
         self.viewers.recv().await
     }

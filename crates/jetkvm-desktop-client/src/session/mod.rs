@@ -86,6 +86,13 @@ pub const KEYFRAME_RETRY: Duration = Duration::from_secs(2);
 /// login: it expired, or another login replaced it.
 const LOGIN_EXPIRED: u16 = 4003;
 
+/// The close code with which OS Services turns a viewer away for the offer of another one.
+const TAKEN_OVER: u16 = 4409;
+
+/// The H.264 that a computer is offered, as `profile-level-id` spells it: High, which OS Services
+/// sends, of level 5.2, which has room for 4K at 60 frames a second.
+const H264_HIGH_5_2: u32 = 0x64_0034;
+
 /// How long a JSON-RPC call may wait for an answer from the device.
 pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -310,8 +317,10 @@ impl CloseReason {
     /// The device closed signaling with this `frame`.
     fn of_signaling(frame: Option<&CloseFrame>) -> Self {
         if let Some(CloseFrame { code, reason }) = frame {
-            if u16::from(*code) == LOGIN_EXPIRED {
-                return Self::SessionExpired;
+            match u16::from(*code) {
+                LOGIN_EXPIRED => return Self::SessionExpired,
+                TAKEN_OVER => return Self::TakenOver,
+                _ => {}
             }
             // OS Services ends with this code and a sentence for the user.
             let reason = one_line(reason);

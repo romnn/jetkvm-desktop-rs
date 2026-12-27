@@ -261,7 +261,12 @@ impl Link<'_> {
                 Attempt::Failed(err) => {
                     let reason = error_chain(&err);
                     tracing::warn!(?way, %reason, "connecting failed");
-                    (Next::Retry(reason), false)
+                    let next = match &err {
+                        // It ends for the same reasons as a session does.
+                        ConnectError::Ended(reason) => next_after(reason),
+                        _ => Next::Retry(reason),
+                    };
+                    (next, false)
                 }
             };
             self.failure = None;
@@ -1267,6 +1272,29 @@ mod tests {
         let _updated = StandIn::os_services(address, true, true).await?;
         expect_that!(reconnect.send(()), ok(eq(())));
         app.session(Way::Direct).await?;
+        Ok(())
+    }
+
+    /// A viewer whose offer another one's overtook stops, as one that was sent away does.
+    ///
+    /// Otherwise the two would take the place from each other again and again.
+    #[gtest]
+    #[tokio::test]
+    async fn an_overtaken_viewer_stops() -> googletest::Result<()> {
+        let options = DeviceOptions {
+            computer: true,
+            overtakes: true,
+            ..DeviceOptions::default()
+        };
+        let device = Device::start(options).await?;
+        let mut app = App::connect(device.address(), None)?;
+        let reason = app
+            .next(|event| match event {
+                UserEvent::Status(_, Status::Stopped { reason, .. }) => Some(reason),
+                _ => None,
+            })
+            .await?;
+        expect_that!(reason, eq("another client took over the device"));
         Ok(())
     }
 
