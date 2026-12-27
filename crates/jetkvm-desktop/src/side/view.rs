@@ -75,6 +75,10 @@ impl View {
         let page = Rect::from_min_max(pos2(window.left(), tabs.bottom() + 8.0), window.max);
         ui.scope_builder(egui::UiBuilder::new().max_rect(page), |ui| {
             ui.set_clip_rect(page);
+            if self.tab == Tab::Settings {
+                // Whichever setting was changed, this stays in sight, as it does not scroll.
+                settings::unsaved(ui, snapshot, &palette);
+            }
             egui::ScrollArea::vertical()
                 .id_salt(self.tab as u8)
                 .auto_shrink(false)
@@ -354,4 +358,70 @@ fn confirmation(context: &egui::Context, question: &Question, palette: &Palette)
         return Some(false);
     }
     approved.then_some(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::side::preview::{self, State};
+    use egui::epaint::ClippedShape;
+    use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, RawInput, Shape, TouchPhase};
+    use googletest::prelude::*;
+
+    /// Whoever changes a setting at the end of the list sees that it is not saved.
+    #[gtest]
+    fn unsaved_settings_are_named_wherever_they_scroll() {
+        let start = Instant::now();
+        let mut snapshot = preview::snapshot(State::Normal, start);
+        snapshot.settings_unsaved = Some("config.toml: the file has a mistake".into());
+        let context = egui::Context::default();
+        context.set_fonts(crate::side::theme::fonts());
+        let mut view = View {
+            tab: Tab::Settings,
+            ..View::new()
+        };
+        let mut seen = Vec::new();
+        // The wheel turns once, and the list glides on from there.
+        for frame in 0..60 {
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(312.0, 420.0))),
+                time: Some(f64::from(frame) / 60.0),
+                ..RawInput::default()
+            };
+            if frame == 1 {
+                input.events = vec![
+                    Event::PointerMoved(pos2(156.0, 300.0)),
+                    Event::MouseWheel {
+                        unit: MouseWheelUnit::Point,
+                        delta: vec2(0.0, -2000.0),
+                        phase: TouchPhase::Move,
+                        source: MouseWheelSource::Unknown,
+                        modifiers: Modifiers::NONE,
+                    },
+                ];
+            }
+            let mut output = context.run_ui(input, |ui| {
+                view.show(ui, &snapshot, start);
+            });
+            output.textures_delta.clear();
+            seen = output.shapes.iter().filter_map(text_in_sight).collect();
+        }
+        expect_that!(seen, not(contains(eq("Scaling"))));
+        expect_that!(seen, contains(eq("Address")));
+        expect_that!(
+            seen,
+            contains(contains_substring(
+                "not saved in config.toml: the file has a mistake"
+            ))
+        );
+    }
+
+    fn text_in_sight(shape: &ClippedShape) -> Option<String> {
+        match &shape.shape {
+            Shape::Text(text) if shape.clip_rect.intersects(text.visual_bounding_rect()) => {
+                Some(text.galley.text().to_owned())
+            }
+            _ => None,
+        }
+    }
 }

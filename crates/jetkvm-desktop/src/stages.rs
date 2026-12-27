@@ -101,7 +101,9 @@ impl Start<'_> {
                 preferences,
                 changes,
             ),
-            saving: self.runtime.spawn(place.save_all(to_save)),
+            saving: self
+                .runtime
+                .spawn(place.save_all(to_save, self.proxy.clone().into())),
         })
     }
 }

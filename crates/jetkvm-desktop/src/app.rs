@@ -120,6 +120,8 @@ pub struct App {
     clipboard: ClipboardSync,
     /// Takes the settings the user changed, to save them.
     changes: mpsc::UnboundedSender<Settings>,
+    /// The settings file that does not have them all, and why, if that is so.
+    settings_unsaved: Option<String>,
     transfers: Vec<Transfer>,
     next_transfer: u64,
     transfer_turns: Arc<tokio::sync::Semaphore>,
@@ -253,6 +255,7 @@ impl App {
             focused: false,
             clipboard: ClipboardSync::new(&runtime),
             changes,
+            settings_unsaved: None,
             runtime,
             instance,
             proxy,
@@ -503,6 +506,7 @@ impl App {
             tv_on: self.tv.is_switched_on(),
             tv: self.tv.state().clone(),
             tvs_unforgotten: self.tv.unforgotten().map(ToOwned::to_owned),
+            settings_unsaved: self.settings_unsaved.clone(),
         }
     }
 
@@ -1586,6 +1590,7 @@ impl ApplicationHandler<UserEvent> for App {
                 tracing::warn!("the side window did not close in time");
                 event_loop.exit();
             }
+            UserEvent::SettingsSaved(saved) => self.settings_unsaved = saved.err(),
             UserEvent::PowerSent(outcome) => self.machine.on_sent(outcome),
             UserEvent::TvsForgotten(outcome) => self.tv.on_forgotten(outcome),
             // Neither of the TV's two changes the viewer.

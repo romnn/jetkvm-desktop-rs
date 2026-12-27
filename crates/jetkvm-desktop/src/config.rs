@@ -5,6 +5,7 @@
 //! as it is.
 
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -20,6 +21,8 @@ use tokio::sync::mpsc;
 use tokio::task::block_in_place;
 use toml_edit::de::{Error, from_document};
 use toml_edit::{Document, DocumentMut, Item, Table, TableLike};
+
+use crate::{UserEvent, WindowProxy};
 
 /// The file in the working directory.
 const LOCAL_FILE: &str = "jetkvm-desktop.toml";
@@ -306,14 +309,27 @@ impl Config {
 }
 
 impl Place {
-    /// Saves `changes` one after the other until nobody can send any more.
+    /// Saves `changes` one after the other until nobody can send any more, and tells `window` each
+    /// time whether the file has all of them.
     ///
     /// A disk may take long, so this never runs on the thread that draws.
-    pub async fn save_all(self, mut changes: mpsc::UnboundedReceiver<Settings>) {
+    pub async fn save_all(
+        self,
+        mut changes: mpsc::UnboundedReceiver<Settings>,
+        window: WindowProxy,
+    ) {
+        // The next change tries again what the file does not have yet.
+        let mut unsaved = Settings::default();
         while let Some(change) = changes.recv().await {
-            if let Err(err) = block_in_place(|| self.save(&change)) {
-                tracing::warn!(path = %self.path.display(), "saving the settings failed: {err:#}");
+            unsaved = change.or(unsaved);
+            let saved = block_in_place(|| self.save(&unsaved));
+            let path = self.path.display();
+            match &saved {
+                Ok(()) => unsaved = Settings::default(),
+                Err(err) => tracing::warn!(%path, "saving the settings failed: {err:#}"),
             }
+            let saved = saved.map_err(|err| format!("{path}: {err}"));
+            window.tell(UserEvent::SettingsSaved(saved));
         }
     }
 
@@ -321,16 +337,20 @@ impl Place {
     /// since it was read.
     fn save(&self, change: &Settings) -> eyre::Result<()> {
         // Behind a link, this is the file it points to.
-        let path = match self.path.canonicalize() {
-            Ok(path) => path,
-            Err(_) => std::path::absolute(&self.path)?,
-        };
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(err) if err.kind() == ErrorKind::NotFound => String::new(),
+        let existing = match self.path.canonicalize() {
+            Ok(path) => Some(path),
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
             Err(err) => return Err(err.into()),
         };
-        let mut document: DocumentMut = text.parse()?;
+        // Replacing the file, as below, needs only its folder's permission, so opening it for writing
+        // is what keeps a read-only one as it is.
+        let text = match &existing {
+            Some(path) => {
+                std::io::read_to_string(File::options().read(true).write(true).open(path)?)?
+            }
+            None => String::new(),
+        };
+        let mut document: DocumentMut = text.parse().wrap_err("the file has a mistake")?;
         let table: &mut dyn TableLike = match &self.connection {
             Some(name) => document
                 .get_mut("connections")
@@ -361,15 +381,23 @@ impl Place {
             saved = saved.replace("\r\n", "\n").replace('\n', "\r\n");
         }
 
-        // The file is replaced as a whole, so nothing that goes wrong leaves half of one.
+        // The file appears or is replaced as a whole, so nothing that goes wrong leaves half of one.
+        let path = match &existing {
+            Some(path) => path.clone(),
+            None => std::path::absolute(&self.path)?,
+        };
         let folder = path.parent().ok_or_eyre("the path names no file")?;
         std::fs::create_dir_all(folder)?;
         let mut file = tempfile::NamedTempFile::new_in(folder)?;
         file.write_all(saved.as_bytes())?;
-        if let Ok(metadata) = path.metadata() {
-            file.as_file().set_permissions(metadata.permissions())?;
+        if existing.is_some() {
+            file.as_file()
+                .set_permissions(path.metadata()?.permissions())?;
+            file.persist(&path)?;
+        } else {
+            // Whatever has taken the place meanwhile stays, and so does a link to a missing file.
+            file.persist_noclobber(&path).map_err(|err| err.error)?;
         }
-        file.persist(&path)?;
         Ok(())
     }
 }
@@ -377,8 +405,10 @@ impl Place {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::WindowGone;
     use googletest::prelude::*;
     use indoc::{formatdoc, indoc};
+    use tokio::task::JoinSet;
 
     const FILE: &str = indoc! {r#"
         # Mine
@@ -670,6 +700,93 @@ mod tests {
         );
         expect_that!(removed.is_err(), eq(true));
         expect_that!(std::fs::read_to_string(&path)?, eq("audio = true\n"));
+        Ok(())
+    }
+
+    /// A file the user made read-only stays as it is, although its folder takes another in its place.
+    #[gtest]
+    fn a_read_only_file_stays_as_it_is() -> eyre::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("config.toml");
+        std::fs::write(&path, "audio = true\n")?;
+        let mut permissions = path.metadata()?.permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions)?;
+        let place = Place {
+            path: path.clone(),
+            connection: None,
+        };
+        let saved = place.save(&Settings {
+            audio: Some(false),
+            ..Settings::default()
+        });
+        expect_that!(saved.is_err(), eq(true));
+        expect_that!(std::fs::read_to_string(&path)?, eq("audio = true\n"));
+        Ok(())
+    }
+
+    /// A link to a file that is missing right now, as while its drive is away, stays a link.
+    #[cfg(unix)]
+    #[gtest]
+    fn a_link_to_a_missing_file_stays() -> eyre::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("config.toml");
+        let elsewhere = folder.path().join("drive/config.toml");
+        std::os::unix::fs::symlink(&elsewhere, &path)?;
+        let place = Place {
+            path: path.clone(),
+            connection: None,
+        };
+        let saved = place.save(&Settings {
+            audio: Some(false),
+            ..Settings::default()
+        });
+        expect_that!(saved.is_err(), eq(true));
+        expect_that!(std::fs::read_link(&path)?, eq(&elsewhere));
+        Ok(())
+    }
+
+    /// The window learns where and why a change is not saved, and the next change saves both.
+    #[gtest]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn the_next_change_saves_what_was_missing() -> googletest::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("config.toml");
+        std::fs::write(&path, "scaling = \n")?;
+        let place = Place {
+            path: path.clone(),
+            connection: None,
+        };
+        let (changes, to_save) = mpsc::unbounded_channel();
+        let (events, mut told) = mpsc::unbounded_channel();
+        let window = WindowProxy::new(move |event| events.send(event).map_err(|_| WindowGone));
+        let mut saving = JoinSet::new();
+        saving.spawn(place.save_all(to_save, window));
+
+        changes.send(Settings {
+            audio: Some(false),
+            ..Settings::default()
+        })?;
+        let problem = format!("{}: the file has a mistake", path.display());
+        expect_that!(
+            told.recv().await,
+            some(matches_pattern!(UserEvent::SettingsSaved(err(eq(
+                &problem
+            )))))
+        );
+        std::fs::write(&path, "")?;
+        changes.send(Settings {
+            tv: Some(true),
+            ..Settings::default()
+        })?;
+        expect_that!(
+            told.recv().await,
+            some(matches_pattern!(UserEvent::SettingsSaved(ok(eq(&())))))
+        );
+        expect_that!(
+            std::fs::read_to_string(&path)?,
+            eq("audio = false\ntv = true\n")
+        );
         Ok(())
     }
 

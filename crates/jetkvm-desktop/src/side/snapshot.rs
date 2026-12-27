@@ -51,6 +51,8 @@ pub struct Snapshot {
     pub tv: tv::State,
     /// Why the TVs the user wanted to forget are still paired, if they are.
     pub tvs_unforgotten: Option<String>,
+    /// The settings file that does not have what the user changed, and why, if that is so.
+    pub settings_unsaved: Option<String>,
 }
 
 /// The two ways to the target.
