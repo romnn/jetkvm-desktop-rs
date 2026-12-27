@@ -8,7 +8,7 @@ use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::auth::{self, Login, LoginError};
 use jetkvm_desktop_client::power::{Action, Offer, Power};
 use jetkvm_desktop_client::session::{
-    ConnectError, Session, SessionEvent, SessionOptions, VideoCodecs,
+    Cipher, ConnectError, Session, SessionEvent, SessionOptions, VideoCodecs,
 };
 use tokio::sync::mpsc;
 
@@ -154,7 +154,7 @@ fn act(
     if yes && action == MachineAction::Wake && device.is_none() {
         eyre::bail!("wake with --yes needs --device to name the machine");
     }
-    let (session, _) = open(target, interactive, runtime)
+    let session = open(target, interactive, runtime)
         .wrap_err_with(|| format!("connecting to {} failed", target.address))?;
     let result = confirm_and_send(action, &target.address, yes, device, &session, runtime);
     session.close();
@@ -168,11 +168,15 @@ pub(super) fn open(
     target: &Target,
     interactive: bool,
     runtime: &tokio::runtime::Runtime,
-) -> eyre::Result<(Session, mpsc::UnboundedReceiver<SessionEvent>)> {
-    let (session, mut events) = match runtime.block_on(connect(target, None)) {
+) -> eyre::Result<Session> {
+    let Target {
+        address, settings, ..
+    } = target;
+    let cipher = settings.cipher.unwrap_or_default();
+    let (session, mut events) = match runtime.block_on(connect(address, cipher, None)) {
         Err(ConnectError::PasswordRequired) => {
-            let login = log_in(&target.address, interactive, runtime)?;
-            runtime.block_on(connect(target, login))?
+            let login = log_in(address, interactive, runtime)?;
+            runtime.block_on(connect(address, cipher, login))?
         }
         connected => connected?,
     };
@@ -188,18 +192,19 @@ pub(super) fn open(
             }
         }
     })?;
-    Ok((session, events))
+    Ok(session)
 }
 
-async fn connect(
-    target: &Target,
+pub(super) async fn connect(
+    address: &DeviceAddress,
+    cipher: Cipher,
     login: Option<Login>,
 ) -> Result<(Session, mpsc::UnboundedReceiver<SessionEvent>), ConnectError> {
     // A closed receiver makes the session discard the video.
     let (video, _) = std::sync::mpsc::sync_channel(1);
     let options = SessionOptions {
-        cipher: target.settings.cipher.unwrap_or_default(),
-        address: target.address.clone(),
+        cipher,
+        address: address.clone(),
         codecs: VideoCodecs {
             h265: true,
             h264: true,

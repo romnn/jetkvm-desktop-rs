@@ -5,7 +5,7 @@ use std::sync::Arc;
 use str0m::channel::ChannelId;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
-use super::Command;
+use super::{CloseReason, Command};
 
 /// The bytes a channel may have queued for SCTP; a sender waits while they are used up.
 pub(super) const OUTBOX_BYTES: usize = 64 * 1024;
@@ -52,10 +52,12 @@ pub enum ChannelMessage {
 }
 
 /// Why a data channel closed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChannelEnd {
-    /// The device, the session or the handle closed it.
+    /// The device or the handle closed it.
     Closed,
+    /// The session ended, for this reason.
+    SessionEnded(CloseReason),
     /// Its reader held [`INBOX_BYTES`] of received messages, so the session closed it rather
     /// than hold more.
     Overflowed,

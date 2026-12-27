@@ -271,7 +271,7 @@ pub enum SessionEvent {
     Connected,
     /// The HID handshake completed, so input reaches the target from now on.
     InputReady,
-    /// The session ended; nothing more follows, and its calls and channels end after it.
+    /// The session ended; nothing more follows.
     Closed(CloseReason),
 }
 
@@ -929,13 +929,13 @@ impl Peer {
             self.graceful_close(&udp, &mut buffer).await;
         }
         tracing::info!(?reason, "session closed");
-        // Notify listeners, fail outstanding calls and close data channels before closing
+        // Fail outstanding calls, close data channels and notify listeners before closing
         // the WebSocket, so a stalled TCP teardown cannot hang callers or reconnection.
-        self.emit(SessionEvent::Closed(reason));
         drop(std::mem::take(&mut self.calls));
         for (_, opened) in self.opened.drain() {
-            opened.end(ChannelEnd::Closed);
+            opened.end(ChannelEnd::SessionEnded(reason.clone()));
         }
+        self.emit(SessionEvent::Closed(reason));
         // The decoder and the player wait for more media until its senders go.
         // ast-grep-ignore: no-explicit-drop
         drop(self);
