@@ -108,17 +108,21 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
                 } else {
                     "4K via OS Services".into()
                 },
-                format: "3840 × 2160, 60 Hz, H.265".into(),
+                format: if state == State::WithoutJetkvm {
+                    "3840 × 2160, H.265".into()
+                } else {
+                    "3840 × 2160, 60 Hz, H.265".into()
+                },
             })
         } else {
             Stream::Absent(Absence {
                 headline: "Disconnected",
                 text: "Another client took over the device.".into(),
+                wakes: false,
             })
         },
         machine: Controls {
             offers: connected.then_some(offers),
-                wakes: false,
             enabled: true,
             question: None,
             power: Some(true),
@@ -126,7 +130,7 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
             last: None,
         },
         services: connected.then_some(Services::Connected),
-        video_rate: Some(VideoRate::Automatic),
+        video_rate: (state != State::WithoutJetkvm).then_some(VideoRate::Automatic),
         audio: Some(AudioStatus {
             enabled: Some(true),
             codec: None,

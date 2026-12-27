@@ -80,7 +80,7 @@ pub struct App {
     input_ready: bool,
     /// What the current session's decoder hands over.
     output: Arc<DecoderOutput>,
-    /// Whether the target has a JetKVM, which it counts as having until a computer itself answers.
+    /// Whether the target is known to have a JetKVM.
     has_jetkvm: bool,
     /// The JetKVM, while it is connected and says how it powers the target.
     hardware: Option<Hardware>,
@@ -252,6 +252,7 @@ impl App {
             instance,
             proxy,
             address,
+            has_jetkvm: direct.is_some(),
             direct,
             preference: watch::Sender::default(),
             statuses: ByWay {
@@ -262,7 +263,6 @@ impl App {
             session: None,
             input_ready: false,
             output: Arc::default(),
-            has_jetkvm: true,
             hardware: None,
             view: None,
             password: String::new(),

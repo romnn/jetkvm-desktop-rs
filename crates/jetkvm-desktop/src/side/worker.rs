@@ -304,6 +304,8 @@ impl Worker {
             }
             // Neither the animation nor input may ask for more frames.
             std::thread::sleep(FRAME.saturating_sub(begun.elapsed()));
+            // Both count from where this frame began.
+            patience = patience.saturating_sub(begun.elapsed());
         }
         Ok(())
     }

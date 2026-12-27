@@ -92,6 +92,7 @@ enum Owner {
     Client,
 }
 
+/// The sections of the tab, the first of them only for a target that has a JetKVM.
 const SECTIONS: [Section; 3] = [
     Section {
         name: "JetKVM",
@@ -202,22 +203,23 @@ impl Metrics {
             history: &snapshot.history,
             now,
         };
-        let shown = SECTIONS
-            .iter()
-            .filter(|section| section.owner != Owner::Device || snapshot.has_jetkvm);
-        let sections = if snapshot.has_jetkvm { 3.0 } else { 2.0 };
+        let [_, without_jetkvm @ ..] = &SECTIONS;
+        let (sections, count) = if snapshot.has_jetkvm {
+            (SECTIONS.as_slice(), 3.0)
+        } else {
+            (without_jetkvm.as_slice(), 2.0)
+        };
         let least = HERO
             + BAR
             + LATENCY_MIN_HEIGHT
             + 2.0 * LATENCY_MARGIN
-            + sections * (SECTION + GRAPH_MIN_HEIGHT);
-        let share = (visible - least).max(0.0) / (5.0 + sections);
+            + count * (SECTION + GRAPH_MIN_HEIGHT);
+        let share = (visible - least).max(0.0) / (5.0 + count);
 
         let width = frame.ui.available_width();
-        let (page, _) = frame.ui.allocate_exact_size(
-            vec2(width, least + share * (5.0 + sections)),
-            Sense::hover(),
-        );
+        let (page, _) = frame
+            .ui
+            .allocate_exact_size(vec2(width, least + share * (5.0 + count)), Sense::hover());
         let mut top = page.top();
         let mut row = |height: f32| {
             let rect = Rect::from_min_size(pos2(page.left(), top), vec2(width, height));
@@ -225,7 +227,7 @@ impl Metrics {
             rect
         };
 
-        let trouble = self.measure(&frame);
+        let trouble = self.measure(&frame, sections);
         self.hero(&frame, row(HERO), snapshot, trouble.as_ref());
         let parts = part_colors(&frame, trouble.as_ref());
         self.bar(&frame, row(BAR), &parts);
@@ -233,7 +235,7 @@ impl Metrics {
         latency_graph(&frame, row(LATENCY_MIN_HEIGHT + 5.0 * share), &parts);
         row(LATENCY_MARGIN);
         let from_hdmi = matches!(&snapshot.stream, Stream::Picture(picture) if picture.from_hdmi);
-        for section in shown {
+        for section in sections {
             let rect = row(SECTION + GRAPH_MIN_HEIGHT + share);
             let color = match section.owner {
                 // The JetKVM has a color of its own only while it works on the picture.
@@ -252,7 +254,7 @@ impl Metrics {
 
     /// Gives every number its newest goal and moves it a step, and asks for the frame of the next
     /// one; returns what is in trouble.
-    fn measure(&mut self, frame: &Frame<'_>) -> Option<Trouble> {
+    fn measure(&mut self, frame: &Frame<'_>, sections: &[Section]) -> Option<Trouble> {
         let Frame { history, now, .. } = *frame;
         let step = |counter: &mut Counter| {
             if let Some(wait) = counter.step(now) {
@@ -265,7 +267,7 @@ impl Metrics {
             counter.aim(value, now);
             step(counter);
         };
-        for section in &SECTIONS {
+        for section in sections {
             for &metric in section.metrics {
                 live(Number::Live(metric), recent(metric));
             }

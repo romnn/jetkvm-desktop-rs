@@ -35,6 +35,15 @@ enum Tab {
     Settings,
 }
 
+const TABS: [(Tab, &str); 3] = [
+    (Tab::Metrics, "Metrics"),
+    (Tab::Power, "Power"),
+    (Tab::Settings, "Settings"),
+];
+
+const TABS_WITHOUT_JETKVM: [(Tab, &str); 2] =
+    [(Tab::Metrics, "Metrics"), (Tab::Settings, "Settings")];
+
 /// What the side window remembers between frames.
 pub struct View {
     tab: Tab,
@@ -96,20 +105,17 @@ impl View {
         actions
     }
 
-    /// Draws the tabs, of which the one for power exists only where a JetKVM is there for it.
     fn tabs(&mut self, ui: &Ui, rect: Rect, has_jetkvm: bool, palette: &Palette) {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(9), palette.raised);
-        let mut tabs = vec![(Tab::Metrics, "Metrics"), (Tab::Settings, "Settings")];
-        if has_jetkvm {
-            tabs.insert(1, (Tab::Power, "Power"));
-        } else if self.tab == Tab::Power {
-            self.tab = Tab::Metrics;
-        }
-        #[expect(clippy::cast_precision_loss, reason = "there are two or three tabs")]
-        let width = (rect.width() - 4.0) / tabs.len() as f32;
+        let (tabs, count) = if has_jetkvm {
+            (TABS.as_slice(), 3.0)
+        } else {
+            (TABS_WITHOUT_JETKVM.as_slice(), 2.0)
+        };
+        let width = (rect.width() - 4.0) / count;
         let mut left = rect.left() + 2.0;
-        for (tab, name) in tabs {
+        for &(tab, name) in tabs {
             let button = Rect::from_min_size(
                 pos2(left, rect.top() + 2.0),
                 vec2(width, rect.height() - 4.0),
