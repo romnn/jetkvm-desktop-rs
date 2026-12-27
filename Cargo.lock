@@ -2090,6 +2090,7 @@ dependencies = [
  "arboard",
  "block2 0.6.2",
  "clap",
+ "clipboard-win",
  "color-eyre",
  "cpal",
  "cpu-time",
@@ -2139,6 +2140,8 @@ dependencies = [
  "wgpu",
  "windows",
  "winit",
+ "wl-clipboard-rs",
+ "x11rb",
 ]
 
 [[package]]

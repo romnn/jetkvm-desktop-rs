@@ -251,6 +251,7 @@ scaling = "bilinear"
 | `software-decoding` | `false` | decodes the video on the CPU |
 | `cipher` | `"aes128-cm"` | the preferred SRTP cipher |
 | `mqtt-broker` | the device's | `host[:port]` to read the JetKVM's temperature, load and memory from |
+| `share-clipboard-passwords` | `false` | whether [the shared clipboard](#os-services) also sends the passwords you copy |
 
 - **The command line wins** over a connection, and a connection over the settings for every JetKVM.
 - **A connection counts by its address too**, so `jetkvm-desktop 192.168.1.50` gets the settings of
@@ -267,7 +268,8 @@ scaling = "bilinear"
 - **Passwords do not belong there.**
   The MQTT login comes from `JETKVM_MQTT_USERNAME` and `JETKVM_MQTT_PASSWORD`.
   A `jetkvm-desktop.toml` the app finds in the working directory may be someone else's, so a broker
-  named there does not get the login, unless you name the file with `-c`.
+  named there does not get the login, and `share-clipboard-passwords` does not count there, unless
+  you name the file with `-c`.
 
 ## Audio
 
@@ -398,6 +400,10 @@ When the target runs IP-KVM OS Services and has allowed the device, the window a
   Text copied on your computer reaches the target while the window has the focus, and text copied
   on the target meanwhile comes back when the window loses it.
   A text of more than about 64 KB stays where it is, and the settings say so.
+  So does a password that your password manager marks as one, unless you set
+  `share-clipboard-passwords = true` in the [settings file](#settings-file).
+  Sway and other desktops that are built on wlroots lose the mark of a program that runs through
+  Xwayland, so what it copies is shared.
   When a direct connection comes back and nothing is on the target's clipboard, as after a restart,
   the text goes there again.
   Through a JetKVM, that takes copying something else on your computer first.

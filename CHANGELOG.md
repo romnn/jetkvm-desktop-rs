@@ -68,6 +68,8 @@
   That rate is the device's own setting and stays until it is changed again.
 - **The clipboard outlasts a restart of a target that is connected to directly:** when the connection
   comes back and nothing is on the target's clipboard, it gets the text again that both shared.
+- **Passwords stay on this computer:** a text that your password manager marks as secret does not reach
+  the target's clipboard, unless you set `share-clipboard-passwords = true` in the settings file.
 - **Power the target on and off** through the ATX or DC power extension or Wake-on-LAN, from the
   side window, the menu bar on macOS or `jetkvm-desktop machine`, each action confirmed first.
 - **The stream on a TV:** turn on **Stream to a TV** in the settings, and choose an Apple TV,
