@@ -85,7 +85,12 @@ It needs:
   AMD GPU through VAAPI with the system's libva, decodes it in hardware.
   Without one, the CPU decodes it, which for a 4K stream at 60 frames per second takes a fast core
   (see [ADR 11](adr/0011-software-decoding-is-the-last-backend.md)).
-- **macOS**, which decodes the video through VideoToolbox, in hardware where it can.
+- **macOS** 11 or newer, on Apple silicon or an Intel processor, which decodes the video through
+  VideoToolbox, in hardware where it can.
+  An Intel Mac has the hardware for H.265 from Intel's 6th generation on, as most have since 2016, and
+  decodes it on the CPU before that.
+  It has not been tried on a real Intel Mac yet, or on a macOS as old as 11: its tests run on a
+  virtual Intel Mac with macOS 26.
 - **Windows**, which decodes the video through Vulkan video or Direct3D 11 where the GPU can, and
   on the CPU otherwise, like Linux.
 - **The device's web interface over plain HTTP**, which it serves by default.

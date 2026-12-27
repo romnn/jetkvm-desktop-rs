@@ -27,6 +27,9 @@ builds:
       env:
           # Read on Linux only; FFmpeg is a Linux dependency.
           - JETKVM_DESKTOP_FFMPEG_CACHE={{ .Env.PWD }}/target/ffmpeg/release
+          # The oldest macOS the binaries start on, the first one for Apple silicon.
+          # Without it, zig picks a newer one of its own.
+          - MACOSX_DEPLOYMENT_TARGET=11.0
       flags:
           - --release
           - --locked

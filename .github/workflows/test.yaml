@@ -4,6 +4,7 @@ on:
     push:
         branches: [main]
     workflow_call: {}
+    workflow_dispatch: {}
     pull_request:
         types: [opened, synchronize, reopened]
 
@@ -27,7 +28,13 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                os: [ubuntu-latest, macos-latest]
+                # An Intel Mac of GitHub's may take hours to start, so it tests main and what is started
+                # by hand, and neither a pull request nor a release waits for one.
+                os: >-
+                    ${{ fromJSON(
+                    (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
+                    && '["ubuntu-latest", "macos-latest", "macos-26-intel"]'
+                    || '["ubuntu-latest", "macos-latest"]') }}
                 shell: [bash]
                 include:
                     # Windows builds with Rust's GNU toolchain in MSYS2, whose shell runs the FFmpeg

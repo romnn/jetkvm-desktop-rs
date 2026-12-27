@@ -82,6 +82,7 @@
   once MQTT is on in its settings.
   Plain MQTT only; a login from `JETKVM_MQTT_USERNAME` and `JETKVM_MQTT_PASSWORD` goes only to a
   broker named with `--mqtt-broker`, `JETKVM_MQTT_BROKER` or your own settings file, in cleartext.
-- **Prebuilt binaries for Linux, macOS and Windows, and a Homebrew cask.** Building from source on
-  Linux and Windows compiles the static FFmpeg it links, and on Windows needs Rust's GNU toolchain
-  in MSYS2.
+- **Prebuilt binaries for Linux, macOS and Windows, and a Homebrew cask.** On macOS, they run on
+  Apple silicon and on Intel processors, from macOS 11 on.
+  Building from source on Linux and Windows compiles the static FFmpeg it links, and on Windows
+  needs Rust's GNU toolchain in MSYS2.
