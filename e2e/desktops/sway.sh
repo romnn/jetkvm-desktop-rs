@@ -23,6 +23,12 @@ CONFIG
 
 # Has sway arrange its monitors by the command `$1`, after which they have to be as `$2` says.
 arrange() {
+    # OS Services has a keyboard and mouse for each viewer, and a session must not take those of the last
+    # one for its own.
+    timeout 60 sh -c 'while swaymsg --raw --type get_inputs | grep -q identifier; do sleep 0.1; done' || {
+        echo "sway keeps the keyboard and mouse of the last viewer"
+        return 3
+    }
     swaymsg "$1" >&2 || {
         echo "sway refuses: $1"
         return 3

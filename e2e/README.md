@@ -62,7 +62,9 @@ it is.
    Start with a number that looks neither like itself nor like what was there before when it is turned or
    mirrored.
 1. Give each wait a limit above those of the programs, and say what it waited for.
-1. The keyboard and the mouse come with the viewer: wait until the window has the focus of both.
+1. Wait until the window has the focus of a keyboard and a mouse.
+   Those of OS Services come with each viewer and go with it; only Xorg always has a pair, which OS Services
+   uses there.
 1. Wait for each press and each release before the next, as a desktop takes a quick click after another for a
    button that bounces.
    Only a modifier shows that the release of a key arrives.

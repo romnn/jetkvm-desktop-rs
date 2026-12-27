@@ -81,7 +81,8 @@ fn main() -> ExitCode {
         Err(Failed(reason)) => (2, reason),
         Err(Expired(reason) | Inconclusive(reason)) => (3, reason),
     };
-    println!("{monitor}: {reason}");
+    // The launcher takes each line for a session.
+    println!("{monitor}: {}", reason.replace('\n', " "));
     ExitCode::from(code)
 }
 
@@ -192,8 +193,9 @@ fn exchange(scene: &mut Scene, viewer: &Viewer) -> Result<(), Verdict> {
     }
     scene.wait_for_copy(&viewer_text)?;
 
-    // It takes many messages.
-    let contents = format!("a line of {own}\n").repeat(100_000);
+    // It takes many messages, and one that comes twice or late shows.
+    let lines = (0..100_000).map(|line| format!("line {line} of {own}"));
+    let contents = lines.collect::<Vec<_>>().join("\n");
     let name = format!("file-{own}");
     let source = std::env::temp_dir().join(&name);
     std::fs::write(&source, &contents)?;
