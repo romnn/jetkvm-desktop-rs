@@ -244,7 +244,7 @@ impl GpuPicture {
     /// Returns [`DecodeError::WrongDevice`] when `device` is not the Metal device the picture
     /// was imported for.
     pub(crate) fn bind_group(
-        &mut self,
+        &self,
         device: &wgpu::Device,
         bind: impl FnOnce(&PlaneTextures) -> wgpu::BindGroup,
     ) -> Result<wgpu::BindGroup, DecodeError> {

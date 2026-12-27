@@ -40,7 +40,7 @@ pub(super) struct Copier {
 struct Running {
     /// FFmpeg's frame, which it must not reuse before the copy has read it.
     _source: Frame,
-    planes: PlaneSet,
+    planes: Arc<PlaneSet>,
     /// The frame's timeline semaphore, which reaches `done` when the copy has run.
     semaphore: vk::Semaphore,
     done: u64,
@@ -88,7 +88,11 @@ impl Copier {
     ///
     /// A copy that misses its deadline is an error, and so is every copy after it until the
     /// GPU has run that one.
-    pub(super) fn copy(&mut self, frame: Frame, visible: Visible) -> Result<PlaneSet, DecodeError> {
+    pub(super) fn copy(
+        &mut self,
+        frame: Frame,
+        visible: Visible,
+    ) -> Result<Arc<PlaneSet>, DecodeError> {
         if let Some(stalled) = &self.stalled {
             if !stalled.finished(&self.shared.raw) {
                 return Err(stalled_error());
@@ -121,7 +125,7 @@ impl Copier {
     fn submit(
         &self,
         frame: Frame,
-        planes: PlaneSet,
+        planes: Arc<PlaneSet>,
         visible: Visible,
     ) -> Result<Running, DecodeError> {
         let raw_frame = frame.get();
