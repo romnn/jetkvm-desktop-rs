@@ -964,8 +964,11 @@ impl App {
         if let Some(view) = self.view.as_mut() {
             // After a full draw the timer serves the notices and egui, which may want the next redraw
             // at once, after a delay, as for a blinking cursor, or never.
-            let scaling = shows_picture.then_some(self.scaling);
-            let repaint_delay = view.draw(surface_texture, output, scaling);
+            let look = shows_picture.then(|| Look {
+                scaling: self.scaling,
+                blur: self.notices.blur(),
+            });
+            let repaint_delay = view.draw(surface_texture, output, look);
             let refresh = || graphics::refresh(&view.window);
             let notices = self.notices.next_draw(now, timing.is_some(), refresh);
             // Counted from the start of this draw, so that a fade keeps pace with the display
@@ -1175,6 +1178,14 @@ enum Choice {
     ShowSide,
 }
 
+/// How the picture is drawn.
+#[derive(Clone, Copy)]
+struct Look {
+    scaling: Scaling,
+    /// See [`VideoRenderer::blur`].
+    blur: f32,
+}
+
 /// How a window presents: without waiting for the display where it can, as with `Fifo` a covered
 /// window on Wayland waits for a refresh that never comes.
 pub fn present_mode(capabilities: &wgpu::SurfaceCapabilities) -> wgpu::PresentMode {
@@ -1361,13 +1372,13 @@ impl View {
         true
     }
 
-    /// Draws the picture uploaded last, scaled with `scaling`, or black without one, with what
-    /// lies over it, and presents the result; returns how long egui wants the next redraw to wait.
+    /// Draws the picture uploaded last with its `look`, or black without one, with what lies over it,
+    /// and presents the result; returns how long egui wants the next redraw to wait.
     fn draw(
         &mut self,
         surface_texture: wgpu::SurfaceTexture,
         output: egui::FullOutput,
-        scaling: Option<Scaling>,
+        look: Option<Look>,
     ) -> Duration {
         self.egui_input
             .handle_platform_output(&self.window, output.platform_output);
@@ -1399,6 +1410,11 @@ impl View {
             &jobs,
             &screen,
         );
+        let look = look.and_then(|look| Some((look, self.viewport()?)));
+        let blurred = look.and_then(|(Look { blur, .. }, viewport)| {
+            self.video
+                .blur(&self.device, &self.queue, &mut encoder, viewport, blur)
+        });
         {
             let mut pass = encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1418,10 +1434,14 @@ impl View {
                     multiview_mask: None,
                 })
                 .forget_lifetime();
-            if let Some(scaling) = scaling
-                && let Some(viewport) = self.viewport()
-            {
-                self.video.draw(&mut pass, viewport, scaling);
+            if let Some((Look { scaling, .. }, viewport)) = look {
+                match blurred {
+                    Some(blurred) => {
+                        self.video
+                            .draw_blurred(&mut pass, viewport, scaling, &blurred);
+                    }
+                    None => self.video.draw(&mut pass, viewport, scaling),
+                }
             }
             self.egui_renderer.render(&mut pass, &jobs, &screen);
         }

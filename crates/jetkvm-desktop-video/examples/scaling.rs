@@ -10,6 +10,8 @@
 //! device to share with a decoder, so unlike the app it never draws pictures the Vulkan
 //! decoder keeps on the GPU.
 //! It prints the backend and layout it got.
+//! The last columns are the picture blurred, by shares of its width that stand for the beginning, the
+//! middle and the end of a banner's fade, with the pass that shrinks it for that.
 //! Each algorithm and size gets 100 timed draws, or `--draws`, from 1 to 2048.
 //! Timing needs the adapter's timestamp queries, which the example asks for only where the
 //! adapter has them.
@@ -40,6 +42,9 @@ const TARGETS: [[u32; 2]; 11] = [
     [3840, 2160],
     [5120, 2880],
 ];
+
+/// How strong the blurs are, as standard deviations in shares of the picture's width.
+const BLURS: [f32; 3] = [0.1 / 480.0, 0.5 / 480.0, 1.0 / 480.0];
 
 /// The target format, which the PPM files take as it is.
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -125,7 +130,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .features()
         .contains(wgpu::Features::TIMESTAMP_QUERY)
     {
-        table(&gpu, &renderer, draws)?;
+        table(&gpu, &mut renderer, draws)?;
     } else {
         println!("the adapter has no timestamp queries, so nothing is timed");
     }
@@ -134,10 +139,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for &scaling in Scaling::all() {
             let target = Target::new(&gpu, 800, 450, FORMAT);
             let mut encoder = encoder(&gpu);
-            draw(
+            renderer.draw(
                 &mut target.pass(&mut encoder, None),
-                &renderer,
-                [800, 450],
+                all_of([800, 450]),
                 scaling,
             );
             let pixels = target.pixels(&gpu, encoder)?;
@@ -161,7 +165,7 @@ struct Decoded {
 /// and target size.
 fn table(
     gpu: &Gpu,
-    renderer: &VideoRenderer,
+    renderer: &mut VideoRenderer,
     draws: u32,
 ) -> Result<(), jetkvm_desktop_offscreen::Error> {
     println!("GPU time per draw, median / p99, in ms, over {draws} draws:");
@@ -169,12 +173,17 @@ fn table(
     for &scaling in Scaling::all() {
         print!("{:>18}", scaling.name());
     }
+    for blur in BLURS {
+        print!("{:>18}", format!("blur 1/{:.0}", 1.0 / blur));
+    }
     println!();
     for target in TARGETS {
         let [width, height] = target;
         print!("{:>11}", format!("{width}x{height}"));
-        for &scaling in Scaling::all() {
-            let mut times = time(gpu, renderer, target, scaling, draws)?;
+        let scalings = Scaling::all().iter().map(|&scaling| (scaling, 0.0));
+        let blurs = BLURS.map(|blur| (Scaling::Bilinear, blur));
+        for (scaling, blur) in scalings.chain(blurs) {
+            let mut times = time(gpu, renderer, target, scaling, blur, draws)?;
             times.sort_by(f64::total_cmp);
             let at = |fraction: f64| {
                 #[expect(
@@ -199,34 +208,33 @@ fn encoder(gpu: &Gpu) -> wgpu::CommandEncoder {
         .create_command_encoder(&wgpu::CommandEncoderDescriptor::default())
 }
 
-/// Draws the picture with `scaling` over all of `pass`, whose target is `width` by `height`.
-fn draw(
-    pass: &mut wgpu::RenderPass<'_>,
-    renderer: &VideoRenderer,
-    [width, height]: [u32; 2],
-    scaling: Scaling,
-) {
+/// Returns all of a target of `width` by `height`.
+fn all_of([width, height]: [u32; 2]) -> Viewport {
     #[expect(clippy::cast_precision_loss, reason = "target sizes fit an f32")]
-    let viewport = Viewport {
+    let [width, height] = [width as f32, height as f32];
+    Viewport {
         x: 0.0,
         y: 0.0,
-        width: width as f32,
-        height: height as f32,
-    };
-    renderer.draw(pass, viewport, scaling);
+        width,
+        height,
+    }
 }
 
-/// Draws the picture `draws` times into a target of `size` with `scaling`, and returns how
-/// long each draw took on the GPU, in milliseconds.
+/// Draws the picture `draws` times into a target of `size` with `scaling`, blurred by `blur`, and
+/// returns how long each draw took on the GPU, in milliseconds.
 fn time(
     gpu: &Gpu,
-    renderer: &VideoRenderer,
+    renderer: &mut VideoRenderer,
     size: [u32; 2],
     scaling: Scaling,
+    blur: f32,
     draws: u32,
 ) -> Result<Vec<f64>, jetkvm_desktop_offscreen::Error> {
     let [width, height] = size;
+    let viewport = all_of(size);
     let target = Target::new(gpu, width, height, FORMAT);
+    // Begins the time of a blur, whose passes are its own, with next to nothing to clear.
+    let start = Target::new(gpu, 1, 1, FORMAT);
     let queries = gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
         label: Some("draws"),
         ty: wgpu::QueryType::Timestamp,
@@ -247,17 +255,23 @@ fn time(
     });
     let mut encoder = encoder(gpu);
     for index in 0..draws {
-        let timestamps = wgpu::RenderPassTimestampWrites {
+        let timestamps = |begin, end| wgpu::RenderPassTimestampWrites {
             query_set: &queries,
-            beginning_of_pass_write_index: Some(2 * index),
-            end_of_pass_write_index: Some(2 * index + 1),
+            beginning_of_pass_write_index: begin,
+            end_of_pass_write_index: end,
         };
-        draw(
-            &mut target.pass(&mut encoder, Some(timestamps)),
-            renderer,
-            size,
-            scaling,
-        );
+        let (begin, end) = (Some(2 * index), Some(2 * index + 1));
+        if blur > 0.0 {
+            start.pass(&mut encoder, Some(timestamps(begin, None)));
+        }
+        if let Some(blurred) = renderer.blur(&gpu.device, &gpu.queue, &mut encoder, viewport, blur)
+        {
+            let mut pass = target.pass(&mut encoder, Some(timestamps(None, end)));
+            renderer.draw_blurred(&mut pass, viewport, scaling, &blurred);
+        } else {
+            let mut pass = target.pass(&mut encoder, Some(timestamps(begin, end)));
+            renderer.draw(&mut pass, viewport, scaling);
+        }
     }
     encoder.resolve_query_set(&queries, 0..2 * draws, &resolved, 0);
     encoder.copy_buffer_to_buffer(&resolved, 0, &readback, 0, bytes);

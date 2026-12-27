@@ -5,10 +5,12 @@
 //! wgpu.
 //! The crate depends on neither a window toolkit nor the JetKVM protocol.
 
+mod blur;
 pub mod decode;
 pub mod frame;
 pub mod render;
 
+pub use blur::Blurred;
 pub use decode::{
     Acceleration, DecodeError, Decoder, GraphicsDevice, VideoContext, request_device,
 };

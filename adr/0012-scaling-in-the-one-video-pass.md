@@ -21,6 +21,8 @@ chooses.
   and converts to RGB once.
   Nothing is drawn to an intermediate texture, so a change of algorithm or of window size creates
   no textures and no bind groups.
+  Only the blur behind a banner has passes and textures of its own
+  ([ADR 35](0035-the-blur-behind-a-banner.md)).
 - **A pipeline per layout and algorithm, built with the renderer.**
   `video.wgsl` takes the algorithm as the override constant `SCALING`, so each pipeline holds only
   its own code; all eight are built when the window opens, and switching only picks another.

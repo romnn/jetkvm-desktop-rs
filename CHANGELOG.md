@@ -46,7 +46,8 @@
 - **The viewer says what changed, and then gets out of the way:** that the connection went from the
   direct one to the JetKVM, that dropped files arrived or a copied text did not, that the microphone
   stopped, or that the target takes no mouse.
-  The words fade out after a few seconds, and what lasts is in the side window.
+  The words and the blur of the picture behind them fade out after a few seconds, and what lasts is in the
+  side window.
 - **The pointer stays on the monitor you see** when the target has several and OS Services sends one
   of them, instead of moving across all of them.
   OS Services has to say where that monitor is, which so far only

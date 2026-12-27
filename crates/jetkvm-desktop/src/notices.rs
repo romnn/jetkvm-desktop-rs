@@ -25,6 +25,9 @@ use crate::ways::Way;
 
 const FADE_IN: Duration = Duration::from_millis(300);
 const FADE_OUT: Duration = Duration::from_millis(400);
+/// How strongly the picture behind the banner is blurred once that is there, as the standard deviation
+/// of a Gaussian in shares of the picture's width: 4 pixels of 1920.
+const BLUR: f32 = 1.0 / 480.0;
 /// How long the banner takes to turn from one message into the next.
 const TURN: Duration = Duration::from_millis(150);
 
@@ -421,6 +424,15 @@ impl Notices {
         banner.stage = Stage::Shown { words, turn, last };
     }
 
+    /// Returns how much the picture is blurred in the draw that [`Self::paint`] was for, as it comes
+    /// and goes with the banner.
+    pub fn blur(&self) -> f32 {
+        match self.banner.map(|banner| banner.stage) {
+            Some(Stage::Shown { last, .. }) => BLUR * opacity(last.level),
+            _ => 0.0,
+        }
+    }
+
     /// Returns how long after a draw at `now` the window has to be drawn again for the notices, if at
     /// all.
     ///
@@ -574,11 +586,10 @@ mod tests {
         fn draw_at(&mut self, milliseconds: u64, showed_new: bool) -> Draw {
             let now = self.at(milliseconds);
             self.notices.begin_draw(now, self.free.then_some(self.text));
-            let seen = match self.notices.banner.map(|banner| banner.stage) {
-                Some(Stage::Shown { last, .. }) => opacity(last.level),
-                _ => 0.0,
-            };
-            (seen, self.notices.next_draw(now, showed_new, || REFRESH))
+            (
+                self.notices.blur() / BLUR,
+                self.notices.next_draw(now, showed_new, || REFRESH),
+            )
         }
 
         /// Draws a still picture.
@@ -851,7 +862,8 @@ mod tests {
             window
                 .notices
                 .use_microphone(light, window.at(milliseconds));
-            let (_, next) = window.draw(milliseconds);
+            let (blurred, next) = window.draw(milliseconds);
+            expect_that!(blurred, eq(0.0));
             let painted = window.notices.label.map(|label| (label.text, label.last));
             (painted, next)
         };

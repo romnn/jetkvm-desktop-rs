@@ -114,9 +114,9 @@ both windows again, to `docs/screenshots`; run it after a change to how the side
 `cargo nextest run -p jetkvm-desktop --run-ignored only draw_the_picker` draws the window that asks
 for the machine, to `target/picker`.
 `cargo nextest run -p jetkvm-desktop --run-ignored only draw_the_notices` draws what the viewer says
-over the picture, to `target/notices`, without the fades.
+over the picture, to `target/notices`, without the blur and the fades.
 
-To measure the GPU time of each scaling algorithm, run
+To measure the GPU time of each scaling algorithm, and of the picture blurred, run
 `cargo run --release -p jetkvm-desktop-video --example scaling -- clip.h265 [dir]`, which also
 writes what each draws at 800x450 to `dir`; `--nv12` draws a hardware decoder's NV12 picture, read
 back to host memory, instead of a software one's planar picture, and the example prints the

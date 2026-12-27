@@ -6,6 +6,7 @@
 use strum::VariantArray as _;
 use wgpu::util::DeviceExt as _;
 
+use crate::blur::{Blur, Blurred};
 use crate::decode::platform;
 use crate::frame::{
     ChromaSiting, ColorMatrix, ColorSpace, DecodedFrame, FrameSize, HostPlanes, Layout, Picture,
@@ -45,6 +46,15 @@ impl Viewport {
             width: width.round(),
             height: height.round(),
         }
+    }
+
+    /// Makes it the place that `pass` draws to, or returns `false` where it has no pixel.
+    fn enter(&self, pass: &mut wgpu::RenderPass<'_>) -> bool {
+        let has_pixels = self.width >= 1.0 && self.height >= 1.0;
+        if has_pixels {
+            pass.set_viewport(self.x, self.y, self.width, self.height, 0.0, 1.0);
+        }
+        has_pixels
     }
 
     /// Whether `(x, y)` lies in the viewport.
@@ -156,6 +166,7 @@ pub struct VideoRenderer {
     color_space: ColorSpace,
     /// The picture drawn, once one arrived.
     drawn: Option<Drawn>,
+    blur: Blur,
     /// Where the rows of a host plane that are not back to back are packed for upload,
     /// kept from picture to picture.
     packed: Vec<u8>,
@@ -279,6 +290,7 @@ impl VideoRenderer {
         Self {
             nv12: pipeline(Layout::Nv12),
             planar: pipeline(Layout::Planar),
+            blur: Blur::new(device, target_format, sampler.clone()),
             sampler,
             conversion,
             color_space: initial_color_space,
@@ -397,27 +409,62 @@ impl VideoRenderer {
         }
     }
 
+    /// Blurs the picture for [`Self::draw_blurred`] into `viewport`, by a Gaussian of the standard
+    /// deviation `blur`, a share of the picture's width of at most 1/480.
+    ///
+    /// The passes for it go into `encoder`, so before the one that draws.
+    /// Returns `None`, and does nothing, for a blur of 0 and before the first picture.
+    pub fn blur(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        viewport: Viewport,
+        blur: f32,
+    ) -> Option<Blurred> {
+        let drawn = self.drawn.as_ref().filter(|_| blur > 0.0)?;
+        let pipelines = match drawn.layout() {
+            Layout::Nv12 => &self.nv12,
+            Layout::Planar => &self.planar,
+        };
+        {
+            let mut pass = self
+                .blur
+                .shrink(device, encoder, drawn.size, viewport.width);
+            pass.set_pipeline(&pipelines.area);
+            pass.set_bind_group(0, &drawn.bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.blur.filter(queue, encoder, blur)
+    }
+
     /// Draws the current picture into `viewport` of the pass's target, scaled with
     /// `scaling`; draws nothing before the first picture.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, viewport: Viewport, scaling: Scaling) {
         let Some(drawn) = &self.drawn else {
             return;
         };
-        if viewport.width < 1.0 || viewport.height < 1.0 {
-            return;
+        if viewport.enter(pass) {
+            pass.set_pipeline(self.pipelines(drawn.layout()).scaled(scaling));
+            pass.set_bind_group(0, &drawn.bind_group, &[]);
+            pass.draw(0..3, 0..1);
         }
-        let pipeline = self.pipelines(drawn.layout()).scaled(scaling);
-        pass.set_viewport(
-            viewport.x,
-            viewport.y,
-            viewport.width,
-            viewport.height,
-            0.0,
-            1.0,
-        );
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &drawn.bind_group, &[]);
-        pass.draw(0..3, 0..1);
+    }
+
+    /// Draws the current picture as [`Self::draw`] does, but `blurred` as [`Self::blur`] left it.
+    pub fn draw_blurred(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        viewport: Viewport,
+        scaling: Scaling,
+        blurred: &Blurred,
+    ) {
+        if blurred.shows_sharp() {
+            self.draw(pass, viewport, scaling);
+        }
+        if viewport.enter(pass) {
+            self.blur.draw(pass, blurred);
+        }
     }
 
     /// Returns the pipelines that draw pictures of `layout`.
@@ -870,17 +917,55 @@ mod tests {
         target.pixels(gpu, encoder).expect("the target reads back")
     }
 
-    /// Draws the picture `renderer` shows over all of a target of `size` with `scaling`.
-    fn draw(gpu: &Gpu, renderer: &VideoRenderer, size: [u32; 2], scaling: Scaling) -> Vec<[u8; 4]> {
+    /// The levels of the samples are those of the picture.
+    const FULL_RANGE: ColorSpace = ColorSpace {
+        matrix: ColorMatrix::Bt709,
+        full_range: true,
+        chroma_siting: ChromaSiting {
+            horizontal: Siting::First,
+            vertical: Siting::Midway,
+        },
+    };
+
+    /// Draws the picture `renderer` shows over all of a target of `size`, blurred by `blur`.
+    fn draw_blurred(
+        gpu: &Gpu,
+        renderer: &mut VideoRenderer,
+        size: [u32; 2],
+        blur: f32,
+    ) -> Vec<[u8; 4]> {
         let [width, height] = size;
-        #[expect(clippy::cast_precision_loss, reason = "small test targets")]
-        let viewport = Viewport {
+        let target = Target::new(gpu, width, height, wgpu::TextureFormat::Rgba8Unorm);
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let blurred = renderer
+            .blur(&gpu.device, &gpu.queue, &mut encoder, all_of(size), blur)
+            .expect("a picture and a blur");
+        renderer.draw_blurred(
+            &mut target.pass(&mut encoder, None),
+            all_of(size),
+            Scaling::Area,
+            &blurred,
+        );
+        target.pixels(gpu, encoder).expect("the target reads back")
+    }
+
+    /// Returns all of a target of `size`.
+    fn all_of(size: [u32; 2]) -> Viewport {
+        #[expect(clippy::cast_precision_loss, reason = "test targets")]
+        let [width, height] = size.map(|side| side as f32);
+        Viewport {
             x: 0.0,
             y: 0.0,
-            width: width as f32,
-            height: height as f32,
-        };
-        draw_into(gpu, renderer, size, viewport, scaling)
+            width,
+            height,
+        }
+    }
+
+    /// Draws the picture `renderer` shows over all of a target of `size` with `scaling`.
+    fn draw(gpu: &Gpu, renderer: &VideoRenderer, size: [u32; 2], scaling: Scaling) -> Vec<[u8; 4]> {
+        draw_into(gpu, renderer, size, all_of(size), scaling)
     }
 
     /// Opens a device on the test adapter.
@@ -1211,6 +1296,148 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Returns `values`, a line of a picture, as a Gaussian of the standard deviation `deviation`
+    /// texels leaves it in `pixels` pixels, with the ends repeated beyond it.
+    fn reference_gaussian(values: &[f64], pixels: usize, deviation: f64) -> Vec<f64> {
+        #[expect(clippy::cast_precision_loss, reason = "a line of a test picture")]
+        let (texels, count) = (values.len() as f64, pixels as f64);
+        (0..pixels)
+            .map(|pixel| {
+                #[expect(clippy::cast_precision_loss, reason = "a pixel of a test target")]
+                let centre = (pixel as f64 + 0.5) * texels / count - 0.5;
+                let (mut sum, mut total) = (0.0, 0.0);
+                for step in -20..=20 {
+                    #[expect(clippy::cast_possible_truncation, reason = "within a test picture")]
+                    let texel = centre.round() as i32 + step;
+                    let distance = (f64::from(texel) - centre) / deviation;
+                    let weight = (-0.5 * distance * distance).exp();
+                    let within = usize::try_from(texel).unwrap_or(0).min(values.len() - 1);
+                    sum += weight * values[within];
+                    total += weight;
+                }
+                sum / total
+            })
+            .collect()
+    }
+
+    /// The strongest blur is what a Gaussian makes of the picture, whatever its layout and the size of
+    /// the window.
+    ///
+    /// The picture has an edge, a thin line and stripes about as fine as letters, which a copy that is
+    /// too coarse would turn into a pattern of its own.
+    #[test]
+    #[ignore = "draws on a GPU adapter"]
+    fn the_blur_is_a_gaussian() {
+        const WIDTH: u16 = 1920;
+        let gpu = gpu();
+        let mut renderer = VideoRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+        let level = |x: u32| match x {
+            0..200 => 24,
+            300 => 226,
+            400..1400 if x % 9 < 4 => 226,
+            1600.. => 200,
+            _ => 60,
+        };
+        let picture = TestPicture::new(
+            FrameSize {
+                width: WIDTH.into(),
+                height: 1080,
+            },
+            |x, _| level(x),
+            |_, _| [128, 128],
+        );
+        let line: Vec<f64> = (0..WIDTH).map(|x| f64::from(level(x.into()))).collect();
+        for layout in [Layout::Nv12, Layout::Planar] {
+            show(&gpu, &mut renderer, &picture, layout, FULL_RANGE);
+            for (width, height) in [(960_u16, 540_u16), (1920, 1080), (3840, 2160)] {
+                let size = [width.into(), height.into()];
+                let pixels = draw_blurred(&gpu, &mut renderer, size, 4.0 / f32::from(WIDTH));
+                let row = &pixels[usize::from(height / 2) * usize::from(width)..];
+                let reference = reference_gaussian(&line, width.into(), 4.0);
+                for (x, (pixel, expected)) in row.iter().zip(reference).enumerate() {
+                    assert_that!(
+                        f64::from(pixel[0]),
+                        near(expected, 5.0),
+                        "{layout:?} at {x} of {width}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Fine stripes blur to their mean wherever they lie, so that a page that scrolls does not pulse,
+    /// neither in brightness nor in color, also in a narrow window while the blur comes.
+    #[test]
+    #[ignore = "draws on a GPU adapter"]
+    fn moving_stripes_blur_to_one_level() {
+        let gpu = gpu();
+        let mut renderer = VideoRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+        for (width, period, [target, height], strength) in [
+            (1920, 3_u8, [960, 270], 1.0),
+            (3840, 3, [960, 270], 1.0),
+            (2560, 5, [256, 54], 0.25),
+        ] {
+            let size = FrameSize { width, height: 540 };
+            let mean = |light: f64, dark: f64| dark + (light - dark) / f64::from(period);
+            let (level, blue) = (mean(226.0, 24.0), mean(218.0, 128.0) - 128.0);
+            // BT.709
+            let expected = [level, level - 0.1873 * blue, level + 1.8556 * blue];
+            for layout in [Layout::Nv12, Layout::Planar] {
+                for place in 0..period.into() {
+                    let stripe = move |x: u32| (x + place).is_multiple_of(period.into());
+                    let picture = TestPicture::new(
+                        size,
+                        |x, _| if stripe(x) { 226 } else { 24 },
+                        |x, _| [if stripe(x) { 218 } else { 128 }, 128],
+                    );
+                    show(&gpu, &mut renderer, &picture, layout, FULL_RANGE);
+                    let size = [target, height];
+                    let pixels = draw_blurred(&gpu, &mut renderer, size, strength / 480.0);
+                    // Away from the ends of the line
+                    let (target, height) = (target as usize, height as usize);
+                    for pixel in &pixels[height / 2 * target + target / 8..][..target * 3 / 4] {
+                        for (channel, expected) in pixel.iter().zip(expected) {
+                            assert_that!(
+                                f64::from(*channel),
+                                near(expected, 1.5),
+                                "{layout:?} of {width} at {place}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The blur grows from the sharp picture on without a jump, and a plain draw after it is sharp.
+    #[test]
+    #[ignore = "draws on a GPU adapter"]
+    fn the_blur_begins_at_the_sharp_picture() {
+        const STEPS: u8 = 100;
+        let gpu = gpu();
+        let mut renderer = VideoRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+        let size = FrameSize {
+            width: 1920,
+            height: 1080,
+        };
+        let stripes = |x: u32, _| if x % 60 < 30 { 24 } else { 226 };
+        let picture = TestPicture::new(size, stripes, |_, _| [128, 128]);
+        show(&gpu, &mut renderer, &picture, Layout::Nv12, FULL_RANGE);
+        let sharp = draw(&gpu, &renderer, [1920, 1080], Scaling::Bilinear);
+        let mut before = sharp.clone();
+        for step in 1..=STEPS {
+            let blur = f32::from(step) / f32::from(STEPS) / 480.0;
+            let pixels = draw_blurred(&gpu, &mut renderer, [1920, 1080], blur);
+            for (x, (pixel, before)) in pixels.iter().zip(&before).take(1920).enumerate() {
+                let [level, before] = [pixel, before].map(|&[level, ..]| f64::from(level));
+                assert_that!(level, near(before, 6.0), "at {x} in step {step}");
+            }
+            before = pixels;
+        }
+        let after = draw(&gpu, &renderer, [1920, 1080], Scaling::Bilinear);
+        assert!(after == sharp, "a plain draw is not the plain picture");
     }
 
     /// A picture letterboxed one to one into a viewport at an odd origin keeps every pixel,
