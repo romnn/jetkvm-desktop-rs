@@ -1,22 +1,14 @@
 #!/bin/sh
-# `SERVICE=<AppImage of OS Services> e2e/image.sh` makes the image of the computer that the checks
-# control: Ubuntu's cloud image with a desktop and a user `test`.
-# Everything else comes from the launcher, so a change to a check needs no new image.
+# Makes the image of the computer that the checks control, `image.img` in the current folder: Ubuntu's
+# cloud image with a desktop and a user `test`.
+# `run.py` calls it when there is no image of this recipe yet.
+# Everything else comes from there, so a change to a check needs no new image.
 set -eu
 
 base=https://cloud-images.ubuntu.com/minimal/releases/noble/release-20261211/ubuntu-24.04-minimal-cloudimg-amd64.img
 checksum=998917f30f02a11770923b651ee0b8526b54096b375981b4b3d1fbf232e59b60
 
-here=$(cd "$(dirname "$0")" && pwd)
-SERVICE=$(realpath "$SERVICE")
-export SERVICE
-images=${XDG_CACHE_HOME:-$HOME/.cache}/jetkvm-desktop-e2e
-mkdir -p "$images"
-work=$(mktemp -d "$images/new.XXXXXX")
-trap 'rm -rf "$work"' EXIT
-cd "$work"
-
-curl -fsSL -o base.img "$base"
+curl -fsSL --retry 5 -o base.img "$base"
 echo "$checksum  base.img" | sha256sum --check --quiet
 qemu-img create -q -f qcow2 -b base.img -F qcow2 disk.img 6G
 
@@ -52,16 +44,15 @@ fstrim --all
 echo 'The image is made.'
 SETUP
 
-timeout 1800 qemu-system-x86_64 -accel kvm -cpu host -smp 2 -m 3G -nodefaults -display none \
+# It ends with this script, however that ends.
+setpriv --pdeathsig TERM timeout 1800 \
+    qemu-system-x86_64 -accel kvm -cpu host -smp 2 -m 3G -nodefaults -display none \
     -drive file=disk.img,if=virtio,cache=unsafe,discard=unmap \
     -drive file.driver=vvfat,file.dir=seed,file.label=cidata,format=raw,if=virtio,read-only=on \
     -nic user,model=virtio-net-pci -device virtio-rng-pci -serial null -serial file:setup.log
-grep -q 'The image is made.' setup.log || { tail -n 40 setup.log; exit 1; }
+if ! grep -q 'The image is made.' setup.log; then
+    grep '^E:' setup.log >&2 || tail -n 40 setup.log >&2
+    exit 1
+fi
 
 qemu-img convert -c -O qcow2 -o compression_type=zstd disk.img image.img
-
-# Only an image on which a whole session passed gets its name.
-python3 "$here/run.py" "$work/image.img"
-digest=$(sha256sum image.img | cut -d ' ' -f 1)
-mv image.img "$images/$digest"
-echo "$digest" | tee "$here/sway.digest"

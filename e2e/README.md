@@ -8,8 +8,8 @@ This starts a virtual machine, installs OS Services in it, connects the viewer's
 renderer to it, and says `passed`, `failed` or `inconclusive`.
 [ADR 34](../adr/0034-whole-sessions-run-in-a-virtual-machine.md) says what each means and what may block a
 merge.
-It needs KVM, QEMU (`qemu-system-x86`) and 3 GB of memory, on an x86-64 Linux whose glibc is not newer
-than that of Ubuntu 24.04.
+It needs KVM, QEMU (`qemu-system-x86` and `qemu-utils`) and 3 GB of memory, on an x86-64 Linux whose glibc
+is not newer than that of Ubuntu 24.04.
 It opens no window and touches nothing of the desktop it is started from.
 `run.py` starts it all, and the check itself is `crates/jetkvm-desktop/examples/session.rs`.
 
@@ -19,7 +19,7 @@ To look for a rare failure, let it run until it does not pass: `while task e2e; 
 ## What explains a run
 
 Each run leaves a folder in `target/e2e`, which the workflow keeps as an artifact.
-After `kill -9` it also has a folder `tmp…` with what the guest needed, which can go.
+After `kill -9` a folder `tmp…` stays in it, or beside the image, which can go.
 
 | File | What it is |
 | --- | --- |
@@ -28,22 +28,12 @@ After `kill -9` it also has a folder `tmp…` with what the guest needed, which 
 | `service.log`, `scene.log` | what the two programs in the desktop said |
 | `journal.log`, `console.log`, `qemu.log` | the system, its start, and QEMU itself |
 
-## A new image
+## The image
 
-`image.sh` installs the desktop in Ubuntu's cloud image, runs a whole session on the result, and only then
-puts it in `~/.cache/jetkvm-desktop-e2e` and its checksum in `sway.digest`.
-Everybody else gets it from a public package, where the checksum is its address and the tag is the name of
-the desktop:
-
-```sh
-SERVICE=<AppImage> e2e/image.sh
-gh auth refresh --scopes write:packages
-gh auth token | mise x oras -- oras login ghcr.io --username romnn --password-stdin
-(digest=$(cat e2e/sway.digest); cd ~/.cache/jetkvm-desktop-e2e &&
-    mise x oras -- oras push ghcr.io/romnn/jetkvm-desktop-e2e:sway "$digest")
-```
-
-Make the package public in its settings on GitHub the first time, and commit `sway.digest`.
+`image.sh` makes the image of the machine from Ubuntu's cloud image and packages, both as they were on one
+day.
+`run.py` calls it when `~/.cache/jetkvm-desktop-e2e` has no image of this recipe yet, which takes some minutes.
+An image of a recipe from before can go.
 
 ## Rules for a check
 

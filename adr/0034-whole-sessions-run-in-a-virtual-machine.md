@@ -17,8 +17,8 @@ that fails for no reason is worse than none: people learn to run it again.
   program.
   They cover only what needs both programs or a real desktop; everything else stays a unit test or a
   session with `jetkvm-desktop-device`.
-- **Each run gets a computer of its own**: a virtual machine that starts from an image named by its
-  checksum, reaches no network, and is thrown away.
+- **Each run gets a computer of its own**: a virtual machine that starts from the same image, reaches
+  no network, and is thrown away.
   The check runs inside it and connects over the loopback address, as OS Services allows, so no
   address is rewritten and no port of the two programs is forwarded.
 - **A run ends in one of three outcomes**, which the exit code of the check names.
@@ -46,7 +46,8 @@ that fails for no reason is worse than none: people learn to run it again.
 
 - 300 clean runs say, with 95 % confidence, that fewer than 1 run in 100 is red without a reason.
   Only removed causes make it fewer.
-- The image is made and published by hand, with `e2e/image.sh`, when the desktop needs another package.
-  It counts only once a whole session passed on it.
+- Nobody publishes an image.
+  Who has none of the recipe makes one, from Ubuntu's cloud image by its checksum and packages as of one
+  day, so that all have the same.
 - Linux is the only target that these checks control so far, and the viewer runs there without its
   window.

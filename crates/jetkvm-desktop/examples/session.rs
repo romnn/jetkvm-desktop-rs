@@ -248,7 +248,6 @@ impl Viewer {
             login: None,
             statistics: false,
             tap: None,
-            silence_limit: None,
         };
         let runtime = Runtime::new()?;
         let gpu = Gpu::new(wgpu::Features::empty())?;
@@ -262,11 +261,9 @@ impl Viewer {
                 Err(ConnectError::Connect(_)) if Instant::now() < deadline => {
                     std::thread::sleep(PAUSE);
                 }
+                Err(err @ ConnectError::Socket(_)) => return Err(err.into()),
                 Err(err) => {
-                    let expired = matches!(
-                        err,
-                        ConnectError::Connect(_) | ConnectError::Timeout | ConnectError::Socket(_)
-                    );
+                    let expired = matches!(err, ConnectError::Connect(_) | ConnectError::Timeout);
                     let err = format!("no connection to OS Services: {:#}", eyre::Report::new(err));
                     return Err(if expired { Expired(err) } else { Failed(err) });
                 }

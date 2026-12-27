@@ -40,7 +40,7 @@ class Scene(Gtk.ApplicationWindow):
         keys.connect("key-pressed", self.on_key, True)
         keys.connect("key-released", self.on_key, False)
         self.add_controller(keys)
-        self.check = self.reported = None
+        self.check = self.reported = self.number = None
         self.ticked, self.paused = time.monotonic(), 0
         self.show_number(START)
         # The focus is reported as it changes; the rest settles while the desktop starts.
@@ -59,9 +59,10 @@ class Scene(Gtk.ApplicationWindow):
         self.painted = True
 
     def show_number(self, number):
-        self.number = number
-        self.painted = False
-        self.area.queue_draw()
+        # What is there already is not painted again, which could repair a screen that is looked at.
+        if number != self.number:
+            self.number, self.painted = number, False
+            self.area.queue_draw()
         self.area.add_tick_callback(self.on_frame)
 
     def on_frame(self, _area, _clock):

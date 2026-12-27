@@ -52,7 +52,7 @@ jobs:
                   cache-on-failure: true
             - name: Install QEMU
               run: |
-                  sudo apt-get install -y --no-install-recommends qemu-system-x86
+                  sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils
                   # Where there is no such device, the run itself says so.
                   sudo chmod o+rw /dev/kvm || true
             # Until OS Services has a release to name here.
@@ -64,10 +64,11 @@ jobs:
                       --status success --limit 1 --json databaseId --jq '.[0].databaseId')
                   gh run download "$run" --repo romnn/os-services --name linux-x86_64 --dir os-services
                   echo "SERVICE=$(realpath os-services/*.AppImage)" >> "$GITHUB_ENV"
+            # Saved only when the session passed, so that no image stays on which none can.
             - uses: actions/cache@v6
               with:
                   path: ~/.cache/jetkvm-desktop-e2e
-                  key: e2e-image-${{ hashFiles('e2e/sway.digest') }}
+                  key: e2e-image-${{ hashFiles('e2e/image.sh') }}
             - name: Run the session
               run: task e2e
             - uses: actions/upload-artifact@v7

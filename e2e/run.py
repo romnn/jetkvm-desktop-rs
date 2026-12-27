@@ -18,8 +18,6 @@ from pathlib import Path
 from guest import HERE, Guest, Inconclusive
 
 IMAGES = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache", "jetkvm-desktop-e2e")
-# The public package that the README says how to fill.
-PACKAGE = "romnn/jetkvm-desktop-e2e"
 
 # The verdicts, which are the exit codes of the check in the guest and of this program.
 # Whatever else one of them ends with is a mistake in it, and no verdict on the programs.
@@ -36,32 +34,20 @@ CHECK = "SWAYSOCK=/tmp/sway.sock runuser -u test -- /opt/e2e/session 2> /opt/e2e
 
 
 def image():
-    """The image with the checksum in `sway.digest`, pulled when it is not here yet."""
-    digest = (HERE / "sway.digest").read_text().strip()
-    file = IMAGES / digest
-    IMAGES.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=IMAGES) as scratch:
-        found = file if file.exists() else pull(digest, Path(scratch, digest))
-        with found.open("rb") as content:
-            if hashlib.file_digest(content, "sha256").hexdigest() != digest:
-                raise Inconclusive(f"{found} does not have the checksum in its name")
-        # Does nothing to the one that is there already.
-        found.rename(file)
+    """The image that `image.sh` makes, which is made when there is none of this recipe yet."""
+    recipe = HERE / "image.sh"
+    file = IMAGES / f"sway-{hashlib.sha256(recipe.read_bytes()).hexdigest()[:16]}.img"
+    if not file.exists():
+        print("making the image, which takes some minutes", flush=True)
+        IMAGES.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=IMAGES) as scratch:
+            # Ends with this program, as the guest of a check does.
+            make = ["setpriv", "--pdeathsig", "KILL", recipe]
+            made = subprocess.run(make, cwd=scratch, stderr=subprocess.PIPE, text=True)
+            if made.returncode != 0:
+                raise Inconclusive(f"the image cannot be made: {made.stderr.strip()}")
+            Path(scratch, "image.img").rename(file)
     return file
-
-
-def pull(digest, file):
-    token = curl(f"https://ghcr.io/token?scope=repository:{PACKAGE}:pull")
-    header = f"Authorization: Bearer {json.loads(token)['token']}"
-    curl("--header", header, "--output", file, f"https://ghcr.io/v2/{PACKAGE}/blobs/sha256:{digest}")
-    return file
-
-
-def curl(*arguments):
-    done = subprocess.run(["curl", "-fsSL", "--max-time", "1800", *arguments], capture_output=True, text=True)
-    if done.returncode != 0:
-        raise Inconclusive(f"the image cannot be pulled: {done.stderr.strip()}")
-    return done.stdout
 
 
 def built_check():
@@ -88,8 +74,7 @@ def run(folder):
         os.close(os.open("/dev/kvm", os.O_RDWR))
     except OSError as error:
         raise Inconclusive(f"no virtual machine starts here: {error}") from None
-    # `image.sh` names a new one, which has no checksum yet.
-    disk, check = sys.argv[1] if sys.argv[1:] else image(), built_check()
+    disk, check = image(), built_check()
     with Guest(disk, folder) as guest:
         try:
             done = session(guest, service, check)
@@ -142,7 +127,8 @@ def main():
         verdict, reason = INCONCLUSIVE, f"the launcher broke: {traceback.format_exc()}"
     print(f"{NAMES[verdict]} after {time.monotonic() - started:.0f} s: {reason}")
     if verdict != PASSED and "GITHUB_ACTIONS" in os.environ:
-        print(f"::error title=The session is {NAMES[verdict]}::{reason.partition('\n')[0]}")
+        first_line = reason.partition("\n")[0]
+        print(f"::error title=The session is {NAMES[verdict]}::{first_line}")
     sys.exit(verdict)
 
 
