@@ -3,13 +3,13 @@
 //!
 //! Usage: `cargo run --example guest -- <address>`
 //!
-//! It overwrites the target's clipboard briefly and restores it, runs `echo` in a
+//! It overwrites the target's clipboard briefly, if it can restore it, runs `echo` in a
 //! terminal, and saves a small file in the target's Downloads folder.
 
 use std::time::Duration;
 
 use color_eyre::eyre::{self, OptionExt as _};
-use jetkvm_desktop_client::guest::{self, Terminal, TerminalOutput};
+use jetkvm_desktop_client::guest::{self, ClipboardStatus, Terminal, TerminalOutput};
 use jetkvm_desktop_client::session::{Cipher, Session, SessionEvent, SessionOptions, VideoCodecs};
 
 #[tokio::main]
@@ -53,15 +53,27 @@ async fn main() -> eyre::Result<()> {
         original.status,
         original.text.len()
     );
-    eyre::ensure!(!original.truncated, "that is too long to be restored");
-    let marker = "jetkvm-desktop-rs clipboard test";
-    println!(
-        "clipboard set: {:?}",
-        guest::clipboard_set(&session, marker).await?
-    );
-    let echoed = guest::clipboard_get(&session).await?;
-    println!("clipboard round trip: {}", echoed.text == marker);
-    guest::clipboard_set(&session, &original.text).await?;
+    // That it takes its own text again shows that the way back works, before that text is replaced.
+    let can_be_restored = original.status == ClipboardStatus::Ok
+        && !original.truncated
+        && matches!(
+            guest::clipboard_set(&session, &original.text).await,
+            Ok(ClipboardStatus::Ok)
+        );
+    if can_be_restored {
+        let marker = "jetkvm-desktop-rs clipboard test";
+        let set = guest::clipboard_set(&session, marker).await;
+        let echoed = guest::clipboard_get(&session).await;
+        let restored = guest::clipboard_set(&session, &original.text).await?;
+        eyre::ensure!(
+            restored == ClipboardStatus::Ok,
+            "the clipboard was not restored: {restored:?}"
+        );
+        println!("clipboard set: {:?}", set?);
+        println!("clipboard round trip: {}", echoed?.text == marker);
+    } else {
+        println!("clipboard left alone, as it holds no text that can be put back");
+    }
 
     // Terminal, closed at the end of its block
     {
