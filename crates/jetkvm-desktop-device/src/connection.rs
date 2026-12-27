@@ -28,7 +28,7 @@ use tokio_tungstenite::tungstenite::{self, Message};
 
 use crate::hid::{HANDSHAKE, HidInput};
 use crate::login::Lock;
-use crate::viewer::{Call, Command, Event, VideoFrame, Viewer};
+use crate::viewer::{Call, Command, Event, FILE_CHANNEL, VideoFrame, Viewer};
 
 /// The WebSocket close code of a login that expired.
 const LOGIN_EXPIRED: u16 = 4003;
@@ -141,6 +141,8 @@ pub(crate) async fn serve(stream: TcpStream, lock: Arc<Lock>, seat: &Seat) -> ey
         rpc: Channel::default(),
         hid: Channel::default(),
         terminal: Channel::default(),
+        file: Channel::default(),
+        incomplete: None,
         handshake: None,
         leave_by: None,
     };
@@ -194,6 +196,15 @@ struct Channel {
     waiting: VecDeque<Vec<u8>>,
 }
 
+/// Whether `datagram` is the last packet of the picture with this RTP time, sent for the first time
+/// or again.
+fn ends_picture(datagram: &[u8], rtp_time: u32) -> bool {
+    // The header of RTP is not encrypted: the first bit of its second byte marks the last packet of
+    // a picture, and the time is in the bytes 4 to 7.
+    let marked = datagram.get(1).is_some_and(|byte| byte & 0x80 != 0);
+    marked && datagram.get(4..8) == Some(&rtp_time.to_be_bytes())
+}
+
 struct Session {
     local: SocketAddr,
     udp: UdpSocket,
@@ -209,6 +220,10 @@ struct Session {
     /// Open once the viewer's handshake arrived.
     hid: Channel,
     terminal: Channel,
+    /// The channel of the file that is dropped, or was last.
+    file: Channel,
+    /// The RTP time of the picture whose last packet never arrives.
+    incomplete: Option<u32>,
     /// The channel the handshake has to come on.
     handshake: Option<ChannelId>,
     /// When the session ends even if the viewer has not left.
@@ -236,6 +251,7 @@ impl Session {
                     Command::Rpc(text) => self.rpc.waiting.push_back(text.into_bytes()),
                     Command::Hid(message) => self.hid.waiting.push_back(message),
                     Command::Terminal(output) => self.terminal.waiting.push_back(output),
+                    Command::File(text) => self.file.waiting.push_back(text.into_bytes()),
                     Command::Video(picture) => self.pictures.push_back(picture),
                     Command::TakeOver => {
                         let notification =
@@ -293,9 +309,12 @@ impl Session {
                 match self.rtc.poll_output()? {
                     Output::Timeout(wake) => break wake,
                     Output::Transmit(packet) => {
-                        self.udp
-                            .send_to(&packet.contents, packet.destination)
-                            .await?;
+                        let incomplete = self.incomplete;
+                        if !incomplete.is_some_and(|time| ends_picture(&packet.contents, time)) {
+                            self.udp
+                                .send_to(&packet.contents, packet.destination)
+                                .await?;
+                        }
                     }
                     Output::Event(event) => self.on_event(event),
                 }
@@ -304,6 +323,7 @@ impl Session {
             let wrote = write(&mut self.rtc, &mut self.rpc, false)?
                 || write(&mut self.rtc, &mut self.hid, true)?
                 || write(&mut self.rtc, &mut self.terminal, true)?
+                || write(&mut self.rtc, &mut self.file, false)?
                 || self.write_picture()?;
             if !wrote {
                 return Ok(wake);
@@ -326,6 +346,9 @@ impl Session {
             Some((writer, payload_type))
         });
         if let Some((writer, payload_type)) = writer {
+            if picture.loses_last_packet {
+                self.incomplete = Some(u32::try_from(picture.time_90khz)?);
+            }
             let time = MediaTime::from_90khz(picture.time_90khz);
             writer.write(payload_type, Instant::now(), time, picture.data)?;
         } else {
@@ -345,6 +368,7 @@ impl Session {
                 "rpc" => self.rpc.id = Some(id),
                 "hidrpc" => self.handshake = Some(id),
                 "guest-terminal" => self.terminal.id = Some(id),
+                FILE_CHANNEL => self.file.id = Some(id),
                 _ => {}
             },
             str0m::Event::ChannelData(data) => self.on_message(&data),
@@ -368,6 +392,8 @@ impl Session {
             } else {
                 Event::TerminalText(data)
             });
+        } else if self.file.id == Some(message.id) && message.binary {
+            self.tell(Event::FileData(message.data.clone()));
         } else if self.handshake == Some(message.id) && message.binary && message.data == HANDSHAKE
         {
             self.hid.id = Some(message.id);

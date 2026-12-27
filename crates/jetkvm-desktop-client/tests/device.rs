@@ -1,5 +1,6 @@
 //! Whole sessions with a stand-in for the device.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -9,14 +10,18 @@ use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::audio::UsbIdentity;
 use jetkvm_desktop_client::auth::{self, Login, LoginError};
 use jetkvm_desktop_client::discovery::{Kind, identify};
-use jetkvm_desktop_client::guest::{Terminal, TerminalOutput};
+use jetkvm_desktop_client::guest::{
+    FileDropError, FileOutcome, Terminal, TerminalOutput, clipboard_get, drop_file,
+};
 use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage};
 use jetkvm_desktop_client::rpc::RpcError;
 use jetkvm_desktop_client::session::{
     CallError, Cipher, CloseReason, ConnectError, EncodedFrame, Session, SessionEvent,
     SessionOptions, VideoCodecs,
 };
-use jetkvm_desktop_device::{Device, DeviceOptions, Event, HidInput, VideoFrame, Viewer};
+use jetkvm_desktop_device::{
+    Device, DeviceOptions, Event, FILE_CHANNEL, HidInput, VideoFrame, Viewer,
+};
 use serde_json::json;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -363,6 +368,109 @@ async fn only_a_terminal_that_waits_for_credit_gets_it() -> googletest::Result<(
     Ok(())
 }
 
+/// The number the target gives a dropped file.
+const TRANSFER: u32 = 7;
+
+/// Takes the client's call that drops the file at `path`, which has these `contents`.
+async fn announced_file(
+    viewer: &mut Viewer,
+    path: &Path,
+    contents: &[u8],
+) -> googletest::Result<()> {
+    let Event::Call(call) = within(viewer.next()).await?.or_fail()? else {
+        return fail!("expected a call");
+    };
+    assert_that!(call.method(), eq("guestFileDrop"));
+    let name = path.file_name().or_fail()?.to_string_lossy();
+    let file = json!({"name": name, "size": contents.len()});
+    assert_that!(call.params(), eq(&json!({"drop": {"files": [file]}})));
+    call.succeed(&json!({"channel": FILE_CHANNEL, "transfers": [TRANSFER]}));
+    Ok(())
+}
+
+/// Lets the client send `credit` more bytes of the file, and returns them.
+async fn file_data(viewer: &mut Viewer, credit: usize) -> googletest::Result<Vec<u8>> {
+    let message = json!({"type": "credit", "transfer": TRANSFER, "bytes": credit});
+    viewer.tell_of_file(&message);
+    let mut data = Vec::new();
+    while data.len() < credit {
+        match within(viewer.next()).await?.or_fail()? {
+            Event::FileData(message) => {
+                let (transfer, bytes) = message.split_first_chunk().or_fail()?;
+                assert_that!(u32::from_le_bytes(*transfer), eq(TRANSFER));
+                data.extend_from_slice(bytes);
+            }
+            other => fail!("expected data of the file and got {other:?}")?,
+        }
+    }
+    // Else it sent more than it may.
+    assert_that!(data, len(eq(credit)));
+    Ok(data)
+}
+
+/// A dropped file arrives whole on a target that takes it bit by bit, and the client learns where
+/// that saved it.
+#[gtest]
+#[tokio::test]
+async fn a_dropped_file_arrives_whole() -> googletest::Result<()> {
+    let mut device = Device::start(DeviceOptions::default()).await?;
+    let (client, mut viewer) = session(&mut device).await?;
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("notes.txt");
+    let contents: Vec<u8> = (0..=250).cycle().take(100_000).collect();
+    std::fs::write(&path, &contents)?;
+
+    let mut progress = 0;
+    let (outcome, received): (_, googletest::Result<_>) = tokio::join!(
+        drop_file(&client.session, &path, |sent| progress = sent),
+        async {
+            announced_file(&mut viewer, &path, &contents).await?;
+            // The second part takes several messages, of which the last is not full.
+            let mut received = file_data(&mut viewer, 1_000).await?;
+            received.extend(file_data(&mut viewer, 99_000).await?);
+            let saved = json!({
+                "type": "done", "transfer": TRANSFER, "status": "ok", "path": "/home/me/notes.txt"
+            });
+            viewer.tell_of_file(&saved);
+            Ok(received)
+        }
+    );
+    let saved = FileOutcome {
+        status: "ok".into(),
+        path: Some("/home/me/notes.txt".into()),
+    };
+    expect_that!(outcome, ok(eq(&saved)));
+    expect_that!(received? == contents, eq(true));
+    expect_that!(progress, eq(100_000));
+    Ok(())
+}
+
+/// A file whose target goes away before all of it arrived counts as failed.
+#[gtest]
+#[tokio::test]
+async fn a_file_that_is_cut_off_fails() -> googletest::Result<()> {
+    let mut device = Device::start(DeviceOptions::default()).await?;
+    let (client, mut viewer) = session(&mut device).await?;
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("notes.txt");
+    let contents = vec![b'a'; 100_000];
+    std::fs::write(&path, &contents)?;
+
+    let (outcome, received): (_, googletest::Result<_>) =
+        tokio::join!(within(drop_file(&client.session, &path, |_| {})), async {
+            announced_file(&mut viewer, &path, &contents).await?;
+            file_data(&mut viewer, 60_000).await?;
+            drop(device);
+            Ok(())
+        });
+    received?;
+    expect_that!(
+        outcome?,
+        err(matches_pattern!(FileDropError::ChannelClosed))
+    );
+    Ok(())
+}
+
 /// Pictures arrive whole, and the client's request for a keyframe reaches the device.
 #[gtest]
 #[tokio::test]
@@ -378,6 +486,7 @@ async fn pictures_arrive_as_they_were_sent() -> googletest::Result<()> {
     viewer.send_video(VideoFrame {
         time_90khz: 0,
         data: Arc::clone(&picture),
+        loses_last_packet: false,
     });
     let Client { session, video, .. } = client;
     let received = tokio::task::spawn_blocking(move || video.recv_timeout(STEP_LIMIT)).await??;
@@ -392,6 +501,54 @@ async fn pictures_arrive_as_they_were_sent() -> googletest::Result<()> {
             return Ok(());
         }
     }
+}
+
+/// OS Services says of an empty clipboard whether it holds nothing, which a JetKVM leaves out.
+#[gtest]
+#[tokio::test]
+async fn only_an_empty_clipboard_can_hold_nothing() -> googletest::Result<()> {
+    let mut device = Device::start(DeviceOptions::default()).await?;
+    let (client, mut viewer) = session(&mut device).await?;
+    for (answer, holds_nothing) in [
+        (json!({"status": "empty", "nothing": true}), true),
+        (json!({"status": "empty", "nothing": false}), false),
+        (json!({"status": "empty"}), false),
+        (json!({"status": "denied", "nothing": true}), false),
+    ] {
+        let (content, ()) = tokio::join!(clipboard_get(&client.session), async {
+            if let Some(Event::Call(call)) = viewer.next().await {
+                call.succeed(&answer);
+            }
+        });
+        expect_that!(content?.holds_nothing(), eq(holds_nothing), "{answer}");
+    }
+    Ok(())
+}
+
+/// A picture that lost a packet for good is left out, and the one after it says that.
+#[gtest]
+#[tokio::test]
+async fn a_picture_says_that_one_before_it_is_missing() -> googletest::Result<()> {
+    let mut device = Device::start(DeviceOptions::default()).await?;
+    let (client, viewer) = session(&mut device).await?;
+    // Slices of several packets, whose content the client does not look at.
+    let slice = |content| Arc::from([&[0, 0, 0, 1, 0x26, 1, 0xaf][..], &[content; 5000]].concat());
+    for (picture, loses_last_packet) in [(0x11, false), (0x22, true), (0x33, false)] {
+        viewer.send_video(VideoFrame {
+            time_90khz: u64::from(picture) * 1500,
+            data: slice(picture),
+            loses_last_packet,
+        });
+    }
+    let [first, last] = tokio::task::spawn_blocking(move || {
+        [(); 2].map(|()| client.video.recv_timeout(STEP_LIMIT))
+    })
+    .await?;
+    for (received, picture, after_loss) in [(first?, 0x11, false), (last?, 0x33, true)] {
+        expect_that!(received.data == slice(picture), eq(true));
+        expect_that!(received.after_loss, eq(after_loss));
+    }
+    Ok(())
 }
 
 /// A device says what it is before any login, and one that is gone says nothing.

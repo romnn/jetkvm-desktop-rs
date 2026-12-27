@@ -722,10 +722,11 @@ pub fn error_chain(err: &dyn std::error::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt as _;
     use googletest::prelude::*;
     use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage};
     use jetkvm_desktop_client::power::Offer;
-    use jetkvm_desktop_device::{Device, DeviceOptions, Event, HidInput, Viewer};
+    use jetkvm_desktop_device::{Device, DeviceOptions, Event, HidInput, VideoFrame, Viewer};
     use serde_json::json;
     use std::net::SocketAddr;
     use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -847,7 +848,8 @@ mod tests {
                 Event::Input(_)
                 | Event::KeyframeRequest
                 | Event::TerminalInput(_)
-                | Event::TerminalText(_) => {}
+                | Event::TerminalText(_)
+                | Event::FileData(_) => {}
             }
         }
         tell(Seen::Left)?;
@@ -1098,6 +1100,73 @@ mod tests {
         expect_that!(jetkvm.next().await?, eq(&Seen::Viewer));
         let more = tokio::time::timeout(Duration::from_secs(1), jetkvm.next()).await;
         expect_that!(more.is_err(), eq(true));
+        Ok(())
+    }
+
+    /// The parameter sets and the keyframe of a grey H.265 stream of 64x64 pixels from x265.
+    const KEYFRAME: [u8; 95] = [
+        0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00,
+        0x03, 0x00, 0x00, 0x03, 0x00, 0x1e, 0xba, 0x02, 0x40, 0x00, 0x00, 0x00, 0x01, 0x42, 0x01,
+        0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00,
+        0x1e, 0xa0, 0x20, 0x81, 0x05, 0x96, 0xea, 0x49, 0x30, 0xbc, 0x05, 0xa8, 0x08, 0x10, 0x10,
+        0x20, 0x00, 0x00, 0x03, 0x00, 0x20, 0x00, 0x00, 0x07, 0x81, 0x00, 0x00, 0x00, 0x01, 0x44,
+        0x01, 0xc1, 0x71, 0xa1, 0x12, 0x00, 0x00, 0x01, 0x28, 0x01, 0xad, 0x60, 0xc5, 0x3f, 0xff,
+        0xc4, 0xc2, 0xa9, 0x2f, 0x9c,
+    ];
+
+    /// A picture that follows it, and needs only that one.
+    const NEXT_PICTURE: [u8; 12] = [
+        0x02, 0x01, 0xd0, 0x09, 0x78, 0xa4, 0x98, 0x15, 0x18, 0x8c, 0xc8, 0xa0,
+    ];
+
+    /// A picture that misses a packet costs a keyframe: the app asks for one, asks again when none
+    /// comes, and shows no other picture until then.
+    #[gtest]
+    #[tokio::test]
+    async fn a_lost_packet_costs_a_keyframe() -> googletest::Result<()> {
+        let mut device = Device::start(DeviceOptions::default()).await?;
+        let mut app = App::connect(device.address(), None)?;
+        let mut viewer = within(device.accept()).await?.or_fail()?;
+        let output = app
+            .next(|event| match event {
+                UserEvent::Session { output, .. } => Some(output),
+                _ => None,
+            })
+            .await?;
+        // The decoder counts the pictures that arrive, so the count says which one is shown.
+        let shown = async || {
+            within(async {
+                loop {
+                    if let Some(picture) = output.slot.take() {
+                        return picture.frame.tag();
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+        };
+        let picture = |number: u64, nal_unit: &[u8], loses_last_packet| VideoFrame {
+            time_90khz: number * 1500,
+            data: [&[0, 0, 0, 1], nal_unit].concat().into(),
+            loses_last_packet,
+        };
+        viewer.send_video(picture(0, &KEYFRAME, false));
+        verify_that!(shown().await?, some(eq(0)))?;
+        // A slow start may have asked for a keyframe already.
+        while let Some(Some(_)) = viewer.next().now_or_never() {}
+
+        // The picture after the lost one could be decoded, and would be wrong.
+        viewer.send_video(picture(1, &NEXT_PICTURE, true));
+        viewer.send_video(picture(2, &NEXT_PICTURE, false));
+        let mut requests = 0;
+        while requests < 2 {
+            let event = within(viewer.next()).await?.or_fail()?;
+            requests += usize::from(matches!(event, Event::KeyframeRequest));
+        }
+        expect_that!(output.slot.is_waiting(), eq(false));
+
+        viewer.send_video(picture(3, &KEYFRAME, false));
+        expect_that!(shown().await?, some(eq(2)));
         Ok(())
     }
 }

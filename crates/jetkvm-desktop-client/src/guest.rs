@@ -63,6 +63,19 @@ pub struct ClipboardContent {
     /// Whether the text was cut at [`CLIPBOARD_MAX_BYTES`].
     #[serde(default)]
     pub truncated: bool,
+    #[serde(default)]
+    nothing: bool,
+}
+
+impl ClipboardContent {
+    /// Returns whether the clipboard holds nothing at all, as after the target restarted.
+    ///
+    /// Only OS Services itself says so: a JetKVM answers [`ClipboardStatus::Empty`] for that and
+    /// for a picture or files alike, as the protocol between the two does.
+    #[must_use]
+    pub fn holds_nothing(&self) -> bool {
+        self.status == ClipboardStatus::Empty && self.nothing
+    }
 }
 
 /// Reads the target's clipboard.
