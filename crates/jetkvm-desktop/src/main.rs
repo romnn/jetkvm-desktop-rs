@@ -21,6 +21,8 @@ mod reach;
 mod side;
 mod stages;
 mod tv;
+#[cfg(target_os = "linux")]
+mod wayland_drops;
 mod ways;
 
 use std::path::PathBuf;
@@ -189,6 +191,9 @@ pub enum UserEvent {
     DeviceState(Arc<AtomicBool>),
     /// The state of this way's connection changed, whether or not it is in use.
     Status(Way, Status),
+    /// A file was dropped on the viewer under Wayland.
+    #[cfg(target_os = "linux")]
+    DroppedFile(PathBuf),
     /// A file drop progressed or ended.
     Transfer(TransferUpdate),
     /// The JetKVM takes calls, or its session ended.

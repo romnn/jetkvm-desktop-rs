@@ -366,8 +366,9 @@ When the target runs IP-KVM OS Services and has allowed the device, the window a
   When a direct connection comes back and nothing is on the target's clipboard, as after a restart,
   the text goes there again.
   Through a JetKVM, that takes copying something else on your computer first.
+  On GNOME this needs Xwayland, as does copying and pasting between the app's text fields and
+  other apps.
 - **Copies dropped files** onto the target, into its Downloads folder.
-  Under Wayland the window gets no dropped files yet.
 - **Sets the rate of the target's video** under **Target video** in the settings.
   Over a slow path, such as the device's own Tailscale, the lower rate can keep the picture and
   the input from falling behind.

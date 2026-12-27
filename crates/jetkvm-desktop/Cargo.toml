@@ -21,7 +21,14 @@ cpu-time = "1.0.0"
 crossterm = { version = "0.29.0", default-features = false, features = ["windows"] }
 egui = { version = "0.38.0", features = ["default_fonts"] }
 egui-wgpu = "0.38.0"
-egui-winit = "0.38.0"
+# All features but `smithay-clipboard`, with which GNOME brings no dropped files, as
+# `wayland_drops.rs` explains.
+egui-winit = { version = "0.38.0", default-features = false, features = [
+  "arboard",
+  "links",
+  "wayland",
+  "x11",
+] }
 etcetera = "0.11.0"
 futures-util = "0.3.34"
 jetkvm-desktop-client.workspace = true
@@ -39,7 +46,7 @@ rubato = { version = "5.1.1", default-features = false }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.154"
 tempfile = "3.27.0"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "time", "sync", "macros", "signal"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "io-util", "macros", "net", "signal", "sync", "time"] }
 toml_edit = { version = "0.25.21", features = ["serde"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
@@ -58,6 +65,8 @@ jetkvm-desktop-offscreen = { path = "../jetkvm-desktop-offscreen" }
 [target.'cfg(target_os = "linux")'.dependencies]
 pulseaudio = "0.3.2"
 socket2 = "0.6.7"
+url = "2.5.9"
+wayland-client = { version = "0.31.15", features = ["system"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"

@@ -1447,7 +1447,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     /// Takes the windows down while the event loop still has its connection to the display,
-    /// which they, their surfaces and their clipboards use to the end.
+    /// which they and their surfaces use to the end.
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.side = Side::Closed;
         self.view = None;
@@ -1466,6 +1466,13 @@ impl ApplicationHandler<UserEvent> for App {
         ) {
             Ok((view, video_context)) => {
                 view.window.request_redraw();
+                #[cfg(target_os = "linux")]
+                crate::wayland_drops::watch(
+                    &view.window,
+                    event_loop,
+                    self.runtime.clone(),
+                    self.proxy.clone().into(),
+                );
                 self.view = Some(view);
                 let Some(broker) = self.broker.take() else {
                     return;
@@ -1538,6 +1545,8 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Status(way, status) => *self.statuses.of_mut(way) = status,
             UserEvent::Audio => {}
+            #[cfg(target_os = "linux")]
+            UserEvent::DroppedFile(path) => self.on_dropped_file(path),
             UserEvent::Transfer(update) => {
                 if let Some(transfer) = self
                     .transfers
