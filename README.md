@@ -354,8 +354,9 @@ When the target runs IP-KVM OS Services and has allowed the device, the window a
 - **Shares the clipboard.**
   Text copied on your computer reaches the target while the window has the focus, and text copied
   on the target meanwhile comes back when the window loses it.
-  A target that restarted gets the text again, unless something was copied there since.
-  Through a JetKVM it gets only a new one, so copy something else on your computer first.
+  When a direct connection comes back and nothing is on the target's clipboard, as after a restart,
+  the text goes there again.
+  Through a JetKVM, that takes copying something else on your computer first.
 - **Copies dropped files** onto the target, into its Downloads folder.
   Under Wayland the window gets no dropped files yet.
 - **Sets the rate of the target's video** under **Target video** in the settings.

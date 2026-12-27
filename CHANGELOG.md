@@ -55,8 +55,8 @@
   your own terminal with `jetkvm-desktop machine terminal`, with or without a JetKVM in between.
   The settings also set the bitrate and frame rate of their video, where a lower rate can keep the picture and the input from falling behind over a slow path.
   That rate is the device's own setting and stays until it is changed again.
-- **The clipboard outlasts a restart of a target that is connected to directly:** the text shared
-  before can be pasted there again, unless something was copied there since.
+- **The clipboard outlasts a restart of a target that is connected to directly:** when the connection
+  comes back and nothing is on the target's clipboard, it gets the text again that both shared.
 - **Power the target on and off** through the ATX or DC power extension or Wake-on-LAN, from the
   side window, the menu bar on macOS or `jetkvm-desktop machine`, each action confirmed first.
 - **The stream on a TV:** turn on **Stream to a TV** in the settings, and choose an Apple TV,

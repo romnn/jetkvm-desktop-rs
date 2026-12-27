@@ -98,7 +98,7 @@ async fn main() -> eyre::Result<()> {
                     viewer.send_video(VideoFrame {
                         time_90khz: sent * VIDEO_CLOCK / u64::from(rate.get()),
                         data: Arc::clone(picture),
-                        loses_a_packet: false,
+                        loses_last_packet: false,
                     });
                     sent += 1;
                     next_picture = (next_picture + 1) % pictures.len();

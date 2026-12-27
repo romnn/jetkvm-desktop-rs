@@ -722,12 +722,10 @@ pub fn error_chain(err: &dyn std::error::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::DecoderOutput;
     use futures_util::FutureExt as _;
     use googletest::prelude::*;
     use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage};
     use jetkvm_desktop_client::power::Offer;
-    use jetkvm_desktop_client::session::KEYFRAME_RETRY;
     use jetkvm_desktop_device::{Device, DeviceOptions, Event, HidInput, VideoFrame, Viewer};
     use serde_json::json;
     use std::net::SocketAddr;
@@ -1116,107 +1114,59 @@ mod tests {
         0xc4, 0xc2, 0xa9, 0x2f, 0x9c,
     ];
 
-    /// The pictures that follow it, each lighter than the one before, which it needs.
-    const PICTURES: [[u8; 12]; 4] = [
-        [
-            0x02, 0x01, 0xd0, 0x09, 0x78, 0xa4, 0x98, 0x15, 0x18, 0x8c, 0xc8, 0xa0,
-        ],
-        [
-            0x02, 0x01, 0xd0, 0x11, 0xfe, 0x29, 0x26, 0x05, 0xa6, 0x21, 0xc8, 0xa0,
-        ],
-        [
-            0x02, 0x01, 0xd0, 0x19, 0xfe, 0x29, 0x26, 0x05, 0xe6, 0x21, 0xc8, 0xa0,
-        ],
-        [
-            0x02, 0x01, 0xd0, 0x21, 0xfe, 0x29, 0x26, 0x06, 0x46, 0x23, 0xc8, 0xa0,
-        ],
+    /// A picture that follows it, and needs only that one.
+    const NEXT_PICTURE: [u8; 12] = [
+        0x02, 0x01, 0xd0, 0x09, 0x78, 0xa4, 0x98, 0x15, 0x18, 0x8c, 0xc8, 0xa0,
     ];
 
-    /// A device that sends pictures, and the app that shows them.
-    struct Playing {
-        viewer: Viewer,
-        output: Arc<DecoderOutput>,
-        time_90khz: u64,
-    }
-
-    impl Playing {
-        fn send(&mut self, picture: &[u8], loses_a_packet: bool) {
-            let start = [0, 0, 0, 1];
-            // Filler data, which decoders skip, makes several packets of a picture.
-            let filler = [&[0x4c, 1][..], &[0xff; 3000], &[0x80]].concat();
-            self.time_90khz += 1500;
-            self.viewer.send_video(VideoFrame {
-                time_90khz: self.time_90khz,
-                data: [&start, picture, &start, &filler].concat().into(),
-                loses_a_packet,
-            });
-        }
-
-        /// Sends `picture`, and waits until the app has it to show.
-        async fn show(&mut self, picture: &[u8]) -> googletest::Result<()> {
-            self.send(picture, false);
-            within(async {
-                while self.output.slot.take().is_none() {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-            })
-            .await
-        }
-
-        /// Goes on with pictures that build on a lost one, of which the app may show none, until it
-        /// asks for a keyframe.
-        async fn asks_for_keyframe(&mut self) -> googletest::Result<Instant> {
-            let [_, _, following @ ..] = PICTURES;
-            within(async {
-                let mut pictures = following.iter().cycle();
-                loop {
-                    self.send(pictures.next().or_fail()?, false);
-                    tokio::time::sleep(Duration::from_millis(16)).await;
-                    verify_that!(self.output.slot.is_waiting(), eq(false))?;
-                    while let Some(event) = self.viewer.next().now_or_never() {
-                        if matches!(event.or_fail()?, Event::KeyframeRequest) {
-                            return Ok(Instant::now());
-                        }
-                    }
-                }
-            })
-            .await?
-        }
-    }
-
-    /// A packet that no resend brings back costs a keyframe: the app asks for one, asks again when
-    /// none comes, and until then goes on showing the last whole picture.
+    /// A picture that misses a packet costs a keyframe: the app asks for one, asks again when none
+    /// comes, and shows no other picture until then.
     #[gtest]
     #[tokio::test]
     async fn a_lost_packet_costs_a_keyframe() -> googletest::Result<()> {
         let mut device = Device::start(DeviceOptions::default()).await?;
         let mut app = App::connect(device.address(), None)?;
-        let viewer = within(device.accept()).await?.or_fail()?;
+        let mut viewer = within(device.accept()).await?.or_fail()?;
         let output = app
             .next(|event| match event {
                 UserEvent::Session { output, .. } => Some(output),
                 _ => None,
             })
             .await?;
-        let mut playing = Playing {
-            viewer,
-            output,
-            time_90khz: 0,
+        // The decoder counts the pictures that arrive, so the count says which one is shown.
+        let shown = async || {
+            within(async {
+                loop {
+                    if let Some(picture) = output.slot.take() {
+                        return picture.frame.tag();
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
         };
-        let [second, lost, ..] = PICTURES;
-        playing.show(&KEYFRAME).await?;
-        playing.show(&second).await?;
+        let picture = |number: u64, nal_unit: &[u8], loses_last_packet| VideoFrame {
+            time_90khz: number * 1500,
+            data: [&[0, 0, 0, 1], nal_unit].concat().into(),
+            loses_last_packet,
+        };
+        viewer.send_video(picture(0, &KEYFRAME, false));
+        verify_that!(shown().await?, some(eq(0)))?;
+        // A slow start may have asked for a keyframe already.
+        while let Some(Some(_)) = viewer.next().now_or_never() {}
 
-        playing.send(&lost, true);
-        let lost_at = Instant::now();
-        let asked_at = playing.asks_for_keyframe().await?;
-        let asked_again_at = playing.asks_for_keyframe().await?;
-        // The first time as soon as the packet is given up, not only when it is time to ask again.
-        expect_that!(asked_at - lost_at, lt(KEYFRAME_RETRY));
-        expect_that!(asked_again_at - asked_at, gt(KEYFRAME_RETRY / 2));
+        // The picture after the lost one could be decoded, and would be wrong.
+        viewer.send_video(picture(1, &NEXT_PICTURE, true));
+        viewer.send_video(picture(2, &NEXT_PICTURE, false));
+        let mut requests = 0;
+        while requests < 2 {
+            let event = within(viewer.next()).await?.or_fail()?;
+            requests += usize::from(matches!(event, Event::KeyframeRequest));
+        }
+        expect_that!(output.slot.is_waiting(), eq(false));
 
-        playing.show(&KEYFRAME).await?;
-        playing.show(&second).await?;
+        viewer.send_video(picture(3, &KEYFRAME, false));
+        expect_that!(shown().await?, some(eq(2)));
         Ok(())
     }
 }

@@ -27,7 +27,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 pub use hid::HidInput;
-pub use viewer::{Call, Event, VideoFrame, Viewer};
+pub use viewer::{Call, Event, FILE_CHANNEL, VideoFrame, Viewer};
 
 use connection::Seat;
 use login::Lock;

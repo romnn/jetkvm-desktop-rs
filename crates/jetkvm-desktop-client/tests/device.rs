@@ -11,7 +11,7 @@ use jetkvm_desktop_client::audio::UsbIdentity;
 use jetkvm_desktop_client::auth::{self, Login, LoginError};
 use jetkvm_desktop_client::discovery::{Kind, identify};
 use jetkvm_desktop_client::guest::{
-    FileDropError, FileOutcome, Terminal, TerminalOutput, drop_file,
+    FileDropError, FileOutcome, Terminal, TerminalOutput, clipboard_get, drop_file,
 };
 use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage};
 use jetkvm_desktop_client::rpc::RpcError;
@@ -19,7 +19,9 @@ use jetkvm_desktop_client::session::{
     CallError, Cipher, CloseReason, ConnectError, EncodedFrame, Session, SessionEvent,
     SessionOptions, VideoCodecs,
 };
-use jetkvm_desktop_device::{Device, DeviceOptions, Event, HidInput, VideoFrame, Viewer};
+use jetkvm_desktop_device::{
+    Device, DeviceOptions, Event, FILE_CHANNEL, HidInput, VideoFrame, Viewer,
+};
 use serde_json::json;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -382,7 +384,7 @@ async fn announced_file(
     let name = path.file_name().or_fail()?.to_string_lossy();
     let file = json!({"name": name, "size": contents.len()});
     assert_that!(call.params(), eq(&json!({"drop": {"files": [file]}})));
-    call.succeed(&json!({"channel": "guestfile_7", "transfers": [TRANSFER]}));
+    call.succeed(&json!({"channel": FILE_CHANNEL, "transfers": [TRANSFER]}));
     Ok(())
 }
 
@@ -484,7 +486,7 @@ async fn pictures_arrive_as_they_were_sent() -> googletest::Result<()> {
     viewer.send_video(VideoFrame {
         time_90khz: 0,
         data: Arc::clone(&picture),
-        loses_a_packet: false,
+        loses_last_packet: false,
     });
     let Client { session, video, .. } = client;
     let received = tokio::task::spawn_blocking(move || video.recv_timeout(STEP_LIMIT)).await??;
@@ -501,6 +503,28 @@ async fn pictures_arrive_as_they_were_sent() -> googletest::Result<()> {
     }
 }
 
+/// OS Services says of an empty clipboard whether it holds nothing, which a JetKVM leaves out.
+#[gtest]
+#[tokio::test]
+async fn only_an_empty_clipboard_can_hold_nothing() -> googletest::Result<()> {
+    let mut device = Device::start(DeviceOptions::default()).await?;
+    let (client, mut viewer) = session(&mut device).await?;
+    for (answer, holds_nothing) in [
+        (json!({"status": "empty", "nothing": true}), true),
+        (json!({"status": "empty", "nothing": false}), false),
+        (json!({"status": "empty"}), false),
+        (json!({"status": "denied", "nothing": true}), false),
+    ] {
+        let (content, ()) = tokio::join!(clipboard_get(&client.session), async {
+            if let Some(Event::Call(call)) = viewer.next().await {
+                call.succeed(&answer);
+            }
+        });
+        expect_that!(content?.holds_nothing(), eq(holds_nothing), "{answer}");
+    }
+    Ok(())
+}
+
 /// A picture that lost a packet for good is left out, and the one after it says that.
 #[gtest]
 #[tokio::test]
@@ -509,11 +533,11 @@ async fn a_picture_says_that_one_before_it_is_missing() -> googletest::Result<()
     let (client, viewer) = session(&mut device).await?;
     // Slices of several packets, whose content the client does not look at.
     let slice = |content| Arc::from([&[0, 0, 0, 1, 0x26, 1, 0xaf][..], &[content; 5000]].concat());
-    for (picture, loses_a_packet) in [(0x11, false), (0x22, true), (0x33, false)] {
+    for (picture, loses_last_packet) in [(0x11, false), (0x22, true), (0x33, false)] {
         viewer.send_video(VideoFrame {
             time_90khz: u64::from(picture) * 1500,
             data: slice(picture),
-            loses_a_packet,
+            loses_last_packet,
         });
     }
     let [first, last] = tokio::task::spawn_blocking(move || {

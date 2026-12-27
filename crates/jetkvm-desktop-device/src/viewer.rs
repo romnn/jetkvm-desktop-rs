@@ -17,6 +17,9 @@ pub struct Viewer {
     pub(crate) commands: mpsc::UnboundedSender<Command>,
 }
 
+/// The channel for a file, which the answer to `guestFileDrop` has to name.
+pub const FILE_CHANNEL: &str = "guestfile_1";
+
 /// Something a viewer did.
 #[derive(Debug)]
 pub enum Event {
@@ -43,8 +46,8 @@ pub struct VideoFrame {
     pub time_90khz: u64,
     /// Its access unit, as Annex B.
     pub data: Arc<[u8]>,
-    /// Whether the network loses its first packet, however often that is sent.
-    pub loses_a_packet: bool,
+    /// Whether the network loses its last packet, however often that is sent.
+    pub loses_last_packet: bool,
 }
 
 /// What the session is told to do.
@@ -89,10 +92,8 @@ impl Viewer {
         self.send(Command::Terminal(output.into()));
     }
 
-    /// Sends a message about a file, such as credit for its bytes, on the channel that the viewer
-    /// opens for it, or has opened last.
-    ///
-    /// The name of that channel is the test's to choose, in its answer to `guestFileDrop`.
+    /// Sends a message about a file, such as credit for its bytes, on the [`FILE_CHANNEL`] that the
+    /// viewer opens, or has opened last.
     pub fn tell_of_file(&self, message: &Value) {
         self.send(Command::File(message.to_string()));
     }

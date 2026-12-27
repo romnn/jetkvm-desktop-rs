@@ -28,7 +28,7 @@ use tokio_tungstenite::tungstenite::{self, Message};
 
 use crate::hid::{HANDSHAKE, HidInput};
 use crate::login::Lock;
-use crate::viewer::{Call, Command, Event, VideoFrame, Viewer};
+use crate::viewer::{Call, Command, Event, FILE_CHANNEL, VideoFrame, Viewer};
 
 /// The WebSocket close code of a login that expired.
 const LOGIN_EXPIRED: u16 = 4003;
@@ -142,7 +142,7 @@ pub(crate) async fn serve(stream: TcpStream, lock: Arc<Lock>, seat: &Seat) -> ey
         hid: Channel::default(),
         terminal: Channel::default(),
         file: Channel::default(),
-        loss: None,
+        incomplete: None,
         handshake: None,
         leave_by: None,
     };
@@ -196,29 +196,13 @@ struct Channel {
     waiting: VecDeque<Vec<u8>>,
 }
 
-/// The first packet of a picture, which the network loses however often it is sent.
-struct Loss {
-    /// The time of the picture, which all its packets have.
-    time: [u8; 4],
-    /// Its time and stream when it was sent first; it is sent again in another stream.
-    first: Option<[u8; 8]>,
-}
-
-impl Loss {
-    /// Whether `datagram` is that packet.
-    fn takes(&mut self, datagram: &[u8]) -> bool {
-        // SRTP leaves the header of a packet readable, with its time and stream after four bytes.
-        let origin = datagram.split_first_chunk::<4>();
-        let origin = origin.and_then(|(_, rest)| rest.first_chunk::<8>());
-        let Some(origin) = origin.filter(|origin| origin.starts_with(&self.time)) else {
-            return false;
-        };
-        if let Some(first) = self.first {
-            return *origin != first;
-        }
-        self.first = Some(*origin);
-        true
-    }
+/// Whether `datagram` is the last packet of the picture with this RTP time, sent for the first time
+/// or again.
+fn ends_picture(datagram: &[u8], rtp_time: u32) -> bool {
+    // The header of RTP is not encrypted: the first bit of its second byte marks the last packet of
+    // a picture, and the time is in the bytes 4 to 7.
+    let marked = datagram.get(1).is_some_and(|byte| byte & 0x80 != 0);
+    marked && datagram.get(4..8) == Some(&rtp_time.to_be_bytes())
 }
 
 struct Session {
@@ -238,8 +222,8 @@ struct Session {
     terminal: Channel,
     /// The channel of the file that is dropped, or was last.
     file: Channel,
-    /// The packet that never arrives.
-    loss: Option<Loss>,
+    /// The RTP time of the picture whose last packet never arrives.
+    incomplete: Option<u32>,
     /// The channel the handshake has to come on.
     handshake: Option<ChannelId>,
     /// When the session ends even if the viewer has not left.
@@ -325,8 +309,8 @@ impl Session {
                 match self.rtc.poll_output()? {
                     Output::Timeout(wake) => break wake,
                     Output::Transmit(packet) => {
-                        let loss = self.loss.as_mut();
-                        if !loss.is_some_and(|loss| loss.takes(&packet.contents)) {
+                        let incomplete = self.incomplete;
+                        if !incomplete.is_some_and(|time| ends_picture(&packet.contents, time)) {
                             self.udp
                                 .send_to(&packet.contents, packet.destination)
                                 .await?;
@@ -362,11 +346,10 @@ impl Session {
             Some((writer, payload_type))
         });
         if let Some((writer, payload_type)) = writer {
-            let time = MediaTime::from_90khz(picture.time_90khz);
-            if picture.loses_a_packet {
-                let [_, _, _, _, time @ ..] = picture.time_90khz.to_be_bytes();
-                self.loss = Some(Loss { time, first: None });
+            if picture.loses_last_packet {
+                self.incomplete = Some(u32::try_from(picture.time_90khz)?);
             }
+            let time = MediaTime::from_90khz(picture.time_90khz);
             writer.write(payload_type, Instant::now(), time, picture.data)?;
         } else {
             tracing::debug!("the viewer takes no H.265");
@@ -385,8 +368,8 @@ impl Session {
                 "rpc" => self.rpc.id = Some(id),
                 "hidrpc" => self.handshake = Some(id),
                 "guest-terminal" => self.terminal.id = Some(id),
-                // The test chose the name.
-                _ => self.file.id = Some(id),
+                FILE_CHANNEL => self.file.id = Some(id),
+                _ => {}
             },
             str0m::Event::ChannelData(data) => self.on_message(&data),
             _ => {}
@@ -409,7 +392,7 @@ impl Session {
             } else {
                 Event::TerminalText(data)
             });
-        } else if self.file.id == Some(message.id) {
+        } else if self.file.id == Some(message.id) && message.binary {
             self.tell(Event::FileData(message.data.clone()));
         } else if self.handshake == Some(message.id) && message.binary && message.data == HANDSHAKE
         {
