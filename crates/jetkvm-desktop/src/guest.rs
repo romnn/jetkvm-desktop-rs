@@ -328,16 +328,15 @@ impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
         let Some(Held { text, cut, .. }) = target.read().await else {
             return;
         };
-        if text != *before {
-            if cut {
-                self.problem = Some(TOO_LONG_THERE);
-            } else if !text.is_empty() {
-                let Put::Taken = local.put(&text).await else {
-                    return;
-                };
-                self.shared = text;
-                self.problem = None;
-            }
+        // Of one that is cut, nothing tells whether it is new.
+        if cut {
+            self.problem = Some(TOO_LONG_THERE);
+        } else if !text.is_empty() && text != *before {
+            let Put::Taken = local.put(&text).await else {
+                return;
+            };
+            self.shared = text;
+            self.problem = None;
         }
         self.before = None;
     }
@@ -627,20 +626,22 @@ mod tests {
     /// one is shared again.
     #[tokio::test]
     async fn a_text_that_is_too_long_stays_where_it_is() {
-        let mut shared = Shared::new("here", "old");
+        let mut shared = Shared::new("", "a long one there");
         shared.target.limit = 8;
         shared.set(true, true).await;
-        shared.target.copy("a long one there");
+        assert_that!(*shared.problem.lock(), none());
+        // It begins like the one before.
+        shared.target.copy("a long one again");
         shared.set(false, true).await;
-        shared.assert("here", "a long one there");
+        shared.assert("", "a long one again");
         assert_that!(*shared.problem.lock(), some(eq(TOO_LONG_THERE)));
 
         shared.local.copy("a long one here");
         shared.set(true, true).await;
-        shared.set(false, true).await;
-        shared.assert("a long one here", "a long one there");
+        shared.assert("a long one here", "a long one again");
         assert_that!(*shared.problem.lock(), some(eq(TOO_LONG_HERE)));
 
+        shared.set(false, true).await;
         shared.local.copy("short");
         shared.set(true, true).await;
         shared.assert("short", "short");
