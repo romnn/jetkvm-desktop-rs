@@ -18,6 +18,8 @@ jetkvm-desktop
     For that, `tailscale status --json` has to work on your computer.
 - **The field at the bottom** takes any other address, such as one in another network or with
   another port.
+  The [log of OS Services](https://github.com/romnn/os-services/blob/main/docs/troubleshooting.md#logs)
+  names that of its computer.
 
 The viewer looks again every 30 seconds.
 What you turn off stays under **Found**, and the next search marks it **Not reachable**.
@@ -151,6 +153,7 @@ The picture, the sound and your input are encrypted.
 
 A JetKVM and OS Services each serve one viewer or browser at a time, and the last one to connect
 wins.
+Someone at the JetKVM still sees and controls the computer while you are connected directly.
 The picture then stops, and <kbd>Reconnect</kbd> takes the computer back.
 With both addresses, the viewer uses the other connection meanwhile.
 

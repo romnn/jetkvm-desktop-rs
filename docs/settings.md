@@ -90,9 +90,8 @@ Unless you name it with `-c`, a broker in it does not get your MQTT login, and i
 `jetkvm-desktop --help` has all of them, and `jetkvm-desktop machine --help` the commands for
 [power](jetkvm.md#from-a-terminal-or-a-script) and [the terminal](use.md#terminal).
 
-The default cipher takes the least of a JetKVM's processor:
-[about 10% less](../adr/0014-str0m-and-dimpl-come-from-forks.md) for each megabit than `aes128-gcm`,
-and 13% less than `aes256-gcm`.
+The default cipher, `aes128-cm`, takes
+[the least of a JetKVM's processor](../adr/0014-str0m-and-dimpl-come-from-forks.md).
 
 ## Environment variables
 

@@ -69,14 +69,14 @@ Not for:
 
 - **Administering Windows without a JetKVM.**
   Windows keeps some things from the direct way: its lock screen, its questions whether an app may
-  make changes, and the windows of programs that run as an administrator.
+  make changes, and input to programs that run as an administrator.
   [The guide of OS Services](https://github.com/romnn/os-services/blob/main/docs/direct.md#what-to-know-on-windows)
   has the details.
 - **Music through a JetKVM**, whose sound has speech quality and
   [does not play on Bluetooth](docs/sound.md#why-a-jetkvm-may-stay-silent).
   The direct way has neither limit.
 - **Several viewers at once.**
-  The last one to connect takes the place of the one before.
+  Each of the two ways has one, and the last one to connect takes its place.
 
 ## Install
 
@@ -110,6 +110,12 @@ Nobody has used the viewer on [some of these systems](#not-tried-yet) yet.
 
 ## Connect directly
 
+> [!WARNING]
+> Once OS Services runs, every computer in your Tailscale network can see and control the other
+> computer, without a password.
+> To allow only your own devices, see
+> [Who can connect](https://github.com/romnn/os-services/blob/main/docs/direct.md#who-can-connect) first.
+
 1. Install [Tailscale](https://tailscale.com/download) on both computers, and sign in to the same
    network.
 
@@ -125,29 +131,28 @@ Nobody has used the viewer on [some of these systems](#not-tried-yet) yet.
    brew install romnn/tap/os-services
    ```
 
-   **On Linux,** run these commands too, then restart the computer:
+   Without Homebrew on Linux, follow
+   [its guide](https://github.com/romnn/os-services/blob/main/docs/direct.md#without-homebrew), then go
+   on with step 4.
+
+   **On Linux,** let it see the screen and, on a Wayland desktop, type and click.
+   **Every program that you run there can then do that too.**
+   Over SSH, or with NVIDIA graphics,
+   [some steps differ](https://github.com/romnn/os-services/blob/main/docs/direct.md#on-linux).
 
    ```bash
-   # Lets it see the screen
    sudo "$(command -v ipkvm-os-services)" --install-linux-capture-access
    sudo usermod -aG ipkvm-capture "$USER"
 
-   # Only for a Wayland desktop: lets it use the keyboard and the mouse
+   # Only for Wayland
    sudo "$(command -v ipkvm-os-services)" --install-linux-input-access
    ```
 
-   [Its guide](https://github.com/romnn/os-services/blob/main/docs/direct.md#on-linux) says what
-   else these commands allow, and how to do without Homebrew.
-
-> [!WARNING]
-> After the next step, every computer in your Tailscale network can see and control the other computer,
-> without a password.
-> To allow only your own devices, see
-> [Who can connect](https://github.com/romnn/os-services/blob/main/docs/direct.md#who-can-connect).
+   Restart the computer.
 
 3. Start it there, now and each time you sign in.
 
-   **On Windows,** in **Terminal**, but not as an administrator:
+   **On Windows,** in **PowerShell**, but not as an administrator:
 
    ```powershell
    & "$env:LOCALAPPDATA\IP-KVM OS Services\ipkvm-os-services.exe" --install-service --serve
@@ -169,18 +174,16 @@ Nobody has used the viewer on [some of these systems](#not-tried-yet) yet.
    jetkvm-desktop
    ```
 
-   A window lists what it finds in your networks.
    Choose the other computer under **Found**.
-
-   If it is not there, run `tailscale ip -4` on the other computer, and give the address that it
-   prints, with port 8080:
+   If it is not there, give port 8080 and the address that `tailscale ip -4` prints on it, or
+   [the log](https://github.com/romnn/os-services/blob/main/docs/direct.md#on-a-mac) on a Mac:
 
    ```bash
    jetkvm-desktop 100.64.0.7:8080
    ```
 
-If there is no picture, the guide of OS Services says
-[what its log means](https://github.com/romnn/os-services/blob/main/docs/troubleshooting.md#a-direct-connection-does-not-work).
+If there is no picture, see
+[Troubleshooting](https://github.com/romnn/os-services/blob/main/docs/troubleshooting.md).
 
 ## Connect through a JetKVM
 
@@ -205,8 +208,9 @@ If there is no picture, the guide of OS Services says
 - **For the sound,** turn on audio in the JetKVM's web interface, under **Audio & Camera**.
 - **From another network,** the viewer reaches a JetKVM that is
   [in your Tailscale network](https://jetkvm.com/docs/networking/tailscale).
-- **For the clipboard and files,** install [OS Services](https://github.com/jetkvm/os-services) on
-  the other computer.
+- **For the clipboard and files,** turn on
+  [OS Services](https://jetkvm.com/docs/using-jetkvm/os-services) in the JetKVM's settings first, then
+  install it on the other computer.
 
 If macOS asks whether your terminal may find devices on your local network,
 [allow it](docs/connect.md#local-network-on-macos).
@@ -236,7 +240,6 @@ Then choose **office** in the window, or start it with `jetkvm-desktop office`.
 - **The JetKVM takes over** when the direct connection fails, and while you are not signed in there
   or Windows is locked.
   [Connect](docs/connect.md#directly-with-a-jetkvm-beside-it) says when it gives way again.
-- **Power control** always goes through the JetKVM.
 - **Settings → Preferred** in the side window chooses the JetKVM by hand.
 
 ## Documentation

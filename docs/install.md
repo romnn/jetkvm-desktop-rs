@@ -17,17 +17,16 @@ The viewer decodes the video with the first of these that works:
 1. Vulkan video
 2. NVDEC, on NVIDIA graphics
 3. VAAPI, on Intel and AMD graphics, with the libva of your system
-4. The processor.
-   At 60 pictures a second, it has 16.7 ms for each.
-   One core of an AMD Ryzen Threadripper 9960X
-   [took 6.6 to 8.5 ms](../adr/0011-software-decoding-is-the-last-backend.md#measurements) for a 4K
-   picture in H.265.
+4. The processor, which needs
+   [a fast core](../adr/0011-software-decoding-is-the-last-backend.md#measurements) for 4K at 60
+   pictures a second
 
 **Settings** in the side window names the decoder in use.
-If the picture is broken, or the viewer ends by itself, try it without the graphics card's decoder:
+If the picture is broken, or the viewer ends by itself, try the address that you used before
+without the graphics card's decoder:
 
 ```bash
-jetkvm-desktop --software-decoding office
+jetkvm-desktop --software-decoding 100.64.0.7:8080
 ```
 
 The windows still need Vulkan or OpenGL then.

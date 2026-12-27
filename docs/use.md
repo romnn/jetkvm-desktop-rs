@@ -20,7 +20,9 @@ Both go to the other computer while the viewer has the focus.
   When the other computer is a Mac too, <kbd>Control</kbd>+<kbd>C</kbd> does.
 - **Shortcuts that your own system takes,** such as <kbd>Alt</kbd>+<kbd>Tab</kbd> on many desktops,
   stay on your computer.
-- **With several monitors,** you see the main one directly, and the pointer stays on it.
+- **With several monitors,** you see one directly, and the pointer stays on it.
+  On Windows and a Mac, that is the main one.
+  On Linux, [it depends on the desktop](https://github.com/romnn/os-services/blob/main/docs/direct-details.md#the-picture).
   Behind a JetKVM, this needs [this fork of OS Services](https://github.com/romnn/os-services) on
   the other computer, with Wayland, or with X11 on NVIDIA graphics.
 
@@ -49,14 +51,15 @@ To get it back:
 
 These need OS Services on the other computer: [this fork](https://github.com/romnn/os-services) for
 a direct connection, or [any](https://github.com/jetkvm/os-services) behind a JetKVM.
-Behind a JetKVM, OS Services asks on the other computer once whether to allow the JetKVM.
+Behind a JetKVM, turn on **Enable OS Services** in its settings first.
+OS Services then asks on the other computer once whether to allow the JetKVM.
 Compare the fingerprint that it shows with the one in **Settings**.
 
 ### Clipboard
 
-- **Click into the viewer,** and the text that you copied on your computer is on the other one too.
-- **Click into a window of your own computer,** and the text that you copied on the other one is on
-  its clipboard.
+- **When the viewer gets the focus,** or connects while it has it, the text that you copied on your
+  computer goes to the other one.
+- **When it loses the focus,** the text that you copied on the other one comes back.
 
 > [!WARNING]
 > The viewer sends any text on your clipboard, passwords included, unless it is marked as secret.
