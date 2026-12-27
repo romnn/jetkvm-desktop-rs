@@ -49,8 +49,8 @@ impl Reach {
         })
     }
 
-    /// Returns the position of the mouse for a pixel of the picture, given as fractions of the way
-    /// from its first to its last one; a pixel outside goes to the nearest edge.
+    /// Returns the position of the mouse for a point of the picture, given as fractions of its width
+    /// and height; a point outside goes to the nearest edge.
     pub fn position(self, x: f64, y: f64) -> (AbsoluteCoordinate, AbsoluteCoordinate) {
         (self.horizontal.at(x), self.vertical.at(y))
     }
@@ -133,25 +133,47 @@ mod tests {
     }
 
     /// In a picture shown at its own size, the pointer reaches the very pixel it is on, from the first
-    /// to the last, whether the target rounds the position down to a pixel, as it does with a USB
-    /// mouse, or to the nearest one, as OS Services does with X11.
+    /// to the last, wherever the display is among others of any width: a target that spreads the mouse
+    /// over all of them rounds down to a pixel, and OS Services with X11 rounds to the nearest one.
     #[gtest]
-    fn every_pixel_can_be_reached() {
-        for size in [800, 1920, 3840] {
-            let frame = FrameSize {
-                width: size,
-                height: size,
+    fn every_pixel_can_be_reached() -> googletest::Result<()> {
+        for (before, width, after) in [
+            (0, 800, 0),
+            (0, 1920, 0),
+            (0, 3840, 0),
+            (0, 3840, 1920),
+            (3840, 1920, 0),
+            (1366, 2560, 1080),
+        ] {
+            let desktop = before + width + after;
+            // As OS Services names the display
+            let first = |pixel: u32| (pixel * 32768).div_ceil(desktop);
+            let [start, end] = [first(before), first(before + width) - 1];
+            let [start, end] = [u16::try_from(start)?, u16::try_from(end)?];
+            let reach = Reach {
+                horizontal: Span::new(start.to_be_bytes(), end.to_be_bytes()).or_fail()?,
+                vertical: Span::ALL,
             };
-            let length = f32::from(u16::try_from(size).unwrap_or(u16::MAX));
+            let frame = FrameSize {
+                width,
+                height: width,
+            };
+            let length = f32::from(u16::try_from(width)?);
             let viewport = Viewport::fit(frame, length, length);
-            for pixel in 0..size {
+            for pixel in 0..width {
                 let (x, y) = viewport.fraction_at(pixel.into(), pixel.into());
-                let (position, _) = sent(Reach::ALL, x, y);
-                let position = u32::from(position);
-                expect_that!(position * size / 32768, eq(pixel));
-                expect_that!((position * (size - 1) + 16383) / 32767, eq(pixel));
+                let (x, y) = sent(reach, x, y);
+                let place = format!("{pixel} of {before}+{width}+{after}");
+                expect_that!(
+                    u32::from(x) * desktop / 32768,
+                    eq(before + pixel),
+                    "{place}"
+                );
+                let nearest = (u32::from(y) * (width - 1) + 16383) / 32767;
+                expect_that!(nearest, eq(pixel), "{place}");
             }
         }
+        Ok(())
     }
 
     /// Without a message, and with one that makes no sense, the picture is the whole desktop.

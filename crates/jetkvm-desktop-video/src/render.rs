@@ -56,12 +56,19 @@ impl Viewport {
         along(x, self.x, self.width) && along(y, self.y, self.height)
     }
 
-    /// Returns which of the viewport's pixels `(x, y)` lies in, as fractions per axis: `0.0` for the
-    /// first pixel, `1.0` for the last one, and beyond them outside the viewport.
+    /// Returns where the viewport's pixel at `(x, y)` lies in it, as fractions per axis: `0.0` for the
+    /// first pixel and before it, `1.0` for the last one and beyond it, and the middle of the others.
     #[must_use]
     pub fn fraction_at(&self, x: f64, y: f64) -> (f64, f64) {
         let along = |at: f64, start: f32, length: f32| {
-            (at - f64::from(start)).floor() / (f64::from(length) - 1.0)
+            let (pixel, length) = ((at - f64::from(start)).floor(), f64::from(length));
+            if pixel <= 0.0 {
+                0.0
+            } else if pixel >= length - 1.0 {
+                1.0
+            } else {
+                (pixel + 0.5) / length
+            }
         };
         (along(x, self.x, self.width), along(y, self.y, self.height))
     }
@@ -1284,5 +1291,15 @@ mod tests {
         }
         assert_that!(viewport.fraction_at(200.9, 0.0), eq((0.0, 0.0)));
         assert_that!(viewport.fraction_at(1799.0, 899.0), eq((1.0, 1.0)));
+        assert_that!(
+            viewport.fraction_at(999.0, 450.0),
+            eq((799.5 / 1600.0, 450.5 / 900.0))
+        );
+
+        // A single pixel is the first and the last one.
+        let single = Viewport::fit(frame, 2.0, 1.0);
+        assert_that!(single.height, eq(1.0));
+        assert_that!(single.fraction_at(0.0, -5.0), eq((0.0, 0.0)));
+        assert_that!(single.fraction_at(1.0, 5.0), eq((1.0, 1.0)));
     }
 }
