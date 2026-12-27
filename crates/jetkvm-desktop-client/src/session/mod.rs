@@ -13,6 +13,7 @@ mod input;
 mod intake;
 mod statistics;
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -20,6 +21,7 @@ use std::sync::mpsc::{SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt as _, StreamExt as _};
+use semver::Version;
 use serde_json::Value;
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 use str0m::channel::{ChannelConfig, ChannelData, ChannelId, Reliability};
@@ -349,6 +351,19 @@ pub enum ConnectError {
     /// A signaling message was malformed.
     #[error("malformed signaling message")]
     Signal(#[from] signaling::SignalError),
+    /// OS Services has another major version than this viewer, and so another direct protocol.
+    #[error(
+        "OS Services on the target is version {service} and this viewer is {viewer}. \
+         Update {outdated}"
+    )]
+    OtherProtocol {
+        /// The version of OS Services.
+        service: Version,
+        /// The version of this viewer.
+        viewer: Version,
+        /// The one of the two with the lower version, in words.
+        outdated: &'static str,
+    },
     /// A step of the setup did not finish in time.
     #[error("the connection setup stalled for {SETUP_STEP_TIMEOUT:?}")]
     Timeout,
@@ -545,6 +560,10 @@ impl Session {
             })
             .await?;
         tracing::info!(%device_version, "signaling connected");
+        // The version of a JetKVM is that of its firmware, which says nothing about this.
+        if kind == Kind::Computer {
+            check_protocol(&device_version, env!("CARGO_PKG_VERSION"))?;
+        }
 
         // Offer, with the one host candidate inside it
         // Media goes the way signaling works, whichever address the name lists first.
@@ -1653,6 +1672,26 @@ async fn open_signaling(
     }
 }
 
+/// Refuses OS Services of version `service` if this `viewer` has another major one, which stands for
+/// the protocol of a direct connection.
+///
+/// A version that cannot be read is no reason to refuse.
+fn check_protocol(service: &str, viewer: &str) -> Result<(), ConnectError> {
+    let (Ok(service), Ok(viewer)) = (Version::parse(service), Version::parse(viewer)) else {
+        return Ok(());
+    };
+    let outdated = match service.major.cmp(&viewer.major) {
+        Ordering::Equal => return Ok(()),
+        Ordering::Less => "OS Services there",
+        Ordering::Greater => "the viewer",
+    };
+    Err(ConnectError::OtherProtocol {
+        service,
+        viewer,
+        outdated,
+    })
+}
+
 async fn next_signal(socket: &mut WebSocket) -> Result<DeviceSignal, ConnectError> {
     let ended = loop {
         match socket.next().await {
@@ -1835,13 +1874,30 @@ mod tests {
         Ok(())
     }
 
+    /// OS Services needs the major version of this viewer, unless its version cannot be read.
+    #[gtest]
+    fn a_major_version_speaks_one_protocol() {
+        for (service, viewer, expected) in [
+            ("1.4.0", "1.0.3", None),
+            ("2.1.0", "1.0.3", Some("the viewer")),
+            ("1.0.3-dev202612222231", "2.1.0", Some("OS Services there")),
+            ("unknown", "1.0.3", None),
+        ] {
+            let refused = match check_protocol(service, viewer) {
+                Err(ConnectError::OtherProtocol { outdated, .. }) => Some(outdated),
+                _ => None,
+            };
+            expect_that!(refused, eq(expected), "{service} and {viewer}");
+        }
+    }
+
     /// A computer says in its first message that it is one, and is then asked for no video unless
-    /// the caller takes it; a JetKVM always is.
+    /// the caller takes it; a JetKVM always is, whatever its version.
     #[gtest]
     #[tokio::test]
     async fn a_computer_is_asked_for_video_only_if_it_is_taken() -> googletest::Result<()> {
-        let jetkvm = json!({"deviceVersion": "0.0.0"});
-        let computer = json!({"deviceVersion": "0.0.0", "source": "guest"});
+        let jetkvm = json!({"deviceVersion": "999.0.0"});
+        let computer = json!({"deviceVersion": env!("CARGO_PKG_VERSION"), "source": "guest"});
         for (metadata, video_from_computer, has_video) in [
             (&jetkvm, false, true),
             (&computer, false, false),

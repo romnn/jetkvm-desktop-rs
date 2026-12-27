@@ -45,14 +45,20 @@ pub(crate) struct Seat {
     /// What the device names as the source of its picture before a session, which only a computer
     /// does.
     pub(crate) source: Option<&'static str>,
+    version: String,
 }
 
 impl Seat {
-    pub(crate) fn new(entered: mpsc::UnboundedSender<Viewer>, computer: bool) -> Self {
+    pub(crate) fn new(
+        entered: mpsc::UnboundedSender<Viewer>,
+        computer: bool,
+        version: String,
+    ) -> Self {
         Self {
             taken: Mutex::default(),
             entered,
             source: computer.then_some("guest"),
+            version,
         }
     }
 
@@ -105,7 +111,7 @@ pub(crate) async fn serve(stream: TcpStream, lock: Arc<Lock>, seat: &Seat) -> ey
         Err(tungstenite::Error::Http(_)) => return Ok(()),
         Err(err) => return Err(err.into()),
     };
-    let metadata = json!({"deviceVersion": "0.0.0", "source": seat.source});
+    let metadata = json!({"deviceVersion": seat.version, "source": seat.source});
     let metadata = json!({"type": "device-metadata", "data": metadata});
     signaling.send(Message::text(metadata.to_string())).await?;
 

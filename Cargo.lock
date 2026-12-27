@@ -2195,6 +2195,7 @@ dependencies = [
  "jetkvm-desktop-device",
  "parking_lot 0.13.0",
  "rumqttc",
+ "semver",
  "serde",
  "serde_json",
  "socket2",

@@ -41,6 +41,9 @@ pub struct DeviceOptions {
     pub password: Option<String>,
     /// Whether it is a computer that runs OS Services itself, rather than a JetKVM.
     pub computer: bool,
+    /// The version it names, of its firmware or of OS Services; by default that of this crate, which
+    /// a viewer of the same build gets along with.
+    pub version: String,
 }
 
 impl Default for DeviceOptions {
@@ -49,6 +52,7 @@ impl Default for DeviceOptions {
             address: (Ipv4Addr::LOCALHOST, 0).into(),
             password: None,
             computer: false,
+            version: env!("CARGO_PKG_VERSION").into(),
         }
     }
 }
@@ -76,7 +80,7 @@ impl Device {
         let address = socket.local_addr()?;
         let (entered, viewers) = mpsc::unbounded_channel();
         let lock = Arc::new(Lock::new(options.password));
-        let seat = Arc::new(Seat::new(entered, options.computer));
+        let seat = Arc::new(Seat::new(entered, options.computer, options.version));
         let mut listener = JoinSet::new();
         listener.spawn(listen(socket, lock, seat));
         Ok(Self {

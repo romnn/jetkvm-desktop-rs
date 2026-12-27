@@ -252,6 +252,10 @@ impl Link<'_> {
                     Next::Stop("what answers there asks for a password".into()),
                     false,
                 ),
+                // Another try helps only once the user has updated one of the two.
+                Attempt::Failed(err @ ConnectError::OtherProtocol { .. }) => {
+                    (Next::Stop(err.to_string()), false)
+                }
                 // A login the device refuses expired, or a login elsewhere replaced it; either
                 // way only a new password helps.
                 Attempt::Failed(ConnectError::PasswordRequired) => (
@@ -777,8 +781,8 @@ mod tests {
         ) -> googletest::Result<Self> {
             let options = DeviceOptions {
                 address,
-                password: None,
                 computer,
+                ..DeviceOptions::default()
             };
             let mut device = Device::start(options).await?;
             let address = device.address();
@@ -1094,6 +1098,44 @@ mod tests {
 
         expect_that!(reconnect.or_fail()?.send(()), ok(eq(())));
         expect_that!(direct.next().await?, eq(&Seen::Viewer));
+        Ok(())
+    }
+
+    /// OS Services with another major version is left alone, and the JetKVM is in use, until the user
+    /// has updated it and asks for another try.
+    #[gtest]
+    #[tokio::test]
+    async fn another_major_version_is_not_used() -> googletest::Result<()> {
+        let jetkvm = StandIn::jetkvm().await?;
+        let options = DeviceOptions {
+            computer: true,
+            version: "999.0.0".into(),
+            ..DeviceOptions::default()
+        };
+        let direct = Device::start(options).await?;
+        let address = direct.address();
+        let mut app = App::connect(jetkvm.address, Some(address))?;
+
+        let (reason, reconnect) = app
+            .next(|event| match event {
+                UserEvent::Status(Way::Direct, Status::Stopped { reason, reconnect }) => {
+                    Some((reason, reconnect))
+                }
+                _ => None,
+            })
+            .await?;
+        let expected = concat!(
+            "OS Services on the target is version 999.0.0 and this viewer is ",
+            env!("CARGO_PKG_VERSION"),
+            ". Update the viewer"
+        );
+        expect_that!(reason, eq(expected));
+        drop(direct);
+        app.session(Way::JetKvm).await?;
+
+        let _updated = StandIn::os_services(address, true, true).await?;
+        expect_that!(reconnect.or_fail()?.send(()), ok(eq(())));
+        app.session(Way::Direct).await?;
         Ok(())
     }
 
