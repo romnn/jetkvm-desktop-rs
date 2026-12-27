@@ -96,21 +96,17 @@ async fn wait_for_offer(session: &Session) -> eyre::Result<()> {
     if video.offers_terminal() {
         return Ok(());
     }
-    eyre::bail!(match Services::of(&video) {
-        Services::Off => "OS Services is off in the device's settings".to_owned(),
-        Services::AwaitingApproval { fingerprint } => format!(
-            "OS Services waits for approval on the target, for the device with the \
-             fingerprint {fingerprint}"
-        ),
-        Services::NotConnected => "OS Services is not connected to the device".to_owned(),
+    let problem = Services::of(&video).problem();
+    eyre::bail!(problem.unwrap_or_else(|| {
         // Without a JetKVM in between, nothing reports the state of OS Services.
-        Services::Connected if video.os_services.is_none() => {
+        if video.os_services.is_none() {
             "OS Services on the target offers no terminal: it has to be started with --terminal, \
              which older versions lack"
-                .to_owned()
+                .into()
+        } else {
+            "the target's OS Services offers no terminal".into()
         }
-        Services::Connected => "the target's OS Services offers no terminal".to_owned(),
-    })
+    }))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

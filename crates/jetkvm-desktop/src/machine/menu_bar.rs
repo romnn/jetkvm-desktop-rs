@@ -10,7 +10,7 @@ use winit::event_loop::{EventLoopBuilder, EventLoopProxy};
 use winit::platform::macos::EventLoopBuilderExtMacOS as _;
 
 use super::{Picked, label};
-use crate::UserEvent;
+use crate::{NAME, UserEvent};
 
 /// A click on an item of the menu bar.
 #[derive(Debug)]
@@ -51,13 +51,13 @@ impl Menu {
         })));
         let bar = muda::Menu::new();
         // macOS names the first menu after the app.
-        let app = Submenu::new("JetKVM", true);
+        let app = Submenu::new(NAME, true);
         let machine = Submenu::new("Machine", false);
         let view = Submenu::new("View", true);
         let side_window = MenuItem::new("Statistics", true, None);
         // The predefined item ends the process without the app closing its windows first.
         let command_q = Accelerator::new(Modifiers::META, Code::KeyQ);
-        let quit = MenuItem::new("Quit JetKVM", true, Some(command_q));
+        let quit = MenuItem::new(format!("Quit {NAME}"), true, Some(command_q));
         let built = app
             .append_items(&[
                 &PredefinedMenuItem::about(None, None),

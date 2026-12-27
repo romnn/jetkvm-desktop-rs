@@ -56,7 +56,7 @@ changelog:
 homebrew_casks:
     - name: *bin
       ids: [*bin]
-      description: "A native desktop client for JetKVM devices."
+      description: "Shows and controls another computer, with or without a JetKVM."
       custom_block: |
           os macos: "darwin", linux: "linux"
 

@@ -23,6 +23,7 @@ across a tailnet, which carries no multicast.
   another DNS than the tailnet's answers.
 - **What was found stays where it is** while the window is open, and new machines come last.
   A list in order would move a row away under the pointer.
+  One that a whole search does not reach says so in its place.
 - **The window and the viewer are two stages of one event loop.**
   The viewer starts with one known target, as it does when that is named on the command line.
 - **All windows share one instance of the graphics driver.**

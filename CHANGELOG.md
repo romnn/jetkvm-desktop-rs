@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-- **A native window that shows a JetKVM's screen** and sends your keyboard, mouse and scroll wheel
-  to the target.
+- **A native window that shows another computer's screen,** directly or through a JetKVM, and sends
+  your keyboard, mouse and scroll wheel there.
   On a Mac, <kbd>Command</kbd>+<kbd>C</kbd> copies on the target, since <kbd>Command</kbd> acts as
   Control, and <kbd>Control</kbd> becomes the target's Super key.
   The address may be the device's URL as the browser shows it, such as `http://jetkvm.local/`.
@@ -84,6 +84,7 @@
   The window says why the connection ended, in the target's own words where it has some.
 - **Devices with a password.** The window asks for it, logs in, and asks again when the device
   ends the login.
+  Beside a direct connection, it asks once you choose the JetKVM in the settings.
 - **Scaling algorithms to choose from,** in the settings or with `--scaling`: `bilinear`, the
   default, `area`, `bicubic` and `lanczos`, so a 4K picture in a small window need not alias.
 - **The device encrypts media with its cheapest cipher,** AES-128 in counter mode, which cost it

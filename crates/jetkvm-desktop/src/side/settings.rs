@@ -8,6 +8,7 @@ use jetkvm_desktop_video::Scaling;
 use super::snapshot::{Action, Snapshot, Stream};
 use super::theme::{self, Face, Palette, mix};
 use super::view::{INSET, TEXT, floating, list, write, write_short};
+use crate::NAME;
 use crate::audio::AudioStatus;
 use crate::audio::microphone::{Light, Switch};
 use crate::guest::{LOW_VIDEO_RATE, Services, video_rate_name};
@@ -316,7 +317,7 @@ fn hint(status: &Status) -> Option<String> {
     }
     Some(match &status.moonlight {
         Some(err) => format!("Play on a TV here. The Moonlight app cannot: {err}."),
-        None => "Play on a TV here, or open the Moonlight app on one and choose JetKVM.".into(),
+        None => format!("Play on a TV here, or open the Moonlight app on one and choose {NAME}."),
     })
 }
 

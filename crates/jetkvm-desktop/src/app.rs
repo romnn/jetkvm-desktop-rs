@@ -653,8 +653,20 @@ impl App {
         self.session.take().into_iter().chain(hardware)
     }
 
+    /// Whether the user has begun to type the JetKVM's password in the viewer.
+    ///
+    /// Where the direct way comes up meanwhile, the prompt stays until that is done, and the target
+    /// gets no input, which would be the rest of the password.
+    fn types_password(&self) -> bool {
+        !self.password.is_empty() && matches!(self.statuses.jetkvm, Status::PasswordRequired { .. })
+    }
+
+    fn takes_input(&self) -> bool {
+        self.input_ready && !self.types_password()
+    }
+
     fn send(&self, message: ClientMessage) {
-        if let Some(session) = self.session.as_ref().filter(|_| self.input_ready) {
+        if let Some(session) = self.session.as_ref().filter(|_| self.takes_input()) {
             session.send_hid(message);
         }
     }
@@ -676,7 +688,7 @@ impl App {
     /// Returns where the picture on screen is drawn, if the pointer is on it and the target takes
     /// input.
     fn picture_at_pointer(&self) -> Option<Viewport> {
-        self.shown().filter(|_| self.input_ready)?;
+        self.shown().filter(|_| self.takes_input())?;
         let position = self.pointer.position?;
         let viewport = self.view.as_ref()?.viewport()?;
         viewport
@@ -730,22 +742,21 @@ impl App {
     }
 
     fn on_dropped_file(&mut self, path: std::path::PathBuf) {
-        let receives = self.video_state.guest_file.is_some_and(|file| file.receive);
-        let Some(session) = self.session.as_ref().filter(|_| receives) else {
-            tracing::info!(path = %path.display(), "the target does not take files now");
-            return;
-        };
         let id = self.next_transfer;
         self.next_transfer += 1;
-        let transfer = crate::guest::start_transfer(
-            id,
-            path,
-            &self.transfer_turns,
-            session,
-            &self.runtime,
-            &self.proxy,
-        );
-        self.transfers.push(transfer);
+        let taken = guest::takes_files(&self.video_state);
+        self.transfers.push(match (&self.session, taken) {
+            (None, _) => Transfer::refused(id, &path, "there is no connection".into()),
+            (Some(_), Err(reason)) => Transfer::refused(id, &path, reason),
+            (Some(session), Ok(())) => guest::start_transfer(
+                id,
+                path,
+                &self.transfer_turns,
+                session,
+                &self.runtime,
+                &self.proxy,
+            ),
+        });
     }
 
     fn on_key(&self, event: &KeyEvent) {
@@ -937,8 +948,7 @@ impl App {
         match choice {
             Choice::Reconnect => self.reconnect(self.shown_way()),
             Choice::LogIn(entered) => {
-                let status = self.statuses.of_mut(self.shown_way());
-                if let Status::PasswordRequired { password, .. } = status {
+                if let Status::PasswordRequired { password, .. } = &mut self.statuses.jetkvm {
                     answer(password, entered);
                 }
             }
@@ -1028,15 +1038,12 @@ impl App {
     fn panels(&mut self, context: &egui::Context) -> Option<Choice> {
         let mut choice = None;
         let mut below = 0.0;
-        if let Status::PasswordRequired { reason, password } = self.statuses.of(self.shown_way()) {
-            if let Some(entered) = prompts::password(
-                context,
-                reason.as_deref(),
-                password.is_some(),
-                &mut self.password,
-            ) {
-                choice = Some(Choice::LogIn(entered));
-            }
+        if let Status::PasswordRequired { reason, password } = &self.statuses.jetkvm
+            && (self.shown_way() == Way::JetKvm || self.types_password())
+        {
+            let (reason, enabled) = (reason.as_deref(), password.is_some());
+            choice =
+                prompts::password(context, reason, enabled, &mut self.password).map(Choice::LogIn);
         } else if let Stream::Absent(absence) = self.stream() {
             let remedy = self.remedy();
             let text = remedy.as_ref().map(|remedy| match remedy {
@@ -1138,8 +1145,9 @@ impl View {
         instance: &wgpu::Instance,
         acceleration: Acceleration,
     ) -> color_eyre::eyre::Result<(Self, VideoContext)> {
-        let window =
-            Arc::new(event_loop.create_window(Window::default_attributes().with_title("JetKVM"))?);
+        let window = Arc::new(
+            event_loop.create_window(Window::default_attributes().with_title(crate::NAME))?,
+        );
         let surface = instance.create_surface(Arc::clone(&window))?;
         let adapter = runtime.block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,

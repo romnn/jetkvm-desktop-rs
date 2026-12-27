@@ -1,4 +1,4 @@
-//! A native desktop client for JetKVM devices.
+//! A viewer that shows and controls another computer, directly or through a JetKVM.
 //!
 //! Three threads share the work: a tokio runtime runs the session, a decoder thread
 //! decodes video, and the main thread owns the window, draws, and forwards input.
@@ -50,10 +50,13 @@ use crate::machine::command::MachineOptions;
 use crate::pipeline::DecoderOutput;
 use crate::ways::Way;
 
+/// The name of the app in the windows, the menu bar and the list of a TV.
+pub const NAME: &str = env!("CARGO_PKG_NAME");
+
 /// How long quitting waits for work that has not ended.
 const QUIT_PATIENCE: Duration = Duration::from_millis(200);
 
-/// Connects to a JetKVM and shows its screen.
+/// Shows and controls another computer, directly over Tailscale or through a JetKVM.
 #[derive(Debug, clap::Parser)]
 #[command(version)]
 struct Options {
@@ -63,9 +66,10 @@ struct Options {
     /// directory or the user's own `jetkvm-desktop/config.toml`.
     #[arg(short, long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
-    /// The name of a connection in the settings file, or the device's address, such as
-    /// `192.168.1.50`, `jetkvm.local:8080` or the URL of its web page, `http://jetkvm.local/`.
-    /// Without it, a window shows the machines there are to choose from.
+    /// The name of a connection in the settings file, the address of a JetKVM, such as
+    /// `192.168.1.50` or the URL of its web page, `http://jetkvm.local/`, or that of a computer that
+    /// runs OS Services, such as `office.example.ts.net:8080`.
+    /// Without it, a window lists the machines that it finds.
     #[arg(env = "JETKVM_ADDRESS")]
     address: Option<String>,
     /// The address of OS Services on the computer behind the JetKVM, such as

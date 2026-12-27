@@ -1,6 +1,6 @@
 [package]
 name = "jetkvm-desktop"
-description = "A native desktop client for JetKVM devices"
+description = "Shows and controls another computer, with or without a JetKVM"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

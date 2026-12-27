@@ -15,12 +15,9 @@ use parking_lot::Mutex;
 use tokio::sync::watch;
 use winit::event_loop::EventLoopProxy;
 
-use crate::UserEvent;
 use crate::audio::codec::Decoder;
 use crate::audio::resample::Resampler;
-
-/// The name the TVs show.
-const NAME: &str = "JetKVM";
+use crate::{NAME, UserEvent};
 
 /// This computer's identity to the TVs and the paired ones, in the folder the system has for
 /// what programs keep, and the folder for the same of the TVs that need no app.

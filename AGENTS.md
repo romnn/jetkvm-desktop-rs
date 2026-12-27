@@ -1,7 +1,7 @@
 # Agent instructions
 
-`jetkvm-desktop` is a native desktop client for JetKVM devices, in these crates, each named with the
-`jetkvm-desktop` prefix:
+`jetkvm-desktop` shows and controls another computer, directly over Tailscale or through a JetKVM.
+It has these crates, each named with the `jetkvm-desktop` prefix:
 
 - `crates/jetkvm-desktop-client`: the device protocol, from login and WebRTC to HID input and the
   OS Services channels.

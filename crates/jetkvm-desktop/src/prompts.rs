@@ -61,7 +61,9 @@ pub fn missing_input(context: &egui::Context, input: GuestInput) -> f32 {
         } => (
             "The target takes no keyboard or mouse yet.",
             "On Linux, run OS Services there with sudo and --install-linux-input-access, then \
-             sign in again. On a Mac, allow it under Accessibility.",
+             sign in again. On a Mac, allow it under Privacy & Security: System & App Protection \
+             Override, which is Device Control and Data Access before macOS 27.3 and \
+             Accessibility before macOS 27.",
         ),
     };
     let palette = Palette::of(egui::Theme::Dark);

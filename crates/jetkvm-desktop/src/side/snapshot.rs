@@ -197,9 +197,14 @@ impl WayState {
                 gave_up: true,
                 ..with_problem("Disconnected", reason)
             },
-            Status::PasswordRequired { .. } => {
-                with_problem("Locked", "it asks for its password once you choose it")
-            }
+            Status::PasswordRequired {
+                reason: Some(reason),
+                password: None,
+            } => with_problem("Locked", reason),
+            Status::PasswordRequired { .. } => with_problem(
+                "Locked",
+                "choose JetKVM under Preferred to enter its password",
+            ),
         }
     }
 }
@@ -299,6 +304,7 @@ mod tests {
     use crate::reach::Reach;
     use googletest::prelude::*;
     use jetkvm_desktop_client::state::OsServices;
+    use tokio::sync::oneshot;
 
     const CONNECTED: Status = Status::Connected { failure: None };
 
@@ -371,7 +377,11 @@ mod tests {
             failure: Some("connection refused".into()),
         };
         let locked = Status::PasswordRequired {
-            reason: None,
+            reason: Some("wrong password".into()),
+            password: Some(oneshot::channel().0),
+        };
+        let locked_out = Status::PasswordRequired {
+            reason: Some("too many failed attempts".into()),
             password: None,
         };
         for (way, status, in_use, preference, name, problem) in [
@@ -392,7 +402,15 @@ mod tests {
                 false,
                 Automatic,
                 "Locked",
-                Some("It asks for its password once you choose it."),
+                Some("Choose JetKVM under Preferred to enter its password."),
+            ),
+            (
+                Way::JetKvm,
+                &locked_out,
+                false,
+                Automatic,
+                "Locked",
+                Some("Too many failed attempts."),
             ),
         ] {
             let expected = WayState {

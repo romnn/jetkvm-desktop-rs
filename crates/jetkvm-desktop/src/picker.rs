@@ -37,6 +37,9 @@ const PAUSE: Duration = Duration::from_secs(30);
 /// How long a frame that found nothing to draw on waits before it tries again.
 const RETRY: Duration = Duration::from_millis(100);
 
+/// What stands beside a machine that does not answer.
+const NOT_REACHABLE: &str = "Not reachable";
+
 /// News of the search.
 #[derive(Debug)]
 pub enum Finding {
@@ -44,7 +47,7 @@ pub enum Finding {
     Connection { index: usize, reachable: bool },
     /// A machine answered.
     Machine(Machine),
-    /// Every place was looked at once.
+    /// Every place was looked at once more.
     Everywhere,
 }
 
@@ -132,7 +135,7 @@ impl<'a> Picker<'a> {
                 }
             }
             Finding::Machine(machine) => self.machines.add(machine),
-            Finding::Everywhere => self.machines.searched = true,
+            Finding::Everywhere => self.machines.searches += 1,
         }
         self.redraw();
     }
@@ -226,7 +229,7 @@ impl Open {
         instance: &wgpu::Instance,
     ) -> eyre::Result<Self> {
         let attributes = Window::default_attributes()
-            .with_title("JetKVM")
+            .with_title(crate::NAME)
             .with_inner_size(SIZE)
             .with_min_inner_size(LEAST_SIZE);
         let window = Arc::new(event_loop.create_window(attributes)?);
@@ -268,9 +271,17 @@ struct Machines {
     /// What was found besides.
     /// None of them goes again, and new ones come last, so that no row moves away under the
     /// pointer.
-    found: Vec<Machine>,
-    /// Whether the search has looked everywhere once.
-    searched: bool,
+    found: Vec<Found>,
+    /// How many times the search has looked everywhere.
+    searches: u32,
+}
+
+/// A machine that answered the search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Found {
+    machine: Machine,
+    /// How many searches were over when it answered last.
+    answered: u32,
 }
 
 /// A connection in the settings file.
@@ -302,10 +313,20 @@ impl Machines {
         let is_known = connected.any(|address| {
             *address == machine.address || Some(address) == machine.by_name.as_ref()
         });
-        let mut found = self.found.iter();
-        if !is_known && !found.any(|other| other.address == machine.address) {
-            self.found.push(machine);
+        if is_known {
+            return;
         }
+        let answered = self.searches;
+        let mut found = self.found.iter_mut();
+        match found.find(|found| found.machine.address == machine.address) {
+            Some(found) => found.answered = answered,
+            None => self.found.push(Found { machine, answered }),
+        }
+    }
+
+    /// Whether `found` answered the last whole search, or the one that is under way.
+    fn answers(&self, found: &Found) -> bool {
+        found.answered + 1 >= self.searches
     }
 }
 
@@ -412,19 +433,20 @@ fn choose(ui: &mut Ui, machines: &Machines, palette: &Palette) -> Option<String>
         .map(|Connection { known, reachable }| Row {
             name: &known.name,
             state: match reachable {
-                Some(false) => "Not reachable",
+                Some(false) => NOT_REACHABLE,
                 Some(true) | None => "",
             },
             target: known.name.clone(),
         })
         .collect();
-    let found = machines.found.iter().map(|machine| Row {
-        name: &machine.name,
-        state: match machine.kind {
+    let found = machines.found.iter().map(|found| Row {
+        name: &found.machine.name,
+        state: match found.machine.kind {
+            _ if !machines.answers(found) => NOT_REACHABLE,
             Kind::JetKvm => "JetKVM",
             Kind::Computer => "Computer",
         },
-        target: machine.address.to_string(),
+        target: found.machine.address.to_string(),
     });
     let found: Vec<_> = found.collect();
     let nothing = connections.is_empty() && machines.found.is_empty();
@@ -439,7 +461,7 @@ fn choose(ui: &mut Ui, machines: &Machines, palette: &Palette) -> Option<String>
             }
         }
     }
-    let hint = match (machines.searched, nothing) {
+    let hint = match (machines.searches > 0, nothing) {
         (false, _) => "Looking for machines…",
         (true, true) => "No machine found. Enter its address below.",
         (true, false) => return picked,
@@ -558,6 +580,30 @@ mod tests {
         Ok(())
     }
 
+    /// A machine that a whole search did not reach stays in its place and says so, until it answers
+    /// again.
+    #[gtest]
+    fn a_machine_that_is_gone_says_so() -> eyre::Result<()> {
+        let mut machines = machines()?;
+        let answers = |machines: &Machines| -> Vec<bool> {
+            let found = machines.found.iter();
+            found.map(|found| machines.answers(found)).collect()
+        };
+        let other = || machine("192.0.2.77", "192.0.2.77", None);
+
+        // The search that found both ends, and only one answers the next.
+        machines.searches += 1;
+        machines.add(other()?);
+        expect_that!(answers(&machines), elements_are![eq(&true), eq(&true)]);
+        machines.searches += 1;
+        expect_that!(answers(&machines), elements_are![eq(&false), eq(&true)]);
+
+        // Back in the search after that, before it is over
+        machines.add(machine("lab", "100.64.0.7:8080", None)?);
+        expect_that!(answers(&machines), elements_are![eq(&true), eq(&true)]);
+        Ok(())
+    }
+
     /// Writes the window's states, light and dark, to `target/picker`.
     #[test]
     #[ignore = "draws on a GPU, for a person to look at"]
@@ -566,9 +612,13 @@ mod tests {
         std::fs::create_dir_all(&directory)?;
         let gpu = Gpu::new(wgpu::Features::empty())?;
         let mut searched = machines()?;
-        searched.searched = true;
+        searched.searches = 1;
+        let mut gone = machines()?;
+        gone.searches = 1;
+        gone.add(machine("192.0.2.77", "192.0.2.77", None)?);
+        gone.searches = 2;
         let nothing = Machines {
-            searched: true,
+            searches: 1,
             ..Machines::default()
         };
         let refused = View {
@@ -581,6 +631,7 @@ mod tests {
                 ("searching", View::default(), &Machines::default()),
                 ("some", View::default(), &machines()?),
                 ("all", View::default(), &searched),
+                ("gone", View::default(), &gone),
                 ("nothing", View::default(), &nothing),
                 ("refused", refused.clone(), &searched),
             ] {
