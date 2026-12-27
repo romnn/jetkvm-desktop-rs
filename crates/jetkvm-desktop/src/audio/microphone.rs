@@ -212,8 +212,8 @@ impl Microphone {
         }
     }
 
-    /// Takes in what the job says.
-    pub fn hear(&mut self, news: News) {
+    /// Takes in what the job says, and returns whether the microphone stopped by itself.
+    pub fn hear(&mut self, news: News) -> bool {
         match (news, &self.state) {
             (News::Records { name, silent }, State::On(_)) => {
                 self.note = Some(if silent {
@@ -227,6 +227,7 @@ impl Microphone {
                 let problem = problem.filter(|_| !told);
                 self.note = problem.map(|problem| format!("The microphone is off: {problem}."));
                 self.state = State::Off;
+                return self.note.is_some();
             }
             (News::Answered(id, answer), _) => {
                 if let Some(offer) = self.offer.as_mut().filter(|offer| offer.id == id) {
@@ -244,6 +245,7 @@ impl Microphone {
             }
             (News::Records { .. }, _) => {}
         }
+        false
     }
 
     /// Whether the device may be recording, and whether the user wants it to.
@@ -786,11 +788,11 @@ mod tests {
             }
         }
 
-        /// Hands the microphone the next that its job tells the window.
-        async fn hear(&mut self) -> eyre::Result<()> {
+        /// Hands the microphone the next that its job tells the window, and returns whether it
+        /// stopped by itself.
+        async fn hear(&mut self) -> eyre::Result<bool> {
             let news = tokio::time::timeout(STEP_LIMIT, self.news.recv()).await?;
-            self.microphone.hear(news.ok_or_eyre("no more news")?);
-            Ok(())
+            Ok(self.microphone.hear(news.ok_or_eyre("no more news")?))
         }
     }
 
@@ -830,7 +832,7 @@ mod tests {
                 assert_that!(trial.news.try_recv(), err(anything()), "at {next:?}");
                 go.send(()).ok();
             }
-            trial.hear().await?;
+            assert_that!(trial.hear().await?, eq(false), "after {step:?}");
             assert_that!(trial.microphone.light(), eq(Light::Off), "after {step:?}");
             assert_that!(trial.microphone.view().note, none());
 
@@ -866,7 +868,7 @@ mod tests {
         assert_that!(trial.microphone.light(), eq(Light::On));
         close.send(()).ok();
         trial.go_on_to(Step::RemoveFromTarget).await?.send(()).ok();
-        trial.hear().await?;
+        assert_that!(trial.hear().await?, eq(true));
         assert_that!(trial.microphone.light(), eq(Light::Off));
         let note = trial.microphone.view().note;
         assert_that!(note, some(contains_substring("it was unplugged")));

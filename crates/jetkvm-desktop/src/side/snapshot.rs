@@ -13,7 +13,7 @@ use super::history::History;
 use crate::audio::AudioStatus;
 use crate::audio::microphone::{MicrophoneId, MicrophoneView};
 use crate::connection::Status;
-use crate::guest::Services;
+use crate::guest::{Services, Transfer};
 use crate::machine::{Controls, QuestionId};
 use crate::pipeline::PictureReport;
 use crate::tv;
@@ -29,6 +29,10 @@ pub struct Snapshot {
     pub services: Option<Services>,
     /// Why the text copied last was not shared with the target, if it was not.
     pub clipboard_problem: Option<&'static str>,
+    /// What is wrong with the keyboard and mouse on the target, if anything is.
+    pub input_problem: Option<&'static str>,
+    /// The files that were dropped last.
+    pub transfers: Vec<Transfer>,
     /// The rate the device asks OS Services for, where the device has that setting.
     pub video_rate: Option<VideoRate>,
     pub audio: Option<AudioStatus>,

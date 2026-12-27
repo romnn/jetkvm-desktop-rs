@@ -5,6 +5,7 @@
 //! Every key release reaches the target regardless, so a key pressed before the focus
 //! moved is never left held there.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -15,7 +16,7 @@ use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_client::hid::{ClientMessage, Modifiers, MouseButtons};
 use jetkvm_desktop_client::power::{Action as PowerAction, Offer};
 use jetkvm_desktop_client::session::{Cipher, Session, Statistics};
-use jetkvm_desktop_client::state::{DeviceState, VideoState};
+use jetkvm_desktop_client::state::{DeviceState, GuestInput, VideoState};
 use jetkvm_desktop_client::system_state::{self, Broker, Feed, SystemState};
 use jetkvm_desktop_video::{
     Acceleration, GraphicsDevice, Scaling, TooLarge, VideoContext, VideoRenderer, Viewport,
@@ -31,15 +32,16 @@ use winit::keyboard::KeyCode;
 use winit::window::{Window, WindowId};
 
 use crate::audio::SessionAudio;
-use crate::audio::microphone::Microphone;
+use crate::audio::microphone::{Light, Microphone};
 use crate::config::Settings;
 use crate::connection::{self, Answer, Status};
-use crate::guest::{self, ClipboardSync, Services, Transfer};
+use crate::guest::{self, ClipboardSync, Problem, Services, Transfer};
 use crate::hud::Hud;
 use crate::input::ScrollAccumulator;
 use crate::keymap;
 use crate::machine::{Machine, Picked};
 use crate::measure::{Counts, Latency, Meter, Shown, Timing, milliseconds};
+use crate::notices::{Message, Notices};
 use crate::pipeline::{DecoderOutput, Fate, PictureReport, ReadyFrame};
 use crate::reach::{Drag, Reach};
 use crate::side::history::{History, Values};
@@ -121,16 +123,21 @@ pub struct App {
     focused: bool,
     clipboard: ClipboardSync,
     /// Why the text copied last was not shared, if it was not.
-    clipboard_problem: Option<&'static str>,
+    clipboard_problem: Option<Problem>,
     /// Takes the settings the user changed, to save them.
     changes: mpsc::UnboundedSender<Settings>,
     /// The settings file that does not have them all, and why, if that is so.
     settings_unsaved: Option<String>,
+    /// The files of the drop that the window is being told about, one after the other.
+    dropped: Vec<PathBuf>,
+    /// The files that were dropped last, and those before that were still on their way.
     transfers: Vec<Transfer>,
     next_transfer: u64,
     transfer_turns: Arc<tokio::sync::Semaphore>,
     machine: Machine,
     occluded: bool,
+    /// What the viewer says briefly over the picture.
+    notices: Notices,
     /// The HUD, with `--hud`.
     hud: Option<Hud>,
     /// The broker the connection follows the JetKVM's state on, until the viewer opens and
@@ -168,8 +175,6 @@ struct View {
     /// How often the surface was configured again, for the latency log.
     reconfigures: u32,
     video: VideoRenderer,
-    /// The height that is taken below the picture, in pixels, as of the last frame.
-    below: f32,
     egui: egui::Context,
     egui_input: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
@@ -300,10 +305,12 @@ impl App {
             tv: streaming,
             pointer: Pointer::default(),
             scroll: ScrollAccumulator::default(),
+            dropped: Vec::new(),
             transfers: Vec::new(),
             next_transfer: 0,
             transfer_turns: Arc::new(tokio::sync::Semaphore::new(1)),
             occluded: false,
+            notices: Notices::default(),
             hud: hud.then(|| Hud::new(state_source.login_ignored)),
             broker: Some(state_source.broker),
             playback,
@@ -387,11 +394,23 @@ impl App {
             }
             self.video_state = video;
             self.video_rate = video_rate;
+            if let Some(input) = self.guest_input() {
+                let message = guest::input_problem(input).map(|problem| problem.message);
+                self.notices.use_input(message, Instant::now());
+            }
         }
         if let Some(reading) = powering.and_then(|state| state.power) {
             self.machine.set_reading(reading);
         }
         any
+    }
+
+    /// Returns which input OS Services takes, which it can say only while it shows a picture: the
+    /// desktop has no place for the mouse on a screen that sleeps.
+    fn guest_input(&self) -> Option<GuestInput> {
+        self.video_state
+            .guest_input
+            .filter(|_| self.video_state.ready)
     }
 
     /// Returns what the picture on screen is, while there is one.
@@ -506,7 +525,12 @@ impl App {
                 .session
                 .as_ref()
                 .map(|_| Services::of(&self.video_state)),
-            clipboard_problem: self.clipboard_problem,
+            clipboard_problem: self.clipboard_problem.map(|problem| problem.reason),
+            input_problem: self
+                .guest_input()
+                .and_then(guest::input_problem)
+                .map(|problem| problem.reason),
+            transfers: self.transfers.clone(),
             video_rate: self.video_rate.clone(),
             audio: self.audio.status(),
             muted: self.muted.load(Ordering::Relaxed),
@@ -742,22 +766,42 @@ impl App {
             .update(self.focused, self.session.as_ref(), allows);
     }
 
-    fn on_dropped_file(&mut self, path: std::path::PathBuf) {
-        let id = self.next_transfer;
-        self.next_transfer += 1;
-        let taken = guest::takes_files(&self.video_state);
-        self.transfers.push(match (&self.session, taken) {
-            (None, _) => Transfer::refused(id, &path, "there is no connection".into()),
-            (Some(_), Err(reason)) => Transfer::refused(id, &path, reason),
-            (Some(session), Ok(())) => guest::start_transfer(
-                id,
-                path,
-                &self.transfer_turns,
-                session,
-                &self.runtime,
-                &self.proxy,
-            ),
-        });
+    /// Takes why a text was not shared, if that is so.
+    fn on_clipboard(&mut self, problem: Option<Problem>) {
+        self.clipboard_problem = problem;
+        if let Some(Problem { message, .. }) = problem {
+            self.notices.say(message, Instant::now());
+        }
+    }
+
+    /// Sends the files of one drop to the target, and lists what becomes of each until the next drop.
+    fn on_dropped_files(&mut self, paths: Vec<PathBuf>) {
+        let takes = match &self.session {
+            Some(session) => guest::takes_files(&self.video_state)
+                .map(|()| session)
+                .map_err(|reason| (reason, Message::FILE_NOT_SENT)),
+            None => Err(("there is no connection".into(), Message::FILE_FAILED)),
+        };
+        if self.transfers.iter().all(|file| file.outcome.is_some()) {
+            self.transfers.clear();
+        }
+        for path in paths {
+            let id = self.next_transfer;
+            self.next_transfer += 1;
+            self.transfers.push(match &takes {
+                Ok(session) => guest::start_transfer(
+                    id,
+                    path,
+                    &self.transfer_turns,
+                    session,
+                    &self.runtime,
+                    &self.proxy,
+                ),
+                Err((reason, _)) => Transfer::refused(id, &path, reason.clone()),
+            });
+        }
+        let message = takes.map_or_else(|(_, message)| message, |_| Message::SENDING);
+        self.notices.say(message, Instant::now());
     }
 
     fn on_key(&self, event: &KeyEvent) {
@@ -912,16 +956,22 @@ impl App {
         let raw_input = view.egui_input.take_egui_input(&view.window);
         let egui = view.egui.clone();
         let mut action = None;
+        let now = Instant::now();
         let output = egui.run_pass(raw_input, |context| {
-            action = self.panels(context);
+            action = self.panels(context, now);
         });
         let shows_picture = matches!(self.stream(), Stream::Picture(_));
         if let Some(view) = self.view.as_mut() {
-            // After a full draw the timer serves egui alone, which may want the next redraw
+            // After a full draw the timer serves the notices and egui, which may want the next redraw
             // at once, after a delay, as for a blinking cursor, or never.
             let scaling = shows_picture.then_some(self.scaling);
             let repaint_delay = view.draw(surface_texture, output, scaling);
-            redraw_after(event_loop, repaint_delay);
+            let refresh = || graphics::refresh(&view.window);
+            let notices = self.notices.next_draw(now, timing.is_some(), refresh);
+            // Counted from the start of this draw, so that a fade keeps pace with the display
+            let next_draw =
+                notices.map_or(Duration::MAX, |wait| wait.saturating_sub(now.elapsed()));
+            redraw_after(event_loop, repaint_delay.min(next_draw));
             if let Some((unit, handed_out, taken)) = timing {
                 let presented = Instant::now();
                 let timing = unit.as_ref().map(|unit| Timing {
@@ -995,7 +1045,13 @@ impl App {
                     ..Settings::default()
                 });
             }
-            Action::TurnMicrophoneOn(id) => self.microphone.turn_on(id),
+            Action::TurnMicrophoneOn(id) => {
+                self.microphone.turn_on(id);
+                if self.microphone.light() == Light::On {
+                    self.notices
+                        .withdraw(Message::MICROPHONE_STOPPED, Instant::now());
+                }
+            }
             Action::TurnMicrophoneOff => self.end_microphone(),
             Action::KeepOnTop(on_top) => {
                 self.side_on_top = on_top;
@@ -1034,11 +1090,11 @@ impl App {
         }
     }
 
-    /// Shows what the viewer has besides the picture, which gets the place that is left, and the HUD
-    /// over it; returns what the user chose there.
-    fn panels(&mut self, context: &egui::Context) -> Option<Choice> {
+    /// Shows what the viewer has besides the picture as of `now`, and the HUD over it; returns what
+    /// the user chose there.
+    fn panels(&mut self, context: &egui::Context, now: Instant) -> Option<Choice> {
         let mut choice = None;
-        let mut below = 0.0;
+        let mut middle_is_free = false;
         if let Status::PasswordRequired { reason, password } = &self.statuses.jetkvm
             && (self.shown_way() == Way::JetKvm || self.types_password())
         {
@@ -1054,15 +1110,8 @@ impl App {
             if prompts::absence(context, &absence, text) {
                 choice = remedy;
             }
-        } else if let Some(input) = self.video_state.guest_input {
-            below = prompts::missing_input(context, input);
-        }
-        if let Some(view) = &mut self.view {
-            view.below = below * context.pixels_per_point();
-        }
-        prompts::microphone(context, self.microphone.light());
-        if prompts::files(context, &self.transfers) {
-            self.transfers.retain(|transfer| transfer.outcome.is_none());
+        } else {
+            middle_is_free = true;
         }
         // On macOS, the View menu opens the side window.
         if !cfg!(target_os = "macos")
@@ -1071,6 +1120,8 @@ impl App {
         {
             choice = Some(Choice::ShowSide);
         }
+        self.notices.use_microphone(self.microphone.light(), now);
+        self.notices.paint(context, now, middle_is_free);
         if let Some(hud) = &mut self.hud {
             let viewport = self.view.as_ref().and_then(View::viewport);
             let video = viewport.map_or_else(
@@ -1231,7 +1282,6 @@ impl View {
                 repair: None,
                 reconfigures: 0,
                 video,
-                below: 0.0,
                 egui,
                 egui_input,
                 egui_renderer,
@@ -1412,8 +1462,7 @@ impl View {
             x: 0.0,
             y: 0.0,
             width,
-            // There is always a pixel to draw, however low the window is.
-            height: (height - self.below).max(1.0),
+            height,
         }
     }
 
@@ -1479,6 +1528,18 @@ impl ApplicationHandler<UserEvent> for App {
         // The only timer is the one `redraw_after` sets.
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
             event_loop.set_control_flow(ControlFlow::Wait);
+            if let Some(view) = &self.view {
+                view.window.request_redraw();
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        // By now, winit has told about every file of a drop.
+        let dropped = std::mem::take(&mut self.dropped);
+        if !dropped.is_empty() {
+            self.on_dropped_files(dropped);
+            self.update_side();
             if let Some(view) = &self.view {
                 view.window.request_redraw();
             }
@@ -1563,6 +1624,7 @@ impl ApplicationHandler<UserEvent> for App {
                 audio,
             } => {
                 self.way = Some(way);
+                self.notices.use_way(way, Instant::now());
                 self.has_jetkvm = way == Way::Direct || session.kind() == Kind::JetKvm;
                 self.device_state = Some(session.device_state());
                 self.statistics = Some(session.statistics());
@@ -1589,17 +1651,20 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Status(way, status) => *self.statuses.of_mut(way) = status,
             UserEvent::Audio => {}
             #[cfg(target_os = "linux")]
-            UserEvent::DroppedFile(path) => self.on_dropped_file(path),
-            UserEvent::Clipboard(problem) => self.clipboard_problem = problem,
-            UserEvent::Microphone(news) => self.microphone.hear(news),
-            UserEvent::Transfer(update) => {
-                if let Some(transfer) = self
-                    .transfers
-                    .iter_mut()
-                    .find(|transfer| transfer.id == update.id)
-                {
-                    transfer.apply(update);
+            UserEvent::DroppedFiles(paths) => self.on_dropped_files(paths),
+            UserEvent::Clipboard(problem) => self.on_clipboard(problem),
+            UserEvent::Microphone(news) => {
+                if self.microphone.hear(news) {
+                    self.notices
+                        .say(Message::MICROPHONE_STOPPED, Instant::now());
                 }
+            }
+            UserEvent::Transfer(update) => {
+                let Some(message) = guest::update(&mut self.transfers, update) else {
+                    // Only the side window shows how far a file is.
+                    return self.update_side();
+                };
+                self.notices.say(message, Instant::now());
             }
             UserEvent::Hardware(hardware) => {
                 if hardware.is_none() {
@@ -1706,7 +1771,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.share_clipboard();
             }
-            WindowEvent::DroppedFile(path) => self.on_dropped_file(path),
+            WindowEvent::DroppedFile(path) => self.dropped.push(path),
             // Synthetic events stand for keys held while the focus moved, which the target
             // must not see as presses; `release_all` covers the focus leaving.
             WindowEvent::KeyboardInput {

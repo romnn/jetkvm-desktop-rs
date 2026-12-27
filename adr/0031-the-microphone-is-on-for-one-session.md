@@ -42,11 +42,17 @@ a call on it.
   Turning it on starts that job, and only the end of the job, after the device is closed and the target's
   microphone removed, turns it off.
   Meanwhile no other job starts, so there are never two recordings.
-- **Both windows show that it is not off:** a red label over the picture, and a red bar in every tab of the
-  side window.
-  So they show it at least as long as the device is open, from the click on.
-  The label is an exception to the viewer that shows only the picture
-  ([ADR 21](0021-a-viewer-and-a-side-window.md)), as the side window can be behind it.
+- **The viewer says when it goes on, and the side window shows that it is not off:** a red label over the
+  picture fades out once it can have been read, as nothing covers the picture for good
+  ([ADR 21](0021-a-viewer-and-a-side-window.md)), and the first tab of the side window says "Microphone on"
+  beside a red dot at least as long as the device is open, from the click on, also without a picture or a
+  connection.
+  The side window can be behind the viewer, show another tab or be scrolled, so it is no guarantee that
+  the user sees it.
+  Against a recording that goes unnoticed, the microphone goes on only by a click in the side window, the
+  label says so where the user looks next, and macOS, Windows and some Linux desktops show a microphone in
+  use themselves.
+  Where it stops by itself, the viewer says so too, as someone in a call would go on speaking.
 - **It is on only while the side window is open,** whose switch turns it off.
   Closing that window, the end of the session and quitting do the same as the switch.
   Quitting does not wait for the job: the end of the program closes the device, and the end of the session
@@ -60,7 +66,7 @@ a call on it.
   the voice take the same lock.
   A device that has not been told to start by then never is.
   If the system is starting it already, it closes as soon as that call returns, and may record until then;
-  the windows show it, and nothing of it is sent.
+  the side window shows it, and nothing of it is sent.
   What was handed over before is on its way, and RED may repeat it.
 - **Fresh speech before complete speech.**
   Every part of the recording carries the time of its first sample, and what is older than 100 ms is not

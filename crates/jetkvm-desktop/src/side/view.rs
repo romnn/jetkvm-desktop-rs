@@ -2,15 +2,15 @@
 
 use std::time::Instant;
 
+use egui::emath::GuiRounding as _;
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Response, Sense, Ui, pos2, vec2};
 
 use super::history::SPAN;
 use super::metrics::Metrics;
 use super::snapshot::{Action, Snapshot};
-use super::theme::{Face, Palette, ink_on, mix};
+use super::theme::{Face, Palette, mix};
 use super::{power, settings};
-use crate::audio::microphone::Light;
 use crate::machine::Question;
 
 /// The space between the window's edge and its text, in points.
@@ -23,9 +23,6 @@ pub const TEXT: f32 = 13.0;
 pub const SMALL: f32 = 11.0;
 
 const TABS_HEIGHT: f32 = 29.0;
-
-/// The bar that says the microphone is on.
-const BAR_HEIGHT: f32 = 28.0;
 
 const ROW_HEIGHT: f32 = 38.0;
 
@@ -76,16 +73,7 @@ impl View {
         );
         self.tabs(ui, tabs, snapshot.has_jetkvm, &palette);
 
-        let mut top = tabs.bottom() + 8.0;
-        if let Some(text) = snapshot.microphone.light.text() {
-            let size = vec2(tabs.width(), BAR_HEIGHT);
-            let bar = Rect::from_min_size(pos2(tabs.left(), top), size);
-            let can_end = snapshot.microphone.light == Light::On;
-            if microphone_bar(ui, bar, text, can_end, &palette) {
-                actions.push(Action::TurnMicrophoneOff);
-            }
-            top = bar.bottom() + 8.0;
-        }
+        let top = tabs.bottom() + 8.0;
         let page = Rect::from_min_max(pos2(window.left(), top), window.max);
         ui.scope_builder(egui::UiBuilder::new().max_rect(page), |ui| {
             ui.set_clip_rect(page);
@@ -166,41 +154,6 @@ impl View {
     }
 }
 
-/// Draws in `rect`, whichever tab is open, what the microphone does; returns whether the user clicked
-/// it to turn the microphone off, where it `can_end`.
-fn microphone_bar(ui: &Ui, rect: Rect, text: &str, can_end: bool, palette: &Palette) -> bool {
-    let fill = palette.trouble;
-    let ink = ink_on(fill);
-    ui.painter().rect_filled(rect, CornerRadius::same(9), fill);
-    let left = rect.left_center() + vec2(14.0, 0.0);
-    ui.painter().circle_filled(left, 4.0, ink);
-    let start = left + vec2(12.0, 0.0);
-    write(
-        ui,
-        start,
-        Align2::LEFT_CENTER,
-        text,
-        Face::Semibold,
-        TEXT,
-        ink,
-    );
-    if !can_end {
-        return false;
-    }
-    let end = rect.right_center() - vec2(14.0, 0.0);
-    write(
-        ui,
-        end,
-        Align2::RIGHT_CENTER,
-        "Turn off",
-        Face::Regular,
-        TEXT,
-        ink,
-    );
-    let id = Id::unique("microphone bar");
-    ui.interact(rect, id, Sense::click()).clicked()
-}
-
 /// Writes `text` in one style, with its `anchor` at `position`; returns where it is.
 pub fn write(
     ui: &Ui,
@@ -213,6 +166,35 @@ pub fn write(
 ) -> Rect {
     let job = LayoutJob::single_section(text.to_owned(), face.format(size, color));
     write_job(ui, position, anchor, job)
+}
+
+/// Writes `text` with a dot before it, in the two colors, and returns where the text is.
+///
+/// The dot stands on the baseline and is as high as a small letter beside it.
+pub fn write_dotted(
+    ui: &Ui,
+    position: egui::Pos2,
+    anchor: Align2,
+    text: &str,
+    size: f32,
+    [dot, ink]: [Color32; 2],
+) -> Rect {
+    // `sxHeight` of Geist, for a text size of 1
+    const SMALL_LETTER: f32 = 0.53;
+    let job = LayoutJob::single_section(text.to_owned(), Face::Regular.format(size, ink));
+    let galley = ui.painter().layout_job(job);
+    let words = anchor.anchor_size(position, galley.size());
+    // Where egui paints the text, on whole pixels
+    let corner = words.min.round_to_pixels(ui.pixels_per_point());
+    let row = galley.rows.first();
+    if let Some((row, first)) = row.and_then(|row| Some((row, row.glyphs.first()?))) {
+        let baseline = corner.y + row.pos.y + first.pos.y;
+        let radius = 0.5 * SMALL_LETTER * size;
+        let middle = pos2(words.left() - 12.0 + radius, baseline - radius);
+        ui.painter().circle_filled(middle, radius, dot);
+    }
+    ui.painter().galley(words.min, galley, ink);
+    words
 }
 
 /// Writes `text` from `position` on, its middle at that height, and cuts it off at `width`.
@@ -412,6 +394,7 @@ fn confirmation(context: &egui::Context, question: &Question, palette: &Palette)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::microphone::Light;
     use crate::side::preview::{self, State};
     use egui::epaint::ClippedShape;
     use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, RawInput, Shape, TouchPhase};
@@ -463,6 +446,46 @@ mod tests {
                 "not saved in config.toml: the file has a mistake"
             ))
         );
+    }
+
+    /// The first tab, and no other, says for as long as it is so that the microphone may record, whatever
+    /// the stream does.
+    #[gtest]
+    fn the_microphone_shows_on_the_first_tab() {
+        let start = Instant::now();
+        let texts = |state, light, tab| {
+            let mut snapshot = preview::snapshot(state, start);
+            snapshot.microphone.light = light;
+            let context = egui::Context::default();
+            context.set_fonts(crate::side::theme::fonts());
+            let mut view = View { tab, ..View::new() };
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(312.0, 790.0))),
+                ..RawInput::default()
+            };
+            let mut output = context.run_ui(input, |ui| {
+                view.show(ui, &snapshot, start);
+            });
+            output.textures_delta.clear();
+            let texts = output.shapes.iter().filter_map(text_in_sight);
+            texts.collect::<Vec<_>>()
+        };
+        for state in [State::Normal, State::Disconnected] {
+            for (light, words) in [
+                (Light::On, "Microphone on"),
+                (Light::Stopping, "Microphone stopping"),
+            ] {
+                let said = |light, tab| {
+                    let texts = texts(state, light, tab);
+                    texts.iter().filter(|text| *text == words).count()
+                };
+                expect_that!(said(light, Tab::Metrics), eq(1), "{light:?}");
+                expect_that!(said(Light::Off, Tab::Metrics), eq(0), "{light:?}");
+                for tab in [Tab::Power, Tab::Settings] {
+                    expect_that!(said(light, tab), eq(0), "{light:?} on {tab:?}");
+                }
+            }
+        }
     }
 
     fn text_in_sight(shape: &ClippedShape) -> Option<String> {

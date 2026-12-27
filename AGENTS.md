@@ -113,6 +113,8 @@ and states, light and dark, to `target/side-window`.
 both windows again, to `docs/screenshots`; run it after a change to how the side window looks.
 `cargo nextest run -p jetkvm-desktop --run-ignored only draw_the_picker` draws the window that asks
 for the machine, to `target/picker`.
+`cargo nextest run -p jetkvm-desktop --run-ignored only draw_the_notices` draws what the viewer says
+over the picture, to `target/notices`, without the fades.
 
 To measure the GPU time of each scaling algorithm, run
 `cargo run --release -p jetkvm-desktop-video --example scaling -- clip.h265 [dir]`, which also

@@ -143,8 +143,10 @@ impl Drops {
         // The other window may have answered during the read.
         drag.accept();
         drag.offer.finish();
-        for file in files(&list) {
-            self.proxy.tell(UserEvent::DroppedFile(file));
+        let files: Vec<_> = files(&list).collect();
+        // A link from a browser names no file here, so nothing was dropped.
+        if !files.is_empty() {
+            self.proxy.tell(UserEvent::DroppedFiles(files));
         }
         Ok(())
     }

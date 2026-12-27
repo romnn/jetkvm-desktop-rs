@@ -1,6 +1,8 @@
 //! What the windows draw with: the instance of the graphics driver, and the size and the pace that
 //! their surfaces allow.
 
+use std::time::Duration;
+
 use winit::dpi::PhysicalSize;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::raw_window_handle::{HasDisplayHandle as _, RawDisplayHandle};
@@ -42,6 +44,17 @@ pub fn surface_size(device: &wgpu::Device, size: PhysicalSize<u32>) -> Option<Ph
     let most = device.limits().max_texture_dimension_2d;
     let size = PhysicalSize::new(size.width.min(most), size.height.min(most));
     (size.width > 0 && size.height > 0).then_some(size)
+}
+
+/// Returns the time between two refreshes of the display that `window` is on, or that of a common one
+/// where the system does not tell.
+pub fn refresh(window: &Window) -> Duration {
+    let rate = window
+        .current_monitor()
+        .and_then(|monitor| monitor.refresh_rate_millihertz())
+        .filter(|rate| *rate > 0)
+        .unwrap_or(60_000);
+    Duration::from_secs(1000) / rate
 }
 
 /// Whether `window` may present only what the compositor asked for with a frame callback, which

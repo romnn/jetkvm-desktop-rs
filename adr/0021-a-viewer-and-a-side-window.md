@@ -22,12 +22,16 @@ On the thread or the device of the picture, each of these waits would delay the 
 
 ## Decision
 
-- **The viewer shows the picture and nothing else**, apart from what it needs while there is none:
-  why, the password prompt, and what helps.
+- **The viewer is for the picture.**
+  Without one, it says why and what helps, and it asks for the password where one is needed.
   A password that is half typed when a picture arrives is finished first, as the target would get the
   rest of it.
-  Only a target that takes no keyboard or mouse is worth a line while there is a picture: it says so
-  and what helps, below the picture, which gets the rest of the window and is never covered by it.
+- **Nothing covers a picture that works for longer than it takes to read.**
+  People work in that picture, so the viewer says only that something changed, such as that the JetKVM
+  took over or that the target takes no mouse, in words that fade out by themselves and take no click.
+  Another change while they show replaces them and takes its own time to read.
+  What lasts is in the side window for as long as it does, with what helps.
+  The button that opens the side window shows only while the pointer calls it.
   The HUD stays a debugging aid behind `--hud`, and a shell on the target opens in the user's own
   terminal, with `jetkvm-desktop machine terminal`.
 - **The side window has a drawing thread, a `wgpu` device and an egui context of its own.**
@@ -76,4 +80,4 @@ On the thread or the device of the picture, each of these waits would delay the 
 ## References
 
 - `crates/jetkvm-desktop/src/side/`, `crates/jetkvm-desktop/src/prompts.rs`,
-  `crates/jetkvm-desktop/src/measure.rs`.
+  `crates/jetkvm-desktop/src/notices.rs`, `crates/jetkvm-desktop/src/measure.rs`.

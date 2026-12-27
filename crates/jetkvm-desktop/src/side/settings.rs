@@ -2,7 +2,7 @@
 
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Ui, pos2, vec2};
 use jetkvm_desktop_cast::{Failure, PinRequest, Playing, Stage, Status};
-use jetkvm_desktop_client::guest::VideoRate;
+use jetkvm_desktop_client::guest::{Progress, VideoRate};
 use jetkvm_desktop_video::Scaling;
 
 use super::snapshot::{Action, Snapshot, Stream};
@@ -11,7 +11,7 @@ use super::view::{INSET, TEXT, floating, list, write, write_short};
 use crate::NAME;
 use crate::audio::AudioStatus;
 use crate::audio::microphone::{Light, Switch};
-use crate::guest::{LOW_VIDEO_RATE, Services, video_rate_name};
+use crate::guest::{LOW_VIDEO_RATE, Services, Transfer, video_rate_name};
 use crate::tv;
 use crate::ways::{Preference, Way};
 
@@ -133,6 +133,7 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
     group(ui, "Stream", stream, palette, actions);
     let microphone = snapshot.microphone.note.as_deref();
     let notes = [
+        snapshot.input_problem,
         snapshot.clipboard_problem,
         audio_problem.as_deref(),
         microphone,
@@ -140,6 +141,7 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
     for text in notes.into_iter().flatten() {
         note(ui, text, palette);
     }
+    files(ui, &snapshot.transfers, palette, actions);
     television(ui, snapshot, palette, actions);
 
     if let Some(on) = snapshot.on_top {
@@ -180,6 +182,37 @@ fn microphone(snapshot: &Snapshot) -> Option<Row<'static>> {
         name: "Microphone",
         value,
     })
+}
+
+/// Shows what became of the files that were dropped last, and where those are that arrived.
+fn files(ui: &mut Ui, transfers: &[Transfer], palette: &Palette, actions: &mut Vec<Action>) {
+    if transfers.is_empty() {
+        return;
+    }
+    let states: Vec<_> = transfers
+        .iter()
+        .map(|transfer| match &transfer.outcome {
+            None => {
+                let Progress { sent, size } = transfer.progress;
+                format!("{}%", 100 * sent / size.max(1))
+            }
+            Some(Ok(_)) => "Sent".to_owned(),
+            Some(Err(_)) => "Not sent".to_owned(),
+        })
+        .collect();
+    let rows = transfers.iter().zip(&states).map(|(transfer, state)| Row {
+        name: &transfer.name,
+        value: Value::Text(state),
+    });
+    group(ui, "Files", rows.collect(), palette, actions);
+    for transfer in transfers {
+        let name = &transfer.name;
+        match &transfer.outcome {
+            None => {}
+            Some(Ok(path)) => note(ui, &format!("{name}: saved to {path}"), palette),
+            Some(Err(reason)) => note(ui, &format!("{name}: {reason}"), palette),
+        }
+    }
 }
 
 /// Shows the address, and where there are two ways to the target, which one the user wants and

@@ -8,7 +8,7 @@ pub mod canvas;
 mod counter;
 mod graph;
 #[cfg(test)]
-mod hero;
+pub mod hero;
 pub mod history;
 mod metrics;
 mod power;

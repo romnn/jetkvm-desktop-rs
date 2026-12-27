@@ -148,7 +148,7 @@ video then goes through the VPN, which is slower: allow the app, then connect ag
 - **Keyboard and mouse** go to the target while the viewer has focus.
   On a Mac, <kbd>Command</kbd> acts as the target's <kbd>Ctrl</kbd>, and <kbd>Control</kbd> as its
   Windows or Super key.
-- **The viewer** shows the target's screen and nothing else.
+- **The viewer** shows the target's screen, and says briefly over it what changed.
 - **The side window** beside it has three tabs:
   - **Metrics** shows the latency and where it comes from over the last 30 seconds, then the
     JetKVM, the network and this computer.
@@ -217,8 +217,9 @@ jetkvm-desktop 192.168.1.50 --direct office.example.ts.net:8080
   Otherwise the viewer uses the JetKVM, and its settings say which of the two to update.
   After an update of OS Services, press <kbd>Reconnect</kbd> there.
 - **Power control** comes from the JetKVM meanwhile.
-- **Your keyboard and mouse** need one more step on a Wayland desktop or a Mac, and a line below the
-  picture names it for as long as it is missing.
+- **Your keyboard and mouse** need one more step on a Wayland desktop or a Mac.
+  Without a JetKVM beside it, the settings name it for as long as it is missing; with one, they only say
+  that the direct connection does not take them.
 - **Settings → Preferred** switches to the JetKVM by hand, until you change it back.
   The two lines below it say how each connection is doing.
 - **A target without a JetKVM** needs only its own address: `jetkvm-desktop office.example.ts.net:8080`.
@@ -318,7 +319,7 @@ Limits:
 Turn on **Microphone** in the settings, and programs on the target hear you, as in a call.
 It is off whenever a connection starts, also after the window reconnects or the JetKVM takes over, and
 it never turns itself on.
-While it is on, both windows say so in red, and until the microphone is closed after you turned it off.
+The viewer says so as it goes on, and the side window's **Metrics** until the microphone is closed again.
 Closing the side window turns it off.
 
 - **Connected directly to Linux,** the target gets a microphone named **jetkvm-desktop** while yours is
@@ -410,6 +411,8 @@ When the target runs IP-KVM OS Services and has allowed the device, the window a
   On GNOME this needs Xwayland, as does copying and pasting between the app's text fields and
   other apps.
 - **Copies dropped files** onto the target, into its Downloads folder.
+  The settings show the progress and the result for each file, including the saved path or the error when
+  there is one.
 - **Sets the rate of the target's video** under **Target video** in the settings.
   Over a slow path, such as the device's own Tailscale, the lower rate can keep the picture and
   the input from falling behind.
