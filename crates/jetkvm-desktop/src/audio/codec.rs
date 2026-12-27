@@ -1,21 +1,13 @@
-//! Decodes the G.722, PCMU and Opus packets to stereo frames of samples in `-1.0..1.0`, and encodes
-//! the user's voice, which is mono, for the other way.
+//! Decodes the G.722, PCMU and Opus packets to stereo frames of samples in `-1.0..1.0`.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 
 use jetkvm_desktop_client::audio::AudioCodec;
 use nanoaudio_g722::G722Decoder;
-use opus_rs::{Application, OpusDecoder, OpusEncoder};
+use opus_rs::OpusDecoder;
 
 /// The frames of the longest Opus packet, 120 ms.
 const MOST_OPUS_FRAMES: usize = 5_760;
-
-/// The bitrate of the user's voice in Opus, at which a voice in packets this short sounds like the
-/// recording.
-const VOICE_BITS_PER_SECOND: i32 = 96_000;
-
-/// The most bytes an Opus packet of the voice has.
-const MOST_OPUS_BYTES: usize = 1_276;
 
 /// The decoder of one stream; G.722 and Opus keep state from packet to packet.
 pub enum Decoder {
@@ -71,37 +63,6 @@ impl Decoder {
             }
             Self::Opus(_) => {}
         }
-    }
-}
-
-/// The encoder of the user's voice: Opus in its mode with the least delay, in packets of 10 ms.
-pub struct VoiceEncoder(OpusEncoder);
-
-impl VoiceEncoder {
-    /// The samples of one packet, at 48 kHz.
-    pub const PACKET_SAMPLES: usize = 480;
-
-    /// # Errors
-    ///
-    /// Returns why the encoder did not start.
-    pub fn new() -> Result<Self, &'static str> {
-        let mut encoder = OpusEncoder::new(48_000, 1, Application::RestrictedLowDelay)?;
-        encoder.bitrate_bps = VOICE_BITS_PER_SECOND;
-        Ok(Self(encoder))
-    }
-
-    /// Encodes the samples of one packet.
-    ///
-    /// # Errors
-    ///
-    /// Returns why the encoder refused them.
-    pub fn encode(
-        &mut self,
-        samples: &[f32; Self::PACKET_SAMPLES],
-    ) -> Result<Arc<[u8]>, &'static str> {
-        let mut packet = [0; MOST_OPUS_BYTES];
-        let length = self.0.encode(samples, samples.len(), &mut packet)?;
-        Ok(packet.get(..length).unwrap_or_default().into())
     }
 }
 
@@ -205,29 +166,6 @@ mod tests {
         opus.decode(&[0xff; 3], &mut frames);
         opus.decode(&[], &mut frames);
         assert_that!(frames, len(eq(20 * 480)));
-        Ok(())
-    }
-
-    /// A voice comes out of the codec as loud as it went in.
-    #[test]
-    fn a_voice_survives_the_codec() -> color_eyre::eyre::Result<()> {
-        let mut encoder = VoiceEncoder::new().map_err(color_eyre::eyre::Report::msg)?;
-        let mut decoder = Decoder::new(AudioCodec::Opus);
-        let mut heard = Vec::new();
-        // 48 samples are one period of 1 kHz, so every packet has the same ones.
-        let voice = std::array::from_fn(|index| {
-            let index = u8::try_from(index % 48).unwrap_or(0);
-            0.5 * (std::f32::consts::TAU * f32::from(index) / 48.0).sin()
-        });
-        for _ in 0..20 {
-            let packet = encoder
-                .encode(&voice)
-                .map_err(color_eyre::eyre::Report::msg)?;
-            decoder.decode(&packet, &mut heard);
-        }
-        assert_that!(heard, len(eq(20 * VoiceEncoder::PACKET_SAMPLES)));
-        let steady = heard.iter().skip(2_400).map(|[left, _]| *left);
-        assert_that!(steady.fold(0.0_f32, f32::max), near(0.5, 0.03));
         Ok(())
     }
 

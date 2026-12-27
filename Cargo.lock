@@ -2186,6 +2186,8 @@ dependencies = [
  "hyper-util",
  "if-addrs",
  "jetkvm-desktop-device",
+ "nanoaudio-g722",
+ "opus-rs",
  "parking_lot 0.13.0",
  "rumqttc",
  "semver",

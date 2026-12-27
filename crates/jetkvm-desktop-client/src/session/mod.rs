@@ -47,7 +47,7 @@ use crate::discovery::Kind;
 use crate::guest::VideoRate;
 use crate::hid::{ClientMessage, DeviceMessage};
 use crate::http;
-use crate::microphone::{Carried, Voice, VoicePacket, VoiceTime};
+use crate::microphone::{Carried, Voice, VoiceCodec, VoiceEncoder, VoicePacket, VoiceTime};
 use crate::rpc::{Incoming, RpcError};
 use crate::signaling::{self, DeviceSignal};
 use crate::state::DeviceState;
@@ -471,7 +471,8 @@ pub struct Session {
     commands: mpsc::UnboundedSender<Command>,
     /// Asks for a keyframe, once however often it is asked before the task sends the request.
     keyframe: Arc<Notify>,
-    takes_voice: bool,
+    /// The codec the device takes the user's voice in, if it takes any.
+    voice_codec: Option<VoiceCodec>,
     /// The calls and channels that may still be started, of [`MAX_REQUESTS`].
     requests: Arc<Semaphore>,
     hid: Arc<HidQueue>,
@@ -542,7 +543,7 @@ impl Session {
     ///
     /// With `audio`, the offer asks the device for its audio, which goes to `audio` without
     /// ever blocking either: when the queue is full, the session drops the newest packet.
-    /// The same line of the offer takes the user's voice to a computer.
+    /// The same line of the offer takes the user's voice to the device.
     /// Without `audio`, the offer has neither.
     ///
     /// # Errors
@@ -589,7 +590,7 @@ impl Session {
             channels,
             sdp,
             pending,
-        }) = create_offer(&mut rtc, kind, takes_video, audio)
+        }) = create_offer(&mut rtc, takes_video, audio)
         else {
             return Err(ConnectError::Ended(CloseReason::lost("nothing to offer")));
         };
@@ -600,7 +601,7 @@ impl Session {
             .step(accept_answer(&mut socket, &mut rtc, pending))
             .await?;
 
-        let voice_payload_type = voice_payload_type(&rtc, audio.as_ref());
+        let voice_codec = voice_codec(&rtc, audio.as_ref());
         let (commands, command_receiver) = mpsc::unbounded_channel();
         let (events, event_receiver) = mpsc::unbounded_channel();
         let keyframe = Arc::new(Notify::new());
@@ -626,9 +627,9 @@ impl Session {
             video,
             lost: false,
             audio,
-            voice_payload_type,
             voice: None,
             voice_time: VoiceTime::new(),
+            voice_encoder: None,
             statistics: options.statistics.then(|| Collector::new(published)),
             device_state: device_state.clone(),
             events,
@@ -645,7 +646,7 @@ impl Session {
                 kind,
                 commands,
                 keyframe,
-                takes_voice: voice_payload_type.is_some(),
+                voice_codec,
                 requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
                 hid,
                 statistics: statistics_cell,
@@ -671,20 +672,21 @@ impl Session {
         self.hid.admit(message);
     }
 
-    /// Whether the device agreed to take the user's voice.
+    /// Returns the codec the device agreed to take the user's voice in, `None` when it takes none.
     #[must_use]
-    pub fn takes_voice(&self) -> bool {
-        self.takes_voice
+    pub fn voice_codec(&self) -> Option<VoiceCodec> {
+        self.voice_codec
     }
 
-    /// Opens a way for the user's voice to the device, and ends the one before.
+    /// Opens a way for the user's voice to the device, and ends the one before; `None` when the
+    /// device takes none.
     ///
     /// It has ended already when the session has.
     #[must_use]
-    pub fn open_voice(&self) -> Voice {
-        let voice = Voice::new();
+    pub fn open_voice(&self) -> Option<Voice> {
+        let voice = Voice::new(self.voice_codec?);
         self.send(Command::Voice(Carried(voice.clone())));
-        voice
+        Some(voice)
     }
 
     /// Calls a JSON-RPC method on the device.
@@ -806,7 +808,7 @@ impl Session {
             kind: Kind::JetKvm,
             commands,
             keyframe: Arc::default(),
-            takes_voice: false,
+            voice_codec: None,
             requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
             hid: Arc::default(),
             statistics,
@@ -852,34 +854,36 @@ async fn packet_arrived(voice: Option<Voice>) {
     }
 }
 
-/// Returns the payload type for the user's voice, if the answer took Opus and listens on the audio
+/// Returns the codec for the user's voice, if the answer took one of ours and listens on the audio
 /// line.
-fn voice_payload_type(rtc: &Rtc, audio: Option<&AudioStream>) -> Option<Pt> {
+fn voice_codec(rtc: &Rtc, audio: Option<&AudioStream>) -> Option<VoiceCodec> {
     let line = rtc.media(audio?.mid)?;
-    let opus = Pt::from(OPUS_PAYLOAD_TYPE);
     let listens = line.direction().is_sending() && !line.disabled();
-    (listens && line.remote_pts().contains(&opus)).then_some(opus)
+    let codecs = [VoiceCodec::Opus, VoiceCodec::G722].into_iter();
+    codecs
+        .filter(|_| listens)
+        .find(|&codec| line.remote_pts().contains(&voice_payload_type(codec)))
+}
+
+fn voice_payload_type(codec: VoiceCodec) -> Pt {
+    Pt::from(match codec {
+        VoiceCodec::G722 => G722_PAYLOAD_TYPE,
+        VoiceCodec::Opus => OPUS_PAYLOAD_TYPE,
+    })
 }
 
 /// Adds the media lines and the control channels to `rtc`, the video line only when it
 /// `takes_video` and the audio line only with `audio`, and creates the offer.
-///
-/// Only a computer is offered the user's voice on the audio line.
 fn create_offer(
     rtc: &mut Rtc,
-    kind: Kind,
     takes_video: bool,
     audio: Option<SyncSender<EncodedAudio>>,
 ) -> Option<Offer> {
     let mut change = rtc.sdp_api();
     let video_mid = takes_video
         .then(|| change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None));
-    let direction = match kind {
-        Kind::JetKvm => Direction::RecvOnly,
-        Kind::Computer => Direction::SendRecv,
-    };
     let audio = audio.map(|packets| AudioStream {
-        mid: change.add_media(MediaKind::Audio, direction, None, None, None),
+        mid: change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None),
         packets,
         lost: false,
         dropped: 0,
@@ -945,10 +949,10 @@ struct Peer {
     /// Whether frames were lost since the last one the decoder took.
     lost: bool,
     audio: Option<AudioStream>,
-    /// How the device wants the user's voice marked, if it takes any.
-    voice_payload_type: Option<Pt>,
     voice: Option<Carried>,
     voice_time: VoiceTime,
+    /// In step with the decoder that the device has now, missing before the first packet for it.
+    voice_encoder: Option<VoiceEncoder>,
     /// What the session collects for its [`Statistics`], while it does.
     statistics: Option<Collector>,
     /// What the device last reported.
@@ -1427,23 +1431,32 @@ impl Peer {
         let Some(Carried(voice)) = &self.voice else {
             return;
         };
-        let mut failed = false;
-        voice.hand_over(|VoicePacket { data, recorded }| {
-            let place = self.voice_time.place(recorded);
-            let time = MediaTime::new(place, Frequency::FORTY_EIGHT_KHZ);
-            let mid = self.audio.as_ref().map(|audio| audio.mid);
-            let writer = mid.and_then(|mid| self.rtc.writer(mid));
-            let sent = writer
-                .zip(self.voice_payload_type)
-                .map(|(writer, payload)| writer.write(payload, Instant::now(), time, data));
-            failed = !matches!(sent, Some(Ok(())));
-            if failed {
-                tracing::warn!(?sent, "the voice cannot be sent any more");
-            }
-        });
-        if failed {
+        let voice = voice.clone();
+        let mut sent = Ok(());
+        voice.hand_over(|packet| sent = self.write_voice(voice.codec(), &packet));
+        if let Err(reason) = sent {
+            tracing::warn!(%reason, "the voice cannot be sent any more");
             self.voice = None;
         }
+    }
+
+    fn write_voice(&mut self, codec: VoiceCodec, packet: &VoicePacket) -> Result<(), String> {
+        let encoder = match self.voice_encoder.take() {
+            Some(encoder) => encoder,
+            None => VoiceEncoder::new(codec)?,
+        };
+        let data = self.voice_encoder.insert(encoder).encode(&packet.samples)?;
+        let rate = match codec {
+            VoiceCodec::G722 => Frequency::SIXTEEN_KHZ,
+            VoiceCodec::Opus => Frequency::FORTY_EIGHT_KHZ,
+        };
+        let time = MediaTime::new(self.voice_time.place(packet.recorded, codec), rate);
+        let mid = self.audio.as_ref().map(|audio| audio.mid);
+        let writer = mid.and_then(|mid| self.rtc.writer(mid));
+        writer
+            .ok_or("the session has no line for it")?
+            .write(voice_payload_type(codec), Instant::now(), time, data)
+            .map_err(|err| err.to_string())
     }
 
     /// Asks the device for a keyframe with PLI.
@@ -1617,7 +1630,15 @@ impl Peer {
                 }
             }
             Command::Close(reason) => return Err(reason),
-            Command::Voice(voice) => self.voice = Some(voice),
+            Command::Voice(voice) => {
+                let Carried(next) = &voice;
+                // A computer adds a microphone with a new decoder for each voice, and a JetKVM
+                // decodes them all with the one that it has.
+                if next.codec() == VoiceCodec::Opus {
+                    self.voice_encoder = None;
+                }
+                self.voice = Some(voice);
+            }
         }
         Ok(())
     }

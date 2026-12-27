@@ -15,7 +15,7 @@ use super::history::{History, Values};
 use super::snapshot::{Absence, Picture, Snapshot, Stream, WayState, Ways};
 use super::theme;
 use super::view::View;
-use crate::audio::microphone::{Light, MicrophoneId, MicrophoneView};
+use crate::audio::microphone::{Light, MicrophoneId, MicrophoneView, Switch};
 use crate::audio::{AudioStatus, Output};
 use crate::guest::{Services, TOO_LONG_THERE};
 use crate::machine::{Controls, Question, QuestionId};
@@ -142,7 +142,7 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         }),
         muted: false,
         microphone: MicrophoneView {
-            switch: Some(MicrophoneId::default()),
+            switch: Switch::Offered(MicrophoneId::default()),
             ..MicrophoneView::default()
         },
         scaling: Scaling::Bilinear,
@@ -306,9 +306,15 @@ fn draw_the_side_window() -> eyre::Result<()> {
     let mut computer = snapshot(State::WithoutJetkvm, start);
     computer.tv = tv::State::Off;
     computer.tv_on = false;
-    let heard = "The target hears Built-in Audio Analog Stereo.";
-    let heard = without_tv(&normal, Light::On, Some(heard));
+    let records = "This computer records Built-in Audio Analog Stereo and sends it to the target.";
+    let records = without_tv(&normal, Light::On, Some(records));
     let ending = without_tv(&normal, Light::Stopping, None);
+    let mut blocked = without_tv(
+        &normal,
+        Light::Off,
+        Some("The JetKVM's USB microphone is off. It can be turned on in its web interface."),
+    );
+    blocked.microphone.switch = Switch::Blocked;
     let mut both = without_tv(&normal, Light::Off, None);
     both.ways = Some(Ways {
         preference: Preference::Automatic,
@@ -345,9 +351,10 @@ fn draw_the_side_window() -> eyre::Result<()> {
         write("settings-playing", &[settings], &plays)?;
         write("settings-failed", &[settings], &fails)?;
         write_at(LEAST_SIZE, "settings-unsaved", &[settings], &unsaved)?;
-        write("microphone", &[], &heard)?;
-        write("settings-microphone", &[settings], &heard)?;
+        write("microphone", &[], &records)?;
+        write("settings-microphone", &[settings], &records)?;
         write("settings-microphone-ending", &[settings], &ending)?;
+        write("settings-microphone-blocked", &[settings], &blocked)?;
         write("confirmation", &[], &asking)?;
         write("without-jetkvm", &[], &computer)?;
         write("settings-without-jetkvm", &[pos2(215.0, 22.0)], &computer)?;

@@ -12,15 +12,13 @@ use std::sync::{Arc, OnceLock};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
 
-use color_eyre::eyre;
-use jetkvm_desktop_client::microphone::{
-    self, GAP, MOST_AGE, PACKET_TIME, VOICE_RATE, Voice, VoicePacket,
-};
+use color_eyre::eyre::{self, WrapErr as _};
+use jetkvm_desktop_client::discovery::Kind;
+use jetkvm_desktop_client::microphone::{self, GAP, MOST_AGE, Voice, VoiceCodec, VoicePacket};
 use jetkvm_desktop_client::session::{CallError, Session};
 
-use super::codec::VoiceEncoder;
 use super::resample::Resampler;
-use super::safety::{self, Endpoint};
+use super::safety::{self, Endpoint, Guard};
 use super::system::{self, System};
 use crate::connection::error_chain;
 use crate::{UserEvent, WindowProxy};
@@ -35,6 +33,10 @@ const STALLED: Duration = Duration::from_secs(5);
 
 /// After how much of nothing but zeros the user hears of it: no working microphone is that quiet.
 const SILENT: Duration = Duration::from_secs(2);
+
+/// Why a JetKVM is offered no voice.
+const OFF: &str = "The JetKVM's USB microphone is off. It can be turned on in its web interface, under \
+                   Audio & Camera.";
 
 /// The app's microphone, which the window's thread alone changes.
 pub struct Microphone {
@@ -69,8 +71,9 @@ impl Drop for Stop {
 struct Offer {
     id: MicrophoneId,
     session: Session,
-    /// Whether it can, or why that is unknown, once the device answered.
-    answer: Option<Result<bool, String>>,
+    switch: Switch,
+    /// Why there is no switch, or why the device may still refuse.
+    reason: Option<String>,
 }
 
 /// Tells the switch of a session apart from those of every other one.
@@ -81,9 +84,19 @@ pub struct MicrophoneId(pub u64);
 #[derive(Debug, Clone, Default)]
 pub struct MicrophoneView {
     pub light: Light,
-    /// `None` where the target can have no microphone.
-    pub switch: Option<MicrophoneId>,
+    pub switch: Switch,
     pub note: Option<String>,
+}
+
+/// What the side window offers for the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Switch {
+    /// Nothing, as the target can have no microphone.
+    #[default]
+    Missing,
+    /// Nothing yet, as the JetKVM has its USB microphone off.
+    Blocked,
+    Offered(MicrophoneId),
 }
 
 /// Whether the device may be recording, and whether the user wants it to.
@@ -111,10 +124,10 @@ impl Light {
 pub enum News {
     /// The device answered whether the target of the session with this switch can have a microphone,
     /// or why that is unknown.
-    Answered(MicrophoneId, Result<bool, String>),
-    /// The target hears the device of this `name`, which has given nothing but zeros for a while if
-    /// it is `silent`.
-    Heard { name: String, silent: bool },
+    Answered(MicrophoneId, Result<microphone::Offer, String>),
+    /// The device of this `name` records, but has given nothing but zeros for a while if it is
+    /// `silent`.
+    Records { name: String, silent: bool },
     /// The device is closed and the job is over, because of this problem or because it was told to.
     Ended(Option<String>),
 }
@@ -137,7 +150,7 @@ impl Microphone {
         self.runtime.spawn({
             let (session, window) = (session.clone(), self.window.clone());
             async move {
-                let answer = microphone::is_offered(&session).await;
+                let answer = microphone::offer(&session).await;
                 let answer = answer.map_err(|err| error_chain(&err));
                 window.tell(UserEvent::Microphone(News::Answered(id, answer)));
             }
@@ -145,7 +158,8 @@ impl Microphone {
         self.offer = Some(Offer {
             id,
             session,
-            answer: None,
+            switch: Switch::Missing,
+            reason: None,
         });
     }
 
@@ -170,13 +184,15 @@ impl Microphone {
     fn start<I: Input>(
         &mut self,
         permission: impl Future<Output = eyre::Result<()>> + Send + 'static,
-        open: impl FnOnce(Sink) -> eyre::Result<Opened<I>> + Send + 'static,
+        open: impl FnOnce(Sink, Guard) -> eyre::Result<Opened<I>> + Send + 'static,
     ) {
         let (State::Off, Some(Offer { session, .. })) = (&self.state, &self.offer) else {
             return;
         };
         let session = session.clone();
-        let voice = session.open_voice();
+        let Some(voice) = session.open_voice() else {
+            return;
+        };
         self.state = State::On(Stop(voice.clone()));
         self.note = None;
         let window = self.window.clone();
@@ -199,11 +215,11 @@ impl Microphone {
     /// Takes in what the job says.
     pub fn hear(&mut self, news: News) {
         match (news, &self.state) {
-            (News::Heard { name, silent }, State::On(_)) => {
+            (News::Records { name, silent }, State::On(_)) => {
                 self.note = Some(if silent {
                     format!("{name} gives nothing but silence. It may be muted.")
                 } else {
-                    format!("The target hears {name}.")
+                    format!("This computer records {name} and sends it to the target.")
                 });
             }
             (News::Ended(problem), state) => {
@@ -214,10 +230,19 @@ impl Microphone {
             }
             (News::Answered(id, answer), _) => {
                 if let Some(offer) = self.offer.as_mut().filter(|offer| offer.id == id) {
-                    offer.answer = Some(answer);
+                    (offer.switch, offer.reason) = match answer {
+                        // Turning it on asks again, as the target may have it by then.
+                        Ok(microphone::Offer::Takes | microphone::Offer::Inactive) => {
+                            (Switch::Offered(id), None)
+                        }
+                        Ok(microphone::Offer::Nothing) => (Switch::Missing, None),
+                        // The web interface, which can change this, takes over the session.
+                        Ok(microphone::Offer::Off) => (Switch::Blocked, Some(OFF.into())),
+                        Err(problem) => (Switch::Offered(id), Some(problem)),
+                    };
                 }
             }
-            (News::Heard { .. }, _) => {}
+            (News::Records { .. }, _) => {}
         }
     }
 
@@ -232,19 +257,12 @@ impl Microphone {
 
     /// Returns the microphone as the side window shows it.
     pub fn view(&self) -> MicrophoneView {
-        let answer = self
-            .offer
-            .as_ref()
-            .and_then(|offer| Some((offer.id, offer.answer.as_ref()?)));
-        let (switch, problem) = match answer {
-            Some((id, Ok(true))) => (Some(id), None),
-            Some((id, Err(problem))) => (Some(id), Some(problem.clone())),
-            Some((_, Ok(false))) | None => (None, None),
-        };
+        let offer = self.offer.as_ref();
+        let reason = offer.and_then(|offer| offer.reason.as_ref());
         MicrophoneView {
             light: self.light(),
-            switch,
-            note: self.note.clone().or(problem),
+            switch: offer.map(|offer| offer.switch).unwrap_or_default(),
+            note: self.note.as_ref().or(reason).cloned(),
         }
     }
 }
@@ -256,7 +274,7 @@ async fn job<I: Input>(
     session: &Session,
     voice: Voice,
     permission: impl Future<Output = eyre::Result<()>>,
-    open: impl FnOnce(Sink) -> eyre::Result<Opened<I>> + Send + 'static,
+    open: impl FnOnce(Sink, Guard) -> eyre::Result<Opened<I>> + Send + 'static,
     window: WindowProxy,
 ) -> eyre::Result<()> {
     tokio::select! {
@@ -266,11 +284,17 @@ async fn job<I: Input>(
     if !voice.is_open() {
         return Ok(());
     }
+    let guard = match session.kind() {
+        Kind::Computer => Guard::Nothing,
+        Kind::JetKvm => check_jetkvm(session).await?,
+    };
     // The target first, so that nothing is recorded for one that has no use for it.
     let recorded = match microphone::switch(session, true).await {
-        Ok(()) => tokio::task::spawn_blocking(move || record(&voice, open, &window))
-            .await
-            .unwrap_or_else(|_| Err(eyre::eyre!("it crashed"))),
+        Ok(()) => {
+            tokio::task::spawn_blocking(move || record(&voice, |sink| open(sink, guard), &window))
+                .await
+                .unwrap_or_else(|_| Err(eyre::eyre!("it crashed")))
+        }
         Err(err) => Err(eyre::eyre!("the target adds none: {}", error_chain(&err))),
     };
     // Also after a failure, as the target may have added it all the same.
@@ -283,6 +307,21 @@ async fn job<I: Input>(
         }
     }
     recorded
+}
+
+/// Asks the JetKVM of `session` whether the target has its USB microphone now, and returns what the
+/// recording has to keep away from.
+async fn check_jetkvm(session: &Session) -> eyre::Result<Guard> {
+    let (offer, identity) = tokio::join!(microphone::offer(session), super::identity(session));
+    match offer.wrap_err("the JetKVM does not say whether the target has its USB microphone")? {
+        microphone::Offer::Takes => Guard::new(identity).map_err(eyre::Report::msg),
+        microphone::Offer::Inactive => Err(eyre::eyre!(
+            "the JetKVM's USB microphone is on in its settings, but the target does not have it"
+        )),
+        microphone::Offer::Off | microphone::Offer::Nothing => Err(eyre::eyre!(
+            "the JetKVM's USB microphone is off in its settings"
+        )),
+    }
 }
 
 /// A microphone of this computer that is open, but may not record yet; it closes when dropped.
@@ -300,9 +339,11 @@ struct Opened<I> {
 }
 
 /// Opens the default microphone, which hands what it records to `sink`.
-fn open(sink: Sink) -> eyre::Result<Opened<system::Recording>> {
+///
+/// The `guard` keeps it away from the one of the JetKVM that the session is with.
+fn open(sink: Sink, guard: Guard) -> eyre::Result<Opened<system::Recording>> {
     let system = System::connect()?;
-    let microphone = safety::select_microphone(system.default_microphone()?)
+    let microphone = safety::select_microphone(system.default_microphone()?, guard)
         .map_err(|reason| eyre::eyre!(reason))?;
     let Endpoint { name, rate, .. } = microphone.endpoint();
     let (name, rate) = (name.clone(), *rate);
@@ -330,7 +371,7 @@ fn record<I: Input>(
         signs: Arc::clone(&signs),
         job: std::thread::current(),
     })?;
-    let mut packets = Packets::new(rate)?;
+    let mut packets = Packets::new(voice.codec(), rate)?;
     if !voice.is_open() {
         return Ok(());
     }
@@ -359,12 +400,12 @@ fn record<I: Input>(
         if block.samples().iter().any(|&sample| sample != 0.0) {
             last_loud = Instant::now();
         }
-        packets.take(&block, |packet| voice.send(packet))?;
+        packets.take(&block, |packet| voice.send(packet));
         let silent = last_loud.elapsed() >= SILENT;
         if told != Some(silent) {
             told = Some(silent);
             let name = name.clone();
-            window.tell(UserEvent::Microphone(News::Heard { name, silent }));
+            window.tell(UserEvent::Microphone(News::Records { name, silent }));
         }
     }
     Ok(())
@@ -474,10 +515,11 @@ fn length(samples: usize, rate: u32) -> Duration {
     Duration::from_secs(samples as u64) / rate
 }
 
-/// The recording on its way to the target: converted to the codec's rate, cut into packets and
-/// encoded.
+/// The recording on its way to the target: converted to the codec's rate and cut into packets.
 struct Packets {
-    encoder: VoiceEncoder,
+    codec: VoiceCodec,
+    /// The samples of one packet.
+    length: usize,
     /// `None` while the microphone runs at the codec's rate.
     resampler: Option<Resampler<1>>,
     rate: u32,
@@ -493,11 +535,13 @@ struct Packets {
 
 impl Packets {
     /// Takes a recording at `rate`.
-    fn new(rate: u32) -> eyre::Result<Self> {
+    fn new(codec: VoiceCodec, rate: u32) -> eyre::Result<Self> {
+        let length = usize::try_from(codec.samples(codec.packet_time()))?;
         Ok(Self {
-            encoder: VoiceEncoder::new().map_err(eyre::Report::msg)?,
-            resampler: (rate != VOICE_RATE)
-                .then(|| Resampler::for_packets(rate, VOICE_RATE, VoiceEncoder::PACKET_SAMPLES))
+            codec,
+            length,
+            resampler: (rate != codec.sample_rate())
+                .then(|| Resampler::for_packets(rate, codec.sample_rate(), length))
                 .transpose()?,
             rate,
             waiting: Vec::new(),
@@ -508,7 +552,7 @@ impl Packets {
     }
 
     /// Takes in the next `block`, and hands each packet that it completes to `send`.
-    fn take(&mut self, block: &Block, mut send: impl FnMut(VoicePacket)) -> eyre::Result<()> {
+    fn take(&mut self, block: &Block, mut send: impl FnMut(VoicePacket)) {
         // Nothing from before a gap goes into a packet with what comes after it.
         let gap = self
             .end
@@ -534,18 +578,18 @@ impl Packets {
         } else {
             self.waiting.extend_from_slice(block.samples());
         }
-        let (packets, rest) = self.waiting.as_chunks::<{ VoiceEncoder::PACKET_SAMPLES }>();
+        let packets = self.waiting.chunks_exact(self.length);
+        let taken = self.waiting.len() - packets.remainder().len();
         for packet in packets {
-            let data = self.encoder.encode(packet).map_err(eyre::Report::msg)?;
-            let recorded = self.oldest;
-            send(VoicePacket { data, recorded });
+            send(VoicePacket {
+                samples: packet.to_vec(),
+                recorded: self.oldest,
+            });
             // The packet took all there was from before this block.
-            self.held = self.held.saturating_sub(PACKET_TIME);
+            self.held = self.held.saturating_sub(self.codec.packet_time());
             self.oldest = end.checked_sub(self.held).unwrap_or(end);
         }
-        let taken = self.waiting.len() - rest.len();
         self.waiting.drain(..taken);
-        Ok(())
     }
 }
 
@@ -556,9 +600,11 @@ mod tests {
     use jetkvm_desktop_client::session::{Cipher, SessionOptions, VideoCodecs};
     use jetkvm_desktop_device::{Device, DeviceOptions, Event};
     use serde_json::json;
-    use tokio::sync::{mpsc, oneshot};
+    use tokio::sync::{mpsc, oneshot, watch};
 
     use super::*;
+
+    const RATE: u32 = 48_000;
 
     /// How long a step of a test may take before it counts as failed.
     const STEP_LIMIT: Duration = Duration::from_secs(10);
@@ -604,7 +650,7 @@ mod tests {
         }
     }
 
-    /// The app's microphone in a session with a computer.
+    /// The app's microphone in a session.
     struct Trial {
         microphone: Microphone,
         news: mpsc::UnboundedReceiver<News>,
@@ -614,18 +660,22 @@ mod tests {
         sink: mpsc::UnboundedSender<Sink>,
         /// The position of each packet.
         voice: mpsc::UnboundedReceiver<u64>,
+        /// What the device answers to `getMicrophoneState` from now on.
+        answer: watch::Sender<serde_json::Value>,
         /// Kept, as the session ends with it.
         #[expect(dead_code, reason = "held, never read: dropping it ends the session")]
         device: Device,
     }
 
     impl Trial {
-        async fn new() -> eyre::Result<Self> {
+        /// Starts a session with a computer, or with a JetKVM.
+        async fn new(computer: bool) -> eyre::Result<Self> {
             let mut device = Device::start(DeviceOptions {
-                computer: true,
+                computer,
                 ..DeviceOptions::default()
             })
             .await?;
+            let (answer, answers) = watch::channel(json!({"enabled": true}));
             let options = SessionOptions {
                 address: device.address().to_string().parse()?,
                 codecs: VideoCodecs {
@@ -661,7 +711,15 @@ mod tests {
                                 steps.reach(step).await.ok();
                                 call.succeed(&json!(null));
                             }
-                            Event::Call(call) => call.succeed(&json!({"enabled": true})),
+                            Event::Call(call) if call.method() == "getUsbConfig" => {
+                                call.succeed(
+                                    &json!({"vendor_id": "0x1d6b", "product_id": "0x0104"}),
+                                );
+                            }
+                            Event::Call(call) => {
+                                let answer = answers.borrow().clone();
+                                call.succeed(&answer);
+                            }
                             Event::Voice(packet) => {
                                 heard.send(packet.position).ok();
                             }
@@ -688,23 +746,25 @@ mod tests {
                 sinks,
                 sink,
                 voice,
+                answer,
                 device,
             };
             trial.hear().await?;
-            assert_that!(trial.microphone.view().switch, some(anything()));
+            let switch = trial.microphone.view().switch;
+            assert_that!(switch, matches_pattern!(Switch::Offered(anything())));
             Ok(trial)
         }
 
         fn turn_on(&mut self) {
             let (steps, sink) = (self.steps.clone(), self.sink.clone());
             let permission = steps.reach_later(Step::Ask);
-            self.microphone.start(permission, move |recorded| {
+            self.microphone.start(permission, move |recorded, _| {
                 sink.send(recorded).ok();
                 steps.reach(Step::Open).blocking_recv()?;
                 Ok(Opened {
                     input: FakeInput(steps),
                     name: "Test".into(),
-                    rate: VOICE_RATE,
+                    rate: RATE,
                 })
             });
         }
@@ -756,7 +816,7 @@ mod tests {
             (Open, vec![Close, RemoveFromTarget]),
             (Start, vec![Close, RemoveFromTarget]),
         ] {
-            let mut trial = Trial::new().await?;
+            let mut trial = Trial::new(true).await?;
             trial.turn_on();
             let held = trial.go_on_to(step).await?;
             assert_that!(trial.microphone.light(), eq(Light::On));
@@ -783,7 +843,7 @@ mod tests {
     /// The target hears what is fresh, and a device that fails is closed before the window says why.
     #[tokio::test(flavor = "multi_thread")]
     async fn it_records_until_the_device_fails() -> eyre::Result<()> {
-        let mut trial = Trial::new().await?;
+        let mut trial = Trial::new(true).await?;
         trial.turn_on();
         trial.go_on_to(Step::Start).await?.send(()).ok();
         let mut sink = trial.sinks.recv().await.ok_or_eyre("it was opened")?;
@@ -795,10 +855,10 @@ mod tests {
             samples: [0.5; BLOCK],
         };
         sink.ring.push(old)?;
-        sink.write(VOICE_RATE, None, std::iter::repeat_n(0.5, 480));
+        sink.write(RATE, None, std::iter::repeat_n(0.5, 480));
         trial.hear().await?;
         let note = trial.microphone.view().note;
-        assert_that!(note, some(contains_substring("hears Test")));
+        assert_that!(note, some(contains_substring("records Test")));
         tokio::time::timeout(STEP_LIMIT, trial.voice.recv()).await?;
 
         sink.signs.fail("it was unplugged");
@@ -814,11 +874,39 @@ mod tests {
         Ok(())
     }
 
+    /// Whatever a JetKVM said as the session began, it is asked again before anything is opened, and the
+    /// window says why the target would hear nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nothing_records_for_a_jetkvm_without_a_microphone() -> eyre::Result<()> {
+        let mut trial = Trial::new(false).await?;
+        for (answer, problem) in [
+            (json!({"enabled": false}), "off in its settings"),
+            (json!({"enabled": true, "active": false}), "does not have"),
+            (json!("later"), "does not say"),
+        ] {
+            trial.answer.send(answer)?;
+            trial.turn_on();
+            trial.go_on_to(Step::Ask).await?.send(()).ok();
+            trial.hear().await?;
+            assert_that!(trial.microphone.light(), eq(Light::Off));
+            let MicrophoneView { switch, note, .. } = trial.microphone.view();
+            assert_that!(note, some(contains_substring(problem)));
+            assert_that!(switch, matches_pattern!(Switch::Offered(anything())));
+            assert_that!(trial.reached.try_recv(), err(anything()), "{problem}");
+        }
+
+        let active = json!({"enabled": true, "active": true});
+        trial.answer.send(active)?;
+        trial.turn_on();
+        trial.go_on_to(Step::Start).await?.send(()).ok();
+        Ok(())
+    }
+
     /// A packet is as old as its oldest sample, also where the recording was interrupted for a moment.
     #[test]
     fn a_packet_is_as_old_as_its_oldest_sample() -> eyre::Result<()> {
         let start = Instant::now();
-        let mut packets = Packets::new(VOICE_RATE)?;
+        let mut packets = Packets::new(VoiceCodec::Opus, RATE)?;
         let mut times = Vec::new();
         for time in [0, 45, 50, 55] {
             let block = Block {
@@ -826,7 +914,7 @@ mod tests {
                 length: 240,
                 samples: [0.1; BLOCK],
             };
-            packets.take(&block, |packet| times.push(packet.recorded - start))?;
+            packets.take(&block, |packet| times.push(packet.recorded - start));
         }
         assert_that!(
             times,
@@ -841,27 +929,36 @@ mod tests {
     #[test]
     fn a_recording_becomes_even_packets() -> eyre::Result<()> {
         let start = Instant::now();
-        for rate in [16_000, 44_100, 48_000, 96_000] {
-            let mut packets = Packets::new(rate)?;
+        let opus = [16_000, 44_100, 48_000, 96_000].map(|rate| (VoiceCodec::Opus, rate));
+        let g722 = [16_000, 48_000].map(|rate| (VoiceCodec::G722, rate));
+        for (codec, rate) in opus.into_iter().chain(g722) {
+            let mut packets = Packets::new(codec, rate)?;
+            let packet = codec.packet_time();
+            let packet_ms = u64::try_from(packet.as_millis())?;
             let count = usize::try_from(rate)? / 1_000;
             let mut times = Vec::new();
-            // 995 ms, a millisecond at a time, and after a pause of a second 20 ms more
-            for time in (0..995).chain(1_995..2_015) {
+            // 995 ms, a millisecond at a time, and after a pause of a second 25 ms more
+            for time in (0..995).chain(1_995..2_020) {
                 let block = Block {
                     recorded: start + Duration::from_millis(time),
                     length: count,
                     samples: [0.1; BLOCK],
                 };
-                packets.take(&block, |packet| times.push(packet.recorded - start))?;
+                packets.take(&block, |packet| times.push(packet.recorded - start));
             }
             let time = |index: usize| times.get(index).copied().unwrap_or_default();
             let after = times.iter().position(|time| time.as_millis() >= 1_995);
             let after = after.ok_or_eyre("no packet came after the pause")?;
             // The filter looks 2 ms ahead at 16 kHz.
-            assert_that!(after, ge(98), "{rate} Hz");
-            assert_that!(time(after).as_millis(), eq(1_995), "{rate} Hz");
+            let most = usize::try_from(995 / packet_ms)?;
+            assert_that!(after, ge(most - 1), "{codec:?} from {rate} Hz");
+            assert_that!(
+                time(after).as_millis(),
+                eq(1_995),
+                "{codec:?} from {rate} Hz"
+            );
             for index in 0..after {
-                let expected = PACKET_TIME * u32::try_from(index)?;
+                let expected = packet * u32::try_from(index)?;
                 let off = time(index).abs_diff(expected);
                 // 44.1 samples do not fit into a millisecond.
                 assert_that!(off, le(Duration::from_millis(3)), "{rate} Hz, {index}");

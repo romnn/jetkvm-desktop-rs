@@ -1,7 +1,11 @@
 //! The user's microphone, as one for the programs of the target.
 //!
+//! A JetKVM plays the voice it gets into the target as a USB microphone, where that is on in its
+//! settings, which the client never changes.
 //! A computer the client is connected to directly adds a microphone for as long as the client asks
 //! for one.
+
+mod encoder;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -12,14 +16,10 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::Notify;
 
+pub(crate) use self::encoder::VoiceEncoder;
+use crate::discovery::Kind;
 use crate::rpc::{METHOD_NOT_FOUND, RpcError};
 use crate::session::{CallError, Session};
-
-/// The samples per second of the user's voice, the ones of Opus.
-pub const VOICE_RATE: u32 = 48_000;
-
-/// How long each packet of it lasts.
-pub const PACKET_TIME: Duration = Duration::from_millis(10);
 
 /// How old the user's voice may be when it is sent.
 ///
@@ -31,11 +31,50 @@ pub const MOST_AGE: Duration = Duration::from_millis(100);
 /// The system hands them over a little early or late.
 pub const GAP: Duration = Duration::from_millis(50);
 
-/// One packet of the user's voice, in Opus.
+/// A codec that a device takes the user's voice in, always mono.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceCodec {
+    /// G.722 at 16 kHz in packets of 20 ms, for a JetKVM.
+    G722,
+    /// Opus at 48 kHz in packets of 10 ms, for a computer.
+    Opus,
+}
+
+impl VoiceCodec {
+    /// Its samples per second.
+    #[must_use]
+    pub fn sample_rate(self) -> u32 {
+        match self {
+            Self::G722 => 16_000,
+            Self::Opus => 48_000,
+        }
+    }
+
+    /// How long each of its packets lasts.
+    #[must_use]
+    pub fn packet_time(self) -> Duration {
+        match self {
+            Self::G722 => Duration::from_millis(20),
+            Self::Opus => Duration::from_millis(10),
+        }
+    }
+
+    /// Returns how many of its samples last so long.
+    #[must_use]
+    pub fn samples(self, time: Duration) -> u64 {
+        let samples = time.as_micros() * u128::from(self.sample_rate()) / 1_000_000;
+        u64::try_from(samples).unwrap_or(u64::MAX)
+    }
+}
+
+/// One packet of the user's voice, which the session encodes only as it sends it.
+///
+/// So the encoder has seen what the device's decoder sees, and nothing that got too old or that was
+/// still waiting at the end.
 #[derive(Debug, Clone)]
 pub struct VoicePacket {
-    /// The payload.
-    pub data: Arc<[u8]>,
+    /// Its samples in `-1.0..1.0`, for the [`packet_time`](VoiceCodec::packet_time) of the codec.
+    pub samples: Vec<f32>,
     /// When its first sample was recorded.
     pub recorded: Instant,
 }
@@ -49,6 +88,7 @@ pub struct Voice(Arc<Line>);
 
 #[derive(Debug)]
 struct Line {
+    codec: VoiceCodec,
     /// `None` once it has ended.
     ///
     /// Held while a packet goes to the transport, so that none goes there after the end.
@@ -58,12 +98,19 @@ struct Line {
 }
 
 impl Voice {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(codec: VoiceCodec) -> Self {
         Self(Arc::new(Line {
+            codec,
             waiting: Mutex::new(Some(VecDeque::new())),
             arrived: Notify::new(),
             ended: Notify::new(),
         }))
+    }
+
+    /// Returns the codec that the device takes its packets in.
+    #[must_use]
+    pub fn codec(&self) -> VoiceCodec {
+        self.0.codec
     }
 
     /// Whether what [`Self::send`] takes still reaches the device.
@@ -133,7 +180,7 @@ fn forget_old(waiting: &mut VecDeque<VoicePacket>) {
 #[derive(Debug)]
 pub(crate) struct VoiceTime {
     since: Instant,
-    /// The place after the last packet, in samples of [`VOICE_RATE`].
+    /// The place after the last packet, in samples of the codec, which stays the same.
     next: u64,
 }
 
@@ -149,21 +196,15 @@ impl VoiceTime {
     ///
     /// Packets follow on each other by the microphone's clock, which differs a little from this one, and
     /// only a gap in the recording is one here.
-    pub(crate) fn place(&mut self, recorded: Instant) -> u64 {
-        let place = samples(recorded.saturating_duration_since(self.since));
-        if place > self.next + samples(GAP) {
+    pub(crate) fn place(&mut self, recorded: Instant, codec: VoiceCodec) -> u64 {
+        let place = codec.samples(recorded.saturating_duration_since(self.since));
+        if place > self.next + codec.samples(GAP) {
             self.next = place;
         }
         let place = self.next;
-        self.next += samples(PACKET_TIME);
+        self.next += codec.samples(codec.packet_time());
         place
     }
-}
-
-/// Returns how many samples of [`VOICE_RATE`] last so long.
-fn samples(time: Duration) -> u64 {
-    let samples = time.as_micros() * u128::from(VOICE_RATE) / 1_000_000;
-    u64::try_from(samples).unwrap_or(u64::MAX)
 }
 
 /// The session's hold on a voice, which ends with it.
@@ -177,42 +218,67 @@ impl Drop for Carried {
     }
 }
 
-/// Asks whether the device can give the target's programs the user's voice.
+/// What the device does with the user's voice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offer {
+    /// It gives it to the target's programs.
+    Takes,
+    /// It could, but its USB microphone is off in its settings.
+    Off,
+    /// Its USB microphone is on in its settings, but the target does not have it.
+    Inactive,
+    /// It has no microphone for the target.
+    Nothing,
+}
+
+/// Asks the device what it does with the user's voice.
 ///
 /// # Errors
 ///
 /// Returns [`CallError`] when the device does not answer, or not as expected.
-pub async fn is_offered(session: &Session) -> Result<bool, CallError> {
+pub async fn offer(session: &Session) -> Result<Offer, CallError> {
     #[derive(Deserialize)]
     struct State {
         enabled: bool,
+        /// Only a JetKVM says this, as a computer adds its microphone when it is asked to.
+        active: Option<bool>,
     }
     // The answer to the offer says whether anything can be sent on the audio line at all.
-    if !session.takes_voice() {
-        return Ok(false);
+    if session.voice_codec().is_none() {
+        return Ok(Offer::Nothing);
     }
     match session.call("getMicrophoneState", json!({})).await {
         Ok(state) => {
-            let State { enabled } = serde_json::from_value(state).map_err(CallError::Answer)?;
-            Ok(enabled)
+            let State { enabled, active } =
+                serde_json::from_value(state).map_err(CallError::Answer)?;
+            Ok(match (enabled, active) {
+                (false, _) => Offer::Off,
+                (true, Some(false)) => Offer::Inactive,
+                (true, _) => Offer::Takes,
+            })
         }
-        // One that can have no microphone does not know the call.
+        // A computer that can have no microphone does not know the call, and neither does old
+        // firmware.
         Err(CallError::Rpc(RpcError {
             code: METHOD_NOT_FOUND,
             ..
-        })) => Ok(false),
+        })) => Ok(Offer::Nothing),
         Err(err) => Err(err),
     }
 }
 
 /// Adds the microphone to a computer the client is connected to directly, or removes it.
 ///
+/// A JetKVM has its own all the time.
+///
 /// # Errors
 ///
 /// Returns [`CallError`] when the computer cannot add one, or the session ends.
 pub async fn switch(session: &Session, on: bool) -> Result<(), CallError> {
-    let enabled = json!({"enabled": on});
-    session.call("guestMicrophoneSet", enabled).await?;
+    if session.kind() == Kind::Computer {
+        let enabled = json!({"enabled": on});
+        session.call("guestMicrophoneSet", enabled).await?;
+    }
     Ok(())
 }
 
@@ -223,13 +289,13 @@ mod tests {
     use super::*;
 
     fn packet(number: u8, recorded: Instant) -> VoicePacket {
-        let data = Arc::from([number]);
-        VoicePacket { data, recorded }
+        let samples = vec![f32::from(number)];
+        VoicePacket { samples, recorded }
     }
 
-    fn next(voice: &Voice) -> Option<u8> {
+    fn next(voice: &Voice) -> Option<f32> {
         let mut next = None;
-        voice.hand_over(|packet| next = packet.data.first().copied());
+        voice.hand_over(|packet| next = packet.samples.first().copied());
         next
     }
 
@@ -239,11 +305,11 @@ mod tests {
     fn only_fresh_speech_goes_out_and_none_after_the_end() -> googletest::Result<()> {
         let now = Instant::now();
         let old = now.checked_sub(2 * MOST_AGE).or_fail()?;
-        let voice = Voice::new();
+        let voice = Voice::new(VoiceCodec::Opus);
         voice.send(packet(1, old));
         voice.send(packet(2, now));
         voice.send(packet(3, now));
-        expect_that!(next(&voice), some(eq(2)));
+        expect_that!(next(&voice), some(eq(2.0)));
         voice.hand_over(|_| expect_that!(voice.0.waiting.is_locked(), eq(true)));
 
         voice.send(packet(4, now));
@@ -260,7 +326,10 @@ mod tests {
     fn rtp_time_never_goes_back() {
         let mut time = VoiceTime::new();
         let start = time.since + Duration::from_secs(1);
-        let mut place = |milliseconds| time.place(start + Duration::from_millis(milliseconds));
+        let mut place = |milliseconds| {
+            let recorded = start + Duration::from_millis(milliseconds);
+            time.place(recorded, VoiceCodec::Opus)
+        };
         expect_that!(place(0), eq(48_000));
         expect_that!(place(12), eq(48_480));
         expect_that!(place(300), eq(48_000 + 300 * 48));

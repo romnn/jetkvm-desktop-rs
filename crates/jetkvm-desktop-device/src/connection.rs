@@ -41,6 +41,14 @@ const TAKEN_OVER: u16 = 4409;
 /// How long a viewer that was taken over has to leave.
 const LEAVE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The rate of the samples in a voice, which is not the one that RTP counts G.722 in.
+fn voice_rate(codec: Codec) -> Frequency {
+    match codec {
+        Codec::G722 => Frequency::SIXTEEN_KHZ,
+        _ => Frequency::FORTY_EIGHT_KHZ,
+    }
+}
+
 /// The place of the one viewer a device has.
 #[derive(Debug)]
 pub(crate) struct Seat {
@@ -137,6 +145,7 @@ pub(crate) async fn serve(stream: TcpStream, lock: Arc<Lock>, seat: &Seat) -> ey
             .clear_codecs()
             .enable_h264(true)
             .enable_h265(true)
+            .enable_g722(seat.source.is_none(), false)
             .enable_opus(seat.source.is_some(), true)
             .build(Instant::now()),
     );
@@ -391,11 +400,14 @@ impl Session {
                 self.video = Some(media.mid);
             }
             str0m::Event::KeyframeRequest(_) => self.tell(Event::KeyframeRequest),
-            str0m::Event::MediaData(voice) => self.tell(Event::Voice(VoicePacket {
-                // spellcheck:ignore-next-line
-                position: voice.time.rebase(Frequency::FORTY_EIGHT_KHZ).numer(),
-                data: voice.data,
-            })),
+            str0m::Event::MediaData(voice) => {
+                let time = voice.time.rebase(voice_rate(voice.params.spec().codec));
+                self.tell(Event::Voice(VoicePacket {
+                    // spellcheck:ignore-next-line
+                    position: time.numer(),
+                    data: voice.data,
+                }));
+            }
             str0m::Event::ChannelOpen(id, label) => match label.as_str() {
                 "rpc" => self.rpc.id = Some(id),
                 "hidrpc" => self.handshake = Some(id),
