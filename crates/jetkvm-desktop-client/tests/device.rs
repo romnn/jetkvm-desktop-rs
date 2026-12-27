@@ -364,12 +364,23 @@ fn samples(codec: VoiceCodec, number: i16) -> googletest::Result<Vec<f32>> {
         .collect())
 }
 
-/// Sends a packet for each of `numbers`, which all wait at once.
-fn speak(voice: &Voice, numbers: std::ops::Range<i16>) -> googletest::Result<()> {
+/// Returns when all packets of a test count as recorded, which is not over while it runs.
+///
+/// So none gets too old to be sent, and none comes after a gap, however slow the computer is.
+fn unhurried() -> Instant {
+    Instant::now() + Duration::from_secs(600)
+}
+
+/// Sends a packet for each of `numbers`, `recorded` then, which all wait at once.
+fn speak(
+    voice: &Voice,
+    numbers: std::ops::Range<i16>,
+    recorded: Instant,
+) -> googletest::Result<()> {
     for number in numbers {
         voice.send(VoicePacket {
             samples: samples(voice.codec(), number)?,
-            recorded: Instant::now(),
+            recorded,
         });
     }
     Ok(())
@@ -413,8 +424,9 @@ async fn a_jetkvm_hears_one_voice_after_the_other() -> googletest::Result<()> {
             .collect())
     };
 
+    let recorded = unhurried();
     let voice = client.session.open_voice().or_fail()?;
-    speak(&voice, 1..6)?;
+    speak(&voice, 1..6, recorded)?;
     let (first, start) = heard(&mut viewer).await?;
     assert_that!(first, eq(&encode(1)?));
     for number in 2..6 {
@@ -423,10 +435,10 @@ async fn a_jetkvm_hears_one_voice_after_the_other() -> googletest::Result<()> {
     }
 
     // The session's task does not run before the next await.
-    speak(&voice, 20..25)?;
+    speak(&voice, 20..25, recorded)?;
     voice.end();
     let next = client.session.open_voice().or_fail()?;
-    speak(&next, 40..41)?;
+    speak(&next, 40..41, recorded)?;
     assert_that!(
         heard(&mut viewer).await?,
         eq(&(encode(40)?, start + 5 * 320))
@@ -456,12 +468,13 @@ async fn the_voice_ends_with_the_session() -> googletest::Result<()> {
 async fn there_is_one_voice_at_a_time() -> googletest::Result<()> {
     let mut device = Device::start(computer()).await?;
     let (client, mut viewer) = session(&mut device).await?;
+    let recorded = unhurried();
     let before = client.session.open_voice().or_fail()?;
-    speak(&before, 1..3)?;
+    speak(&before, 1..3, recorded)?;
     let (first, start) = heard(&mut viewer).await?;
     let (second, _) = heard(&mut viewer).await?;
     let voice = client.session.open_voice().or_fail()?;
-    speak(&voice, 1..3)?;
+    speak(&voice, 1..3, recorded)?;
     assert_that!(heard(&mut viewer).await?, eq(&(first, start + 2 * 480)));
     assert_that!(heard(&mut viewer).await?, eq(&(second, start + 3 * 480)));
     assert_that!(before.is_open(), eq(false));
