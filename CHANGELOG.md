@@ -54,6 +54,9 @@
   output presents a JetKVM's USB identity, and stays off while a JetKVM is attached to this
   computer, to keep it from looping back through the device.
   A target connected to directly plays in stereo and full quality, on any output.
+- **A hint when macOS may keep the video off the local network:** through a VPN such as Tailscale, it
+  arrives later, so the log and the side window say what to allow before you connect again.
+  Nobody has tried it on a Mac yet.
 - **The clipboard and dropped files on targets that run IP-KVM OS Services,** and their shell in
   your own terminal with `jetkvm-desktop machine terminal`, with or without a JetKVM in between.
   The settings also set the bitrate and frame rate of their video, where a lower rate can keep the picture and the input from falling behind over a slow path.

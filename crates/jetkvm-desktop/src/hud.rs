@@ -296,6 +296,7 @@ mod tests {
         let measurement = Meter::default().measure(
             Statistics {
                 ice_round_trip: Some(Duration::from_micros(1500)),
+                network_hint: None,
                 video: None,
             },
             Counts::default(),

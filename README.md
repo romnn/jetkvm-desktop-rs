@@ -136,6 +136,8 @@ On macOS, the client reaches a device on the local network only with the Local N
 of the app it runs in, under **System Settings → Privacy & Security → Local Network**.
 Inside a tmux server that was started outside that app, macOS holds tmux responsible, which that
 list cannot allow, and connecting fails with "No route to host"; run the client outside tmux.
+At the address that the device has in a VPN, the client connects without the permission, but the
+video then goes through the VPN, which is slower: allow the app, then connect again.
 
 - **Keyboard and mouse** go to the target while the viewer has focus.
   On a Mac, <kbd>Command</kbd> acts as the target's <kbd>Ctrl</kbd>, and <kbd>Control</kbd> as its

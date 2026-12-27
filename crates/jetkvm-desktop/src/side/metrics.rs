@@ -244,10 +244,11 @@ impl Metrics {
                 Owner::Network => palette.network,
                 Owner::Client => palette.client,
             };
-            let problem = snapshot
-                .device_problem
-                .as_deref()
-                .filter(|_| section.owner == Owner::Device);
+            let problem = match section.owner {
+                Owner::Device => snapshot.device_problem.as_deref(),
+                Owner::Network => snapshot.network_hint,
+                Owner::Client => None,
+            };
             self.section(&mut frame, rect, section, color, problem);
         }
     }
@@ -468,7 +469,7 @@ impl Metrics {
         }
     }
 
-    /// One section: its name, its numbers, and the graph of one of them.
+    /// One section: its name, its numbers, and the graph of one of them or its `problem`.
     fn section(
         &mut self,
         frame: &mut Frame<'_>,
@@ -488,7 +489,8 @@ impl Metrics {
             TEXT,
             palette.ink,
         );
-        if let Some(problem) = problem {
+        // The JetKVM has no numbers while it has a problem.
+        if let Some(problem) = problem.filter(|_| section.owner == Owner::Device) {
             write(
                 ui,
                 pos2(left, rect.top() + 40.0),
@@ -556,9 +558,15 @@ impl Metrics {
                 },
             );
         }
-        if let Some(metric) = chosen {
+        let graph = Rect::from_min_max(pos2(rect.left(), rect.top() + 81.0), rect.max);
+        if let Some(problem) = problem {
+            let font = Face::Regular.format(SMALL, palette.ink).font_id;
+            let width = rect.width() - 2.0 * MARGIN;
+            let painter = ui.painter();
+            let text = painter.layout(problem.to_owned(), font, palette.ink, width);
+            painter.galley(pos2(left, graph.top()), text, palette.ink);
+        } else if let Some(metric) = chosen {
             let trouble = in_trouble(metric);
-            let graph = Rect::from_min_max(pos2(rect.left(), rect.top() + 81.0), rect.max);
             metric_graph(frame, graph, section.name, metric, color, trouble);
         }
     }
