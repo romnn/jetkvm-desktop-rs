@@ -16,6 +16,7 @@
 //! Every picture goes to FFmpeg with the chain of parameter sets it uses whenever FFmpeg
 //! was not sent that chain last.
 
+mod context;
 mod host;
 mod owned;
 mod software;
@@ -47,13 +48,13 @@ cfg_select! {
 }
 
 use std::ffi::c_int;
-use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use jetkvm_desktop_ffmpeg_sys as ffi;
 
-use self::owned::{BufferRef, CodecContext, Frame, Packet, check, ffmpeg_error};
+use self::context::CodecContext;
+use self::owned::{BufferRef, Frame};
 use crate::decode::Acceleration;
 use crate::decode::annex_b::FirstSlice;
 use crate::decode::fallback::{Active, Fallback};
@@ -131,6 +132,9 @@ trait Backend: Send {
 
     /// Creates the hardware device a decoder of the backend runs on, or returns `None` for
     /// a backend that decodes on the CPU.
+    ///
+    /// The device, its type and the setup of its frames belong together: FFmpeg goes by the type
+    /// for what it lays out on the device, and the setup reads that.
     fn hardware(&self) -> Result<Option<Hardware>, DecodeError>;
 
     /// Turns a decoded frame into a picture for the renderer.
@@ -271,7 +275,7 @@ impl Decoder {
             return Ok(());
         };
         let sent = open.send(&packet, tag, &self.pictures);
-        let refused = open.refused();
+        let refused = open.codec_context.refused();
         if let Err(err) = &sent {
             let backend = self.fallback.backend().map(|backend| backend.name());
             tracing::warn!(%err, ?backend, ?codec, refused, "decoding failed on the backend");
@@ -352,117 +356,23 @@ fn open(
     Ok(false)
 }
 
-/// What the decoder asked FFmpeg for, and whether FFmpeg offered it.
-struct Negotiation {
-    /// The hardware pixel format of the backend.
-    wanted: ffi::AVPixelFormat,
-    /// How the backend creates its hardware frames, if not FFmpeg's way.
-    frames: Option<FramesSetup>,
-    /// Whether the backend cannot take the stream: FFmpeg offered no `wanted` format, which
-    /// it does when the hardware cannot take the stream's configuration or failed to set up
-    /// frames for it, or the backend's own frames could not be set up.
-    /// It is the one decoding failure that proves a backend incompatible.
-    refused: AtomicBool,
-}
-
-/// An open FFmpeg decoder, on one backend's hardware device or on the CPU.
+/// An open decoder on one backend's hardware device or on the CPU, and the newest picture it
+/// has completed.
 struct OpenDecoder {
     codec_context: CodecContext,
-    /// Read by `select_hardware_format` through the context's `opaque`, for a decoder on a
-    /// hardware device; boxed so its address stays fixed, and declared after the context so
-    /// it outlives it.
-    negotiation: Option<Box<Negotiation>>,
-    packet: Packet,
-    /// Where the decoder writes each picture it completes.
-    received: Frame,
-    /// The newest completed picture, still on the hardware, or an empty frame.
-    newest: Frame,
+    /// The newest completed picture, still on the hardware, until it is handed out.
+    newest: Option<Frame>,
     /// The picture units sent in a row since the decoder last completed a picture.
     unanswered: c_int,
 }
 
 impl OpenDecoder {
     fn open(codec: Codec, backend: &dyn Backend) -> Result<Self, DecodeError> {
-        let codec_id = match codec {
-            Codec::H264 => ffi::AVCodecID::AV_CODEC_ID_H264,
-            Codec::H265 => ffi::AVCodecID::AV_CODEC_ID_HEVC,
-        };
-        // SAFETY: `avcodec_find_decoder` returns a static descriptor or null.
-        let decoder = unsafe { ffi::avcodec_find_decoder(codec_id) };
-        if decoder.is_null() || !backend.decodes(codec) {
-            return Err(DecodeError::Unsupported { codec });
-        }
-        // A hardware device, and the format the decoder is asked for on it.
-        let (device, negotiation) = match backend.hardware()? {
-            Some(Hardware {
-                device_type,
-                device,
-                frames,
-            }) => {
-                let wanted = hardware_format(decoder, device_type)
-                    .ok_or(DecodeError::Unsupported { codec })?;
-                let negotiation = Negotiation {
-                    wanted,
-                    frames,
-                    refused: AtomicBool::new(false),
-                };
-                (Some(device), Some(Box::new(negotiation)))
-            }
-            None => (None, None),
-        };
-        let context = Self {
-            codec_context: CodecContext::alloc(decoder)?,
-            negotiation,
-            packet: Packet::alloc()?,
-            received: Frame::alloc()?,
-            newest: Frame::alloc()?,
+        Ok(Self {
+            codec_context: CodecContext::open(codec, backend)?,
+            newest: None,
             unanswered: 0,
-        };
-        // SAFETY: the context is freshly allocated and exclusively owned.
-        // A device reference moves into it, and freeing the context releases it.
-        // `opaque` points at the boxed negotiation, which outlives the context.
-        unsafe {
-            let raw = &mut *context.codec_context.as_ptr();
-            // Output each picture as soon as it is decoded, without reordering delay; this
-            // also keeps FFmpeg from threading over frames, which would delay each picture.
-            raw.flags |= ffi::AV_CODEC_FLAG_LOW_DELAY.cast_signed();
-            // FFmpeg would crop a picture in host memory only as far as its planes stay
-            // aligned, dropping a small left crop, and a hardware frame only at the right and
-            // the bottom.
-            // Left on the frame, all of the cropping is applied by `Visible`, the same way on
-            // every backend.
-            raw.apply_cropping = 0;
-            if let (Some(device), Some(negotiation)) = (device, &context.negotiation) {
-                raw.hw_device_ctx = device.into_raw();
-                raw.opaque = ptr::from_ref::<Negotiation>(negotiation).cast_mut().cast();
-                raw.get_format = Some(select_hardware_format);
-                raw.thread_count = 1;
-            } else {
-                raw.thread_type = ffi::FF_THREAD_SLICE;
-                raw.thread_count = software_threads();
-            }
-        }
-        // SAFETY: the context and decoder are valid, and no options are passed.
-        check("avcodec_open2", unsafe {
-            ffi::avcodec_open2(context.codec_context.as_ptr(), decoder, ptr::null_mut())
-        })?;
-        if context.negotiation.is_none() {
-            let raw = context.codec_context.get();
-            tracing::info!(
-                threads = raw.thread_count,
-                slice_threads = raw.active_thread_type & ffi::FF_THREAD_SLICE != 0,
-                frame_threads = raw.active_thread_type & ffi::FF_THREAD_FRAME != 0,
-                "software decoder threading"
-            );
-        }
-        Ok(context)
-    }
-
-    /// Whether FFmpeg refused the backend for the stream's configuration.
-    fn refused(&self) -> bool {
-        self.negotiation
-            .as_ref()
-            .is_some_and(|negotiation| negotiation.refused.load(Ordering::Relaxed))
+        })
     }
 
     /// Decodes `data`, an access unit tagged `tag`, keeping the newest picture it completes
@@ -473,71 +383,22 @@ impl OpenDecoder {
     /// Returns [`DecodeError::NoPicture`] once more units in a row than the stream may hold
     /// back for reordering completed no picture.
     fn send(&mut self, data: &[u8], tag: u64, pictures: &AtomicU64) -> Result<(), DecodeError> {
-        self.packet.fill(data)?;
-        // FFmpeg hands the timestamp of the packet that carried a picture out with the
-        // picture.
-        // SAFETY: `self.packet` is exclusively owned and valid.
-        unsafe { (*self.packet.as_ptr()).pts = tag.cast_signed() };
         let before = pictures.load(Ordering::Relaxed);
-        let result = self.send_and_drain(pictures);
-        // SAFETY: `self.packet` is exclusively owned and valid.
-        unsafe { ffi::av_packet_unref(self.packet.as_ptr()) };
-        result?;
+        self.codec_context.send(data, tag.cast_signed())?;
+        while self.codec_context.receive(&mut self.newest)? {
+            pictures.fetch_add(1, Ordering::Relaxed);
+        }
         if pictures.load(Ordering::Relaxed) == before {
             self.unanswered += 1;
         } else {
             self.unanswered = 0;
         }
         // With the low-delay flag and no frame threading, FFmpeg holds pictures back only
-        // as far as the stream's reorder depth asks, which it keeps in `has_b_frames`.
-        if self.unanswered > self.codec_context.get().has_b_frames {
+        // as far as the stream's reorder depth asks.
+        if self.unanswered > self.codec_context.reorder_depth() {
             return Err(DecodeError::NoPicture);
         }
         Ok(())
-    }
-
-    /// Sends the packet and drains every completed picture, retrying the send once when
-    /// FFmpeg asks for its output to be drained first.
-    fn send_and_drain(&mut self, pictures: &AtomicU64) -> Result<(), DecodeError> {
-        // SAFETY: the codec context and packet are valid and exclusively owned here.
-        let sent =
-            unsafe { ffi::avcodec_send_packet(self.codec_context.as_ptr(), self.packet.as_ptr()) };
-        if sent == ffi::AVERROR(ffi::EAGAIN) {
-            self.drain_frames(pictures)?;
-            // SAFETY: as above.
-            let retry = unsafe {
-                ffi::avcodec_send_packet(self.codec_context.as_ptr(), self.packet.as_ptr())
-            };
-            check("avcodec_send_packet", retry)?;
-        } else {
-            check("avcodec_send_packet", sent)?;
-        }
-        self.drain_frames(pictures)
-    }
-
-    /// Drains every picture the decoder has completed, counting each in `pictures`; only the
-    /// newest is kept.
-    fn drain_frames(&mut self, pictures: &AtomicU64) -> Result<(), DecodeError> {
-        loop {
-            // SAFETY: the context and the scratch frame are valid and owned here.
-            let received = unsafe {
-                ffi::avcodec_receive_frame(self.codec_context.as_ptr(), self.received.as_ptr())
-            };
-            if received == ffi::AVERROR(ffi::EAGAIN) || received == ffi::AVERROR_EOF {
-                return Ok(());
-            }
-            if received < 0 {
-                return Err(ffmpeg_error("avcodec_receive_frame", received));
-            }
-            // SAFETY: both frames are valid.
-            // Unreferencing the older picture returns its hardware surface to the
-            // decoder's pool, and moving leaves `received` empty.
-            unsafe {
-                ffi::av_frame_unref(self.newest.as_ptr());
-                ffi::av_frame_move_ref(self.newest.as_ptr(), self.received.as_ptr());
-            }
-            pictures.fetch_add(1, Ordering::Relaxed);
-        }
     }
 
     /// Hands the newest picture to the renderer through `backend`.
@@ -545,10 +406,9 @@ impl OpenDecoder {
         &mut self,
         backend: &mut dyn Backend,
     ) -> Result<Option<DecodedFrame>, DecodeError> {
-        if self.newest.is_empty() {
+        let Some(frame) = self.newest.take() else {
             return Ok(None);
-        }
-        let frame = self.newest.take()?;
+        };
         let pts = frame.get().pts;
         let tag = (pts != ffi::AV_NOPTS_VALUE).then_some(pts.cast_unsigned());
         let picture = backend.picture(frame)?;
@@ -556,164 +416,13 @@ impl OpenDecoder {
     }
 }
 
-/// The most threads a software decoder slices pictures across, the most FFmpeg recommends.
-const MAX_SOFTWARE_THREADS: usize = 16;
-
-/// Returns how many threads a software decoder slices pictures across: every core but one,
-/// which stays with the network and the renderer, up to [`MAX_SOFTWARE_THREADS`].
-///
-/// Slices and wavefronts are decoded in parallel without delaying any picture; a stream of
-/// one slice per picture without wavefronts gains nothing from more threads.
-fn software_threads() -> c_int {
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-    let threads = cores.saturating_sub(1).clamp(1, MAX_SOFTWARE_THREADS);
-    c_int::try_from(threads).unwrap_or(1)
-}
-
-/// Returns the pixel format `decoder` produces on a device of `device_type`.
-fn hardware_format(
-    decoder: *const ffi::AVCodec,
-    device_type: ffi::AVHWDeviceType,
-) -> Option<ffi::AVPixelFormat> {
-    let method = ffi::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX.cast_signed();
-    (0..)
-        .map_while(|index| {
-            // SAFETY: `decoder` is valid; the call returns null past the last configuration.
-            unsafe { ffi::avcodec_get_hw_config(decoder, index).as_ref() }
-        })
-        .find(|config| config.device_type == device_type && config.methods & method != 0)
-        .map(|config| config.pix_fmt)
-}
-
-/// Picks the backend's hardware format from FFmpeg's offer when the backend accepts the
-/// stream, and records whether it does.
-///
-/// FFmpeg calls this again without the hardware format when setting up hardware frames
-/// for the stream fails, so a missing format means the backend cannot take the stream.
-unsafe extern "C" fn select_hardware_format(
-    context: *mut ffi::AVCodecContext,
-    formats: *const ffi::AVPixelFormat,
-) -> ffi::AVPixelFormat {
-    if context.is_null() || formats.is_null() {
-        return ffi::AVPixelFormat::AV_PIX_FMT_NONE;
-    }
-    // SAFETY: FFmpeg passes the context this callback was set on, whose `opaque` points at
-    // the `Negotiation` of its `OpenDecoder`, and a list ending in `AV_PIX_FMT_NONE`.
-    unsafe {
-        let negotiation = &*(*context).opaque.cast::<Negotiation>();
-        let mut format = formats;
-        while *format != ffi::AVPixelFormat::AV_PIX_FMT_NONE {
-            if *format == negotiation.wanted {
-                // SAFETY: this is the context's `get_format` callback, and its hardware
-                // device is the backend's.
-                let accepted = accept_frames(context, negotiation)
-                    .inspect_err(|err| tracing::warn!(%err, "the backend refused the stream"));
-                negotiation
-                    .refused
-                    .store(accepted.is_err(), Ordering::Relaxed);
-                return if accepted.is_ok() {
-                    *format
-                } else {
-                    ffi::AVPixelFormat::AV_PIX_FMT_NONE
-                };
-            }
-            format = format.add(1);
-        }
-        negotiation.refused.store(true, Ordering::Relaxed);
-    }
-    ffi::AVPixelFormat::AV_PIX_FMT_NONE
-}
-
-/// Accepts the stream FFmpeg is configuring `context` for when the hardware frames it
-/// would decode into hold NV12, the only layout the renderer draws, and sets up the frames
-/// of a backend that creates its own.
-///
-/// FFmpeg creates the same frames itself for the other backends, after this returns.
-///
-/// # Safety
-///
-/// `context` must be a codec context inside its `get_format` callback, with the hardware
-/// device of the backend `negotiation` belongs to.
-unsafe fn accept_frames(
-    context: *mut ffi::AVCodecContext,
-    negotiation: &Negotiation,
-) -> Result<(), DecodeError> {
-    let mut raw = ptr::null_mut();
-    // SAFETY: the caller passes a context being configured, as this call requires.
-    check("avcodec_get_hw_frames_parameters", unsafe {
-        ffi::avcodec_get_hw_frames_parameters(
-            context,
-            (*context).hw_device_ctx,
-            negotiation.wanted,
-            &raw mut raw,
-        )
-    })?;
-    // `frames` owns the reference from here on, and `raw` stays valid while it lives.
-    let frames = BufferRef::new(raw, "avcodec_get_hw_frames_parameters")?;
-    // SAFETY: a frames reference's data is its `AVHWFramesContext`.
-    let sw_format = unsafe {
-        #[expect(
-            clippy::cast_ptr_alignment,
-            reason = "FFmpeg allocates AVHWFramesContext with av_malloc's maximal alignment"
-        )]
-        let frames_context = (*raw).data.cast::<ffi::AVHWFramesContext>();
-        (*frames_context).sw_format
-    };
-    if sw_format != ffi::AVPixelFormat::AV_PIX_FMT_NV12 {
-        return Err(DecodeError::PixelFormat(sw_format as c_int));
-    }
-    if let Some(setup) = negotiation.frames {
-        // SAFETY: the frames context was just described for the backend's device.
-        unsafe { setup(raw) }?;
-        // SAFETY: the context is being configured, so its frames reference is FFmpeg's to
-        // set and the codec context owns the new one.
-        unsafe {
-            ffi::av_buffer_unref(&raw mut (*context).hw_frames_ctx);
-            (*context).hw_frames_ctx = frames.into_raw();
-        }
-    }
-    Ok(())
-}
-
 // These tests decode with FFmpeg, which Miri cannot call.
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+    use crate::frame::FrameSize;
     use googletest::prelude::*;
     use std::sync::atomic::AtomicUsize;
-
-    /// FFmpeg lists the hardware decoders it was built with even without a GPU, and has all of the
-    /// system's for both codecs.
-    #[test]
-    fn ffmpeg_has_the_hardware_decoders() {
-        let devices = if cfg!(windows) {
-            &[
-                ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN,
-                ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA,
-            ][..]
-        } else {
-            &[
-                ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN,
-                ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA,
-                ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
-            ]
-        };
-        for codec in [
-            ffi::AVCodecID::AV_CODEC_ID_H264,
-            ffi::AVCodecID::AV_CODEC_ID_HEVC,
-        ] {
-            // SAFETY: the call takes any codec and returns a static descriptor or null.
-            let decoder = unsafe { ffi::avcodec_find_decoder(codec) };
-            assert_that!(decoder.is_null(), eq(false));
-            for &device in devices {
-                assert_that!(
-                    hardware_format(decoder, device),
-                    some(anything()),
-                    "{codec:?} on {device:?}"
-                );
-            }
-        }
-    }
 
     /// Empty access units are ignored instead of flushing the decoder into EOF.
     #[test]
@@ -836,7 +545,7 @@ mod tests {
             assert_that!(host.planes().layout(), eq(crate::frame::Layout::Planar));
             assert_that!(
                 host.size(),
-                eq(crate::frame::FrameSize {
+                eq(FrameSize {
                     width: 16,
                     height: 16
                 })
@@ -958,7 +667,7 @@ mod tests {
         let frame = decoder.take_picture()?.or_fail()?;
         assert_that!(
             frame.size(),
-            eq(crate::frame::FrameSize {
+            eq(FrameSize {
                 width: 14,
                 height: 14
             })
@@ -1008,10 +717,7 @@ mod tests {
             some(eq(tag))
         );
         let open = decoder.fallback.active_mut().or_fail()?.decoder;
-        // SAFETY: the context is open and owned by the decoder, and nothing else uses it.
-        unsafe {
-            (*open.codec_context.as_ptr()).err_recognition |= ffi::AV_EF_EXPLODE;
-        }
+        open.codec_context.fail_on_broken_slices();
         verify_that!(
             decoder.decode(unit(Codec::H265, &H265_BROKEN_PICTURE, tag + 1)),
             err(anything())
@@ -1247,10 +953,7 @@ mod tests {
         sequence: &[u8],
         picture: &[u8],
     ) -> googletest::Result<()> {
-        assert_that!(
-            software_decode(codec, &[picture.to_vec()]).ok().flatten(),
-            none()
-        );
+        assert_that!(software_decode(codec, picture).ok().flatten(), none());
 
         let mut feed = Feed::new(codec);
         feed.decoder_opened();
@@ -1260,55 +963,25 @@ mod tests {
                 sent.push(feed.packet(slice, unit)?.into_owned());
             }
         }
-        assert_that!(sent, len(eq(1)));
-        assert_that!(software_decode(codec, &sent)?, some(eq((16, 16))));
+        let [packet] = sent.as_slice() else {
+            return fail!("{} packets sent", sent.len());
+        };
+        assert_that!(
+            software_decode(codec, packet)?,
+            some(eq(FrameSize {
+                width: 16,
+                height: 16
+            }))
+        );
         Ok(())
     }
 
-    /// Decodes `packets` with FFmpeg's software decoder for `codec` and returns the size of
-    /// the last picture it completed.
-    fn software_decode(
-        codec: Codec,
-        packets: &[Vec<u8>],
-    ) -> Result<Option<(c_int, c_int)>, DecodeError> {
-        let codec_id = match codec {
-            Codec::H264 => ffi::AVCodecID::AV_CODEC_ID_H264,
-            Codec::H265 => ffi::AVCodecID::AV_CODEC_ID_HEVC,
-        };
-        // SAFETY: `avcodec_find_decoder` returns a static descriptor or null.
-        let decoder = unsafe { ffi::avcodec_find_decoder(codec_id) };
-        if decoder.is_null() {
-            return Err(DecodeError::Unsupported { codec });
-        }
-        let context = CodecContext::alloc(decoder)?;
-        // SAFETY: the context is freshly allocated, and no options are passed.
-        check("avcodec_open2", unsafe {
-            (*context.as_ptr()).flags |= ffi::AV_CODEC_FLAG_LOW_DELAY.cast_signed();
-            ffi::avcodec_open2(context.as_ptr(), decoder, ptr::null_mut())
-        })?;
-        let mut packet = Packet::alloc()?;
-        let frame = Frame::alloc()?;
-        let mut size = None;
-        // A null packet drains the decoder after the last one.
-        for data in packets.iter().map(Some).chain([None]) {
-            // SAFETY: the context, packet and frame are valid and owned here.
-            unsafe {
-                let sent = match data {
-                    Some(data) => {
-                        packet.fill(data)?;
-                        let sent = ffi::avcodec_send_packet(context.as_ptr(), packet.as_ptr());
-                        ffi::av_packet_unref(packet.as_ptr());
-                        sent
-                    }
-                    None => ffi::avcodec_send_packet(context.as_ptr(), ptr::null()),
-                };
-                check("avcodec_send_packet", sent)?;
-                while ffi::avcodec_receive_frame(context.as_ptr(), frame.as_ptr()) >= 0 {
-                    size = Some(((*frame.as_ptr()).width, (*frame.as_ptr()).height));
-                    ffi::av_frame_unref(frame.as_ptr());
-                }
-            }
-        }
-        Ok(size)
+    /// Decodes `packet` with FFmpeg's software decoder for `codec` and returns the size of its
+    /// picture.
+    fn software_decode(codec: Codec, packet: &[u8]) -> Result<Option<FrameSize>, DecodeError> {
+        let mut decoder = OpenDecoder::open(codec, &software::Software)?;
+        decoder.send(packet, 0, &AtomicU64::new(0))?;
+        let picture = decoder.take_picture(&mut software::Software)?;
+        Ok(picture.map(|picture| picture.size()))
     }
 }

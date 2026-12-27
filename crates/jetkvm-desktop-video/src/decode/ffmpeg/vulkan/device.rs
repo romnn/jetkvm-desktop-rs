@@ -84,7 +84,7 @@ fn probe(adapter: &hal::vulkan::Adapter) -> Option<VideoSupport> {
         return None;
     }
 
-    // SAFETY: as above.
+    // SAFETY: `physical` belongs to `raw_instance`, and `adapter` keeps both alive.
     let available = unsafe { raw_instance.enumerate_device_extension_properties(physical) }
         .inspect_err(|err| tracing::debug!(%err, "listing vulkan device extensions failed"))
         .ok()?;

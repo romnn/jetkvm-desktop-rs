@@ -1,6 +1,6 @@
 //! FFmpeg's hardware device and frames contexts on the shared Vulkan device.
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{c_char, c_int};
 use std::sync::Arc;
 
 use ash::vk::{self, Handle as _};
@@ -30,8 +30,9 @@ pub(super) fn create(shared: &Arc<SharedVulkan>) -> Result<BufferRef, DecodeErro
     // SAFETY: `av_hwdevice_ctx_alloc` returns a new reference or null.
     let raw = unsafe { ffi::av_hwdevice_ctx_alloc(ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN) };
     // `device` owns the reference from here on, and `raw` stays valid while it lives.
-    let device = BufferRef::new(raw, "av_hwdevice_ctx_alloc")?;
-    let mut data = Box::new(DeviceData {
+    // SAFETY: `raw` is null or a new reference, which is the caller's to release.
+    let device = unsafe { BufferRef::new(raw, "av_hwdevice_ctx_alloc") }?;
+    let data = Box::new(DeviceData {
         shared: Arc::clone(shared),
         instance_extensions: shared
             .instance_extensions
@@ -51,11 +52,6 @@ pub(super) fn create(shared: &Arc<SharedVulkan>) -> Result<BufferRef, DecodeErro
         video_maintenance1: vk::PhysicalDeviceVideoMaintenance1FeaturesKHR::default()
             .video_maintenance1(shared.features.video_maintenance1),
     });
-    // The chain points into the box, whose address stays fixed until FFmpeg frees it.
-    data.ycbcr.p_next = (&raw mut data.video_maintenance1).cast();
-    data.timeline.p_next = (&raw mut data.ycbcr).cast();
-    data.synchronization2.p_next = (&raw mut data.timeline).cast();
-    let features = (&raw mut data.synchronization2).cast::<c_void>();
 
     // SAFETY: the device's handles stay valid while `shared` keeps the `wgpu` device alive.
     let hal_device =
@@ -80,6 +76,13 @@ pub(super) fn create(shared: &Arc<SharedVulkan>) -> Result<BufferRef, DecodeErro
         )]
         let context = (*raw).data.cast::<ffi::AVHWDeviceContext>();
         let vulkan = &mut *(*context).hwctx.cast::<ffi::AVVulkanDeviceContext>();
+        // The feature chain points into the data, so it is linked only once the data is no
+        // longer in its `Box`, whose move would invalidate the links.
+        let owned = Box::into_raw(data);
+        let data = &mut *owned;
+        data.ycbcr.p_next = (&raw mut data.video_maintenance1).cast();
+        data.timeline.p_next = (&raw mut data.ycbcr).cast();
+        data.synchronization2.p_next = (&raw mut data.timeline).cast();
         // Both are `PFN_vkGetInstanceProcAddr`, the same C function pointer.
         vulkan.get_proc_addr = std::mem::transmute::<
             vk::PFN_vkGetInstanceProcAddr,
@@ -93,7 +96,7 @@ pub(super) fn create(shared: &Arc<SharedVulkan>) -> Result<BufferRef, DecodeErro
         device_features.sType = vk::StructureType::PHYSICAL_DEVICE_FEATURES_2
             .as_raw()
             .cast_unsigned();
-        device_features.pNext = features;
+        device_features.pNext = (&raw mut data.synchronization2).cast();
         vulkan.device_features = device_features;
         vulkan.enabled_inst_extensions = data.instance_extensions.as_ptr();
         vulkan.nb_enabled_inst_extensions = count(data.instance_extensions.len());
@@ -102,7 +105,7 @@ pub(super) fn create(shared: &Arc<SharedVulkan>) -> Result<BufferRef, DecodeErro
         vulkan.lock_queue = Some(lock_queue);
         vulkan.unlock_queue = Some(unlock_queue);
         describe_queues(shared, vulkan);
-        (*context).user_opaque = Box::into_raw(data).cast();
+        (*context).user_opaque = owned.cast();
         (*context).free = Some(free_device_data);
     }
     // SAFETY: the context is completely populated for `AV_HWDEVICE_TYPE_VULKAN`; on
