@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The scene that a check watches: a full-screen window that paints a number and reports its keys.
+"""The scene that a check watches: a full-screen window that paints a number and reports its input.
 
 The number is a byte.
 Its bits are eight cells side by side in the upper half of the screen, white for 1, and the lower half
@@ -12,12 +12,14 @@ A check connects to port 8081, and each line is one message as JSON:
                                                  whether it has the focus of a keyboard and a mouse,
                                                  which come with the viewer
     "unready"                                    it does not, or not any more, or lost the focus
-    {"show": 77}                                 the one request there is: paint this number
+    {"show": 77}                                 a request to paint this number
     {"shown": {"number": 77, "paused": 0.1}}     the desktop took the picture with this number, and the
                                                  window stood still for so many seconds at most since
                                                  the last one
     {"key": {"name": "a", "pressed": true}}      a key went down or up
     {"click": {"x": 160, "y": 90}}               the mouse went down and up on this pixel
+    {"copy": "a text"}                           a request to put this on the clipboard
+    {"copied": "a text"}                         somebody put this on the clipboard, this window included
 """
 
 import json
@@ -46,6 +48,7 @@ class Scene(Gtk.ApplicationWindow):
         click = Gtk.GestureClick()
         click.connect("released", self.on_click)
         self.add_controller(click)
+        self.get_clipboard().connect("changed", self.on_copy)
         self.check = self.reported = self.number = None
         self.ticked, self.paused = time.monotonic(), 0
         self.show_number(START)
@@ -116,6 +119,15 @@ class Scene(Gtk.ApplicationWindow):
         scale = self.get_scale_factor()
         self.tell({"click": {"x": int(x * scale), "y": int(y * scale)}})
 
+    def on_copy(self, clipboard):
+        clipboard.read_text_async(None, self.on_copied)
+
+    def on_copied(self, clipboard, result):
+        try:
+            self.tell({"copied": clipboard.read_text_finish(result)})
+        except GLib.Error as error:
+            print(f"no text on the clipboard: {error.message}", flush=True)
+
     def tell(self, message):
         line = json.dumps(message)
         print(line, flush=True)
@@ -141,7 +153,11 @@ class Scene(Gtk.ApplicationWindow):
             line = None
         # Otherwise that check ended, and maybe the next one is there already.
         if line is not None:
-            self.show_number(json.loads(line)["show"])
+            match json.loads(line):
+                case {"show": number}:
+                    self.show_number(number)
+                case {"copy": text}:
+                    self.get_clipboard().set(text)
             self.read(requests)
 
 

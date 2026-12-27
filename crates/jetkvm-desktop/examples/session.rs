@@ -15,7 +15,8 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use color_eyre::eyre;
+use color_eyre::eyre::{self, OptionExt as _};
+use jetkvm_desktop_client::guest::{self, ClipboardStatus, Terminal, TerminalOutput};
 use jetkvm_desktop_client::hid::{AbsoluteCoordinate, ClientMessage, KeyUsage, MouseButtons};
 use jetkvm_desktop_client::session::{
     Cipher, ConnectError, EncodedFrame, KEYFRAME_RETRY, Session, SessionEvent, SessionOptions,
@@ -30,7 +31,7 @@ use tokio::runtime::Runtime;
 
 /// Where the scene listens.
 const SCENE: &str = "127.0.0.1:8081";
-/// Where OS Services listens, as `e2e/sway.conf` starts it.
+/// Where OS Services listens, as `e2e/programs.sh` starts it.
 const OS_SERVICES: &str = "127.0.0.1:8080";
 /// Where the last picture goes, beside the logs that `e2e/guest.py` brings back.
 const PICTURE: &str = "/opt/e2e/evidence/viewer.png";
@@ -42,6 +43,8 @@ const PAUSE: Duration = Duration::from_millis(100);
 const PAUSED: Duration = Duration::from_secs(1);
 /// How many access units wait for the decoder at most, as in the viewer.
 const QUEUE: usize = 30;
+/// A file that takes many messages and that every guest has.
+const FILE: &str = "/bin/bash";
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 /// Why the check did not pass.
@@ -73,7 +76,7 @@ fn main() -> ExitCode {
     let (code, reason) = match check() {
         Ok(()) => (
             0,
-            "the picture changed, and the keys and clicks arrived".into(),
+            "the picture, keys, clicks, clipboard, file and shell are right".into(),
         ),
         Err(Failed(reason)) => (2, reason),
         Err(Expired(reason) | Inconclusive(reason)) => (3, reason),
@@ -99,7 +102,8 @@ fn check() -> Result<(), Verdict> {
     })
 }
 
-/// A picture that changes everywhere, keys that go down and up, and clicks that land where they point.
+/// A picture that changes everywhere, keys that go down and up, clicks that land where they point, and
+/// a clipboard, a file and a shell.
 fn session(scene: &mut Scene) -> Result<(), Verdict> {
     // Each has the opposite of the other in every cell. Turned or mirrored, neither looks like itself
     // or like what the scene starts with.
@@ -135,7 +139,45 @@ fn session(scene: &mut Scene) -> Result<(), Verdict> {
         }
         scene.expect(&click)?;
     }
-    Ok(())
+
+    // The desktop's text goes first: after one of another program, Wayland takes none from a window
+    // that got no key or click since.
+    let [desktops, viewers] = ["copied on the desktop", "copied in the viewer"];
+    scene.copy(desktops)?;
+    viewer.wait_for("the clipboard", async |session| {
+        while guest::clipboard_get(session).await?.text != desktops {
+            tokio::time::sleep(PAUSE).await;
+        }
+        let status = guest::clipboard_set(session, viewers).await?;
+        eyre::ensure!(status == ClipboardStatus::Ok, "{status:?}");
+        Ok(())
+    })?;
+    scene.wait_for_copy(viewers)?;
+
+    viewer.wait_for("the file", async |session| {
+        let outcome = guest::drop_file(session, Path::new(FILE), |_| {}).await?;
+        let saved = outcome.path.ok_or_eyre(outcome.status)?;
+        eyre::ensure!(
+            std::fs::read(&saved)? == std::fs::read(FILE)?,
+            "{saved} differs"
+        );
+        Ok(())
+    })?;
+    viewer.wait_for("the shell", async |session| {
+        let mut terminal = Terminal::open(session, 24, 80).await?;
+        let (writer, mut reader) = terminal.split();
+        writer.write(b"echo $(id -un) has $((6*7))\n").await?;
+        let mut said = String::new();
+        while !said.contains("test has 42") {
+            match reader.recv().await {
+                Some(TerminalOutput::Bytes(bytes)) => {
+                    said += &String::from_utf8_lossy(bytes.bytes());
+                }
+                ended => eyre::bail!("{ended:?} after {said:?}"),
+            }
+        }
+        Ok(())
+    })
 }
 
 /// What the scene reports, as `e2e/scene.py` describes it.
@@ -161,6 +203,7 @@ enum Report {
         x: u32,
         y: u32,
     },
+    Copied(String),
 }
 
 struct Scene {
@@ -216,12 +259,16 @@ impl Scene {
 
     /// Waits for the next report, which has to be `expected`.
     fn expect(&mut self, expected: &Report) -> Result<(), Verdict> {
-        match self.next()? {
-            Some(report) if report == *expected => Ok(()),
-            Some(report) => Err(Failed(format!(
-                "the scene got {report:?}, not {expected:?}"
-            ))),
-            None => Err(Expired(format!("the scene did not get {expected:?}"))),
+        loop {
+            return match self.next()? {
+                Some(report) if report == *expected => Ok(()),
+                // Wayland shows a window the clipboard each time that it gets the focus.
+                Some(Report::Copied(_)) => continue,
+                Some(report) => Err(Failed(format!(
+                    "the scene got {report:?}, not {expected:?}"
+                ))),
+                None => Err(Expired(format!("the scene did not get {expected:?}"))),
+            };
         }
     }
 
@@ -237,6 +284,27 @@ impl Scene {
             }
         }
         Ok(())
+    }
+
+    /// Has the scene put `text` on the desktop's clipboard.
+    fn copy(&mut self, text: &str) -> Result<(), Verdict> {
+        writeln!(
+            self.reports.get_mut(),
+            "{}",
+            serde_json::json!({ "copy": text })
+        )?;
+        self.wait_for_copy(text)
+    }
+
+    /// Waits until the desktop's clipboard has `text`.
+    fn wait_for_copy(&mut self, text: &str) -> Result<(), Verdict> {
+        loop {
+            match self.next()? {
+                Some(Report::Copied(copied)) if copied == text => return Ok(()),
+                Some(_) => {}
+                None => return Err(Expired(format!("the scene did not see {text:?} copied"))),
+            }
+        }
     }
 
     /// Has the scene show `wanted`, waits until the desktop took its picture, and returns how long
@@ -358,6 +426,24 @@ impl Viewer {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(_)) => Err(Failed("the session ended before the keys".into())),
             Err(_) => Err(Expired("OS Services does not take keys and clicks".into())),
+        }
+    }
+
+    /// Waits until `what` is `done`.
+    fn wait_for(
+        &self,
+        what: &str,
+        done: impl AsyncFnOnce(&Session) -> eyre::Result<()>,
+    ) -> Result<(), Verdict> {
+        let limited = async { tokio::time::timeout(LIMIT, done(&self.session)).await };
+        match self.runtime.block_on(limited) {
+            Ok(Ok(())) => {
+                tracing::info!("{what} is right");
+                Ok(())
+            }
+            // The viewer's code has limits of its own.
+            Ok(Err(err)) => Err(Expired(format!("{what}: {err:#}"))),
+            Err(_) => Err(Expired(format!("{what} takes longer than {LIMIT:?}"))),
         }
     }
 
