@@ -55,7 +55,8 @@ pub struct VideoFrame {
 /// A packet of a viewer's microphone.
 #[derive(Debug, Clone)]
 pub struct VoicePacket {
-    /// The place of its first sample in the session's voice, in samples of 48 kHz.
+    /// The place of its first sample in the session's voice, in samples of 16 kHz for G.722 and of
+    /// 48 kHz for Opus.
     pub position: u64,
     /// The payload.
     pub data: Arc<[u8]>,

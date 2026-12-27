@@ -2,10 +2,12 @@
 
 **Status:** proposed · **Date:** 2026-12-26
 
-Makes the audio line of [ADR 13](0013-audio-plays-only-where-it-cannot-loop.md) `sendrecv` for a computer
-that the client is connected to directly, and extends that record's rules to recording.
+Makes the audio line of [ADR 13](0013-audio-plays-only-where-it-cannot-loop.md) `sendrecv`, as that
+record expected, and extends its rules to recording.
 Adds to what the side window of [ADR 21](0021-a-viewer-and-a-side-window.md) shows.
 
+**Nobody has tried the microphone through a real JetKVM yet**, only through the stand-in of
+`crates/jetkvm-desktop-device`.
 Recording has run on Linux alone; the code for macOS and Windows, and macOS' question for the
 permission, only compile.
 
@@ -14,8 +16,12 @@ permission, only compile.
 The target's sound reaches the user, but the user's voice does not reach the target, so nobody can hold
 a call on it.
 
-- **A JetKVM** has a USB microphone for the target
-  ([#36](https://github.com/romnn/jetkvm-desktop-rs/issues/36)), which this record leaves for later.
+- **A JetKVM** plays the audio it receives on its one audio line into the target as a USB microphone,
+  in G.722, once that is on in its settings (firmware 0.5.12,
+  [#36](https://github.com/romnn/jetkvm-desktop-rs/issues/36)).
+  [`getMicrophoneState`](https://github.com/jetkvm/kvm/blob/9d44c276b8c5ac418a1dec1be5cdd56b2c231a6b/microphone.go)
+  answers with `enabled`, which is the setting, and `active`, which is whether the target has the
+  microphone.
 - **OS Services on Linux** has to add a microphone to PipeWire or PulseAudio without root, and it must be
   gone with the viewer, even when the service is killed.
   A module loaded into either server, such as a null sink or a pipe, outlives the program that loaded
@@ -58,19 +64,28 @@ a call on it.
   What was handed over before is on its way, and RED may repeat it.
 - **Fresh speech before complete speech.**
   Every part of the recording carries the time of its first sample, and what is older than 100 ms is not
-  sent: not encoded, if it waited for that, and not handed over, if the session was behind.
+  sent.
   The RTP time belongs to the session's audio line and goes on across all times the microphone is on, so it
   never goes back, and a gap in the recording is a gap in it.
-- **One audio line, now `sendrecv` for a computer, and no renegotiation.**
-  A JetKVM is offered a `recvonly` one as before.
+- **The session encodes a packet as it sends it,** so its encoder has seen exactly what the decoder at the
+  other end sees, but for what the network loses.
+  G.722 keeps state from packet to packet, and a JetKVM decodes everything on the line with one decoder, so
+  one encoder serves the session; a new one after a pause could begin with a loud crack.
+  OS Services decodes each time the microphone is on with a new decoder, so Opus gets a new encoder then.
+- **One audio line, now `sendrecv`, and no renegotiation.**
   With the microphone off, no device is open and nothing is sent.
   The answer names the codec, and one that does not take audio on the line means no microphone.
   OS Services takes mono Opus at 96 kbit/s in packets of 10 ms with RED, as it sends its own sound
-  ([ADR 27](0027-a-directly-connected-computer-sends-opus.md)).
-- **OS Services answers `getMicrophoneState`** where it can add a microphone, and adds or removes it with
-  `guestMicrophoneSet`.
-  A device that does not know the first call has no microphone, and the window offers no switch: a Mac or
-  an older OS Services.
+  ([ADR 27](0027-a-directly-connected-computer-sends-opus.md)), and a JetKVM G.722 in packets of 20 ms,
+  as it sends them itself.
+- **OS Services answers `getMicrophoneState` as a JetKVM does**, where it can add a microphone, and adds
+  or removes it with `guestMicrophoneSet`.
+  A device that does not know the first call has no microphone, and the window offers no switch: a Mac,
+  an older OS Services, older firmware.
+  `getMicrophoneState` is only read; the JetKVM's setting is the user's to change.
+  It is read as the session begins, for the switch, and again when the user turns the microphone on, so
+  that nothing records for a target that does not have it.
+  What the window says after that is only that this computer records and sends.
 - **On Linux, the sound server makes the microphone and records it from OS Services**, with
   `module-tunnel-source`, which both servers have for the microphone of another computer.
   OS Services speaks the few requests of that protocol that being recorded takes.
@@ -92,6 +107,7 @@ a call on it.
   a virtual device are known to be no USB device, and are taken.
   A user who makes a virtual device the default input, such as Windows' _Stereo Mix_ or a noise filter,
   chose what is behind it.
+  For a session with a JetKVM, its own USB identity counts too.
 - **The macOS program carries the usage text in itself**, in the section that takes the place of a
   bundle's `Info.plist`, as the release is a program without a bundle.
 
@@ -106,6 +122,9 @@ a call on it.
 
 - With both ways to the target, a call has to be switched on again after the JetKVM took over, and
   programs on the target see another microphone.
+- Every JetKVM is now offered `sendrecv` instead of `recvonly`, also while the microphone is off.
+  The JetKVM's own web page offers the same from the start, so its sound should go on; if it ever stops
+  with this version, the offer is the first suspect.
 - Programs find the microphone as `jetkvm-desktop`, and the user picks it there: in a trial with a sound
   card beside it, the card stayed the default.
 - A program on the target that goes on recording once the microphone is gone can get another one, such as

@@ -10,7 +10,7 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use jetkvm_desktop_client::address::DeviceAddress;
-use jetkvm_desktop_client::audio::{self, UsbIdentity};
+use jetkvm_desktop_client::audio;
 use jetkvm_desktop_client::auth::{self, Login, LoginError};
 use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::guest;
@@ -24,7 +24,7 @@ use jetkvm_desktop_client::system_state::{self, Broker, Feed};
 use jetkvm_desktop_video::VideoContext;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::audio::{AudioWorker, DeviceSettings, Identity, Sound};
+use crate::audio::{AudioWorker, DeviceSettings, Sound};
 use crate::pipeline::{DecoderAttempt, DecoderOutput, DecoderWorker, VIDEO_QUEUE};
 use crate::tv::{Outlet, SessionTap};
 use crate::ways::{News, Preference, Standby, Switch, Way};
@@ -767,20 +767,13 @@ async fn read_settings(session: &Session, window: &WindowProxy) {
 async fn read_audio_settings(session: &Session, settings: oneshot::Sender<DeviceSettings>) {
     let (enabled, identity) = tokio::join!(
         audio::playback_enabled(session),
-        UsbIdentity::fetch(session)
+        crate::audio::identity(session)
     );
     let enabled = enabled
         .inspect_err(
             |err| tracing::warn!(reason = %error_chain(err), "reading the audio setting failed"),
         )
         .ok();
-    let identity = identity
-        .inspect_err(
-            |err| tracing::warn!(reason = %error_chain(err), "reading the USB identity failed"),
-        )
-        .map_or(Identity::Unknown, |usb| {
-            usb.map_or(Identity::NoJetkvm, Identity::Usb)
-        });
     tracing::debug!(?enabled, ?identity, "read the audio settings");
     if settings.send(DeviceSettings { enabled, identity }).is_err() {
         tracing::debug!("the player ended before the audio settings were read");

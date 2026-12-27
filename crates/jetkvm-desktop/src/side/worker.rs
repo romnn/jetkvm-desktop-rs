@@ -21,7 +21,7 @@ use super::snapshot::Snapshot;
 use super::theme;
 use super::view::View;
 use crate::UserEvent;
-use crate::audio::microphone::{Light, MicrophoneId};
+use crate::audio::microphone::{Light, Switch};
 use crate::machine::QuestionId;
 
 /// How long a frame that found nothing to draw on, as while the window is covered, waits
@@ -56,7 +56,7 @@ struct Waiting {
 struct Shown {
     question: Option<QuestionId>,
     /// Whose switch, and what a click on it does.
-    microphone: (Option<MicrophoneId>, Light),
+    microphone: (Switch, Light),
 }
 
 /// Whether the next frame may be presented, where the compositor has to ask for it first.
@@ -327,6 +327,7 @@ mod tests {
     use super::super::preview;
     use super::super::snapshot::Action;
     use super::*;
+    use crate::audio::microphone::MicrophoneId;
     use crate::machine::Question;
     use egui::{Event, Modifiers, PointerButton, pos2};
     use googletest::prelude::*;
@@ -480,7 +481,7 @@ mod tests {
         /// Shows a session with a microphone.
         fn offer_microphone(&self, id: u64, light: Light) {
             let mut snapshot = preview::snapshot(preview::State::Normal, Instant::now());
-            snapshot.microphone.switch = Some(MicrophoneId(id));
+            snapshot.microphone.switch = Switch::Offered(MicrophoneId(id));
             snapshot.microphone.light = light;
             self.inbox.put_snapshot(snapshot);
         }

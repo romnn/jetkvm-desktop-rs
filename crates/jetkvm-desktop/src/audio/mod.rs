@@ -42,10 +42,12 @@ use std::sync::mpsc::{Receiver, SyncSender};
 use std::time::Duration;
 
 use jetkvm_desktop_client::audio::{AudioCodec, EncodedAudio, UsbIdentity};
+use jetkvm_desktop_client::session::Session;
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
 use crate::WindowProxy;
+use crate::connection::error_chain;
 use crate::pipeline::NextAttempt;
 
 /// How many encoded packets wait for the player at most: 160 ms from a JetKVM, and 80 ms of the
@@ -58,6 +60,20 @@ pub struct DeviceSettings {
     /// Whether the device sends audio, `None` when that could not be read.
     pub enabled: Option<bool>,
     pub identity: Identity,
+}
+
+/// Asks the device what it presents to the computer it is plugged into.
+///
+/// A device that cannot answer leaves that unknown.
+pub async fn identity(session: &Session) -> Identity {
+    UsbIdentity::fetch(session)
+        .await
+        .inspect_err(
+            |err| tracing::warn!(reason = %error_chain(err), "reading the USB identity failed"),
+        )
+        .map_or(Identity::Unknown, |usb| {
+            usb.map_or(Identity::NoJetkvm, Identity::Usb)
+        })
 }
 
 /// What the connected device presents to the computer it is plugged into.

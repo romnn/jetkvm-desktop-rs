@@ -324,7 +324,9 @@ Closing the side window turns it off.
   A program that goes on recording after you turned it off can get the target's own microphone, so mute
   the call itself if nobody may be heard.
 - **Connected directly to a Mac,** there is none, because macOS lets only an installed driver add one.
-- **Through a JetKVM,** there is none yet.
+- **Through a JetKVM,** the target hears you through the JetKVM's USB microphone, once that is on in the
+  JetKVM's web interface, under Audio & Camera; the settings say when it is off.
+  Nobody has tried this with a real JetKVM yet.
 
 It records this computer's default microphone, and stays with that one until you turn it off.
 It records neither a JetKVM's own USB microphone nor one that it cannot tell from it, which would send

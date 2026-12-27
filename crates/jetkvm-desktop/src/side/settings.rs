@@ -9,7 +9,7 @@ use super::snapshot::{Action, Snapshot, Stream};
 use super::theme::{self, Face, Palette, mix};
 use super::view::{INSET, TEXT, floating, list, write, write_short};
 use crate::audio::AudioStatus;
-use crate::audio::microphone::Light;
+use crate::audio::microphone::{Light, Switch};
 use crate::guest::{LOW_VIDEO_RATE, Services, video_rate_name};
 use crate::tv;
 use crate::ways::{Preference, Way};
@@ -156,23 +156,28 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
     ui.add_space(INSET);
 }
 
-/// The switch of the microphone, where the target can hear one.
+/// The switch of the microphone, or why there is nothing to switch.
+/// None where the target cannot hear one.
 fn microphone(snapshot: &Snapshot) -> Option<Row<'static>> {
-    let id = snapshot.microphone.switch?;
-    let switch = |on, action| Value::Switch {
-        // A press that began on the switch of another session, or while this one would have done the
-        // opposite, is no click on it.
-        id: Id::unique(("microphone", id, on)),
-        on,
-        action,
+    let value = match (snapshot.microphone.switch, snapshot.microphone.light) {
+        (Switch::Missing, _) => return None,
+        (Switch::Blocked, _) => Value::Text("Off in the JetKVM"),
+        (Switch::Offered(_), Light::Stopping) => Value::Text("Turning off"),
+        (Switch::Offered(microphone), light) => Value::Switch {
+            // A press that began on the switch of another session, or while this one would have done the
+            // opposite, is no click on it.
+            id: Id::unique(("microphone", microphone, light == Light::On)),
+            on: light == Light::On,
+            action: if light == Light::On {
+                Action::TurnMicrophoneOff
+            } else {
+                Action::TurnMicrophoneOn(microphone)
+            },
+        },
     };
     Some(Row {
         name: "Microphone",
-        value: match snapshot.microphone.light {
-            Light::Off => switch(false, Action::TurnMicrophoneOn(id)),
-            Light::On => switch(true, Action::TurnMicrophoneOff),
-            Light::Stopping => Value::Text("Turning off"),
-        },
+        value,
     })
 }
 

@@ -78,6 +78,27 @@ pub enum Guard {
 }
 
 impl Guard {
+    /// Returns what to keep the audio away from for the connected device's `identity`.
+    ///
+    /// # Errors
+    ///
+    /// Returns why there can be no audio when the identity is not known.
+    pub fn new(identity: Identity) -> Result<Self, String> {
+        match identity {
+            Identity::Usb(UsbIdentity {
+                vendor_id,
+                product_id,
+            }) => Ok(Self::JetKvm(Identities {
+                configured: UsbIds {
+                    vendor: vendor_id,
+                    product: product_id,
+                },
+            })),
+            Identity::NoJetkvm => Ok(Self::Nothing),
+            Identity::Unknown => Err("the device's USB identity could not be read".into()),
+        }
+    }
+
     /// Decides whether the session may have audio, from the connected device's configured
     /// identity and the `devices` attached here, or why they could not be listed; returns what to
     /// watch for, or why not.
@@ -85,19 +106,9 @@ impl Guard {
         identity: Identity,
         devices: Result<impl IntoIterator<Item = &'a Descriptor>, &str>,
     ) -> Result<Self, String> {
-        let UsbIdentity {
-            vendor_id,
-            product_id,
-        } = match identity {
-            Identity::Usb(identity) => identity,
-            Identity::NoJetkvm => return Ok(Self::Nothing),
-            Identity::Unknown => return Err("the device's USB identity could not be read".into()),
-        };
-        let identities = Identities {
-            configured: UsbIds {
-                vendor: vendor_id,
-                product: product_id,
-            },
+        let guard = Self::new(identity)?;
+        let Self::JetKvm(identities) = guard else {
+            return Ok(guard);
         };
         let mut devices = devices
             .map_err(|reason| format!("this computer's USB devices could not be listed: {reason}"))?
@@ -105,7 +116,7 @@ impl Guard {
         if devices.any(|device| identities.matches(device)) {
             return Err(ATTACHED.into());
         }
-        Ok(Self::JetKvm(identities))
+        Ok(guard)
     }
 }
 
@@ -193,12 +204,20 @@ pub fn select<K>(default: Option<Endpoint<K>>, guard: Guard) -> Result<SafeEndpo
 ///
 /// It is never a JetKVM's, not even of one that has nothing to do with the session, nor one that could
 /// not be identified.
-pub fn select_microphone<K>(default: Option<Endpoint<K>>) -> Result<SafeEndpoint<K>, String> {
+/// The `guard` knows the identity of the one that the session is with.
+pub fn select_microphone<K>(
+    default: Option<Endpoint<K>>,
+    guard: Guard,
+) -> Result<SafeEndpoint<K>, String> {
     let Some(endpoint) = default else {
         return Err("this computer has no microphone".into());
     };
+    let identities = match guard {
+        Guard::JetKvm(identities) => identities,
+        Guard::Nothing => Identities::DEFAULT,
+    };
     match &endpoint.hardware {
-        Hardware::LocalUsb(device) if Identities::DEFAULT.matches(device) => {
+        Hardware::LocalUsb(device) if identities.matches(device) => {
             Err("the default microphone may be a JetKVM's".into())
         }
         Hardware::Unidentified(reason) => Err(format!(
@@ -355,27 +374,40 @@ mod tests {
 
     #[test]
     fn the_microphone_is_never_a_jetkvms() {
-        let select = |hardware| {
-            select_microphone(Some(Endpoint {
+        let select = |hardware, guard| {
+            let endpoint = Endpoint {
                 key: 7,
                 name: "Microphone".into(),
                 rate: 48_000,
                 hardware,
-            }))
+            };
+            select_microphone(Some(endpoint), guard)
         };
+        let beside_a_jetkvm = Guard::JetKvm(IDENTITIES);
         let usb = |vendor, manufacturer| Hardware::LocalUsb(device(vendor, 0x5678, manufacturer));
         for jetkvm in [
             usb(0x1234, Some("JetKVM")),
             Hardware::LocalUsb(device(DEFAULT_IDS.vendor, DEFAULT_IDS.product, None)),
             Hardware::Unidentified("its USB device names no IDs".into()),
         ] {
-            assert_that!(select(jetkvm), err(contains_substring("JetKVM's")));
+            for guard in [beside_a_jetkvm, Guard::Nothing] {
+                let refusal = select(jetkvm.clone(), guard);
+                assert_that!(refusal, err(contains_substring("JetKVM's")));
+            }
         }
         let headset = Hardware::Other("it is a Bluetooth headset".into());
         for microphone in [usb(0x1234, Some("Blue")), Hardware::LocalNotUsb, headset] {
-            assert_that!(select(microphone), ok(anything()));
+            for guard in [beside_a_jetkvm, Guard::Nothing] {
+                assert_that!(select(microphone.clone(), guard), ok(anything()));
+            }
         }
-        assert_that!(select_microphone::<u32>(None), err(anything()));
+        // What the settings of the session's JetKVM make it look like is known only there.
+        let UsbIds { vendor, product } = IDENTITIES.configured;
+        let configured = Hardware::LocalUsb(device(vendor, product, None));
+        assert_that!(select(configured.clone(), beside_a_jetkvm), err(anything()));
+        assert_that!(select(configured, Guard::Nothing), ok(anything()));
+        let none = select_microphone::<u32>(None, Guard::Nothing);
+        assert_that!(none, err(anything()));
     }
 
     /// A JetKVM attached later is recognized, other devices are not.
