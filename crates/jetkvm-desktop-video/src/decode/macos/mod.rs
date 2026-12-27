@@ -135,9 +135,6 @@ pub enum DecodeError {
         /// The clean rectangle CoreVideo reports, with its origin at the lower left.
         rect: CGRect,
     },
-    /// The picture was imported for a different `wgpu` device than the renderer draws on.
-    #[error("the picture was decoded on another device")]
-    WrongDevice,
 }
 
 pub(crate) struct Decoder {
@@ -1251,7 +1248,7 @@ mod tests {
     ) -> googletest::Result<(Target, wgpu::CommandEncoder)> {
         let FrameSize { width, height } = frame.size();
         let mut renderer = VideoRenderer::new(&gpu.device, Rgba8Unorm);
-        assert_that!(renderer.upload(&gpu.device, &gpu.queue, frame)?, eq(true));
+        renderer.upload(&gpu.device, &gpu.queue, frame)?;
         assert_that!(renderer.draws_decoder_images(), eq(false));
         let target = Target::new(gpu, width, height, Rgba8Unorm);
         #[expect(clippy::cast_precision_loss, reason = "small test targets")]

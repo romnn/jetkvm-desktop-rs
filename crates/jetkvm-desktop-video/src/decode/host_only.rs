@@ -1,7 +1,7 @@
 //! The device and GPU picture types of a decoder that hands every picture over in host
 //! memory: an ordinary `wgpu` device, and no GPU pictures.
 
-use crate::decode::{Acceleration, DecodeError, GraphicsDevice};
+use crate::decode::{Acceleration, GraphicsDevice};
 use crate::frame::{ColorSpace, FrameSize, PlaneTextures};
 
 /// The GPU context the decoder shares with the renderer, which holds only whether it may
@@ -57,11 +57,7 @@ impl GpuPicture {
         match *self {}
     }
 
-    pub(crate) fn bind_group(
-        &self,
-        _device: &wgpu::Device,
-        _bind: impl FnOnce(&PlaneTextures) -> wgpu::BindGroup,
-    ) -> Result<wgpu::BindGroup, DecodeError> {
+    pub(crate) fn textures(&self) -> &PlaneTextures {
         match *self {}
     }
 }

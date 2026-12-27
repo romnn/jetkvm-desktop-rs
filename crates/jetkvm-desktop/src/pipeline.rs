@@ -142,8 +142,8 @@ pub enum Fate {
     /// The decoder handed out no picture of it or of a later access unit of the same pass,
     /// as far as it said which unit its picture came from.
     NoPicture,
-    /// Decoding it failed, handing out the picture of its pass did, or the renderer could
-    /// not install that picture.
+    /// Decoding it failed, handing out the picture of its pass did, or that picture is too large
+    /// to be drawn.
     Failed,
     /// It had waited longer than [`MAX_UNIT_WAIT`] when the decoder came to it, so it was
     /// not decoded.

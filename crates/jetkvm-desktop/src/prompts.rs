@@ -15,14 +15,11 @@ use crate::side::theme::{Face, Palette};
 const CALL: f32 = 2.0;
 const LET_GO: f32 = 48.0;
 
-/// Covers the viewer with why there is no picture, and the button that helps, if `remedy`
-/// names one; returns whether it was clicked.
+/// Says why there is no picture, with the button that helps, if `remedy` names one; returns whether
+/// it was clicked.
 pub fn absence(context: &egui::Context, absence: &Absence, remedy: Option<&str>) -> bool {
     let palette = Palette::of(egui::Theme::Dark);
     let screen = context.content_rect();
-    context
-        .layer_painter(egui::LayerId::background())
-        .rect_filled(screen, 0.0, Color32::BLACK);
     let mut clicked = false;
     egui::Area::new(Id::unique("absence"))
         .order(Order::Middle)

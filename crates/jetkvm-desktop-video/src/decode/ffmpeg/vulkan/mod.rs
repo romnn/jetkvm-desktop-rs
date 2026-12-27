@@ -35,7 +35,6 @@ use jetkvm_desktop_ffmpeg_sys as ffi;
 use parking_lot::Mutex;
 
 use self::copy::Copier;
-use self::planes::PlaneSet;
 use self::queues::QueuePlan;
 use crate::decode::Acceleration;
 use crate::decode::ffmpeg::owned::Frame;
@@ -142,16 +141,16 @@ impl Backend for VulkanBackend {
         let color_space = frame.color_space();
         let planes = self.copier.copy(frame, visible)?;
         Ok(Picture::Gpu(GpuPicture {
-            planes,
+            textures: planes::import(&planes)?,
             size: visible.size(),
             color_space,
         }))
     }
 }
 
-/// A decoded picture in the set of images the decoder copied it into.
+/// A decoded picture as `wgpu` textures of the set of images the decoder copied it into.
 pub(crate) struct GpuPicture {
-    planes: Arc<PlaneSet>,
+    textures: PlaneTextures,
     size: FrameSize,
     color_space: ColorSpace,
 }
@@ -170,19 +169,8 @@ impl GpuPicture {
         self.color_space
     }
 
-    /// Builds the bind group the renderer samples the picture through, which `bind` makes from
-    /// the picture's textures.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DecodeError::Gpu`] when `device` is not the Vulkan device the picture was
-    /// decoded on.
-    pub(crate) fn bind_group(
-        &self,
-        device: &wgpu::Device,
-        bind: impl FnOnce(&PlaneTextures) -> wgpu::BindGroup,
-    ) -> Result<wgpu::BindGroup, DecodeError> {
-        Ok(bind(&planes::import(&self.planes, device)?))
+    pub(crate) fn textures(&self) -> &PlaneTextures {
+        &self.textures
     }
 }
 
