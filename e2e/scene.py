@@ -7,14 +7,17 @@ has the opposite of each, so that nothing else on a screen passes for a number.
 
 A check connects to port 8081, and each line is one message as JSON:
 
-    {"ready": {"width": 1280, "height": 720}}    the window has the focus and fills a monitor of this
-                                                 many pixels
-    "unready"                                    it has not, or not any more
+    {"ready": {"monitor": "Virtual-1", "width": 1280, "height": 720, "input": true}}
+                                                 the window fills this monitor of so many pixels, and
+                                                 whether it has the focus of a keyboard and a mouse,
+                                                 which come with the viewer
+    "unready"                                    it does not, or not any more, or lost the focus
     {"show": 77}                                 the one request there is: paint this number
     {"shown": {"number": 77, "paused": 0.1}}     the desktop took the picture with this number, and the
                                                  window stood still for so many seconds at most since
                                                  the last one
     {"key": {"name": "a", "pressed": true}}      a key went down or up
+    {"click": {"x": 160, "y": 90}}               the mouse went down and up on this pixel
 """
 
 import json
@@ -40,6 +43,9 @@ class Scene(Gtk.ApplicationWindow):
         keys.connect("key-pressed", self.on_key, True)
         keys.connect("key-released", self.on_key, False)
         self.add_controller(keys)
+        click = Gtk.GestureClick()
+        click.connect("released", self.on_click)
+        self.add_controller(click)
         self.check = self.reported = self.number = None
         self.ticked, self.paused = time.monotonic(), 0
         self.show_number(START)
@@ -81,13 +87,23 @@ class Scene(Gtk.ApplicationWindow):
 
     def report_state(self):
         self.tick()
-        monitor = self.get_display().get_monitor_at_surface(self.get_surface())
+        display = self.get_display()
+        monitor = display.get_monitor_at_surface(self.get_surface())
         state = "unready"
-        if monitor and self.is_active():
+        if monitor:
             place, scale = monitor.get_geometry(), monitor.get_scale()
-            if (self.get_width(), self.get_height()) == (place.width, place.height):
-                size = {"width": round(place.width * scale), "height": round(place.height * scale)}
-                state = {"ready": size}
+            fills = (self.get_width(), self.get_height()) == (place.width, place.height)
+            # Without a keyboard, no window of a Wayland desktop has the focus.
+            input = bool(display.get_default_seat().get_devices(Gdk.SeatCapabilities.KEYBOARD))
+            if fills and (self.is_active() or not input):
+                state = {
+                    "ready": {
+                        "monitor": monitor.get_connector(),
+                        "width": round(place.width * scale),
+                        "height": round(place.height * scale),
+                        "input": input,
+                    }
+                }
         if state != self.reported:
             self.reported = state
             self.tell(state)
@@ -96,11 +112,19 @@ class Scene(Gtk.ApplicationWindow):
     def on_key(self, _keys, value, _code, _state, pressed):
         self.tell({"key": {"name": Gdk.keyval_name(value), "pressed": pressed}})
 
+    def on_click(self, _click, _presses, x, y):
+        scale = self.get_scale_factor()
+        self.tell({"click": {"x": int(x * scale), "y": int(y * scale)}})
+
     def tell(self, message):
         line = json.dumps(message)
         print(line, flush=True)
-        if self.check:
-            self.check.get_output_stream().write_all(line.encode() + b"\n")
+        try:
+            if self.check:
+                self.check.get_output_stream().write_all(line.encode() + b"\n")
+        except GLib.Error:
+            # It ended, and the next one connects anew.
+            self.check = None
 
     def on_check(self, _server, check, _source):
         self.check = check
@@ -111,12 +135,14 @@ class Scene(Gtk.ApplicationWindow):
         requests.read_line_async(GLib.PRIORITY_DEFAULT, None, self.on_request)
 
     def on_request(self, requests, result):
-        line, _length = requests.read_line_finish_utf8(result)
-        if line is None:
-            self.check = None
-            return
-        self.show_number(json.loads(line)["show"])
-        self.read(requests)
+        try:
+            line, _length = requests.read_line_finish_utf8(result)
+        except GLib.Error:
+            line = None
+        # Otherwise that check ended, and maybe the next one is there already.
+        if line is not None:
+            self.show_number(json.loads(line)["show"])
+            self.read(requests)
 
 
 def start(app):

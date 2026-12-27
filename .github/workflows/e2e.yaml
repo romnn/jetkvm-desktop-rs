@@ -64,13 +64,19 @@ jobs:
                       --status success --limit 1 --json databaseId --jq '.[0].databaseId')
                   gh run download "$run" --repo romnn/os-services --name linux-x86_64 --dir os-services
                   echo "SERVICE=$(realpath os-services/*.AppImage)" >> "$GITHUB_ENV"
-            # Saved only when the session passed, so that no image stays on which none can.
+            # Saved only when all sessions passed, so that no image stays on which none can.
             - uses: actions/cache@v6
               with:
                   path: ~/.cache/jetkvm-desktop-e2e
-                  key: e2e-image-${{ hashFiles('e2e/image.sh') }}
-            - name: Run the session
-              run: task e2e
+                  key: e2e-images-${{ hashFiles('e2e/image.sh', 'e2e/desktops/*') }}
+            # In one job, as each takes far less than getting there.
+            - name: Run a session under each desktop
+              run: |
+                  failed=0
+                  for desktop in sway xorg gnome; do
+                      DESKTOP=$desktop task e2e || failed=1
+                  done
+                  exit $failed
             - uses: actions/upload-artifact@v7
               if: always()
               with:

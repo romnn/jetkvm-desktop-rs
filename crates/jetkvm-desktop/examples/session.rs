@@ -3,19 +3,20 @@
 //!
 //! It connects to OS Services with the viewer's client, decoder and renderer, and judges by what the
 //! window of `e2e/scene.py` reports.
+//! Its argument names the monitor that OS Services has to show.
 //! Its exit code is the verdict: 0 for passed, 2 for failed and 3 for inconclusive.
 //! What it prints on standard output is why.
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::TcpStream;
 use std::path::Path;
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre;
-use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage};
+use jetkvm_desktop_client::hid::{AbsoluteCoordinate, ClientMessage, KeyUsage, MouseButtons};
 use jetkvm_desktop_client::session::{
     Cipher, ConnectError, EncodedFrame, KEYFRAME_RETRY, Session, SessionEvent, SessionOptions,
     VideoCodec, VideoCodecs,
@@ -33,8 +34,6 @@ const SCENE: &str = "127.0.0.1:8081";
 const OS_SERVICES: &str = "127.0.0.1:8080";
 /// Where the last picture goes, beside the logs that `e2e/guest.py` brings back.
 const PICTURE: &str = "/opt/e2e/evidence/viewer.png";
-/// The name of the keyboard and mouse that OS Services gives the desktop.
-const KEYBOARD: &str = "IP-KVM OS Services";
 /// How long each wait lasts at most, which is longer than any limit of the two programs.
 const LIMIT: Duration = Duration::from_mins(1);
 /// How long to wait before looking again for what does not announce itself.
@@ -72,7 +71,10 @@ fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
     let (code, reason) = match check() {
-        Ok(()) => (0, "the picture changed and the keys arrived".into()),
+        Ok(()) => (
+            0,
+            "the picture changed, and the keys and clicks arrived".into(),
+        ),
         Err(Failed(reason)) => (2, reason),
         Err(Expired(reason) | Inconclusive(reason)) => (3, reason),
     };
@@ -81,7 +83,8 @@ fn main() -> ExitCode {
 }
 
 fn check() -> Result<(), Verdict> {
-    let mut scene = Scene::connect()?;
+    let monitor = std::env::args().nth(1).unwrap_or_default();
+    let mut scene = Scene::connect(&monitor)?;
     let outcome = session(&mut scene);
     let Err(Expired(reason)) = outcome else {
         return outcome;
@@ -96,7 +99,7 @@ fn check() -> Result<(), Verdict> {
     })
 }
 
-/// A picture that changes everywhere, and keys that go down and up.
+/// A picture that changes everywhere, keys that go down and up, and clicks that land where they point.
 fn session(scene: &mut Scene) -> Result<(), Verdict> {
     // Each has the opposite of the other in every cell. Turned or mirrored, neither looks like itself
     // or like what the scene starts with.
@@ -107,30 +110,30 @@ fn session(scene: &mut Scene) -> Result<(), Verdict> {
     scene.show(second)?;
     viewer.wait_for_picture(second)?;
 
-    viewer.wait_for_keyboard()?;
+    viewer.wait_for_input()?;
+    scene.wait_for_input()?;
     // OS Services releases a key by itself once it hears nothing more of it, but never a modifier, so
     // it is Shift that shows whether a release arrives.
-    let keys = [(KeyUsage(0xe1), "Shift_L"), (KeyUsage(0x04), "a")];
-    for (key, _) in keys {
+    for (key, name) in [(KeyUsage(0xe1), "Shift_L"), (KeyUsage(0x04), "a")] {
         for pressed in [true, false] {
             let press = ClientMessage::Keypress { key, pressed };
             viewer.session.send_hid(press);
+            let name = name.into();
+            scene.expect(&Report::Key { name, pressed })?;
         }
     }
-    for (_, name) in keys {
-        for pressed in [true, false] {
-            let name = name.into();
-            let expected = Report::Key { name, pressed };
-            match scene.next()? {
-                Some(report) if report == expected => {}
-                Some(report) => {
-                    return Err(Failed(format!(
-                        "the scene got {report:?}, not {expected:?}"
-                    )));
-                }
-                None => return Err(Expired(format!("the scene did not get {expected:?}"))),
-            }
+    // On edges of cells, where the pointer hides nothing that a check judges after this one.
+    let FrameSize { width, height } = scene.monitor;
+    for (x, y) in [(width / 8, height / 8), (width * 7 / 8, height * 7 / 8)] {
+        let click = Report::Click { x, y };
+        let [x, y] = [(x, width), (y, height)].map(|(pixel, all)| {
+            AbsoluteCoordinate::from_fraction((f64::from(pixel) + 0.5) / f64::from(all))
+        });
+        for buttons in [MouseButtons::PRIMARY, MouseButtons::default()] {
+            let press = ClientMessage::Pointer { x, y, buttons };
+            viewer.session.send_hid(press);
         }
+        scene.expect(&click)?;
     }
     Ok(())
 }
@@ -139,49 +142,101 @@ fn session(scene: &mut Scene) -> Result<(), Verdict> {
 #[derive(Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Report {
-    Ready { width: u32, height: u32 },
+    Ready {
+        monitor: String,
+        width: u32,
+        height: u32,
+        input: bool,
+    },
     Unready,
-    Shown { number: u8, paused: f64 },
-    Key { name: String, pressed: bool },
+    Shown {
+        number: u8,
+        paused: f64,
+    },
+    Key {
+        name: String,
+        pressed: bool,
+    },
+    Click {
+        x: u32,
+        y: u32,
+    },
 }
 
 struct Scene {
     reports: BufReader<TcpStream>,
     /// The size of the monitor that its window fills.
     monitor: FrameSize,
+    /// Whether it has the focus of the keyboard and mouse of OS Services.
+    input: bool,
     /// What it was last asked to show.
     number: u8,
 }
 
 impl Scene {
-    /// Connects to the scene once its window has the focus and the whole monitor.
-    fn connect() -> Result<Self, Verdict> {
+    /// Connects to the scene once its window has the whole of the monitor `wanted`.
+    fn connect(wanted: &str) -> Result<Self, Verdict> {
         let stream = TcpStream::connect(SCENE)?;
         stream.set_read_timeout(Some(LIMIT))?;
         let mut reports = BufReader::new(stream);
         loop {
             match read(&mut reports)? {
-                Some(Report::Ready { width, height }) => {
-                    let monitor = FrameSize { width, height };
-                    let number = 0;
+                Some(Report::Ready {
+                    monitor,
+                    width,
+                    height,
+                    input,
+                }) if monitor == wanted => {
                     return Ok(Self {
                         reports,
-                        monitor,
-                        number,
+                        monitor: FrameSize { width, height },
+                        input,
+                        number: 0,
                     });
                 }
                 Some(_) => {}
-                None => return Err(Inconclusive("the scene did not get the focus".into())),
+                None => return Err(Inconclusive(format!("the scene is not on {wanted}"))),
             }
         }
     }
 
     /// Returns the next report, or `None` when none comes within the limit.
     fn next(&mut self) -> Result<Option<Report>, Verdict> {
-        match read(&mut self.reports)? {
-            Some(Report::Unready) => Err(Inconclusive("the scene lost the focus".into())),
-            report => Ok(report),
+        let report = read(&mut self.reports)?;
+        match report {
+            // A window has no focus before the desktop has the keyboard.
+            Some(Report::Unready) if self.input => {
+                return Err(Inconclusive("the scene lost the focus".into()));
+            }
+            Some(Report::Ready { input, .. }) => self.input = input,
+            _ => {}
         }
+        Ok(report)
+    }
+
+    /// Waits for the next report, which has to be `expected`.
+    fn expect(&mut self, expected: &Report) -> Result<(), Verdict> {
+        match self.next()? {
+            Some(report) if report == *expected => Ok(()),
+            Some(report) => Err(Failed(format!(
+                "the scene got {report:?}, not {expected:?}"
+            ))),
+            None => Err(Expired(format!("the scene did not get {expected:?}"))),
+        }
+    }
+
+    /// Waits until the desktop has the keyboard and mouse of OS Services.
+    ///
+    /// What they send before that is lost.
+    fn wait_for_input(&mut self) -> Result<(), Verdict> {
+        while !self.input {
+            if self.next()?.is_none() {
+                return Err(Expired(
+                    "the desktop did not take the keyboard and mouse of OS Services".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Has the scene show `wanted`, waits until the desktop took its picture, and returns how long
@@ -291,43 +346,19 @@ impl Viewer {
         })
     }
 
-    /// Waits until OS Services takes keys and the desktop has the keyboard that they come from.
-    fn wait_for_keyboard(&mut self) -> Result<(), Verdict> {
+    /// Waits until OS Services says that it takes keys and clicks.
+    fn wait_for_input(&mut self) -> Result<(), Verdict> {
         let mut state = self.session.device_state();
-        let said = state.wait_for(|state| state.video.guest_input.is_some());
-        let limited = async { tokio::time::timeout(LIMIT, said).await };
-        let Ok(said) = self.runtime.block_on(limited) else {
-            return Err(Expired(
-                "OS Services did not say whether it takes keys".into(),
-            ));
-        };
-        let input = said.ok().and_then(|state| state.video.guest_input);
-        if !input.is_some_and(|input| input.keyboard) {
-            return Err(Failed(format!("OS Services takes no keys: {input:?}")));
+        let takes_all = state.wait_for(|state| {
+            let input = state.video.guest_input;
+            input.is_some_and(|input| input.keyboard && input.mouse)
+        });
+        let limited = async { tokio::time::timeout(LIMIT, takes_all).await };
+        match self.runtime.block_on(limited) {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(_)) => Err(Failed("the session ended before the keys".into())),
+            Err(_) => Err(Expired("OS Services does not take keys and clicks".into())),
         }
-
-        // What a keyboard sends before the desktop opened it is lost.
-        let deadline = Instant::now() + LIMIT;
-        while Instant::now() < deadline {
-            let listed = Command::new("swaymsg")
-                .args(["--raw", "--type", "get_inputs"])
-                .output()?;
-            if !listed.status.success() {
-                let err = String::from_utf8_lossy(&listed.stderr);
-                return Err(Inconclusive(format!("the desktop does not answer: {err}")));
-            }
-            let inputs: Vec<serde_json::Value> = serde_json::from_slice(&listed.stdout)?;
-            if inputs
-                .iter()
-                .any(|input| input["name"] == KEYBOARD && input["type"] == "keyboard")
-            {
-                return Ok(());
-            }
-            std::thread::sleep(PAUSE);
-        }
-        Err(Expired(format!(
-            "the desktop did not open the keyboard of OS Services within {LIMIT:?}"
-        )))
     }
 
     /// Waits for a picture that shows `number` in the size of the monitor.
