@@ -243,8 +243,8 @@ Nobody has tried these on the real thing yet:
   The tests run on x86-64 there.
 - **Sound on macOS and Windows**, and your microphone there.
   On Linux, the microphone was tried in virtual machines only.
-- **A TV.**
-  The stream has played in Moonlight for Linux, and in Chromium's test receiver for Google Cast.
+- **The viewer's own picture on a TV**, and AirPlay and Google Cast.
+  A test clip has played on an Apple TV, in its Moonlight app.
 - **OpenGL with a graphics card.**
   It was tried with Mesa's software OpenGL.
 

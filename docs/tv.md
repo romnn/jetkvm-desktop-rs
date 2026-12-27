@@ -3,8 +3,8 @@
 A TV can play the other computer's picture and sound.
 Turn on **Stream to a TV** in the settings of the side window, and choose one of the two ways below.
 
-No real TV has played the stream from the viewer yet, only Moonlight for Linux and Chromium's test
-receiver for Google Cast.
+On a real TV, only the Moonlight app of an Apple TV has been tried, with its PIN and a test clip.
+Nobody has played the viewer's own picture on a TV yet, or used AirPlay or Google Cast with one.
 
 ## Without an app on the TV
 
