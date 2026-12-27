@@ -1,1 +1,1 @@
-xfwm4 xinit xserver-xorg-core
+x11-utils xfwm4 xinit xserver-xorg-core
