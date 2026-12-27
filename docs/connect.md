@@ -98,9 +98,12 @@ Each change cancels file transfers and turns the microphone off.
   This lasts until you change it back or close the viewer.
 - **Direct** and **JetKVM** say how each connection is doing, and what is wrong with it.
 
-A JetKVM with a password has <kbd>Enter password</kbd> there at first.
-Until you enter it, there is no power control, and the viewer asks for it when the JetKVM takes
-over.
+A JetKVM with a password is **Locked** there at first.
+Until you enter the password, there is no power control, and the viewer asks for it when the JetKVM
+takes over.
+To enter it before that, choose **JetKVM** under **Preferred**, enter the password in the viewer,
+and choose **Direct** again.
+The JetKVM then stays logged in.
 
 ## Versions
 
