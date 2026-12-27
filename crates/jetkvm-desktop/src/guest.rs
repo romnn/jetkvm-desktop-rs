@@ -10,7 +10,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use jetkvm_desktop_client::guest::{self, CLIPBOARD_MAX_BYTES, ClipboardStatus, VideoRate};
+use jetkvm_desktop_client::guest::{
+    self, CLIPBOARD_MAX_BYTES, ClipboardStatus, Progress, VideoRate,
+};
 use jetkvm_desktop_client::session::Session;
 use jetkvm_desktop_client::state::{GuestClipboard, VideoState};
 use tokio::sync::{Semaphore, watch};
@@ -341,8 +343,7 @@ pub fn set_video_rate(rate: VideoRate, session: &Session, runtime: &tokio::runti
 pub struct Transfer {
     pub id: u64,
     pub name: String,
-    pub size: u64,
-    pub sent: u64,
+    pub progress: Progress,
     /// `None` while running; then where the target saved it, or why it failed.
     pub outcome: Option<Result<String, String>>,
 }
@@ -351,13 +352,13 @@ pub struct Transfer {
 #[derive(Debug)]
 pub struct TransferUpdate {
     pub id: u64,
-    pub sent: u64,
+    pub progress: Progress,
     pub outcome: Option<Result<String, String>>,
 }
 
 impl Transfer {
     pub fn apply(&mut self, update: TransferUpdate) {
-        self.sent = update.sent;
+        self.progress = update.progress;
         if update.outcome.is_some() {
             self.outcome = update.outcome;
         }
@@ -381,7 +382,6 @@ pub fn start_transfer(
         || path.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
     );
-    let size = std::fs::metadata(&path).map_or(0, |metadata| metadata.len());
     runtime.spawn({
         let turns = Arc::clone(turns);
         let session = session.clone();
@@ -392,19 +392,23 @@ pub fn start_transfer(
             let Ok(_turn) = turns.acquire().await else {
                 return;
             };
-            let send = |sent, outcome| {
-                let update = TransferUpdate { id, sent, outcome };
+            let send = |progress, outcome| {
+                let update = TransferUpdate {
+                    id,
+                    progress,
+                    outcome,
+                };
                 if proxy.send_event(UserEvent::Transfer(update)).is_err() {
                     tracing::debug!("transfer progress after the window closed");
                 }
             };
             let mut reported = Instant::now();
-            let mut last_sent = 0;
-            let result = guest::drop_file(&session, &path, |sent| {
-                last_sent = sent;
+            let mut last = Progress::default();
+            let result = guest::drop_file(&session, &path, |progress| {
+                last = progress;
                 if reported.elapsed() >= PROGRESS_INTERVAL {
                     reported = Instant::now();
-                    send(sent, None);
+                    send(progress, None);
                 }
             })
             .await;
@@ -415,14 +419,13 @@ pub fn start_transfer(
                 Ok(outcome) => Err(outcome.status),
                 Err(err) => Err(err.to_string()),
             };
-            send(last_sent, Some(outcome));
+            send(last, Some(outcome));
         }
     });
     Transfer {
         id,
         name,
-        size,
-        sent: 0,
+        progress: Progress::default(),
         outcome: None,
     }
 }

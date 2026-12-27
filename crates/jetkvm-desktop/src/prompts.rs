@@ -3,6 +3,7 @@
 
 use egui::{Align2, Color32, Id, Order, Ui, vec2};
 
+use jetkvm_desktop_client::guest::Progress;
 use jetkvm_desktop_client::state::GuestInput;
 
 use crate::guest::Transfer;
@@ -171,11 +172,12 @@ pub fn files(context: &egui::Context, transfers: &[Transfer]) -> bool {
             for transfer in transfers {
                 match &transfer.outcome {
                     None => {
+                        let Progress { sent, size } = transfer.progress;
                         #[expect(
                             clippy::cast_precision_loss,
                             reason = "a progress bar needs no exact byte counts"
                         )]
-                        let progress = transfer.sent as f32 / transfer.size.max(1) as f32;
+                        let progress = sent as f32 / size.max(1) as f32;
                         ui.add(egui::ProgressBar::new(progress).text(transfer.name.as_str()));
                     }
                     Some(Ok(path)) => {
