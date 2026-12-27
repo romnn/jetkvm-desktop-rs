@@ -923,18 +923,19 @@ impl Peer {
         // Nothing the session has not sent yet goes out on its way out, such as a queued
         // power action that the flushes releasing held keys would otherwise write.
         self.calls.fail_unsent();
+        // The device may close these channels itself while the held keys are released.
+        for (_, opened) in self.opened.drain() {
+            opened.end(ChannelEnd::SessionEnded(reason.clone()));
+        }
         self.hid.close();
         // A session this side or another client ended can still release what it holds.
         if matches!(reason, CloseReason::Closed | CloseReason::TakenOver) {
             self.graceful_close(&udp, &mut buffer).await;
         }
         tracing::info!(?reason, "session closed");
-        // Fail outstanding calls, close data channels and notify listeners before closing
-        // the WebSocket, so a stalled TCP teardown cannot hang callers or reconnection.
+        // Fail outstanding calls and notify listeners before closing the WebSocket, so a
+        // stalled TCP teardown cannot hang callers or reconnection.
         drop(std::mem::take(&mut self.calls));
-        for (_, opened) in self.opened.drain() {
-            opened.end(ChannelEnd::SessionEnded(reason.clone()));
-        }
         self.emit(SessionEvent::Closed(reason));
         // The decoder and the player wait for more media until its senders go.
         // ast-grep-ignore: no-explicit-drop
