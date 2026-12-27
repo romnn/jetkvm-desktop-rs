@@ -4,6 +4,12 @@
 //! further zero bytes.
 //! The decoder reads the IDs and references of parameter sets, and from the first slice of
 //! each picture the picture parameter set it uses, to know which sets are active.
+//!
+//! No crate reads only these.
+//! `h264-reader` for H.264 and `hevc_parser` for H.265 read whole parameter sets and slice headers
+//! for them, which takes 10 to 100 times as long, and `hevc_parser` fails on streams that FFmpeg
+//! decodes.
+//! The tests compare the fields with FFmpeg's reading of the same units.
 
 use crate::frame::Codec;
 
@@ -17,8 +23,8 @@ pub(super) enum Nal {
     /// Any other unit of a picture's coded samples, such as a later slice, which goes with
     /// the picture as it is.
     Slice,
-    /// A unit that holds no coded samples, such as an SEI message, which goes with the
-    /// picture as it is.
+    /// A unit that holds no coded samples of the picture, such as an SEI message or a unit of
+    /// a further H.265 layer, which goes with the picture as it is.
     Other,
 }
 
@@ -150,8 +156,14 @@ pub(super) fn parse(codec: Codec, unit: &[u8]) -> Option<Nal> {
             }
         }
         // H.265 7.3.1.2: a two-byte header whose type is the six bits after the forbidden
-        // zero bit.
+        // zero bit, before the six bits of nuh_layer_id.
         Codec::H265 => {
+            let layer = (header & 1) << 5 | *unit.get(1)? >> 3;
+            // Layer 0 is a whole stream by itself, and all that the decoder shows.
+            // Further layers have parameter sets of their own, some in the form of annex F.
+            if layer != 0 {
+                return Some(Nal::Other);
+            }
             let mut reader = BitReader::new(unit.get(2..)?);
             match (header >> 1) & 0x3F {
                 // 7.3.2.1: vps_video_parameter_set_id is the first four bits.
@@ -295,6 +307,7 @@ impl<'a> BitReader<'a> {
 
 #[cfg(test)]
 mod tests {
+    use super::PictureKind::{DecodableLeading, RandomAccess, SkippedLeading, Trailing};
     use super::*;
     use googletest::prelude::*;
 
@@ -535,5 +548,209 @@ mod tests {
             parsed(Codec::H265, &h265_sei),
             elements_are![some(eq(&Nal::Other))]
         );
+    }
+
+    /// Checks that `unit`, the start of a NAL unit up to the last byte the reader needs, reads
+    /// as `nal`.
+    ///
+    /// Without its end it reads the same or not at all, and no changed bit stops the reader.
+    #[track_caller]
+    fn assert_reads(codec: Codec, unit: &[u8], nal: Nal) {
+        assert_eq!(parse(codec, unit), Some(nal), "{unit:02x?}");
+        for length in 1..unit.len() {
+            let read = parse(codec, &unit[..length]);
+            assert!(
+                read.is_none_or(|read| read == nal),
+                "{length} bytes of {unit:02x?} read as {read:?}"
+            );
+        }
+        for bit in 0..unit.len() * 8 {
+            let mut changed = unit.to_vec();
+            changed[bit / 8] ^= 0x80 >> (bit % 8);
+            parse(codec, &changed);
+        }
+    }
+
+    fn video(id: u32) -> Nal {
+        Nal::ParameterSet(ParameterSet::Video { id })
+    }
+
+    fn sequence(id: u32, video: Option<u32>) -> Nal {
+        Nal::ParameterSet(ParameterSet::Sequence { id, video })
+    }
+
+    fn picture(id: u32, sequence: u32) -> Nal {
+        Nal::ParameterSet(ParameterSet::Picture { id, sequence })
+    }
+
+    fn first_slice(picture_parameter_set: u32, kind: PictureKind) -> Nal {
+        Nal::FirstSlice(FirstSlice {
+            picture_parameter_set,
+            kind,
+        })
+    }
+
+    /// The reader agrees with FFmpeg 9.1, whose reading of each stream this command shows:
+    ///
+    /// ```text
+    /// ffmpeg -loglevel trace -i <stream> -c copy -bsf:v trace_headers -f null -
+    /// ```
+    #[test]
+    fn reads_h264_as_ffmpeg_does() {
+        let reads = |unit: &[u8], nal| assert_reads(Codec::H264, unit, nal);
+
+        // libx264, with a B-frame that nothing refers to, and four slices.
+        reads(&[0x67, 0x64, 0x00, 0x0A, 0xAC], sequence(0, None));
+        reads(&[0x68, 0xEB], picture(0, 0));
+        reads(&[0x65, 0x88, 0x84], first_slice(0, RandomAccess));
+        reads(&[0x41, 0x9A], first_slice(0, Trailing));
+        reads(&[0x01, 0x9E], first_slice(0, Trailing));
+        reads(&[0x65, 0x00, 0x20, 0x48], Nal::Slice);
+        reads(&[0x06], Nal::Other);
+
+        // libx264, told to give its parameter sets the ID 17.
+        reads(&[0x67, 0x64, 0x00, 0x0D, 0x09, 0x2C], sequence(17, None));
+        reads(&[0x68, 0x09, 0x04, 0xAB], picture(17, 17));
+        reads(&[0x65, 0x88, 0x09, 0x04], first_slice(17, RandomAccess));
+        reads(&[0x41, 0x98, 0x24], first_slice(17, Trailing));
+
+        // OS Services, with NVENC.
+        reads(&[0x65, 0xB8], first_slice(0, RandomAccess));
+        reads(&[0x61, 0xE0], first_slice(0, Trailing));
+
+        // OS Services, with OpenH264, which cuts a picture into slices.
+        reads(&[0x67, 0x4D, 0x4C, 0x2A, 0x8C], sequence(0, None));
+        reads(&[0x65, 0x00, 0x0B, 0x40, 0xB8], Nal::Slice);
+
+        // `FM1_BT_B` of FFmpeg's conformance samples.
+        reads(&[0x65, 0xB3, 0x04], first_slice(5, RandomAccess));
+        reads(&[0x41, 0xC4, 0x15], first_slice(7, Trailing));
+    }
+
+    /// The same for H.265, with the same command.
+    #[test]
+    fn reads_h265_as_ffmpeg_does() {
+        let reads = |unit: &[u8], nal| assert_reads(Codec::H265, unit, nal);
+
+        // libx265, with B-frames, open and closed groups of pictures, and four slices.
+        reads(&[0x40, 0x01, 0x0C], video(0));
+        reads(
+            &[
+                0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00,
+                0x00, 0x03, 0x00, 0x1E, 0xA0,
+            ],
+            sequence(0, Some(0)),
+        );
+        reads(&[0x44, 0x01, 0xC1], picture(0, 0));
+        reads(&[0x26, 0x01, 0xAF], first_slice(0, RandomAccess));
+        reads(&[0x28, 0x01, 0xAF], first_slice(0, RandomAccess));
+        reads(&[0x2A, 0x01, 0xAC], first_slice(0, RandomAccess));
+        reads(&[0x10, 0x01, 0xE1], first_slice(0, SkippedLeading));
+        reads(&[0x12, 0x01, 0xE2], first_slice(0, SkippedLeading));
+        reads(&[0x00, 0x01, 0xE0], first_slice(0, Trailing));
+        reads(&[0x02, 0x01, 0xD0], first_slice(0, Trailing));
+        reads(&[0x28, 0x01, 0x24], Nal::Slice);
+        reads(&[0x4E, 0x01], Nal::Other);
+
+        // libx265, with three temporal layers.
+        reads(
+            &[
+                0x42, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00,
+                0x00, 0x03, 0x00, 0x3F, 0x00, 0x00, 0xA0,
+            ],
+            sequence(0, Some(0)),
+        );
+        reads(&[0x04, 0x03, 0xE0], first_slice(0, Trailing));
+
+        // OS Services, with NVENC at 3840x2160.
+        reads(
+            &[
+                0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00,
+                0x00, 0x03, 0x00, 0x99, 0xA0,
+            ],
+            sequence(0, Some(0)),
+        );
+
+        // `VPSID_A`, `SLIST_B`, `PPS_A` and `NUT_A` of FFmpeg's conformance samples, with other
+        // IDs, decodable leading pictures, and the three kinds of BLA pictures.
+        reads(&[0x40, 0x01, 0x4C], video(4));
+        reads(
+            &[
+                0x42, 0x01, 0x44, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03,
+                0x00, 0x00, 0x03, 0x00, 0x5D, 0x00, 0x00, 0xA0,
+            ],
+            sequence(0, Some(4)),
+        );
+        reads(
+            &[
+                0x42, 0x01, 0x01, 0x01, 0xE0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03,
+                0x00, 0x00, 0x03, 0x00, 0x78, 0x48,
+            ],
+            sequence(1, Some(0)),
+        );
+        reads(&[0x44, 0x01, 0x10, 0x81], picture(7, 1));
+        reads(&[0x44, 0x01, 0x02, 0x04], picture(63, 0));
+        reads(&[0x00, 0x01, 0x83, 0xF8], first_slice(62, Trailing));
+        reads(&[0x0C, 0x01, 0x88], first_slice(7, DecodableLeading));
+        reads(&[0x0E, 0x01, 0x97], first_slice(4, DecodableLeading));
+        reads(&[0x20, 0x01, 0xAC], first_slice(0, RandomAccess));
+        reads(&[0x22, 0x01, 0xAF], first_slice(0, RandomAccess));
+        reads(&[0x24, 0x01, 0xAF], first_slice(0, RandomAccess));
+
+        // `SLPPLP_A` of the same samples, with a profile and a level for each temporal layer.
+        reads(
+            &[
+                0x42, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03,
+                0x00, 0x00, 0x03, 0x00, 0x5D, 0xF0, 0x00, 0x01, 0x40, 0x00, 0x00, 0x03, 0x00, 0x00,
+                0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x3F, 0x01, 0x40, 0x00, 0x00, 0x03,
+                0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x5A, 0xA0,
+            ],
+            sequence(0, Some(0)),
+        );
+    }
+
+    /// The second layer of `MVHEVCS_B`, a conformance sample with a picture for each eye, is no
+    /// part of the picture, and its sequence parameter set has another form than the first's.
+    #[test]
+    fn leaves_out_further_h265_layers() {
+        // The parameter sets and the first slice of an IDR picture.
+        let sequence = [0x42, 0x09, 0x0E, 0x85, 0x92, 0x46, 0xD9, 0xED, 0xA8, 0x18];
+        let picture = [0x44, 0x09, 0x48, 0x5F, 0x58, 0x13, 0x50, 0x0A];
+        let slice = [0x26, 0x09, 0x90, 0x80];
+        for unit in [&sequence[..], &picture, &slice] {
+            assert_reads(Codec::H265, unit, Nal::Other);
+        }
+    }
+
+    /// Any header in front of the largest and the smallest numbers is read or refused.
+    #[cfg_attr(
+        miri,
+        ignore = "it reads too many units for Miri, and none with unsafe code"
+    )]
+    #[test]
+    fn no_header_stops_the_reader() {
+        for header in 0..=u16::MAX {
+            for rest in [0x00, 0xFF] {
+                let mut unit = [rest; 34];
+                unit[..2].copy_from_slice(&header.to_be_bytes());
+                parse(Codec::H264, &unit);
+                parse(Codec::H265, &unit);
+            }
+        }
+    }
+
+    /// Behind a start code, whatever zeros and further start codes follow, a unit holds none of
+    /// them.
+    #[test]
+    fn units_end_before_the_next_start_code() {
+        // Six bytes, each one of four, which two bits of `choices` pick.
+        for choices in 0..1 << 12 {
+            let mut data = START_CODE.to_vec();
+            data.extend((0..6).map(|place| [0, 1, 3, 0x42][choices >> (2 * place) & 3]));
+            for unit in nal_units(&data) {
+                assert!(find_start_code(unit).is_none(), "{data:02x?}");
+                assert_ne!(unit.last(), Some(&0), "{data:02x?}");
+            }
+        }
     }
 }
