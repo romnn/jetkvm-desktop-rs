@@ -17,11 +17,10 @@ use super::theme;
 use super::view::View;
 use crate::audio::microphone::{Light, MicrophoneId, MicrophoneView, Switch};
 use crate::audio::{AudioStatus, Output};
-use crate::connection::Status;
 use crate::guest::{Services, TOO_LONG_THERE};
 use crate::machine::{Controls, Question, QuestionId};
 use crate::tv;
-use crate::ways::{Preference, Way};
+use crate::ways::Preference;
 
 /// The side window's size, in points.
 const SIZE: [u16; 2] = [312, 790];
@@ -257,44 +256,6 @@ fn without_tv(normal: &Snapshot, light: Light, note: Option<&str>) -> Snapshot {
     snapshot
 }
 
-/// The window with two ways to the target, of which one is `in_use` and the `other` is not.
-fn with_ways(in_use: Way, other: &Status) -> Snapshot {
-    let connected = Status::Connected { failure: None };
-    let preference = Preference::Automatic;
-    let state = |way| {
-        let status = if way == in_use { &connected } else { other };
-        WayState::of(way, status, way == in_use, preference)
-    };
-    let normal = snapshot(State::Normal, Instant::now());
-    let mut snapshot = without_tv(&normal, Light::Off, None);
-    snapshot.ways = Some(Ways {
-        preference,
-        direct: state(Way::Direct),
-        jetkvm: state(Way::JetKvm),
-    });
-    snapshot
-}
-
-/// The window while another client has the direct way.
-fn taken_over() -> Snapshot {
-    let taken = Status::Stopped {
-        reason: "another client took over the device".into(),
-        reconnect: None,
-    };
-    with_ways(Way::JetKvm, &taken)
-}
-
-/// The window while a JetKVM that stands by asks for its password, `reason` telling why the last one
-/// did not do.
-pub fn locked(reason: Option<&str>) -> Snapshot {
-    let (password, _) = tokio::sync::oneshot::channel();
-    let locked = Status::PasswordRequired {
-        reason: reason.map(Into::into),
-        password: Some(password),
-    };
-    with_ways(Way::Direct, &locked)
-}
-
 /// Writes every state and tab, light and dark, to `target/side-window`.
 #[test]
 #[ignore = "draws on a GPU, for a person to look at"]
@@ -354,7 +315,20 @@ fn draw_the_side_window() -> eyre::Result<()> {
         Some("The JetKVM's USB microphone is off. It can be turned on in its web interface."),
     );
     blocked.microphone.switch = Switch::Blocked;
-    let enter_password = pos2(250.0, 646.0);
+    let mut both = without_tv(&normal, Light::Off, None);
+    both.ways = Some(Ways {
+        preference: Preference::Automatic,
+        direct: WayState {
+            name: "Disconnected",
+            problem: Some("Another client took over the device.".into()),
+            gave_up: true,
+        },
+        jetkvm: WayState {
+            name: "In use",
+            problem: None,
+            gave_up: false,
+        },
+    });
     for (theme, name) in [(egui::Theme::Light, "light"), (egui::Theme::Dark, "dark")] {
         let write_at = |size, what: &str, clicks: &[Pos2], snapshot: &Snapshot| {
             let file = directory.join(format!("{name}-{what}.png"));
@@ -373,17 +347,7 @@ fn draw_the_side_window() -> eyre::Result<()> {
         write("disconnected", &[], &snapshot(State::Disconnected, start))?;
         write("power", &[power], &normal)?;
         write("settings", &[settings], &normal)?;
-        write("settings-ways", &[settings], &taken_over())?;
-        write(
-            "settings-locked",
-            &[settings],
-            &locked(Some("wrong password")),
-        )?;
-        write(
-            "settings-password",
-            &[settings, enter_password],
-            &locked(None),
-        )?;
+        write("settings-ways", &[settings], &both)?;
         write("settings-playing", &[settings], &plays)?;
         write("settings-failed", &[settings], &fails)?;
         write_at(LEAST_SIZE, "settings-unsaved", &[settings], &unsaved)?;

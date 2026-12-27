@@ -943,20 +943,15 @@ impl App {
         }
     }
 
-    /// Hands the JetKVM's password to its connection, if that waits for one.
-    fn log_in(&mut self, entered: String) {
-        // The viewer and the side window may both ask, and one answer is enough.
-        self.password.clear();
-        if let Status::PasswordRequired { password, .. } = &mut self.statuses.jetkvm {
-            answer(password, entered);
-        }
-    }
-
     /// Carries out what the user chose in the viewer.
     fn act(&mut self, event_loop: &ActiveEventLoop, choice: Choice) {
         match choice {
             Choice::Reconnect => self.reconnect(self.shown_way()),
-            Choice::LogIn(password) => self.log_in(password),
+            Choice::LogIn(entered) => {
+                if let Status::PasswordRequired { password, .. } = &mut self.statuses.jetkvm {
+                    answer(password, entered);
+                }
+            }
             Choice::Power(offer) => self.ask(event_loop, offer),
             Choice::ShowSide => self.show_side(event_loop, true),
         }
@@ -1026,7 +1021,6 @@ impl App {
                 self.preference.send_replace(preference);
             }
             Action::Reconnect(way) => self.reconnect(way),
-            Action::LogIn(password) => self.log_in(password),
             Action::Ask(offer) => self.ask(event_loop, offer),
             Action::Answer { question, send } => {
                 if let Some(offer) = self.machine.answer(question, send)

@@ -84,7 +84,7 @@
   The window says why the connection ended, in the target's own words where it has some.
 - **Devices with a password.** The window asks for it, logs in, and asks again when the device
   ends the login.
-  For a JetKVM beside a direct connection, the settings ask for it.
+  Beside a direct connection, it asks once you choose the JetKVM in the settings.
 - **Scaling algorithms to choose from,** in the settings or with `--scaling`: `bilinear`, the
   default, `area`, `bicubic` and `lanczos`, so a 4K picture in a small window need not alias.
 - **The device encrypts media with its cheapest cipher,** AES-128 in counter mode, which cost it

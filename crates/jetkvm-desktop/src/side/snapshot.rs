@@ -73,17 +73,8 @@ pub struct WayState {
     pub name: &'static str,
     /// What keeps it from being ready, if anything does.
     pub problem: Option<String>,
-    /// What it waits for the user to do, if anything.
-    pub remedy: Option<Remedy>,
-}
-
-/// What a connection waits for the user to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Remedy {
-    /// To have it try again, as it gave up.
-    Reconnect,
-    /// To enter the JetKVM's password.
-    LogIn,
+    /// Whether it tries again only when the user asks it to.
+    pub gave_up: bool,
 }
 
 /// What the viewer shows.
@@ -153,8 +144,6 @@ pub enum Action {
     Prefer(Preference),
     /// Has the connection on this way, which gave up, try again.
     Reconnect(Way),
-    /// Logs in to the JetKVM with this password.
-    LogIn(String),
     StreamToTvs(bool),
     /// Enters the PIN the TV of this request shows.
     EnterPin {
@@ -182,7 +171,7 @@ impl WayState {
         let state = |name| Self {
             name,
             problem: None,
-            remedy: None,
+            gave_up: false,
         };
         let with_problem = |name, reason: &str| Self {
             problem: Some(sentence(reason)),
@@ -205,16 +194,13 @@ impl WayState {
                 failure: Some(reason),
             } => with_problem("Reconnecting", reason),
             Status::Stopped { reason, .. } => Self {
-                remedy: Some(Remedy::Reconnect),
+                gave_up: true,
                 ..with_problem("Disconnected", reason)
             },
-            Status::PasswordRequired { reason, password } => Self {
-                remedy: password.as_ref().map(|_| Remedy::LogIn),
-                ..with_problem(
-                    "Locked",
-                    reason.as_deref().unwrap_or("it needs its password"),
-                )
-            },
+            Status::PasswordRequired { .. } => with_problem(
+                "Locked",
+                "choose JetKVM under Preferred to enter its password",
+            ),
         }
     }
 }
@@ -378,46 +364,21 @@ mod tests {
     }
 
     /// What the user chose and what is in use win over how the connection is doing, and a way
-    /// that is not ready says why, and what it waits for.
+    /// that is not ready says why.
     #[gtest]
     fn a_way_says_whether_it_is_ready() {
         use Preference::{Automatic, JetKvm};
         let refused = Status::Connecting {
             failure: Some("connection refused".into()),
         };
-        let (password, _) = tokio::sync::oneshot::channel();
         let locked = Status::PasswordRequired {
             reason: None,
-            password: Some(password),
-        };
-        let locked_out = Status::PasswordRequired {
-            reason: Some("too many failed attempts".into()),
             password: None,
         };
-        let stopped = Status::Stopped {
-            reason: "another client took over the device".into(),
-            reconnect: None,
-        };
-        for (way, status, in_use, preference, name, problem, remedy) in [
-            (
-                Way::Direct,
-                &CONNECTED,
-                true,
-                Automatic,
-                "In use",
-                None,
-                None,
-            ),
-            (
-                Way::JetKvm,
-                &CONNECTED,
-                false,
-                Automatic,
-                "Ready",
-                None,
-                None,
-            ),
-            (Way::Direct, &refused, false, JetKvm, "Off", None, None),
+        for (way, status, in_use, preference, name, problem) in [
+            (Way::Direct, &CONNECTED, true, Automatic, "In use", None),
+            (Way::JetKvm, &CONNECTED, false, Automatic, "Ready", None),
+            (Way::Direct, &refused, false, JetKvm, "Off", None),
             (
                 Way::Direct,
                 &refused,
@@ -425,16 +386,6 @@ mod tests {
                 Automatic,
                 "Reconnecting",
                 Some("Connection refused."),
-                None,
-            ),
-            (
-                Way::Direct,
-                &stopped,
-                false,
-                Automatic,
-                "Disconnected",
-                Some("Another client took over the device."),
-                Some(Remedy::Reconnect),
             ),
             (
                 Way::JetKvm,
@@ -442,23 +393,13 @@ mod tests {
                 false,
                 Automatic,
                 "Locked",
-                Some("It needs its password."),
-                Some(Remedy::LogIn),
-            ),
-            (
-                Way::JetKvm,
-                &locked_out,
-                false,
-                Automatic,
-                "Locked",
-                Some("Too many failed attempts."),
-                None,
+                Some("Choose JetKVM under Preferred to enter its password."),
             ),
         ] {
             let expected = WayState {
                 name,
                 problem: problem.map(Into::into),
-                remedy,
+                gave_up: false,
             };
             expect_that!(
                 WayState::of(way, status, in_use, preference),

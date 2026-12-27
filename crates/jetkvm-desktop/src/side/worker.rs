@@ -278,8 +278,6 @@ impl Worker {
         let mut canvas = Canvas::create(surface, &adapter, size, &runtime)?;
         let context = egui::Context::default();
         context.set_fonts(theme::fonts());
-        // The pages are laid out for the width that the window opens with.
-        context.options_mut(|options| options.zoom_with_keyboard = false);
         let started = Instant::now();
         let mut view = View::new();
         let mut patience = Duration::ZERO;
