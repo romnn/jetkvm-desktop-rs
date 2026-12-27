@@ -42,7 +42,9 @@ use crate::measure::{Counts, Latency, Meter, Shown, Timing, milliseconds};
 use crate::pipeline::{DecoderOutput, Fate, PictureReport, ReadyFrame};
 use crate::reach::{Drag, Reach};
 use crate::side::history::{History, Values};
-use crate::side::snapshot::{Absence, Action, Snapshot, Stream, WayState, Ways, device_problem};
+use crate::side::snapshot::{
+    Absence, Action, Snapshot, Stream, WayState, Ways, device_problem, may_wake,
+};
 use crate::side::{Graphics, Next, Side, SideWindow};
 use crate::tv::Tv;
 use crate::ways::{ByWay, Preference, Way};
@@ -96,7 +98,7 @@ pub struct App {
     /// The rate of the target's video, as the device last reported it.
     video_rate: Option<VideoRate>,
     stats: Stats,
-    /// The picture the renderer installed last in the current session.
+    /// The picture on screen, or none while the window says why it shows none.
     picture: Option<PictureReport>,
     meter: Meter,
     /// The latency measured last, which stands while a still picture brings no new frame.
@@ -352,9 +354,11 @@ impl App {
             video, video_rate, ..
         }) = shown
         {
-            // The one drawn last shows no more, also once the target has a picture again.
             if Absence::of(&video).is_some() {
                 self.picture = None;
+            } else if Absence::of(&self.video_state).is_some() {
+                // The new picture may have come before this report, and a still screen sends no other.
+                self.request_keyframe();
             }
             self.video_state = video;
             self.video_rate = video_rate;
@@ -630,16 +634,10 @@ impl App {
         }
     }
 
-    /// Whether the window shows the target's picture, so that the user sees what they press.
-    fn shows_picture(&self) -> bool {
-        matches!(self.stream(), Stream::Picture(_))
-    }
-
-    /// Returns where the picture is drawn, if the pointer is on it and the target takes input.
+    /// Returns where the picture on screen is drawn, if the pointer is on it and the target takes
+    /// input.
     fn picture_at_pointer(&self) -> Option<Viewport> {
-        if !self.input_ready || !self.shows_picture() {
-            return None;
-        }
+        self.picture.filter(|_| self.input_ready)?;
         let position = self.pointer.position?;
         let viewport = self.view.as_ref()?.viewport()?;
         viewport
@@ -649,8 +647,10 @@ impl App {
 
     /// Sends a move over the picture, or anywhere in the window where any move may wake the target.
     fn on_pointer_move(&mut self) {
-        let wakes = matches!(self.stream(), Stream::Absent(Absence { wakes: true, .. }));
-        let viewport = if wakes && self.pointer.buttons == MouseButtons::default() {
+        let viewport = if self.picture.is_none()
+            && self.pointer.buttons == MouseButtons::default()
+            && may_wake(&self.video_state)
+        {
             self.view.as_ref().map(View::area)
         } else {
             self.picture_at_pointer()
@@ -771,7 +771,7 @@ impl App {
     }
 
     fn on_wheel(&mut self, delta: MouseScrollDelta, scale_factor: f64) {
-        if !self.shows_picture() {
+        if self.picture.is_none() {
             return;
         }
         let notches = match delta {
@@ -843,6 +843,8 @@ impl App {
         });
         if let Some((_, _, _, report)) = &timing
             && self.picture != Some(*report)
+            // Else it was on its way when the target lost its picture, and the reason covers it.
+            && Absence::of(&self.video_state).is_none()
         {
             // The first picture, or one of another size, codec, decoder or display.
             self.picture = Some(*report);

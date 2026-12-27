@@ -118,7 +118,6 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
             Stream::Absent(Absence {
                 headline: "Disconnected",
                 text: "Another client took over the device.".into(),
-                wakes: false,
             })
         },
         machine: Controls {

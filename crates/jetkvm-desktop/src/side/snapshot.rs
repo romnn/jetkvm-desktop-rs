@@ -93,8 +93,6 @@ pub struct Picture {
 pub struct Absence {
     pub headline: &'static str,
     pub text: String,
-    /// Whether a key or a mouse move may bring the picture, by waking the target.
-    pub wakes: bool,
 }
 
 impl Absence {
@@ -104,16 +102,23 @@ impl Absence {
             "no_signal" => Some(Self {
                 headline: "No signal",
                 text: "The target is not sending video. A key or a mouse move may wake it.".into(),
-                wakes: true,
             }),
             error if !source.ready => Some(Self {
                 headline: "No picture",
                 text: sentence(&error.replace('_', " ")),
-                // Without a JetKVM in between, OS Services says only that the screen is off.
-                wakes: source.source == "guest" && source.os_services.is_none(),
             }),
             _ => None,
         }
+    }
+}
+
+/// Returns whether a mouse move may bring the picture that `source` has not, by waking the target.
+pub fn may_wake(source: &VideoState) -> bool {
+    match source.error.as_deref() {
+        Some("no_signal") => true,
+        // Without a JetKVM in between, OS Services gives a reason only while the target may sleep.
+        Some(_) => !source.ready && source.source == "guest" && source.os_services.is_none(),
+        None => false,
     }
 }
 
@@ -202,7 +207,6 @@ impl Stream {
             Self::Absent(Absence {
                 headline,
                 text: text.to_owned(),
-                wakes: false,
             })
         };
         let after_failure = |reason: &str| absent("Reconnecting", &sentence(reason));
@@ -392,14 +396,13 @@ mod tests {
             ..source("guest", Some("the capture failed"))
         };
         for (source, wakes) in [
-            (source("physical", None), None),
-            (source("physical", Some("no_signal")), Some(true)),
-            (source("physical", Some("out_of_range")), Some(false)),
-            (source("guest", Some("the screen is off")), Some(true)),
-            (jetkvm, Some(false)),
+            (source("physical", None), false),
+            (source("physical", Some("no_signal")), true),
+            (source("physical", Some("out_of_range")), false),
+            (source("guest", Some("the screen is off")), true),
+            (jetkvm, false),
         ] {
-            let absence = Absence::of(&source);
-            expect_that!(absence.map(|it| it.wakes), eq(wakes), "{source:?}");
+            expect_that!(may_wake(&source), eq(wakes), "{source:?}");
         }
     }
 
