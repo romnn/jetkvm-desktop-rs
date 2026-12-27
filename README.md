@@ -111,8 +111,8 @@ Nobody has used the viewer on [some of these systems](#not-tried-yet) yet.
 ## Connect directly
 
 > [!WARNING]
-> Once OS Services runs, every computer in your Tailscale network can see and control the other
-> computer, without a password.
+> Once OS Services runs with `--serve`, every computer in your Tailscale network can see and control
+> the other computer, without a password.
 > To allow only your own devices, see
 > [Who can connect](https://github.com/romnn/os-services/blob/main/docs/direct.md#who-can-connect) first.
 
