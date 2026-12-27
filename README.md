@@ -229,7 +229,8 @@ direct = "100.64.0.7:8080"
 
 Then choose **office** in the window, or start it with `jetkvm-desktop office`.
 
-- **The JetKVM takes over** when the direct connection fails, or while you are not signed in there.
+- **The JetKVM takes over** when the direct connection fails, and while you are not signed in there
+  or Windows is locked.
   [Connect](docs/connect.md#directly-with-a-jetkvm-beside-it) says when it gives way again.
 - **Power control** always goes through the JetKVM.
 - **Settings → Preferred** in the side window chooses the JetKVM by hand.

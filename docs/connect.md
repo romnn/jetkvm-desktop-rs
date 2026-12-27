@@ -90,6 +90,7 @@ The JetKVM takes over:
 
 - when the direct connection breaks, or nothing has come over it for two seconds
 - as long as OS Services does not run there, as in the BIOS and before you sign in
+- while Windows is locked or asks whether an app may make changes, or another user has the screen
 - when OS Services has not taken your keyboard and mouse for two seconds
 - when another viewer connects directly
 
@@ -99,8 +100,9 @@ Otherwise it comes back by itself.
 Each change cancels file transfers and turns the microphone off, and the viewer says briefly which
 connection it is.
 
-When Windows locks itself, the direct connection stays without a picture.
-Choose **JetKVM** under **Preferred** to unlock it.
+The JetKVM does not take over for a Windows program that runs as an administrator, which you see but
+cannot use directly.
+Choose **JetKVM** under **Preferred** for that.
 
 **Settings** in the side window has the rest under **Connection**:
 
