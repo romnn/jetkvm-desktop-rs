@@ -11,7 +11,7 @@ use jetkvm_desktop_client::audio::UsbIdentity;
 use jetkvm_desktop_client::auth::{self, Login, LoginError};
 use jetkvm_desktop_client::discovery::{Kind, identify};
 use jetkvm_desktop_client::guest::{
-    FileDropError, FileOutcome, Terminal, TerminalOutput, clipboard_get, drop_file,
+    FileDropError, FileOutcome, Progress, Terminal, TerminalOutput, clipboard_get, drop_file,
 };
 use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage};
 use jetkvm_desktop_client::rpc::RpcError;
@@ -429,9 +429,9 @@ async fn a_file_arrives_whole_with_credit_in_two_parts() -> googletest::Result<(
     let contents: Vec<u8> = (0..=250).cycle().take(100_000).collect();
     std::fs::write(&path, &contents)?;
 
-    let mut progress = 0;
+    let mut progress = Progress::default();
     let (outcome, received): (_, googletest::Result<_>) = tokio::join!(
-        drop_file(&client.session, &path, |sent| progress = sent),
+        drop_file(&client.session, &path, |now| progress = now),
         async {
             announced_file(&mut viewer, &path, &contents).await?;
             // The second part takes several messages, of which the last is not full.
@@ -450,7 +450,11 @@ async fn a_file_arrives_whole_with_credit_in_two_parts() -> googletest::Result<(
     };
     expect_that!(outcome, ok(eq(&saved)));
     expect_that!(received? == contents, eq(true));
-    expect_that!(progress, eq(100_000));
+    let whole = Progress {
+        sent: 100_000,
+        size: 100_000,
+    };
+    expect_that!(progress, eq(whole));
     Ok(())
 }
 

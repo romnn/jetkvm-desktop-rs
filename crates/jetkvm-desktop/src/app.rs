@@ -18,7 +18,7 @@ use jetkvm_desktop_client::session::{Cipher, Session, Statistics};
 use jetkvm_desktop_client::state::{DeviceState, VideoState};
 use jetkvm_desktop_client::system_state::{self, Broker, Feed, SystemState};
 use jetkvm_desktop_video::{
-    Acceleration, GraphicsDevice, Scaling, VideoContext, VideoRenderer, Viewport,
+    Acceleration, GraphicsDevice, Scaling, TooLarge, VideoContext, VideoRenderer, Viewport,
 };
 use tokio::sync::{mpsc, watch};
 use winit::application::ApplicationHandler;
@@ -98,8 +98,9 @@ pub struct App {
     /// The rate of the target's video, as the device last reported it.
     video_rate: Option<VideoRate>,
     stats: Stats,
-    /// The picture on screen, or none while the window says why it shows none.
-    picture: Option<PictureReport>,
+    /// The picture on screen, or that the newest one is too large to be drawn; none while the
+    /// window says for another reason why it shows none.
+    picture: Option<Result<PictureReport, TooLarge>>,
     meter: Meter,
     /// The latency measured last, which stands while a still picture brings no new frame.
     latency: Option<Latency>,
@@ -120,6 +121,8 @@ pub struct App {
     clipboard: ClipboardSync,
     /// Takes the settings the user changed, to save them.
     changes: mpsc::UnboundedSender<Settings>,
+    /// The settings file that does not have them all, and why, if that is so.
+    settings_unsaved: Option<String>,
     transfers: Vec<Transfer>,
     next_transfer: u64,
     transfer_turns: Arc<tokio::sync::Semaphore>,
@@ -179,7 +182,10 @@ enum SurfaceRepair {
 
 #[derive(Default)]
 struct Pointer {
+    /// Where it was last, as Windows does not say so again when it comes back to the same place.
     position: Option<PhysicalPosition<f64>>,
+    /// Whether it is over the window.
+    inside: bool,
     buttons: MouseButtons,
     drag: Drag,
 }
@@ -250,6 +256,7 @@ impl App {
             focused: false,
             clipboard: ClipboardSync::new(&runtime),
             changes,
+            settings_unsaved: None,
             runtime,
             instance,
             proxy,
@@ -369,6 +376,11 @@ impl App {
         any
     }
 
+    /// Returns what the picture on screen is, while there is one.
+    fn shown(&self) -> Option<PictureReport> {
+        self.picture?.ok()
+    }
+
     /// Measures the session as of its new `statistics`, for the HUD and the side window.
     fn measure(&mut self, statistics: Statistics) {
         let measurement = self.meter.measure(
@@ -380,12 +392,13 @@ impl App {
                 decoded: self.output.decoded.load(Ordering::Relaxed),
             },
         );
+        let shown = self.shown();
         let hardware = self.hardware.as_ref();
         let feed = hardware.map(|hardware| hardware.device.borrow().clone());
         if let Some(hud) = &mut self.hud {
             hud.sample(
                 &measurement,
-                self.picture.as_ref(),
+                shown.as_ref(),
                 &self.video_state,
                 feed.as_ref(),
             );
@@ -479,7 +492,7 @@ impl App {
             audio: self.audio.status(),
             muted: self.muted.load(Ordering::Relaxed),
             scaling: self.scaling,
-            decoder: self.picture.as_ref().and_then(|picture| picture.backend),
+            decoder: self.shown().and_then(|picture| picture.backend),
             address: self.address.to_string(),
             has_jetkvm: self.has_jetkvm,
             ways: self.ways(),
@@ -500,6 +513,7 @@ impl App {
             tv_on: self.tv.is_switched_on(),
             tv: self.tv.state().clone(),
             tvs_unforgotten: self.tv.unforgotten().map(ToOwned::to_owned),
+            settings_unsaved: self.settings_unsaved.clone(),
         }
     }
 
@@ -641,7 +655,7 @@ impl App {
     /// Returns where the picture on screen is drawn, if the pointer is on it and the target takes
     /// input.
     fn picture_at_pointer(&self) -> Option<Viewport> {
-        self.picture.filter(|_| self.input_ready)?;
+        self.shown().filter(|_| self.input_ready)?;
         let position = self.pointer.position?;
         let viewport = self.view.as_ref()?.viewport()?;
         viewport
@@ -651,7 +665,7 @@ impl App {
 
     /// Sends a move over the picture, or anywhere in the window where any move may wake the target.
     fn on_pointer_move(&mut self) {
-        let viewport = if self.picture.is_none()
+        let viewport = if self.shown().is_none()
             && self.pointer.buttons == MouseButtons::default()
             && may_wake(&self.video_state)
         {
@@ -676,7 +690,7 @@ impl App {
         let Some(position) = self.pointer.position else {
             return;
         };
-        let shown = self.picture.map_or(Reach::ALL, |picture| picture.reach);
+        let shown = self.shown().map_or(Reach::ALL, |picture| picture.reach);
         let reach = self.pointer.drag.reach(self.pointer.buttons, shown);
         let (fraction_x, fraction_y) = viewport.fraction_at(position.x, position.y);
         let (x, y) = reach.position(fraction_x, fraction_y);
@@ -775,7 +789,7 @@ impl App {
     }
 
     fn on_wheel(&mut self, delta: MouseScrollDelta, scale_factor: f64) {
-        if self.picture.is_none() {
+        if self.shown().is_none() {
             return;
         }
         let notches = match delta {
@@ -829,33 +843,35 @@ impl App {
         } else {
             self.output.slot.take()
         };
-        let timing = ready.and_then(|ready| {
-            let taken = Instant::now();
-            let ReadyFrame {
-                frame,
-                handed_out,
-                unit,
-                report,
-            } = ready;
-            if !view.install(frame) {
-                if let Some(unit) = unit {
-                    self.output.skip(&unit, Fate::Failed);
-                }
-                return None;
-            }
-            Some((unit, handed_out, taken, report))
-        });
-        if let Some((_, _, _, report)) = &timing
-            && self.picture != Some(*report)
-            // Else it was on its way when the target lost its picture, and the reason covers it.
-            && Absence::of(&self.video_state).is_none()
+        let mut timing = None;
+        if let Some(ReadyFrame {
+            frame,
+            handed_out,
+            unit,
+            report,
+        }) = ready
         {
-            // The first picture, or one of another size, codec, decoder or display.
-            self.picture = Some(*report);
-            if let Status::Connected { failure } = self.statuses.of_mut(self.shown_way()) {
-                *failure = None;
+            let taken = Instant::now();
+            let uploaded = view.video.upload(&view.device, &view.queue, frame);
+            if uploaded.is_ok() {
+                timing = Some((unit, handed_out, taken));
+            } else if let Some(unit) = unit {
+                self.output.skip(&unit, Fate::Failed);
             }
-            self.update_side();
+            let newest = Some(uploaded.map(|()| report));
+            // While the target has no picture, this one was on its way when it lost it, and the
+            // reason covers it.
+            if self.picture != newest && Absence::of(&self.video_state).is_none() {
+                // The first picture, or one of another size, codec, decoder or display.
+                if let Err(err) = uploaded {
+                    tracing::warn!(%err, "the target's picture is not shown");
+                }
+                self.picture = newest;
+                if let Status::Connected { failure } = self.statuses.of_mut(self.shown_way()) {
+                    *failure = None;
+                }
+                self.update_side();
+            }
         }
         let Some(view) = self.view.as_mut() else {
             return;
@@ -866,12 +882,14 @@ impl App {
         let output = egui.run_pass(raw_input, |context| {
             action = self.panels(context);
         });
+        let shows_picture = matches!(self.stream(), Stream::Picture(_));
         if let Some(view) = self.view.as_mut() {
             // After a full draw the timer serves egui alone, which may want the next redraw
             // at once, after a delay, as for a blinking cursor, or never.
-            let repaint_delay = view.draw(surface_texture, output, self.scaling);
+            let scaling = shows_picture.then_some(self.scaling);
+            let repaint_delay = view.draw(surface_texture, output, scaling);
             redraw_after(event_loop, repaint_delay);
-            if let Some((unit, handed_out, taken, _)) = timing {
+            if let Some((unit, handed_out, taken)) = timing {
                 let presented = Instant::now();
                 let timing = unit.as_ref().map(|unit| Timing {
                     complete: unit.handed_over.saturating_duration_since(unit.received),
@@ -1189,20 +1207,6 @@ impl View {
         ))
     }
 
-    /// Makes `frame` the picture to draw, and returns whether it is.
-    fn install(&mut self, frame: jetkvm_desktop_video::DecodedFrame) -> bool {
-        match self.video.upload(&self.device, &self.queue, frame) {
-            Ok(true) => true,
-            // A size the renderer cannot take would repeat with every picture of the stream,
-            // so only the frame's fate records it.
-            Ok(false) => false,
-            Err(err) => {
-                tracing::warn!(%err, "uploading the decoded picture failed");
-                false
-            }
-        }
-    }
-
     /// Returns the next surface texture, or `None` when this redraw has to be skipped.
     fn acquire(&mut self) -> Option<wgpu::SurfaceTexture> {
         match self.surface.get_current_texture() {
@@ -1274,13 +1278,13 @@ impl View {
         true
     }
 
-    /// Draws the uploaded video, scaled with `scaling`, with what lies over it and presents
-    /// the result; returns how long egui wants the next redraw to wait.
+    /// Draws the picture uploaded last, scaled with `scaling`, or black without one, with what
+    /// lies over it, and presents the result; returns how long egui wants the next redraw to wait.
     fn draw(
         &mut self,
         surface_texture: wgpu::SurfaceTexture,
         output: egui::FullOutput,
-        scaling: Scaling,
+        scaling: Option<Scaling>,
     ) -> Duration {
         self.egui_input
             .handle_platform_output(&self.window, output.platform_output);
@@ -1331,7 +1335,9 @@ impl View {
                     multiview_mask: None,
                 })
                 .forget_lifetime();
-            if let Some(viewport) = self.viewport() {
+            if let Some(scaling) = scaling
+                && let Some(viewport) = self.viewport()
+            {
                 self.video.draw(&mut pass, viewport, scaling);
             }
             self.egui_renderer.render(&mut pass, &jobs, &screen);
@@ -1583,6 +1589,7 @@ impl ApplicationHandler<UserEvent> for App {
                 tracing::warn!("the side window did not close in time");
                 event_loop.exit();
             }
+            UserEvent::SettingsSaved(saved) => self.settings_unsaved = saved.err(),
             UserEvent::PowerSent(outcome) => self.machine.on_sent(outcome),
             UserEvent::TvsForgotten(outcome) => self.tv.on_forgotten(outcome),
             // Neither of the TV's two changes the viewer.
@@ -1650,6 +1657,14 @@ impl ApplicationHandler<UserEvent> for App {
                     self.release_all();
                 }
                 self.focused = focused;
+                // The pointer may have moved meanwhile, and neither the wheel nor a key says where.
+                if focused
+                    && self.pointer.inside
+                    && !over_panel
+                    && let Some(viewport) = self.picture_at_pointer()
+                {
+                    self.send_pointer(viewport);
+                }
                 self.share_clipboard();
             }
             WindowEvent::DroppedFile(path) => self.on_dropped_file(path),
@@ -1664,19 +1679,23 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.pointer.position = Some(position);
-                if !over_panel {
+                if !over_panel && self.focused {
                     self.on_pointer_move();
                 }
             }
+            WindowEvent::CursorEntered { .. } => self.pointer.inside = true,
             WindowEvent::CursorLeft { .. } => {
                 self.scroll.reset();
+                self.pointer.inside = false;
             }
+            // A click needs no focus, unlike moves and the wheel: the one that gives the viewer the
+            // focus can arrive before the event that says so.
             WindowEvent::MouseInput { state, button, .. }
                 if !over_panel || state == ElementState::Released =>
             {
                 self.on_mouse_button(state, button);
             }
-            WindowEvent::MouseWheel { delta, .. } if !over_panel => {
+            WindowEvent::MouseWheel { delta, .. } if !over_panel && self.focused => {
                 self.on_wheel(delta, scale_factor);
             }
             _ => {}

@@ -7,7 +7,7 @@ use jetkvm_desktop_client::power::Offer;
 use jetkvm_desktop_client::session::VideoCodec;
 use jetkvm_desktop_client::state::VideoState;
 use jetkvm_desktop_client::system_state::Feed;
-use jetkvm_desktop_video::{FrameSize, Scaling};
+use jetkvm_desktop_video::{FrameSize, Scaling, TooLarge};
 
 use super::history::History;
 use crate::audio::AudioStatus;
@@ -51,6 +51,8 @@ pub struct Snapshot {
     pub tv: tv::State,
     /// Why the TVs the user wanted to forget are still paired, if they are.
     pub tvs_unforgotten: Option<String>,
+    /// The settings file that does not have what the user changed, and why, if that is so.
+    pub settings_unsaved: Option<String>,
 }
 
 /// The two ways to the target.
@@ -197,13 +199,13 @@ impl WayState {
 
 impl Stream {
     /// Tells what the viewer shows from the `way` in use and its connection's `status`, what the
-    /// device reports of its video in `source`, and the `picture` drawn last in this session, if
-    /// any.
+    /// device reports of its video in `source`, and what came of the newest `picture` in this
+    /// session, if any.
     pub fn of(
         way: Way,
         status: &Status,
         source: &VideoState,
-        picture: Option<&PictureReport>,
+        picture: Option<&Result<PictureReport, TooLarge>>,
     ) -> Self {
         let absent = |headline, text: &str| {
             Self::Absent(Absence {
@@ -221,7 +223,12 @@ impl Stream {
             Status::PasswordRequired { .. } => absent("Locked", "The JetKVM requires a password."),
             Status::Connected { failure } => match (Absence::of(source), picture, failure) {
                 (Some(absence), _, _) => Self::Absent(absence),
-                (None, Some(picture), _) => Self::Picture(Picture::of(way, picture, source)),
+                (None, Some(Ok(picture)), _) => Self::Picture(Picture::of(way, picture, source)),
+                (None, Some(Err(too_large)), _) => {
+                    let reason = sentence(&too_large.to_string());
+                    let text = format!("{reason} Choose a lower resolution on the target.");
+                    absent("No picture", &text)
+                }
                 (None, None, Some(reason)) => after_failure(reason),
                 (None, None, None) => absent("Connected", "Waiting for a picture."),
             },
@@ -312,7 +319,12 @@ mod tests {
     fn a_picture_names_its_source() {
         let hdmi = source("physical", None);
         expect_that!(
-            Stream::of(Way::JetKvm, &CONNECTED, &hdmi, Some(&report(1920, 1080))),
+            Stream::of(
+                Way::JetKvm,
+                &CONNECTED,
+                &hdmi,
+                Some(&Ok(report(1920, 1080)))
+            ),
             eq(&Stream::Picture(Picture {
                 from_hdmi: true,
                 name: "1080p via HDMI".into(),
@@ -325,7 +337,7 @@ mod tests {
             (Way::Direct, "4K direct"),
         ] {
             expect_that!(
-                Stream::of(way, &CONNECTED, &guest, Some(&report(3840, 2160))),
+                Stream::of(way, &CONNECTED, &guest, Some(&Ok(report(3840, 2160)))),
                 matches_pattern!(Stream::Picture(field!(Picture.name, eq(name))))
             );
         }
@@ -411,7 +423,7 @@ mod tests {
     /// A picture drawn earlier never hides that there is none now.
     #[gtest]
     fn what_went_wrong_wins_over_the_last_picture() {
-        let last = report(1920, 1080);
+        let last = Ok(report(1920, 1080));
         let headline = |status: &Status, source: &VideoState, picture| match Stream::of(
             Way::JetKvm,
             status,
@@ -433,6 +445,20 @@ mod tests {
         expect_that!(
             headline(&CONNECTED, &live, None),
             eq("Connected: Waiting for a picture.")
+        );
+        let too_large = Err(TooLarge {
+            size: FrameSize {
+                width: 10240,
+                height: 1440,
+            },
+            most: 8192,
+        });
+        expect_that!(
+            headline(&CONNECTED, &live, Some(&too_large)),
+            eq(
+                "No picture: The picture has 10240 × 1440 pixels, and at most 8192 × 8192 \
+                 can be drawn here. Choose a lower resolution on the target."
+            )
         );
         let taken = Status::Stopped {
             reason: "another client took over the device".into(),

@@ -259,6 +259,7 @@ scaling = "bilinear"
 - **What you change in the side window is saved**: the audio, the scaling, the TV and always on top,
   for the connection if it is in the file, and otherwise for every JetKVM.
   Everything else in the file stays as you wrote it.
+  A file that is read-only is left alone, and the settings say that your changes are not saved.
 - **Another file** can be named with `-c <file>`.
   Without it, a `jetkvm-desktop.toml` in the working directory comes before your own file.
   Only one file is read; they are never combined.

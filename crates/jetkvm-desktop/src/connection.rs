@@ -577,7 +577,7 @@ struct Media {
 fn next_after(reason: &CloseReason) -> Next {
     let text = reason.to_string();
     match reason {
-        CloseReason::Disconnected(_) => Next::Retry(text),
+        CloseReason::Disconnected(_) | CloseReason::Failed(_) => Next::Retry(text),
         CloseReason::TakenOver => Next::Stop(text),
         CloseReason::SessionExpired => Next::LogIn(Some(text)),
         CloseReason::Closed => Next::Again,
@@ -966,6 +966,8 @@ mod tests {
             reason = "held, never read: dropping it ends the TV's wishes"
         )]
         needs_h264: watch::Sender<bool>,
+        /// Has the decoder thread panic as it hands over its next picture.
+        decoder_panics: Arc<AtomicBool>,
         #[expect(
             dead_code,
             reason = "held, never read: dropping the set ends the connections"
@@ -993,7 +995,16 @@ mod tests {
                     needs_h264: needs_h264.subscribe(),
                 },
             };
-            let window = WindowProxy::new(move |event| sender.send(event).map_err(|_| WindowGone));
+            let decoder_panics = Arc::new(AtomicBool::new(false));
+            let window = WindowProxy::new({
+                let decoder_panics = Arc::clone(&decoder_panics);
+                move |event| {
+                    if matches!(event, UserEvent::FrameReady) {
+                        assert!(!decoder_panics.swap(false, Ordering::Relaxed), "as asked");
+                    }
+                    sender.send(event).map_err(|_| WindowGone)
+                }
+            });
             let mut connections = JoinSet::new();
             connections.spawn(run(options, VideoContext::software(), window));
             Ok(Self {
@@ -1004,6 +1015,7 @@ mod tests {
                 outlet,
                 preference,
                 needs_h264,
+                decoder_panics,
                 connections,
             })
         }
@@ -1345,6 +1357,32 @@ mod tests {
             data: [&[0, 0, 0, 1], nal_unit].concat().into(),
             loses_last_packet,
         }
+    }
+
+    /// A decoder that panics costs its session, whose picture would never change again: the window
+    /// learns why, and the next session shows a picture.
+    #[gtest]
+    #[tokio::test]
+    async fn a_decoder_that_panics_costs_its_session() -> googletest::Result<()> {
+        let mut device = Device::start(DeviceOptions::default()).await?;
+        let mut app = App::connect(device.address(), None)?;
+        let viewer = within(device.accept()).await?.or_fail()?;
+        app.session(Way::JetKvm).await?;
+        app.decoder_panics.store(true, Ordering::Relaxed);
+        viewer.send_video(picture(0, &KEYFRAME, false));
+        let failure = app
+            .next(|event| match event {
+                UserEvent::Status(_, Status::Connecting { failure }) => Some(failure),
+                _ => None,
+            })
+            .await?;
+        expect_that!(failure, some(eq("the video decoder crashed")));
+
+        let viewer = within(device.accept()).await?.or_fail()?;
+        app.session(Way::JetKvm).await?;
+        viewer.send_video(picture(0, &KEYFRAME, false));
+        app.next(|event| matches!(event, UserEvent::FrameReady).then_some(()))
+            .await
     }
 
     /// A picture that misses a packet costs a keyframe: the app asks for one, asks again when none

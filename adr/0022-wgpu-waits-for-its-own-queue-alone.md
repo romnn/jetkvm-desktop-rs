@@ -50,10 +50,17 @@ The decoder thread alone has the list of the image sets.
   The render thread lets go of a picture by dropping that reference, which takes no lock.
 - The decoder copies into a set that nothing but its list refers to, and destroys such sets of another
   size.
-- The renderer makes the textures and the bind group anew for each picture, as on macOS, which takes
-  it 0.08 ms with an RTX 3090.
-  Kept with the set, they would go with it on the decoder thread, where `wgpu` holds a lock across a
-  driver call that the render thread needs for its own bind groups.
+- The decoder thread makes the textures anew for each picture, and the renderer its bind group, as on
+  macOS, which together takes 0.08 ms with an RTX 3090.
+  What fails before that counts against the backend
+  ([ADR 11](0011-software-decoding-is-the-last-backend.md)): creating the images, copying into them, or
+  finding the Vulkan device behind `wgpu`'s.
+  An error of `wgpu` as it takes the images over does not: it goes to the device's error handler, which
+  panics, and that ends the session.
+  The textures are also made for pictures that the window never takes, as while it is minimized.
+  Then a 4K picture leaves the decoder after 2.7 ms in the median, as it did without them.
+  A bind group kept with the set would go with it on the decoder thread, where `wgpu` holds a lock
+  across a driver call that the render thread needs for its own bind groups.
   Reliability is not traded for latency ([ADR 9](0009-latency-first-reliable-on-every-machine.md)).
 
 Holding the queue lock for less was not enough: replacing the surface, so that only dropping the old one

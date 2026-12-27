@@ -24,7 +24,7 @@ use objc2_metal::{MTLPixelFormat, MTLTexture, MTLTextureType, MTLTextureUsage};
 use parking_lot::Mutex;
 use wgpu::hal;
 
-use super::{DecodeError, NO_ERROR};
+use super::NO_ERROR;
 use crate::decode::{Acceleration, GraphicsDevice};
 use crate::frame::{ColorSpace, FrameSize, PlaneTextures};
 
@@ -217,7 +217,6 @@ struct ImportedPlane {
 /// A decoded NV12 picture whose planes stay on the GPU as Metal textures backed by its
 /// CoreVideo pixel buffer.
 pub(crate) struct GpuPicture {
-    device: wgpu::Device,
     textures: PlaneTextures,
     size: FrameSize,
     color_space: ColorSpace,
@@ -237,21 +236,8 @@ impl GpuPicture {
         self.color_space
     }
 
-    /// Builds the bind group that samples the picture's Metal plane textures on `device`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DecodeError::WrongDevice`] when `device` is not the Metal device the picture
-    /// was imported for.
-    pub(crate) fn bind_group(
-        &self,
-        device: &wgpu::Device,
-        bind: impl FnOnce(&PlaneTextures) -> wgpu::BindGroup,
-    ) -> Result<wgpu::BindGroup, DecodeError> {
-        if self.device != *device {
-            return Err(DecodeError::WrongDevice);
-        }
-        Ok(bind(&self.textures))
+    pub(crate) fn textures(&self) -> &PlaneTextures {
+        &self.textures
     }
 }
 
@@ -295,7 +281,6 @@ pub(super) fn import(
     ]
     .map(|(plane, format, extent)| wrap_plane(&shared.device, plane, &backing, format, extent));
     Some(GpuPicture {
-        device: shared.device.clone(),
         textures: PlaneTextures { luma, chroma },
         size,
         color_space,

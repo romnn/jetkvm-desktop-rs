@@ -48,6 +48,19 @@ struct Choice {
     action: Action,
 }
 
+/// Says that the settings are not saved, if that is so.
+pub fn unsaved(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette) {
+    if let Some(unsaved) = &snapshot.settings_unsaved {
+        note(
+            ui,
+            &format!("Your changes are not saved in {unsaved}."),
+            palette,
+        );
+        // The list scrolls up to here, and keeps the distance that it has from the tabs without this.
+        ui.add_space(8.0);
+    }
+}
+
 pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut Vec<Action>) {
     let mut stream = vec![
         Row {

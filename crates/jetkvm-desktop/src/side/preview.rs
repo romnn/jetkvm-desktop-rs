@@ -24,6 +24,9 @@ use crate::ways::Preference;
 /// The side window's size, in points.
 const SIZE: [u16; 2] = [312, 790];
 
+/// The smallest size it can have.
+const LEAST_SIZE: [u16; 2] = [312, 420];
+
 /// The pixels to a point.
 const SCALE: u8 = 2;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -157,6 +160,7 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
             failure: None,
         }),
         tvs_unforgotten: None,
+        settings_unsaved: None,
     }
 }
 
@@ -278,6 +282,10 @@ fn draw_the_side_window() -> eyre::Result<()> {
         });
     });
     fails.tvs_unforgotten = Some("another window of this app has the TVs".into());
+    let mut unsaved = normal.clone();
+    unsaved.settings_unsaved = Some(
+        "/home/max/.config/jetkvm-desktop/config.toml: Permission denied (os error 13)".into(),
+    );
     let mut computer = snapshot(State::WithoutJetkvm, start);
     computer.tv = tv::State::Off;
     computer.tv_on = false;
@@ -298,12 +306,15 @@ fn draw_the_side_window() -> eyre::Result<()> {
         },
     });
     for (theme, name) in [(egui::Theme::Light, "light"), (egui::Theme::Dark, "dark")] {
-        let write = |what: &str, clicks: &[Pos2], snapshot: &Snapshot| {
+        let write_at = |size, what: &str, clicks: &[Pos2], snapshot: &Snapshot| {
             let file = directory.join(format!("{name}-{what}.png"));
             let mut view = View::new();
-            draw(&gpu, &file, SIZE, theme, clicks, |ui, elapsed| {
+            draw(&gpu, &file, size, theme, clicks, |ui, elapsed| {
                 view.show(ui, snapshot, start + elapsed);
             })
+        };
+        let write = |what: &str, clicks: &[Pos2], snapshot: &Snapshot| {
+            write_at(SIZE, what, clicks, snapshot)
         };
         write("normal", &[], &normal)?;
         write("slow-network", &[], &snapshot(State::SlowNetwork, start))?;
@@ -315,6 +326,7 @@ fn draw_the_side_window() -> eyre::Result<()> {
         write("settings-ways", &[settings], &both)?;
         write("settings-playing", &[settings], &plays)?;
         write("settings-failed", &[settings], &fails)?;
+        write_at(LEAST_SIZE, "settings-unsaved", &[settings], &unsaved)?;
         write("confirmation", &[], &asking)?;
         write("without-jetkvm", &[], &computer)?;
         write("settings-without-jetkvm", &[pos2(215.0, 22.0)], &computer)?;

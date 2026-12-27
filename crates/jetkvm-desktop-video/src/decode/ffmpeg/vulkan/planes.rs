@@ -1,8 +1,8 @@
 //! The images the decoder thread copies pictures into and the renderer samples.
 //!
 //! They come in sets of a luma and a chroma image, and the decoder thread owns every set.
-//! A picture refers to the set it was copied into, and so do the `wgpu` textures it is drawn
-//! through, which `wgpu` keeps until the GPU has finished the draws.
+//! A picture is two `wgpu` textures that refer to the set it was copied into, and that `wgpu` keeps
+//! until the GPU has finished the draws.
 //! The next copy of the same size takes a set that nothing else refers to.
 //!
 //! So the thread that draws lets go of a picture without a lock, and while there is a decoder,
@@ -176,23 +176,23 @@ fn device_local_type(memory: &vk::PhysicalDeviceMemoryProperties, allowed: u32) 
 
 /// Wraps the images of `set` as `wgpu` textures in the sampled state, which they are in after
 /// every completed copy; each texture refers to the set for as long as `wgpu` uses it.
-pub(super) fn import(
-    set: &Arc<PlaneSet>,
-    device: &wgpu::Device,
-) -> Result<PlaneTextures, DecodeError> {
-    let wrong_device = || DecodeError::Gpu {
-        step: "vulkan_device",
-        message: "the picture was decoded on another device".into(),
-    };
-    if *device != set.shared.device {
-        return Err(wrong_device());
-    }
+///
+/// # Errors
+///
+/// Returns [`DecodeError::Gpu`] when the device is not one of Vulkan.
+/// `wgpu` returns no error of its own here, but panics, as for any that nobody handles.
+pub(super) fn import(set: &Arc<PlaneSet>) -> Result<PlaneTextures, DecodeError> {
+    let device = &set.shared.device;
     let [luma, chroma] = layouts(set.size).map(descriptor);
     let [luma_image, chroma_image] = set.images();
     // The HAL guard ends before `create_texture_from_hal` takes the device again.
     let (luma_texture, chroma_texture) = {
         // SAFETY: the images are only wrapped, on the device they were created on.
-        let hal_device = unsafe { device.as_hal::<hal::api::Vulkan>() }.ok_or_else(wrong_device)?;
+        let hal_device =
+            unsafe { device.as_hal::<hal::api::Vulkan>() }.ok_or_else(|| DecodeError::Gpu {
+                step: "vulkan_device",
+                message: "the graphics device does not use Vulkan".into(),
+            })?;
         let wrap = |image: vk::Image, descriptor: &wgpu::TextureDescriptor<'_>| {
             let owner = Arc::clone(set);
             // `wgpu` calls this once it destroyed the texture, which then lets go of the set.

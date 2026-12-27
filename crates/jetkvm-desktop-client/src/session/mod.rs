@@ -290,6 +290,9 @@ pub enum CloseReason {
     /// The device ended it for this reason, or the network path failed; a new session may succeed.
     #[error("{0}")]
     Disconnected(String),
+    /// The client could not go on with it for this reason; a new session may succeed.
+    #[error("{0}")]
+    Failed(String),
     /// The device ended the login; reconnecting needs a new login.
     #[error("the login expired")]
     SessionExpired,
@@ -442,7 +445,7 @@ enum Command {
         )]
         permit: Option<OwnedSemaphorePermit>,
     },
-    Close,
+    Close(CloseReason),
 }
 
 /// A handle to a running session.
@@ -476,7 +479,7 @@ impl std::fmt::Debug for Command {
             Self::OpenChannel { label, .. } => write!(formatter, "OpenChannel({label})"),
             Self::ChannelSend { id, .. } => write!(formatter, "ChannelSend({id:?})"),
             Self::CloseChannel { id, .. } => write!(formatter, "CloseChannel({id:?})"),
-            Self::Close => write!(formatter, "Close"),
+            Self::Close(reason) => write!(formatter, "Close({reason:?})"),
         }
     }
 }
@@ -748,7 +751,12 @@ impl Session {
     ///
     /// [`Session::closed`] completes once the session has ended.
     pub fn close(&self) {
-        self.send(Command::Close);
+        self.send(Command::Close(CloseReason::Closed));
+    }
+
+    /// Ends the session like [`Session::close`], for a `reason` that a new session may not have.
+    pub fn fail(&self, reason: &str) {
+        self.send(Command::Close(CloseReason::Failed(reason.into())));
     }
 
     /// Completes once the session's task has ended, after a graceful close has sent its
@@ -959,7 +967,10 @@ impl Peer {
         }
         self.hid.close();
         // A session this side or another client ended can still release what it holds.
-        if matches!(reason, CloseReason::Closed | CloseReason::TakenOver) {
+        if matches!(
+            reason,
+            CloseReason::Closed | CloseReason::Failed(_) | CloseReason::TakenOver
+        ) {
             self.graceful_close(&udp, &mut buffer).await;
         }
         tracing::info!(?reason, "session closed");
@@ -1518,7 +1529,7 @@ impl Peer {
                     self.rtc.direct_api().close_data_channel(id);
                 }
             }
-            Command::Close => return Err(CloseReason::Closed),
+            Command::Close(reason) => return Err(reason),
         }
         Ok(())
     }

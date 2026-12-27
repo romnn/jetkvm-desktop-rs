@@ -214,6 +214,8 @@ pub enum UserEvent {
     TvNeedsKeyframe,
     /// The paired TVs are forgotten, or why they are not.
     TvsForgotten(Result<(), String>),
+    /// The settings file has everything the user changed, or where and why it has not.
+    SettingsSaved(Result<(), String>),
     /// The power action sent last ended: sent, or why its outcome is unknown.
     PowerSent(Result<(), String>),
     /// The user did something in the side window.

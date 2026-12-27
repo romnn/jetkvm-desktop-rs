@@ -382,6 +382,15 @@ impl TerminalReader<'_> {
     }
 }
 
+/// How much of a file has been sent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Progress {
+    /// The bytes sent so far.
+    pub sent: u64,
+    /// The bytes of the whole file.
+    pub size: u64,
+}
+
 /// How a file transfer ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileOutcome {
@@ -425,7 +434,7 @@ pub enum FileDropError {
 
 /// Copies the local file at `path` to the target, which saves it in its Downloads folder.
 ///
-/// `progress` is called with the bytes sent so far after every chunk.
+/// `progress` is called after every chunk.
 ///
 /// # Errors
 ///
@@ -434,7 +443,7 @@ pub enum FileDropError {
 pub async fn drop_file(
     session: &Session,
     path: &Path,
-    mut progress: impl FnMut(u64),
+    mut progress: impl FnMut(Progress),
 ) -> Result<FileOutcome, FileDropError> {
     #[derive(Deserialize)]
     struct DropAnswer {
@@ -519,7 +528,7 @@ pub async fn drop_file(
         }
         sent += length;
         credit = credit.saturating_sub(length);
-        progress(sent);
+        progress(Progress { sent, size });
     }
 }
 

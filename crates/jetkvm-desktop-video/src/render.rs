@@ -6,7 +6,7 @@
 use strum::VariantArray as _;
 use wgpu::util::DeviceExt as _;
 
-use crate::decode::{DecodeError, platform};
+use crate::decode::platform;
 use crate::frame::{
     ChromaSiting, ColorMatrix, ColorSpace, DecodedFrame, FrameSize, HostPlanes, Layout, Picture,
     Plane, PlaneTextures, Planes, Siting,
@@ -131,6 +131,20 @@ impl Scaling {
             Self::Lanczos => 3.0,
         }
     }
+}
+
+/// A picture is larger than the graphics device can draw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "the picture has {} × {} pixels, and at most {most} × {most} can be drawn here",
+    size.width,
+    size.height
+)]
+pub struct TooLarge {
+    /// The picture's size.
+    pub size: FrameSize,
+    /// The most pixels the device takes along each axis.
+    pub most: u32,
 }
 
 /// Draws decoded frames.
@@ -298,43 +312,35 @@ impl VideoRenderer {
             )
     }
 
-    /// Makes `frame` the picture to draw, replacing the one drawn, and returns whether it
-    /// did.
+    /// Makes `frame` the picture to draw, replacing the one drawn.
     ///
     /// A picture in host memory is uploaded at once, from the decoder's planes as they are
     /// when their rows lie back to back, and packed first otherwise; a picture on the GPU
-    /// is sampled where it is.
-    /// A picture without pixels, or larger than `device` takes textures, is dropped and the
-    /// previous picture stays.
+    /// is sampled where it is, so `device` has to be the decoder's.
     /// When [`Self::draws_decoder_images`], the GPU should have finished every draw submitted
     /// so far.
     ///
     /// # Errors
     ///
-    /// Returns [`DecodeError`] when a picture on the GPU cannot be sampled on `device`; the
-    /// previous picture stays.
+    /// Returns [`TooLarge`] for a picture larger than `device` takes textures; the previous
+    /// picture stays.
     pub fn upload(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         frame: DecodedFrame,
-    ) -> Result<bool, DecodeError> {
+    ) -> Result<(), TooLarge> {
         let size = frame.size();
-        let max_dimension = device.limits().max_texture_dimension_2d;
-        if size.width == 0
-            || size.height == 0
-            || size.width > max_dimension
-            || size.height > max_dimension
-        {
-            return Ok(false);
+        let most = device.limits().max_texture_dimension_2d;
+        if size.width > most || size.height > most {
+            return Err(TooLarge { size, most });
         }
         let color_space = frame.color_space();
         match frame.picture {
             Picture::Host(picture) => self.install_host(device, queue, size, &picture.planes()),
             Picture::Gpu(picture) => {
-                let bind_group = picture.bind_group(device, |PlaneTextures { luma, chroma }| {
-                    self.create_bind_group(device, Planes::Nv12([luma, chroma]))
-                })?;
+                let PlaneTextures { luma, chroma } = picture.textures();
+                let bind_group = self.create_bind_group(device, Planes::Nv12([luma, chroma]));
                 self.drawn = Some(Drawn {
                     size,
                     bind_group,
@@ -343,7 +349,7 @@ impl VideoRenderer {
             }
         }
         self.set_color_space(queue, color_space);
-        Ok(true)
+        Ok(())
     }
 
     /// Writes the host planes of a picture of `size` into textures, made again only when

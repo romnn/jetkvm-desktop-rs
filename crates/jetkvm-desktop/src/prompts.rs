@@ -3,6 +3,7 @@
 
 use egui::{Align2, Color32, Id, Order, Ui, vec2};
 
+use jetkvm_desktop_client::guest::Progress;
 use jetkvm_desktop_client::state::GuestInput;
 
 use crate::guest::Transfer;
@@ -14,14 +15,11 @@ use crate::side::theme::{Face, Palette};
 const CALL: f32 = 2.0;
 const LET_GO: f32 = 48.0;
 
-/// Covers the viewer with why there is no picture, and the button that helps, if `remedy`
-/// names one; returns whether it was clicked.
+/// Says why there is no picture, with the button that helps, if `remedy` names one; returns whether
+/// it was clicked.
 pub fn absence(context: &egui::Context, absence: &Absence, remedy: Option<&str>) -> bool {
     let palette = Palette::of(egui::Theme::Dark);
     let screen = context.content_rect();
-    context
-        .layer_painter(egui::LayerId::background())
-        .rect_filled(screen, 0.0, Color32::BLACK);
     let mut clicked = false;
     egui::Area::new(Id::unique("absence"))
         .order(Order::Middle)
@@ -171,11 +169,12 @@ pub fn files(context: &egui::Context, transfers: &[Transfer]) -> bool {
             for transfer in transfers {
                 match &transfer.outcome {
                     None => {
+                        let Progress { sent, size } = transfer.progress;
                         #[expect(
                             clippy::cast_precision_loss,
                             reason = "a progress bar needs no exact byte counts"
                         )]
-                        let progress = transfer.sent as f32 / transfer.size.max(1) as f32;
+                        let progress = sent as f32 / size.max(1) as f32;
                         ui.add(egui::ProgressBar::new(progress).text(transfer.name.as_str()));
                     }
                     Some(Ok(path)) => {
