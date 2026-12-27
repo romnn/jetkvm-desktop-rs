@@ -198,11 +198,11 @@ struct Channel {
 
 /// Whether `datagram` is the last packet of the picture with this RTP time, sent for the first time
 /// or again.
-fn ends_picture(datagram: &[u8], rtp_time: u32) -> bool {
+fn ends_picture(datagram: &[u8], rtp_time: [u8; 4]) -> bool {
     // The header of RTP is not encrypted: the first bit of its second byte marks the last packet of
     // a picture, and the time is in the bytes 4 to 7.
     let marked = datagram.get(1).is_some_and(|byte| byte & 0x80 != 0);
-    marked && datagram.get(4..8) == Some(&rtp_time.to_be_bytes())
+    marked && datagram.get(4..8) == Some(&rtp_time)
 }
 
 struct Session {
@@ -222,8 +222,8 @@ struct Session {
     terminal: Channel,
     /// The channel of the file that is dropped, or was last.
     file: Channel,
-    /// The RTP time of the picture whose last packet never arrives.
-    incomplete: Option<u32>,
+    /// The RTP time of the picture whose last packet never arrives, as its packets have it.
+    incomplete: Option<[u8; 4]>,
     /// The channel the handshake has to come on.
     handshake: Option<ChannelId>,
     /// When the session ends even if the viewer has not left.
@@ -347,7 +347,9 @@ impl Session {
         });
         if let Some((writer, payload_type)) = writer {
             if picture.loses_last_packet {
-                self.incomplete = Some(u32::try_from(picture.time_90khz)?);
+                // RTP has room for the low half of the time.
+                let [_, _, _, _, low @ ..] = picture.time_90khz.to_be_bytes();
+                self.incomplete = Some(low);
             }
             let time = MediaTime::from_90khz(picture.time_90khz);
             writer.write(payload_type, Instant::now(), time, picture.data)?;

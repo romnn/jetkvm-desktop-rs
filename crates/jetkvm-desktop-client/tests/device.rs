@@ -403,16 +403,16 @@ async fn file_data(viewer: &mut Viewer, credit: usize) -> googletest::Result<Vec
             other => fail!("expected data of the file and got {other:?}")?,
         }
     }
-    // Else it sent more than it may.
+    // No message goes beyond the credit.
     assert_that!(data, len(eq(credit)));
     Ok(data)
 }
 
-/// A dropped file arrives whole on a target that takes it bit by bit, and the client learns where
-/// that saved it.
+/// A dropped file arrives whole when the target grants its credit in two parts, and the client
+/// learns where that saved it.
 #[gtest]
 #[tokio::test]
-async fn a_dropped_file_arrives_whole() -> googletest::Result<()> {
+async fn a_file_arrives_whole_with_credit_in_two_parts() -> googletest::Result<()> {
     let mut device = Device::start(DeviceOptions::default()).await?;
     let (client, mut viewer) = session(&mut device).await?;
     let folder = tempfile::tempdir()?;
@@ -514,6 +514,10 @@ async fn only_an_empty_clipboard_can_hold_nothing() -> googletest::Result<()> {
         (json!({"status": "empty", "nothing": false}), false),
         (json!({"status": "empty"}), false),
         (json!({"status": "denied", "nothing": true}), false),
+        (
+            json!({"status": "empty", "nothing": true, "text": "theirs"}),
+            false,
+        ),
     ] {
         let (content, ()) = tokio::join!(clipboard_get(&client.session), async {
             if let Some(Event::Call(call)) = viewer.next().await {

@@ -74,7 +74,7 @@ impl ClipboardContent {
     /// for a picture or files alike, as the protocol between the two does.
     #[must_use]
     pub fn holds_nothing(&self) -> bool {
-        self.status == ClipboardStatus::Empty && self.nothing
+        self.nothing && self.status == ClipboardStatus::Empty && self.text.is_empty()
     }
 }
 
