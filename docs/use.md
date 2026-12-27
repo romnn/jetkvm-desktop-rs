@@ -3,6 +3,11 @@
 The viewer has two windows: one with the other computer's screen, and the side window beside it.
 It has no full screen of its own, so use that of your system.
 
+The viewer shows nothing over the picture for long.
+When something changes, such as the connection, it says so in the middle for a few seconds, and the
+picture behind the words is blurred meanwhile.
+What lasts is in the side window.
+
 ## Keyboard and mouse
 
 Both go to the other computer while the viewer has the focus.
@@ -24,11 +29,13 @@ Both go to the other computer while the viewer has the focus.
 - **Metrics** shows the latency of the last 30 seconds, then the JetKVM, the network and your
   computer.
   Bad values turn red.
+  **Microphone on** stands there for as long as the other computer can hear you.
   The latency leaves out the time that the other side took to capture and encode the picture.
 - **Power** switches the other computer on and off, [through a JetKVM](jetkvm.md#power).
   Without one, there is no such tab.
-- **Settings** shows the video's format, the decoder and the connection, and changes the sound, the
-  microphone, the scaling and the TV.
+- **Settings** shows the video's format, the decoder, the files that you sent and the connection,
+  and changes the sound, the microphone, the scaling and the TV.
+  When something does not work, it also says why.
   Most changes [are saved](settings.md#what-the-side-window-saves).
 
 Closing it leaves the viewer open.
@@ -57,6 +64,8 @@ Compare the fingerprint that it shows with the one in **Settings**.
 - **A text that your password manager marks as secret** stays on your computer, and the settings say
   so.
   To send it too, turn on [`share-clipboard-passwords`](settings.md#the-settings-file).
+  On Sway and other desktops that are built on wlroots, a program that runs through Xwayland loses
+  the mark, so what it copies is sent.
 - **Text only:** pictures and files on the clipboard stay where they are.
 - **Up to about 64 KB:** a longer text stays where it is, and the settings say so.
 - **After the other computer restarted,** a direct connection puts the text there again.
@@ -67,9 +76,10 @@ Compare the fingerprint that it shows with the one in **Settings**.
 ### Files
 
 Drop files on the viewer, and they are saved in the other computer's Downloads folder.
-The viewer shows how far each one is, and where it was saved.
+The viewer says briefly when they are on their way, and when they arrived or did not.
+**Settings** lists them under **Files**, with how far each one is, where it was saved, or why it was
+not sent.
 Folders are refused.
-When OS Services does not run there, or takes no files, the viewer says so.
 
 ### Terminal
 

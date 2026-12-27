@@ -59,9 +59,15 @@ The original OS Services takes no direct connections.
   [who can connect](https://github.com/romnn/os-services/blob/main/docs/direct.md#who-can-connect).
 - **You have to be signed in there,** so there is no picture of the BIOS or right after a restart.
 - **The keyboard and the mouse** need one more step on a Wayland desktop, and a permission on a Mac.
-  Until then, a line below the picture says what is missing.
+  Until then, the settings say how to allow them.
 - **A screen that sleeps** has no picture.
   A key or a mouse move wakes it.
+- **On Windows,** you cannot do everything.
+  There is no picture of the lock screen, or while Windows asks whether an app may make changes, and
+  programs that run as an administrator take no input.
+  Do not lock the computer from the viewer: someone has to unlock it there, or through a JetKVM.
+  [The guide of OS Services](https://github.com/romnn/os-services/blob/main/docs/direct.md#on-windows)
+  says how to keep it from locking itself.
 
 ## Through a JetKVM
 
@@ -90,7 +96,11 @@ The JetKVM takes over:
 In the last two cases, the direct connection waits until you press <kbd>Reconnect</kbd> in the
 settings.
 Otherwise it comes back by itself.
-Each change cancels file transfers and turns the microphone off.
+Each change cancels file transfers and turns the microphone off, and the viewer says briefly which
+connection it is.
+
+When Windows locks itself, the direct connection stays without a picture.
+Choose **JetKVM** under **Preferred** to unlock it.
 
 **Settings** in the side window has the rest under **Connection**:
 

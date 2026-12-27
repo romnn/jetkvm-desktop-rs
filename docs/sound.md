@@ -7,7 +7,7 @@ It plays about 12 dB quieter than there, so you may have to turn your computer u
 **Audio** in the settings mutes it, and `--no-audio` leaves out the sound and the microphone.
 
 - **Directly,** you hear it in stereo, on any output.
-  On a Linux computer, it is what goes to the default output.
+  On Linux and Windows, it is what goes to the default output there.
   On a Mac with macOS 13 or newer, it is what all programs play.
 - **Through a JetKVM,** you hear what the computer plays into the JetKVM's USB sound card.
   Turn audio on first in the JetKVM's web interface, under **Audio & Camera**.
@@ -47,7 +47,8 @@ Turn on **Microphone** in the settings, and programs on the other computer hear 
 
 - **It is off at first** in every connection, even after a reconnect or when the JetKVM takes over.
   It never turns itself on.
-- **While it is on,** both windows show that in red.
+- **While it is on,** the side window says **Microphone on** under **Metrics**.
+  The viewer says it only for a few seconds, as it goes on and off.
 - **To turn it off,** use the switch, or close the side window.
 
 Whether there is a switch depends on the connection:
@@ -56,8 +57,11 @@ Whether there is a switch depends on the connection:
   Choose the microphone **jetkvm-desktop** in the program there.
   [The guide of OS Services](https://github.com/romnn/os-services/blob/main/docs/direct.md#microphone)
   says what that computer needs.
-- **Directly to a Mac:** no, because macOS lets only an installed driver add a microphone.
-- **Through a JetKVM:** not yet.
+- **Directly to a Mac or Windows:** no, because only an installed driver can add a microphone there.
+- **Through a JetKVM:** yes, once its USB microphone is on.
+  Turn that on in the JetKVM's web interface, under **Audio & Camera**.
+  Until then, the settings say **Off in the JetKVM**.
+  Nobody has tried this with a real JetKVM yet.
 
 A program there that goes on recording after you turn it off can get that computer's own microphone.
 So mute the call itself if you must not be heard.

@@ -36,7 +36,7 @@ There are two ways to reach the other computer, and you need only one:
 - **Directly, over [Tailscale](https://tailscale.com).**
   The other computer runs a small program,
   [this fork of OS Services](https://github.com/romnn/os-services).
-  Choose this for a Linux computer or a Mac.
+  Choose this for Linux, a Mac or Windows 11.
   After a restart, you have to sign in at that computer first.
 - **Through a [JetKVM](https://jetkvm.com)**, a small device that you plug into the other computer.
   Choose this for any other system, and for the BIOS.
@@ -67,8 +67,11 @@ fails.
 
 Not for:
 
-- **A Windows computer without a JetKVM.**
-  The viewer runs on Windows, but OS Services shows only Linux computers and Macs directly.
+- **Administering Windows without a JetKVM.**
+  Windows keeps some things from the direct way: its lock screen, its questions whether an app may
+  make changes, and the windows of programs that run as an administrator.
+  [The guide of OS Services](https://github.com/romnn/os-services/blob/main/docs/direct.md#on-windows)
+  has the details.
 - **Music through a JetKVM**, whose sound has speech quality and
   [does not play on Bluetooth](docs/sound.md#why-a-jetkvm-may-stay-silent).
   The direct way has neither limit.
@@ -110,13 +113,18 @@ Nobody has used the viewer on [some of these systems](#not-tried-yet) yet.
 1. Install [Tailscale](https://tailscale.com/download) on both computers, and sign in to the same
    network.
 
-2. On the other computer, install OS Services with [Homebrew](https://brew.sh):
+2. On the other computer, install OS Services.
+
+   **On Windows,** download `windows-x86_64-setup.exe`, or `windows-arm64-setup.exe` for ARM, from
+   its [latest release](https://github.com/romnn/os-services/releases/latest), and run it.
+
+   **On Linux or a Mac,** use [Homebrew](https://brew.sh):
 
    ```bash
    brew install romnn/tap/os-services
    ```
 
-   On Linux, run these commands too, then sign out and in again:
+   **On Linux,** run these commands too, then sign out and in again:
 
    ```bash
    # Lets it see the screen
@@ -136,13 +144,21 @@ Nobody has used the viewer on [some of these systems](#not-tried-yet) yet.
 > To allow only your own devices, see
 > [Who can connect](https://github.com/romnn/os-services/blob/main/docs/direct.md#who-can-connect).
 
-3. Start it there, now and each time you sign in:
+3. Start it there, now and each time you sign in.
+
+   **On Windows,** in **Terminal**, but not as an administrator:
+
+   ```powershell
+   & "$env:LOCALAPPDATA\IP-KVM OS Services\ipkvm-os-services.exe" --install-service --serve
+   ```
+
+   **On Linux or a Mac:**
 
    ```bash
    ipkvm-os-services --install-service --serve
    ```
 
-   On a Mac, macOS then asks for
+   **On a Mac,** macOS then asks for
    [two permissions](https://github.com/romnn/os-services/blob/main/docs/direct.md#on-a-mac).
    Allow both, and run the command again.
 
@@ -237,12 +253,16 @@ Nobody has tried these on the real thing yet:
 
 - **A Mac with an Intel processor**, or with macOS 11.
   The tests run on a virtual Intel Mac with macOS 26.
-- **A Windows computer with a graphics card.**
+- **A real Windows computer, shown directly.**
+  It works in virtual machines with one display, where the CPU encodes the picture.
+  Nobody has tried a graphics card that encodes it, or several displays.
+- **The viewer on Windows with a graphics card.**
   The tests run on Windows without one.
 - **An ARM computer with Linux or Windows.**
   The tests run on x86-64 there.
-- **Sound on macOS and Windows**, and your microphone there.
-  On Linux, the microphone was tried in virtual machines only.
+- **The viewer's sound on macOS and Windows**, and your microphone there.
+- **Your microphone through a real JetKVM.**
+  Directly to Linux, it was tried in virtual machines only.
 - **The viewer's own picture on a TV**, and AirPlay and Google Cast.
   A test clip has played on an Apple TV, in its Moonlight app.
 - **OpenGL with a graphics card.**
