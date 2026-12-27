@@ -79,11 +79,12 @@ async fn main() -> eyre::Result<()> {
                     playing = true;
                     next_picture = 0;
                 }
-                // It offers no terminal.
+                // It offers no terminal and takes no files.
                 Some(
                     Event::Input(HidInput::KeepAlive)
                     | Event::TerminalInput(_)
-                    | Event::TerminalText(_),
+                    | Event::TerminalText(_)
+                    | Event::FileData(_),
                 ) => {}
                 Some(Event::Input(input)) => println!("{input:?}"),
                 Some(Event::Call(call)) => println!("refused {} {}", call.method(), call.params()),
@@ -97,6 +98,7 @@ async fn main() -> eyre::Result<()> {
                     viewer.send_video(VideoFrame {
                         time_90khz: sent * VIDEO_CLOCK / u64::from(rate.get()),
                         data: Arc::clone(picture),
+                        loses_last_packet: false,
                     });
                     sent += 1;
                     next_picture = (next_picture + 1) % pictures.len();

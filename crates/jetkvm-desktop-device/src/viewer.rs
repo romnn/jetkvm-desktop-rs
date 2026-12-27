@@ -17,6 +17,9 @@ pub struct Viewer {
     pub(crate) commands: mpsc::UnboundedSender<Command>,
 }
 
+/// The channel for a file, which the answer to `guestFileDrop` has to name.
+pub const FILE_CHANNEL: &str = "guestfile_1";
+
 /// Something a viewer did.
 #[derive(Debug)]
 pub enum Event {
@@ -32,6 +35,8 @@ pub enum Event {
     TerminalInput(Vec<u8>),
     /// It sent this text on the channel of its terminal, such as the terminal's size.
     TerminalText(Vec<u8>),
+    /// It sent this on the channel of a file: the number of the transfer, then bytes of the file.
+    FileData(Vec<u8>),
 }
 
 /// A picture for the viewer, in H.265.
@@ -41,6 +46,8 @@ pub struct VideoFrame {
     pub time_90khz: u64,
     /// Its access unit, as Annex B.
     pub data: Arc<[u8]>,
+    /// Whether the network loses its last packet, however often that is sent.
+    pub loses_last_packet: bool,
 }
 
 /// What the session is told to do.
@@ -52,6 +59,8 @@ pub(crate) enum Command {
     Hid(Vec<u8>),
     /// Sends output on the `guest-terminal` channel.
     Terminal(Vec<u8>),
+    /// Sends a text on the channel of a file.
+    File(String),
     Video(VideoFrame),
     /// Ends the session and the login it began with.
     ExpireLogin,
@@ -81,6 +90,12 @@ impl Viewer {
     /// Prints this in the terminal that the viewer opens, or has opened last.
     pub fn print(&self, output: &[u8]) {
         self.send(Command::Terminal(output.into()));
+    }
+
+    /// Sends a message about a file, such as credit for its bytes, on the [`FILE_CHANNEL`] that the
+    /// viewer opens, or has opened last.
+    pub fn tell_of_file(&self, message: &Value) {
+        self.send(Command::File(message.to_string()));
     }
 
     /// Sends a picture, which a viewer that takes no H.265 misses.

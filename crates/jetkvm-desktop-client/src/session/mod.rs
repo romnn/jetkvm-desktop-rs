@@ -404,6 +404,13 @@ pub struct Session {
     device_state: watch::Sender<DeviceState>,
 }
 
+/// Two handles are equal when they are of the same session.
+impl PartialEq for Session {
+    fn eq(&self, other: &Self) -> bool {
+        self.commands.same_channel(&other.commands)
+    }
+}
+
 impl std::fmt::Debug for Command {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1716,6 +1723,14 @@ mod tests {
         assert_that!(state.has_changed(), ok(eq(&true)));
         assert_that!(state.borrow_and_update().video_rate, some(eq(&reported)));
         assert_that!(state.has_changed(), ok(eq(&false)));
+    }
+
+    /// Every handle of a session is equal, and none to that of another one.
+    #[test]
+    fn a_handle_is_known_by_its_session() {
+        let session = Session::closed_for_test();
+        assert_that!(session == session.clone(), eq(true));
+        assert_that!(session == Session::closed_for_test(), eq(false));
     }
 
     /// What a client offered a device.

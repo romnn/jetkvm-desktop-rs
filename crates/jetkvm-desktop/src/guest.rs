@@ -62,7 +62,7 @@ pub struct ClipboardSync {
 }
 
 /// Whether the viewer has the focus, and the target's clipboard while a session can use it.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Usage<T> {
     focused: bool,
     target: Option<T>,
@@ -91,21 +91,20 @@ impl ClipboardSync {
                 session: session.clone(),
                 allows,
             });
+        let now = Usage { focused, target };
         self.usage.send_if_modified(|usage| {
-            // A session ends before the next one starts, so two in a row are the same one.
-            let allowed = |target: &Option<TargetClipboard>| target.as_ref().map(|it| it.allows);
-            let same = usage.focused == focused && allowed(&usage.target) == allowed(&target);
-            *usage = Usage { focused, target };
-            !same
+            let changed = *usage != now;
+            *usage = now;
+            changed
         });
     }
 }
 
-async fn share_clipboard<T: Clipboard + Clone>(
+async fn share_clipboard<T: Clipboard + Clone + PartialEq>(
     mut local: impl Clipboard,
     mut usage: watch::Receiver<Usage<T>>,
 ) {
-    let mut exchange = Exchange::default();
+    let mut exchange = Exchange::new();
     let mut was_focused = false;
     while usage.changed().await.is_ok() {
         let Usage { focused, target } = usage.borrow_and_update().clone();
@@ -129,19 +128,30 @@ async fn share_clipboard<T: Clipboard + Clone>(
     }
 }
 
+/// What a clipboard says it holds.
+struct Held {
+    /// Its text, empty while it holds none it gives away.
+    text: String,
+    /// Whether it is known to hold nothing at all, not even a picture or files.
+    nothing: bool,
+}
+
 /// One side's clipboard.
 trait Clipboard {
-    /// Returns its text, empty while it holds none it gives away, or `None` when it cannot be
-    /// read.
-    async fn text(&mut self) -> Option<String>;
+    /// Returns what it holds, or `None` when it cannot be read.
+    async fn read(&mut self) -> Option<Held>;
 
     /// Puts `text` on it, and returns whether it took it.
     async fn put(&mut self, text: &str) -> bool;
 }
 
 impl Clipboard for arboard::Clipboard {
-    fn text(&mut self) -> impl Future<Output = Option<String>> {
-        ready(block_in_place(|| self.get_text()).ok())
+    fn read(&mut self) -> impl Future<Output = Option<Held>> {
+        let text = block_in_place(|| self.get_text());
+        ready(text.ok().map(|text| Held {
+            text,
+            nothing: false,
+        }))
     }
 
     fn put(&mut self, text: &str) -> impl Future<Output = bool> {
@@ -154,14 +164,14 @@ impl Clipboard for arboard::Clipboard {
 }
 
 /// The target's clipboard, as far as it `allows` its use.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct TargetClipboard {
     session: Session,
     allows: GuestClipboard,
 }
 
 impl Clipboard for TargetClipboard {
-    async fn text(&mut self) -> Option<String> {
+    async fn read(&mut self) -> Option<Held> {
         if !self.allows.read {
             return None;
         }
@@ -170,9 +180,10 @@ impl Clipboard for TargetClipboard {
             .inspect_err(|err| tracing::warn!(%err, "reading the target's clipboard failed"))
             .ok()?;
         match content.status {
-            ClipboardStatus::Ok | ClipboardStatus::Empty | ClipboardStatus::Denied => {
-                Some(content.text)
-            }
+            ClipboardStatus::Ok | ClipboardStatus::Empty | ClipboardStatus::Denied => Some(Held {
+                nothing: content.holds_nothing(),
+                text: content.text,
+            }),
             status => {
                 tracing::debug!(?status, "no clipboard text");
                 None
@@ -197,52 +208,83 @@ impl Clipboard for TargetClipboard {
 }
 
 /// What the exchanges so far left on the two clipboards.
-#[derive(Default)]
-struct Exchange {
+struct Exchange<T> {
     /// The text that one side took from the other last, so an unchanged clipboard is not sent
     /// again.
     shared: String,
     /// What the target held as the viewer came into use, until what was copied there since has
     /// come back.
     before: Option<String>,
+    /// The target of the last use, from which one with a new session differs.
+    last: Option<T>,
 }
 
-impl Exchange {
+impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
+    fn new() -> Self {
+        Self {
+            shared: String::new(),
+            before: None,
+            last: None,
+        }
+    }
+
     /// Sends the local clipboard to the target as the viewer comes into use, unless it is the
     /// shared one or `moot` tells of a newer change by the time it is read.
-    async fn begin(
-        &mut self,
-        local: &mut impl Clipboard,
-        target: &mut impl Clipboard,
-        moot: impl Fn() -> bool,
-    ) {
-        let text = local.text().await.filter(|text| !text.is_empty());
+    ///
+    /// A target that restarted has lost the shared one, so it goes there again.
+    /// Only with a new session can the target have restarted, so the first use of each asks for
+    /// that, once: a clipboard that is emptied later stays empty.
+    async fn begin(&mut self, local: &mut impl Clipboard, target: &mut T, moot: impl Fn() -> bool) {
+        let text = local.read().await.map(|held| held.text);
+        let text = text.filter(|text| !text.is_empty());
         if moot() {
             return;
         }
-        // Once sent, the target may take the text, so even a newer change waits for the answer.
-        // Without it, the text would later pass for the target's own and replace what was copied
-        // here meanwhile.
-        if let Some(text) = text.filter(|text| *text != self.shared)
-            && target.put(&text).await
+        let new_session = self.last.replace(target.clone()).as_ref() != Some(&*target);
+        if let Some(text) = text.as_ref().filter(|text| **text != self.shared)
+            && self.send(text, target).await
         {
-            self.before = Some(text.clone());
-            self.shared = text;
-        } else if self.before.is_none() {
-            self.before = target.text().await;
+            return;
         }
+        let lost = text.filter(|text| new_session && *text == self.shared);
+        if lost.is_none() && self.before.is_some() {
+            return;
+        }
+        let Some(held) = target.read().await else {
+            return;
+        };
+        if let Some(text) = lost.filter(|_| held.nothing && !moot())
+            && self.send(&text, target).await
+        {
+            return;
+        }
+        self.before.get_or_insert(held.text);
+    }
+
+    /// Puts `text` on the target, and returns whether it took it.
+    ///
+    /// Once sent, the target may take the text, so even a newer change waits for the answer.
+    /// Without it, the text would later pass for the target's own and replace what was copied
+    /// here meanwhile.
+    async fn send(&mut self, text: &str, target: &mut T) -> bool {
+        let sent = target.put(text).await;
+        if sent {
+            self.before = Some(text.into());
+            self.shared = text.into();
+        }
+        sent
     }
 
     /// Brings back what was copied on the target since the viewer came into use, as the focus
     /// leaves it.
     ///
     /// What cannot be read or put here now comes back the next time.
-    async fn end(&mut self, local: &mut impl Clipboard, target: &mut impl Clipboard) {
+    async fn end(&mut self, local: &mut impl Clipboard, target: &mut T) {
         // Without knowing what was there before, nothing tells whether the text is new.
         let Some(before) = &self.before else {
             return;
         };
-        let Some(text) = target.text().await else {
+        let Some(Held { text, .. }) = target.read().await else {
             return;
         };
         if !text.is_empty() && text != *before {
@@ -390,29 +432,56 @@ mod tests {
     use super::*;
     use googletest::prelude::*;
     use parking_lot::Mutex;
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// A clipboard with a text, which is empty while it holds something else, or `None` while it
     /// cannot be read.
     #[derive(Clone)]
-    struct Text(Arc<Mutex<Option<String>>>);
+    struct Text {
+        content: Arc<Mutex<Option<String>>>,
+        /// Whether it says that it holds nothing.
+        nothing: Arc<AtomicBool>,
+        /// The number of its session.
+        session: u32,
+    }
+
+    impl PartialEq for Text {
+        fn eq(&self, other: &Self) -> bool {
+            self.session == other.session
+        }
+    }
 
     impl Text {
         fn new(text: &str) -> Self {
-            Self(Arc::new(Mutex::new(Some(text.into()))))
+            Self {
+                content: Arc::new(Mutex::new(Some(text.into()))),
+                nothing: Arc::default(),
+                session: 0,
+            }
         }
 
         fn copy(&self, text: &str) {
-            *self.0.lock() = Some(text.into());
+            *self.content.lock() = Some(text.into());
+            self.nothing.store(false, Ordering::Relaxed);
+        }
+
+        fn empty(&self) {
+            self.copy("");
+            self.nothing.store(true, Ordering::Relaxed);
         }
 
         fn get(&self) -> Option<String> {
-            self.0.lock().clone()
+            self.content.lock().clone()
         }
     }
 
     impl Clipboard for Text {
-        fn text(&mut self) -> impl Future<Output = Option<String>> {
-            ready(self.get())
+        fn read(&mut self) -> impl Future<Output = Option<Held>> {
+            ready(self.get().map(|text| Held {
+                text,
+                nothing: self.nothing.load(Ordering::Relaxed),
+            }))
         }
 
         fn put(&mut self, text: &str) -> impl Future<Output = bool> {
@@ -506,12 +575,66 @@ mod tests {
         shared.assert("newer", "copied");
     }
 
+    /// A target that restarted gets the shared text again, unless it holds something else by then.
+    ///
+    /// Its new session alone tells of the restart, since the time without one can go unseen.
+    #[tokio::test]
+    async fn a_restart_does_not_lose_the_shared_text() {
+        for (held, nothing, after) in [
+            ("", true, "here"),
+            ("theirs", false, "theirs"),
+            ("", false, ""),
+        ] {
+            let mut shared = Shared::new("here", "old");
+            shared.set(true, true).await;
+            shared.target.session += 1;
+            shared.target.copy(held);
+            shared.target.nothing.store(nothing, Ordering::Relaxed);
+            shared.set(true, true).await;
+            shared.assert("here", after);
+        }
+    }
+
+    /// A clipboard that is emptied while the session goes on stays empty.
+    #[tokio::test]
+    async fn an_emptied_clipboard_stays_empty() {
+        let mut shared = Shared::new("here", "old");
+        shared.set(true, true).await;
+        // The first use of the new session finds the text there.
+        shared.target.session += 1;
+        shared.set(true, true).await;
+        shared.target.empty();
+        shared.set(false, true).await;
+        shared.set(true, true).await;
+        shared.assert("here", "");
+    }
+
+    /// The first use of a session that ends before the target has answered sends nothing, and
+    /// neither does the next one; a use that ends before the target is asked leaves it to that.
+    #[tokio::test]
+    async fn the_target_is_asked_once_for_the_lost_text() {
+        for (asks, after) in [(true, ""), (false, "here")] {
+            let (mut local, mut target) = (Text::new("here"), Text::new(""));
+            target.empty();
+            let mut exchange = Exchange::new();
+            exchange.shared = "here".into();
+            // It is looked at before the question, and again after the answer.
+            let ended = Cell::new(!asks);
+            exchange
+                .begin(&mut local, &mut target, || ended.replace(true))
+                .await;
+            assert_that!(target.get(), some(eq("")));
+            exchange.begin(&mut local, &mut target, || false).await;
+            assert_that!(target.get(), some(eq(after)));
+        }
+    }
+
     /// What could not be read when the focus left comes back the next time.
     #[tokio::test]
     async fn an_unreadable_text_comes_back_later() {
         let shared = Shared::new("here", "old");
         shared.set(true, true).await;
-        *shared.target.0.lock() = None;
+        *shared.target.content.lock() = None;
         shared.set(false, true).await;
         shared.target.copy("copied");
         shared.set(true, true).await;
