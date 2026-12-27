@@ -49,6 +49,6 @@ that fails for no reason is worse than none: people learn to run it again.
 - Nobody publishes an image.
   Who has none of the recipe makes one, from Ubuntu's cloud image by its checksum and packages as of one
   day, so that all have the same.
-- A further desktop costs a recipe, its image and half a minute of the job.
+- A further desktop costs two files, an image and a job of its own.
 - Linux is the only target that these checks control so far, and the viewer runs there without its
   window.

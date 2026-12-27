@@ -15,11 +15,10 @@ import time
 import traceback
 from pathlib import Path
 
-from guest import HERE, Guest, Inconclusive
+from guest import HERE, LIMIT, Guest, Inconclusive
 
-# The desktop of the machine, by the name of its recipe.
+# The desktop of the machine, by the name of its files.
 DESKTOP = os.environ.get("DESKTOP", "sway")
-RECIPE = HERE / f"desktops/{DESKTOP}.sh"
 IMAGES = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache", "jetkvm-desktop-e2e")
 
 # The verdicts, which are the exit codes of the check in the guest and of this program.
@@ -38,8 +37,8 @@ CHECK = "runuser -u test -- sh -c '. /opt/e2e/desktop.sh && check' 2> /opt/e2e/e
 
 def image():
     """The image that `image.sh` makes, which is made when there is none of this recipe yet."""
-    recipes = (HERE / "image.sh").read_bytes() + RECIPE.read_bytes()
-    file = IMAGES / f"{DESKTOP}-{hashlib.sha256(recipes).hexdigest()[:16]}.img"
+    recipe = (HERE / "image.sh").read_bytes() + (HERE / f"desktops/{DESKTOP}.packages").read_bytes()
+    file = IMAGES / f"{DESKTOP}-{hashlib.sha256(recipe).hexdigest()[:16]}.img"
     if not file.exists():
         print("making the image, which takes some minutes", flush=True)
         IMAGES.mkdir(parents=True, exist_ok=True)
@@ -85,11 +84,13 @@ def run(folder):
             guest.collect()
             raise
         guest.collect()
-        verdict, reason = done.returncode, done.stdout.strip().rpartition("\n")[2]
-        if verdict not in NAMES:
-            raise Inconclusive(f"the check ended with {verdict}: {done.stderr or 'viewer.log says why'}")
+        # Each session leaves a line, which starts with the monitor it asked for.
+        verdict, sessions = done.returncode, done.stdout.splitlines()
+        reason = "; ".join(sessions)
+        if verdict not in NAMES or not sessions:
+            raise Inconclusive(f"the check ended with {verdict}: {reason or 'no session'} {done.stderr}")
         # The programs cannot show what the desktop does not.
-        if verdict == FAILED and not guest.shows(last_number(folder)):
+        if verdict == FAILED and not guest.shows(last_number(folder), sessions[-1].partition(":")[0]):
             raise Inconclusive(f"the scene was not on the screen: {reason}")
         return verdict, reason
 
@@ -97,7 +98,7 @@ def run(folder):
 def session(guest, service, check):
     guest.start()
     guest.copy(HERE / "programs.sh", HERE / "scene.py", "guest:/opt/e2e/")
-    guest.copy(RECIPE, "guest:/opt/e2e/desktop.sh")
+    guest.copy(HERE / f"desktops/{DESKTOP}.sh", "guest:/opt/e2e/desktop.sh")
     guest.copy(service, "guest:/opt/e2e/os-services.AppImage")
     # Without what a debugger needs, which is most of it.
     stripped = Path(guest.scratch.name, "session")
@@ -106,7 +107,8 @@ def session(guest, service, check):
     # Comes before the sign-in, as the rights count from the next one on.
     guest.ssh(INSTALL)
     guest.sign_in()
-    return guest.run(CHECK)
+    # No recipe has more than four sessions.
+    return guest.run(CHECK, 4 * LIMIT)
 
 
 def last_number(folder):

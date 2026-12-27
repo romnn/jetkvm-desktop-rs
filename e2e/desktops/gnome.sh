@@ -1,6 +1,5 @@
 # shellcheck shell=sh disable=SC2034
 # GNOME on Wayland, drawn by the processor.
-packages='gnome-shell xwayland'
 type=wayland
 
 desktop() {

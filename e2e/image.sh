@@ -1,11 +1,10 @@
 #!/bin/sh
 # `image.sh <desktop>` makes the image of a computer that the checks control, `image.img` in the current
-# folder: Ubuntu's cloud image with the packages of that desktop's recipe and a user `test`.
+# folder: Ubuntu's cloud image with the packages of that desktop and a user `test`.
 # `run.py` calls it when there is no image of this recipe yet.
 # Everything else comes from there, so a change to a check needs no new image.
 set -eu
-# shellcheck source-path=SCRIPTDIR source=desktops/sway.sh
-. "$(dirname "$0")/desktops/$1.sh"
+packages=$(cat "$(dirname "$0")/desktops/$1.packages")
 
 base=https://cloud-images.ubuntu.com/minimal/releases/noble/release-20261211/ubuntu-24.04-minimal-cloudimg-amd64.img
 checksum=998917f30f02a11770923b651ee0b8526b54096b375981b4b3d1fbf232e59b60

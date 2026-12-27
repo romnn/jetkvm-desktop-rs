@@ -24,8 +24,9 @@ After `kill -9` a folder `tmp…` stays in it, or beside the image, which can go
 
 | File | What it is |
 | --- | --- |
-| `screen-1.png`, `screen-2.png` | the two monitors at the end, as QEMU has them, without OS Services in between |
-| `viewer.png`, `viewer.log` | the last picture that the viewer decoded, and its log with all that the scene reported |
+| `screen-1.png`, `screen-2.png` | the two outputs of the graphics card at the end, as QEMU has them; one without a monitor is black |
+| `viewer.png` | the last picture that the viewer decoded in the last session, if it got one |
+| `viewer.log` | the viewer's log of all sessions, with all that the scene reported |
 | `service.log`, `scene.log` | what the two programs in the desktop said |
 | `journal.log`, `console.log`, `qemu.log` | the system, its start, and QEMU itself |
 
@@ -33,14 +34,18 @@ After `kill -9` a folder `tmp…` stays in it, or beside the image, which can go
 
 `image.sh` makes the image of a machine from Ubuntu's cloud image and packages, both as they were on one
 day.
-`run.py` calls it when `~/.cache/jetkvm-desktop-e2e` has no image of this recipe yet, which takes some minutes.
-An image of a recipe from before can go.
+`run.py` calls it when `~/.cache/jetkvm-desktop-e2e` has none yet for this `image.sh` and the desktop's
+`.packages`, which takes some minutes.
+Older images can go.
 
 ## A further desktop
 
-It is a recipe in `desktops`, which names its packages and the type of its session, starts the desktop with
-`programs.sh` in it, and says what to check there: `session <monitor>` for each arrangement of monitors.
-Add it to the workflow's list.
+It is two files in `desktops` and an entry in the workflow's list.
+The `.packages` go into its image.
+The `.sh` names the type of its session, starts the desktop with `programs.sh` in it, and runs
+`session <monitor>` for each arrangement of monitors.
+A step of the desktop that goes wrong there says what and ends with 3, and what `session` ends with stays as
+it is.
 
 ## Rules for a check
 
@@ -57,6 +62,8 @@ Add it to the workflow's list.
    Start with a number that looks neither like itself nor like what was there before when it is turned or
    mirrored.
 1. Give each wait a limit above those of the programs, and say what it waited for.
-1. The keyboard and the mouse come with the viewer: wait until the window has their focus.
-1. See the release of a key with a modifier, and wait for each click before the next, as a desktop takes two at
-   once for one that bounced.
+1. The keyboard and the mouse come with the viewer: wait until the window has the focus of both.
+1. Wait for each press and each release before the next, as a desktop takes a quick click after another for a
+   button that bounces.
+   Only a modifier shows that the release of a key arrives.
+1. Take texts and files that no session before used, so that what one left passes for nothing.

@@ -7,17 +7,18 @@ has the opposite of each, so that nothing else on a screen passes for a number.
 
 A check connects to port 8081, and each line is one message as JSON:
 
-    {"ready": {"monitor": "Virtual-1", "width": 1280, "height": 720, "input": true}}
-                                                 the window fills this monitor of so many pixels, and
-                                                 whether it has the focus of a keyboard and a mouse,
-                                                 which come with the viewer
-    "unready"                                    it does not, or not any more, or lost the focus
+    {"window": {"monitor": "Virtual-1", "width": 1280, "height": 720, "input": true, "active": true}}
+                                                 the window fills this monitor of so many pixels, the
+                                                 desktop has a keyboard and a mouse, and the window has
+                                                 their focus
+    {"window": null}                             it fills no monitor
     {"show": 77}                                 a request to paint this number
     {"shown": {"number": 77, "paused": 0.1}}     the desktop took the picture with this number, and the
                                                  window stood still for so many seconds at most since
                                                  the last one
     {"key": {"name": "a", "pressed": true}}      a key went down or up
-    {"click": {"x": 160, "y": 90}}               the mouse went down and up on this pixel
+    {"button": {"pressed": true, "x": 9, "y": 9}}
+                                                 the mouse button went down or up on this pixel
     {"copy": "a text"}                           a request to put this on the clipboard
     {"copied": "a text"}                         somebody put this on the clipboard, this window included
 """
@@ -46,10 +47,12 @@ class Scene(Gtk.ApplicationWindow):
         keys.connect("key-released", self.on_key, False)
         self.add_controller(keys)
         click = Gtk.GestureClick()
-        click.connect("released", self.on_click)
+        click.connect("pressed", self.on_button, True)
+        click.connect("released", self.on_button, False)
         self.add_controller(click)
         self.get_clipboard().connect("changed", self.on_copy)
-        self.check = self.reported = self.number = None
+        self.check = self.number = None
+        self.reported = ""
         self.ticked, self.paused = time.monotonic(), 0
         self.show_number(START)
         # The focus is reported as it changes; the rest settles while the desktop starts.
@@ -91,33 +94,33 @@ class Scene(Gtk.ApplicationWindow):
     def report_state(self):
         self.tick()
         display = self.get_display()
+        # A keyboard that goes takes the focus along, and this shows both at once.
+        display.sync()
         monitor = display.get_monitor_at_surface(self.get_surface())
-        state = "unready"
-        if monitor:
-            place, scale = monitor.get_geometry(), monitor.get_scale()
-            fills = (self.get_width(), self.get_height()) == (place.width, place.height)
-            # Without a keyboard, no window of a Wayland desktop has the focus.
-            input = bool(display.get_default_seat().get_devices(Gdk.SeatCapabilities.KEYBOARD))
-            if fills and (self.is_active() or not input):
-                state = {
-                    "ready": {
-                        "monitor": monitor.get_connector(),
-                        "width": round(place.width * scale),
-                        "height": round(place.height * scale),
-                        "input": input,
-                    }
-                }
+        place = monitor and monitor.get_geometry()
+        state = None
+        if place and (self.get_width(), self.get_height()) == (place.width, place.height):
+            seat, kinds = display.get_default_seat(), Gdk.SeatCapabilities
+            state = {
+                "monitor": monitor.get_connector(),
+                "width": self.pixels(place.width),
+                "height": self.pixels(place.height),
+                "input": all(map(seat.get_devices, (kinds.KEYBOARD, kinds.POINTER))),
+                "active": self.is_active(),
+            }
         if state != self.reported:
             self.reported = state
-            self.tell(state)
+            self.tell({"window": state})
         return GLib.SOURCE_CONTINUE
+
+    def pixels(self, length):
+        return int(length * self.get_surface().get_scale())
 
     def on_key(self, _keys, value, _code, _state, pressed):
         self.tell({"key": {"name": Gdk.keyval_name(value), "pressed": pressed}})
 
-    def on_click(self, _click, _presses, x, y):
-        scale = self.get_scale_factor()
-        self.tell({"click": {"x": int(x * scale), "y": int(y * scale)}})
+    def on_button(self, _click, _presses, x, y, pressed):
+        self.tell({"button": {"pressed": pressed, "x": self.pixels(x), "y": self.pixels(y)}})
 
     def on_copy(self, clipboard):
         clipboard.read_text_async(None, self.on_copied)
@@ -140,7 +143,7 @@ class Scene(Gtk.ApplicationWindow):
 
     def on_check(self, _server, check, _source):
         self.check = check
-        self.reported = None
+        self.reported = ""
         self.read(Gio.DataInputStream.new(check.get_input_stream()))
 
     def read(self, requests):

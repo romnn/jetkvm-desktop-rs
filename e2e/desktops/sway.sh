@@ -1,6 +1,5 @@
 # shellcheck shell=sh disable=SC2034
 # sway, as a small desktop on Wayland, and with a second monitor.
-packages='sway'
 type=wayland
 export SWAYSOCK=/tmp/sway.sock
 
@@ -22,11 +21,32 @@ CONFIG
     exec sway --config /tmp/sway.conf
 }
 
+# Has sway arrange its monitors by the command `$1`, after which they have to be as `$2` says.
+arrange() {
+    swaymsg "$1" >&2 || {
+        echo "sway refuses: $1"
+        return 3
+    }
+    monitors=$(swaymsg --raw --type get_outputs | python3 -c '
+import json, sys
+place = "{name} {rect[width]}x{rect[height]}+{rect[x]}+{rect[y]}".format
+print(*sorted(place(**output) for output in json.load(sys.stdin) if output["active"]))')
+    [ "$monitors" = "$2" ] || {
+        echo "sway has the monitors $monitors, not $2"
+        return 3
+    }
+}
+
 check() {
+    arrange 'output Virtual-2 disable' 'Virtual-1 1280x720+0+0' || return
     /opt/e2e/session Virtual-1 || return
     # OS Services shows the first monitor, also beside a second one, on whichever side.
-    swaymsg output Virtual-2 enable position 1280 0 >&2 && /opt/e2e/session Virtual-1 || return
-    swaymsg output Virtual-2 position 0 0, output Virtual-1 position 1024 0 >&2 &&
-        /opt/e2e/session Virtual-1 || return
-    swaymsg output Virtual-1 disable >&2 && /opt/e2e/session Virtual-2
+    arrange 'output Virtual-1 position 0 0, output Virtual-2 enable position 1280 0' \
+        'Virtual-1 1280x720+0+0 Virtual-2 1024x768+1280+0' || return
+    /opt/e2e/session Virtual-1 || return
+    arrange 'output Virtual-2 position 0 0, output Virtual-1 position 1024 0' \
+        'Virtual-1 1280x720+1024+0 Virtual-2 1024x768+0+0' || return
+    /opt/e2e/session Virtual-1 || return
+    arrange 'output Virtual-1 disable' 'Virtual-2 1024x768+0+0' || return
+    /opt/e2e/session Virtual-2
 }

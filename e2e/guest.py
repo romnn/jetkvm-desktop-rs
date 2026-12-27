@@ -21,6 +21,7 @@ START = 0x1B
 LIMIT = 300
 
 # The desktop gets no keyboard or mouse but those of OS Services, so whether it has any says it all.
+# Only Xorg has a pair of its own from the start, which is what OS Services uses there.
 DEVICES = """cat > /run/udev/rules.d/90-e2e.rules <<'RULES'
 KERNEL=="event*", ENV{LIBINPUT_IGNORE_DEVICE}="1"
 KERNEL=="event*", ATTRS{name}=="IP-KVM OS Services", ENV{LIBINPUT_IGNORE_DEVICE}="0"
@@ -128,9 +129,9 @@ class Guest:
         self.ssh("install --directory --owner=test /opt/e2e /opt/e2e/evidence")
         self.ssh(DEVICES)
 
-    def run(self, command):
+    def run(self, command, limit=LIMIT):
         """Runs a command as root and returns what became of it."""
-        return self.call(["ssh", "-F", self.ssh_config, "guest", command], command)
+        return self.call(["ssh", "-F", self.ssh_config, "guest", command], command, limit)
 
     def ssh(self, command):
         """Runs a command as root that has to succeed, and returns its output."""
@@ -145,27 +146,25 @@ class Guest:
         if done.returncode != 0:
             raise Inconclusive(f"copying {paths[0]} failed: {done.stderr.strip()}")
 
-    def call(self, program, name):
+    def call(self, program, name, limit=LIMIT):
         try:
             return subprocess.run(
-                program, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=LIMIT
+                program, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=limit
             )
         except subprocess.TimeoutExpired:
             self.expect_running()
-            raise Inconclusive(f"the guest did not finish within {LIMIT} s: {name}") from None
+            raise Inconclusive(f"the guest did not finish within {limit} s: {name}") from None
 
     def sign_in(self):
         """Starts the desktop of `test`, and waits until the scene is on the screen."""
         self.ssh(SIGN_IN)
-        self.wait_until(lambda: self.shows(START), "the scene was not on the screen")
+        self.wait_until(lambda: self.shows(START, "Virtual-1"), "the scene was not on the screen")
 
-    def shows(self, number):
-        """Whether a monitor, as QEMU itself has it, shows `number` as the scene paints it."""
-        return any(self.monitor_shows(monitor, number) for monitor in (0, 1))
-
-    def monitor_shows(self, monitor, number):
+    def shows(self, number, monitor):
+        """Whether `monitor`, as QEMU itself has it, shows `number` as the scene paints it."""
         picture = Path(self.scratch.name, "screen.ppm")
-        self.ask_qemu("screendump", device="screen", head=monitor, filename=str(picture))
+        head = int(monitor.removeprefix("Virtual-")) - 1
+        self.ask_qemu("screendump", device="screen", head=head, filename=str(picture))
         _, size, _, pixels = picture.read_bytes().split(b"\n", 3)
         width, height = map(int, size.split())
         return all(

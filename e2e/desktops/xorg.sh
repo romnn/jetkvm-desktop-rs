@@ -1,6 +1,5 @@
 # shellcheck shell=sh disable=SC2034
 # Xorg with a plain window manager.
-packages='xfwm4 xinit xserver-xorg-core'
 type=x11
 
 desktop() {

@@ -27,6 +27,11 @@ jobs:
         # The check runs in the image's Ubuntu 24.04, so it is built on no newer one.
         runs-on: ubuntu-24.04
         timeout-minutes: 60
+        strategy:
+            # What one desktop shows does not depend on the others, nor does its image.
+            fail-fast: false
+            matrix:
+                desktop: [sway, xorg, gnome]
         steps:
             # Up to QEMU, the setup is that of the test workflow, which says why it is as it is.
             - uses: actions/checkout@v7
@@ -64,21 +69,17 @@ jobs:
                       --status success --limit 1 --json databaseId --jq '.[0].databaseId')
                   gh run download "$run" --repo romnn/os-services --name linux-x86_64 --dir os-services
                   echo "SERVICE=$(realpath os-services/*.AppImage)" >> "$GITHUB_ENV"
-            # Saved only when all sessions passed, so that no image stays on which none can.
+            # Saved only when the desktop's sessions passed, so that no image stays on which none can.
             - uses: actions/cache@v6
               with:
                   path: ~/.cache/jetkvm-desktop-e2e
-                  key: e2e-images-${{ hashFiles('e2e/image.sh', 'e2e/desktops/*') }}
-            # In one job, as each takes far less than getting there.
-            - name: Run a session under each desktop
-              run: |
-                  failed=0
-                  for desktop in sway xorg gnome; do
-                      DESKTOP=$desktop task e2e || failed=1
-                  done
-                  exit $failed
+                  key: e2e-image-${{ matrix.desktop }}-${{ hashFiles('e2e/image.sh', format('e2e/desktops/{0}.packages', matrix.desktop)) }}
+            - name: Run the sessions
+              run: task e2e
+              env:
+                  DESKTOP: ${{ matrix.desktop }}
             - uses: actions/upload-artifact@v7
               if: always()
               with:
-                  name: e2e
+                  name: e2e-${{ matrix.desktop }}
                   path: target/e2e
