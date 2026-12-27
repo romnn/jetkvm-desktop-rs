@@ -1150,6 +1150,12 @@ impl Peer {
                 Ok(Output::Transmit(transmit)) => {
                     if let Err(err) = udp.try_send_to(&transmit.contents, transmit.destination) {
                         tracing::debug!(%err, "dropped an outgoing datagram");
+                        // Only macOS asks the user before an app reaches the local network.
+                        if cfg!(target_os = "macos")
+                            && let Some(statistics) = &mut self.statistics
+                        {
+                            statistics.on_send_failed(transmit.destination, &err);
+                        }
                     }
                 }
                 Ok(Output::Event(event)) => self.on_event(event)?,

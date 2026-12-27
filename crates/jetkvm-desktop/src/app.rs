@@ -487,6 +487,10 @@ impl App {
                 .hardware
                 .as_ref()
                 .and_then(|hardware| device_problem(&hardware.device.borrow())),
+            network_hint: self
+                .statistics
+                .as_ref()
+                .and_then(|statistics| statistics.borrow().as_ref()?.network_hint),
             on_top: self
                 .view
                 .as_ref()

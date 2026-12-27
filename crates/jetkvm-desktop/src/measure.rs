@@ -244,6 +244,7 @@ mod tests {
         let before = baseline(
             Statistics {
                 ice_round_trip: None,
+                network_hint: None,
                 video: Some(video(start, 100, 1_000_000)),
             },
             start,
@@ -258,6 +259,7 @@ mod tests {
         let now = baseline(
             Statistics {
                 ice_round_trip: None,
+                network_hint: None,
                 video: Some(video(start + Duration::from_secs(2), 220, 3_000_000)),
             },
             start + Duration::from_secs(4),
@@ -283,6 +285,7 @@ mod tests {
         let start = Instant::now();
         let peer_only = Statistics {
             ice_round_trip: Some(Duration::from_millis(2)),
+            network_hint: None,
             video: None,
         };
         let before = baseline(peer_only, start, Counts::default());

@@ -42,6 +42,8 @@ pub struct Snapshot {
     pub ways: Option<Ways>,
     /// Why the JetKVM's own numbers are missing, if they are.
     pub device_problem: Option<String>,
+    /// What may bring the session to a faster path.
+    pub network_hint: Option<&'static str>,
     /// Whether the side window stays on top, or `None` where the platform has no such thing.
     pub on_top: Option<bool>,
     /// Whether the switch for streaming to TVs is on.

@@ -142,6 +142,7 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         has_jetkvm: state != State::WithoutJetkvm,
         ways: None,
         device_problem: None,
+        network_hint: None,
         on_top: Some(false),
         tv_on: true,
         tv: tv::State::On(TvStatus {

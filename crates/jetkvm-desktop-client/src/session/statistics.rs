@@ -4,6 +4,8 @@
 //! and dropped, which str0m does not see, and publishes one snapshot per report in a cell
 //! that [`Session::statistics`](super::Session::statistics) returns.
 
+use std::io::{Error, ErrorKind};
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use str0m::stats::{MediaIngressStats, PeerStats};
@@ -12,12 +14,19 @@ use tokio::sync::watch;
 /// The clock rate of RTP video timestamps, in which receivers measure jitter.
 const VIDEO_CLOCK_HZ: f64 = 90_000.0;
 
+/// What may bring the session to the local network, for the user to read.
+const LOCAL_NETWORK_HINT: &str = "The local network did not let the video through. If macOS asks \
+    about it, or your terminal is off under Local Network, allow it and connect again.";
+
 /// The session's statistics as of its newest report.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Statistics {
     /// The round-trip time of the newest ICE connectivity check on the selected candidate
     /// pair, or `None` before one completed.
     pub ice_round_trip: Option<Duration>,
+    /// What the user can do about an address of the device that macOS let no packet through to,
+    /// while the session runs over another one.
+    pub network_hint: Option<&'static str>,
     /// The video's statistics, or `None` before str0m first reported on its stream.
     pub video: Option<VideoStatistics>,
 }
@@ -56,6 +65,8 @@ pub(super) struct Collector {
     pub(super) received: u64,
     pub(super) dropped: u64,
     statistics: Statistics,
+    /// The device's address that a packet last found no route to.
+    unreachable: Option<SocketAddr>,
     /// Whether a report arrived since the last snapshot was published.
     reported: bool,
     published: watch::Sender<Option<Statistics>>,
@@ -68,22 +79,41 @@ impl Collector {
             dropped: 0,
             statistics: Statistics {
                 ice_round_trip: None,
+                network_hint: None,
                 video: None,
             },
+            unreachable: None,
             reported: false,
             published,
         }
     }
 
-    /// Takes the round-trip time from str0m's peer report.
+    /// Takes that sending to the device's address `destination` failed.
+    pub(super) fn on_send_failed(&mut self, destination: SocketAddr, error: &Error) {
+        // What macOS answers until the user allows the local network
+        if error.kind() == ErrorKind::HostUnreachable {
+            self.unreachable = Some(destination);
+        }
+    }
+
+    /// Returns the hint for a session that runs to the device's address `path`.
+    fn hint(&self, path: SocketAddr) -> Option<&'static str> {
+        let other = self.unreachable.filter(|address| *address != path);
+        other.map(|_| LOCAL_NETWORK_HINT)
+    }
+
+    /// Takes the round-trip time and the path from str0m's peer report.
     ///
     /// Its own `rtt` comes from transport-wide congestion feedback on what this side sends,
     /// which a receive-only session never has, so the ICE checks' round trip is used.
     pub(super) fn on_peer(&mut self, peer: &PeerStats) {
-        self.statistics.ice_round_trip = peer
-            .selected_candidate_pair
-            .as_ref()
-            .and_then(|pair| pair.current_round_trip_time);
+        let pair = peer.selected_candidate_pair.as_ref();
+        self.statistics.ice_round_trip = pair.and_then(|pair| pair.current_round_trip_time);
+        let hint = pair.and_then(|pair| self.hint(pair.remote.addr));
+        if let (Some(hint), None) = (hint, self.statistics.network_hint) {
+            tracing::warn!("{hint}");
+        }
+        self.statistics.network_hint = hint;
         self.reported = true;
     }
 
@@ -113,5 +143,26 @@ impl Collector {
         if std::mem::take(&mut self.reported) {
             self.published.send_replace(Some(self.statistics));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+
+    /// Only the error of a missing permission counts, and only for an address that the session
+    /// does not run to itself.
+    #[gtest]
+    fn a_blocked_address_beside_the_path_gives_a_hint() -> googletest::Result<()> {
+        let (local, vpn) = ("192.168.7.50:5000".parse()?, "100.64.0.50:5000".parse()?);
+        let (published, _) = watch::channel(None);
+        let mut collector = Collector::new(published);
+        collector.on_send_failed(local, &ErrorKind::NetworkUnreachable.into());
+        expect_that!(collector.hint(vpn), none());
+        collector.on_send_failed(local, &ErrorKind::HostUnreachable.into());
+        expect_that!(collector.hint(vpn), some(eq(LOCAL_NETWORK_HINT)));
+        expect_that!(collector.hint(local), none());
+        Ok(())
     }
 }
