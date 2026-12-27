@@ -96,7 +96,7 @@ The JetKVM takes over:
 
 In the last two cases, the direct connection waits until you press <kbd>Reconnect</kbd> in the
 settings.
-Otherwise it comes back by itself.
+Otherwise it comes back by itself, such as one to two seconds after somebody unlocks Windows.
 Each change cancels file transfers and turns the microphone off, and the viewer says briefly which
 connection it is.
 
