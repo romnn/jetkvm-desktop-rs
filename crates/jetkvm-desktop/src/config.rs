@@ -51,6 +51,8 @@ pub struct Settings {
     pub side_window: Option<bool>,
     /// Whether TVs with Moonlight can play the stream.
     pub tv: Option<bool>,
+    /// Whether the target gets a password that is copied here, too.
+    pub share_clipboard_passwords: Option<bool>,
 }
 
 impl Settings {
@@ -65,6 +67,9 @@ impl Settings {
             always_on_top: self.always_on_top.or(other.always_on_top),
             side_window: self.side_window.or(other.side_window),
             tv: self.tv.or(other.tv),
+            share_clipboard_passwords: self
+                .share_clipboard_passwords
+                .or(other.share_clipboard_passwords),
         }
     }
 }

@@ -5,6 +5,7 @@
 
 mod app;
 mod audio;
+mod clipboard;
 mod config;
 mod connection;
 mod graphics;
@@ -272,7 +273,9 @@ fn main() -> eyre::Result<()> {
 impl Options {
     /// What the viewer is started with: the command line, or else these `settings` from the file.
     fn preferences(&self, settings: Settings, config: &Config) -> eyre::Result<Preferences> {
-        let login_allowed = self.mqtt_broker.is_some() || !config.found_locally;
+        // A file that was only found may be someone else's, who must not get at the user's secrets.
+        let trusted = !config.found_locally;
+        let login_allowed = self.mqtt_broker.is_some() || trusted;
         let chosen = Settings {
             scaling: self.scaling,
             software_decoding: self.software_decoding.then_some(true),
@@ -289,7 +292,15 @@ impl Options {
             always_on_top,
             side_window,
             tv,
+            share_clipboard_passwords,
         } = chosen.or(settings);
+        let share_clipboard_passwords = share_clipboard_passwords.unwrap_or(false);
+        if share_clipboard_passwords && !trusted {
+            tracing::warn!(
+                "share-clipboard-passwords counts only in your own settings file or one named \
+                 with -c; passwords stay on this computer"
+            );
+        }
         Ok(Preferences {
             hud: self.hud,
             state_source: state_source(mqtt_broker, login_allowed)?,
@@ -307,6 +318,7 @@ impl Options {
             always_on_top: always_on_top.unwrap_or(false),
             side_window: side_window.unwrap_or(true),
             tv: tv.unwrap_or(false),
+            share_clipboard_passwords: share_clipboard_passwords && trusted,
         })
     }
 }
@@ -400,6 +412,8 @@ pub struct Preferences {
     pub side_window: bool,
     /// Whether TVs can play the stream, until the user changes it.
     pub tv: bool,
+    /// Whether the target gets a password that is copied here, too.
+    pub share_clipboard_passwords: bool,
 }
 
 fn event_loop() -> eyre::Result<EventLoop<UserEvent>> {
@@ -429,6 +443,31 @@ mod tests {
         ] {
             let options = Options::try_parse_from([&["jetkvm-desktop"], arguments].concat())?;
             expect_that!(options.config, some(eq("file.toml")), "{arguments:?}");
+        }
+        Ok(())
+    }
+
+    /// Passwords are shared only when the user's own settings file says so.
+    #[gtest]
+    fn only_the_users_own_file_shares_passwords() -> eyre::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("config.toml");
+        for (text, found_locally, shares) in [
+            ("", false, false),
+            ("share-clipboard-passwords = true", false, true),
+            ("share-clipboard-passwords = true", true, false),
+        ] {
+            std::fs::write(&path, text)?;
+            let mut config = Config::read(Some(path.clone()))?;
+            config.found_locally = found_locally;
+            let settings = config.find("192.168.1.50")?.settings;
+            let options = Options::try_parse_from(["jetkvm-desktop"])?;
+            let preferences = options.preferences(settings, &config)?;
+            expect_that!(
+                preferences.share_clipboard_passwords,
+                eq(shares),
+                "{text} {found_locally}"
+            );
         }
         Ok(())
     }

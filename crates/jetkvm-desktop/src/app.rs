@@ -252,6 +252,7 @@ impl App {
             always_on_top,
             side_window,
             tv,
+            share_clipboard_passwords,
         } = preferences;
         let mut streaming = Tv::new(proxy.clone());
         if tv {
@@ -260,7 +261,7 @@ impl App {
         Self {
             machine: Machine::new(address.clone(), &proxy),
             focused: false,
-            clipboard: ClipboardSync::new(&runtime, proxy.clone()),
+            clipboard: ClipboardSync::new(&runtime, proxy.clone(), share_clipboard_passwords),
             clipboard_problem: None,
             changes,
             settings_unsaved: None,
