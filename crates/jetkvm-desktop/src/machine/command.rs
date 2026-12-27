@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 use super::{question, terminal};
 use crate::config::{Config, Target};
 
-/// Powers the machine behind a device, or opens its shell.
+/// Powers the machine behind a JetKVM, or opens the shell of a target.
 ///
 /// Connecting takes over from a window connected to the same device, even when a power
 /// action is then cancelled.

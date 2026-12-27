@@ -263,9 +263,9 @@ fn draw_the_hero() -> eyre::Result<()> {
             theme,
             &[],
             |ui, elapsed| {
-                let screen = window(ui, viewer, "JetKVM", &palette);
+                let screen = window(ui, viewer, crate::NAME, &palette);
                 desktop.show(ui, screen);
-                let mut page = window(ui, side, "JetKVM Statistics", &palette);
+                let mut page = window(ui, side, super::TITLE, &palette);
                 // The view has square corners, so it ends above the window's round ones.
                 page.max.y -= f32::from(RADIUS);
                 ui.scope_builder(egui::UiBuilder::new().max_rect(page), |ui| {

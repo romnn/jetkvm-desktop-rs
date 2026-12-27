@@ -226,7 +226,7 @@ impl Open {
         instance: &wgpu::Instance,
     ) -> eyre::Result<Self> {
         let attributes = Window::default_attributes()
-            .with_title("JetKVM")
+            .with_title(crate::NAME)
             .with_inner_size(SIZE)
             .with_min_inner_size(LEAST_SIZE);
         let window = Arc::new(event_loop.create_window(attributes)?);

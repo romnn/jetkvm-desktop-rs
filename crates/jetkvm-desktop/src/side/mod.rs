@@ -33,6 +33,7 @@ use self::snapshot::Snapshot;
 use self::worker::{Inbox, Worker};
 use crate::{UserEvent, graphics};
 
+const TITLE: &str = concat!(env!("CARGO_PKG_NAME"), " Statistics");
 const SIZE: LogicalSize<f64> = LogicalSize::new(312.0, 790.0);
 const LEAST_SIZE: LogicalSize<f64> = LogicalSize::new(312.0, 420.0);
 
@@ -81,7 +82,7 @@ impl SideWindow {
         snapshot: Snapshot,
     ) -> eyre::Result<Self> {
         let mut attributes = Window::default_attributes()
-            .with_title("JetKVM Statistics")
+            .with_title(TITLE)
             .with_inner_size(SIZE)
             .with_min_inner_size(LEAST_SIZE)
             // The viewer keeps the keyboard.

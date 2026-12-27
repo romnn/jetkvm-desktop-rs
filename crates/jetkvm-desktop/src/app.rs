@@ -1138,8 +1138,9 @@ impl View {
         instance: &wgpu::Instance,
         acceleration: Acceleration,
     ) -> color_eyre::eyre::Result<(Self, VideoContext)> {
-        let window =
-            Arc::new(event_loop.create_window(Window::default_attributes().with_title("JetKVM"))?);
+        let window = Arc::new(
+            event_loop.create_window(Window::default_attributes().with_title(crate::NAME))?,
+        );
         let surface = instance.create_surface(Arc::clone(&window))?;
         let adapter = runtime.block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,

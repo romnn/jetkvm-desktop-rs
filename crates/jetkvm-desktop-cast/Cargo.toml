@@ -1,6 +1,6 @@
 [package]
 name = "jetkvm-desktop-cast"
-description = "Streams encoded video and audio to a TV, for the JetKVM desktop client"
+description = "Streams encoded video and audio to a TV, for jetkvm-desktop"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
