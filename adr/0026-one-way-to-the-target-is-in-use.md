@@ -27,8 +27,8 @@ input, clipboard and files.
   setting for each part would be one more thing to get wrong.
   The window has one session, so the two cannot come apart there.
 - **The direct way is in use whenever it works** and the user leaves the choice to the app.
-  It works once OS Services reports a picture and takes both keyboard and mouse, until its session
-  ends.
+  It works once a picture of OS Services has been decoded, if OS Services then shows one and takes both
+  keyboard and mouse, until its session ends or it has not taken them for two seconds.
   Otherwise the JetKVM's is, as soon as it is connected.
   At the start, the JetKVM waits two seconds for the direct way, or until that has failed, so that the
   direct one need not replace its picture a moment later.
@@ -46,11 +46,26 @@ input, clipboard and files.
 - **The reconnect backoff is also the wait for the direct way to come back.**
   It starts over only after a minute in use, so OS Services that keeps failing changes the way less and
   less often.
+- **A decoded picture is the proof that the direct way shows one.**
+  A report that OS Services has a picture is not enough: on a slow or lossy path, the first one takes
+  long to arrive or cannot be decoded, and nothing would be on screen until then.
+  So the direct session has a decoder of its own from the start, while the JetKVM's pictures go on being
+  shown, and that decoder alone asks for the keyframe it needs.
+  Its first picture is on screen at once, and only a TV that plays needs another keyframe to start at.
+  Once OS Services has said that it has no picture, only one decoded after it shows one again counts,
+  as it may show another display by then.
+- **OS Services that takes no input waits for the user.**
+  After two seconds, the JetKVM is in use, and the direct way is tried again when the user asks for that,
+  so the two never go back and forth.
+  A shorter time is no reason, as OS Services loses the place of the mouse for a moment when a monitor
+  changes.
+  Neither is a screen that sleeps, where the mouse has none: what OS Services says about the input counts
+  only while it shows a picture.
 - **One address needs none of this.**
   Its session is in use as soon as it is connected, whether a JetKVM or OS Services answers there.
 
 `ways::Switch` alone puts a session in use.
-It owns the decoder, and with it which session feeds the decoder, the TVs and the window.
+That also decides which session feeds the TVs and the window.
 A `connection::Link` for each way keeps a session there and offers it to the switch.
 The two never act on each other.
 Had each link followed a shared value that says which way is in use, both could feed a TV at once, and
@@ -60,8 +75,8 @@ miss a change that is over before they look.
 
 - The JetKVM takes over as soon as the direct session ends: when OS Services quits or crashes, when
   another viewer takes its place, or when the user says so.
-- A target that falls silent, as one that freezes or whose cable is cut, loses the direct session after
-  two seconds.
+- A target that falls silent, as one that freezes or whose cable is cut, loses its session with OS
+  Services after two seconds, be it one of two ways or the only one.
   OS Services always has something to send: its pictures, and a report on them four times a second even
   while there are none.
   So the app gives it up once nothing at all has arrived for that long, whatever the round trip takes.
@@ -71,5 +86,8 @@ miss a change that is over before they look.
 - Another client that takes the JetKVM over stops only that way; the direct one goes on, without power
   control and sound.
 - Going back to the direct way interrupts the sound for a moment, as the JetKVM is connected to anew.
+- Until the direct way is in use, two decoders run at once, each on a thread of its own.
+  Where they share the Vulkan device with the window, they take turns on its queues, under the lock of
+  [ADR 8](0008-vulkan-video-on-linux.md).
 - A device whose firmware cannot pause its video sends it for nothing beside the direct way, and the
   session drops it.

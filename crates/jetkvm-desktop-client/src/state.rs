@@ -1,6 +1,8 @@
 //! The state the device reports on its own: what it shows, what OS Services offers and what its
 //! power extension reads.
 
+use std::time::Instant;
+
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -12,6 +14,8 @@ use crate::power::Reading;
 pub struct DeviceState {
     /// The video source and the OS Services features, from `videoInputState`.
     pub video: VideoState,
+    /// Since when a picture is available again, or none is; `None` until the device first lost one.
+    pub video_since: Option<Instant>,
     /// The power extension's reading, from `atxState` or `dcState`; `None` until the
     /// extension reports.
     pub power: Option<Reading>,
@@ -34,7 +38,14 @@ impl DeviceState {
             settings: Value,
         }
         Ok(match method {
-            "videoInputState" => replace(&mut self.video, VideoState::parse(params)?),
+            "videoInputState" => {
+                let video = VideoState::parse(params)?;
+                let was_ready = self.video.ready;
+                if video.ready != was_ready && (was_ready || self.video_since.is_some()) {
+                    self.video_since = Some(Instant::now());
+                }
+                replace(&mut self.video, video)
+            }
             "osServicesSettings" => {
                 let SettingsChange { settings } = serde_json::from_value(params)?;
                 replace(
@@ -220,6 +231,7 @@ mod tests {
                 ready: true,
                 ..VideoState::default()
             },
+            video_since: None,
             power: Some(Reading::Dc(DcState { is_on: true })),
             video_rate: Some(VideoRate::Automatic),
         };
@@ -230,6 +242,24 @@ mod tests {
         assert_that!(state.apply("usbState", json!("configured"))?, eq(false));
         assert_that!(state.apply("dcState", json!("on")), err(anything()));
         assert_that!(state, eq(&expected));
+        Ok(())
+    }
+
+    /// The first picture has no time, and each later one that of its return.
+    #[test]
+    fn a_picture_that_returns_has_a_time() -> googletest::Result<()> {
+        let mut state = DeviceState::default();
+        state.apply("videoInputState", json!({"ready": true}))?;
+        assert_that!(state.video_since, none());
+
+        state.apply("videoInputState", json!({"ready": false}))?;
+        let before = Instant::now();
+        state.apply("videoInputState", json!({"ready": true}))?;
+        assert_that!(state.video_since, some(ge(before)));
+
+        let since = state.video_since;
+        state.apply("videoInputState", json!({"ready": true, "fps": 60}))?;
+        assert_that!(state.video_since, eq(since));
         Ok(())
     }
 

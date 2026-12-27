@@ -40,15 +40,6 @@ impl Client {
         address: &DeviceAddress,
         login: Option<Login>,
     ) -> std::result::Result<Self, ConnectError> {
-        Self::connect_within(None, address, login).await
-    }
-
-    /// Connects with this limit for the device's silence.
-    async fn connect_within(
-        silence_limit: Option<Duration>,
-        address: &DeviceAddress,
-        login: Option<Login>,
-    ) -> std::result::Result<Self, ConnectError> {
         let options = SessionOptions {
             address: address.clone(),
             codecs: VideoCodecs {
@@ -60,7 +51,6 @@ impl Client {
             login,
             statistics: false,
             tap: None,
-            silence_limit,
         };
         let (frames, video) = std::sync::mpsc::sync_channel(8);
         let (session, events) = Session::connect(options, frames, None).await?;
@@ -590,26 +580,30 @@ async fn a_device_is_recognized() -> googletest::Result<()> {
     Ok(())
 }
 
-/// A device without a picture keeps its session, and one that is gone without a word loses it
-/// after the limit.
+/// A computer without a picture keeps its session, and one that is gone without a word loses it after
+/// two seconds; a JetKVM may have nothing to say.
 #[gtest]
 #[tokio::test]
-async fn a_silent_device_is_given_up() -> googletest::Result<()> {
-    let limit = Duration::from_secs(1);
-    let mut device = Device::start(DeviceOptions::default()).await?;
-    let address = device.address().to_string().parse()?;
-    let mut client = Client::connect_within(Some(limit), &address, None).await?;
-    let viewer = within(device.accept()).await?.or_fail()?;
-    client.ready().await?;
+async fn a_silent_computer_is_given_up() -> googletest::Result<()> {
+    let options = DeviceOptions {
+        computer: true,
+        ..DeviceOptions::default()
+    };
+    let mut computer = Device::start(options).await?;
+    let mut jetkvm = Device::start(DeviceOptions::default()).await?;
+    let (mut to_computer, computer) = session(&mut computer).await?;
+    let (mut to_jetkvm, jetkvm) = session(&mut jetkvm).await?;
+    jetkvm.fall_silent();
 
-    let ended = tokio::time::timeout(3 * limit, client.closed()).await;
+    let ended = tokio::time::timeout(Duration::from_secs(3), to_computer.closed()).await;
     expect_that!(ended.is_err(), eq(true));
 
     let silent_since = Instant::now();
-    viewer.fall_silent();
-    let reason = client.closed().await?;
+    computer.fall_silent();
+    let reason = to_computer.closed().await?;
     expect_that!(reason, matches_pattern!(CloseReason::Disconnected(_)));
     // Its last word came a quarter of a second before, or longer on a busy machine.
-    expect_that!(silent_since.elapsed(), gt(limit / 4));
+    expect_that!(silent_since.elapsed(), gt(Duration::from_secs(1)));
+    expect_that!(to_jetkvm.events.try_recv().is_err(), eq(true));
     Ok(())
 }

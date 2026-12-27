@@ -153,6 +153,9 @@ impl Tv {
                 State::On(status) => status.playing.as_ref(),
                 State::Off | State::Waiting(_) | State::Failed(_) => None,
             };
+            self.outlet
+                .watched
+                .store(playing.is_some(), Ordering::Relaxed);
             let needed = playing.is_some_and(|playing| playing.needs_h264);
             self.needs_h264.send_replace(needed);
             self.state = state;
@@ -211,6 +214,8 @@ fn failed(err: &eyre::Report) -> State {
 #[derive(Debug, Default)]
 pub struct Outlet {
     feed: OnceLock<Feed<EncodedAudio>>,
+    /// Whether a TV plays the stream, or is about to.
+    pub watched: AtomicBool,
 }
 
 impl Outlet {
@@ -262,6 +267,11 @@ impl SessionTap {
 
     pub fn set_in_use(&self, in_use: bool) {
         self.in_use.store(in_use, Ordering::Relaxed);
+    }
+
+    /// Whether a TV plays the stream, or is about to.
+    pub fn is_watched(&self) -> bool {
+        self.outlet.watched.load(Ordering::Relaxed)
     }
 }
 

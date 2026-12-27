@@ -43,6 +43,7 @@ use crate::auth::Login;
 use crate::discovery::Kind;
 use crate::guest::VideoRate;
 use crate::hid::{ClientMessage, DeviceMessage};
+use crate::http;
 use crate::rpc::{Incoming, RpcError};
 use crate::signaling::{self, DeviceSignal};
 use crate::state::DeviceState;
@@ -96,6 +97,12 @@ const MAX_REQUESTS: usize = 32;
 /// The largest data channel message str0m sends when the answer advertises no limit,
 /// which the device's does not.
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+
+/// How long OS Services may be silent before the session ends.
+///
+/// It always has something to say, as it reports on its video four times a second even when there is
+/// none.
+const SILENCE_LIMIT: Duration = Duration::from_secs(2);
 
 /// How long a graceful close waits for the releasing HID reports to flush through SCTP.
 const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
@@ -182,12 +189,6 @@ pub struct SessionOptions {
     pub statistics: bool,
     /// What takes the session's media too, beside its decoder and player.
     pub tap: Option<Arc<dyn Tap>>,
-    /// How long nothing at all may arrive from the device before the session ends with
-    /// [`CloseReason::Disconnected`]; without a limit, that takes about half a minute.
-    ///
-    /// It is for a device that always has something to say, as OS Services, which reports on its
-    /// video four times a second even when there is none.
-    pub silence_limit: Option<Duration>,
 }
 
 /// A second taker of a session's media, such as a TV.
@@ -344,7 +345,7 @@ pub enum ConnectError {
     PasswordRequired,
     /// Nothing answers at the device's address.
     #[error("failed to reach the device")]
-    Connect(#[source] std::io::Error),
+    Connect(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// What answers there did not open the signaling WebSocket.
     #[error("the device did not accept the connection")]
     Signaling(#[from] tungstenite::Error),
@@ -541,7 +542,7 @@ impl Session {
         // instead of in every caller's future.
         let mut socket = setup
             .step(Box::pin(open_signaling(
-                &addresses,
+                addresses,
                 &options.address,
                 options.login.as_ref(),
             )))
@@ -620,7 +621,9 @@ impl Session {
             device_state: device_state.clone(),
             events,
             tap: options.tap,
-            silence_limit: options.silence_limit,
+            // Without video, as for a shell alone, OS Services has nothing to report on.
+            silence_limit: (kind == Kind::Computer && options.video_from_computer)
+                .then_some(SILENCE_LIMIT),
             heard: Instant::now(),
             tapped: false,
         };
@@ -891,7 +894,8 @@ struct Peer {
     tap: Option<Arc<dyn Tap>>,
     /// Whether the tap has taken an access unit of this session.
     tapped: bool,
-    /// How long nothing may arrive before the device counts as gone.
+    /// How long nothing may arrive before the device counts as gone; without a limit, that takes about
+    /// half a minute.
     silence_limit: Option<Duration>,
     /// When something last arrived from the device.
     heard: Instant,
@@ -1656,10 +1660,18 @@ fn peer_connection(
     Ok(rtc)
 }
 
-/// Opens the signaling WebSocket at the first of the `resolved` addresses that takes a
-/// connection, with the login's cookie for a device with a password.
+async fn resolve(address: &DeviceAddress) -> Result<Vec<SocketAddr>, ConnectError> {
+    let resolved = http::resolve(address).await;
+    resolved.map_err(|source| ConnectError::Resolve {
+        address: address.clone(),
+        source,
+    })
+}
+
+/// Opens the signaling WebSocket at whichever of the `resolved` addresses answers, with the login's
+/// cookie for a device with a password.
 async fn open_signaling(
-    resolved: &[SocketAddr],
+    resolved: Vec<SocketAddr>,
     address: &DeviceAddress,
     login: Option<&Login>,
 ) -> Result<WebSocket, ConnectError> {
@@ -1667,7 +1679,7 @@ async fn open_signaling(
     if let Some(login) = login {
         request.headers_mut().insert(COOKIE, login.cookie.clone());
     }
-    let stream = TcpStream::connect(resolved).await;
+    let stream = http::connect(resolved, SETUP_STEP_TIMEOUT).await;
     let stream = stream.map_err(ConnectError::Connect)?;
     match tokio_tungstenite::client_async(request, stream).await {
         Ok((socket, _)) => Ok(socket),
@@ -1763,28 +1775,6 @@ async fn bind_media_socket(local_ip: IpAddr) -> std::io::Result<(UdpSocket, Sock
     Ok((udp, local_address))
 }
 
-/// Looks up the addresses a session with the device can use.
-async fn resolve(address: &DeviceAddress) -> Result<Vec<SocketAddr>, ConnectError> {
-    let failed = |source| ConnectError::Resolve {
-        address: address.clone(),
-        source,
-    };
-    let resolved = tokio::net::lookup_host(address.host_and_port())
-        .await
-        .map_err(failed)?;
-    // The device serves signaling at a link-local IPv6 address, but offers none for media.
-    let usable: Vec<_> = resolved
-        .filter(|address| {
-            !matches!(address.ip(), IpAddr::V6(address) if address.is_unicast_link_local())
-        })
-        .collect();
-    if usable.is_empty() {
-        let source = std::io::Error::new(std::io::ErrorKind::NotFound, "no usable addresses");
-        return Err(failed(source));
-    }
-    Ok(usable)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1856,7 +1846,6 @@ mod tests {
             login: None,
             statistics: false,
             tap: None,
-            silence_limit: None,
         };
         let (video, _frames) = std::sync::mpsc::sync_channel(1);
         let (session, offered): (_, googletest::Result<_>) =
@@ -1966,7 +1955,7 @@ mod tests {
             cookie: HeaderValue::from_static("authToken=7d2e"),
         };
         let resolved = resolve(&address).await?;
-        let signal = match open_signaling(&resolved, &address, Some(&login)).await {
+        let signal = match open_signaling(resolved, &address, Some(&login)).await {
             Ok(mut socket) => next_signal(&mut socket).await,
             Err(err) => Err(err),
         };

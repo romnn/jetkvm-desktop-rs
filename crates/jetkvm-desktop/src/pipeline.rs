@@ -14,6 +14,7 @@ use jetkvm_desktop_client::session::{
 };
 use jetkvm_desktop_video::{AccessUnit, Codec, DecodedFrame, Decoder, FrameSize, VideoContext};
 use parking_lot::{Condvar, Mutex};
+use tokio::sync::Notify;
 
 use crate::reach::Reach;
 use crate::{UserEvent, WindowProxy};
@@ -67,6 +68,8 @@ pub struct PictureReport {
 pub struct DecoderOutput {
     /// The newest picture.
     pub slot: FrameSlot<ReadyFrame>,
+    /// Tells a connection that waits for it of each picture in the slot.
+    pub arrived: Notify,
     /// The pictures the hardware completed, as [`Decoder::with_context`] counts them.
     pub decoded: Arc<AtomicU64>,
     /// The access units that arrived and gave no picture to show: they waited too long, a
@@ -283,6 +286,11 @@ impl<T> FrameSlot<T> {
         self.state.lock().value.is_some()
     }
 
+    /// Reads the value that waits to be taken, if there is one.
+    pub fn peek<R>(&self, read: impl FnOnce(&T) -> R) -> Option<R> {
+        self.state.lock().value.as_ref().map(read)
+    }
+
     /// Takes the newest value, if one arrived since the last call.
     pub fn take(&self) -> Option<T> {
         let mut state = self.state.lock();
@@ -296,12 +304,12 @@ impl<T> FrameSlot<T> {
     }
 }
 
-/// The thread that decodes each connection attempt's video in turn.
+/// The thread that decodes the video of each connection attempt on one way in turn.
 ///
 /// A decoder stuck in a driver call holds only this thread, never the connection, which
 /// reconnects meanwhile: the newest attempt waits for the thread in place of any attempt
-/// that waited before it, so at most one decoder exists however often the connection
-/// retries, and one stuck for good costs this one thread.
+/// that waited before it, so at most one decoder exists for the way however often the
+/// connection retries, and one stuck for good costs this one thread.
 /// Dropping the worker ends the thread once its attempt returns.
 pub struct DecoderWorker {
     next: Arc<NextAttempt<DecoderAttempt>>,
@@ -640,6 +648,7 @@ fn hand_out(
             {
                 unit.log(Fate::Replaced { handed_out });
             }
+            output.arrived.notify_one();
             if needs_wakeup && window.send_event(UserEvent::FrameReady).is_err() {
                 return false;
             }
