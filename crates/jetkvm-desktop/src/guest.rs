@@ -6,7 +6,7 @@
 
 use std::future::ready;
 use std::num::NonZeroU32;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -47,6 +47,28 @@ impl Services {
             _ => Self::Off,
         }
     }
+
+    /// Returns what keeps OS Services from doing anything, or `None` while it is connected.
+    pub fn problem(&self) -> Option<String> {
+        match self {
+            Self::Off => Some("OS Services is off in the device's settings".into()),
+            Self::AwaitingApproval { fingerprint } => Some(format!(
+                "OS Services waits for approval on the target, for the device with the \
+                 fingerprint {fingerprint}"
+            )),
+            Self::NotConnected => Some("OS Services is not connected to the device".into()),
+            Self::Connected => None,
+        }
+    }
+}
+
+/// Checks that the target takes files as of `state`; returns why not otherwise.
+pub fn takes_files(state: &VideoState) -> Result<(), String> {
+    if state.guest_file.is_some_and(|file| file.receive) {
+        return Ok(());
+    }
+    let problem = Services::of(state).problem();
+    Err(problem.unwrap_or_else(|| "OS Services on the target takes no files".into()))
 }
 
 /// Why a text that was copied here does not reach the target.
@@ -400,12 +422,29 @@ pub struct TransferUpdate {
 }
 
 impl Transfer {
+    /// Returns one of the file at `path` that ended for this `reason` before it began.
+    pub fn refused(id: u64, path: &Path, reason: String) -> Self {
+        Self {
+            id,
+            name: file_name(path),
+            progress: Progress::default(),
+            outcome: Some(Err(reason)),
+        }
+    }
+
     pub fn apply(&mut self, update: TransferUpdate) {
         self.progress = update.progress;
         if update.outcome.is_some() {
             self.outcome = update.outcome;
         }
     }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 /// Starts copying the file at `path` to the target and returns its entry for the viewer.
@@ -421,10 +460,7 @@ pub fn start_transfer(
     runtime: &tokio::runtime::Handle,
     proxy: &EventLoopProxy<UserEvent>,
 ) -> Transfer {
-    let name = path.file_name().map_or_else(
-        || path.display().to_string(),
-        |name| name.to_string_lossy().into_owned(),
-    );
+    let name = file_name(&path);
     runtime.spawn({
         let turns = Arc::clone(turns);
         let session = session.clone();
@@ -477,6 +513,7 @@ pub fn start_transfer(
 mod tests {
     use super::*;
     use googletest::prelude::*;
+    use jetkvm_desktop_client::state::{GuestFile, OsServices};
     use parking_lot::Mutex;
     use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -586,6 +623,50 @@ mod tests {
         fn assert(&self, local: &str, target: &str) {
             assert_that!(self.local.get(), some(eq(local)));
             assert_that!(self.target.get(), some(eq(target)));
+        }
+    }
+
+    /// Files go to a target that says so, and every other one has a reason for the user.
+    #[gtest]
+    fn a_target_that_takes_no_files_has_a_reason() {
+        let services = |connected| OsServices {
+            enabled: true,
+            connected,
+            ..OsServices::default()
+        };
+        let direct = |receive| VideoState {
+            source: "guest".into(),
+            guest_file: Some(GuestFile { receive }),
+            ..VideoState::default()
+        };
+        let jetkvm = |os_services| VideoState {
+            os_services: Some(os_services),
+            ..VideoState::default()
+        };
+        for (state, reason) in [
+            (direct(true), None),
+            (
+                direct(false),
+                Some("OS Services on the target takes no files"),
+            ),
+            (
+                jetkvm(OsServices::default()),
+                Some("OS Services is off in the device's settings"),
+            ),
+            (
+                jetkvm(services(false)),
+                Some("OS Services is not connected to the device"),
+            ),
+            (
+                jetkvm(services(true)),
+                Some("OS Services on the target takes no files"),
+            ),
+        ] {
+            expect_that!(
+                takes_files(&state).err().as_deref(),
+                eq(reason),
+                "{state:?}"
+            );
         }
     }
 

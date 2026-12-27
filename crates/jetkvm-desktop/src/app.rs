@@ -730,22 +730,24 @@ impl App {
     }
 
     fn on_dropped_file(&mut self, path: std::path::PathBuf) {
-        let receives = self.video_state.guest_file.is_some_and(|file| file.receive);
-        let Some(session) = self.session.as_ref().filter(|_| receives) else {
-            tracing::info!(path = %path.display(), "the target does not take files now");
-            return;
-        };
         let id = self.next_transfer;
         self.next_transfer += 1;
-        let transfer = crate::guest::start_transfer(
-            id,
-            path,
-            &self.transfer_turns,
-            session,
-            &self.runtime,
-            &self.proxy,
-        );
-        self.transfers.push(transfer);
+        let session = self.session.as_ref().ok_or("there is no connection".into());
+        let ready = session.and_then(|session| {
+            guest::takes_files(&self.video_state)?;
+            Ok(session)
+        });
+        self.transfers.push(match ready {
+            Ok(session) => guest::start_transfer(
+                id,
+                path,
+                &self.transfer_turns,
+                session,
+                &self.runtime,
+                &self.proxy,
+            ),
+            Err(reason) => Transfer::refused(id, &path, reason),
+        });
     }
 
     fn on_key(&self, event: &KeyEvent) {
