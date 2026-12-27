@@ -1042,6 +1042,25 @@ mod tests {
             .await?
         }
 
+        /// Waits until the direct way has given up and the JetKVM's is in use, whichever comes first,
+        /// and returns why and what asks for another try.
+        async fn fallback(&mut self) -> googletest::Result<(String, oneshot::Sender<()>)> {
+            let (mut gave_up, mut in_use) = (None, None);
+            self.next(|event| {
+                match event {
+                    UserEvent::Status(Way::Direct, Status::Stopped { reason, reconnect }) => {
+                        gave_up = Some(reason).zip(reconnect);
+                    }
+                    UserEvent::Session { way, .. } => in_use = Some(way),
+                    _ => {}
+                }
+                (gave_up.is_some() && in_use.is_some()).then_some(())
+            })
+            .await?;
+            verify_that!(in_use, some(eq(Way::JetKvm)))?;
+            gave_up.or_fail()
+        }
+
         /// Waits until a session is put in use, and returns it if that is on `wanted`.
         async fn session(&mut self, wanted: Way) -> googletest::Result<Session> {
             let (way, session, output) = self
@@ -1211,20 +1230,12 @@ mod tests {
         let mut direct = StandIn::start(any_port(), true, state).await?;
         let mut app = App::connect(jetkvm.address, Some(direct.address))?;
 
-        app.session(Way::JetKvm).await?;
-        let (reason, reconnect) = app
-            .next(|event| match event {
-                UserEvent::Status(Way::Direct, Status::Stopped { reason, reconnect }) => {
-                    Some((reason, reconnect))
-                }
-                _ => None,
-            })
-            .await?;
+        let (reason, reconnect) = app.fallback().await?;
         expect_that!(reason, contains_substring("keyboard and mouse"));
         expect_that!(direct.next().await?, eq(&Seen::Viewer));
         expect_that!(direct.next().await?, eq(&Seen::Left));
 
-        expect_that!(reconnect.or_fail()?.send(()), ok(eq(())));
+        expect_that!(reconnect.send(()), ok(eq(())));
         expect_that!(direct.next().await?, eq(&Seen::Viewer));
         Ok(())
     }
@@ -1244,25 +1255,19 @@ mod tests {
         let address = direct.address();
         let mut app = App::connect(jetkvm.address, Some(address))?;
 
-        let (reason, reconnect) = app
-            .next(|event| match event {
-                UserEvent::Status(Way::Direct, Status::Stopped { reason, reconnect }) => {
-                    Some((reason, reconnect))
-                }
-                _ => None,
-            })
-            .await?;
+        let (reason, reconnect) = app.fallback().await?;
         let expected = concat!(
             "OS Services on the target is version 999.0.0 and this viewer is ",
             env!("CARGO_PKG_VERSION"),
             ". Update the viewer"
         );
         expect_that!(reason, eq(expected));
-        drop(direct);
-        app.session(Way::JetKvm).await?;
 
+        // Its address is free once the runtime has ended the listener.
+        drop(direct);
+        tokio::task::yield_now().await;
         let _updated = StandIn::os_services(address, true, true).await?;
-        expect_that!(reconnect.or_fail()?.send(()), ok(eq(())));
+        expect_that!(reconnect.send(()), ok(eq(())));
         app.session(Way::Direct).await?;
         Ok(())
     }
