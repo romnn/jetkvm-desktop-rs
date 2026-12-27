@@ -31,6 +31,7 @@ use winit::keyboard::KeyCode;
 use winit::window::{Window, WindowId};
 
 use crate::audio::SessionAudio;
+use crate::audio::microphone::Microphone;
 use crate::config::Settings;
 use crate::connection::{self, Answer, Status};
 use crate::guest::{self, ClipboardSync, Services, Transfer};
@@ -146,6 +147,9 @@ pub struct App {
     cipher: Cipher,
     /// What the current session's audio player reports.
     audio: Arc<SessionAudio>,
+    /// The user's microphone, which is on only for the current session and while the side window is
+    /// open.
+    microphone: Microphone,
 }
 
 /// What exists only while the window does.
@@ -260,6 +264,7 @@ impl App {
             clipboard_problem: None,
             changes,
             settings_unsaved: None,
+            microphone: Microphone::new(proxy.clone().into(), runtime.clone()),
             runtime,
             instance,
             proxy,
@@ -331,8 +336,17 @@ impl App {
         // draws from them no more.
         self.output = Arc::default();
         self.audio = Arc::default();
+        self.microphone.withdraw();
         if let Some(hud) = &mut self.hud {
             hud.reset();
+        }
+    }
+
+    /// Turns the microphone off with the side window, whose switch is the way to do that.
+    fn end_microphone(&mut self) {
+        self.microphone.turn_off();
+        if let Some(view) = &self.view {
+            view.window.request_redraw();
         }
     }
 
@@ -495,6 +509,7 @@ impl App {
             video_rate: self.video_rate.clone(),
             audio: self.audio.status(),
             muted: self.muted.load(Ordering::Relaxed),
+            microphone: self.microphone.view(),
             scaling: self.scaling,
             decoder: self.shown().and_then(|picture| picture.backend),
             address: self.address.to_string(),
@@ -577,10 +592,11 @@ impl App {
         }
     }
 
-    /// Closes the side window, and with it a confirmation that waits there; `next` follows
-    /// once the window is gone.
+    /// Closes the side window, and with it the microphone and a confirmation that waits there;
+    /// `next` follows once the window is gone.
     fn close_side(&mut self, next: Next) {
         self.machine.cancel();
+        self.end_microphone();
         self.side = match std::mem::take(&mut self.side) {
             Side::Closed => Side::Closed,
             Side::Open(side) => {
@@ -610,6 +626,7 @@ impl App {
 
     /// Carries on after the side window's thread ended, because it `failed` or as told.
     fn side_ended(&mut self, event_loop: &ActiveEventLoop, failed: bool) {
+        self.end_microphone();
         let next = match std::mem::take(&mut self.side) {
             // It lost its surface, which only a new window gets back.
             Side::Open(_) if !failed => Next::Open,
@@ -967,6 +984,8 @@ impl App {
                     ..Settings::default()
                 });
             }
+            Action::TurnMicrophoneOn(id) => self.microphone.turn_on(id),
+            Action::TurnMicrophoneOff => self.end_microphone(),
             Action::KeepOnTop(on_top) => {
                 self.side_on_top = on_top;
                 if let Side::Open(side) = &self.side {
@@ -1033,6 +1052,7 @@ impl App {
         if let Some(view) = &mut self.view {
             view.below = below * context.pixels_per_point();
         }
+        prompts::microphone(context, self.microphone.light());
         if prompts::files(context, &self.transfers) {
             self.transfers.retain(|transfer| transfer.outcome.is_none());
         }
@@ -1459,6 +1479,7 @@ impl ApplicationHandler<UserEvent> for App {
     /// Takes the windows down while the event loop still has its connection to the display,
     /// which they and their surfaces use to the end.
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.microphone.withdraw();
         self.side = Side::Closed;
         self.view = None;
         self.tv.end();
@@ -1536,6 +1557,9 @@ impl ApplicationHandler<UserEvent> for App {
                 self.has_jetkvm = way == Way::Direct || session.kind() == Kind::JetKvm;
                 self.device_state = Some(session.device_state());
                 self.statistics = Some(session.statistics());
+                if self.playback.audio {
+                    self.microphone.offer(session.clone());
+                }
                 self.session = Some(session);
                 self.input_ready = input_ready;
                 // A wake-up still queued from the last session stands in for this one's first.
@@ -1558,6 +1582,7 @@ impl ApplicationHandler<UserEvent> for App {
             #[cfg(target_os = "linux")]
             UserEvent::DroppedFile(path) => self.on_dropped_file(path),
             UserEvent::Clipboard(problem) => self.clipboard_problem = problem,
+            UserEvent::Microphone(news) => self.microphone.hear(news),
             UserEvent::Transfer(update) => {
                 if let Some(transfer) = self
                     .transfers

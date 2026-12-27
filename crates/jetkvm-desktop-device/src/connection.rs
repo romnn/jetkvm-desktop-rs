@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use str0m::change::SdpOffer;
 use str0m::channel::{ChannelData, ChannelId};
 use str0m::format::{Codec, PayloadParams};
-use str0m::media::{MediaKind, MediaTime, Mid};
+use str0m::media::{Frequency, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Input, Output, Rtc};
 use tokio::net::{TcpStream, UdpSocket};
@@ -30,7 +30,7 @@ use tokio_tungstenite::tungstenite::{self, Message};
 use crate::DeviceOptions;
 use crate::hid::{HANDSHAKE, HidInput};
 use crate::login::Lock;
-use crate::viewer::{Call, Command, Event, FILE_CHANNEL, VideoFrame, Viewer};
+use crate::viewer::{Call, Command, Event, FILE_CHANNEL, VideoFrame, Viewer, VoicePacket};
 
 /// The WebSocket close code of a login that expired.
 const LOGIN_EXPIRED: u16 = 4003;
@@ -137,6 +137,7 @@ pub(crate) async fn serve(stream: TcpStream, lock: Arc<Lock>, seat: &Seat) -> ey
             .clear_codecs()
             .enable_h264(true)
             .enable_h265(true)
+            .enable_opus(seat.source.is_some(), true)
             .build(Instant::now()),
     );
     rtc.add_local_candidate(Candidate::host(udp.local_addr()?, "udp")?);
@@ -390,6 +391,11 @@ impl Session {
                 self.video = Some(media.mid);
             }
             str0m::Event::KeyframeRequest(_) => self.tell(Event::KeyframeRequest),
+            str0m::Event::MediaData(voice) => self.tell(Event::Voice(VoicePacket {
+                // spellcheck:ignore-next-line
+                position: voice.time.rebase(Frequency::FORTY_EIGHT_KHZ).numer(),
+                data: voice.data,
+            })),
             str0m::Event::ChannelOpen(id, label) => match label.as_str() {
                 "rpc" => self.rpc.id = Some(id),
                 "hidrpc" => self.handshake = Some(id),

@@ -1,5 +1,5 @@
-//! Audio output on Linux, through the user's sound server over the PulseAudio protocol,
-//! which PulseAudio and PipeWire both speak.
+//! Audio output and the microphone on Linux, through the user's sound server over the PulseAudio
+//! protocol, which PulseAudio and PipeWire both speak.
 //!
 //! The client speaks the protocol itself, so it links no audio library, and plays through
 //! the sound server instead of taking the hardware from it.
@@ -17,10 +17,14 @@ use std::time::Duration;
 
 use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
 use pulseaudio::protocol::stream::{BufferAttr, StreamFlags};
-use pulseaudio::protocol::{ChannelMap, PlaybackStreamParams, SampleFormat, SampleSpec};
-use pulseaudio::{AsPlaybackSource as _, Client, PlaybackStream};
+use pulseaudio::protocol::{
+    ChannelMap, PlaybackStreamParams, Props, RecordStreamParams, SampleFormat, SampleSpec,
+    SinkFlags, SourceFlags,
+};
+use pulseaudio::{AsPlaybackSource as _, Client, PlaybackStream, RecordStream};
 use socket2::{Domain, SockAddr, Socket, Type};
 
+use super::microphone::{Input, Sink};
 use super::playout::Feed;
 use super::safety::{Descriptor, Endpoint, Hardware, SafeEndpoint, UsbIds, usb_id};
 
@@ -33,13 +37,64 @@ const SERVER_BUFFER: Duration = Duration::from_millis(20);
 /// How much the sound server asks for at least at a time.
 const SERVER_REQUEST: Duration = Duration::from_millis(5);
 
+/// The rate of the recording, which the sound server converts the microphone's to.
+const RECORDING_RATE: u32 = 48_000;
+
+/// How much of the recording the sound server hands over at a time, one packet of Opus.
+const FRAGMENT: Duration = Duration::from_millis(10);
+
+/// The microphone that OS Services on this computer adds for a viewer of it.
+const VIEWERS_MICROPHONE: &CStr = c"jetkvm-desktop";
+
 /// A sink, by its index on the sound server.
 pub type EndpointKey = u32;
+
+/// A source on the sound server, with the channels it has.
+pub struct Source {
+    index: u32,
+    channels: u8,
+    map: ChannelMap,
+}
 
 /// A playback stream, which plays until dropped.
 pub struct Stream {
     #[expect(dead_code, reason = "dropping the stream ends it on the sound server")]
     stream: PlaybackStream,
+}
+
+/// A recording, which holds its microphone until dropped.
+pub struct Recording {
+    /// `None` once it was deleted.
+    stream: Option<RecordStream>,
+    #[expect(dead_code, reason = "the recording ends with the connection")]
+    system: System,
+}
+
+impl Input for Recording {
+    fn start(&self) -> eyre::Result<()> {
+        let stream = self.stream.as_ref().ok_or_eyre("it was deleted")?;
+        wait(stream.uncork())
+    }
+}
+
+impl Drop for Recording {
+    /// Waits until the sound server has let go of the microphone.
+    fn drop(&mut self) {
+        if let Some(stream) = self.stream.take()
+            && let Err(err) = wait(stream.delete())
+        {
+            tracing::debug!(reason = %format!("{err:#}"), "the recording ended by itself");
+        }
+    }
+}
+
+/// Lets the user decide whether the app may use a microphone, where the system asks for that.
+#[expect(
+    clippy::unused_async,
+    reason = "every platform shares this signature, and macOS asks the user"
+)]
+pub async fn permission() -> eyre::Result<()> {
+    Ok(())
 }
 
 /// A connection to the user's sound server, which the player keeps while it runs.
@@ -82,23 +137,105 @@ impl System {
             .unwrap_or(&sink.name)
             .to_string_lossy()
             .into_owned();
-        let property = |key: &CStr| {
-            sink.props
-                .get_bytes(key)
-                .and_then(|value| CStr::from_bytes_until_nul(value).ok())
-                .and_then(|value| value.to_str().ok())
-        };
-        let card = property(c"alsa.card")
-            .zip(property(c"alsa.long_card_name"))
-            .map(|(number, long_name)| SinkCard { number, long_name });
-        // Without the card list, no card counts as this computer's.
-        let cards = std::fs::read_to_string("/proc/asound/cards").unwrap_or_default();
         Ok(Some(Endpoint {
             key: sink.index,
             name,
             rate: sink.sample_spec.sample_rate,
-            hardware: classify(card, Path::new("/sys"), &cards),
+            hardware: hardware(&sink.props, sink.flags.contains(SinkFlags::HARDWARE)),
         }))
+    }
+
+    /// Returns the default source, with the sound hardware of this computer it belongs to.
+    ///
+    /// # Errors
+    ///
+    /// Fails when that is no microphone of this computer's user: when it repeats an output, or
+    /// what a viewer of this computer says.
+    pub fn default_microphone(&self) -> eyre::Result<Option<Endpoint<Source>>> {
+        let server = wait(self.client.server_info())?;
+        let Some(name) = server.default_source_name else {
+            return Ok(None);
+        };
+        let source = wait(self.client.source_info_by_name(name))?;
+        let name = source.description.as_deref().unwrap_or(&source.name);
+        let name = name.to_string_lossy().into_owned();
+        eyre::ensure!(
+            source.monitor_of_sink_index.is_none() && source.monitor_of_sink_name.is_none(),
+            "this computer has no microphone but {name}, which repeats what it plays"
+        );
+        eyre::ensure!(
+            source.name.as_c_str() != VIEWERS_MICROPHONE,
+            "this computer has no microphone but the one of its own viewer"
+        );
+        Ok(Some(Endpoint {
+            key: Source {
+                index: source.index,
+                channels: source.sample_spec.channels,
+                map: source.channel_map,
+            },
+            name,
+            rate: RECORDING_RATE,
+            hardware: hardware(&source.props, source.flags.contains(SourceFlags::HARDWARE)),
+        }))
+    }
+
+    /// Prepares to record the first channel of `microphone`, pinned to its source, into `sink`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the sound server took another source.
+    pub fn record(
+        self,
+        microphone: &SafeEndpoint<Source>,
+        mut sink: Sink,
+    ) -> eyre::Result<Recording> {
+        let Endpoint { key, rate, .. } = microphone.endpoint();
+        let Source {
+            index,
+            channels,
+            map,
+        } = key;
+        // The sound server would mix them, and what is on the others may be no voice.
+        let frame = usize::from(*channels) * size_of::<f32>();
+        let frames = u128::from(*rate) * FRAGMENT.as_millis() / 1000;
+        let rate = *rate;
+        let params = RecordStreamParams {
+            sample_spec: SampleSpec {
+                format: SampleFormat::Float32Le,
+                channels: *channels,
+                sample_rate: rate,
+            },
+            channel_map: *map,
+            source_index: Some(*index),
+            buffer_attr: BufferAttr {
+                fragment_size: u32::try_from(usize::try_from(frames)? * frame)?,
+                ..BufferAttr::default()
+            },
+            flags: StreamFlags {
+                // Without it, the recording of a microphone that is unplugged can go on with the
+                // monitor of an output.
+                no_move: true,
+                adjust_latency: true,
+                start_corked: true,
+                ..StreamFlags::default()
+            },
+            ..RecordStreamParams::default()
+        };
+        let write = move |bytes: &[u8]| {
+            let first = |frame: &[u8]| frame.first_chunk().copied().map_or(0.0, f32::from_le_bytes);
+            sink.write(rate, None, bytes.chunks_exact(frame).map(first));
+        };
+        let stream = wait(self.client.create_record_stream(params, write))?;
+        let source = stream.sink();
+        let recording = Recording {
+            stream: Some(stream),
+            system: self,
+        };
+        eyre::ensure!(
+            source == *index,
+            "the sound server records from source {source} instead of source {index}"
+        );
+        Ok(recording)
     }
 
     /// Plays `feed` on `endpoint`, pinned to its sink.
@@ -191,36 +328,74 @@ fn wait<T>(request: impl Future<Output = Result<T, pulseaudio::ClientError>>) ->
         .wrap_err("the sound server refused the request")
 }
 
-/// The ALSA card a sink plays on, as the sound server describes it.
-#[derive(Debug, Clone, Copy)]
-struct SinkCard<'a> {
-    number: &'a str,
-    /// The kernel's long name of the card, such as `HDA Intel PCH at 0xf7f10000 irq 32`.
-    long_name: &'a str,
+/// Reads from the `properties` of a sink or a source which sound hardware of this computer it is, if
+/// the sound server says that it `is_hardware`.
+///
+/// PipeWire says so of everything without `node.virtual`, also where its class names it virtual.
+fn hardware(properties: &Props, is_hardware: bool) -> Hardware {
+    let property = |key: &CStr| {
+        properties
+            .get_bytes(key)
+            .and_then(|value| CStr::from_bytes_until_nul(value).ok())
+            .and_then(|value| value.to_str().ok())
+    };
+    let endpoint = Described {
+        card: property(c"alsa.card"),
+        card_name: property(c"alsa.long_card_name"),
+        bus: property(c"device.bus"),
+        is_hardware: is_hardware && property(c"media.class") != Some("Audio/Source/Virtual"),
+    };
+    // Without the card list, no card counts as this computer's.
+    let cards = std::fs::read_to_string("/proc/asound/cards").unwrap_or_default();
+    classify(endpoint, Path::new("/sys"), &cards)
 }
 
-/// Decides what sound hardware of this computer a sink on `card` plays on: a card that
-/// `cards`, this computer's `/proc/asound/cards`, lists under the same number and long name,
-/// and whose device under `sysfs` is on PCI, or on a USB device, which identifies it.
-fn classify(card: Option<SinkCard<'_>>, sysfs: &Path, cards: &str) -> Hardware {
-    let Some(SinkCard {
-        number: card,
-        long_name,
-    }) = card
-    else {
-        return Hardware::Other(
-            "it is no sound card, such as a virtual, network or Bluetooth output".into(),
-        );
+/// What the sound server says of a sink or a source.
+#[derive(Debug, Clone, Copy)]
+struct Described<'a> {
+    /// The number of the ALSA card it is on.
+    card: Option<&'a str>,
+    /// The kernel's long name of that card, such as `HDA Intel PCH at 0xf7f10000 irq 32`.
+    card_name: Option<&'a str>,
+    /// The bus it is on, such as `pci`.
+    bus: Option<&'a str>,
+    is_hardware: bool,
+}
+
+/// Decides what sound hardware of this computer an `endpoint` is: a card that `cards`, this
+/// computer's `/proc/asound/cards`, lists under the same number and long name, and whose device
+/// under `sysfs` is on PCI, or on a USB device, which identifies it.
+fn classify(endpoint: Described<'_>, sysfs: &Path, cards: &str) -> Hardware {
+    let Described {
+        card,
+        card_name,
+        bus,
+        is_hardware,
+    } = endpoint;
+    let unidentified = |reason| match bus {
+        // On these it is no USB device, whichever computer it is attached to.
+        Some("pci" | "bluetooth") => Hardware::Other(reason),
+        _ => Hardware::Unidentified(reason),
     };
-    if local_long_name(cards, card) != Some(long_name) {
-        return Hardware::Other(format!(
+    let Some(card) = card else {
+        return if bus.is_none() && !is_hardware {
+            Hardware::Other("it is no sound card, but a virtual or network device".into())
+        } else {
+            unidentified(format!(
+                "it is no sound card, and on the {} bus",
+                bus.unwrap_or("unknown")
+            ))
+        };
+    };
+    if card_name.is_none() || local_long_name(cards, card) != card_name {
+        return unidentified(format!(
             "its sound card {card} is not this computer's, so the sound server may run on \
              another computer"
         ));
     }
     let device = sysfs.join("class/sound").join(format!("card{card}/device"));
     let Ok(device) = std::fs::canonicalize(&device) else {
-        return Hardware::Other(format!("its sound card {card} is not in sysfs"));
+        return unidentified(format!("its sound card {card} is not in sysfs"));
     };
     let subsystem = |directory: &Path| {
         std::fs::read_link(directory.join("subsystem"))
@@ -241,16 +416,16 @@ fn classify(card: Option<SinkCard<'_>>, sysfs: &Path, cards: &str) -> Hardware {
                 .is_some_and(|name| name.to_string_lossy().contains(':'));
         let owner = device.parent().filter(|owner| interface && on_usb(owner));
         return owner.and_then(usb_descriptor).map_or_else(
-            || Hardware::Other("its USB device could not be identified".into()),
+            || Hardware::Unidentified("its USB device could not be identified".into()),
             Hardware::LocalUsb,
         );
     }
     // Platform devices include virtual cards, such as a loopback card.
     match subsystem(&device).as_deref() {
         Some("pci") => Hardware::LocalNotUsb,
-        other => Hardware::Other(format!(
-            "its sound card is on the {} bus",
-            other.unwrap_or("unknown")
+        Some(other) => Hardware::Other(format!("its sound card is on the {other} bus")),
+        None => unidentified(format!(
+            "sysfs does not say which bus its sound card {card} is on"
         )),
     }
 }
@@ -306,11 +481,12 @@ mod tests {
     "};
 
     /// The sink `card` as this computer's sound server describes it.
-    fn local(card: &str) -> SinkCard<'_> {
-        let long_name = local_long_name(CARDS, card).unwrap_or("missing");
-        SinkCard {
-            number: card,
-            long_name,
+    fn local(card: &str) -> Described<'_> {
+        Described {
+            card: Some(card),
+            card_name: Some(local_long_name(CARDS, card).unwrap_or("missing")),
+            bus: None,
+            is_hardware: true,
         }
     }
 
@@ -401,45 +577,95 @@ mod tests {
             })
         };
         assert_that!(
-            classify(Some(local("0")), sysfs, CARDS),
+            classify(local("0"), sysfs, CARDS),
             eq(&Hardware::LocalNotUsb)
         );
         assert_that!(
-            classify(Some(local("1")), sysfs, CARDS),
+            classify(local("1"), sysfs, CARDS),
             matches_pattern!(Hardware::Other(contains_substring("platform")))
         );
 
         // The JetKVM on the root hub, and the speaker behind a hub, not the hub
         assert_that!(
-            classify(Some(local("2")), sysfs, CARDS),
+            classify(local("2"), sysfs, CARDS),
             eq(&usb(0x1d6b, 0x0104, "JetKVM"))
         );
         assert_that!(
-            classify(Some(local("4")), sysfs, CARDS),
+            classify(local("4"), sysfs, CARDS),
             eq(&usb(0x2717, 0x5086, "Acme"))
         );
 
         // A speaker that cannot be read, or not seen on USB, is not taken for the hub above it
         let speaker = sysfs.join("devices/pci0000:00/0000:00:14.0/usb1/1-6/1-6.2");
-        let unidentified = Hardware::Other("its USB device could not be identified".into());
+        let unidentified = Hardware::Unidentified("its USB device could not be identified".into());
         std::fs::rename(speaker.join("idVendor"), speaker.join("idVendor.hidden"))?;
-        assert_that!(classify(Some(local("4")), sysfs, CARDS), eq(&unidentified));
+        assert_that!(classify(local("4"), sysfs, CARDS), eq(&unidentified));
         std::fs::rename(speaker.join("idVendor.hidden"), speaker.join("idVendor"))?;
         std::fs::remove_file(speaker.join("subsystem"))?;
-        assert_that!(classify(Some(local("4")), sysfs, CARDS), eq(&unidentified));
+        assert_that!(classify(local("4"), sysfs, CARDS), eq(&unidentified));
 
         assert_that!(
-            classify(Some(local("3")), sysfs, CARDS),
+            classify(local("3"), sysfs, CARDS),
             matches_pattern!(Hardware::Other(contains_substring("acme")))
         );
         assert_that!(
-            classify(Some(local("10")), sysfs, CARDS),
-            matches_pattern!(Hardware::Other(contains_substring("not in sysfs")))
+            classify(local("10"), sysfs, CARDS),
+            matches_pattern!(Hardware::Unidentified(contains_substring("not in sysfs")))
+        );
+        // The bus of the last cannot be read.
+        std::fs::remove_file(sysfs.join("devices/acme/sound/subsystem"))?;
+        assert_that!(
+            classify(local("3"), sysfs, CARDS),
+            matches_pattern!(Hardware::Unidentified(contains_substring("which bus")))
+        );
+        Ok(())
+    }
+
+    /// PipeWire calls a virtual source hardware where only its class says what it is, as that of many
+    /// filters does.
+    #[test]
+    fn a_virtual_source_is_no_hardware() {
+        let source = |class: &CStr| {
+            let mut properties = Props::new();
+            properties.set_bytes(c"media.class", class.to_bytes_with_nul());
+            hardware(&properties, true)
+        };
+        assert_that!(
+            source(c"Audio/Source/Virtual"),
+            matches_pattern!(Hardware::Other(anything()))
         );
         assert_that!(
-            classify(None, sysfs, CARDS),
-            matches_pattern!(Hardware::Other(contains_substring("no sound card")))
+            source(c"Audio/Source"),
+            matches_pattern!(Hardware::Unidentified(anything()))
         );
+    }
+
+    /// Without a card, only what the sound server calls virtual, or puts on a bus that no JetKVM is on,
+    /// is known to be no USB device.
+    #[test]
+    fn what_names_no_card_may_be_on_usb() -> eyre::Result<()> {
+        let root = sysfs()?;
+        for (bus, is_hardware, may_be_usb) in [
+            (None, false, false),
+            (None, true, true),
+            (Some("usb"), true, true),
+            (Some("usb"), false, true),
+            (Some("bluetooth"), true, false),
+        ] {
+            let endpoint = Described {
+                card: None,
+                card_name: None,
+                bus,
+                is_hardware,
+            };
+            let found = classify(endpoint, root.path(), CARDS);
+            let expected = if may_be_usb {
+                matches!(found, Hardware::Unidentified(_))
+            } else {
+                matches!(found, Hardware::Other(_))
+            };
+            assert_that!(expected, eq(true), "{endpoint:?} is {found:?}");
+        }
         Ok(())
     }
 
@@ -448,18 +674,25 @@ mod tests {
     #[test]
     fn another_computers_card_does_not_count() -> eyre::Result<()> {
         let root = sysfs()?;
-        let remote = Some(SinkCard {
-            number: "0",
-            long_name: "JetKVM USB Emulation Device at usb-xhci-hcd.0.auto-1, high speed",
-        });
+        let remote = Described {
+            card: Some("0"),
+            card_name: Some("JetKVM USB Emulation Device at usb-xhci-hcd.0.auto-1, high speed"),
+            bus: Some("usb"),
+            is_hardware: true,
+        };
         assert_that!(
             classify(remote, root.path(), CARDS),
-            matches_pattern!(Hardware::Other(contains_substring("another computer")))
+            matches_pattern!(Hardware::Unidentified(contains_substring(
+                "another computer"
+            )))
         );
-        assert_that!(
-            classify(Some(local("0")), root.path(), ""),
-            matches_pattern!(Hardware::Other(contains_substring("another computer")))
-        );
+        // The sound server can know that it is on a bus that no JetKVM is on.
+        for (bus, may_be_usb) in [(None, true), (Some("pci"), false)] {
+            let found = classify(Described { bus, ..local("0") }, root.path(), "");
+            assert_that!(found, not(eq(&Hardware::LocalNotUsb)));
+            let unidentified = matches!(found, Hardware::Unidentified(_));
+            assert_that!(unidentified, eq(may_be_usb), "{bus:?}");
+        }
         Ok(())
     }
 

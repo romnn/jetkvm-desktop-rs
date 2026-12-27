@@ -5,6 +5,7 @@
 <p align="center">
     <a href="#install">Install</a> · <a href="#usage">Usage</a> ·
     <a href="#settings-file">Settings file</a> · <a href="#audio">Audio</a> ·
+    <a href="#microphone">Microphone</a> ·
     <a href="#os-services">OS Services</a> · <a href="#power-control">Power control</a>
 </p>
 
@@ -183,7 +184,7 @@ video then goes through the VPN, which is slower: allow the app, then connect ag
   The times are one NVIDIA RTX 5060 Ti's; on a CPU adapter, `bicubic` and `lanczos` take longer
   than a refresh and show the picture a refresh later (see
   [ADR 12](adr/0012-scaling-in-the-one-video-pass.md)).
-- **`--no-audio`** leaves the target's audio out.
+- **`--no-audio`** leaves the target's audio out, and the [microphone](#microphone).
   Otherwise the window plays it, as described under [Audio](#audio).
 - **`--software-decoding`** decodes the video on the CPU, without opening the GPU's video
   decoder.
@@ -309,6 +310,29 @@ Limits:
 - **A JetKVM attached to this computer whose live USB identity differs from the one it reported
   when the connection started**, after a change of its identity that failed or came later, can
   escape both rules, and the audio could then loop back through it.
+
+## Microphone
+
+Turn on **Microphone** in the settings, and programs on the target hear you, as in a call.
+It is off whenever a connection starts, also after the window reconnects or the JetKVM takes over, and
+it never turns itself on.
+While it is on, both windows say so in red, and until the microphone is closed after you turned it off.
+Closing the side window turns it off.
+
+- **Connected directly to Linux,** the target gets a microphone named **jetkvm-desktop** while yours is
+  on; choose it in the program there.
+  A program that goes on recording after you turned it off can get the target's own microphone, so mute
+  the call itself if nobody may be heard.
+- **Connected directly to a Mac,** there is none, because macOS lets only an installed driver add one.
+- **Through a JetKVM,** there is none yet.
+
+It records this computer's default microphone, and stays with that one until you turn it off.
+It records neither a JetKVM's own USB microphone nor one that it cannot tell from it, which would send
+your voice around in circles, and on Linux no source that repeats what this computer plays.
+On some Windows laptops, that leaves out USB headsets, because Intel's driver does not say which device
+they are.
+On a Mac, the system asks once whether the app may use the microphone, in the name of the terminal if
+you started it there.
 
 ## TV
 

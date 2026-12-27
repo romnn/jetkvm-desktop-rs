@@ -1,6 +1,6 @@
 # 21. A viewer that shows only the picture, and a side window on a thread and device of its own
 
-**Status:** proposed, partly superseded by [ADR 29](0029-opengl-where-there-is-no-vulkan.md) · **Date:** 2026-12-22
+**Status:** proposed, partly superseded by [ADR 29](0029-opengl-where-there-is-no-vulkan.md), extended by [ADR 31](0031-the-microphone-is-on-for-one-session.md) · **Date:** 2026-12-22
 
 Supersedes the part of [ADR 1](0001-the-app-owns-its-render-loop.md) that puts everything besides
 the picture in a small panel over it.

@@ -1,0 +1,872 @@
+//! The user's microphone, which the target's programs hear while the user has it on.
+//!
+//! The app has one [`Microphone`] for all its sessions and windows.
+//! While it is not off, a [`job`] runs, which gives the target a microphone, opens the device, and
+//! closes it again.
+//! Only the end of that job turns it off, so windows that show whether it is off show all the time in
+//! which the device can record.
+//! See [ADR 31](../../../../adr/0031-the-microphone-is-on-for-one-session.md).
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::thread::Thread;
+use std::time::{Duration, Instant};
+
+use color_eyre::eyre;
+use jetkvm_desktop_client::microphone::{
+    self, GAP, MOST_AGE, PACKET_TIME, VOICE_RATE, Voice, VoicePacket,
+};
+use jetkvm_desktop_client::session::{CallError, Session};
+
+use super::codec::VoiceEncoder;
+use super::resample::Resampler;
+use super::safety::{self, Endpoint};
+use super::system::{self, System};
+use crate::connection::error_chain;
+use crate::{UserEvent, WindowProxy};
+
+/// How long the job sleeps at most while the system records nothing.
+const NAP: Duration = Duration::from_millis(20);
+
+/// How long the system may take to hand over the first or the next bit of the recording.
+///
+/// A Bluetooth headset needs a second or two to turn its microphone on.
+const STALLED: Duration = Duration::from_secs(5);
+
+/// After how much of nothing but zeros the user hears of it: no working microphone is that quiet.
+const SILENT: Duration = Duration::from_secs(2);
+
+/// The app's microphone, which the window's thread alone changes.
+pub struct Microphone {
+    state: State,
+    /// The session whose switch the side window shows.
+    offer: Option<Offer>,
+    /// What the user has to know about it.
+    note: Option<String>,
+    window: WindowProxy,
+    runtime: tokio::runtime::Handle,
+}
+
+enum State {
+    Off,
+    /// The user turned it on, and its job runs.
+    On(#[expect(dead_code, reason = "held, never read: dropping it ends the job")] Stop),
+    /// The job was told to end, and may still have to close the device.
+    Stopping,
+}
+
+/// Ends the voice of a job when dropped, and with it the job.
+struct Stop(Voice);
+
+impl Drop for Stop {
+    fn drop(&mut self) {
+        let Self(voice) = self;
+        voice.end();
+    }
+}
+
+/// A session whose target may be able to have a microphone.
+struct Offer {
+    id: MicrophoneId,
+    session: Session,
+    /// Whether it can, or why that is unknown, once the device answered.
+    answer: Option<Result<bool, String>>,
+}
+
+/// Tells the switch of a session apart from those of every other one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct MicrophoneId(pub u64);
+
+/// The microphone as the windows show it.
+#[derive(Debug, Clone, Default)]
+pub struct MicrophoneView {
+    pub light: Light,
+    /// `None` where the target can have no microphone.
+    pub switch: Option<MicrophoneId>,
+    pub note: Option<String>,
+}
+
+/// Whether the device may be recording, and whether the user wants it to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Light {
+    #[default]
+    Off,
+    On,
+    Stopping,
+}
+
+impl Light {
+    /// What the windows say of it.
+    pub fn text(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::On => Some("Microphone is on"),
+            Self::Stopping => Some("Microphone is turning off"),
+        }
+    }
+}
+
+/// What the job tells the window.
+#[derive(Debug)]
+pub enum News {
+    /// The device answered whether the target of the session with this switch can have a microphone,
+    /// or why that is unknown.
+    Answered(MicrophoneId, Result<bool, String>),
+    /// The target hears the device of this `name`, which has given nothing but zeros for a while if
+    /// it is `silent`.
+    Heard { name: String, silent: bool },
+    /// The device is closed and the job is over, because of this problem or because it was told to.
+    Ended(Option<String>),
+}
+
+impl Microphone {
+    pub fn new(window: WindowProxy, runtime: tokio::runtime::Handle) -> Self {
+        Self {
+            state: State::Off,
+            offer: None,
+            note: None,
+            window,
+            runtime,
+        }
+    }
+
+    /// Asks the device of `session` whether its target can have a microphone, to offer it if so.
+    pub fn offer(&mut self, session: Session) {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = MicrophoneId(NEXT.fetch_add(1, Ordering::Relaxed));
+        self.runtime.spawn({
+            let (session, window) = (session.clone(), self.window.clone());
+            async move {
+                let answer = microphone::is_offered(&session).await;
+                let answer = answer.map_err(|err| error_chain(&err));
+                window.tell(UserEvent::Microphone(News::Answered(id, answer)));
+            }
+        });
+        self.offer = Some(Offer {
+            id,
+            session,
+            answer: None,
+        });
+    }
+
+    /// Ends the offer with its session.
+    pub fn withdraw(&mut self) {
+        self.turn_off();
+        self.offer = None;
+        self.note = None;
+    }
+
+    /// Turns it on for the session whose switch has this `id`.
+    pub fn turn_on(&mut self, id: MicrophoneId) {
+        if self.offer.as_ref().is_some_and(|offer| offer.id == id) {
+            self.start(system::permission(), open);
+        } else {
+            tracing::debug!(?id, "the switch of a session that is gone");
+        }
+    }
+
+    /// Starts the job, unless one still runs, for the device that `open` opens once there is
+    /// `permission`.
+    fn start<I: Input>(
+        &mut self,
+        permission: impl Future<Output = eyre::Result<()>> + Send + 'static,
+        open: impl FnOnce(Sink) -> eyre::Result<Opened<I>> + Send + 'static,
+    ) {
+        let (State::Off, Some(Offer { session, .. })) = (&self.state, &self.offer) else {
+            return;
+        };
+        let session = session.clone();
+        let voice = session.open_voice();
+        self.state = State::On(Stop(voice.clone()));
+        self.note = None;
+        let window = self.window.clone();
+        self.runtime.spawn(async move {
+            let ended = job(&session, voice, permission, open, window.clone()).await;
+            let problem = ended.err().map(|err| format!("{err:#}"));
+            tracing::info!(problem = problem.as_deref(), "the microphone is off");
+            window.tell(UserEvent::Microphone(News::Ended(problem)));
+        });
+    }
+
+    /// Lets nothing more go to the target, and tells the job to close the device.
+    pub fn turn_off(&mut self) {
+        if let State::On(_) = self.state {
+            self.state = State::Stopping;
+            self.note = None;
+        }
+    }
+
+    /// Takes in what the job says.
+    pub fn hear(&mut self, news: News) {
+        match (news, &self.state) {
+            (News::Heard { name, silent }, State::On(_)) => {
+                self.note = Some(if silent {
+                    format!("{name} gives nothing but silence. It may be muted.")
+                } else {
+                    format!("The target hears {name}.")
+                });
+            }
+            (News::Ended(problem), state) => {
+                let told = matches!(state, State::Stopping);
+                let problem = problem.filter(|_| !told);
+                self.note = problem.map(|problem| format!("The microphone is off: {problem}."));
+                self.state = State::Off;
+            }
+            (News::Answered(id, answer), _) => {
+                if let Some(offer) = self.offer.as_mut().filter(|offer| offer.id == id) {
+                    offer.answer = Some(answer);
+                }
+            }
+            (News::Heard { .. }, _) => {}
+        }
+    }
+
+    /// Whether the device may be recording, and whether the user wants it to.
+    pub fn light(&self) -> Light {
+        match self.state {
+            State::Off => Light::Off,
+            State::On(_) => Light::On,
+            State::Stopping => Light::Stopping,
+        }
+    }
+
+    /// Returns the microphone as the side window shows it.
+    pub fn view(&self) -> MicrophoneView {
+        let answer = self
+            .offer
+            .as_ref()
+            .and_then(|offer| Some((offer.id, offer.answer.as_ref()?)));
+        let (switch, problem) = match answer {
+            Some((id, Ok(true))) => (Some(id), None),
+            Some((id, Err(problem))) => (Some(id), Some(problem.clone())),
+            Some((_, Ok(false))) | None => (None, None),
+        };
+        MicrophoneView {
+            light: self.light(),
+            switch,
+            note: self.note.clone().or(problem),
+        }
+    }
+}
+
+/// Gives the target of `session` a microphone and records for it, until the `voice` ends.
+///
+/// The device is closed and the target's microphone removed once this returns.
+async fn job<I: Input>(
+    session: &Session,
+    voice: Voice,
+    permission: impl Future<Output = eyre::Result<()>>,
+    open: impl FnOnce(Sink) -> eyre::Result<Opened<I>> + Send + 'static,
+    window: WindowProxy,
+) -> eyre::Result<()> {
+    tokio::select! {
+        () = voice.ended() => {}
+        allowed = permission => allowed?,
+    }
+    if !voice.is_open() {
+        return Ok(());
+    }
+    // The target first, so that nothing is recorded for one that has no use for it.
+    let recorded = match microphone::switch(session, true).await {
+        Ok(()) => tokio::task::spawn_blocking(move || record(&voice, open, &window))
+            .await
+            .unwrap_or_else(|_| Err(eyre::eyre!("it crashed"))),
+        Err(err) => Err(eyre::eyre!("the target adds none: {}", error_chain(&err))),
+    };
+    // Also after a failure, as the target may have added it all the same.
+    match microphone::switch(session, false).await {
+        // With the session, the target's microphone is gone too.
+        Ok(()) | Err(CallError::SessionClosed) => {}
+        Err(err) => {
+            let reason = error_chain(&err);
+            tracing::warn!(%reason, "the target may still show a microphone");
+        }
+    }
+    recorded
+}
+
+/// A microphone of this computer that is open, but may not record yet; it closes when dropped.
+pub trait Input {
+    /// Starts to record it.
+    fn start(&self) -> eyre::Result<()>;
+}
+
+/// What the job needs to know of an [`Input`].
+struct Opened<I> {
+    input: I,
+    name: String,
+    /// Its samples per second.
+    rate: u32,
+}
+
+/// Opens the default microphone, which hands what it records to `sink`.
+fn open(sink: Sink) -> eyre::Result<Opened<system::Recording>> {
+    let system = System::connect()?;
+    let microphone = safety::select_microphone(system.default_microphone()?)
+        .map_err(|reason| eyre::eyre!(reason))?;
+    let Endpoint { name, rate, .. } = microphone.endpoint();
+    let (name, rate) = (name.clone(), *rate);
+    Ok(Opened {
+        input: system.record(&microphone, sink)?,
+        name,
+        rate,
+    })
+}
+
+/// Records from the microphone that `open` opens until the `voice` ends; fails once it gives nothing
+/// more.
+fn record<I: Input>(
+    voice: &Voice,
+    open: impl FnOnce(Sink) -> eyre::Result<Opened<I>>,
+    window: &WindowProxy,
+) -> eyre::Result<()> {
+    if !voice.is_open() {
+        return Ok(());
+    }
+    let (ring, mut recorded) = rtrb::RingBuffer::new(BLOCKS);
+    let signs = Arc::new(Signs::default());
+    let Opened { input, name, rate } = open(Sink {
+        ring,
+        signs: Arc::clone(&signs),
+        job: std::thread::current(),
+    })?;
+    let mut packets = Packets::new(rate)?;
+    if !voice.is_open() {
+        return Ok(());
+    }
+    signs.delivered();
+    input.start()?;
+    tracing::info!(microphone = %name, rate, "the microphone is on");
+
+    let mut last_loud = Instant::now();
+    let mut told = None;
+    while voice.is_open() {
+        if let Some(reason) = signs.failure.get() {
+            eyre::bail!("{name} failed: {reason}");
+        }
+        let Ok(block) = recorded.pop() else {
+            eyre::ensure!(!recorded.is_abandoned(), "the system ended the recording");
+            eyre::ensure!(
+                signs.since_delivery() < STALLED,
+                "nothing comes from {name} any more"
+            );
+            std::thread::park_timeout(NAP);
+            continue;
+        };
+        if block.recorded.elapsed() > MOST_AGE {
+            continue;
+        }
+        if block.samples().iter().any(|&sample| sample != 0.0) {
+            last_loud = Instant::now();
+        }
+        packets.take(&block, |packet| voice.send(packet))?;
+        let silent = last_loud.elapsed() >= SILENT;
+        if told != Some(silent) {
+            told = Some(silent);
+            let name = name.clone();
+            window.tell(UserEvent::Microphone(News::Heard { name, silent }));
+        }
+    }
+    Ok(())
+}
+
+/// How many samples a block has at most, and how many blocks wait for the job at most: a tenth of a
+/// second and more, whatever the microphone hands over at a time.
+const BLOCK: usize = 256;
+const BLOCKS: usize = 128;
+
+/// A part of the recording.
+struct Block {
+    /// When its first sample was recorded.
+    recorded: Instant,
+    length: usize,
+    samples: [f32; BLOCK],
+}
+
+impl Block {
+    fn samples(&self) -> &[f32] {
+        self.samples.get(..self.length).unwrap_or_default()
+    }
+}
+
+/// Where the system puts what it records, on a thread that must not wait.
+pub struct Sink {
+    ring: rtrb::Producer<Block>,
+    pub signs: Arc<Signs>,
+    job: Thread,
+}
+
+impl Sink {
+    /// Hands over `samples` that were recorded at this `rate`, the first of them so long `ago`, or all of
+    /// them just now where the system does not say; what there is no room for is lost.
+    pub fn write(
+        &mut self,
+        rate: u32,
+        ago: Option<Duration>,
+        mut samples: impl ExactSizeIterator<Item = f32>,
+    ) {
+        let now = Instant::now();
+        let ago = ago.unwrap_or_else(|| length(samples.len(), rate));
+        let mut recorded = now.checked_sub(ago).unwrap_or(now);
+        if samples.len() > 0 {
+            self.signs.delivered();
+        }
+        while samples.len() > 0 {
+            let mut block = Block {
+                recorded,
+                length: samples.len().min(BLOCK),
+                samples: [0.0; BLOCK],
+            };
+            for (place, sample) in block.samples.iter_mut().zip(&mut samples) {
+                *place = sample;
+            }
+            recorded += length(block.length, rate);
+            if self.ring.push(block).is_err() {
+                break;
+            }
+        }
+        self.job.unpark();
+    }
+}
+
+/// What the system's thread tells beside the recording.
+pub struct Signs {
+    opened: Instant,
+    /// When it last handed over something, in microseconds after `opened`.
+    delivered: AtomicU64,
+    /// Why the recording ended.
+    failure: OnceLock<String>,
+}
+
+impl Default for Signs {
+    fn default() -> Self {
+        Self {
+            opened: Instant::now(),
+            delivered: AtomicU64::new(0),
+            failure: OnceLock::new(),
+        }
+    }
+}
+
+impl Signs {
+    /// Notes that the recording ended for this `reason`.
+    #[cfg_attr(
+        all(target_os = "linux", not(test)),
+        expect(dead_code, reason = "a sound server only ends the recording")
+    )]
+    pub fn fail(&self, reason: impl std::fmt::Display) {
+        self.failure.get_or_init(|| reason.to_string());
+    }
+
+    fn delivered(&self) {
+        let now = u64::try_from(self.opened.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.delivered.store(now, Ordering::Relaxed);
+    }
+
+    fn since_delivery(&self) -> Duration {
+        let delivered = Duration::from_micros(self.delivered.load(Ordering::Relaxed));
+        self.opened.elapsed().saturating_sub(delivered)
+    }
+}
+
+/// Returns how long so many `samples` last at this `rate`.
+fn length(samples: usize, rate: u32) -> Duration {
+    Duration::from_secs(samples as u64) / rate
+}
+
+/// The recording on its way to the target: converted to the codec's rate, cut into packets and
+/// encoded.
+struct Packets {
+    encoder: VoiceEncoder,
+    /// `None` while the microphone runs at the codec's rate.
+    resampler: Option<Resampler<1>>,
+    rate: u32,
+    /// The samples that wait for the rest of their packet.
+    waiting: Vec<f32>,
+    /// How long what was taken in lasts beyond the packets made of it.
+    held: Duration,
+    /// When the oldest of that was recorded.
+    oldest: Instant,
+    /// When the last block ended.
+    end: Option<Instant>,
+}
+
+impl Packets {
+    /// Takes a recording at `rate`.
+    fn new(rate: u32) -> eyre::Result<Self> {
+        Ok(Self {
+            encoder: VoiceEncoder::new().map_err(eyre::Report::msg)?,
+            resampler: (rate != VOICE_RATE)
+                .then(|| Resampler::for_packets(rate, VOICE_RATE, VoiceEncoder::PACKET_SAMPLES))
+                .transpose()?,
+            rate,
+            waiting: Vec::new(),
+            held: Duration::ZERO,
+            oldest: Instant::now(),
+            end: None,
+        })
+    }
+
+    /// Takes in the next `block`, and hands each packet that it completes to `send`.
+    fn take(&mut self, block: &Block, mut send: impl FnMut(VoicePacket)) -> eyre::Result<()> {
+        // Nothing from before a gap goes into a packet with what comes after it.
+        let gap = self
+            .end
+            .map(|end| block.recorded.saturating_duration_since(end));
+        if gap.is_some_and(|gap| gap > GAP) {
+            self.waiting.clear();
+            self.held = Duration::ZERO;
+            if let Some(resampler) = &mut self.resampler {
+                resampler.reset();
+            }
+        }
+        if self.held.is_zero() {
+            self.oldest = block.recorded;
+        }
+        let time = length(block.length, self.rate);
+        let end = block.recorded + time;
+        self.end = Some(end);
+        self.held += time;
+
+        if let Some(resampler) = &mut self.resampler {
+            let (samples, _) = block.samples().as_chunks();
+            resampler.process(samples, |[sample]| self.waiting.push(sample));
+        } else {
+            self.waiting.extend_from_slice(block.samples());
+        }
+        let (packets, rest) = self.waiting.as_chunks::<{ VoiceEncoder::PACKET_SAMPLES }>();
+        for packet in packets {
+            let data = self.encoder.encode(packet).map_err(eyre::Report::msg)?;
+            let recorded = self.oldest;
+            send(VoicePacket { data, recorded });
+            // The packet took all there was from before this block.
+            self.held = self.held.saturating_sub(PACKET_TIME);
+            self.oldest = end.checked_sub(self.held).unwrap_or(end);
+        }
+        let taken = self.waiting.len() - rest.len();
+        self.waiting.drain(..taken);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use color_eyre::eyre::OptionExt as _;
+    use googletest::prelude::*;
+    use jetkvm_desktop_client::session::{Cipher, SessionOptions, VideoCodecs};
+    use jetkvm_desktop_device::{Device, DeviceOptions, Event};
+    use serde_json::json;
+    use tokio::sync::{mpsc, oneshot};
+
+    use super::*;
+
+    /// How long a step of a test may take before it counts as failed.
+    const STEP_LIMIT: Duration = Duration::from_secs(10);
+
+    /// What the job does, in this order.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Step {
+        Ask,
+        AddToTarget,
+        Open,
+        Start,
+        Close,
+        RemoveFromTarget,
+    }
+
+    /// Tells the test of each step, which then waits until the test lets it go on.
+    #[derive(Clone)]
+    struct Steps(mpsc::UnboundedSender<(Step, oneshot::Sender<()>)>);
+
+    impl Steps {
+        fn reach(&self, step: Step) -> oneshot::Receiver<()> {
+            let Self(steps) = self;
+            let (go, gone) = oneshot::channel();
+            steps.send((step, go)).ok();
+            gone
+        }
+    }
+
+    struct FakeInput(Steps);
+
+    impl Input for FakeInput {
+        fn start(&self) -> eyre::Result<()> {
+            let Self(steps) = self;
+            steps.reach(Step::Start).blocking_recv()?;
+            Ok(())
+        }
+    }
+
+    impl Drop for FakeInput {
+        fn drop(&mut self) {
+            let Self(steps) = self;
+            steps.reach(Step::Close).blocking_recv().ok();
+        }
+    }
+
+    /// The app's microphone in a session with a computer.
+    struct Trial {
+        microphone: Microphone,
+        news: mpsc::UnboundedReceiver<News>,
+        steps: Steps,
+        reached: mpsc::UnboundedReceiver<(Step, oneshot::Sender<()>)>,
+        sinks: mpsc::UnboundedReceiver<Sink>,
+        sink: mpsc::UnboundedSender<Sink>,
+        /// The position of each packet.
+        voice: mpsc::UnboundedReceiver<u64>,
+        /// Kept, as the session ends with it.
+        #[expect(dead_code, reason = "held, never read: dropping it ends the session")]
+        device: Device,
+    }
+
+    impl Trial {
+        async fn new() -> eyre::Result<Self> {
+            let mut device = Device::start(DeviceOptions {
+                computer: true,
+                ..DeviceOptions::default()
+            })
+            .await?;
+            let options = SessionOptions {
+                address: device.address().to_string().parse()?,
+                codecs: VideoCodecs {
+                    h265: true,
+                    h264: true,
+                },
+                video_from_computer: true,
+                cipher: Cipher::default(),
+                login: None,
+                statistics: false,
+                tap: None,
+            };
+            let (frames, _) = std::sync::mpsc::sync_channel(1);
+            let (sound, _) = std::sync::mpsc::sync_channel(1);
+            let (session, _) = Session::connect(options, frames, Some(sound)).await?;
+            let mut viewer = device.accept().await.ok_or_eyre("nobody came")?;
+
+            let (steps, reached) = mpsc::unbounded_channel();
+            let steps = Steps(steps);
+            let (heard, voice) = mpsc::unbounded_channel();
+            tokio::spawn({
+                let steps = steps.clone();
+                async move {
+                    while let Some(event) = viewer.next().await {
+                        match event {
+                            Event::Call(call) if call.method() == "guestMicrophoneSet" => {
+                                let on = call.params()["enabled"] == json!(true);
+                                let step = if on {
+                                    Step::AddToTarget
+                                } else {
+                                    Step::RemoveFromTarget
+                                };
+                                steps.reach(step).await.ok();
+                                call.succeed(&json!(null));
+                            }
+                            Event::Call(call) => call.succeed(&json!({"enabled": true})),
+                            Event::Voice(packet) => {
+                                heard.send(packet.position).ok();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            });
+            let (tell, news) = mpsc::unbounded_channel();
+            let window = WindowProxy::new(move |event| {
+                if let UserEvent::Microphone(news) = event {
+                    tell.send(news).ok();
+                }
+                Ok(())
+            });
+            let mut microphone = Microphone::new(window, tokio::runtime::Handle::current());
+            microphone.offer(session);
+            let (sink, sinks) = mpsc::unbounded_channel();
+            let mut trial = Self {
+                microphone,
+                news,
+                steps,
+                reached,
+                sinks,
+                sink,
+                voice,
+                device,
+            };
+            trial.hear().await?;
+            assert_that!(trial.microphone.view().switch, some(anything()));
+            Ok(trial)
+        }
+
+        fn turn_on(&mut self) {
+            let (steps, sink) = (self.steps.clone(), self.sink.clone());
+            let permission = steps.reach_later(Step::Ask);
+            self.microphone.start(permission, move |recorded| {
+                sink.send(recorded).ok();
+                steps.reach(Step::Open).blocking_recv()?;
+                Ok(Opened {
+                    input: FakeInput(steps),
+                    name: "Test".into(),
+                    rate: VOICE_RATE,
+                })
+            });
+        }
+
+        /// Waits until the job reaches its next step.
+        async fn next_step(&mut self) -> eyre::Result<(Step, oneshot::Sender<()>)> {
+            let next = tokio::time::timeout(STEP_LIMIT, self.reached.recv()).await?;
+            next.ok_or_eyre("no more steps")
+        }
+
+        /// Lets the job go on up to this step, and returns what holds it there.
+        async fn go_on_to(&mut self, step: Step) -> eyre::Result<oneshot::Sender<()>> {
+            loop {
+                let (reached, go) = self.next_step().await?;
+                if reached == step {
+                    return Ok(go);
+                }
+                go.send(()).ok();
+            }
+        }
+
+        /// Hands the microphone the next that its job tells the window.
+        async fn hear(&mut self) -> eyre::Result<()> {
+            let news = tokio::time::timeout(STEP_LIMIT, self.news.recv()).await?;
+            self.microphone.hear(news.ok_or_eyre("no more news")?);
+            Ok(())
+        }
+    }
+
+    impl Steps {
+        fn reach_later(
+            &self,
+            step: Step,
+        ) -> impl Future<Output = eyre::Result<()>> + Send + 'static {
+            let steps = self.clone();
+            async move { Ok(steps.reach(step).await?) }
+        }
+    }
+
+    /// Turned off at any step, it never starts to record afterwards.
+    /// The light stays on until the device is closed and the target's microphone gone, and until then
+    /// no other job begins.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn it_can_be_turned_off_at_any_step() -> eyre::Result<()> {
+        use Step::{AddToTarget, Ask, Close, Open, RemoveFromTarget, Start};
+        for (step, then) in [
+            (Ask, vec![]),
+            (AddToTarget, vec![RemoveFromTarget]),
+            (Open, vec![Close, RemoveFromTarget]),
+            (Start, vec![Close, RemoveFromTarget]),
+        ] {
+            let mut trial = Trial::new().await?;
+            trial.turn_on();
+            let held = trial.go_on_to(step).await?;
+            assert_that!(trial.microphone.light(), eq(Light::On));
+            trial.microphone.turn_off();
+            trial.turn_on();
+            held.send(()).ok();
+            for next in then {
+                let (reached, go) = trial.next_step().await?;
+                assert_that!(reached, eq(next), "after {step:?}");
+                assert_that!(trial.microphone.light(), eq(Light::Stopping));
+                assert_that!(trial.news.try_recv(), err(anything()), "at {next:?}");
+                go.send(()).ok();
+            }
+            trial.hear().await?;
+            assert_that!(trial.microphone.light(), eq(Light::Off), "after {step:?}");
+            assert_that!(trial.microphone.view().note, none());
+
+            trial.turn_on();
+            trial.go_on_to(Start).await?.send(()).ok();
+        }
+        Ok(())
+    }
+
+    /// The target hears what is fresh, and a device that fails is closed before the window says why.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn it_records_until_the_device_fails() -> eyre::Result<()> {
+        let mut trial = Trial::new().await?;
+        trial.turn_on();
+        trial.go_on_to(Step::Start).await?.send(()).ok();
+        let mut sink = trial.sinks.recv().await.ok_or_eyre("it was opened")?;
+        let old = Block {
+            recorded: Instant::now()
+                .checked_sub(2 * MOST_AGE)
+                .ok_or_eyre("the computer runs for longer")?,
+            length: BLOCK,
+            samples: [0.5; BLOCK],
+        };
+        sink.ring.push(old)?;
+        sink.write(VOICE_RATE, None, std::iter::repeat_n(0.5, 480));
+        trial.hear().await?;
+        let note = trial.microphone.view().note;
+        assert_that!(note, some(contains_substring("hears Test")));
+        tokio::time::timeout(STEP_LIMIT, trial.voice.recv()).await?;
+
+        sink.signs.fail("it was unplugged");
+        let close = trial.go_on_to(Step::Close).await?;
+        assert_that!(trial.microphone.light(), eq(Light::On));
+        close.send(()).ok();
+        trial.go_on_to(Step::RemoveFromTarget).await?.send(()).ok();
+        trial.hear().await?;
+        assert_that!(trial.microphone.light(), eq(Light::Off));
+        let note = trial.microphone.view().note;
+        assert_that!(note, some(contains_substring("it was unplugged")));
+        assert_that!(trial.voice.try_recv(), err(anything()));
+        Ok(())
+    }
+
+    /// A packet is as old as its oldest sample, also where the recording was interrupted for a moment.
+    #[test]
+    fn a_packet_is_as_old_as_its_oldest_sample() -> eyre::Result<()> {
+        let start = Instant::now();
+        let mut packets = Packets::new(VOICE_RATE)?;
+        let mut times = Vec::new();
+        for time in [0, 45, 50, 55] {
+            let block = Block {
+                recorded: start + Duration::from_millis(time),
+                length: 240,
+                samples: [0.1; BLOCK],
+            };
+            packets.take(&block, |packet| times.push(packet.recorded - start))?;
+        }
+        assert_that!(
+            times,
+            elements_are![eq(&Duration::ZERO), eq(&Duration::from_millis(50))]
+        );
+        Ok(())
+    }
+
+    /// At any rate, a recording becomes packets that follow on each other, each with the time of its
+    /// oldest sample, the first of them as soon as there is sound for it.
+    /// Nothing from before a gap is in a packet after it.
+    #[test]
+    fn a_recording_becomes_even_packets() -> eyre::Result<()> {
+        let start = Instant::now();
+        for rate in [16_000, 44_100, 48_000, 96_000] {
+            let mut packets = Packets::new(rate)?;
+            let count = usize::try_from(rate)? / 1_000;
+            let mut times = Vec::new();
+            // 995 ms, a millisecond at a time, and after a pause of a second 20 ms more
+            for time in (0..995).chain(1_995..2_015) {
+                let block = Block {
+                    recorded: start + Duration::from_millis(time),
+                    length: count,
+                    samples: [0.1; BLOCK],
+                };
+                packets.take(&block, |packet| times.push(packet.recorded - start))?;
+            }
+            let time = |index: usize| times.get(index).copied().unwrap_or_default();
+            let after = times.iter().position(|time| time.as_millis() >= 1_995);
+            let after = after.ok_or_eyre("no packet came after the pause")?;
+            // The filter looks 2 ms ahead at 16 kHz.
+            assert_that!(after, ge(98), "{rate} Hz");
+            assert_that!(time(after).as_millis(), eq(1_995), "{rate} Hz");
+            for index in 0..after {
+                let expected = PACKET_TIME * u32::try_from(index)?;
+                let off = time(index).abs_diff(expected);
+                // 44.1 samples do not fit into a millisecond.
+                assert_that!(off, le(Duration::from_millis(3)), "{rate} Hz, {index}");
+            }
+        }
+        Ok(())
+    }
+}

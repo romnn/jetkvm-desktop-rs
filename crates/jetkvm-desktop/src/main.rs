@@ -98,8 +98,8 @@ struct Options {
     /// client, so the preference holds there.
     #[arg(long)]
     cipher: Option<Cipher>,
-    /// Leaves the target's audio out: the client asks the device for none, and looks at
-    /// no sound device.
+    /// Leaves the target's audio out, and the microphone with it: the client asks the device for
+    /// neither, and looks at no sound device.
     #[arg(long)]
     no_audio: bool,
 }
@@ -182,6 +182,8 @@ pub enum UserEvent {
     Audio,
     /// Why the text copied last was not shared with the target, or that one is again.
     Clipboard(Option<&'static str>),
+    /// The job of the app's microphone, or the device that is asked about one, has something to tell.
+    Microphone(audio::microphone::News),
     /// The current session has new statistics, which it holds.
     Statistics,
     /// The current session takes input from now on.

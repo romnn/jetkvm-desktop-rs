@@ -1,14 +1,16 @@
 //! What the viewer shows besides the picture: why there is none and what helps, that the target
-//! takes no input, the password prompt, and the files on their way to the target.
+//! takes no input, that the microphone is on, the password prompt, and the files on their way to the
+//! target.
 
-use egui::{Align2, Color32, Id, Order, Ui, vec2};
+use egui::{Align2, Color32, Id, LayerId, Order, Rect, Ui, vec2};
 
 use jetkvm_desktop_client::guest::Progress;
 use jetkvm_desktop_client::state::GuestInput;
 
+use crate::audio::microphone::Light;
 use crate::guest::Transfer;
 use crate::side::snapshot::Absence;
-use crate::side::theme::{Face, Palette};
+use crate::side::theme::{Face, Palette, ink_on};
 
 /// How close to the viewer's top edge the pointer calls for the button that opens the side
 /// window, and how far away it lets go of it, in points.
@@ -76,6 +78,23 @@ pub fn missing_input(context: &egui::Context, input: GuestInput) -> f32 {
     painter.rect_filled(strip, 0.0, palette.raised);
     painter.galley(strip.center_top() + vec2(0.0, 8.0), galley, palette.ink);
     height
+}
+
+/// Says in a corner that the microphone is on, for as long as it may record.
+pub fn microphone(context: &egui::Context, light: Light) {
+    let Some(text) = light.text() else {
+        return;
+    };
+    let fill = Palette::of(egui::Theme::Dark).trouble;
+    let ink = ink_on(fill);
+    let layer = LayerId::new(Order::Foreground, Id::unique("microphone"));
+    let painter = context.layer_painter(layer);
+    let format = Face::Medium.format(13.0, ink);
+    let galley = painter.layout_job(egui::text::LayoutJob::single_section(text.into(), format));
+    let corner = context.content_rect().left_top() + vec2(8.0, 8.0);
+    let label = Rect::from_min_size(corner, galley.size() + vec2(20.0, 10.0));
+    painter.rect_filled(label, 8.0, fill);
+    painter.galley(corner + vec2(10.0, 5.0), galley, ink);
 }
 
 fn line(ui: &mut Ui, text: &str, face: Face, size: f32, color: Color32) {

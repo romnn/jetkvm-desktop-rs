@@ -22,7 +22,11 @@
 //! A computer the client is connected to directly says that it is none: it captures what it plays
 //! itself, and hears nothing of what plays here.
 //!
-//! A stream opens only on a [`SafeEndpoint`], which only [`select`] makes.
+//! The microphone has the same loop the other way round: a JetKVM's USB microphone, which repeats
+//! what the client sends.
+//! [`select_microphone`] judges it by the device it belongs to as well.
+//!
+//! A stream opens only on a [`SafeEndpoint`], which only those two make.
 
 use jetkvm_desktop_client::audio::UsbIdentity;
 
@@ -113,6 +117,11 @@ pub struct Identities {
 }
 
 impl Identities {
+    /// Those of a JetKVM whose settings nobody read.
+    const DEFAULT: Self = Self {
+        configured: DEFAULT_IDS,
+    };
+
     /// Whether `device` may be the connected JetKVM.
     pub fn matches(self, device: &Descriptor) -> bool {
         device.ids == self.configured
@@ -130,23 +139,27 @@ pub enum Hardware {
     /// A sound device attached to this computer by USB, as the USB device the output belongs
     /// to describes itself.
     LocalUsb(Descriptor),
-    /// Anything else, or anything not identified, for this reason.
+    /// Something that is known to be none of these, such as a Bluetooth headset or a virtual device, for
+    /// this reason.
     Other(String),
+    /// It could not be found out what it is, for this reason, so it may be on USB.
+    Unidentified(String),
 }
 
-/// An audio output, with what playing on it needs.
+/// An audio output or a microphone, with what a stream on it needs.
 #[derive(Debug)]
 pub struct Endpoint<K> {
-    /// What the platform opens the output by, pinned to it.
+    /// What the platform opens it by, pinned to it.
     pub key: K,
     /// Its name, for the settings.
     pub name: String,
-    /// The frames per second it plays.
+    /// Its frames per second.
     pub rate: u32,
     pub hardware: Hardware,
 }
 
-/// An output [`select`] found safe to play on.
+/// An output [`select`] found safe to play on, or a microphone [`select_microphone`] found safe to
+/// record from.
 #[derive(Debug)]
 pub struct SafeEndpoint<K>(Endpoint<K>);
 
@@ -170,9 +183,30 @@ pub fn select<K>(default: Option<Endpoint<K>>, guard: Guard) -> Result<SafeEndpo
             Err("the default output may be a JetKVM's sound card".into())
         }
         Hardware::LocalNotUsb | Hardware::LocalUsb(_) => Ok(SafeEndpoint(endpoint)),
-        Hardware::Other(reason) => Err(format!(
+        Hardware::Unidentified(reason) | Hardware::Other(reason) => Err(format!(
             "cannot tell whether the default output is a JetKVM's sound card: {reason}"
         )),
+    }
+}
+
+/// Decides whether to record from the system's default microphone; returns why not otherwise.
+///
+/// It is never a JetKVM's, not even of one that has nothing to do with the session, nor one that could
+/// not be identified.
+pub fn select_microphone<K>(default: Option<Endpoint<K>>) -> Result<SafeEndpoint<K>, String> {
+    let Some(endpoint) = default else {
+        return Err("this computer has no microphone".into());
+    };
+    match &endpoint.hardware {
+        Hardware::LocalUsb(device) if Identities::DEFAULT.matches(device) => {
+            Err("the default microphone may be a JetKVM's".into())
+        }
+        Hardware::Unidentified(reason) => Err(format!(
+            "cannot tell whether the default microphone is a JetKVM's: {reason}"
+        )),
+        Hardware::LocalUsb(_) | Hardware::LocalNotUsb | Hardware::Other(_) => {
+            Ok(SafeEndpoint(endpoint))
+        }
     }
 }
 
@@ -317,6 +351,31 @@ mod tests {
             assert_that!(select(Some(output), guard), ok(anything()));
         }
         Ok(())
+    }
+
+    #[test]
+    fn the_microphone_is_never_a_jetkvms() {
+        let select = |hardware| {
+            select_microphone(Some(Endpoint {
+                key: 7,
+                name: "Microphone".into(),
+                rate: 48_000,
+                hardware,
+            }))
+        };
+        let usb = |vendor, manufacturer| Hardware::LocalUsb(device(vendor, 0x5678, manufacturer));
+        for jetkvm in [
+            usb(0x1234, Some("JetKVM")),
+            Hardware::LocalUsb(device(DEFAULT_IDS.vendor, DEFAULT_IDS.product, None)),
+            Hardware::Unidentified("its USB device names no IDs".into()),
+        ] {
+            assert_that!(select(jetkvm), err(contains_substring("JetKVM's")));
+        }
+        let headset = Hardware::Other("it is a Bluetooth headset".into());
+        for microphone in [usb(0x1234, Some("Blue")), Hardware::LocalNotUsb, headset] {
+            assert_that!(select(microphone), ok(anything()));
+        }
+        assert_that!(select_microphone::<u32>(None), err(anything()));
     }
 
     /// A JetKVM attached later is recognized, other devices are not.

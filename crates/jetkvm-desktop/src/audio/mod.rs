@@ -1,5 +1,5 @@
 //! Plays the target's audio, which the device captures from its USB sound card, or which a
-//! computer the app is connected to directly captures itself.
+//! computer the app is connected to directly captures itself, and sends the user's [`microphone`].
 //!
 //! One thread plays the audio of one session after the other, each from a bounded queue of its
 //! own, so nothing of one session's audio reaches the next.
@@ -8,6 +8,7 @@
 //! See [ADR 13](../../../../adr/0013-audio-plays-only-where-it-cannot-loop.md).
 
 pub mod codec;
+pub mod microphone;
 mod player;
 mod playout;
 pub mod resample;

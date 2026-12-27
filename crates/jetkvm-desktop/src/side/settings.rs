@@ -9,6 +9,7 @@ use super::snapshot::{Action, Snapshot, Stream};
 use super::theme::{self, Face, Palette, mix};
 use super::view::{INSET, TEXT, floating, list, write, write_short};
 use crate::audio::AudioStatus;
+use crate::audio::microphone::Light;
 use crate::guest::{LOW_VIDEO_RATE, Services, video_rate_name};
 use crate::tv;
 use crate::ways::{Preference, Way};
@@ -27,8 +28,10 @@ struct Row<'a> {
 enum Value<'a> {
     Text(&'a str),
     Switch {
+        id: Id,
         on: bool,
-        change: fn(bool) -> Action,
+        /// Flips it.
+        action: Action,
     },
     Choice(Vec<Choice>),
     Button {
@@ -101,11 +104,13 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
         stream.push(Row {
             name: "Audio",
             value: Value::Switch {
+                id: Id::unique("audio"),
                 on: !snapshot.muted,
-                change: |on| Action::SetMuted(!on),
+                action: Action::SetMuted(!snapshot.muted),
             },
         });
     }
+    stream.extend(microphone(snapshot));
     stream.push(Row {
         name: "Scaling",
         value: Value::Choice(
@@ -125,11 +130,14 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
         value: Value::Text(&decoder),
     });
     group(ui, "Stream", stream, palette, actions);
-    if let Some(problem) = snapshot.clipboard_problem {
-        note(ui, problem, palette);
-    }
-    if let Some(problem) = audio_problem {
-        note(ui, &problem, palette);
+    let microphone = snapshot.microphone.note.as_deref();
+    let notes = [
+        snapshot.clipboard_problem,
+        audio_problem.as_deref(),
+        microphone,
+    ];
+    for text in notes.into_iter().flatten() {
+        note(ui, text, palette);
     }
     television(ui, snapshot, palette, actions);
 
@@ -137,14 +145,35 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
         let row = Row {
             name: "Always on top",
             value: Value::Switch {
+                id: Id::unique("on top"),
                 on,
-                change: Action::KeepOnTop,
+                action: Action::KeepOnTop(!on),
             },
         };
         group(ui, "Window", vec![row], palette, actions);
     }
     connection(ui, snapshot, palette, actions);
     ui.add_space(INSET);
+}
+
+/// The switch of the microphone, where the target can hear one.
+fn microphone(snapshot: &Snapshot) -> Option<Row<'static>> {
+    let id = snapshot.microphone.switch?;
+    let switch = |on, action| Value::Switch {
+        // A press that began on the switch of another session, or while this one would have done the
+        // opposite, is no click on it.
+        id: Id::unique(("microphone", id, on)),
+        on,
+        action,
+    };
+    Some(Row {
+        name: "Microphone",
+        value: match snapshot.microphone.light {
+            Light::Off => switch(false, Action::TurnMicrophoneOn(id)),
+            Light::On => switch(true, Action::TurnMicrophoneOff),
+            Light::Stopping => Value::Text("Turning off"),
+        },
+    })
 }
 
 /// Shows the address, and where there are two ways to the target, which one the user wants and
@@ -197,8 +226,9 @@ fn television(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut
     let mut rows = vec![Row {
         name: "Stream to a TV",
         value: Value::Switch {
+            id: Id::unique("stream to tv"),
             on: snapshot.tv_on,
-            change: Action::StreamToTvs,
+            action: Action::StreamToTvs(!snapshot.tv_on),
         },
     }];
     let hint = match &snapshot.tv {
@@ -333,9 +363,9 @@ fn group(
                     palette.quiet,
                 );
             }
-            Value::Switch { on, change } => {
-                if switch(ui, row, Id::unique(("switch", name)), on, palette) {
-                    actions.push(change(!on));
+            Value::Switch { id, on, action } => {
+                if switch(ui, row, id, on, palette) {
+                    actions.push(action);
                 }
             }
             Value::Choice(choices) => choose(ui, row, name, choices, palette, actions),

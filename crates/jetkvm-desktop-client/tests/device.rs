@@ -15,6 +15,7 @@ use jetkvm_desktop_client::guest::{
     drop_file,
 };
 use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage};
+use jetkvm_desktop_client::microphone::{self, Voice, VoicePacket};
 use jetkvm_desktop_client::rpc::RpcError;
 use jetkvm_desktop_client::session::{
     CallError, Cipher, CloseReason, ConnectError, EncodedFrame, Session, SessionEvent,
@@ -55,7 +56,9 @@ impl Client {
             tap: None,
         };
         let (frames, video) = std::sync::mpsc::sync_channel(8);
-        let (session, events) = Session::connect(options, frames, None).await?;
+        // The stand-in sends no sound, but takes the user's voice on the same line.
+        let (sound, _) = std::sync::mpsc::sync_channel(1);
+        let (session, events) = Session::connect(options, frames, Some(sound)).await?;
         Ok(Self {
             session,
             events,
@@ -299,6 +302,124 @@ async fn a_refused_call_tells_no_usb_identity() -> googletest::Result<()> {
         drop(viewer.next().await);
     });
     assert_that!(refused, err(matches_pattern!(CallError::Rpc(_))));
+    Ok(())
+}
+
+/// A computer without a JetKVM.
+fn computer() -> DeviceOptions {
+    DeviceOptions {
+        computer: true,
+        ..DeviceOptions::default()
+    }
+}
+
+/// Only an unknown method means that there is no microphone; an answer that nobody understands is
+/// told.
+#[gtest]
+#[tokio::test]
+async fn a_device_says_whether_it_takes_a_voice() -> googletest::Result<()> {
+    let mut device = Device::start(computer()).await?;
+    let (client, mut viewer) = session(&mut device).await?;
+    let mut ask = async |answer: Option<serde_json::Value>| {
+        let (offered, ()) = tokio::join!(microphone::is_offered(&client.session), async {
+            // Dropping the call refuses it.
+            if let Some(Event::Call(call)) = viewer.next().await
+                && let Some(answer) = answer
+            {
+                call.succeed(&answer);
+            }
+        });
+        offered
+    };
+    assert_that!(ask(Some(json!({"enabled": true}))).await, ok(eq(&true)));
+    assert_that!(ask(Some(json!({"enabled": false}))).await, ok(eq(&false)));
+    assert_that!(ask(None).await, ok(eq(&false)));
+    assert_that!(ask(Some(json!(null))).await, err(anything()));
+
+    // A JetKVM gets no line for it, so it is not even asked.
+    let mut device = Device::start(DeviceOptions::default()).await?;
+    let (client, _viewer) = session(&mut device).await?;
+    assert_that!(
+        microphone::is_offered(&client.session).await,
+        ok(eq(&false))
+    );
+    Ok(())
+}
+
+/// Sends a packet for each of `packets`, which all wait at once.
+fn speak(voice: &Voice, packets: std::ops::Range<u8>) {
+    for number in packets {
+        voice.send(VoicePacket {
+            data: Arc::from([number; 40]),
+            recorded: Instant::now(),
+        });
+    }
+}
+
+/// Returns the first byte and the position of the next packet of the voice.
+async fn heard(viewer: &mut Viewer) -> googletest::Result<(u8, u64)> {
+    let voice = match within(viewer.next()).await?.or_fail()? {
+        Event::Voice(voice) => Some(voice),
+        _ => None,
+    };
+    let voice = voice.or_fail()?;
+    let first = *voice.data.first().or_fail()?;
+    assert_that!(voice.data.as_ref(), eq([first; 40].as_slice()));
+    Ok((first, voice.position))
+}
+
+/// The packets of a voice arrive as they were sent, and what still waits as it ends never does.
+/// Those of the next voice follow on them, although they were recorded at the same time.
+#[gtest]
+#[tokio::test]
+async fn what_waits_as_the_voice_ends_is_never_sent() -> googletest::Result<()> {
+    let mut device = Device::start(computer()).await?;
+    let (client, mut viewer) = session(&mut device).await?;
+    let voice = client.session.open_voice();
+    speak(&voice, 0..5);
+    let (first, start) = heard(&mut viewer).await?;
+    assert_that!(first, eq(0));
+    for number in 1..5 {
+        let position = start + u64::from(number) * 480;
+        assert_that!(heard(&mut viewer).await?, eq((number, position)));
+    }
+
+    // The session's task does not run before the next await.
+    speak(&voice, 20..25);
+    voice.end();
+    let next = client.session.open_voice();
+    speak(&next, 40..41);
+    assert_that!(heard(&mut viewer).await?, eq((40, start + 5 * 480)));
+    Ok(())
+}
+
+/// The session ends the voice with it, whether or not anybody hears of its end.
+#[gtest]
+#[tokio::test]
+async fn the_voice_ends_with_the_session() -> googletest::Result<()> {
+    let mut device = Device::start(computer()).await?;
+    let (client, viewer) = session(&mut device).await?;
+    let voice = client.session.open_voice();
+    assert_that!(voice.is_open(), eq(true));
+    drop((device, viewer));
+    within(client.session.closed()).await?;
+    assert_that!(voice.is_open(), eq(false));
+    assert_that!(client.session.open_voice().is_open(), eq(false));
+    Ok(())
+}
+
+/// Another voice ends the one before.
+#[gtest]
+#[tokio::test]
+async fn there_is_one_voice_at_a_time() -> googletest::Result<()> {
+    let mut device = Device::start(computer()).await?;
+    let (client, mut viewer) = session(&mut device).await?;
+    let before = client.session.open_voice();
+    let voice = client.session.open_voice();
+    speak(&voice, 1..2);
+    let (first, _) = heard(&mut viewer).await?;
+    assert_that!(first, eq(1));
+    assert_that!(before.is_open(), eq(false));
     Ok(())
 }
 

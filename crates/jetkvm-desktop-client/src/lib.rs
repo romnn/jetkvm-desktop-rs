@@ -13,6 +13,7 @@ pub mod discovery;
 pub mod guest;
 pub mod hid;
 mod http;
+pub mod microphone;
 pub mod power;
 pub mod rpc;
 pub mod session;
