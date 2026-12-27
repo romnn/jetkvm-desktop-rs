@@ -211,15 +211,15 @@ jetkvm-desktop 192.168.1.50 --direct office.example.ts.net:8080
 
 - **The JetKVM stands in** whenever the direct connection fails or the target's desktop does not run,
   as in the BIOS, and gives way once the direct connection is back.
-  It also takes over when the target has not taken your keyboard and mouse directly for two seconds, until
-  you press <kbd>Reconnect</kbd> in the settings.
+  It does the same after two seconds in which Windows is locked or asks for permission.
+  When the target shows its picture but does not take your keyboard and mouse, the JetKVM stays until you
+  press <kbd>Reconnect</kbd> in the settings.
 - **Both programs need the same major version**, the first of the three numbers.
   Otherwise the viewer uses the JetKVM, and its settings say which of the two to update.
   After an update of OS Services, press <kbd>Reconnect</kbd> there.
 - **Power control** comes from the JetKVM meanwhile.
 - **Your keyboard and mouse** need one more step on a Wayland desktop or a Mac.
-  Without a JetKVM beside it, the settings name it for as long as it is missing; with one, they only say
-  that the direct connection does not take them.
+  The settings say how to allow them.
 - **Settings → Preferred** switches to the JetKVM by hand, until you change it back.
   The two lines below it say how each connection is doing.
 - **A target without a JetKVM** needs only its own address: `jetkvm-desktop office.example.ts.net:8080`.

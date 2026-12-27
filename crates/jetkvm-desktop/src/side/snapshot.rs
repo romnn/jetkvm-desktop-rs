@@ -193,10 +193,10 @@ impl WayState {
             Status::Connected { failure: None } => state("Waiting for a picture"),
             Status::Connecting {
                 failure: Some(reason),
-            }
-            | Status::Connected {
-                failure: Some(reason),
             } => with_problem("Reconnecting", reason),
+            Status::Connected {
+                failure: Some(reason),
+            } => with_problem("Waiting for a picture", reason),
             Status::Stopped { reason, .. } => Self {
                 gave_up: true,
                 ..with_problem("Disconnected", reason)
