@@ -365,7 +365,6 @@ When the target runs IP-KVM OS Services and has allowed the device, the window a
   the text goes there again.
   Through a JetKVM, that takes copying something else on your computer first.
 - **Copies dropped files** onto the target, into its Downloads folder.
-  Under Wayland the window gets no dropped files yet.
 - **Sets the rate of the target's video** under **Target video** in the settings.
   Over a slow path, such as the device's own Tailscale, the lower rate can keep the picture and
   the input from falling behind.

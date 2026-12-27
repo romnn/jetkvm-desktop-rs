@@ -23,6 +23,23 @@ mod stages;
 mod tv;
 mod ways;
 
+cfg_select! {
+    target_os = "linux" => {
+        mod wayland_drops;
+    }
+    _ => {
+        /// winit brings the dropped files itself.
+        mod wayland_drops {
+            pub fn watch(
+                _window: &winit::window::Window,
+                _event_loop: &winit::event_loop::ActiveEventLoop,
+                _dropped: impl Fn(std::path::PathBuf) + Send + 'static,
+            ) {
+            }
+        }
+    }
+}
+
 use std::path::PathBuf;
 use std::process::{ExitCode, Termination as _};
 use std::sync::Arc;
@@ -189,6 +206,8 @@ pub enum UserEvent {
     DeviceState(Arc<AtomicBool>),
     /// The state of this way's connection changed, whether or not it is in use.
     Status(Way, Status),
+    /// A file was dropped on the viewer under Wayland.
+    DroppedFile(PathBuf),
     /// A file drop progressed or ended.
     Transfer(TransferUpdate),
     /// The JetKVM takes calls, or its session ended.

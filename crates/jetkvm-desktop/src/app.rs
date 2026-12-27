@@ -48,7 +48,9 @@ use crate::side::snapshot::{
 use crate::side::{Graphics, Next, Side, SideWindow};
 use crate::tv::Tv;
 use crate::ways::{ByWay, Preference, Way};
-use crate::{Hardware, Playback, Preferences, UserEvent, graphics, prompts};
+use crate::{
+    Hardware, Playback, Preferences, UserEvent, WindowProxy, graphics, prompts, wayland_drops,
+};
 
 /// How long a redraw that has to wait for the GPU lets pass before it looks again.
 const GPU_POLL_INTERVAL: Duration = Duration::from_millis(1);
@@ -1443,7 +1445,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     /// Takes the windows down while the event loop still has its connection to the display,
-    /// which they, their surfaces and their clipboards use to the end.
+    /// which they and their surfaces use to the end.
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.side = Side::Closed;
         self.view = None;
@@ -1462,6 +1464,10 @@ impl ApplicationHandler<UserEvent> for App {
         ) {
             Ok((view, video_context)) => {
                 view.window.request_redraw();
+                let proxy = WindowProxy::from(self.proxy.clone());
+                wayland_drops::watch(&view.window, event_loop, move |file| {
+                    proxy.tell(UserEvent::DroppedFile(file));
+                });
                 self.view = Some(view);
                 let Some(broker) = self.broker.take() else {
                     return;
@@ -1534,6 +1540,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Status(way, status) => *self.statuses.of_mut(way) = status,
             UserEvent::Audio => {}
+            UserEvent::DroppedFile(path) => self.on_dropped_file(path),
             UserEvent::Transfer(update) => {
                 if let Some(transfer) = self
                     .transfers
