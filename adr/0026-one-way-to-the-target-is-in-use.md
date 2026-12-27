@@ -54,20 +54,21 @@ input, clipboard and files.
   Its first picture is on screen at once, and only a TV that plays needs another keyframe to start at.
   Once OS Services has said that it has no picture, only one decoded after it shows one again counts,
   as it may show another display by then.
-- **OS Services that takes no input waits for the user.**
+- **OS Services that takes no input while it shows a picture waits for the user.**
   After two seconds, the JetKVM is in use, and the direct way is tried again when the user asks for that,
   so the two never go back and forth.
   A shorter time is no reason, as OS Services loses the place of the mouse for a moment when a monitor
   changes.
   Neither is a screen that sleeps, where the mouse has none: what OS Services says about the mouse counts
   only while it shows a picture.
-- **A picture that is gone while OS Services takes no keyboard comes back by itself.**
+- **OS Services that has no picture and takes no keyboard does not wait for the user.**
   So it is while the computer is locked, while Windows asks for permission, or while another user has the
   screen: no key on the direct way helps there, unlike at a screen that sleeps, but one of the JetKVM's
   does.
-  After the same two seconds, the JetKVM is in use.
-  The direct way does not wait for the user, since this passes, while missing rights do not.
-  Its next session stands by, however long that takes, and is in use again once it works.
+  After the same two seconds, the app gives the direct session up, and the JetKVM is in use as soon as it
+  is connected.
+  The next direct session stands by for as long as OS Services reports this, and is in use once it works,
+  since the computer can recover without a change of its permissions.
 - **One address needs none of this.**
   Its session is in use as soon as it is connected, whether a JetKVM or OS Services answers there.
 

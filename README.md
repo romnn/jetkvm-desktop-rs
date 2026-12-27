@@ -211,8 +211,9 @@ jetkvm-desktop 192.168.1.50 --direct office.example.ts.net:8080
 
 - **The JetKVM stands in** whenever the direct connection fails or the target's desktop does not run,
   as in the BIOS, and gives way once the direct connection is back.
-  It also takes over when the target has not taken your keyboard and mouse directly for two seconds, until
-  you press <kbd>Reconnect</kbd> in the settings.
+  It does the same after two seconds in which Windows is locked or asks for permission.
+  When the target shows its picture but does not take your keyboard and mouse, the JetKVM stays until you
+  press <kbd>Reconnect</kbd> in the settings.
 - **Both programs need the same major version**, the first of the three numbers.
   Otherwise the viewer uses the JetKVM, and its settings say which of the two to update.
   After an update of OS Services, press <kbd>Reconnect</kbd> there.
