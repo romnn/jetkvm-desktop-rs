@@ -180,6 +180,8 @@ pub enum UserEvent {
     /// The current session's audio player reported something new, which the session's
     /// [`SessionAudio`] holds.
     Audio,
+    /// Why the text copied last was not shared with the target, or that one is again.
+    Clipboard(Option<&'static str>),
     /// The current session has new statistics, which it holds.
     Statistics,
     /// The current session takes input from now on.

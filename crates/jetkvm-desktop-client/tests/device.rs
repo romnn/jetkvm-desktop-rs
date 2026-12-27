@@ -11,7 +11,8 @@ use jetkvm_desktop_client::audio::UsbIdentity;
 use jetkvm_desktop_client::auth::{self, Login, LoginError};
 use jetkvm_desktop_client::discovery::{Kind, identify};
 use jetkvm_desktop_client::guest::{
-    FileDropError, FileOutcome, Progress, Terminal, TerminalOutput, clipboard_get, drop_file,
+    ClipboardStatus, FileDropError, FileOutcome, Progress, Terminal, TerminalOutput, clipboard_get,
+    drop_file,
 };
 use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage};
 use jetkvm_desktop_client::rpc::RpcError;
@@ -19,6 +20,7 @@ use jetkvm_desktop_client::session::{
     CallError, Cipher, CloseReason, ConnectError, EncodedFrame, Session, SessionEvent,
     SessionOptions, VideoCodecs,
 };
+use jetkvm_desktop_client::state::GuestInput;
 use jetkvm_desktop_device::{
     Device, DeviceOptions, Event, FILE_CHANNEL, HidInput, VideoFrame, Viewer,
 };
@@ -330,6 +332,46 @@ async fn the_state_of_the_video_is_followed() -> googletest::Result<()> {
     let state = within(state.wait_for(|state| state.video.ready)).await??;
     assert_that!(state.video.source, eq("guest"));
     assert_that!(state.video.height, eq(1080));
+    Ok(())
+}
+
+/// What a newer OS Services adds is ignored, what it leaves out is not there, and an outcome that this
+/// client does not know is a failure.
+#[gtest]
+#[tokio::test]
+async fn a_newer_service_is_understood() -> googletest::Result<()> {
+    let options = DeviceOptions {
+        computer: true,
+        ..DeviceOptions::default()
+    };
+    let mut device = Device::start(options).await?;
+    let (client, mut viewer) = session(&mut device).await?;
+    let mut state = client.session.device_state();
+    viewer.notify("monitorsChanged", &json!({"monitors": ["left", "right"]}));
+    let video = json!({
+        "ready": true, "source": "guest", "monitor": {"name": "left"},
+        "guestInput": {"keyboard": true, "touch": true}
+    });
+    viewer.notify("videoInputState", &video);
+    let video = within(state.wait_for(|state| state.video.ready))
+        .await??
+        .video
+        .clone();
+    let keyboard_alone = GuestInput {
+        keyboard: true,
+        mouse: false,
+    };
+    expect_that!(video.guest_input, some(eq(keyboard_alone)));
+    expect_that!(video.guest_clipboard, none());
+    expect_that!(video.guest_file, none());
+    expect_that!(video.offers_terminal(), eq(false));
+
+    let (content, ()) = tokio::join!(clipboard_get(&client.session), async {
+        if let Some(Event::Call(call)) = viewer.next().await {
+            call.succeed(&json!({"status": "picture", "format": "png"}));
+        }
+    });
+    expect_that!(content?.status, eq(ClipboardStatus::Failed));
     Ok(())
 }
 

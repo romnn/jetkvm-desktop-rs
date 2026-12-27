@@ -261,7 +261,12 @@ impl Link<'_> {
                 Attempt::Failed(err) => {
                     let reason = error_chain(&err);
                     tracing::warn!(?way, %reason, "connecting failed");
-                    (Next::Retry(reason), false)
+                    let next = match &err {
+                        // It ends for the same reasons as a session does.
+                        ConnectError::Ended(reason) => next_after(reason),
+                        _ => Next::Retry(reason),
+                    };
+                    (next, false)
                 }
             };
             self.failure = None;
@@ -689,7 +694,7 @@ fn takes_input(state: &DeviceState) -> Option<bool> {
     let video = &state.video;
     video.ready.then(|| {
         let input = video.guest_input;
-        input.is_none_or(|input| input.keyboard && input.mouse)
+        input.is_some_and(|input| input.keyboard && input.mouse)
     })
 }
 
@@ -1042,6 +1047,25 @@ mod tests {
             .await?
         }
 
+        /// Waits until the direct way has given up and the JetKVM's is in use, whichever comes first,
+        /// and returns why and what asks for another try.
+        async fn fallback(&mut self) -> googletest::Result<(String, oneshot::Sender<()>)> {
+            let (mut gave_up, mut in_use) = (None, None);
+            self.next(|event| {
+                match event {
+                    UserEvent::Status(Way::Direct, Status::Stopped { reason, reconnect }) => {
+                        gave_up = Some(reason).zip(reconnect);
+                    }
+                    UserEvent::Session { way, .. } => in_use = Some(way),
+                    _ => {}
+                }
+                (gave_up.is_some() && in_use.is_some()).then_some(())
+            })
+            .await?;
+            verify_that!(in_use, some(eq(Way::JetKvm)))?;
+            gave_up.or_fail()
+        }
+
         /// Waits until a session is put in use, and returns it if that is on `wanted`.
         async fn session(&mut self, wanted: Way) -> googletest::Result<Session> {
             let (way, session, output) = self
@@ -1194,29 +1218,29 @@ mod tests {
         Ok(())
     }
 
-    /// A computer whose mouse OS Services cannot move is controlled through the JetKVM; the window
-    /// learns why, and can ask for another try.
+    /// A computer is controlled through the JetKVM unless OS Services says that it takes the keyboard
+    /// and the mouse; the window learns why, and can ask for another try.
     #[gtest]
     #[tokio::test]
     async fn a_direct_way_without_input_is_not_used() -> googletest::Result<()> {
+        for input in [json!({"keyboard": true, "mouse": false}), json!(null)] {
+            falls_back_without(input).await?;
+        }
+        Ok(())
+    }
+
+    async fn falls_back_without(input: serde_json::Value) -> googletest::Result<()> {
         let jetkvm = StandIn::jetkvm().await?;
-        let mut direct = StandIn::os_services(any_port(), true, false).await?;
+        let state = json!({"ready": true, "source": "guest", "guestInput": input});
+        let mut direct = StandIn::start(any_port(), true, state).await?;
         let mut app = App::connect(jetkvm.address, Some(direct.address))?;
 
-        app.session(Way::JetKvm).await?;
-        let (reason, reconnect) = app
-            .next(|event| match event {
-                UserEvent::Status(Way::Direct, Status::Stopped { reason, reconnect }) => {
-                    Some((reason, reconnect))
-                }
-                _ => None,
-            })
-            .await?;
+        let (reason, reconnect) = app.fallback().await?;
         expect_that!(reason, contains_substring("keyboard and mouse"));
         expect_that!(direct.next().await?, eq(&Seen::Viewer));
         expect_that!(direct.next().await?, eq(&Seen::Left));
 
-        expect_that!(reconnect.or_fail()?.send(()), ok(eq(())));
+        expect_that!(reconnect.send(()), ok(eq(())));
         expect_that!(direct.next().await?, eq(&Seen::Viewer));
         Ok(())
     }
@@ -1236,26 +1260,41 @@ mod tests {
         let address = direct.address();
         let mut app = App::connect(jetkvm.address, Some(address))?;
 
-        let (reason, reconnect) = app
-            .next(|event| match event {
-                UserEvent::Status(Way::Direct, Status::Stopped { reason, reconnect }) => {
-                    Some((reason, reconnect))
-                }
-                _ => None,
-            })
-            .await?;
+        let (reason, reconnect) = app.fallback().await?;
         let expected = concat!(
             "OS Services on the target is version 999.0.0 and this viewer is ",
             env!("CARGO_PKG_VERSION"),
             ". Update the viewer"
         );
         expect_that!(reason, eq(expected));
-        drop(direct);
-        app.session(Way::JetKvm).await?;
 
+        direct.stop().await;
         let _updated = StandIn::os_services(address, true, true).await?;
-        expect_that!(reconnect.or_fail()?.send(()), ok(eq(())));
+        expect_that!(reconnect.send(()), ok(eq(())));
         app.session(Way::Direct).await?;
+        Ok(())
+    }
+
+    /// A viewer whose offer another one's overtook stops, as one that was sent away does.
+    ///
+    /// Otherwise the two would take the place from each other again and again.
+    #[gtest]
+    #[tokio::test]
+    async fn an_overtaken_viewer_stops() -> googletest::Result<()> {
+        let options = DeviceOptions {
+            computer: true,
+            overtakes: true,
+            ..DeviceOptions::default()
+        };
+        let device = Device::start(options).await?;
+        let mut app = App::connect(device.address(), None)?;
+        let reason = app
+            .next(|event| match event {
+                UserEvent::Status(_, Status::Stopped { reason, .. }) => Some(reason),
+                _ => None,
+            })
+            .await?;
+        expect_that!(reason, eq("another client took over the device"));
         Ok(())
     }
 

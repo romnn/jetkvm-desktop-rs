@@ -10,10 +10,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use jetkvm_desktop_client::guest::{
-    self, CLIPBOARD_MAX_BYTES, ClipboardStatus, Progress, VideoRate,
-};
-use jetkvm_desktop_client::session::Session;
+use jetkvm_desktop_client::guest::{self, ClipboardStatus, Progress, VideoRate};
+use jetkvm_desktop_client::session::{CallError, Session};
 use jetkvm_desktop_client::state::{GuestClipboard, VideoState};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::block_in_place;
@@ -51,6 +49,13 @@ impl Services {
     }
 }
 
+/// Why a text that was copied here does not reach the target.
+const TOO_LONG_HERE: &str = "The text copied on this computer is too long to share, so the target \
+                             keeps its own. About 64 KB fit.";
+/// Why a text that was copied on the target does not come back.
+pub const TOO_LONG_THERE: &str = "The text copied on the target is too long to share, so this computer \
+                              keeps its own. About 64 KB fit.";
+
 /// How often a running transfer reports progress.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -71,14 +76,19 @@ struct Usage<T> {
 }
 
 impl ClipboardSync {
-    pub fn new(runtime: &tokio::runtime::Handle) -> Self {
+    pub fn new(runtime: &tokio::runtime::Handle, proxy: EventLoopProxy<UserEvent>) -> Self {
         let usage = watch::Sender::new(Usage {
             focused: false,
             target: None,
         });
         match arboard::Clipboard::new() {
             Ok(local) => {
-                runtime.spawn(share_clipboard(local, usage.subscribe()));
+                let tell = move |problem| {
+                    if proxy.send_event(UserEvent::Clipboard(problem)).is_err() {
+                        tracing::debug!("a clipboard exchange after the window closed");
+                    }
+                };
+                runtime.spawn(share_clipboard(local, usage.subscribe(), tell));
             }
             Err(err) => tracing::warn!(%err, "no local clipboard; sharing is off"),
         }
@@ -102,9 +112,12 @@ impl ClipboardSync {
     }
 }
 
+/// Exchanges the clipboards as `usage` changes, and tells `tell` why a text was not shared, until one
+/// is again.
 async fn share_clipboard<T: Clipboard + Clone + PartialEq>(
     mut local: impl Clipboard,
     mut usage: watch::Receiver<Usage<T>>,
+    tell: impl Fn(Option<&'static str>),
 ) {
     let mut exchange = Exchange::new();
     let mut was_focused = false;
@@ -116,6 +129,7 @@ async fn share_clipboard<T: Clipboard + Clone + PartialEq>(
         let Some(mut target) = target else {
             continue;
         };
+        let told = exchange.problem;
         if focused {
             let moot = || usage.has_changed().unwrap_or(true);
             exchange.begin(&mut local, &mut target, moot).await;
@@ -127,6 +141,9 @@ async fn share_clipboard<T: Clipboard + Clone + PartialEq>(
                 () = exchange.end(&mut local, &mut target) => {}
             }
         }
+        if exchange.problem != told {
+            tell(exchange.problem);
+        }
     }
 }
 
@@ -134,8 +151,17 @@ async fn share_clipboard<T: Clipboard + Clone + PartialEq>(
 struct Held {
     /// Its text, empty while it holds none it gives away.
     text: String,
+    /// Whether that is only the beginning of its text.
+    cut: bool,
     /// Whether it is known to hold nothing at all, not even a picture or files.
     nothing: bool,
+}
+
+/// What became of a text for a clipboard.
+enum Put {
+    Taken,
+    TooLong,
+    Failed,
 }
 
 /// One side's clipboard.
@@ -143,8 +169,7 @@ trait Clipboard {
     /// Returns what it holds, or `None` when it cannot be read.
     async fn read(&mut self) -> Option<Held>;
 
-    /// Puts `text` on it, and returns whether it took it.
-    async fn put(&mut self, text: &str) -> bool;
+    async fn put(&mut self, text: &str) -> Put;
 }
 
 impl Clipboard for arboard::Clipboard {
@@ -152,16 +177,20 @@ impl Clipboard for arboard::Clipboard {
         let text = block_in_place(|| self.get_text());
         ready(text.ok().map(|text| Held {
             text,
+            cut: false,
             nothing: false,
         }))
     }
 
-    fn put(&mut self, text: &str) -> impl Future<Output = bool> {
+    fn put(&mut self, text: &str) -> impl Future<Output = Put> {
         let set = block_in_place(|| self.set_text(text));
-        ready(
-            set.inspect_err(|err| tracing::warn!(%err, "setting the local clipboard failed"))
-                .is_ok(),
-        )
+        ready(match set {
+            Ok(()) => Put::Taken,
+            Err(err) => {
+                tracing::warn!(%err, "setting the local clipboard failed");
+                Put::Failed
+            }
+        })
     }
 }
 
@@ -184,6 +213,7 @@ impl Clipboard for TargetClipboard {
         match content.status {
             ClipboardStatus::Ok | ClipboardStatus::Empty | ClipboardStatus::Denied => Some(Held {
                 nothing: content.holds_nothing(),
+                cut: content.truncated,
                 text: content.text,
             }),
             status => {
@@ -193,19 +223,20 @@ impl Clipboard for TargetClipboard {
         }
     }
 
-    async fn put(&mut self, text: &str) -> bool {
-        if !self.allows.write || text.len() > CLIPBOARD_MAX_BYTES {
-            return false;
+    async fn put(&mut self, text: &str) -> Put {
+        if !self.allows.write {
+            return Put::Failed;
         }
         match guest::clipboard_set(&self.session, text).await {
             Ok(ClipboardStatus::Ok) => {
                 tracing::debug!("clipboard sent to the target");
-                return true;
+                return Put::Taken;
             }
+            Err(CallError::TooLarge { .. }) => return Put::TooLong,
             Ok(status) => tracing::info!(?status, "the target did not take the clipboard"),
             Err(err) => tracing::warn!(%err, "sending the clipboard failed"),
         }
-        false
+        Put::Failed
     }
 }
 
@@ -219,6 +250,8 @@ struct Exchange<T> {
     before: Option<String>,
     /// The target of the last use, from which one with a new session differs.
     last: Option<T>,
+    /// Why the last text that was copied is not on both, if it is not.
+    problem: Option<&'static str>,
 }
 
 impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
@@ -227,6 +260,7 @@ impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
             shared: String::new(),
             before: None,
             last: None,
+            problem: None,
         }
     }
 
@@ -269,31 +303,40 @@ impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
     /// Without it, the text would later pass for the target's own and replace what was copied
     /// here meanwhile.
     async fn send(&mut self, text: &str, target: &mut T) -> bool {
-        let sent = target.put(text).await;
-        if sent {
-            self.before = Some(text.into());
-            self.shared = text.into();
+        match target.put(text).await {
+            Put::Taken => {
+                self.before = Some(text.into());
+                self.shared = text.into();
+                self.problem = None;
+                return true;
+            }
+            Put::TooLong => self.problem = Some(TOO_LONG_HERE),
+            Put::Failed => {}
         }
-        sent
+        false
     }
 
     /// Brings back what was copied on the target since the viewer came into use, as the focus
     /// leaves it.
     ///
-    /// What cannot be read or put here now comes back the next time.
+    /// What cannot be read or put here now comes back the next time, and what is too long never does.
     async fn end(&mut self, local: &mut impl Clipboard, target: &mut T) {
         // Without knowing what was there before, nothing tells whether the text is new.
         let Some(before) = &self.before else {
             return;
         };
-        let Some(Held { text, .. }) = target.read().await else {
+        let Some(Held { text, cut, .. }) = target.read().await else {
             return;
         };
-        if !text.is_empty() && text != *before {
-            if !local.put(&text).await {
+        // Of one that is cut, nothing tells whether it is new.
+        if cut {
+            self.problem = Some(TOO_LONG_THERE);
+        } else if !text.is_empty() && text != *before {
+            let Put::Taken = local.put(&text).await else {
                 return;
-            }
+            };
             self.shared = text;
+            self.problem = None;
         }
         self.before = None;
     }
@@ -445,6 +488,8 @@ mod tests {
         content: Arc<Mutex<Option<String>>>,
         /// Whether it says that it holds nothing.
         nothing: Arc<AtomicBool>,
+        /// The longest text that gets there and back.
+        limit: usize,
         /// The number of its session.
         session: u32,
     }
@@ -460,6 +505,7 @@ mod tests {
             Self {
                 content: Arc::new(Mutex::new(Some(text.into()))),
                 nothing: Arc::default(),
+                limit: usize::MAX,
                 session: 0,
             }
         }
@@ -482,14 +528,19 @@ mod tests {
     impl Clipboard for Text {
         fn read(&mut self) -> impl Future<Output = Option<Held>> {
             ready(self.get().map(|text| Held {
-                text,
+                cut: text.len() > self.limit,
+                text: text.chars().take(self.limit).collect(),
                 nothing: self.nothing.load(Ordering::Relaxed),
             }))
         }
 
-        fn put(&mut self, text: &str) -> impl Future<Output = bool> {
-            self.copy(text);
-            ready(true)
+        fn put(&mut self, text: &str) -> impl Future<Output = Put> {
+            ready(if text.len() > self.limit {
+                Put::TooLong
+            } else {
+                self.copy(text);
+                Put::Taken
+            })
         }
     }
 
@@ -498,6 +549,8 @@ mod tests {
         local: Text,
         target: Text,
         usage: watch::Sender<Usage<Text>>,
+        /// What the user was told last.
+        problem: Arc<Mutex<Option<&'static str>>>,
     }
 
     impl Shared {
@@ -508,11 +561,15 @@ mod tests {
                 focused: false,
                 target: None,
             });
-            tokio::spawn(share_clipboard(local.clone(), usage.subscribe()));
+            let problem = Arc::<Mutex<_>>::default();
+            let told = Arc::clone(&problem);
+            let tell = move |problem| *told.lock() = problem;
+            tokio::spawn(share_clipboard(local.clone(), usage.subscribe(), tell));
             Self {
                 local,
                 target,
                 usage,
+                problem,
             }
         }
 
@@ -563,6 +620,32 @@ mod tests {
         shared.set(true, true).await;
         shared.set(false, true).await;
         shared.assert("copied", "later");
+    }
+
+    /// A text that is too long stays where it was copied, on either side, and the user is told why until
+    /// one is shared again.
+    #[tokio::test]
+    async fn a_text_that_is_too_long_stays_where_it_is() {
+        let mut shared = Shared::new("", "a long one there");
+        shared.target.limit = 8;
+        shared.set(true, true).await;
+        assert_that!(*shared.problem.lock(), none());
+        // It begins like the one before.
+        shared.target.copy("a long one again");
+        shared.set(false, true).await;
+        shared.assert("", "a long one again");
+        assert_that!(*shared.problem.lock(), some(eq(TOO_LONG_THERE)));
+
+        shared.local.copy("a long one here");
+        shared.set(true, true).await;
+        shared.assert("a long one here", "a long one again");
+        assert_that!(*shared.problem.lock(), some(eq(TOO_LONG_HERE)));
+
+        shared.set(false, true).await;
+        shared.local.copy("short");
+        shared.set(true, true).await;
+        shared.assert("short", "short");
+        assert_that!(*shared.problem.lock(), none());
     }
 
     /// A session that comes back while the viewer is not in use leaves the local clipboard alone.

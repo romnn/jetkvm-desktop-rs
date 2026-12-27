@@ -119,6 +119,8 @@ pub struct App {
     /// Whether the viewer has the keyboard focus.
     focused: bool,
     clipboard: ClipboardSync,
+    /// Why the text copied last was not shared, if it was not.
+    clipboard_problem: Option<&'static str>,
     /// Takes the settings the user changed, to save them.
     changes: mpsc::UnboundedSender<Settings>,
     /// The settings file that does not have them all, and why, if that is so.
@@ -254,7 +256,8 @@ impl App {
         Self {
             machine: Machine::new(address.clone(), &proxy),
             focused: false,
-            clipboard: ClipboardSync::new(&runtime),
+            clipboard: ClipboardSync::new(&runtime, proxy.clone()),
+            clipboard_problem: None,
             changes,
             settings_unsaved: None,
             runtime,
@@ -488,6 +491,7 @@ impl App {
                 .session
                 .as_ref()
                 .map(|_| Services::of(&self.video_state)),
+            clipboard_problem: self.clipboard_problem,
             video_rate: self.video_rate.clone(),
             audio: self.audio.status(),
             muted: self.muted.load(Ordering::Relaxed),
@@ -1553,6 +1557,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Audio => {}
             #[cfg(target_os = "linux")]
             UserEvent::DroppedFile(path) => self.on_dropped_file(path),
+            UserEvent::Clipboard(problem) => self.clipboard_problem = problem,
             UserEvent::Transfer(update) => {
                 if let Some(transfer) = self
                     .transfers

@@ -16,7 +16,7 @@ use super::snapshot::{Absence, Picture, Snapshot, Stream, WayState, Ways};
 use super::theme;
 use super::view::View;
 use crate::audio::{AudioStatus, Output};
-use crate::guest::Services;
+use crate::guest::{Services, TOO_LONG_THERE};
 use crate::machine::{Controls, Question, QuestionId};
 use crate::tv;
 use crate::ways::Preference;
@@ -132,6 +132,7 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
             last: None,
         },
         services: connected.then_some(Services::Connected),
+        clipboard_problem: None,
         video_rate: (state != State::WithoutJetkvm).then_some(VideoRate::Automatic),
         audio: Some(AudioStatus {
             enabled: Some(true),
@@ -281,6 +282,7 @@ fn draw_the_side_window() -> eyre::Result<()> {
             reason: TvError::PinExpired,
         });
     });
+    fails.clipboard_problem = Some(TOO_LONG_THERE);
     fails.tvs_unforgotten = Some("another window of this app has the TVs".into());
     let mut unsaved = normal.clone();
     unsaved.settings_unsaved = Some(

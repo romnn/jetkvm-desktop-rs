@@ -27,12 +27,16 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{self, Message};
 
+use crate::DeviceOptions;
 use crate::hid::{HANDSHAKE, HidInput};
 use crate::login::Lock;
 use crate::viewer::{Call, Command, Event, FILE_CHANNEL, VideoFrame, Viewer};
 
 /// The WebSocket close code of a login that expired.
 const LOGIN_EXPIRED: u16 = 4003;
+
+/// The WebSocket close code for a viewer that another one overtook.
+const TAKEN_OVER: u16 = 4409;
 
 /// How long a viewer that was taken over has to leave.
 const LEAVE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -46,19 +50,17 @@ pub(crate) struct Seat {
     /// does.
     pub(crate) source: Option<&'static str>,
     version: String,
+    overtakes: bool,
 }
 
 impl Seat {
-    pub(crate) fn new(
-        entered: mpsc::UnboundedSender<Viewer>,
-        computer: bool,
-        version: String,
-    ) -> Self {
+    pub(crate) fn new(entered: mpsc::UnboundedSender<Viewer>, options: &DeviceOptions) -> Self {
         Self {
             taken: Mutex::default(),
             entered,
-            source: computer.then_some("guest"),
-            version,
+            source: options.computer.then_some("guest"),
+            version: options.version.clone(),
+            overtakes: options.overtakes,
         }
     }
 
@@ -125,6 +127,9 @@ pub(crate) async fn serve(stream: TcpStream, lock: Arc<Lock>, seat: &Seat) -> ey
             Some(Err(_)) | None => return Ok(()),
         }
     };
+    if seat.overtakes {
+        return close(signaling, TAKEN_OVER.into(), String::new()).await;
+    }
     let mut rtc = Box::new(
         Rtc::builder()
             // A viewer hears of it this often even while it sends no video, as from OS Services.
@@ -159,6 +164,17 @@ pub(crate) async fn serve(stream: TcpStream, lock: Arc<Lock>, seat: &Seat) -> ey
         leave_by: None,
     };
     session.run().await
+}
+
+/// Closes `signaling` with this code and reason.
+async fn close(
+    mut signaling: WebSocketStream<TcpStream>,
+    code: CloseCode,
+    reason: String,
+) -> eyre::Result<()> {
+    let reason = reason.into();
+    signaling.close(Some(CloseFrame { code, reason })).await?;
+    Ok(())
 }
 
 /// Answers the upgrade to the signaling WebSocket.
@@ -274,9 +290,9 @@ impl Session {
                     Command::FallSilent => return std::future::pending().await,
                     Command::ExpireLogin => {
                         self.lock.expire();
-                        return self.close(LOGIN_EXPIRED.into(), String::new()).await;
+                        return close(self.signaling, LOGIN_EXPIRED.into(), String::new()).await;
                     }
-                    Command::Fail(reason) => return self.close(CloseCode::Error, reason).await,
+                    Command::Fail(reason) => return close(self.signaling, CloseCode::Error, reason).await,
                 },
                 message = self.signaling.next() => match message {
                     Some(Ok(Message::Text(signal))) => {
@@ -296,15 +312,6 @@ impl Session {
                 },
             }
         }
-    }
-
-    /// Closes signaling with this code and reason.
-    async fn close(mut self, code: CloseCode, reason: String) -> eyre::Result<()> {
-        let reason = reason.into();
-        self.signaling
-            .close(Some(CloseFrame { code, reason }))
-            .await?;
-        Ok(())
     }
 
     fn receive(&mut self, packet: &[u8], source: SocketAddr) -> eyre::Result<()> {
