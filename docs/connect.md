@@ -66,7 +66,7 @@ The original OS Services takes no direct connections.
   There is no picture of the lock screen, or while Windows asks whether an app may make changes, and
   programs that run as an administrator take no input.
   Do not lock the computer from the viewer: someone has to unlock it there, or through a JetKVM.
-  [The guide of OS Services](https://github.com/romnn/os-services/blob/main/docs/direct.md#on-windows)
+  [The guide of OS Services](https://github.com/romnn/os-services/blob/main/docs/direct.md#what-to-know-on-windows)
   says how to keep it from locking itself.
 
 ## Through a JetKVM

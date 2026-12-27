@@ -90,7 +90,7 @@ jetkvm-desktop machine terminal office
 ```
 
 - **Directly,** OS Services has to be started there
-  [with `--terminal`](https://github.com/romnn/os-services/blob/main/docs/direct.md#terminal).
+  [with `--terminal`](https://github.com/romnn/os-services/blob/main/docs/direct-details.md#terminal).
 - **With both addresses in the settings file,** the terminal goes through the JetKVM, and a window
   with a direct connection stays open.
   To open the shell directly, name the computer's own address, such as `100.64.0.7:8080`.

@@ -55,7 +55,7 @@ Whether there is a switch depends on the connection:
 
 - **Directly to Linux:** yes.
   Choose the microphone **jetkvm-desktop** in the program there.
-  [The guide of OS Services](https://github.com/romnn/os-services/blob/main/docs/direct.md#microphone)
+  [The guide of OS Services](https://github.com/romnn/os-services/blob/main/docs/direct-details.md#microphone)
   says what that computer needs.
 - **Directly to a Mac or Windows:** no, because only an installed driver can add a microphone there.
 - **Through a JetKVM:** yes, once its USB microphone is on.

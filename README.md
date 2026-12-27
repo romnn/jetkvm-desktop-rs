@@ -70,7 +70,7 @@ Not for:
 - **Administering Windows without a JetKVM.**
   Windows keeps some things from the direct way: its lock screen, its questions whether an app may
   make changes, and the windows of programs that run as an administrator.
-  [The guide of OS Services](https://github.com/romnn/os-services/blob/main/docs/direct.md#on-windows)
+  [The guide of OS Services](https://github.com/romnn/os-services/blob/main/docs/direct.md#what-to-know-on-windows)
   has the details.
 - **Music through a JetKVM**, whose sound has speech quality and
   [does not play on Bluetooth](docs/sound.md#why-a-jetkvm-may-stay-silent).
@@ -115,8 +115,9 @@ Nobody has used the viewer on [some of these systems](#not-tried-yet) yet.
 
 2. On the other computer, install OS Services.
 
-   **On Windows,** download `windows-x86_64-setup.exe`, or `windows-arm64-setup.exe` for ARM, from
-   its [latest release](https://github.com/romnn/os-services/releases/latest), and run it.
+   **On Windows,** download the file that ends in `windows_amd64_setup.exe`, or in
+   `windows_arm64_setup.exe` for ARM, from its
+   [latest release](https://github.com/romnn/os-services/releases/latest), and run it.
 
    **On Linux or a Mac,** use [Homebrew](https://brew.sh):
 
@@ -124,7 +125,7 @@ Nobody has used the viewer on [some of these systems](#not-tried-yet) yet.
    brew install romnn/tap/os-services
    ```
 
-   **On Linux,** run these commands too, then sign out and in again:
+   **On Linux,** run these commands too, then restart the computer:
 
    ```bash
    # Lets it see the screen
@@ -135,8 +136,8 @@ Nobody has used the viewer on [some of these systems](#not-tried-yet) yet.
    sudo "$(command -v ipkvm-os-services)" --install-linux-input-access
    ```
 
-   [Its guide](https://github.com/romnn/os-services/blob/main/docs/direct.md#with-homebrew) says
-   what else these commands allow, and how to do without Homebrew.
+   [Its guide](https://github.com/romnn/os-services/blob/main/docs/direct.md#on-linux) says what
+   else these commands allow, and how to do without Homebrew.
 
 > [!WARNING]
 > After the next step, every computer in your Tailscale network can see and control the other computer,
@@ -177,6 +178,9 @@ Nobody has used the viewer on [some of these systems](#not-tried-yet) yet.
    ```bash
    jetkvm-desktop 100.64.0.7:8080
    ```
+
+If there is no picture, the guide of OS Services says
+[what its log means](https://github.com/romnn/os-services/blob/main/docs/troubleshooting.md#a-direct-connection-does-not-work).
 
 ## Connect through a JetKVM
 
