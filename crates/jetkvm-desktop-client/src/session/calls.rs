@@ -298,19 +298,24 @@ mod tests {
     #[test]
     fn oversized_requests_are_refused_at_admission() {
         let mut calls = Calls::default();
-        let (reply, mut answer) = oneshot::channel();
-        let text = "x".repeat(MAX_MESSAGE_BYTES);
-        calls.admit(
-            "guestClipboardSet",
-            &json!({ "text": text }),
-            reply,
-            permit(),
-            Instant::now(),
-        );
-        assert_that!(
-            answer.try_recv(),
-            ok(err(matches_pattern!(CallError::TooLarge { .. })))
-        );
+        // The second one is too large only with its escapes.
+        for text in [
+            "x".repeat(MAX_MESSAGE_BYTES),
+            "\n".repeat(MAX_MESSAGE_BYTES / 2),
+        ] {
+            let (reply, mut answer) = oneshot::channel();
+            calls.admit(
+                "guestClipboardSet",
+                &json!({ "text": text }),
+                reply,
+                permit(),
+                Instant::now(),
+            );
+            assert_that!(
+                answer.try_recv(),
+                ok(err(matches_pattern!(CallError::TooLarge { .. })))
+            );
+        }
         assert_that!(calls.next_deadline(), none());
     }
 }

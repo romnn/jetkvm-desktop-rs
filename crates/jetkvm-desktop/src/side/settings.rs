@@ -125,6 +125,9 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
         value: Value::Text(&decoder),
     });
     group(ui, "Stream", stream, palette, actions);
+    if let Some(problem) = snapshot.clipboard_problem {
+        note(ui, problem, palette);
+    }
     if let Some(problem) = audio_problem {
         note(ui, &problem, palette);
     }

@@ -53,6 +53,7 @@ async fn main() -> eyre::Result<()> {
         original.status,
         original.text.len()
     );
+    eyre::ensure!(!original.truncated, "that is too long to be restored");
     let marker = "jetkvm-desktop-rs clipboard test";
     println!(
         "clipboard set: {:?}",

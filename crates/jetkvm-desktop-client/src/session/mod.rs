@@ -96,7 +96,7 @@ const MAX_REQUESTS: usize = 32;
 
 /// The largest data channel message str0m sends when the answer advertises no limit,
 /// which the device's does not.
-const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 
 /// How long OS Services may be silent before the session ends.
 ///

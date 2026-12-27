@@ -371,6 +371,7 @@ When the target runs IP-KVM OS Services and has allowed the device, the window a
 - **Shares the clipboard.**
   Text copied on your computer reaches the target while the window has the focus, and text copied
   on the target meanwhile comes back when the window loses it.
+  A text of more than about 64 KB stays where it is, and the settings say so.
   When a direct connection comes back and nothing is on the target's clipboard, as after a restart,
   the text goes there again.
   Through a JetKVM, that takes copying something else on your computer first.

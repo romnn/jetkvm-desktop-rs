@@ -26,6 +26,8 @@ pub struct Snapshot {
     pub machine: Controls,
     /// `None` without a session.
     pub services: Option<Services>,
+    /// Why the text copied last was not shared with the target, if it was not.
+    pub clipboard_problem: Option<&'static str>,
     /// The rate the device asks OS Services for, where the device has that setting.
     pub video_rate: Option<VideoRate>,
     pub audio: Option<AudioStatus>,

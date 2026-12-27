@@ -14,11 +14,8 @@ use tokio::io::AsyncReadExt as _;
 
 use crate::session::{
     CallError, ChannelClosed, ChannelEnd, ChannelMessage, ChannelReceiver, ChannelSender,
-    CloseReason, DataChannel, Delivery, InboxShare, RPC_TIMEOUT, Session,
+    CloseReason, DataChannel, Delivery, InboxShare, MAX_MESSAGE_BYTES, RPC_TIMEOUT, Session,
 };
-
-/// The largest clipboard text the device relays, in bytes of UTF-8.
-pub const CLIPBOARD_MAX_BYTES: usize = 65_528;
 
 /// The data channel label the device serves the guest terminal on.
 const TERMINAL_LABEL: &str = "guest-terminal";
@@ -60,7 +57,7 @@ pub struct ClipboardContent {
     /// The text.
     #[serde(default)]
     pub text: String,
-    /// Whether the text was cut at [`CLIPBOARD_MAX_BYTES`].
+    /// Whether the text is only the beginning of the one there, which is too long to be sent.
     #[serde(default)]
     pub truncated: bool,
     #[serde(default)]
@@ -92,14 +89,18 @@ pub async fn clipboard_get(session: &Session) -> Result<ClipboardContent, CallEr
 ///
 /// # Errors
 ///
-/// Returns [`CallError`] when the device rejects the text, for example because it is
-/// longer than [`CLIPBOARD_MAX_BYTES`], or the session ends.
+/// Returns [`CallError::TooLarge`] when the text does not fit one message, and another
+/// [`CallError`] when the device rejects it or the session ends.
 pub async fn clipboard_set(session: &Session, text: &str) -> Result<ClipboardStatus, CallError> {
     #[derive(Deserialize)]
     struct Answer {
         status: ClipboardStatus,
     }
     let result = session
+    // Escaped for the message, it only gets longer, so a huge one need not be encoded to see that.
+    if text.len() > MAX_MESSAGE_BYTES {
+        return Err(CallError::TooLarge { bytes: text.len() });
+    }
         .call("guestClipboardSet", json!({"text": text}))
         .await?;
     let Answer { status } = serde_json::from_value(result).map_err(CallError::Answer)?;
