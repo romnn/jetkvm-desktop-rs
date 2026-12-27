@@ -118,6 +118,7 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         },
         machine: Controls {
             offers: connected.then_some(offers),
+                wakes: false,
             enabled: true,
             question: None,
             power: Some(true),

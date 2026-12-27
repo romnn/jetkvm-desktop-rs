@@ -49,12 +49,10 @@ const fn stable_session(way: Way) -> Duration {
 /// What the connection is doing, for the status display.
 #[derive(Debug)]
 pub enum Status {
-    /// Connecting for the first time or after a failure.
-    Connecting,
-    /// Connected and streaming.
-    Connected,
-    /// Waiting before the next attempt.
-    Retrying { after: Duration, reason: String },
+    /// Connecting, or waiting to do so again after `failure`.
+    Connecting { failure: Option<String> },
+    /// Connected, after `failure` until a picture shows that this time it works.
+    Connected { failure: Option<String> },
     /// Not reconnecting until the user answers `reconnect`.
     Stopped {
         reason: String,
@@ -153,6 +151,7 @@ pub async fn run(options: Options, video_context: VideoContext, window: WindowPr
         address,
         preference: preference.clone(),
         needs_h264: tv.needs_h264.clone(),
+        failure: None,
         shared: &shared,
     };
     let switch = Switch::new(decoder, player, window, in_use).run(
@@ -222,6 +221,8 @@ struct Link<'a> {
     address: DeviceAddress,
     preference: watch::Receiver<Preference>,
     needs_h264: watch::Receiver<bool>,
+    /// Why the last attempt failed, which the window shows until there is something better.
+    failure: Option<String>,
     shared: &'a Shared,
 }
 
@@ -236,9 +237,7 @@ impl Link<'_> {
         loop {
             let way = self.way;
             let wanted = |preference: &Preference| way.is_wanted(*preference);
-            if self.preference.wait_for(wanted).await.is_err()
-                || self.show(Status::Connecting).is_err()
-            {
+            if self.preference.wait_for(wanted).await.is_err() || self.show_connecting().is_err() {
                 return;
             }
             let attempt = self.attempt(login.clone()).await;
@@ -269,6 +268,7 @@ impl Link<'_> {
                     (Next::Retry(reason), false)
                 }
             };
+            self.failure = None;
             match next {
                 Next::Again => {}
                 Next::Retry(reason) => {
@@ -276,11 +276,8 @@ impl Link<'_> {
                     if stable {
                         retry = FIRST_RETRY;
                     }
-                    let status = Status::Retrying {
-                        after: retry,
-                        reason,
-                    };
-                    if self.show(status).is_err() {
+                    self.failure = Some(reason);
+                    if self.show_connecting().is_err() {
                         return;
                     }
                     // Whatever the user chooses meanwhile takes effect at once.
@@ -311,6 +308,11 @@ impl Link<'_> {
         }
     }
 
+    fn show_connecting(&self) -> Result<(), WindowGone> {
+        let failure = self.failure.clone();
+        self.show(Status::Connecting { failure })
+    }
+
     /// Shows `status` in the window.
     fn show(&self, status: Status) -> Result<(), WindowGone> {
         let event = UserEvent::Status(self.way, status);
@@ -338,7 +340,7 @@ impl Link<'_> {
             // The password lives only for its one login, not through the waits that follow.
             let outcome = {
                 let password = answer.await.map_err(|_| WindowGone)?;
-                self.show(Status::Connecting)?;
+                self.show_connecting()?;
                 auth::login(&self.address, &password).await
             };
             let refused = match outcome {
@@ -485,9 +487,10 @@ impl Link<'_> {
             match event {
                 Some(SessionEvent::Connected) => {
                     connected_at.get_or_insert_with(Instant::now);
+                    let failure = self.failure.clone();
                     shared
                         .window
-                        .tell(UserEvent::Status(way, Status::Connected));
+                        .tell(UserEvent::Status(way, Status::Connected { failure }));
                     if way == Way::JetKvm {
                         shared.offer(way, session, &mut media, false);
                     }
@@ -1109,6 +1112,39 @@ mod tests {
                 .await?;
             expect_that!(app.hardware.is_none(), eq(alone));
         }
+        Ok(())
+    }
+
+    /// Why a computer cannot serve stays in the window while it is tried again, although each attempt
+    /// connects before it fails.
+    #[gtest]
+    #[tokio::test]
+    async fn a_failure_shows_until_something_better() -> googletest::Result<()> {
+        let mut device = Device::start(DeviceOptions::default()).await?;
+        let mut app = App::connect(device.address(), None)?;
+        let mut failures = JoinSet::new();
+        failures.spawn(async move {
+            while let Some(mut viewer) = device.accept().await {
+                if matches!(viewer.next().await, Some(Event::Ready)) {
+                    viewer.fail("the screen cannot be captured");
+                }
+            }
+        });
+        let mut shown = Vec::new();
+        for _ in 0..6 {
+            let status = app
+                .next(|event| match event {
+                    UserEvent::Status(_, status) => Some(status),
+                    _ => None,
+                })
+                .await?;
+            let (Status::Connecting { failure } | Status::Connected { failure }) = status else {
+                return fail!("expected another attempt and got {status:?}");
+            };
+            shown.push(failure);
+        }
+        expect_that!(shown[..2], each(none()));
+        expect_that!(shown[2..], each(some(eq("the screen cannot be captured"))));
         Ok(())
     }
 

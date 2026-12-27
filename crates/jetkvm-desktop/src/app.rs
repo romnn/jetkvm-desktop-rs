@@ -42,7 +42,7 @@ use crate::measure::{Counts, Latency, Meter, Shown, Timing, milliseconds};
 use crate::pipeline::{DecoderOutput, Fate, PictureReport, ReadyFrame};
 use crate::reach::{Drag, Reach};
 use crate::side::history::{History, Values};
-use crate::side::snapshot::{Action, Snapshot, Stream, WayState, Ways, device_problem};
+use crate::side::snapshot::{Absence, Action, Snapshot, Stream, WayState, Ways, device_problem};
 use crate::side::{Graphics, Next, Side, SideWindow};
 use crate::tv::Tv;
 use crate::ways::{ByWay, Preference, Way};
@@ -157,7 +157,7 @@ struct View {
     /// How often the surface was configured again, for the latency log.
     reconfigures: u32,
     video: VideoRenderer,
-    /// The height below the picture that is taken, in pixels.
+    /// The height that is taken below the picture, in pixels, as of the last frame.
     below: f32,
     egui: egui::Context,
     egui_input: egui_winit::State,
@@ -255,8 +255,8 @@ impl App {
             direct,
             preference: watch::Sender::default(),
             statuses: ByWay {
-                direct: Status::Connecting,
-                jetkvm: Status::Connecting,
+                direct: Status::Connecting { failure: None },
+                jetkvm: Status::Connecting { failure: None },
             },
             way: None,
             session: None,
@@ -352,6 +352,10 @@ impl App {
             video, video_rate, ..
         }) = shown
         {
+            // The one drawn last shows no more, also once the target has a picture again.
+            if Absence::of(&video).is_some() {
+                self.picture = None;
+            }
             self.video_state = video;
             self.video_rate = video_rate;
         }
@@ -622,41 +626,55 @@ impl App {
         });
         // Without a button to release, the report would only wake a target that sleeps.
         if held != MouseButtons::default() {
-            self.send_pointer(true);
+            self.send_release();
         }
     }
 
-    /// Returns the part of the window whose moves go to the target, and the positions they reach.
-    ///
-    /// There is none until the session takes input and its first picture is on screen: until then
-    /// the window can still have the size of a picture from the session before, which may have
-    /// shown another monitor.
-    /// Where the device says that there is no picture, any move will do, as it may wake the target.
-    fn pointer_area(&self) -> Option<(Viewport, Reach)> {
-        let view = self.view.as_ref().filter(|_| self.input_ready)?;
-        match self.picture {
-            Some(picture) => Some((view.viewport()?, picture.reach)),
-            None if self.video_state.error.is_some() => Some((view.area(), Reach::ALL)),
-            None => None,
-        }
+    /// Whether the window shows the target's picture, so that the user sees what they press.
+    fn shows_picture(&self) -> bool {
+        matches!(self.stream(), Stream::Picture(_))
     }
 
-    /// Sends the pointer position and buttons.
-    ///
-    /// Outside the picture nothing is sent, unless `always` is set, in which case the
-    /// position is clamped to the picture's edge so that a release is never lost.
-    fn send_pointer(&mut self, always: bool) {
-        let Some((viewport, reach)) = self.pointer_area() else {
-            return;
+    /// Returns where the picture is drawn, if the pointer is on it and the target takes input.
+    fn picture_at_pointer(&self) -> Option<Viewport> {
+        if !self.input_ready || !self.shows_picture() {
+            return None;
+        }
+        let position = self.pointer.position?;
+        let viewport = self.view.as_ref()?.viewport()?;
+        viewport
+            .contains(position.x, position.y)
+            .then_some(viewport)
+    }
+
+    /// Sends a move over the picture, or anywhere in the window where any move may wake the target.
+    fn on_pointer_move(&mut self) {
+        let wakes = matches!(self.stream(), Stream::Absent(Absence { wakes: true, .. }));
+        let viewport = if wakes && self.pointer.buttons == MouseButtons::default() {
+            self.view.as_ref().map(View::area)
+        } else {
+            self.picture_at_pointer()
         };
+        if let Some(viewport) = viewport {
+            self.send_pointer(viewport);
+        }
+    }
+
+    /// Sends that a button was released, wherever that was, also once the picture is gone.
+    fn send_release(&mut self) {
+        if let Some(viewport) = self.view.as_ref().and_then(View::viewport) {
+            self.send_pointer(viewport);
+        }
+    }
+
+    /// Sends the pointer's buttons, and its position in `viewport` or at the nearest edge of it.
+    fn send_pointer(&mut self, viewport: Viewport) {
         let Some(position) = self.pointer.position else {
             return;
         };
-        if !always && !viewport.contains(position.x, position.y) {
-            return;
-        }
+        let shown = self.picture.map_or(Reach::ALL, |picture| picture.reach);
+        let reach = self.pointer.drag.reach(self.pointer.buttons, shown);
         let (fraction_x, fraction_y) = viewport.fraction_at(position.x, position.y);
-        let reach = self.pointer.drag.reach(self.pointer.buttons, reach);
         let (x, y) = reach.position(fraction_x, fraction_y);
         self.send(ClientMessage::Pointer {
             x,
@@ -738,25 +756,24 @@ impl App {
             MouseButton::Other(_) => return,
         };
         let pressed = state == ElementState::Pressed;
-        let inside = self
-            .pointer_area()
-            .filter(|_| self.picture.is_some())
-            .zip(self.pointer.position)
-            .is_some_and(|((viewport, _), position)| viewport.contains(position.x, position.y));
-        // A press in the bars around the picture, or before there is one, does nothing; a release
-        // always counts when that button was actually pressed on the target.
-        if pressed && !inside {
-            return;
-        }
         let next = self.pointer.buttons.with(bit, pressed);
-        if !pressed && next == self.pointer.buttons {
-            return;
+        // A press beside the picture, or without one, does nothing; a release always counts when that
+        // button was actually pressed on the target.
+        if pressed {
+            if let Some(viewport) = self.picture_at_pointer() {
+                self.pointer.buttons = next;
+                self.send_pointer(viewport);
+            }
+        } else if next != self.pointer.buttons {
+            self.pointer.buttons = next;
+            self.send_release();
         }
-        self.pointer.buttons = next;
-        self.send_pointer(true);
     }
 
     fn on_wheel(&mut self, delta: MouseScrollDelta, scale_factor: f64) {
+        if !self.shows_picture() {
+            return;
+        }
         let notches = match delta {
             MouseScrollDelta::LineDelta(x, y) => self.scroll.add_lines(f64::from(x), f64::from(y)),
             MouseScrollDelta::PixelDelta(position) => self
@@ -829,22 +846,24 @@ impl App {
         {
             // The first picture, or one of another size, codec, decoder or display.
             self.picture = Some(*report);
+            if let Status::Connected { failure } = self.statuses.of_mut(self.shown_way()) {
+                *failure = None;
+            }
             self.update_side();
         }
         let Some(view) = self.view.as_mut() else {
             return;
         };
-        let viewport = view.viewport();
         let raw_input = view.egui_input.take_egui_input(&view.window);
         let egui = view.egui.clone();
         let mut action = None;
         let output = egui.run_pass(raw_input, |context| {
-            action = self.panels(context, viewport);
+            action = self.panels(context);
         });
         if let Some(view) = self.view.as_mut() {
             // After a full draw the timer serves egui alone, which may want the next redraw
             // at once, after a delay, as for a blinking cursor, or never.
-            let repaint_delay = view.draw(surface_texture, output, viewport, self.scaling);
+            let repaint_delay = view.draw(surface_texture, output, self.scaling);
             redraw_after(event_loop, repaint_delay);
             if let Some((unit, handed_out, taken, _)) = timing {
                 let presented = Instant::now();
@@ -957,9 +976,9 @@ impl App {
         }
     }
 
-    /// Shows what the viewer has besides the picture, and the HUD over the video drawn in
-    /// `viewport`; returns what the user chose there.
-    fn panels(&mut self, context: &egui::Context, viewport: Option<Viewport>) -> Option<Choice> {
+    /// Shows what the viewer has besides the picture, which gets the place that is left, and the HUD
+    /// over it; returns what the user chose there.
+    fn panels(&mut self, context: &egui::Context) -> Option<Choice> {
         let mut choice = None;
         let mut below = 0.0;
         if let Status::PasswordRequired { reason, password } = self.statuses.of(self.shown_way()) {
@@ -984,7 +1003,7 @@ impl App {
             below = prompts::missing_input(context, input);
         }
         if let Some(view) = &mut self.view {
-            view.leave_below(below * context.pixels_per_point());
+            view.below = below * context.pixels_per_point();
         }
         if prompts::files(context, &self.transfers) {
             self.transfers.retain(|transfer| transfer.outcome.is_none());
@@ -997,6 +1016,7 @@ impl App {
             choice = Some(Choice::ShowSide);
         }
         if let Some(hud) = &mut self.hud {
+            let viewport = self.view.as_ref().and_then(View::viewport);
             let video = viewport.map_or_else(
                 || context.content_rect(),
                 |viewport| crate::hud::video_rect(viewport, context.pixels_per_point()),
@@ -1013,14 +1033,15 @@ impl App {
             Status::Stopped {
                 reconnect: Some(_), ..
             } => Some(Choice::Reconnect),
-            Status::Connected if self.video_state.error.as_deref() == Some("no_signal") => self
-                .machine
-                .controls()
-                .offers
-                .into_iter()
-                .flatten()
-                .find(|offer| *offer.action() == PowerAction::PowerButton)
-                .map(Choice::Power),
+            Status::Connected { .. } if self.video_state.error.as_deref() == Some("no_signal") => {
+                self.machine
+                    .controls()
+                    .offers
+                    .into_iter()
+                    .flatten()
+                    .find(|offer| *offer.action() == PowerAction::PowerButton)
+                    .map(Choice::Power)
+            }
             _ => None,
         }
     }
@@ -1253,7 +1274,6 @@ impl View {
         &mut self,
         surface_texture: wgpu::SurfaceTexture,
         output: egui::FullOutput,
-        viewport: Option<Viewport>,
         scaling: Scaling,
     ) -> Duration {
         self.egui_input
@@ -1305,7 +1325,7 @@ impl View {
                     multiview_mask: None,
                 })
                 .forget_lifetime();
-            if let Some(viewport) = viewport {
+            if let Some(viewport) = self.viewport() {
                 self.video.draw(&mut pass, viewport, scaling);
             }
             self.egui_renderer.render(&mut pass, &jobs, &screen);
@@ -1328,14 +1348,6 @@ impl View {
             .map(|viewport| viewport.repaint_delay)
             .min()
             .unwrap_or(Duration::MAX)
-    }
-
-    /// Leaves this `height` free below the picture, in pixels.
-    fn leave_below(&mut self, height: f32) {
-        if self.below.total_cmp(&height).is_ne() {
-            self.below = height;
-            self.window.request_redraw();
-        }
     }
 
     /// Returns where the picture is drawn, once a picture exists.
@@ -1638,7 +1650,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CursorMoved { position, .. } => {
                 self.pointer.position = Some(position);
                 if !over_panel {
-                    self.send_pointer(false);
+                    self.on_pointer_move();
                 }
             }
             WindowEvent::CursorLeft { .. } => {

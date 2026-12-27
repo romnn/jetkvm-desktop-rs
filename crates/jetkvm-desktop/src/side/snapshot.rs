@@ -93,6 +93,28 @@ pub struct Picture {
 pub struct Absence {
     pub headline: &'static str,
     pub text: String,
+    /// Whether a key or a mouse move may bring the picture, by waking the target.
+    pub wakes: bool,
+}
+
+impl Absence {
+    /// Returns why the target has no picture, if the device says so in `source`.
+    pub fn of(source: &VideoState) -> Option<Self> {
+        match source.error.as_deref()? {
+            "no_signal" => Some(Self {
+                headline: "No signal",
+                text: "The target is not sending video. A key or a mouse move may wake it.".into(),
+                wakes: true,
+            }),
+            error if !source.ready => Some(Self {
+                headline: "No picture",
+                text: sentence(&error.replace('_', " ")),
+                // Without a JetKVM in between, OS Services says only that the screen is off.
+                wakes: source.source == "guest" && source.os_services.is_none(),
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// What the user did in the side window.
@@ -146,12 +168,15 @@ impl WayState {
             return state("In use");
         }
         match status {
-            Status::Connecting => state("Connecting"),
-            Status::Connected => state(match way {
-                Way::Direct => "Waiting for a picture",
-                Way::JetKvm => "Ready",
-            }),
-            Status::Retrying { reason, .. } => with_problem("Reconnecting", reason),
+            Status::Connected { .. } if way == Way::JetKvm => state("Ready"),
+            Status::Connecting { failure: None } => state("Connecting"),
+            Status::Connected { failure: None } => state("Waiting for a picture"),
+            Status::Connecting {
+                failure: Some(reason),
+            }
+            | Status::Connected {
+                failure: Some(reason),
+            } => with_problem("Reconnecting", reason),
             Status::Stopped { reason, .. } => Self {
                 gave_up: true,
                 ..with_problem("Disconnected", reason)
@@ -177,23 +202,22 @@ impl Stream {
             Self::Absent(Absence {
                 headline,
                 text: text.to_owned(),
+                wakes: false,
             })
         };
+        let after_failure = |reason: &str| absent("Reconnecting", &sentence(reason));
         match status {
-            Status::Connecting => absent("Connecting", "Waiting for an answer."),
-            Status::Retrying { reason, .. } => absent("Reconnecting", &sentence(reason)),
+            Status::Connecting { failure: None } => absent("Connecting", "Waiting for an answer."),
+            Status::Connecting {
+                failure: Some(reason),
+            } => after_failure(reason),
             Status::Stopped { reason, .. } => absent("Disconnected", &sentence(reason)),
             Status::PasswordRequired { .. } => absent("Locked", "The JetKVM requires a password."),
-            Status::Connected => match (source.error.as_deref(), picture) {
-                (Some("no_signal"), _) => absent(
-                    "No signal",
-                    "The target is not sending video. A key or a mouse move may wake it.",
-                ),
-                (Some(error), _) if !source.ready => {
-                    absent("No picture", &sentence(&error.replace('_', " ")))
-                }
-                (_, None) => absent("Connected", "Waiting for the first picture."),
-                (_, Some(picture)) => Self::Picture(Picture::of(way, picture, source)),
+            Status::Connected { failure } => match (Absence::of(source), picture, failure) {
+                (Some(absence), _, _) => Self::Absent(absence),
+                (None, Some(picture), _) => Self::Picture(Picture::of(way, picture, source)),
+                (None, None, Some(reason)) => after_failure(reason),
+                (None, None, None) => absent("Connected", "Waiting for a picture."),
             },
         }
     }
@@ -254,6 +278,9 @@ mod tests {
     use super::*;
     use crate::reach::Reach;
     use googletest::prelude::*;
+    use jetkvm_desktop_client::state::OsServices;
+
+    const CONNECTED: Status = Status::Connected { failure: None };
 
     fn report(width: u32, height: u32) -> PictureReport {
         PictureReport {
@@ -279,12 +306,7 @@ mod tests {
     fn a_picture_names_its_source() {
         let hdmi = source("physical", None);
         expect_that!(
-            Stream::of(
-                Way::JetKvm,
-                &Status::Connected,
-                &hdmi,
-                Some(&report(1920, 1080))
-            ),
+            Stream::of(Way::JetKvm, &CONNECTED, &hdmi, Some(&report(1920, 1080))),
             eq(&Stream::Picture(Picture {
                 from_hdmi: true,
                 name: "1080p via HDMI".into(),
@@ -297,7 +319,7 @@ mod tests {
             (Way::Direct, "4K direct"),
         ] {
             expect_that!(
-                Stream::of(way, &Status::Connected, &guest, Some(&report(3840, 2160))),
+                Stream::of(way, &CONNECTED, &guest, Some(&report(3840, 2160))),
                 matches_pattern!(Stream::Picture(field!(Picture.name, eq(name))))
             );
         }
@@ -320,31 +342,16 @@ mod tests {
     #[gtest]
     fn a_way_says_whether_it_is_ready() {
         use Preference::{Automatic, JetKvm};
-        let refused = Status::Retrying {
-            after: std::time::Duration::from_secs(1),
-            reason: "connection refused".into(),
+        let refused = Status::Connecting {
+            failure: Some("connection refused".into()),
         };
         let locked = Status::PasswordRequired {
             reason: None,
             password: None,
         };
         for (way, status, in_use, preference, name, problem) in [
-            (
-                Way::Direct,
-                &Status::Connected,
-                true,
-                Automatic,
-                "In use",
-                None,
-            ),
-            (
-                Way::JetKvm,
-                &Status::Connected,
-                false,
-                Automatic,
-                "Ready",
-                None,
-            ),
+            (Way::Direct, &CONNECTED, true, Automatic, "In use", None),
+            (Way::JetKvm, &CONNECTED, false, Automatic, "Ready", None),
             (Way::Direct, &refused, false, JetKvm, "Off", None),
             (
                 Way::Direct,
@@ -376,6 +383,26 @@ mod tests {
         }
     }
 
+    /// Only a JetKVM without a signal and a computer whose screen is off say that a mouse move may
+    /// wake the target.
+    #[gtest]
+    fn only_a_target_that_sleeps_can_be_woken() {
+        let jetkvm = VideoState {
+            os_services: Some(OsServices::default()),
+            ..source("guest", Some("the capture failed"))
+        };
+        for (source, wakes) in [
+            (source("physical", None), None),
+            (source("physical", Some("no_signal")), Some(true)),
+            (source("physical", Some("out_of_range")), Some(false)),
+            (source("guest", Some("the screen is off")), Some(true)),
+            (jetkvm, Some(false)),
+        ] {
+            let absence = Absence::of(&source);
+            expect_that!(absence.map(|it| it.wakes), eq(wakes), "{source:?}");
+        }
+    }
+
     /// A picture drawn earlier never hides that there is none now.
     #[gtest]
     fn what_went_wrong_wins_over_the_last_picture() {
@@ -392,15 +419,15 @@ mod tests {
         let live = source("physical", None);
         expect_that!(
             headline(
-                &Status::Connected,
+                &CONNECTED,
                 &source("physical", Some("no_signal")),
                 Some(&last)
             ),
             eq("No signal: The target is not sending video. A key or a mouse move may wake it.")
         );
         expect_that!(
-            headline(&Status::Connected, &live, None),
-            eq("Connected: Waiting for the first picture.")
+            headline(&CONNECTED, &live, None),
+            eq("Connected: Waiting for a picture.")
         );
         let taken = Status::Stopped {
             reason: "another client took over the device".into(),
