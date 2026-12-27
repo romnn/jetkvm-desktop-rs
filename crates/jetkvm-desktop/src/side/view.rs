@@ -111,6 +111,9 @@ impl View {
         let (tabs, count) = if has_jetkvm {
             (TABS.as_slice(), 3.0)
         } else {
+            if self.tab == Tab::Power {
+                self.tab = Tab::Metrics;
+            }
             (TABS_WITHOUT_JETKVM.as_slice(), 2.0)
         };
         let width = (rect.width() - 4.0) / count;
