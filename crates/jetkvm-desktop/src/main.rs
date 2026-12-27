@@ -15,6 +15,7 @@ mod input;
 mod keymap;
 mod machine;
 mod measure;
+mod notices;
 mod picker;
 mod pipeline;
 mod prompts;
@@ -45,7 +46,7 @@ use winit::event_loop::{DeviceEvents, EventLoop, EventLoopProxy};
 use crate::audio::SessionAudio;
 use crate::config::{Config, Settings};
 use crate::connection::Status;
-use crate::guest::TransferUpdate;
+use crate::guest::{Problem, TransferUpdate};
 use crate::machine::MenuPick;
 use crate::machine::command::MachineOptions;
 use crate::pipeline::DecoderOutput;
@@ -186,7 +187,7 @@ pub enum UserEvent {
     /// [`SessionAudio`] holds.
     Audio,
     /// Why the text copied last was not shared with the target, or that one is again.
-    Clipboard(Option<&'static str>),
+    Clipboard(Option<Problem>),
     /// The job of the app's microphone, or the device that is asked about one, has something to tell.
     Microphone(audio::microphone::News),
     /// The current session has new statistics, which it holds.
@@ -200,9 +201,9 @@ pub enum UserEvent {
     DeviceState(Arc<AtomicBool>),
     /// The state of this way's connection changed, whether or not it is in use.
     Status(Way, Status),
-    /// A file was dropped on the viewer under Wayland.
+    /// Files were dropped together on the viewer under Wayland.
     #[cfg(target_os = "linux")]
-    DroppedFile(PathBuf),
+    DroppedFiles(Vec<PathBuf>),
     /// A file drop progressed or ended.
     Transfer(TransferUpdate),
     /// The JetKVM takes calls, or its session ended.

@@ -1,4 +1,4 @@
-//! The target's OS Services in the window: a shared clipboard and dropped files.
+//! The target's OS Services in the windows: a shared clipboard, dropped files, and what is wrong.
 //!
 //! The clipboard is shared the way virtual machine tools share it: the local clipboard
 //! goes to the target while the window has the focus, and what was copied on the target
@@ -13,13 +13,14 @@ use std::time::{Duration, Instant};
 use color_eyre::eyre;
 use jetkvm_desktop_client::guest::{self, ClipboardStatus, Progress, VideoRate};
 use jetkvm_desktop_client::session::{CallError, Session};
-use jetkvm_desktop_client::state::{GuestClipboard, VideoState};
+use jetkvm_desktop_client::state::{GuestClipboard, GuestInput, VideoState};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::block_in_place;
 use winit::event_loop::EventLoopProxy;
 
 use crate::UserEvent;
 use crate::clipboard::{Held, Reader};
+use crate::notices::Message;
 
 /// How far OS Services on the target can be used, as the device reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,16 +77,58 @@ pub fn takes_files(state: &VideoState) -> Result<(), String> {
     Err(problem.unwrap_or_else(|| "OS Services on the target takes no files".into()))
 }
 
+/// Something that does not work for a while.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Problem {
+    /// What the side window says for as long as it lasts, with what helps.
+    pub reason: &'static str,
+    /// What the viewer says when it begins.
+    pub message: Message,
+}
+
+/// Returns what is wrong with the `input` that OS Services takes, if anything is.
+pub fn input_problem(input: GuestInput) -> Option<Problem> {
+    match input {
+        GuestInput {
+            keyboard: true,
+            mouse: true,
+        } => None,
+        GuestInput { keyboard: true, .. } => Some(Problem {
+            reason: "The mouse does not work on this display. On Linux, OS Services cannot move it \
+                     on one that is rotated.",
+            message: Message::NO_MOUSE,
+        }),
+        GuestInput {
+            keyboard: false, ..
+        } => Some(Problem {
+            reason: "The target takes no keyboard or mouse yet. On Linux, run OS Services there \
+                     with sudo and --install-linux-input-access, then sign in again. On a Mac, \
+                     allow it under Privacy & Security: System & App Protection Override, which is \
+                     Device Control and Data Access before macOS 27.3 and Accessibility before \
+                     macOS 27.",
+            message: Message::NO_INPUT,
+        }),
+    }
+}
+
 /// Why a text that was copied here does not reach the target.
-const TOO_LONG_HERE: &str = "The text copied on this computer is too long to share, so the target \
-                             keeps its own. About 64 KB fit.";
+const TOO_LONG_HERE: Problem = Problem {
+    reason: "The text copied on this computer is too long to share, so the target keeps its own. \
+             About 64 KB fit.",
+    message: Message::TEXT_TOO_LONG,
+};
 /// Why a password that was copied here does not reach the target.
-const PASSWORD_HERE: &str = "The text copied on this computer may be a password, so the target \
-                             keeps its own. To share passwords too, set share-clipboard-passwords \
-                             in your settings file.";
+const PASSWORD_HERE: Problem = Problem {
+    reason: "The text copied on this computer may be a password, so the target keeps its own. To \
+             share passwords too, set share-clipboard-passwords in your settings file.",
+    message: Message::PASSWORD,
+};
 /// Why a text that was copied on the target does not come back.
-pub const TOO_LONG_THERE: &str = "The text copied on the target is too long to share, so this computer \
-                              keeps its own. About 64 KB fit.";
+pub const TOO_LONG_THERE: Problem = Problem {
+    reason: "The text copied on the target is too long to share, so this computer keeps its own. \
+             About 64 KB fit.",
+    message: Message::TEXT_TOO_LONG,
+};
 
 /// How often a running transfer reports progress.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
@@ -172,7 +215,7 @@ impl ClipboardSync {
 async fn share_clipboard<T: Clipboard + Clone + PartialEq>(
     mut local: impl Clipboard,
     mut usage: watch::Receiver<Usage<T>>,
-    tell: impl Fn(Option<&'static str>),
+    tell: impl Fn(Option<Problem>),
 ) {
     let mut exchange = Exchange::new();
     let mut was_focused = false;
@@ -324,7 +367,7 @@ struct Exchange<T> {
     /// The target of the last use, from which one with a new session differs.
     last: Option<T>,
     /// Why the last text that was copied is not on both, if it is not.
-    problem: Option<&'static str>,
+    problem: Option<Problem>,
 }
 
 impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
@@ -486,7 +529,8 @@ pub fn set_video_rate(rate: VideoRate, session: &Session, runtime: &tokio::runti
     });
 }
 
-/// A file on its way to the target, as the viewer shows it.
+/// A file on its way to the target, as the side window shows it.
+#[derive(Debug, Clone)]
 pub struct Transfer {
     pub id: u64,
     pub name: String,
@@ -513,13 +557,31 @@ impl Transfer {
             outcome: Some(Err(reason)),
         }
     }
+}
 
-    pub fn apply(&mut self, update: TransferUpdate) {
-        self.progress = update.progress;
-        if update.outcome.is_some() {
-            self.outcome = update.outcome;
+/// Takes in how far one of `transfers` is, and returns what became of them all once that ends the
+/// last one.
+pub fn update(transfers: &mut [Transfer], update: TransferUpdate) -> Option<Message> {
+    let transfer = transfers.iter_mut().find(|file| file.id == update.id)?;
+    transfer.progress = update.progress;
+    transfer.outcome = update.outcome;
+    outcome(transfers)
+}
+
+/// Returns what became of `transfers`, once none of them is on its way.
+fn outcome(transfers: &[Transfer]) -> Option<Message> {
+    let mut failed = 0;
+    for transfer in transfers {
+        if transfer.outcome.as_ref()?.is_err() {
+            failed += 1;
         }
     }
+    Some(match (failed, transfers.len()) {
+        (0, _) => Message::SENT,
+        (1, 1) => Message::FILE_FAILED,
+        (failed, all) if failed == all => Message::FILES_FAILED,
+        _ => Message::SOME_FAILED,
+    })
 }
 
 fn file_name(path: &Path) -> String {
@@ -529,7 +591,7 @@ fn file_name(path: &Path) -> String {
     )
 }
 
-/// Starts copying the file at `path` to the target and returns its entry for the viewer.
+/// Starts copying the file at `path` to the target and returns its entry for the side window.
 ///
 /// Files go one at a time, in the order of their permits from `turns`, a one-permit
 /// semaphore: the device writes them over one USB link, and each running transfer holds
@@ -574,9 +636,9 @@ pub fn start_transfer(
             })
             .await;
             let outcome = match result {
-                Ok(outcome) if outcome.status == "ok" => {
-                    Ok(outcome.path.unwrap_or_else(|| "saved".into()))
-                }
+                Ok(outcome) if outcome.status == "ok" => Ok(outcome
+                    .path
+                    .unwrap_or_else(|| "the Downloads folder".into())),
                 Ok(outcome) => Err(outcome.status),
                 Err(err) => Err(err.to_string()),
             };
@@ -687,7 +749,7 @@ mod tests {
         target: Text,
         usage: watch::Sender<Usage<Text>>,
         /// What the user was told last.
-        problem: Arc<Mutex<Option<&'static str>>>,
+        problem: Arc<Mutex<Option<Problem>>>,
     }
 
     impl Shared {
@@ -718,6 +780,43 @@ mod tests {
         fn assert(&self, local: &str, target: &str) {
             assert_that!(self.local.get(), some(eq(local)));
             assert_that!(self.target.get(), some(eq(target)));
+        }
+    }
+
+    /// Files that are dropped together get one word at their end, which tells whether all, some or none
+    /// of them arrived, and none about how far each is.
+    #[gtest]
+    fn files_that_are_dropped_together_end_as_one() {
+        let saved = || Ok("/home/max/Downloads/report.pdf".to_owned());
+        let failed = || Err("the disk is full".to_owned());
+        for (outcomes, word) in [
+            (vec![saved(), saved(), saved()], Message::SENT),
+            (vec![failed(), saved(), saved()], Message::SOME_FAILED),
+            (vec![failed(), failed()], Message::FILES_FAILED),
+            (vec![failed()], Message::FILE_FAILED),
+        ] {
+            let transfer = |id| Transfer {
+                id,
+                name: "report.pdf".into(),
+                progress: Progress::default(),
+                outcome: None,
+            };
+            let mut transfers: Vec<_> = (0..).map(transfer).take(outcomes.len()).collect();
+            let mut said = Vec::new();
+            for (id, outcome) in (0..).zip(outcomes) {
+                for outcome in [None, Some(outcome)] {
+                    let progress = Progress::default();
+                    let update = TransferUpdate {
+                        id,
+                        progress,
+                        outcome,
+                    };
+                    said.push(super::update(&mut transfers, update));
+                }
+            }
+            let last = said.pop().flatten();
+            expect_that!(last, some(eq(word)));
+            expect_that!(said, each(none()), "{word:?}");
         }
     }
 

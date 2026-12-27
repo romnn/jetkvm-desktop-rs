@@ -1,7 +1,7 @@
 //! Draws the README's picture of the two windows, light and dark.
 //!
 //! The side window draws itself, from the made-up measurements of its preview.
-//! The viewer shows its target's screen and nothing else, so it needs only a made-up screen.
+//! The viewer shows its target's screen, so it needs only a made-up one.
 //! The title bars are plain ones of no particular system.
 
 use std::path::Path;
@@ -48,7 +48,7 @@ const TERMINAL: &str = indoc! {"
 "};
 
 /// The target's screen in one theme, in a style of its own beside the app's windows.
-struct Desktop {
+pub struct Desktop {
     sky: Color32,
     /// From the farthest to the nearest.
     ridges: [Color32; 3],
@@ -60,7 +60,7 @@ struct Desktop {
     prompt: Color32,
 }
 
-const LIGHT: Desktop = Desktop {
+pub const LIGHT: Desktop = Desktop {
     sky: Color32::from_rgb(0xd6, 0xe5, 0xf1),
     ridges: [
         Color32::from_rgb(0xb0, 0xcb, 0xdf),
@@ -75,7 +75,7 @@ const LIGHT: Desktop = Desktop {
     prompt: Color32::from_rgb(0x1f, 0x6d, 0xa3),
 };
 
-const DARK: Desktop = Desktop {
+pub const DARK: Desktop = Desktop {
     sky: Color32::from_rgb(0x4c, 0x70, 0x8b),
     ridges: [
         Color32::from_rgb(0x3e, 0x60, 0x79),
@@ -91,7 +91,7 @@ const DARK: Desktop = Desktop {
 };
 
 impl Desktop {
-    fn show(&self, ui: &Ui, screen: Rect) {
+    pub fn show(&self, ui: &Ui, screen: Rect) {
         self.wallpaper(ui, screen);
 
         let panel = screen.with_max_y(screen.top() + BAR);

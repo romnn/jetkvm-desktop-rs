@@ -11,7 +11,8 @@ use super::graph;
 use super::history::{History, Metric, Values};
 use super::snapshot::{Snapshot, Stream};
 use super::theme::{Face, Palette, ink_on, mix};
-use super::view::{MARGIN, SMALL, TEXT, write, write_number};
+use super::view::{MARGIN, SMALL, TEXT, write, write_dotted, write_number};
+use crate::audio::microphone::Light;
 
 /// The points a curve gets between two measurements, which are about 10 points apart.
 const CURVE_STEPS: u32 = 8;
@@ -381,6 +382,20 @@ impl Metrics {
                     .galley(pos2(left, verdict), galley, palette.ink);
             }
         }
+        // Below the name of the picture, also while there is none, as the microphone can record then.
+        let microphone = match snapshot.microphone.light {
+            Light::Off => return,
+            Light::On => "Microphone on",
+            Light::Stopping => "Microphone stopping",
+        };
+        write_dotted(
+            ui,
+            pos2(right, rect.top() + 28.5),
+            Align2::RIGHT_TOP,
+            microphone,
+            TEXT,
+            [palette.trouble, palette.quiet],
+        );
     }
 
     /// The frames shown, of those the target's picture has where that is known, right-aligned at
@@ -453,17 +468,13 @@ impl Metrics {
                 ink_on(color),
             );
 
-            let center = bar.bottom() + 16.5;
-            ui.painter()
-                .circle_filled(pos2(legend + 3.5, center), 3.5, color);
-            let name = write(
+            let name = write_dotted(
                 ui,
-                pos2(legend + 12.0, center),
+                pos2(legend + 12.0, bar.bottom() + 16.5),
                 Align2::LEFT_CENTER,
                 part.name,
-                Face::Regular,
                 SMALL,
-                palette.quiet,
+                [color, palette.quiet],
             );
             legend = name.right() + 14.0;
         }

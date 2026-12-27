@@ -1,16 +1,10 @@
-//! What the viewer shows besides the picture: why there is none and what helps, that the target
-//! takes no input, that the microphone is on, the password prompt, and the files on their way to the
-//! target.
+//! What the viewer asks and offers: why there is no picture and what helps, the password prompt, and
+//! the button that opens the side window.
 
-use egui::{Align2, Color32, Id, LayerId, Order, Rect, Ui, vec2};
+use egui::{Align2, Color32, Id, Order, Ui, vec2};
 
-use jetkvm_desktop_client::guest::Progress;
-use jetkvm_desktop_client::state::GuestInput;
-
-use crate::audio::microphone::Light;
-use crate::guest::Transfer;
 use crate::side::snapshot::Absence;
-use crate::side::theme::{Face, Palette, ink_on};
+use crate::side::theme::{Face, Palette};
 
 /// How close to the viewer's top edge the pointer calls for the button that opens the side
 /// window, and how far away it lets go of it, in points.
@@ -42,61 +36,6 @@ pub fn absence(context: &egui::Context, absence: &Absence, remedy: Option<&str>)
             });
         });
     clicked
-}
-
-/// Says below the picture that the target does not take all input, and what helps; returns the
-/// height that takes at the bottom edge, in points.
-pub fn missing_input(context: &egui::Context, input: GuestInput) -> f32 {
-    let (problem, remedy) = match input {
-        GuestInput {
-            keyboard: true,
-            mouse: true,
-        } => return 0.0,
-        GuestInput { keyboard: true, .. } => (
-            "The mouse does not work on this display.",
-            "On Linux, OS Services cannot move it on one that is rotated.",
-        ),
-        GuestInput {
-            keyboard: false, ..
-        } => (
-            "The target takes no keyboard or mouse yet.",
-            "On Linux, run OS Services there with sudo and --install-linux-input-access, then \
-             sign in again. On a Mac, allow it under Privacy & Security: System & App Protection \
-             Override, which is Device Control and Data Access before macOS 27.3 and \
-             Accessibility before macOS 27.",
-        ),
-    };
-    let palette = Palette::of(egui::Theme::Dark);
-    let screen = context.content_rect();
-    let mut job = egui::text::LayoutJob::default();
-    job.append(problem, 0.0, Face::Medium.format(13.0, palette.ink));
-    job.append(remedy, 8.0, Face::Regular.format(13.0, palette.quiet));
-    job.halign = egui::Align::Center;
-    job.wrap.max_width = screen.width() - 32.0;
-    let painter = context.layer_painter(egui::LayerId::background());
-    let galley = painter.layout_job(job);
-    let height = galley.size().y + 16.0;
-    let strip = screen.with_min_y(screen.bottom() - height);
-    painter.rect_filled(strip, 0.0, palette.raised);
-    painter.galley(strip.center_top() + vec2(0.0, 8.0), galley, palette.ink);
-    height
-}
-
-/// Says in a corner that the microphone is on, for as long as it may record.
-pub fn microphone(context: &egui::Context, light: Light) {
-    let Some(text) = light.text() else {
-        return;
-    };
-    let fill = Palette::of(egui::Theme::Dark).trouble;
-    let ink = ink_on(fill);
-    let layer = LayerId::new(Order::Foreground, Id::unique("microphone"));
-    let painter = context.layer_painter(layer);
-    let format = Face::Medium.format(13.0, ink);
-    let galley = painter.layout_job(egui::text::LayoutJob::single_section(text.into(), format));
-    let corner = context.content_rect().left_top() + vec2(8.0, 8.0);
-    let label = Rect::from_min_size(corner, galley.size() + vec2(20.0, 10.0));
-    painter.rect_filled(label, 8.0, fill);
-    painter.galley(corner + vec2(10.0, 5.0), galley, ink);
 }
 
 fn line(ui: &mut Ui, text: &str, face: Face, size: f32, color: Color32) {
@@ -175,41 +114,4 @@ pub fn password(
             });
         });
     submitted
-}
-
-/// Shows the dropped files while any exist; returns whether the user cleared the finished ones.
-pub fn files(context: &egui::Context, transfers: &[Transfer]) -> bool {
-    if transfers.is_empty() {
-        return false;
-    }
-    let mut clear = false;
-    egui::Window::new("Files")
-        .resizable(false)
-        .anchor(egui::Align2::LEFT_BOTTOM, [8.0, -8.0])
-        .show(context, |ui| {
-            for transfer in transfers {
-                match &transfer.outcome {
-                    None => {
-                        let Progress { sent, size } = transfer.progress;
-                        #[expect(
-                            clippy::cast_precision_loss,
-                            reason = "a progress bar needs no exact byte counts"
-                        )]
-                        let progress = sent as f32 / size.max(1) as f32;
-                        ui.add(egui::ProgressBar::new(progress).text(transfer.name.as_str()));
-                    }
-                    Some(Ok(path)) => {
-                        ui.label(format!("{} saved to {path}", transfer.name));
-                    }
-                    Some(Err(reason)) => {
-                        ui.label(format!("{} failed: {reason}", transfer.name));
-                    }
-                }
-            }
-            let finished = transfers.iter().any(|transfer| transfer.outcome.is_some());
-            if finished && ui.button("Clear").clicked() {
-                clear = true;
-            }
-        });
-    clear
 }

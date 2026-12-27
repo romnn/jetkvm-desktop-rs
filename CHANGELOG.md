@@ -40,9 +40,14 @@
   `--direct` or as `direct` in the settings file.
   The JetKVM powers the target meanwhile, and takes over as soon as the direct connection fails or no
   longer takes your keyboard and mouse, or when you choose it in the settings.
-  While the target does not take your keyboard and mouse yet, a line below the picture says so and how
-  to allow them.
+  Without a JetKVM beside it, the settings say how to allow your keyboard and mouse where the target does
+  not take them yet.
   A target whose screen sleeps wakes with a key or a mouse move.
+- **The viewer says what changed, and then gets out of the way:** that the connection went from the
+  direct one to the JetKVM, that dropped files arrived or a copied text did not, that the microphone
+  stopped, or that the target takes no mouse.
+  The words and the blur of the picture behind them fade out after a few seconds, and what lasts is in the
+  side window.
 - **The pointer stays on the monitor you see** when the target has several and OS Services sends one
   of them, instead of moving across all of them.
   OS Services has to say where that monitor is, which so far only
@@ -58,8 +63,8 @@
   arrives later, so the log and the side window say what to allow before you connect again.
   Nobody has tried it on a Mac yet.
 - **Your microphone reaches the target,** for a call there, when you turn it on in the settings.
-  It is off again with every new connection and once you close the side window, which says in red while
-  it is on.
+  It is off again with every new connection and once you close the side window.
+  While it is on, the metrics there say so.
   It works with a direct connection to Linux.
   Through a JetKVM whose USB microphone is on, nobody has tried it on a real one yet.
 - **The clipboard and dropped files on targets that run IP-KVM OS Services,** and their shell in

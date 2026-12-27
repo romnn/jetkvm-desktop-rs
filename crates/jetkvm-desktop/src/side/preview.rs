@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 use color_eyre::eyre;
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Ui, pos2};
 use jetkvm_desktop_cast::{Failure, PinRequest, Playing, Stage, Status as TvStatus, Tv, TvError};
-use jetkvm_desktop_client::guest::VideoRate;
+use jetkvm_desktop_client::guest::{Progress, VideoRate};
 use jetkvm_desktop_client::power::{Extension, Power, WakeOnLanDevice};
+use jetkvm_desktop_client::state::GuestInput;
 use jetkvm_desktop_offscreen::{Gpu, Target};
 use jetkvm_desktop_video::Scaling;
 
@@ -17,7 +18,7 @@ use super::theme;
 use super::view::View;
 use crate::audio::microphone::{Light, MicrophoneId, MicrophoneView, Switch};
 use crate::audio::{AudioStatus, Output};
-use crate::guest::{Services, TOO_LONG_THERE};
+use crate::guest::{Services, TOO_LONG_THERE, Transfer, input_problem};
 use crate::machine::{Controls, Question, QuestionId};
 use crate::tv;
 use crate::ways::Preference;
@@ -39,6 +40,8 @@ const HISTORY: Duration = Duration::from_secs(36);
 pub enum State {
     Normal,
     SlowNetwork,
+    /// The pictures come more than a second late.
+    Late,
     Overheating,
     SlowClient,
     Disconnected,
@@ -63,11 +66,12 @@ fn history(state: State, start: Instant) -> History {
         let working = (f64::from(age) * 0.47 + 2.0 * (f64::from(age) * 0.29).sin()).sin();
         let state = if age < 16 { state } else { State::Normal };
         let slow_network = f64::from(u8::from(state == State::SlowNetwork));
+        let late = f64::from(u8::from(state == State::Late));
         let slow_client = f64::from(u8::from(state == State::SlowClient));
         let hot = f64::from(u8::from(state == State::Overheating));
         let round_trip = 1.8 + busy + slow_network * (30.0 + 22.0 * busy);
         let values = Values {
-            network: Some(round_trip / 2.0 + 2.5 + busy + slow_network * 18.0),
+            network: Some(round_trip / 2.0 + 2.5 + busy + slow_network * 18.0 + late * 1220.0),
             decode: Some(9.0 + 0.6 * working + slow_client * 26.0),
             bitrate: Some((18.0 + 26.0 * busy) * (1.0 - 0.5 * slow_network)),
             round_trip: Some(round_trip),
@@ -134,6 +138,8 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         },
         services: connected.then_some(Services::Connected),
         clipboard_problem: None,
+        input_problem: None,
+        transfers: Vec::new(),
         video_rate: (state != State::WithoutJetkvm).then_some(VideoRate::Automatic),
         audio: Some(AudioStatus {
             enabled: Some(true),
@@ -256,6 +262,41 @@ fn without_tv(normal: &Snapshot, light: Light, note: Option<&str>) -> Snapshot {
     snapshot
 }
 
+/// The window while it asks for the confirmation of a power action.
+fn with_question(normal: &Snapshot) -> Snapshot {
+    let mut snapshot = normal.clone();
+    snapshot.machine.question = Some(Question {
+        id: QuestionId::default(),
+        title: "Force off the machine at 192.168.1.50?".into(),
+        text: "This holds its power button for 5 seconds. Unsaved work on it is lost.".into(),
+        verb: "Force Off".into(),
+    });
+    snapshot
+}
+
+/// The window while files are on their way to a target that takes no input.
+fn with_files(normal: &Snapshot) -> Snapshot {
+    let file = |id, name: &str, sent, outcome| Transfer {
+        id,
+        name: name.into(),
+        progress: Progress { sent, size: 100 },
+        outcome,
+    };
+    let mut snapshot = without_tv(normal, Light::Off, None);
+    snapshot.input_problem = input_problem(GuestInput::default()).map(|problem| problem.reason);
+    snapshot.transfers = vec![
+        file(0, "photos.zip", 42, None),
+        file(1, "report.pdf", 10, Some(Err("the disk is full".into()))),
+        file(
+            2,
+            "letter.txt",
+            100,
+            Some(Ok("/home/max/Downloads/letter.txt".into())),
+        ),
+    ];
+    snapshot
+}
+
 /// Writes every state and tab, light and dark, to `target/side-window`.
 #[test]
 #[ignore = "draws on a GPU, for a person to look at"]
@@ -267,13 +308,6 @@ fn draw_the_side_window() -> eyre::Result<()> {
     let power = pos2(156.0, 22.0);
     let settings = pos2(250.0, 22.0);
     let normal = snapshot(State::Normal, start);
-    let mut asking = normal.clone();
-    asking.machine.question = Some(Question {
-        id: QuestionId::default(),
-        title: "Force off the machine at 192.168.1.50?".into(),
-        text: "This holds its power button for 5 seconds. Unsaved work on it is lost.".into(),
-        verb: "Force Off".into(),
-    });
     let on_tv = |change: fn(&mut TvStatus)| {
         let mut snapshot = normal.clone();
         if let tv::State::On(status) = &mut snapshot.tv {
@@ -297,7 +331,7 @@ fn draw_the_side_window() -> eyre::Result<()> {
             reason: TvError::PinExpired,
         });
     });
-    fails.clipboard_problem = Some(TOO_LONG_THERE);
+    fails.clipboard_problem = Some(TOO_LONG_THERE.reason);
     fails.tvs_unforgotten = Some("another window of this app has the TVs".into());
     let mut unsaved = normal.clone();
     unsaved.settings_unsaved = Some(
@@ -354,8 +388,14 @@ fn draw_the_side_window() -> eyre::Result<()> {
         write("microphone", &[], &records)?;
         write("settings-microphone", &[settings], &records)?;
         write("settings-microphone-ending", &[settings], &ending)?;
+        write("microphone-ending", &[], &ending)?;
+        for (what, state) in [("late", State::Late), ("disconnected", State::Disconnected)] {
+            let shown = without_tv(&snapshot(state, start), Light::Stopping, None);
+            write(&format!("microphone-{what}"), &[], &shown)?;
+        }
+        write("settings-files", &[settings], &with_files(&normal))?;
         write("settings-microphone-blocked", &[settings], &blocked)?;
-        write("confirmation", &[], &asking)?;
+        write("confirmation", &[], &with_question(&normal))?;
         write("without-jetkvm", &[], &computer)?;
         write("settings-without-jetkvm", &[pos2(215.0, 22.0)], &computer)?;
     }

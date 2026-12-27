@@ -600,7 +600,6 @@ mod tests {
             drawn.input(vec![Event::PointerMoved(settings)]);
             drawn.input(vec![button(settings, true), button(settings, false)]);
             assert_that!(drawn.actions(), is_empty());
-            // The bar that says that it is on moves the settings down.
             let place = |drawn: &Drawn, id, light| {
                 let id = egui::Id::unique(("microphone", MicrophoneId(id), light == Light::On));
                 let Some(place) = drawn.place_of(id) else {
