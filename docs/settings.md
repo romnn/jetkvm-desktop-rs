@@ -33,6 +33,7 @@ address = "100.64.0.8:8080"
 | `always-on-top` | `false` | keeps the side window on top, but not under Wayland |
 | `side-window` | `true` | opens the side window at the start |
 | `tv` | `false` | lets [a TV](tv.md) play the stream |
+| `share-clipboard-passwords` | `false` | also sends [what is marked as secret](use.md#clipboard) on your clipboard |
 | `software-decoding` | `false` | decodes the video on the CPU |
 | `cipher` | `"aes128-cm"` | the cipher to prefer for the stream |
 | `mqtt-broker` | the JetKVM's | [`host[:port]` of the broker](jetkvm.md#temperature-load-and-memory) |
@@ -69,8 +70,9 @@ own file.
 Only one file is read.
 
 Do not put a password in the file.
-A `jetkvm-desktop.toml` in a folder may be someone else's, so a broker that it names does not get
-your MQTT login, unless you name the file with `-c`.
+A `jetkvm-desktop.toml` in a folder may be someone else's.
+Unless you name it with `-c`, a broker in it does not get your MQTT login, and it cannot turn on
+`share-clipboard-passwords`.
 
 ## Options
 

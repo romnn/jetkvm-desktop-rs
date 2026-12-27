@@ -52,8 +52,11 @@ Compare the fingerprint that it shows with the one in **Settings**.
   its clipboard.
 
 > [!WARNING]
-> The viewer sends any text on your clipboard, passwords included.
+> The viewer sends any text on your clipboard, passwords included, unless it is marked as secret.
 
+- **A text that your password manager marks as secret** stays on your computer, and the settings say
+  so.
+  To send it too, turn on [`share-clipboard-passwords`](settings.md#the-settings-file).
 - **Text only:** pictures and files on the clipboard stay where they are.
 - **Up to about 64 KB:** a longer text stays where it is, and the settings say so.
 - **After the other computer restarted,** a direct connection puts the text there again.
