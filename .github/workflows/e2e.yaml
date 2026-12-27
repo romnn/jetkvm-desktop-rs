@@ -1,0 +1,79 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/SchemaStore/schemastore/refs/heads/master/src/schemas/json/github-workflow.json
+# Whole sessions of the viewer and OS Services (ADR 34), which block no merge yet.
+name: e2e
+on:
+    push:
+        branches: [main]
+    pull_request:
+        types: [opened, synchronize, reopened]
+    schedule:
+        - cron: "0 3 * * *"
+    workflow_dispatch: {}
+
+concurrency:
+    group: e2e-${{ github.event.pull_request.number || github.run_id }}
+    cancel-in-progress: true
+
+# Pull requests from forks get no more than this, so nothing here may need more.
+permissions:
+    contents: read
+
+env:
+    MISE_GITHUB_TOKEN: ${{ github.token }}
+    MISE_AUTO_INSTALL: "0"
+    MISE_HTTP_RETRIES: "12"
+    # The static FFmpeg that jetkvm-desktop-ffmpeg-sys builds lives outside `target/`, whose
+    # rest rust-cache prunes before actions/cache would save it.
+    JETKVM_DESKTOP_FFMPEG_CACHE: ${{ github.workspace }}/.ffmpeg
+
+jobs:
+    session:
+        # The check runs in the image's Ubuntu 24.04, so it is built on no newer one.
+        runs-on: ubuntu-24.04
+        timeout-minutes: 60
+        steps:
+            - uses: actions/checkout@v7
+            - uses: jdx/mise-action@v5
+              with:
+                  auto_update: true
+                  install: false
+                  cache: true
+                  env: false
+            - run: mise install task
+            # The static FFmpeg, rebuilt only when its recipe changes.
+            - uses: actions/cache@v6
+              with:
+                  path: .ffmpeg
+                  key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/jetkvm-desktop-ffmpeg-sys/build-ffmpeg.sh') }}
+            - name: Install system libraries
+              run: task deps:linux
+            - uses: dtolnay/rust-toolchain@stable
+            # The cache holds bindings generated with the image's libclang and system headers, which
+            # their build scripts never regenerate, so every runner image gets its own cache.
+            - name: Name the runner image
+              run: echo "RUNNER_IMAGE=$ImageOS" >> "$GITHUB_ENV"
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  key: ${{ env.RUNNER_IMAGE }}
+                  cache-on-failure: true
+            - name: Install QEMU
+              run: |
+                  sudo apt-get install -y --no-install-recommends qemu-system-x86
+                  # Where there is no such device, the run itself says so.
+                  sudo chmod o+rw /dev/kvm || true
+            # Until OS Services has a release to name here.
+            - name: Get the newest build of OS Services
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  run=$(gh run list --repo romnn/os-services --workflow Build --branch main \
+                      --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+                  gh run download "$run" --repo romnn/os-services --name linux-x86_64 --dir os-services
+                  echo "SERVICE=$(realpath os-services/*.AppImage)" >> "$GITHUB_ENV"
+            - name: Run the session
+              run: task e2e
+            - uses: actions/upload-artifact@v7
+              if: always()
+              with:
+                  name: e2e
+                  path: target/e2e
