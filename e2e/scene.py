@@ -11,11 +11,14 @@ A check connects to port 8081, and each line is one message as JSON:
                                                  many pixels
     "unready"                                    it has not, or not any more
     {"show": 77}                                 the one request there is: paint this number
-    {"shown": 77}                                the desktop took the picture with this number
+    {"shown": {"number": 77, "paused": 0.1}}     the desktop took the picture with this number, and the
+                                                 window stood still for so many seconds at most since
+                                                 the last one
     {"key": {"name": "a", "pressed": true}}      a key went down or up
 """
 
 import json
+import time
 
 import gi
 
@@ -25,7 +28,7 @@ from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
 
 PORT = 8081
 # What it shows first, which the launcher looks for.
-START = 0xB2
+START = 0x1B
 
 
 class Scene(Gtk.ApplicationWindow):
@@ -38,6 +41,7 @@ class Scene(Gtk.ApplicationWindow):
         keys.connect("key-released", self.on_key, False)
         self.add_controller(keys)
         self.check = self.reported = None
+        self.ticked, self.paused = time.monotonic(), 0
         self.show_number(START)
         # The focus is reported as it changes; the rest settles while the desktop starts.
         self.connect("notify::is-active", lambda *_: self.report_state())
@@ -65,10 +69,17 @@ class Scene(Gtk.ApplicationWindow):
         # the screen.
         if not self.painted:
             return GLib.SOURCE_CONTINUE
-        self.tell({"shown": self.number})
+        self.tick()
+        self.tell({"shown": {"number": self.number, "paused": self.paused}})
+        self.paused = 0
         return GLib.SOURCE_REMOVE
 
+    def tick(self):
+        now = time.monotonic()
+        self.paused, self.ticked = max(self.paused, now - self.ticked), now
+
     def report_state(self):
+        self.tick()
         monitor = self.get_display().get_monitor_at_surface(self.get_surface())
         state = "unready"
         if monitor and self.is_active():

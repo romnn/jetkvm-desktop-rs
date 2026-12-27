@@ -27,8 +27,10 @@ that fails for no reason is worse than none: people learn to run it again.
   - *Failed*: everything it needs was there, and the behaviour was not.
   - *Inconclusive*: something it needs was missing, such as KVM, the image, the desktop or the focus
     of the window under test, or it is not known which of the two it was.
-- **A failure is held against what QEMU has on the screen**, which does not pass through OS Services.
-  What the desktop did not show cannot be the programs' fault.
+- **A failure needs a sign that a program did wrong while the desktop worked.**
+  A program that says no or breaks off is one.
+  A wait that ran out is one only while the window under test still answers and never stood still.
+  For both, QEMU's own picture of the screen has to show what the viewer should have shown.
 - **An inconclusive run is red and counts against the check like a failed one.**
   Nothing is run again by itself, and nobody runs it again without a note of why.
 - **Time is never a verdict.**

@@ -26,7 +26,6 @@ use jetkvm_desktop_video::{
 };
 use serde::Deserialize;
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc::UnboundedReceiver;
 
 /// Where the scene listens.
 const SCENE: &str = "127.0.0.1:8081";
@@ -40,6 +39,8 @@ const KEYBOARD: &str = "IP-KVM OS Services";
 const LIMIT: Duration = Duration::from_mins(1);
 /// How long to wait before looking again for what does not announce itself.
 const PAUSE: Duration = Duration::from_millis(100);
+/// How long the scene stands still at most on a computer that has time for the programs.
+const PAUSED: Duration = Duration::from_secs(1);
 /// How many access units wait for the decoder at most, as in the viewer.
 const QUEUE: usize = 30;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -48,10 +49,13 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 enum Verdict {
     /// The programs had all they need and did not do what they should.
     Failed(String),
+    /// Something did not happen in time, which is the programs' fault only if the desktop worked
+    /// meanwhile.
+    Expired(String),
     /// Something else was missing or broke, so the run says nothing about the programs.
     Inconclusive(String),
 }
-use Verdict::{Failed, Inconclusive};
+use Verdict::{Expired, Failed, Inconclusive};
 
 /// What fails in the check itself is not the programs' fault.
 impl<E: std::error::Error + Send + Sync + 'static> From<E> for Verdict {
@@ -70,7 +74,7 @@ fn main() -> ExitCode {
     let (code, reason) = match check() {
         Ok(()) => (0, "the picture changed and the keys arrived".into()),
         Err(Failed(reason)) => (2, reason),
-        Err(Inconclusive(reason)) => (3, reason),
+        Err(Expired(reason) | Inconclusive(reason)) => (3, reason),
     };
     println!("{reason}");
     ExitCode::from(code)
@@ -78,25 +82,30 @@ fn main() -> ExitCode {
 
 fn check() -> Result<(), Verdict> {
     let mut scene = Scene::connect()?;
-    let mut viewer = Viewer::connect(scene.monitor)?;
-    let outcome = picture_and_keys(&mut scene, &mut viewer);
-    if let Some(picture) = &viewer.picture {
-        let nothing = wgpu::CommandEncoderDescriptor::default();
-        let encoder = viewer.gpu.device.create_command_encoder(&nothing);
-        if let Err(err) = picture.save(&viewer.gpu, encoder, Path::new(PICTURE)) {
-            tracing::warn!(%err, "the last picture is not saved");
-        }
-    }
-    outcome
+    let outcome = session(&mut scene);
+    let Err(Expired(reason)) = outcome else {
+        return outcome;
+    };
+    tracing::warn!("{reason}, which counts if the desktop worked meanwhile");
+    // The same number again, as the launcher looks for it on the screen.
+    let paused = scene.show(scene.number)?;
+    Err(if paused < PAUSED {
+        Failed(reason)
+    } else {
+        Inconclusive(format!("the desktop stood still for {paused:?}: {reason}"))
+    })
 }
 
 /// A picture that changes everywhere, and keys that go down and up.
-fn picture_and_keys(scene: &mut Scene, viewer: &mut Viewer) -> Result<(), Verdict> {
-    // Each has the opposite of the other in every cell, and the scene starts with the second.
-    for number in [0x4d, 0xb2] {
-        scene.show(number)?;
-        viewer.wait_for_picture(number)?;
-    }
+fn session(scene: &mut Scene) -> Result<(), Verdict> {
+    // Each has the opposite of the other in every cell. Turned or mirrored, neither looks like itself
+    // or like what the scene starts with.
+    let [first, second] = [0x53, 0xac];
+    scene.show(first)?;
+    let mut viewer = Viewer::connect(scene.monitor)?;
+    viewer.wait_for_picture(first)?;
+    scene.show(second)?;
+    viewer.wait_for_picture(second)?;
 
     viewer.wait_for_keyboard()?;
     // OS Services releases a key by itself once it hears nothing more of it, but never a modifier, so
@@ -112,11 +121,14 @@ fn picture_and_keys(scene: &mut Scene, viewer: &mut Viewer) -> Result<(), Verdic
         for pressed in [true, false] {
             let name = name.into();
             let expected = Report::Key { name, pressed };
-            let report = scene.next()?;
-            if report.as_ref() != Some(&expected) {
-                return Err(Failed(format!(
-                    "the scene got {report:?} within {LIMIT:?} and not {expected:?}"
-                )));
+            match scene.next()? {
+                Some(report) if report == expected => {}
+                Some(report) => {
+                    return Err(Failed(format!(
+                        "the scene got {report:?}, not {expected:?}"
+                    )));
+                }
+                None => return Err(Expired(format!("the scene did not get {expected:?}"))),
             }
         }
     }
@@ -129,7 +141,7 @@ fn picture_and_keys(scene: &mut Scene, viewer: &mut Viewer) -> Result<(), Verdic
 enum Report {
     Ready { width: u32, height: u32 },
     Unready,
-    Shown(u8),
+    Shown { number: u8, paused: f64 },
     Key { name: String, pressed: bool },
 }
 
@@ -137,6 +149,8 @@ struct Scene {
     reports: BufReader<TcpStream>,
     /// The size of the monitor that its window fills.
     monitor: FrameSize,
+    /// What it was last asked to show.
+    number: u8,
 }
 
 impl Scene {
@@ -149,7 +163,12 @@ impl Scene {
             match read(&mut reports)? {
                 Some(Report::Ready { width, height }) => {
                     let monitor = FrameSize { width, height };
-                    return Ok(Self { reports, monitor });
+                    let number = 0;
+                    return Ok(Self {
+                        reports,
+                        monitor,
+                        number,
+                    });
                 }
                 Some(_) => {}
                 None => return Err(Inconclusive("the scene did not get the focus".into())),
@@ -165,14 +184,18 @@ impl Scene {
         }
     }
 
-    /// Has the scene show `number`, and waits until the desktop took its picture.
+    /// Has the scene show `wanted`, waits until the desktop took its picture, and returns how long
+    /// the scene stood still at most since the last time.
     ///
     /// What it reported before that is old, and is skipped.
-    fn show(&mut self, number: u8) -> Result<(), Verdict> {
-        writeln!(self.reports.get_mut(), r#"{{"show": {number}}}"#)?;
+    fn show(&mut self, wanted: u8) -> Result<Duration, Verdict> {
+        self.number = wanted;
+        writeln!(self.reports.get_mut(), r#"{{"show": {wanted}}}"#)?;
         loop {
             match self.next()? {
-                Some(Report::Shown(shown)) if shown == number => return Ok(()),
+                Some(Report::Shown { number, paused }) if number == wanted => {
+                    return Ok(Duration::try_from_secs_f64(paused)?);
+                }
                 Some(_) => {}
                 None => return Err(Inconclusive("the scene does not answer".into())),
             }
@@ -198,7 +221,6 @@ fn read(reports: &mut BufReader<TcpStream>) -> Result<Option<Report>, Verdict> {
 struct Viewer {
     runtime: Runtime,
     session: Session,
-    events: UnboundedReceiver<SessionEvent>,
     video: Receiver<EncodedFrame>,
     decoder: Decoder,
     gpu: Gpu,
@@ -232,7 +254,7 @@ impl Viewer {
         let gpu = Gpu::new(wgpu::Features::empty())?;
         let renderer = VideoRenderer::new(&gpu.device, FORMAT);
         let deadline = Instant::now() + LIMIT;
-        let (session, events, video) = loop {
+        let (session, mut events, video) = loop {
             let (sender, video) = std::sync::mpsc::sync_channel(QUEUE);
             match runtime.block_on(Session::connect(options.clone(), sender, None)) {
                 Ok((session, events)) => break (session, events, video),
@@ -240,20 +262,27 @@ impl Viewer {
                 Err(ConnectError::Connect(_)) if Instant::now() < deadline => {
                     std::thread::sleep(PAUSE);
                 }
-                // A computer that is too busy looks the same as programs that do not answer.
-                Err(err @ (ConnectError::Timeout | ConnectError::Socket(_))) => {
-                    return Err(err.into());
-                }
                 Err(err) => {
-                    let err = eyre::Report::new(err);
-                    return Err(Failed(format!("no connection to OS Services: {err:#}")));
+                    let expired = matches!(
+                        err,
+                        ConnectError::Connect(_) | ConnectError::Timeout | ConnectError::Socket(_)
+                    );
+                    let err = format!("no connection to OS Services: {:#}", eyre::Report::new(err));
+                    return Err(if expired { Expired(err) } else { Failed(err) });
                 }
             }
         };
+        // A session that ends before this ran out of time, and one that ends later broke.
+        loop {
+            match runtime.block_on(events.recv()) {
+                Some(SessionEvent::InputReady) => break,
+                Some(SessionEvent::Connected) => {}
+                ended => return Err(Expired(format!("the session was not set up: {ended:?}"))),
+            }
+        }
         Ok(Self {
             runtime,
             session,
-            events,
             video,
             decoder: Decoder::with_context(&VideoContext::software(), Arc::default()),
             gpu,
@@ -268,15 +297,15 @@ impl Viewer {
     /// Waits until OS Services takes keys and the desktop has the keyboard that they come from.
     fn wait_for_keyboard(&mut self) -> Result<(), Verdict> {
         let mut state = self.session.device_state();
-        let input = async {
-            while !matches!(self.events.recv().await?, SessionEvent::InputReady) {}
-            let state = state.wait_for(|state| state.video.guest_input.is_some());
-            state.await.ok()?.video.guest_input
+        let said = state.wait_for(|state| state.video.guest_input.is_some());
+        let limited = async { tokio::time::timeout(LIMIT, said).await };
+        let Ok(said) = self.runtime.block_on(limited) else {
+            return Err(Expired(
+                "OS Services did not say whether it takes keys".into(),
+            ));
         };
-        let input = self
-            .runtime
-            .block_on(async { tokio::time::timeout(LIMIT, input).await });
-        if !matches!(input, Ok(Some(input)) if input.keyboard) {
+        let input = said.ok().and_then(|state| state.video.guest_input);
+        if !input.is_some_and(|input| input.keyboard) {
             return Err(Failed(format!("OS Services takes no keys: {input:?}")));
         }
 
@@ -299,7 +328,7 @@ impl Viewer {
             }
             std::thread::sleep(PAUSE);
         }
-        Err(Inconclusive(format!(
+        Err(Expired(format!(
             "the desktop did not open the keyboard of OS Services within {LIMIT:?}"
         )))
     }
@@ -325,7 +354,7 @@ impl Viewer {
                 return Ok(());
             }
         }
-        Err(Failed(format!(
+        Err(Expired(format!(
             "none of {} pictures showed {number} in {:?} within {LIMIT:?}",
             self.units, self.monitor
         )))
@@ -336,8 +365,7 @@ impl Viewer {
     ///
     /// Drawing each picture would take a busy computer longer than new ones take to come.
     fn shows(&mut self, number: u8, unit: EncodedFrame) -> Result<bool, Verdict> {
-        let waiting: Vec<_> = self.video.try_iter().take(QUEUE).collect();
-        for unit in std::iter::once(unit).chain(waiting) {
+        for unit in std::iter::once(unit).chain(self.video.try_iter().take(QUEUE)) {
             self.units += 1;
             let decoded = self.decoder.decode(AccessUnit {
                 codec: match unit.codec {
@@ -382,6 +410,20 @@ impl Viewer {
         let shown = size == self.monitor && has_number(number, &pixels, size);
         tracing::info!(?size, number, shown, "a picture");
         Ok(shown)
+    }
+}
+
+/// Leaves the last picture as evidence, however the session went.
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        let Some(picture) = &self.picture else {
+            return;
+        };
+        let nothing = wgpu::CommandEncoderDescriptor::default();
+        let encoder = self.gpu.device.create_command_encoder(&nothing);
+        if let Err(err) = picture.save(&self.gpu, encoder, Path::new(PICTURE)) {
+            tracing::warn!(%err, "the last picture is not saved");
+        }
     }
 }
 

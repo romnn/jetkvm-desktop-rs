@@ -61,7 +61,7 @@ grep -q 'The image is made.' setup.log || { tail -n 40 setup.log; exit 1; }
 qemu-img convert -c -O qcow2 -o compression_type=zstd disk.img image.img
 
 # Only an image on which a whole session passed gets its name.
-IMAGE=$work/image.img python3 "$here/run.py"
+python3 "$here/run.py" "$work/image.img"
 digest=$(sha256sum image.img | cut -d ' ' -f 1)
 mv image.img "$images/$digest"
 echo "$digest" | tee "$here/sway.digest"

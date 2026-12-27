@@ -48,12 +48,16 @@ Make the package public in its settings on GitHub the first time, and commit `sw
 ## Rules for a check
 
 1. The exit code is the verdict: 0 for passed, 2 for failed, 3 for inconclusive.
-   Say `failed` only where it is known that a program did wrong.
+   Say `failed` only where a program said no, did something else, or broke off.
+1. A wait that ran out is `Expired`, wherever it is.
+   One place in the check makes a failure of it, if the scene still answers and never stood still meanwhile.
 1. Look at each thing that the check needs at the moment when it counts, not afterwards.
 1. Leave what was wrong on the screen: `run.py` compares it with what QEMU has on the screen.
 1. Read the scene's reports in order: what comes before the answer to your own request is old.
 1. A picture counts only when it shows the number that you just asked for, in the size of the monitor.
    Older ones come first, and a busy computer loses some even on its way to itself.
 1. Change every cell with each number, and judge the brightness in the middle of a cell.
+   Start with a number that looks neither like itself nor like what was there before when it is turned or
+   mirrored.
 1. Give each wait a limit above those of the programs, and say what it waited for.
 1. Wait until the desktop has the keyboard before the first key, and see a release with a modifier.

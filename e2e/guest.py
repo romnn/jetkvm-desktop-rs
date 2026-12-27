@@ -14,7 +14,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 
 # The number that the scene shows first.
-START = 0xB2
+START = 0x1B
 
 # How many seconds the guest may take to start, and for each thing it is asked for.
 # It only ends what would never end by itself: a busy computer can need minutes.
@@ -69,6 +69,7 @@ class Guest:
         return self
 
     def __exit__(self, *_):
+        # Whoever stops a run waits for nothing else.
         self.qemu.kill()
         self.qemu.wait()
         self.scratch.cleanup()
