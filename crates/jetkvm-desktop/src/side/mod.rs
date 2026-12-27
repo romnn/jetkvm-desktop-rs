@@ -183,10 +183,10 @@ impl SideWindow {
             WindowEvent::HoveredFile(_)
             | WindowEvent::HoveredFileCancelled
             | WindowEvent::DroppedFile(_) => return,
-            // The window has no use for the other buttons and keys, some of which make
-            // egui-winit wait for the clipboard to paste it.
+            // The window has no use for the other buttons and keys.
+            // The middle button would make egui-winit wait for the clipboard to paste it.
             WindowEvent::MouseInput { button, .. } if *button != MouseButton::Left => return,
-            // A key held down counts once, as a digit of a PIN does.
+            // A key held down counts once, as a digit of a PIN and a letter of a password do.
             WindowEvent::KeyboardInput { event, .. }
                 if event.repeat || !operates(&event.logical_key) =>
             {
@@ -205,8 +205,7 @@ impl SideWindow {
     }
 }
 
-/// Whether `key` moves between the window's controls or uses one, such as the field for a TV's
-/// PIN.
+/// Whether `key` moves between the window's controls or uses one, such as a field.
 fn operates(key: &Key) -> bool {
     match key {
         Key::Named(key) => matches!(
@@ -217,7 +216,7 @@ fn operates(key: &Key) -> bool {
                 | NamedKey::Escape
                 | NamedKey::Backspace
         ),
-        Key::Character(text) => text.chars().all(|character| character.is_ascii_digit()),
+        Key::Character(_) => true,
         Key::Unidentified(_) | Key::Dead(_) => false,
     }
 }

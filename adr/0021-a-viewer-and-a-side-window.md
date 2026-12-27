@@ -24,6 +24,8 @@ On the thread or the device of the picture, each of these waits would delay the 
 
 - **The viewer shows the picture and nothing else**, apart from what it needs while there is none:
   why, the password prompt, and what helps.
+  A password that is half typed when a picture arrives is finished first, as the target would get the
+  rest of it.
   Only a target that takes no keyboard or mouse is worth a line while there is a picture: it says so
   and what helps, below the picture, which gets the rest of the window and is never covered by it.
   The HUD stays a debugging aid behind `--hud`, and a shell on the target opens in the user's own

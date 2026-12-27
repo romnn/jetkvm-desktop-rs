@@ -1,6 +1,6 @@
 //! The Settings tab: what is streamed and how it is shown.
 
-use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Ui, pos2, vec2};
+use egui::{Align2, Color32, CornerRadius, Id, Rect, Response, Sense, Ui, pos2, vec2};
 use jetkvm_desktop_cast::{Failure, PinRequest, Playing, Stage, Status};
 use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_video::Scaling;
@@ -16,9 +16,12 @@ use crate::tv;
 use crate::ways::{Preference, Way};
 
 const CHOICE_MIN_WIDTH: f32 = 84.0;
+const FIELD_HEIGHT: f32 = 26.0;
 /// The field for a TV's PIN, and how many digits that has.
 const PIN: &str = "pin";
 const PIN_DIGITS: usize = 4;
+/// The field for the JetKVM's password.
+const PASSWORD: &str = "password";
 
 /// One line of a group: its name, and what stands at its right edge.
 struct Row<'a> {
@@ -43,6 +46,8 @@ enum Value<'a> {
     },
     /// Where the user enters the PIN the TV of this request shows.
     Pin(PinRequest),
+    /// Where the user enters the JetKVM's password.
+    Password,
 }
 
 /// One of several values on offer, and what picking it does.
@@ -204,14 +209,13 @@ fn connection(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut
             ("Direct", Way::Direct, &ways.direct),
             ("JetKVM", Way::JetKvm, &ways.jetkvm),
         ] {
-            let button = |label, action| Value::Button {
-                id: Id::unique((label, name)),
-                label,
-                action,
-            };
             let value = match state.remedy {
-                Some(Remedy::Reconnect) => button("Reconnect", Action::Reconnect(way)),
-                Some(Remedy::LogIn) => button("Enter password", Action::AskPassword),
+                Some(Remedy::Reconnect) => Value::Button {
+                    id: Id::unique(("reconnect", name)),
+                    label: "Reconnect",
+                    action: Action::Reconnect(way),
+                },
+                Some(Remedy::LogIn) => Value::Password,
                 None => Value::Text(state.name),
             };
             rows.push(Row { name, value });
@@ -386,6 +390,7 @@ fn group(
                     actions.push(Action::EnterPin { request, pin });
                 }
             }
+            Value::Password => actions.extend(password(ui, row, palette).map(Action::LogIn)),
         }
     }
 }
@@ -420,21 +425,12 @@ fn pin(ui: &mut Ui, row: Rect, request: PinRequest, palette: &Palette) -> Option
     let typed = typed.filter(|typed| typed.request == request);
     let appeared = typed.is_none();
     let mut digits = typed.map(|typed| typed.digits).unwrap_or_default();
-    let rect = Align2::RIGHT_CENTER.anchor_size(row.right_center(), vec2(64.0, 26.0));
-    ui.painter().rect_filled(
-        rect,
-        CornerRadius::same(6),
-        mix(palette.raised, palette.ink, 0.08),
-    );
-    let field = egui::TextEdit::singleline(&mut digits)
+    let rect = Align2::RIGHT_CENTER.anchor_size(row.right_center(), vec2(64.0, FIELD_HEIGHT));
+    let edit = egui::TextEdit::singleline(&mut digits)
         .id(id)
-        .frame(egui::Frame::NONE)
         .font(egui::FontId::monospace(TEXT))
-        .text_color(palette.ink)
         .align(egui::Align2::CENTER_CENTER);
-    // A part of its own, as the rows lie where the layout has already been.
-    let inside = egui::UiBuilder::new().max_rect(rect.shrink2(vec2(6.0, 4.0)));
-    let response = ui.new_child(inside).add(field);
+    let response = field(ui, rect, edit, palette);
     if appeared {
         response.request_focus();
     }
@@ -446,6 +442,56 @@ fn pin(ui: &mut Ui, row: Rect, request: PinRequest, palette: &Palette) -> Option
     }
     ui.data_mut(|data| data.insert_temp(id, Typed { request, digits }));
     None
+}
+
+/// Draws at the right edge of `row` a button that opens a field for the JetKVM's password there;
+/// returns the password once the user entered it.
+fn password(ui: &mut Ui, row: Rect, palette: &Palette) -> Option<String> {
+    let id = Id::unique(PASSWORD);
+    let typed = ui.data(|data| data.get_temp::<String>(id));
+    let opened = typed.is_none() && button(ui, row, id.with("open"), "Enter password", palette);
+    let mut typed = typed.or_else(|| opened.then(String::new))?;
+
+    let (left, log_in) = row.split_left_right_at_x(row.right() - 48.0);
+    let (left, cancel) = left.split_left_right_at_x(left.right() - 54.0);
+    let rect = Align2::RIGHT_CENTER.anchor_size(left.right_center(), vec2(96.0, FIELD_HEIGHT));
+    let edit = egui::TextEdit::singleline(&mut typed)
+        .id(id)
+        .password(true)
+        .hint_text("Password");
+    let response = field(ui, rect, edit, palette);
+    let left_with = |key| response.lost_focus() && ui.input(|input| input.key_pressed(key));
+    let cancelled =
+        button(ui, cancel, id.with("cancel"), "Cancel", palette) || left_with(egui::Key::Escape);
+    let entered =
+        button(ui, log_in, id.with("log in"), "Log in", palette) || left_with(egui::Key::Enter);
+    if cancelled || (entered && !typed.is_empty()) {
+        ui.data_mut(|data| {
+            data.remove::<String>(id);
+            // The field's undo history holds what was typed, in plain text.
+            data.remove::<egui::text_edit::TextEditState>(id);
+        });
+        return entered.then_some(typed);
+    }
+    // The second click of a double click on the button lands on the one that logs in.
+    if opened || entered {
+        response.request_focus();
+    }
+    ui.data_mut(|data| data.insert_temp(id, typed));
+    None
+}
+
+/// Draws `edit` as a field in `rect`.
+fn field(ui: &mut Ui, rect: Rect, edit: egui::TextEdit<'_>, palette: &Palette) -> Response {
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(6),
+        mix(palette.raised, palette.ink, 0.08),
+    );
+    let edit = edit.frame(egui::Frame::NONE).text_color(palette.ink);
+    // A part of its own, as the rows lie where the layout has already been.
+    let inside = egui::UiBuilder::new().max_rect(rect.shrink2(vec2(6.0, 4.0)));
+    ui.new_child(inside).add(edit)
 }
 
 /// Draws a switch at the right edge of `row`; returns whether the user flipped it.
@@ -566,26 +612,32 @@ mod tests {
         {
             *request = PinRequest(number);
         }
-        let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(312.0, 790.0))),
-            events: vec![egui::Event::Text(text.to_owned())],
-            ..egui::RawInput::default()
-        };
-        let mut actions = Vec::new();
-        let mut output = context.run_ui(input, |ui| {
-            show(
-                ui,
-                &snapshot,
-                &Palette::of(egui::Theme::Light),
-                &mut actions,
-            );
-        });
-        output.textures_delta.clear();
+        let events = vec![egui::Event::Text(text.to_owned())];
+        let actions = drawn(context, &snapshot, events);
         let pins = actions.into_iter().filter_map(|action| match action {
             Action::EnterPin { pin, .. } => Some(pin),
             _ => None,
         });
         pins.collect()
+    }
+
+    /// Draws the tab as `events` happen; returns what they did.
+    fn drawn(
+        context: &egui::Context,
+        snapshot: &Snapshot,
+        events: Vec<egui::Event>,
+    ) -> Vec<Action> {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(312.0, 790.0))),
+            events,
+            ..egui::RawInput::default()
+        };
+        let mut actions = Vec::new();
+        let mut output = context.run_ui(input, |ui| {
+            show(ui, snapshot, &Palette::of(egui::Theme::Light), &mut actions);
+        });
+        output.textures_delta.clear();
+        actions
     }
 
     fn context() -> egui::Context {
@@ -603,6 +655,77 @@ mod tests {
         expect_that!(typed(&context, 1, "3"), is_empty());
         expect_that!(typed(&context, 1, "45"), elements_are![eq("1234")]);
         expect_that!(typed(&context, 1, "5"), is_empty());
+    }
+
+    /// The password of a JetKVM that stands by is typed where its button was.
+    /// It goes out with Enter or Log in, and Escape and Cancel leave none of it behind.
+    #[gtest]
+    fn a_password_is_entered_or_cancelled() {
+        use egui::{Event, Key, Modifiers, PointerButton};
+        let snapshot = preview::locked(None);
+        let id = Id::unique(PASSWORD);
+        let press = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        for (key, button, password) in [
+            (Key::Enter, "log in", Some("s3cret")),
+            (Key::Escape, "cancel", None),
+        ] {
+            for by_key in [true, false] {
+                let context = context();
+                let passwords = |events: Vec<Vec<Event>>| -> Vec<String> {
+                    let events = events.into_iter();
+                    let actions = events.flat_map(|events| drawn(&context, &snapshot, events));
+                    let passwords = actions.filter_map(|action| match action {
+                        Action::LogIn(password) => Some(password),
+                        _ => None,
+                    });
+                    passwords.collect()
+                };
+                let click = |name: &str| {
+                    let Some(response) = context.read_response(id.with(name)) else {
+                        panic!("nothing to click for {name}");
+                    };
+                    let pos = response.rect.right_center() - vec2(4.0, 0.0);
+                    let button = |pressed| Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    };
+                    vec![
+                        vec![Event::PointerMoved(pos), button(true)],
+                        vec![button(false)],
+                    ]
+                };
+                assert_that!(passwords(vec![Vec::new()]), is_empty());
+
+                // The second click of a double click lands beside the field, which stays ready.
+                let twice = [click("open"), click("open")].concat();
+                expect_that!(passwords(twice), is_empty());
+                expect_that!(
+                    passwords(vec![vec![Event::Text("s3cret".into())]]),
+                    is_empty()
+                );
+
+                let end = if by_key {
+                    vec![vec![press(key)]]
+                } else {
+                    click(button)
+                };
+                let expected: Vec<_> = password.map(str::to_owned).into_iter().collect();
+                expect_that!(passwords(end), eq(&expected), "{key:?} {by_key}");
+
+                // The button is back, and the next field is empty.
+                assert_that!(passwords(vec![Vec::new()]), is_empty());
+                let again = [click("open"), vec![vec![press(Key::Enter)]]].concat();
+                expect_that!(passwords(again), is_empty());
+            }
+        }
     }
 
     /// What the user typed for one request is not there for the next one, also when the window

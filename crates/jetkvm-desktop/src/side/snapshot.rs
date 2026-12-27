@@ -153,8 +153,8 @@ pub enum Action {
     Prefer(Preference),
     /// Has the connection on this way, which gave up, try again.
     Reconnect(Way),
-    /// Has the viewer ask for the JetKVM's password.
-    AskPassword,
+    /// Logs in to the JetKVM with this password.
+    LogIn(String),
     StreamToTvs(bool),
     /// Enters the PIN the TV of this request shows.
     EnterPin {
@@ -208,9 +208,12 @@ impl WayState {
                 remedy: Some(Remedy::Reconnect),
                 ..with_problem("Disconnected", reason)
             },
-            Status::PasswordRequired { .. } => Self {
-                remedy: Some(Remedy::LogIn),
-                ..with_problem("Locked", "it needs its password")
+            Status::PasswordRequired { reason, password } => Self {
+                remedy: password.as_ref().map(|_| Remedy::LogIn),
+                ..with_problem(
+                    "Locked",
+                    reason.as_deref().unwrap_or("it needs its password"),
+                )
             },
         }
     }
@@ -382,8 +385,13 @@ mod tests {
         let refused = Status::Connecting {
             failure: Some("connection refused".into()),
         };
+        let (password, _) = tokio::sync::oneshot::channel();
         let locked = Status::PasswordRequired {
             reason: None,
+            password: Some(password),
+        };
+        let locked_out = Status::PasswordRequired {
+            reason: Some("too many failed attempts".into()),
             password: None,
         };
         let stopped = Status::Stopped {
@@ -436,6 +444,15 @@ mod tests {
                 "Locked",
                 Some("It needs its password."),
                 Some(Remedy::LogIn),
+            ),
+            (
+                Way::JetKvm,
+                &locked_out,
+                false,
+                Automatic,
+                "Locked",
+                Some("Too many failed attempts."),
+                None,
             ),
         ] {
             let expected = WayState {
