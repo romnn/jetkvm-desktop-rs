@@ -585,7 +585,7 @@ impl Session {
         let (udp, local_address) = bind_media_socket(local_ip)
             .await
             .map_err(ConnectError::Socket)?;
-        let mut rtc = peer_connection(&options, audio.is_some(), local_address)?;
+        let mut rtc = peer_connection(&options, kind, audio.is_some(), local_address)?;
         let takes_video = kind == Kind::JetKvm || options.video_from_computer;
         let Some(Offer {
             video_mid,
@@ -1640,6 +1640,7 @@ impl Peer {
 /// The device sends G.722 whenever the offer lists it, and PCMU otherwise.
 fn peer_connection(
     options: &SessionOptions,
+    kind: Kind,
     audio: bool,
     local_address: SocketAddr,
 ) -> Result<Rtc, ConnectError> {
@@ -1650,8 +1651,15 @@ fn peer_connection(
         .set_reordering_timeout_audio(Some(AUDIO_REORDER_TIMEOUT))
         .clear_codecs()
         .enable_h265(options.codecs.h265)
-        .enable_h264(options.codecs.h264)
+        .enable_h264(options.codecs.h264 && kind == Kind::JetKvm)
         .set_srtp_profiles(&options.cipher.preference());
+    if options.codecs.h264 && kind == Kind::Computer {
+        // The payload types are those that str0m gives this profile.
+        let (video, resent) = (Pt::from(114), Pt::from(115));
+        config
+            .codec_config()
+            .add_h264(video, Some(resent), true, H264_HIGH_5_2);
+    }
     if audio {
         // The payload types are set here rather than by str0m's defaults, which are the same,
         // because the latency log tells audio from video by them.
@@ -1924,6 +1932,21 @@ mod tests {
         ] {
             let Offered { sdp, .. } = offer_to(metadata, video_from_computer).await?;
             expect_that!(sdp.contains("m=video "), eq(has_video), "{metadata}");
+        }
+        Ok(())
+    }
+
+    /// A computer is offered the H.264 that it sends, with room for 4K, and a JetKVM what it always was.
+    #[gtest]
+    #[tokio::test]
+    async fn a_computer_is_offered_h264_for_4k() -> googletest::Result<()> {
+        let jetkvm = json!({"deviceVersion": "0.5.12"});
+        let computer = json!({"deviceVersion": env!("CARGO_PKG_VERSION"), "source": "guest"});
+        for (metadata, high, others) in [(jetkvm, "64001f", true), (computer, "640034", false)] {
+            let Offered { sdp, .. } = offer_to(&metadata, true).await?;
+            let has = |profile| sdp.contains(&format!("profile-level-id={profile}"));
+            expect_that!(has(high), eq(true), "{sdp}");
+            expect_that!(has("42e01f"), eq(others), "{sdp}");
         }
         Ok(())
     }
