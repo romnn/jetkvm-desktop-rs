@@ -235,10 +235,7 @@ impl Link<'_> {
             let attempt = self.attempt(login.clone()).await;
             let (next, stable) = match attempt {
                 Attempt::Ended { stable, reason } => (next_after(&reason), stable),
-                Attempt::NoInput => (
-                    Next::Stop("OS Services does not take the keyboard and mouse there".into()),
-                    false,
-                ),
+                Attempt::NoInput(reason) => (Next::Stop(reason.into()), false),
                 // OS Services has no password, so whatever answers there is something else.
                 Attempt::Failed(ConnectError::PasswordRequired) if way == Way::Direct => (
                     Next::Stop("what answers there asks for a password".into()),
@@ -482,7 +479,7 @@ impl Link<'_> {
         let mut unread_audio_settings = shared.audio.then_some(audio_settings);
         let mut media = Some(media);
         let mut connected_at: Option<Instant> = None;
-        let mut no_input = false;
+        let mut no_input = None;
         let mut closing = false;
         // These run beside the events, so that what comes of them reaches the window before the
         // session's end.
@@ -503,8 +500,8 @@ impl Link<'_> {
                     shared.report(News::Ready(way, Box::new(standby)));
                     continue;
                 }
-                () = finished(&mut refuses_input) => {
-                    no_input = true;
+                Some(reason) = finished(&mut refuses_input) => {
+                    no_input = Some(reason);
                     session.close();
                     continue;
                 }
@@ -561,8 +558,8 @@ impl Link<'_> {
                 None => break CloseReason::Closed,
             }
         };
-        if no_input {
-            return Attempt::NoInput;
+        if let Some(reason) = no_input {
+            return Attempt::NoInput(reason);
         }
         let stable = connected_at.is_some_and(|at| at.elapsed() >= stable_session(way));
         Attempt::Ended { stable, reason }
@@ -597,8 +594,8 @@ enum Attempt {
         reason: CloseReason,
     },
     Failed(ConnectError),
-    /// OS Services takes no input, for which the JetKVM is there.
-    NoInput,
+    /// OS Services takes no input, for this reason, and the JetKVM does.
+    NoInput(&'static str),
 }
 
 /// Wakes the window for what the session has to tell besides its events.
@@ -661,7 +658,9 @@ async fn works(standby: Standby) -> Standby {
             let state = states.borrow_and_update();
             // One from before the last time without a picture may be of another screen.
             let is_current = |at| state.video_since.is_none_or(|since| at >= since);
-            handed_out.is_some_and(is_current) && takes_input(&state) == Some(true)
+            handed_out.is_some_and(is_current)
+                && state.video.ready
+                && input_refusal(&state).is_none()
         };
         if works {
             return standby;
@@ -673,29 +672,33 @@ async fn works(standby: Standby) -> Standby {
     }
 }
 
-/// Completes once OS Services has taken no input for [`INPUT_LOSS_LIMIT`].
-async fn refuses_input(session: &Session) {
+/// Returns why OS Services takes no input once that has been so for [`INPUT_LOSS_LIMIT`], or `None`
+/// when the session ends before.
+async fn refuses_input(session: &Session) -> Option<&'static str> {
     let mut states = session.device_state();
-    let refuses = |state: &DeviceState| takes_input(state) == Some(false);
+    let refuses = |state: &DeviceState| input_refusal(state).is_some();
     while states.wait_for(refuses).await.is_ok() {
         let recovers = states.wait_for(|state| !refuses(state));
-        if tokio::time::timeout(INPUT_LOSS_LIMIT, recovers)
+        let lasts = tokio::time::timeout(INPUT_LOSS_LIMIT, recovers)
             .await
-            .is_err()
-        {
-            return;
+            .is_err();
+        if lasts && let Some(reason) = input_refusal(&states.borrow()) {
+            return Some(reason);
         }
     }
+    None
 }
 
-/// Returns whether OS Services takes the keyboard and the mouse, which counts only while it shows a
-/// picture: the desktop has no place for the mouse on a screen that sleeps.
-fn takes_input(state: &DeviceState) -> Option<bool> {
+/// Returns why OS Services does not take both the keyboard and the mouse, which counts only while it
+/// shows a picture: the desktop has no place for the mouse on a screen that sleeps.
+fn input_refusal(state: &DeviceState) -> Option<&'static str> {
     let video = &state.video;
-    video.ready.then(|| {
-        let input = video.guest_input;
-        input.is_some_and(|input| input.keyboard && input.mouse)
-    })
+    if !video.ready {
+        return None;
+    }
+    // It takes none until it says so.
+    let input = video.guest_input.unwrap_or_default();
+    crate::guest::input_problem(input).map(|problem| problem.reason)
 }
 
 /// Stops the JetKVM's video, which nobody sees, once the direct way is in use, and has it go on
@@ -805,6 +808,7 @@ pub fn error_chain(err: &dyn std::error::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::side::snapshot::WayState;
     use futures_util::FutureExt as _;
     use googletest::prelude::*;
     use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage};
@@ -1213,24 +1217,36 @@ mod tests {
     }
 
     /// A computer is controlled through the JetKVM unless OS Services says that it takes the keyboard
-    /// and the mouse; the window learns why, and can ask for another try.
+    /// and the mouse; the settings say how to allow them, and can ask for another try.
     #[gtest]
     #[tokio::test]
     async fn a_direct_way_without_input_is_not_used() -> googletest::Result<()> {
-        for input in [json!({"keyboard": true, "mouse": false}), json!(null)] {
-            falls_back_without(input).await?;
+        for (input, help) in [
+            (
+                json!({"keyboard": true, "mouse": false}),
+                "one that is rotated",
+            ),
+            (json!(null), "--install-linux-input-access"),
+        ] {
+            falls_back_without(input, help).await?;
         }
         Ok(())
     }
 
-    async fn falls_back_without(input: serde_json::Value) -> googletest::Result<()> {
+    async fn falls_back_without(input: serde_json::Value, help: &str) -> googletest::Result<()> {
         let jetkvm = StandIn::jetkvm().await?;
         let state = json!({"ready": true, "source": "guest", "guestInput": input});
         let mut direct = StandIn::start(any_port(), true, state).await?;
         let mut app = App::connect(jetkvm.address, Some(direct.address))?;
 
         let (reason, reconnect) = app.fallback().await?;
-        expect_that!(reason, contains_substring("keyboard and mouse"));
+        let status = Status::Stopped {
+            reason,
+            reconnect: None,
+        };
+        let shown = WayState::of(Way::Direct, &status, false, Preference::Automatic);
+        expect_that!(shown.problem, some(contains_substring(help)));
+        expect_that!(shown.gave_up, eq(true));
         expect_that!(direct.next().await?, eq(&Seen::Viewer));
         expect_that!(direct.next().await?, eq(&Seen::Left));
 
@@ -1572,7 +1588,7 @@ mod tests {
                 _ => None,
             })
             .await?;
-        expect_that!(reason, contains_substring("keyboard and mouse"));
+        expect_that!(reason, contains_substring("The mouse does not work"));
         app.session(Way::JetKvm).await?;
         Ok(())
     }

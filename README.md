@@ -218,8 +218,7 @@ jetkvm-desktop 192.168.1.50 --direct office.example.ts.net:8080
   After an update of OS Services, press <kbd>Reconnect</kbd> there.
 - **Power control** comes from the JetKVM meanwhile.
 - **Your keyboard and mouse** need one more step on a Wayland desktop or a Mac.
-  Without a JetKVM beside it, the settings name it for as long as it is missing; with one, they only say
-  that the direct connection does not take them.
+  The settings say how to allow them.
 - **Settings → Preferred** switches to the JetKVM by hand, until you change it back.
   The two lines below it say how each connection is doing.
 - **A target without a JetKVM** needs only its own address: `jetkvm-desktop office.example.ts.net:8080`.

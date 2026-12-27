@@ -297,6 +297,25 @@ fn with_files(normal: &Snapshot) -> Snapshot {
     snapshot
 }
 
+/// The window after the direct connection was given up for this `reason`, and the JetKVM took over.
+fn without_direct(normal: &Snapshot, reason: &str) -> Snapshot {
+    let mut snapshot = without_tv(normal, Light::Off, None);
+    snapshot.ways = Some(Ways {
+        preference: Preference::Automatic,
+        direct: WayState {
+            name: "Disconnected",
+            problem: Some(reason.into()),
+            gave_up: true,
+        },
+        jetkvm: WayState {
+            name: "In use",
+            problem: None,
+            gave_up: false,
+        },
+    });
+    snapshot
+}
+
 /// Writes every state and tab, light and dark, to `target/side-window`.
 #[test]
 #[ignore = "draws on a GPU, for a person to look at"]
@@ -349,20 +368,6 @@ fn draw_the_side_window() -> eyre::Result<()> {
         Some("The JetKVM's USB microphone is off. It can be turned on in its web interface."),
     );
     blocked.microphone.switch = Switch::Blocked;
-    let mut both = without_tv(&normal, Light::Off, None);
-    both.ways = Some(Ways {
-        preference: Preference::Automatic,
-        direct: WayState {
-            name: "Disconnected",
-            problem: Some("Another client took over the device.".into()),
-            gave_up: true,
-        },
-        jetkvm: WayState {
-            name: "In use",
-            problem: None,
-            gave_up: false,
-        },
-    });
     for (theme, name) in [(egui::Theme::Light, "light"), (egui::Theme::Dark, "dark")] {
         let write_at = |size, what: &str, clicks: &[Pos2], snapshot: &Snapshot| {
             let file = directory.join(format!("{name}-{what}.png"));
@@ -381,7 +386,12 @@ fn draw_the_side_window() -> eyre::Result<()> {
         write("disconnected", &[], &snapshot(State::Disconnected, start))?;
         write("power", &[power], &normal)?;
         write("settings", &[settings], &normal)?;
-        write("settings-ways", &[settings], &both)?;
+        let taken = without_direct(&normal, "Another client took over the device.");
+        write("settings-ways", &[settings], &taken)?;
+        if let Some(problem) = input_problem(GuestInput::default()) {
+            let refused = without_direct(&normal, problem.reason);
+            write("settings-ways-no-input", &[settings], &refused)?;
+        }
         write("settings-playing", &[settings], &plays)?;
         write("settings-failed", &[settings], &fails)?;
         write_at(LEAST_SIZE, "settings-unsaved", &[settings], &unsaved)?;
