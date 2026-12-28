@@ -97,6 +97,7 @@ laptop  pair_Zk3p…  by a code
 A viewer that is connected at that moment is disconnected about a second later.
 
 On Windows and with the AppImage, write [the full path of the program]({{< ref "/docs/run/start.md#where-the-program-is" >}}) in place of `ipkvm-os-services`.
+To keep the list in a variable of a script for PowerShell, add `| Out-String`.
 
 **In the viewer,** the cross beside a computer under **Saved** forgets that computer.
 The computer still knows the viewer then, so remove it there too.

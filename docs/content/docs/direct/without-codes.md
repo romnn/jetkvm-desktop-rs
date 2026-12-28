@@ -90,6 +90,7 @@ studio = "pair_m1Rv…"
 ```
 
 On Windows, both are in `%APPDATA%` instead of `~/.config`.
+If a script for PowerShell writes them, use `Set-Content -Encoding UTF8`: with `>`, Windows PowerShell writes UTF-16, which neither program reads.
 
 A computer finds itself in both files too, which does no harm.
 
@@ -99,6 +100,8 @@ A computer finds itself in both files too, which does no harm.
 
 Start the service on each computer, as the page of [its system]({{< ref "/docs/direct" >}}) says.
 It shows no code, as it knows its viewers already.
+So bring the files first: without them, a script on Windows that has no console waits until somebody closes the window with the code.
+
 On `laptop`, this now shows `office` at once:
 
 ```sh
