@@ -2302,7 +2302,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jetkvm-desktop"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "arboard",
  "block2 0.6.2",
@@ -2367,7 +2367,7 @@ dependencies = [
 
 [[package]]
 name = "jetkvm-desktop-cast"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -2399,7 +2399,7 @@ dependencies = [
 
 [[package]]
 name = "jetkvm-desktop-client"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64",
  "color-eyre",
@@ -2433,7 +2433,7 @@ dependencies = [
 
 [[package]]
 name = "jetkvm-desktop-device"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64",
  "color-eyre",
@@ -2452,7 +2452,7 @@ dependencies = [
 
 [[package]]
 name = "jetkvm-desktop-ffmpeg-sys"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "bindgen",
  "cc",
@@ -2461,7 +2461,7 @@ dependencies = [
 
 [[package]]
 name = "jetkvm-desktop-offscreen"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "png",
  "thiserror 2.0.21",
@@ -2471,7 +2471,7 @@ dependencies = [
 
 [[package]]
 name = "jetkvm-desktop-pairing"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64",
  "color-eyre",
@@ -2489,7 +2489,7 @@ dependencies = [
 
 [[package]]
 name = "jetkvm-desktop-video"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "ash",
  "bytemuck",

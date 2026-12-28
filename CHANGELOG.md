@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.0.0
+
 - **A native window that shows another computer's screen,** directly or through a JetKVM, and sends
   your keyboard, mouse and scroll wheel there.
   On a Mac, <kbd>Command</kbd>+<kbd>C</kbd> copies on the target, since <kbd>Command</kbd> acts as
