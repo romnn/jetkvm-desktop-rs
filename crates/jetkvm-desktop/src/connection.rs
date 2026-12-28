@@ -1680,7 +1680,7 @@ mod tests {
         let (reason, reconnect) = app.fallback().await?;
         let status = Status::Stopped {
             why: Why::Failed(reason),
-            reconnect: None,
+            reconnect: Some(reconnect),
         };
         let shown = WayState::of(Way::Direct, &status, false, Preference::Automatic, false);
         expect_that!(shown.problem, some(contains_substring(help)));
@@ -1688,6 +1688,13 @@ mod tests {
         expect_that!(direct.next().await?, eq(&Seen::Viewer));
         expect_that!(direct.next().await?, eq(&Seen::Left));
 
+        let Status::Stopped {
+            reconnect: Some(reconnect),
+            ..
+        } = status
+        else {
+            return fail!("it cannot go on");
+        };
         expect_that!(reconnect.send(()), ok(eq(())));
         expect_that!(direct.next().await?, eq(&Seen::Viewer));
         Ok(())

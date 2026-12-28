@@ -189,7 +189,6 @@ impl WayState {
         };
         // After its own name, so a name in it stays as it is.
         let gave_up = |reason: String| Self {
-            remedy: Some("Reconnect"),
             problem: Some(format!("{reason}.")),
             ..state("Disconnected")
         };
@@ -210,21 +209,26 @@ impl WayState {
                 failure: Some(reason),
             } => with_problem("Waiting for a picture", reason),
             Status::Asking(_) => state("Waiting for you"),
-            Status::Stopped { why, .. } => match why {
-                Why::Failed(reason) => Self {
-                    remedy: Some("Reconnect"),
-                    ..with_problem("Disconnected", reason)
-                },
-                Why::NotPaired => Self {
-                    remedy: Some("Pair"),
-                    ..gave_up("not paired yet".to_owned())
-                },
-                Why::AnotherKey => gave_up("something else may answer there".to_owned()),
-                // It may be gone by now, as the viewer does not ask again by itself.
-                Why::Occupied { by } => gave_up(format!("{by} was connected")),
-                Why::TakenOver { by: Some(by) } => gave_up(format!("{by} took over")),
-                Why::TakenOver { by: None } => gave_up("another client took over".to_owned()),
-            },
+            Status::Stopped { why, reconnect } => {
+                let stopped = match why {
+                    Why::Failed(reason) => with_problem("Disconnected", reason),
+                    Why::NotPaired => gave_up("not paired yet".to_owned()),
+                    Why::AnotherKey => gave_up("something else may answer there".to_owned()),
+                    // It may be gone by now, as the viewer does not ask again by itself.
+                    Why::Occupied { by } => gave_up(format!("{by} was connected")),
+                    Why::TakenOver { by: Some(by) } => gave_up(format!("{by} took over")),
+                    Why::TakenOver { by: None } => gave_up("another client took over".to_owned()),
+                };
+                let label = match why {
+                    Why::NotPaired => "Pair",
+                    _ => "Reconnect",
+                };
+                Self {
+                    // Some connections cannot go on, as they do not know which computer they mean.
+                    remedy: reconnect.as_ref().map(|_| label),
+                    ..stopped
+                }
+            }
             Status::PasswordRequired {
                 reason: Some(reason),
                 password: None,
@@ -475,6 +479,20 @@ mod tests {
         // While the viewer shows the question, nothing has to be chosen for it.
         let asked = WayState::of(Way::JetKvm, &locked, false, Automatic, true);
         expect_that!(asked.problem, none());
+    }
+
+    /// A way has a button only where that leads somewhere.
+    #[gtest]
+    fn a_way_that_cannot_go_on_has_no_button() {
+        let remedy = |why, reconnect| {
+            let stopped = Status::Stopped { why, reconnect };
+            WayState::of(Way::Direct, &stopped, false, Preference::Automatic, false).remedy
+        };
+        let answer = || Some(tokio::sync::oneshot::channel().0);
+        let failed = || Why::Failed("nobody can tell which computer it is".into());
+        expect_that!(remedy(failed(), answer()), some(eq("Reconnect")));
+        expect_that!(remedy(Why::NotPaired, answer()), some(eq("Pair")));
+        expect_that!(remedy(failed(), None), none());
     }
 
     /// Only a JetKVM without a signal and a computer whose screen is off say that a mouse move may
