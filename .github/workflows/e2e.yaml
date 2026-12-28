@@ -32,6 +32,11 @@ jobs:
             fail-fast: false
             matrix:
                 desktop: [sway, xorg, gnome]
+                check: [session]
+                include:
+                    # Which viewers get in does not depend on the desktop.
+                    - desktop: sway
+                      check: pairing
         steps:
             # Up to QEMU, the setup is that of the test workflow, which says why it is as it is.
             - uses: actions/checkout@v7
@@ -74,12 +79,13 @@ jobs:
               with:
                   path: ~/.cache/jetkvm-desktop-e2e
                   key: e2e-image-${{ matrix.desktop }}-${{ hashFiles('e2e/image.sh', format('e2e/desktops/{0}.packages', matrix.desktop)) }}
-            - name: Run the sessions
+            - name: Run the check
               run: task e2e
               env:
                   DESKTOP: ${{ matrix.desktop }}
+                  CHECK: ${{ matrix.check }}
             - uses: actions/upload-artifact@v7
               if: always()
               with:
-                  name: e2e-${{ matrix.desktop }}
+                  name: e2e-${{ matrix.desktop }}-${{ matrix.check }}
                   path: target/e2e

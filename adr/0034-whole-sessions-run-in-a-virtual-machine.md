@@ -21,6 +21,13 @@ that fails for no reason is worse than none: people learn to run it again.
   desktop, reaches no network, and is thrown away.
   The check runs inside it and connects over the loopback address, as OS Services allows, so no
   address is rewritten and no port of the two programs is forwarded.
+- **Two checks share that computer.**
+  `session` looks at the picture, the input and what the two sides exchange, on each desktop, with keys that
+  each side knows from the start ([ADR 38](0038-each-side-knows-the-other-by-its-key.md)).
+  `pairing` goes the way of people, from the code of the setup to a viewer that is forgotten.
+  None of that depends on the desktop, so it runs on one.
+  Its viewers connect from a network of their own in the same machine, as OS Services takes nobody at its
+  address in a tailnet who comes from that address.
 - **A run ends in one of three outcomes**, which the exit code of the check names.
   Any other code is inconclusive.
   - *Passed*: the behaviour was seen.
@@ -29,8 +36,9 @@ that fails for no reason is worse than none: people learn to run it again.
     of the window under test, or it is not known which of the two it was.
 - **A failure needs a sign that a program did wrong while the desktop worked.**
   A program that says no or breaks off is one.
-  A wait that ran out is one only while the window under test still answers and never stood still.
-  For both, QEMU's own picture of the screen has to show what the viewer should have shown.
+  A wait that ran out is one only while the window under test still answers and never stood still, or without
+  such a window, while the computer never did.
+  Where it is about a picture, QEMU's own one of the screen has to show what the viewer should have shown.
 - **An inconclusive run is red and counts against the check like a failed one.**
   Nothing is run again by itself, and nobody runs it again without a note of why.
 - **Time is never a verdict.**
