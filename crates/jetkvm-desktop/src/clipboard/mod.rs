@@ -26,16 +26,18 @@ pub enum Held {
     Text(String),
     /// A text that is too long to share.
     TooLong,
-    /// What may be a password, which it keeps to itself.
+    /// A password, which it keeps to itself.
     Withheld,
+    /// What could not be read, and may be a password.
+    Unknown,
 }
 
 impl Held {
     /// Returns its text, if it has one.
-    pub fn text(self) -> Option<String> {
+    pub fn text(&self) -> Option<&str> {
         match self {
             Self::Text(text) => Some(text),
-            Self::Nothing | Self::TooLong | Self::Withheld => None,
+            Self::Nothing | Self::TooLong | Self::Withheld | Self::Unknown => None,
         }
     }
 }
