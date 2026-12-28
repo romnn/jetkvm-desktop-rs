@@ -48,8 +48,8 @@ Do steps 1 and 2 on the other computer.
      --install-service --serve
    ```
 
-   Windows asks for no permission.
-   If its firewall asks about the program, allow it.
+   Windows asks for no permission, but its firewall may ask whether the program may communicate, also later, as after an update or a restart.
+   Choose **Allow** at the computer: [until then]({{< ref "/docs/help/direct-messages.md#the-firewall-of-windows" >}}), no viewer gets in, not over Tailscale either.
 
    The command shows a code of eight digits, which is valid for two minutes, and the command for another one:
 

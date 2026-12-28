@@ -71,6 +71,14 @@ With a port in the address, or with both addresses, it says "Failed to reach the
 - **Through a JetKVM,** check that its web page opens in a browser on your computer.
 - **With "No route to host" on a Mac,** the viewer lacks [the Local Network permission]({{< ref "/docs/jetkvm/connect.md#local-network-on-macos" >}}).
 
+### "The connection setup stalled for 10s"
+
+Mostly, a firewall is in the way, also with "Failed to reach the device: … deadline has elapsed":
+
+- **On Windows,** look at the other computer whether its firewall asks about the program, and choose **Allow**.
+  If it does not ask, [look at its rules]({{< ref "/docs/help/direct-messages.md#the-firewall-of-windows" >}}).
+- **On another system,** go on with [The viewer does not get through]({{< ref "/docs/help/direct-messages.md#the-viewer-does-not-get-through" >}}).
+
 ### "laptop is connected to office"
 
 Somebody else sees and controls that computer at the moment, or you do from another one.

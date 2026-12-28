@@ -51,9 +51,25 @@ The service for a JetKVM takes no direct connections.
 Tailscale lets viewers through the firewall.
 For the local network, [two rules]({{< ref "/docs/direct/local-network.md#set-it-up" >}}) do, and only in networks that Windows has as private.
 
-A rule may still block it: Windows makes one when it asks whether the app may communicate and the answer is no, or comes from a user who is no administrator.
+But Windows may ask whether the program may communicate.
+While that question is open, two rules block the program, for TCP and for UDP, and win over all that allow it.
 
-An administrator can delete the rules named `ipkvm-os-services` under **Windows Defender Firewall with Advanced Security → Inbound Rules**.
+- **Allow** lets viewers in at once, in private and in public networks.
+- **After Cancel,** the two rules stay, [as Microsoft says](https://learn.microsoft.com/en-us/windows/security/operating-system-security/network-security/windows-firewall/rules#applications-rules), and also after any answer of a user who is no administrator.
+
+This shows them, in PowerShell as an administrator:
+
+```powershell
+Get-NetFirewallRule -DisplayName ipkvm-os-services.exe |
+  Format-Table Action, Profile
+```
+
+If they say `Block`, delete them.
+Viewers then get in again, and if Windows asks once more, choose **Allow**:
+
+```powershell
+Remove-NetFirewallRule -DisplayName ipkvm-os-services.exe
+```
 
 ## What the log says
 
