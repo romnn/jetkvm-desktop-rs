@@ -55,12 +55,17 @@ A JetKVM in the same connection works meanwhile.
 You gave an address that two connections in your settings have, also if the viewer says that they "have different keys" for it.
 Start one of them by its name.
 
+### "Nothing called … was found"
+
+Your computer does not find [the name]({{< ref "/docs/use/choose.md#names" >}}).
+It may be mistyped, or the computer may be off: in many home networks, a name is only found while the computer is on.
+The viewer goes on trying, and connects once it finds the name.
+
 ### "Neither a JetKVM nor OS Services answers"
 
 Nothing at that address is a computer that the viewer can show.
-With a port in the address, or with both addresses, it says "Failed to reach the device" or "Failed to resolve" instead.
+With a port in the address, or with both addresses, it says "Failed to reach the device" instead.
 
-- **With "failed to lookup address information",** or "No such host is known" on Windows, the system does not know [the name]({{< ref "/docs/use/choose.md#names" >}}).
 - **Directly,** check that the other computer is on, and that someone has signed in there.
   Then go on with [The viewer does not get through]({{< ref "/docs/help/direct-messages.md#the-viewer-does-not-get-through" >}}).
 - **Through a JetKVM,** check that its web page opens in a browser on your computer.

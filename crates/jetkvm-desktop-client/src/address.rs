@@ -191,6 +191,11 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
+    /// Returns the host name or IP address, an IPv6 address in brackets.
+    pub(crate) fn host(&self) -> &str {
+        &self.host
+    }
+
     /// Returns the `host:port` to resolve or connect to.
     pub(crate) fn host_and_port(&self) -> String {
         format!("{}:{}", self.host, self.port)

@@ -39,9 +39,33 @@ pub enum ExchangeError {
     Body(#[source] Box<dyn Error + Send + Sync>),
 }
 
+/// The name of a device leads nowhere.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ResolveError {
+    /// The system finds nothing by this name.
+    ///
+    /// Many a home network knows a name only while the computer is on.
+    #[error("nothing called {name} was found. Is the name right, and is it on?")]
+    Unknown {
+        /// The name.
+        name: String,
+    },
+    /// A session can use none of its addresses.
+    #[error("{name} has no address that a session can use")]
+    Unusable {
+        /// The name.
+        name: String,
+    },
+}
+
 /// Looks up the addresses a session with the device can use.
-pub(crate) async fn resolve(device: &Endpoint) -> std::io::Result<Vec<SocketAddr>> {
-    let resolved = tokio::net::lookup_host(device.host_and_port()).await?;
+pub(crate) async fn resolve(device: &Endpoint) -> Result<Vec<SocketAddr>, ResolveError> {
+    let name = || device.host().to_owned();
+    let resolved = tokio::net::lookup_host(device.host_and_port());
+    let resolved = resolved.await.map_err(|err| {
+        tracing::debug!(name = device.host(), %err, "looking up the name failed");
+        ResolveError::Unknown { name: name() }
+    })?;
     // The device serves signaling at a link-local IPv6 address, but offers none for media.
     let usable: Vec<_> = resolved
         .filter(|address| {
@@ -49,8 +73,7 @@ pub(crate) async fn resolve(device: &Endpoint) -> std::io::Result<Vec<SocketAddr
         })
         .collect();
     if usable.is_empty() {
-        let kind = std::io::ErrorKind::NotFound;
-        return Err(std::io::Error::new(kind, "no usable addresses"));
+        return Err(ResolveError::Unusable { name: name() });
     }
     Ok(usable)
 }

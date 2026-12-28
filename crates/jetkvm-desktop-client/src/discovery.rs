@@ -24,7 +24,7 @@ use serde::Deserialize;
 use tokio::process::Command;
 
 use crate::address::{DeviceAddress, Endpoint, JETKVM_PORT, OS_SERVICES_PORT};
-use crate::http::exchange;
+use crate::http::{ResolveError, exchange};
 
 /// How long a machine on the local network has to answer, and one that may be far away.
 const LOCAL_PATIENCE: Duration = Duration::from_secs(1);
@@ -98,15 +98,21 @@ pub async fn identify(address: &DeviceAddress) -> Option<Machine> {
     Some(found.called(address.to_string(), vec![address.clone()]))
 }
 
-/// Neither a JetKVM nor OS Services answers at an address that names no port.
+/// There is no device at an address that names no port.
 #[derive(Debug, thiserror::Error)]
-#[error("neither a JetKVM nor OS Services answers at {address}")]
-pub struct NotFound {
-    address: DeviceAddress,
-    /// What the system says of the connections, where that is the same for every port, such as that
-    /// it does not know the name.
-    #[source]
-    cause: Option<Box<dyn Error + Send + Sync>>,
+pub enum NotFound {
+    /// Its name leads nowhere.
+    #[error(transparent)]
+    Name(ResolveError),
+    /// Neither a JetKVM nor OS Services answers there.
+    #[error("neither a JetKVM nor OS Services answers at {address}")]
+    Silent {
+        /// The address.
+        address: DeviceAddress,
+        /// What the system says of the connections, where that is the same for every port.
+        #[source]
+        cause: Option<Box<dyn Error + Send + Sync>>,
+    },
 }
 
 /// Returns where to connect to the device at `address`: at the port that it names, or else where a
@@ -195,16 +201,32 @@ async fn find(address: &DeviceAddress, patience: Duration) -> Result<Found, NotF
         match answer {
             Ok(Some(found)) => return Ok(found),
             Ok(None) => causes.insert(None),
-            Err(err) => causes.insert(system_error(&*err)),
+            Err(err) => {
+                // Every port has the same name.
+                if let Some(err) = name_error(&*err) {
+                    return Err(NotFound::Name(err));
+                }
+                causes.insert(system_error(&*err))
+            }
         };
     }
-    Err(NotFound {
+    Err(NotFound::Silent {
         address: address.clone(),
         cause: match causes.pop_first() {
             Some(Some(cause)) if causes.is_empty() => Some(cause.into()),
             _ => None,
         },
     })
+}
+
+/// Returns why the name led nowhere, if an exchange failed for that.
+fn name_error(mut err: &(dyn Error + 'static)) -> Option<ResolveError> {
+    loop {
+        if let Some(err) = err.downcast_ref::<ResolveError>() {
+            return Some(err.clone());
+        }
+        err = err.source()?;
+    }
 }
 
 /// Returns what the system says of a connection that failed, or `None` where it only took too long.

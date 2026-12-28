@@ -192,7 +192,7 @@ impl Keyring {
             session::PairError::NoCode => PairFailure::NoneShown,
             session::PairError::Connect(
                 err @ (ConnectError::NotFound(_)
-                | ConnectError::Resolve { .. }
+                | ConnectError::Resolve(_)
                 | ConnectError::Connect(_)
                 | ConnectError::Timeout),
             ) => PairFailure::NoAnswer(error_chain(&err)),
