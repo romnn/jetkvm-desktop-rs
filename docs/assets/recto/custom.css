@@ -1,4 +1,7 @@
 /* The landing page (layouts/home.html) */
+.landing {
+  --measure: 44rem;
+}
 
 .intro {
   padding-top: 1rem;
@@ -15,7 +18,7 @@
 }
 
 .intro__about {
-  max-width: 36rem;
+  max-width: var(--measure);
   margin: 0 0 1.5rem;
   color: var(--muted);
   font-size: 1.125rem;
@@ -67,8 +70,8 @@
 }
 
 .does {
-  max-width: 42rem;
-  margin: 0 0 3.5rem;
+  max-width: var(--measure);
+  margin: 0 0 3rem;
   font-size: 1.125rem;
   line-height: 1.6;
   text-wrap: pretty;
@@ -117,7 +120,7 @@
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 2.5rem 3.5rem;
-  margin-bottom: 2.75rem;
+  margin-bottom: 1.75rem;
 }
 
 .way {
@@ -136,7 +139,7 @@
   text-wrap: pretty;
 }
 
-.way .way__why {
+.way .way__more {
   color: var(--muted);
 }
 
