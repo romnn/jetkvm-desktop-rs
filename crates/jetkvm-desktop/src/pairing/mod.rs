@@ -51,14 +51,40 @@ pub enum Forgotten {
     Settings { file: PathBuf },
 }
 
-/// Whom to pair with, by a code that it shows.
+/// The computer to pair with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Partner {
+    /// Where it may be, of which each has a short head start on the next.
+    pub addresses: Vec<DeviceAddress>,
+    pub before: Before,
+}
+
+/// Whether this viewer knew the computer before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Before {
+    Nothing,
+    /// It has this key, and does not know the viewer any more.
+    Same(PublicKey),
+    /// The user no longer expects this key there, which goes once the new one is saved.
+    Replaced(PublicKey),
+}
+
+impl Partner {
+    /// Tries `address` after all others from now on.
+    ///
+    /// The code did not fit there, and either the user mistyped it or something else answered.
+    pub fn leave_for_last(&mut self, address: DeviceAddress) {
+        self.addresses.retain(|other| *other != address);
+        self.addresses.push(address);
+    }
+}
+
+/// How to pair with a computer.
 #[derive(Debug, Clone)]
 pub struct PairOptions {
-    /// Where it may be reached, of which the next one counts only when one cannot be.
-    pub addresses: Vec<DeviceAddress>,
+    pub partner: Partner,
+    /// What it shows.
     pub code: Code,
-    /// The key that the user no longer expects there, which goes once the new one is saved.
-    pub replaces: Option<PublicKey>,
 }
 
 /// Why this viewer and a computer are not paired.
@@ -66,7 +92,10 @@ pub struct PairOptions {
 pub enum PairFailure {
     /// The code is wrong, or somebody sits in between.
     #[error("the code is wrong")]
-    WrongCode,
+    WrongCode {
+        /// Where it did not fit.
+        at: DeviceAddress,
+    },
     /// The computer shows no code now.
     #[error("the computer shows no code now")]
     NoneShown,

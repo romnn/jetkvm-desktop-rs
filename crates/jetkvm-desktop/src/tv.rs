@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use color_eyre::eyre;
-use etcetera::BaseStrategy as _;
 use jetkvm_desktop_cast::{
     Cast, Codec, Event, Feed, Options, Picture, PinRequest, Sound, Status, Tv as Device,
 };
@@ -17,12 +16,13 @@ use winit::event_loop::EventLoopProxy;
 
 use crate::audio::codec::Decoder;
 use crate::audio::resample::Resampler;
+use crate::pairing::Folder;
 use crate::{NAME, UserEvent};
 
-/// This computer's identity to the TVs and the paired ones, in the folder the system has for
-/// what programs keep, and the folder for the same of the TVs that need no app.
-const IDENTITY: &str = "jetkvm-desktop/tv.pem";
-const PAIRINGS: &str = "jetkvm-desktop/tvs";
+/// This computer's identity to the TVs and the paired ones, in the [`Folder`] of this program, and the
+/// folder there for the same of the TVs that need no app.
+const IDENTITY: &str = "tv.pem";
+const PAIRINGS: &str = "tvs";
 
 /// How streaming to TVs is doing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -111,7 +111,8 @@ impl Tv {
 
     fn start(&self) -> eyre::Result<Cast> {
         let (news, proxy) = (Arc::clone(&self.news), self.proxy.clone());
-        let kept = etcetera::choose_base_strategy()?.data_dir();
+        let folder = Folder::of_user()?;
+        let kept = folder.open()?;
         let options = Options {
             name: NAME.into(),
             identity: kept.join(IDENTITY),

@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use jetkvm_desktop_client::session::Session;
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 
 use crate::audio::{AudioWorker, SessionAudio, Sound};
 use crate::pipeline::{DecoderAttempt, DecoderOutput, DecoderWorker};
@@ -79,8 +80,10 @@ pub enum News {
     InputReady(Way),
     /// An attempt at a session on this way ended, whether or not there was one.
     Ended(Way),
-    /// There is no session on this way until the user has said whether to replace somebody.
+    /// There is no session on this way until the user has answered a question.
     Asking(Way),
+    /// They have, and the connection goes on.
+    Answered(Way),
 }
 
 /// A session that can be put in use, and what goes with it.
@@ -149,7 +152,7 @@ impl Switch {
         let patience = tokio::time::sleep(PATIENCE);
         tokio::pin!(patience);
         let mut patient = both;
-        // Without a way in use, the JetKVM's waits for the user's answer too, or else two people would
+        // Without a way in use, the JetKVM's waits as long as a question is there, or else two people would
         // control the target at once.
         let mut asking = false;
         loop {
@@ -159,11 +162,16 @@ impl Switch {
             tokio::select! {
                 news = news.recv() => match news {
                     Some(News::Ready(way, standby)) => {
-                        asking &= way != Way::Direct;
                         *self.standby.of_mut(way) = Some(*standby);
                     }
                     Some(News::Asking(way)) => {
                         asking = way == Way::Direct && self.active.is_none();
+                    }
+                    Some(News::Answered(way)) => {
+                        asking &= way != Way::Direct;
+                        // The direct one has as long as at the start.
+                        patient = both && self.active.is_none();
+                        patience.as_mut().reset(Instant::now() + PATIENCE);
                     }
                     Some(News::InputReady(way)) => self.input_ready(way),
                     Some(News::Ended(way)) => {

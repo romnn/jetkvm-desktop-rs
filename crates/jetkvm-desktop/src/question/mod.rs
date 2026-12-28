@@ -17,7 +17,7 @@ use egui::{
 
 use jetkvm_desktop_client::pairing::Code;
 
-use crate::connection::Status;
+use crate::connection::Request;
 use crate::pairing::{KnownBy, PairFailure, Reason};
 use crate::side::snapshot::sentence;
 use crate::side::theme::{Face, Palette, mix};
@@ -96,18 +96,13 @@ impl Question {
         Self::Pair(Pairing::new(reason))
     }
 
-    /// Returns what `status` asks the user, if anything.
-    pub fn of(status: &Status) -> Option<Self> {
-        Some(match status {
-            Status::NotPaired { reason, .. } => Self::pair(*reason),
-            Status::AnotherKey { known, .. } => Self::AnotherKey(known.by.clone()),
-            Status::Occupied { by, .. } => Self::TakeOver { by: by.to_string() },
-            Status::Connecting { .. }
-            | Status::Connected { .. }
-            | Status::Stopped { .. }
-            | Status::PasswordRequired { .. }
-            | Status::TakenOver { .. } => return None,
-        })
+    /// Returns what a connection asks with this `request`.
+    pub fn of(request: &Request) -> Self {
+        match request {
+            Request::Code { forgotten, .. } => Self::pair(forgotten.then_some(Reason::Forgotten)),
+            Request::AnotherKey { known, .. } => Self::AnotherKey(known.by.clone()),
+            Request::Place { by } => Self::TakeOver { by: by.to_string() },
+        }
     }
 
     /// Asks about the computer `name` in the middle of the window, in the colors of `palette`; returns
@@ -245,7 +240,7 @@ impl Pairing {
     /// Asks once more after this `failure`.
     pub fn fail(&mut self, failure: PairFailure) {
         let again = match failure {
-            PairFailure::WrongCode => Again::Reason(Reason::Wrong),
+            PairFailure::WrongCode { .. } => Again::Reason(Reason::Wrong),
             PairFailure::NoneShown => Again::Reason(Reason::NoneShown),
             PairFailure::NoAnswer(reason) => {
                 tracing::warn!(%reason, "the computer to pair with does not answer");
@@ -484,7 +479,7 @@ mod tests {
 
     /// A code is sent once, with its last digit, and the one after a refusal starts anew.
     #[gtest]
-    fn a_code_is_done_at_its_eighth_digit() {
+    fn a_code_is_done_at_its_eighth_digit() -> googletest::Result<()> {
         let mut window = Window::new(Question::pair(None));
         expect_that!(window.type_in("4821").is_none(), eq(true));
         expect_that!(window.type_in("x509").is_none(), eq(true));
@@ -494,11 +489,14 @@ mod tests {
         expect_that!(window.type_in("7").is_none(), eq(true));
 
         if let Question::Pair(pairing) = &mut window.question {
-            pairing.fail(PairFailure::WrongCode);
+            pairing.fail(PairFailure::WrongCode {
+                at: "office".parse()?,
+            });
         }
         window.show(vec![]);
         expect_that!(window.type_in("1111").is_none(), eq(true));
         expect_that!(code(window.type_in("2222")), some(eq("11112222")));
+        Ok(())
     }
 
     /// A code can be pasted as the other computer shows it, in two groups.

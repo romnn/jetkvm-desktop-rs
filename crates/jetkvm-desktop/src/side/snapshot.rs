@@ -12,7 +12,7 @@ use jetkvm_desktop_video::{FrameSize, Scaling, TooLarge};
 use super::history::History;
 use crate::audio::AudioStatus;
 use crate::audio::microphone::{MicrophoneId, MicrophoneView};
-use crate::connection::Status;
+use crate::connection::{Status, Why};
 use crate::guest::{Services, Transfer};
 use crate::machine::{Controls, QuestionId};
 use crate::pipeline::PictureReport;
@@ -203,9 +203,21 @@ impl WayState {
             Status::Connected {
                 failure: Some(reason),
             } => with_problem("Waiting for a picture", reason),
-            Status::Stopped { reason, .. } => Self {
-                remedy: Some("Reconnect"),
-                ..with_problem("Disconnected", reason)
+            Status::Asking(_) => state("Waiting for you"),
+            Status::Stopped { why, .. } => match why {
+                Why::Failed(reason) => Self {
+                    remedy: Some("Reconnect"),
+                    ..with_problem("Disconnected", reason)
+                },
+                Why::NotPaired => Self {
+                    remedy: Some("Pair"),
+                    ..gave_up("not paired yet".to_owned())
+                },
+                Why::AnotherKey => gave_up("something else may answer there".to_owned()),
+                // It may be gone by now, as the viewer does not ask again by itself.
+                Why::Occupied { by } => gave_up(format!("{by} was connected")),
+                Why::TakenOver { by: Some(by) } => gave_up(format!("{by} took over")),
+                Why::TakenOver { by: None } => gave_up("another client took over".to_owned()),
             },
             Status::PasswordRequired {
                 reason: Some(reason),
@@ -215,15 +227,6 @@ impl WayState {
                 "Locked",
                 "choose JetKVM under Preferred to enter its password",
             ),
-            Status::NotPaired { .. } => Self {
-                remedy: Some("Pair"),
-                ..gave_up("not paired yet".to_owned())
-            },
-            Status::AnotherKey { .. } => gave_up("something else may answer there".to_owned()),
-            // It may be gone by now, as the viewer does not ask again by itself.
-            Status::Occupied { by, .. } => gave_up(format!("{by} was connected")),
-            Status::TakenOver { by: Some(by), .. } => gave_up(format!("{by} took over")),
-            Status::TakenOver { by: None, .. } => gave_up("another client took over".to_owned()),
         }
     }
 }
@@ -250,20 +253,21 @@ impl Stream {
             Status::Connecting {
                 failure: Some(reason),
             } => after_failure(reason),
-            Status::Stopped { reason, .. } => absent("Disconnected", &sentence(reason)),
+            Status::Asking(_) => absent("Connecting", "Waiting for your answer."),
+            Status::Stopped { why, .. } => match why {
+                Why::Failed(reason) => absent("Disconnected", &sentence(reason)),
+                Why::NotPaired => absent(
+                    "Not paired",
+                    "To connect, it takes a code from the computer.",
+                ),
+                Why::AnotherKey => absent("Disconnected", "Something else may answer there."),
+                Why::Occupied { by } => absent("Disconnected", &format!("{by} is connected.")),
+                Why::TakenOver { by: Some(by) } => {
+                    absent("Disconnected", &format!("{by} took over."))
+                }
+                Why::TakenOver { by: None } => absent("Disconnected", "Another client took over."),
+            },
             Status::PasswordRequired { .. } => absent("Locked", "The JetKVM requires a password."),
-            Status::NotPaired { .. } => absent(
-                "Not paired",
-                "To connect, it takes a code from the computer.",
-            ),
-            Status::AnotherKey { .. } => absent("Disconnected", "Something else may answer there."),
-            Status::Occupied { by, .. } => absent("Disconnected", &format!("{by} is connected.")),
-            Status::TakenOver { by: Some(by), .. } => {
-                absent("Disconnected", &format!("{by} took over."))
-            }
-            Status::TakenOver { by: None, .. } => {
-                absent("Disconnected", "Another client took over.")
-            }
             Status::Connected { failure } => match (Absence::of(source), picture, failure) {
                 (Some(absence), _, _) => Self::Absent(absence),
                 (None, Some(Ok(picture)), _) => Self::Picture(Picture::of(way, picture, source)),
@@ -517,7 +521,7 @@ mod tests {
             )
         );
         let taken = Status::Stopped {
-            reason: "another client took over the device".into(),
+            why: Why::Failed("another client took over the device".into()),
             reconnect: None,
         };
         expect_that!(

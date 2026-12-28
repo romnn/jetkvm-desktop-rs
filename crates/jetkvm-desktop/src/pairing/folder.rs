@@ -18,6 +18,9 @@ const PAIRED: &str = "paired.toml";
 /// Held while [`PAIRED`] changes, as the file itself is replaced.
 const LOCK: &str = "paired.lock";
 
+/// The most addresses that are kept of a computer, which is in one or two networks at a time.
+const ADDRESSES: usize = 4;
+
 const HEADING: &str = indoc! {"
     # The computers that a code paired with this viewer, which writes this file itself.
     # Computers that you want to add by hand belong in the settings.
@@ -35,7 +38,7 @@ pub struct PairedComputer {
     /// What it called itself.
     pub name: Name,
     pub key: PublicKey,
-    /// Where it was then.
+    /// Where it was then, or later.
     #[serde(with = "addresses")]
     pub addresses: Vec<DeviceAddress>,
 }
@@ -91,6 +94,19 @@ impl Folder {
         Self(path.to_owned())
     }
 
+    /// Makes the folder if it is not there, keeps other users out of it, and returns its path.
+    ///
+    /// Everything of this program that keeps something there begins with this.
+    ///
+    /// # Errors
+    ///
+    /// Fails when it cannot be made, or belongs to another user.
+    pub fn open(&self) -> std::io::Result<&Path> {
+        let Self(folder) = self;
+        private::create_folder(folder)?;
+        Ok(folder)
+    }
+
     /// Returns the key pair of this viewer, which it makes when there is none yet.
     ///
     /// # Errors
@@ -99,7 +115,7 @@ impl Folder {
     /// cannot be made.
     pub fn key(&self) -> eyre::Result<Arc<KeyPair>> {
         let path = self.path(KEY);
-        read_or_make_key(&path)
+        self.read_or_make_key()
             .map(Arc::new)
             .wrap_err_with(|| format!("the key of this viewer in {} does not work", path.display()))
     }
@@ -116,12 +132,12 @@ impl Folder {
     ///
     /// # Errors
     ///
-    /// Fails when the file is broken or cannot be read.
+    /// Fails when the file is broken, others can get at it, or it cannot be read.
     pub fn paired(&self) -> eyre::Result<Vec<PairedComputer>> {
         let path = self.path(PAIRED);
         let read = || -> eyre::Result<Contents> {
-            match std::fs::read_to_string(&path) {
-                Ok(text) => Ok(toml_edit::de::from_str(&text)?),
+            match File::open(&path) {
+                Ok(file) => Ok(toml_edit::de::from_str(&read_private(file)?)?),
                 Err(err) if err.kind() == ErrorKind::NotFound => Ok(Contents::default()),
                 Err(err) => Err(err.into()),
             }
@@ -144,6 +160,27 @@ impl Folder {
         })
     }
 
+    /// Puts `address` before the others of the computer with this key, if it is a new one.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file is broken, which this does not change, or cannot be written.
+    pub fn remember(&self, key: &PublicKey, address: &DeviceAddress) -> eyre::Result<()> {
+        let is_new = |computer: &PairedComputer| {
+            let known = computer.addresses();
+            computer.key == *key && !known.iter().any(|known| address.leads_to(known))
+        };
+        if !self.paired()?.iter().any(is_new) {
+            return Ok(());
+        }
+        self.change(|computers| {
+            if let Some(computer) = computers.iter_mut().find(|computer| is_new(computer)) {
+                computer.addresses.insert(0, address.clone());
+                computer.addresses.truncate(ADDRESSES);
+            }
+        })
+    }
+
     /// Forgets the computer with this key, and returns whether it was there.
     ///
     /// # Errors
@@ -161,8 +198,7 @@ impl Folder {
     fn change<T>(&self, change: impl FnOnce(&mut Vec<PairedComputer>) -> T) -> eyre::Result<T> {
         let path = self.path(PAIRED);
         let write = || -> eyre::Result<T> {
-            let Self(folder) = self;
-            private::create_folder(folder)?;
+            let folder = self.open()?;
             let lock = File::create(self.path(LOCK))?;
             lock.lock()?;
             let mut computers = self.paired()?;
@@ -179,38 +215,38 @@ impl Folder {
             .wrap_err_with(|| format!("saving the paired computers in {} failed", path.display()))
     }
 
+    fn read_or_make_key(&self) -> eyre::Result<KeyPair> {
+        let path = self.path(KEY);
+        let read = |file| Ok(read_private(file)?.parse()?);
+        match File::open(&path) {
+            Ok(file) => return read(file),
+            Err(err) if err.kind() != ErrorKind::NotFound => return Err(err.into()),
+            Err(_) => {}
+        }
+        let pair = KeyPair::generate();
+        // Only its user can read a temporary file.
+        let mut file = NamedTempFile::new_in(self.open()?)?;
+        file.write_all(pair.to_text().as_bytes())?;
+        file.write_all(b"\n")?;
+        file.as_file().sync_all()?;
+        match file.persist_noclobber(&path) {
+            Ok(_) => Ok(pair),
+            // Another viewer that started at the same time has made one.
+            Err(err) if err.error.kind() == ErrorKind::AlreadyExists => read(File::open(&path)?),
+            Err(err) => Err(err.error.into()),
+        }
+    }
+
     fn path(&self, file: &str) -> PathBuf {
         let Self(folder) = self;
         folder.join(file)
     }
 }
 
-fn read_or_make_key(path: &Path) -> eyre::Result<KeyPair> {
-    match File::open(path) {
-        Ok(file) => return read_key(file),
-        Err(err) if err.kind() != ErrorKind::NotFound => return Err(err.into()),
-        Err(_) => {}
-    }
-    let folder = path.parent().unwrap_or(path);
-    private::create_folder(folder)?;
-    let pair = KeyPair::generate();
-    // Only its user can read a temporary file.
-    let mut file = NamedTempFile::new_in(folder)?;
-    file.write_all(pair.to_text().as_bytes())?;
-    file.write_all(b"\n")?;
-    file.as_file().sync_all()?;
-    match file.persist_noclobber(path) {
-        Ok(_) => Ok(pair),
-        // Another viewer that started at the same time has made one.
-        Err(err) if err.error.kind() == ErrorKind::AlreadyExists => read_key(File::open(path)?),
-        Err(err) => Err(err.error.into()),
-    }
-}
-
-fn read_key(file: File) -> eyre::Result<KeyPair> {
+/// Reads a file of this program, which nobody else can have changed.
+fn read_private(file: File) -> eyre::Result<zeroize::Zeroizing<String>> {
     private::check(&file)?;
-    let text = zeroize::Zeroizing::new(std::io::read_to_string(file)?);
-    Ok(text.parse()?)
+    Ok(zeroize::Zeroizing::new(std::io::read_to_string(file)?))
 }
 
 cfg_select! {
@@ -224,7 +260,13 @@ cfg_select! {
             use color_eyre::eyre;
 
             pub fn create_folder(path: &Path) -> std::io::Result<()> {
-                std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
+                std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+                let mut permissions = path.metadata()?.permissions();
+                if permissions.mode() & 0o077 != 0 {
+                    permissions.set_mode(0o700);
+                    std::fs::set_permissions(path, permissions)?;
+                }
+                Ok(())
             }
 
             /// Refuses a file that others can get at.
@@ -359,6 +401,53 @@ mod tests {
         expect_that!(folder.forget(&laptop.key)?, eq(true));
         expect_that!(folder.forget(&laptop.key)?, eq(false));
         expect_that!(folder.paired()?, container_eq([anew]));
+        Ok(())
+    }
+
+    /// A new address of a known computer comes first, and the oldest go in time.
+    #[gtest]
+    fn a_computer_that_moved_is_remembered() -> eyre::Result<()> {
+        let data = tempfile::tempdir()?;
+        let folder = Folder::for_test(&data.path().join("viewer"));
+        let (office, attic) = (computer("office", "office")?, computer("attic", "attic")?);
+        folder.save(office.clone(), None)?;
+        folder.save(attic.clone(), None)?;
+        for address in ["office:8080", "a", "b", "c", "d", "c:8080"] {
+            folder.remember(&office.key, &address.parse()?)?;
+        }
+        // One that no code paired stays unknown.
+        folder.remember(&KeyPair::generate().public(), &"laptop".parse()?)?;
+
+        let kept = folder.paired()?;
+        let kept = kept.iter().map(|computer| {
+            let addresses = computer.addresses.iter().map(ToString::to_string);
+            addresses.collect::<Vec<_>>().join(" ")
+        });
+        expect_that!(
+            kept.collect::<Vec<_>>(),
+            elements_are![eq("d c b a"), eq("attic")]
+        );
+        Ok(())
+    }
+
+    /// The folder is the user's alone, whoever made it before.
+    #[cfg(unix)]
+    #[gtest]
+    fn the_folder_is_private() -> eyre::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let data = tempfile::tempdir()?;
+        let path = data.path().join("viewer");
+        std::fs::create_dir(&path)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o775))?;
+        let folder = Folder::for_test(&path);
+        folder.save(computer("office", "office")?, None)?;
+        expect_that!(path.metadata()?.permissions().mode() & 0o777, eq(0o700));
+
+        // What others could have written does not count.
+        let list = folder.path(PAIRED);
+        std::fs::set_permissions(&list, std::fs::Permissions::from_mode(0o664))?;
+        expect_that!(folder.paired(), err(anything()));
         Ok(())
     }
 

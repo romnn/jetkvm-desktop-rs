@@ -6,11 +6,13 @@ use std::sync::Arc;
 use color_eyre::eyre;
 use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::pairing::viewer::Occupied;
-use jetkvm_desktop_client::pairing::{KeyPair, Name, Paired, PublicKey};
-use jetkvm_desktop_client::session::{self, Acquaintance, ConnectError, Expected};
+use jetkvm_desktop_client::pairing::{KeyPair, Name, PublicKey};
+use jetkvm_desktop_client::session::{self, Acquaintance, ConnectError, Expected, PairedAt};
 use tokio::task::JoinHandle;
 
-use super::{Folder, Forgotten, KnownBy, KnownKey, PairFailure, PairOptions, PairedComputer};
+use super::{
+    Before, Folder, Forgotten, KnownBy, KnownKey, PairFailure, PairOptions, PairedComputer, Partner,
+};
 use crate::connection::error_chain;
 
 /// The keys that this viewer has and knows.
@@ -48,15 +50,6 @@ impl Keyring {
         self.folder.key()
     }
 
-    /// Returns the computers that a code paired.
-    ///
-    /// # Errors
-    ///
-    /// Fails when their file is broken or cannot be read.
-    pub fn paired(&self) -> eyre::Result<Vec<PairedComputer>> {
-        self.folder.paired()
-    }
-
     /// Returns what a connection needs to be known where this is `expected`, and to replace whom the
     /// user agreed to.
     ///
@@ -66,16 +59,19 @@ impl Keyring {
         expected: Expected,
         take_over: Option<Occupied>,
     ) -> Acquaintance {
-        if expected == Expected::JetKvm {
-            return Acquaintance::default();
-        }
-        let read = self.on_disk(|keyring| Ok((keyring.own(), keyring.paired())));
-        let (own, paired) = match read.await {
-            Ok(Ok((own, paired))) => (own.ok(), paired.unwrap_or_default()),
-            Ok(Err(_)) | Err(_) => (None, Vec::new()),
+        // One key alone is expected or none counts, whatever else this viewer knows.
+        let (needs_own, needs_known) = match expected {
+            Expected::JetKvm => (false, false),
+            Expected::Computer(Some(_)) => (true, false),
+            Expected::Any | Expected::Computer(None) => (true, true),
         };
-        let paired = paired.into_iter();
-        let paired = paired.map(|computer| computer.key);
+        let read = self.on_disk(move |keyring| {
+            let own = needs_own.then(|| keyring.own().ok()).flatten();
+            let paired = needs_known.then(|| keyring.folder.paired().ok()).flatten();
+            Ok((own, paired.unwrap_or_default()))
+        });
+        let (own, paired) = read.await.ok().and_then(Result::ok).unwrap_or_default();
+        let paired = paired.into_iter().map(|computer| computer.key);
         Acquaintance {
             own,
             known: self.declared.iter().copied().chain(paired).collect(),
@@ -91,32 +87,21 @@ impl Keyring {
     pub async fn check(&self) -> eyre::Result<()> {
         let read = self.on_disk(|keyring| {
             keyring.own()?;
-            keyring.paired()?;
+            keyring.folder.paired()?;
             Ok(())
         });
         read.await?
     }
 
-    /// Returns the key that a code paired at one of these addresses.
-    pub async fn paired_at(&self, addresses: &[DeviceAddress]) -> Option<KnownKey> {
-        let addresses = addresses.to_vec();
-        let find = self.on_disk(move |keyring| Ok(keyring.at(&keyring.paired()?, &addresses)));
-        find.await.ok()?.ok()?
-    }
-
-    /// Returns the key of the first of these `computers` that was paired at one of the addresses.
-    pub fn at(
-        &self,
-        computers: &[PairedComputer],
-        addresses: &[DeviceAddress],
-    ) -> Option<KnownKey> {
-        let is_there = |computer: &&PairedComputer| {
-            let paired = computer.addresses();
-            let leads_there = |paired| addresses.iter().any(|address| address.leads_to(paired));
-            paired.iter().any(leads_there)
-        };
-        let PairedComputer { key, .. } = computers.iter().find(is_there)?;
-        Some(self.known(*key))
+    /// Remembers that the computer with this key proved it at `address`, if a code paired it.
+    pub fn remember(&self, key: PublicKey, address: DeviceAddress) {
+        self.on_disk(move |keyring| {
+            let remembered = keyring.folder.remember(&key, &address);
+            if let Err(err) = &remembered {
+                tracing::warn!("the new address of the computer is not saved: {err:#}");
+            }
+            remembered
+        });
     }
 
     /// Returns `key` with what made it known, of which the settings count first.
@@ -150,27 +135,32 @@ impl Keyring {
     /// # Errors
     ///
     /// Fails when there is no computer that knows the code, or its key cannot be saved.
-    pub async fn pair(&self, options: PairOptions) -> Result<Paired, PairFailure> {
+    pub async fn pair(&self, options: PairOptions) -> Result<PairedComputer, PairFailure> {
         let PairOptions {
-            addresses,
+            partner: Partner { addresses, before },
             code,
-            replaces,
         } = options;
+        let (known, replaces) = match before {
+            Before::Nothing => (None, None),
+            Before::Same(key) => (Some(key), None),
+            Before::Replaced(key) => (None, Some(key)),
+        };
         // A list that is broken could not take the key, so it ends this before the computer knows us.
         let own = self.on_disk(|keyring| {
-            keyring.paired()?;
+            keyring.folder.paired()?;
             keyring.own()
         });
         let own = own.await.map_err(eyre::Report::from).flatten();
         let own = own.map_err(|err| failure(&err))?;
         let options = session::PairOptions {
             addresses: &addresses,
+            known,
             code: &code,
             own: &own,
             name: &own_name(),
         };
         let paired = session::pair(options).await.map_err(|err| match err {
-            session::PairError::WrongCode => PairFailure::WrongCode,
+            session::PairError::WrongCode { at } => PairFailure::WrongCode { at },
             session::PairError::NoCode => PairFailure::NoneShown,
             session::PairError::Connect(
                 err @ (ConnectError::NotFound(_)
@@ -180,15 +170,21 @@ impl Keyring {
             ) => PairFailure::NoAnswer(error_chain(&err)),
             session::PairError::Connect(err) => PairFailure::Other(error_chain(&err)),
         })?;
+        let PairedAt { computer, address } = paired;
+        // The others may be anybody's, and count only after the one where it proved itself.
+        let others = addresses.into_iter().filter(|other| *other != address);
         let computer = PairedComputer {
-            name: paired.name().clone(),
-            key: paired.key(),
-            addresses,
+            name: computer.name().clone(),
+            key: computer.key(),
+            addresses: std::iter::once(address.clone()).chain(others).collect(),
         };
-        let saved = self.on_disk(move |keyring| keyring.folder.save(computer, replaces));
+        let saved = self.on_disk({
+            let computer = computer.clone();
+            move |keyring| keyring.folder.save(computer, replaces)
+        });
         let saved = saved.await.map_err(eyre::Report::from).flatten();
         saved.map_err(|err| failure(&err))?;
-        Ok(paired)
+        Ok(computer)
     }
 
     /// Forgets the key that a code made known.
@@ -232,9 +228,11 @@ mod tests {
         let address = gone.local_addr()?.to_string();
         drop(gone);
         let options = PairOptions {
-            addresses: vec![address.parse()?],
+            partner: Partner {
+                addresses: vec![address.parse()?],
+                before: Before::Nothing,
+            },
             code: "12345678".parse()?,
-            replaces: None,
         };
         let paired = Keyring::for_test(folder.path(), Vec::new())
             .pair(options)

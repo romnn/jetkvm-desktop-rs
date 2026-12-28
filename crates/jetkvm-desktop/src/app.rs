@@ -31,9 +31,8 @@ use winit::window::{Window, WindowId};
 
 use crate::audio::SessionAudio;
 use crate::audio::microphone::{Light, Microphone};
-use crate::config::Route;
 use crate::config::Settings;
-use crate::connection::{self, Answer, Status};
+use crate::connection::{self, Answer, Decision, Pending, Request, Status, Why};
 use crate::guest::{self, ClipboardSync, Problem, Services, Transfer};
 use crate::hud::Hud;
 use crate::input::ScrollAccumulator;
@@ -41,9 +40,11 @@ use crate::keymap;
 use crate::machine::{Machine, Picked};
 use crate::measure::{Counts, Latency, Meter, Shown, Timing, milliseconds};
 use crate::notices::{Message, Notices};
+use crate::pairing::{Before, Partner};
 use crate::pipeline::{DecoderOutput, Fate, PictureReport, ReadyFrame};
 use crate::question::{About, Dialog, Exchange, Outcome, Question};
 use crate::reach::{Drag, Reach};
+use crate::route::Route;
 use crate::side::history::{History, Values};
 use crate::side::snapshot::{
     Absence, Action, Snapshot, Stream, WayState, Ways, device_problem, may_wake,
@@ -495,10 +496,7 @@ impl App {
     /// While somebody else is connected directly, the JetKVM's leads nowhere before the user has decided.
     fn shown_way(&self) -> Way {
         self.way.unwrap_or(match self.statuses.direct {
-            Status::Occupied {
-                started_by_user: true,
-                ..
-            } => Way::Direct,
+            Status::Asking(_) => Way::Direct,
             _ => Way::JetKvm,
         })
     }
@@ -1035,97 +1033,72 @@ impl App {
         self.notices.say(message, Instant::now());
     }
 
-    /// Takes the `status` of the connection on `way`, and asks what that asks, unless a picture that
-    /// works would be covered.
+    /// Takes the `status` of the connection on `way`, and asks what that asks.
     fn on_status(&mut self, way: Way, status: Status) {
-        *self.statuses.of_mut(way) = status;
         self.dialog.take_if(|(asked, _)| *asked == way);
-        let asks = match self.statuses.of(way) {
-            Status::Occupied {
-                started_by_user, ..
-            } => *started_by_user,
-            _ => way == self.shown_way(),
-        };
-        if asks {
-            self.ask_about(way);
+        if let Status::Asking(Pending { request, .. }) = &status {
+            // The dialog has the keyboard and the mouse from now on.
+            self.release_all();
+            let partner = match request {
+                Request::Code { partner, .. } | Request::AnotherKey { partner, .. } => {
+                    partner.clone()
+                }
+                Request::Place { .. } => Partner {
+                    addresses: Vec::new(),
+                    before: Before::Nothing,
+                },
+            };
+            let about = About {
+                name: self.route.name.clone(),
+                partner,
+            };
+            self.dialog = Some((way, Dialog::new(about, Question::of(request))));
         }
+        *self.statuses.of_mut(way) = status;
         self.say_not_paired();
     }
 
     /// Says that the direct way takes a code, where nothing else would tell, as the picture comes
     /// through the JetKVM.
     fn say_not_paired(&mut self) {
-        let is_missing = matches!(self.statuses.direct, Status::NotPaired { .. });
+        let is_missing = matches!(
+            self.statuses.direct,
+            Status::Stopped {
+                why: Why::NotPaired,
+                ..
+            }
+        );
         if is_missing && self.way == Some(Way::JetKvm) {
             self.notices.not_paired(&self.route.name, Instant::now());
         }
     }
 
-    /// Asks what the connection on `way` waits for; returns whether there is something to ask.
-    fn ask_about(&mut self, way: Way) -> bool {
-        let status = self.statuses.of(way);
-        let Some(question) = Question::of(status) else {
-            return false;
-        };
-        let replaces = match status {
-            Status::AnotherKey { known, .. } => Some(known.key),
-            _ => None,
-        };
-        // The dialog has the keyboard and the mouse from now on.
-        self.release_all();
-        let about = About {
-            name: self.route.name.clone(),
-            // Never where the JetKVM is, as a code is for the computer alone.
-            addresses: self.route.to_computer().addresses.clone(),
-            key: replaces,
-        };
-        self.dialog = Some((way, Dialog::new(about, question)));
-        true
-    }
-
-    /// Goes on with what came of the dialog.
+    /// Hands the connection that asked what came of the dialog.
     fn decide(&mut self, outcome: Outcome) {
         let Some((way, _)) = self.dialog.take() else {
             return;
         };
-        match outcome {
-            // The viewer says then why there is no picture, and offers to ask again.
-            Outcome::Cancelled => {}
-            Outcome::Paired(_) => {
+        let decision = match outcome {
+            Outcome::Cancelled => Decision::Cancelled,
+            Outcome::Paired(computer) => {
                 self.say(Message::PAIRED);
-                self.go_on(way);
+                Decision::Paired(computer.key)
             }
-            Outcome::TakeOver => self.go_on(way),
+            Outcome::TakeOver => Decision::TakeOver,
             Outcome::Forget => {
                 tracing::error!("only the list asks whether to forget a computer");
+                Decision::Cancelled
             }
+        };
+        if let Status::Asking(Pending { answer: to, .. }) = self.statuses.of_mut(way) {
+            answer(to, decision);
         }
     }
 
-    /// Has the connection on `way` try again after it gave up, or asks first what it waits for.
+    /// Has the connection on `way` try again after it stopped.
     fn reconnect(&mut self, way: Way) {
-        if !self.ask_about(way) {
-            self.go_on(way);
-        }
-    }
-
-    /// Has the connection on `way` go on, which waits for the user.
-    fn go_on(&mut self, way: Way) {
-        match self.statuses.of_mut(way) {
-            Status::Stopped { reconnect, .. }
-            | Status::NotPaired { reconnect, .. }
-            | Status::AnotherKey { reconnect, .. }
-            | Status::Occupied {
-                take_over: reconnect,
-                ..
-            }
-            | Status::TakenOver {
-                take_back: reconnect,
-                ..
-            } => answer(reconnect, ()),
-            Status::Connecting { .. }
-            | Status::Connected { .. }
-            | Status::PasswordRequired { .. } => {}
+        if let Status::Stopped { reconnect, .. } = self.statuses.of_mut(way) {
+            answer(reconnect, ());
         }
     }
 
@@ -1263,20 +1236,13 @@ impl App {
     fn remedy(&self) -> Option<Choice> {
         match self.statuses.of(self.shown_way()) {
             Status::Stopped {
-                reconnect: Some(_), ..
-            }
-            | Status::AnotherKey {
-                reconnect: Some(_), ..
-            }
-            | Status::Occupied {
-                take_over: Some(_), ..
-            } => Some(Choice::Reconnect),
-            Status::NotPaired {
-                reconnect: Some(_), ..
-            } => Some(Choice::Pair),
-            Status::TakenOver {
-                take_back: Some(_), ..
-            } => Some(Choice::TakeBack),
+                why,
+                reconnect: Some(_),
+            } => Some(match why {
+                Why::NotPaired => Choice::Pair,
+                Why::TakenOver { .. } => Choice::TakeBack,
+                Why::Failed(_) | Why::AnotherKey | Why::Occupied { .. } => Choice::Reconnect,
+            }),
             Status::Connected { .. } if self.video_state.error.as_deref() == Some("no_signal") => {
                 self.machine
                     .controls()

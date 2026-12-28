@@ -17,7 +17,7 @@ use str0m::{Candidate, Rtc};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::{
-    CloseReason, ConnectError, Offer, Opened, Setup, WS_CLOSE_TIMEOUT, WebSocket,
+    Candidates, CloseReason, ConnectError, Offer, Opened, Setup, WS_CLOSE_TIMEOUT, WebSocket,
     bind_media_socket, create_offer, own_version,
 };
 use crate::address::DeviceAddress;
@@ -65,14 +65,6 @@ impl Expected {
             Self::Any | Self::JetKvm | Self::Computer(None) => ConnectError::NoComputer,
         }
     }
-
-    /// Whether the computer whose first message is `first` says that it is another one.
-    pub(super) fn is_another(self, first: &str) -> bool {
-        let Self::Computer(Some(key)) = self else {
-            return false;
-        };
-        introduction(first).is_ok_and(|introduction| introduction.key() != key)
-    }
 }
 
 /// What makes this viewer and computers known to each other.
@@ -92,6 +84,8 @@ pub struct PairOptions<'a> {
     /// Where the computer may be.
     /// They count as those of a [`Destination`] do.
     pub addresses: &'a [DeviceAddress],
+    /// The key that it has to have, when this viewer knows it already.
+    pub known: Option<PublicKey>,
     /// The code that it shows.
     pub code: &'a Code,
     /// The key pair of this viewer.
@@ -105,7 +99,10 @@ pub struct PairOptions<'a> {
 pub enum PairError {
     /// The code is wrong, or somebody sits in between.
     #[error("the code is wrong")]
-    WrongCode,
+    WrongCode {
+        /// Where the code did not fit.
+        at: DeviceAddress,
+    },
     /// The computer has no code that is valid.
     #[error("the computer shows no code now")]
     NoCode,
@@ -114,32 +111,72 @@ pub enum PairError {
     Connect(ConnectError),
 }
 
+/// A computer that a code has just paired.
+#[derive(Debug)]
+pub struct PairedAt {
+    /// Its key and what it calls itself.
+    pub computer: Paired,
+    /// The address of [`PairOptions`] where it proved that it knows the code.
+    pub address: DeviceAddress,
+}
+
 /// Pairs with a computer by its code, and disconnects.
 ///
+/// A code is good for a few tries only, so a computer that it does not fit ends this.
 /// It asks for no video, and leaves whoever is connected there alone.
 /// The computer knows this viewer by the time this returns, so the caller saves the key at once.
 ///
 /// # Errors
 ///
 /// Fails when no computer that knows the code answers in time.
-pub async fn pair(options: PairOptions<'_>) -> Result<Paired, PairError> {
+pub async fn pair(options: PairOptions<'_>) -> Result<PairedAt, PairError> {
+    let destination = Destination {
+        addresses: options.addresses.to_vec(),
+        expected: Expected::Computer(options.known),
+    };
+    let mut candidates = Candidates::new(&destination, None);
+    loop {
+        let opened = candidates.next().await?;
+        let address = opened.address.clone();
+        match pair_with(opened, &options).await {
+            Ok(computer) => return Ok(PairedAt { computer, address }),
+            Err(Refused::WrongCode) => return Err(PairError::WrongCode { at: address }),
+            Err(Refused::Connect(err)) => candidates.pass_over(address, err),
+        }
+    }
+}
+
+/// Why one computer did not pair.
+enum Refused {
+    WrongCode,
+    Connect(ConnectError),
+}
+
+impl From<ConnectError> for Refused {
+    fn from(err: ConnectError) -> Self {
+        Self::Connect(err)
+    }
+}
+
+async fn pair_with(opened: Opened, options: &PairOptions<'_>) -> Result<Paired, Refused> {
     let PairOptions {
-        addresses,
+        known,
         code,
         own,
         name,
+        ..
     } = options;
-    let destination = Destination {
-        addresses: addresses.to_vec(),
-        expected: Expected::Computer(None),
-    };
     let Opened {
         mut socket,
         first,
         mut setup,
         ..
-    } = super::open(&destination, None).await?;
-    let pairing = introduction(&first)?.pair(own, name, code);
+    } = opened;
+    let introduction = introduction(&first)?;
+    if known.is_some_and(|known| known != introduction.key()) {
+        return Err(ConnectError::AnotherKey.into());
+    }
+    let pairing = introduction.pair(own, name, code);
     send(&mut setup, &mut socket, pairing.message()).await?;
 
     let mut waiting = pairing;
@@ -148,21 +185,17 @@ pub async fn pair(options: PairOptions<'_>) -> Result<Paired, PairError> {
         match waiting.read(&text) {
             Ok(Read::Next(proof)) => break proof,
             Ok(Read::Unknown(same)) => waiting = same,
-            Err(viewer::PairError::WrongCode) => return Err(PairError::WrongCode),
+            Err(viewer::PairError::WrongCode) => return Err(Refused::WrongCode),
             Err(viewer::PairError::Message(err)) => return Err(ConnectError::Pairing(err).into()),
         }
     };
     send(&mut setup, &mut socket, &proof.message).await?;
 
     // An offer of the control channels alone, whose peer connection never starts.
-    let local_ip = socket
-        .get_ref()
-        .local_addr()
-        .map_err(ConnectError::Socket)?
-        .ip();
-    let (_udp, local_address) = bind_media_socket(local_ip)
-        .await
-        .map_err(ConnectError::Socket)?;
+    let signaling_address = socket.get_ref().local_addr();
+    let local_ip = signaling_address.map_err(ConnectError::Socket)?.ip();
+    let bound = bind_media_socket(local_ip).await;
+    let (_udp, local_address) = bound.map_err(ConnectError::Socket)?;
     let mut rtc = Rtc::builder().clear_codecs().build(Instant::now());
     let candidate = Candidate::host(local_address, "udp").map_err(ConnectError::Ice)?;
     rtc.add_local_candidate(candidate);
@@ -280,9 +313,12 @@ async fn exchange(
     let mut waiting = offer;
     loop {
         let text = next(setup, socket).await?;
-        match waiting.read(&text)? {
-            Read::Next(answer) => return Ok(answer),
-            Read::Unknown(same) => waiting = same,
+        match waiting.read(&text) {
+            Ok(Read::Next(answer)) => return Ok(answer),
+            Ok(Read::Unknown(same)) => waiting = same,
+            // It said that it has the key, and cannot prove it.
+            Err(MessageError::Signature) => return Err(ConnectError::AnotherKey),
+            Err(err) => return Err(err.into()),
         }
     }
 }

@@ -25,6 +25,7 @@ mod pipeline;
 mod prompts;
 mod question;
 mod reach;
+mod route;
 mod side;
 mod stages;
 mod tv;
@@ -49,7 +50,7 @@ use tokio::sync::watch;
 use winit::event_loop::{DeviceEvents, EventLoop, EventLoopProxy};
 
 use crate::audio::SessionAudio;
-use crate::config::{Config, Settings, Target};
+use crate::config::{Config, Settings};
 use crate::connection::Status;
 use crate::guest::{Problem, TransferUpdate};
 use crate::machine::MenuPick;
@@ -129,7 +130,8 @@ enum Command {
 pub struct WindowProxy(Arc<dyn Fn(UserEvent) -> Result<(), WindowGone> + Send + Sync>);
 
 /// The window went away.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("the window is gone")]
 pub struct WindowGone;
 
 impl WindowProxy {
@@ -296,10 +298,7 @@ fn run(mut options: Options) -> eyre::Result<()> {
             let address = options.address.take();
             let mut target = address.map(|address| config.find(&address)).transpose()?;
             if let Some(direct) = options.direct.take() {
-                target = target.map(|target| Target {
-                    route: target.route.beside(direct),
-                    ..target
-                });
+                target = target.map(|target| config.beside(target, direct));
             }
             stages::run(event_loop()?, target, &options, &config, &runtime)
         }

@@ -4,17 +4,19 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::{SinkExt as _, StreamExt as _};
 use googletest::prelude::*;
 use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::auth;
-use jetkvm_desktop_client::pairing::{Code, KeyPair, Name, Paired};
+use jetkvm_desktop_client::pairing::{Code, KeyPair, Name};
 use jetkvm_desktop_client::session::{
     Acquaintance, Cipher, CloseReason, ConnectError, Destination, Expected, PairError, PairOptions,
-    Session, SessionEvent, SessionOptions, VideoCodecs, pair,
+    PairedAt, Session, SessionEvent, SessionOptions, VideoCodecs, pair,
 };
 use jetkvm_desktop_device::{Computer, Device, DeviceOptions};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio_tungstenite::tungstenite::{self, protocol::CloseFrame};
 
 type Events = UnboundedReceiver<SessionEvent>;
 
@@ -64,9 +66,10 @@ async fn pair_with(
     addresses: &[DeviceAddress],
     viewer: &Acquaintance,
     code: &Code,
-) -> googletest::Result<std::result::Result<Paired, PairError>> {
+) -> googletest::Result<std::result::Result<PairedAt, PairError>> {
     let options = PairOptions {
         addresses,
+        known: None,
         code,
         own: viewer.own.as_ref().or_fail()?,
         name: &Name::new("laptop")?,
@@ -107,6 +110,8 @@ async fn a_code_pairs_once() -> googletest::Result<()> {
     );
 
     let paired = pair_with(std::slice::from_ref(&address), &viewer, &code).await??;
+    expect_that!(paired.address, eq(&address));
+    let paired = paired.computer;
     expect_that!(Some(paired.key()), eq(device.key()));
     expect_that!(paired.name().as_str(), eq("office"));
 
@@ -151,7 +156,10 @@ async fn a_wrong_code_does_not_pair() -> googletest::Result<()> {
     let jetkvm = Device::start(DeviceOptions::default()).await?;
 
     let refused = pair_with(&[address_of(&shows)?], &viewer(), &wrong).await?;
-    expect_that!(refused.err(), some(matches_pattern!(PairError::WrongCode)));
+    expect_that!(
+        refused.err(),
+        some(matches_pattern!(PairError::WrongCode { .. }))
+    );
     let refused = pair_with(&[address_of(&shows_none)?], &viewer(), &code).await?;
     expect_that!(refused.err(), some(matches_pattern!(PairError::NoCode)));
     let refused = pair_with(&[address_of(&jetkvm)?], &viewer(), &code).await?;
@@ -302,7 +310,58 @@ async fn a_viewer_is_replaced_only_by_name() -> googletest::Result<()> {
     Ok(())
 }
 
-/// The next address counts only when the one before cannot be reached.
+/// Who only says that they have the key gets neither the viewer nor the last word.
+#[gtest]
+#[tokio::test]
+async fn who_cannot_prove_a_key_is_passed_over() -> googletest::Result<()> {
+    let code = Code::random();
+    let office = start(Computer {
+        code: Some(code.clone()),
+        ..Computer::default()
+    })
+    .await?;
+    let addresses = [liar(&office).await?, address_of(&office)?];
+    let mut viewer = viewer();
+
+    let paired = pair_with(&addresses, &viewer, &code).await??;
+    let [_, at_office] = &addresses;
+    expect_that!(paired.address, eq(at_office));
+    expect_that!(Some(paired.computer.key()), eq(office.key()));
+
+    viewer.known.extend(office.key());
+    let destination = Destination {
+        addresses: addresses.to_vec(),
+        expected: Expected::Computer(office.key()),
+    };
+    let (session, _events) = connect(options(destination, &viewer)).await?;
+    expect_that!(session.address(), eq(at_office));
+    Ok(())
+}
+
+/// Starts something that says what `device` says of itself, and turns every viewer away after that.
+async fn liar(device: &Device) -> googletest::Result<DeviceAddress> {
+    let url = format!("ws://{}/webrtc/signaling/client", device.address());
+    let (mut socket, _) = tokio_tungstenite::connect_async(url).await?;
+    let first = socket.next().await.or_fail()??;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?.to_string().parse()?;
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let mut socket = tokio_tungstenite::accept_async(stream).await?;
+            socket.send(first.clone()).await?;
+            socket.next().await;
+            let frame = CloseFrame {
+                code: 4401.into(),
+                reason: "".into(),
+            };
+            socket.close(Some(frame)).await?;
+        }
+        Ok::<_, tungstenite::Error>(())
+    });
+    Ok(address)
+}
+
+/// Of several addresses, the first where the right computer answers counts.
 #[gtest]
 #[tokio::test]
 async fn addresses_are_tried_in_order() -> googletest::Result<()> {

@@ -10,15 +10,16 @@ use jetkvm_desktop_client::pairing::Code;
 use jetkvm_desktop_client::pairing::viewer::Occupied;
 use jetkvm_desktop_client::power::{Action, Offer, Power};
 use jetkvm_desktop_client::session::{
-    Cipher, CloseReason, ConnectError, Destination, Session, SessionEvent, SessionOptions,
-    VideoCodecs,
+    Cipher, CloseReason, ConnectError, Destination, Expected, Session, SessionEvent,
+    SessionOptions, VideoCodecs,
 };
 use tokio::sync::mpsc;
 
 use super::{question, terminal};
 use crate::config::{Config, Target};
-use crate::pairing::{Keyring, PairOptions};
+use crate::pairing::{Before, Keyring, KnownBy, KnownKey, PairOptions, Partner};
 use crate::password_file::PasswordFile;
+use crate::route::Goal;
 
 /// Powers the machine behind a JetKVM, or opens the shell of a target.
 ///
@@ -198,7 +199,7 @@ pub(super) fn open(
     runtime: &tokio::runtime::Runtime,
 ) -> eyre::Result<Session> {
     let attempt = Attempt {
-        destination: target.route.main.clone(),
+        destination: target.route.main.destination(),
         cipher: target.settings.cipher.unwrap_or_default(),
         login: None,
         replaces: None,
@@ -210,7 +211,8 @@ pub(super) fn open(
             let login = log_in(&device, file, interactive, runtime)?;
             let destination = Destination {
                 addresses: vec![device.into()],
-                ..attempt.destination
+                // Only a JetKVM asks for a password.
+                expected: Expected::JetKvm,
             };
             let attempt = Attempt {
                 destination,
@@ -219,8 +221,12 @@ pub(super) fn open(
             };
             runtime.block_on(connect(attempt, keyring))
         }
-        Err(ConnectError::Occupied { by, .. }) if take_over => {
+        Err(ConnectError::Occupied { by, computer }) if take_over => {
             let attempt = Attempt {
+                destination: Destination {
+                    expected: Expected::Computer(Some(computer)),
+                    ..attempt.destination
+                },
                 replaces: Some(by),
                 ..attempt
             };
@@ -308,15 +314,30 @@ fn pair(
     runtime: &tokio::runtime::Runtime,
 ) -> eyre::Result<()> {
     let route = config.find(address)?.route;
+    let Goal { addresses, whom } = route.to_computer().clone();
+    let before = match whom.key() {
+        None => Before::Nothing,
+        Some(KnownKey {
+            key,
+            by: KnownBy::Code,
+        }) => Before::Replaced(*key),
+        Some(KnownKey {
+            by: KnownBy::Settings { file },
+            ..
+        }) => eyre::bail!(
+            "{} is in your settings, which need no code. If its key has changed, change it in {}",
+            route.name,
+            file.display()
+        ),
+    };
     let options = PairOptions {
-        addresses: route.to_computer().addresses.clone(),
+        partner: Partner { addresses, before },
         code,
-        replaces: route.key.map(|known| known.key),
     };
     let paired = runtime
         .block_on(route.keyring.pair(options))
         .wrap_err_with(|| format!("pairing with {address} failed"))?;
-    println!("paired with {}", paired.name());
+    println!("paired with {}", paired.name);
     Ok(())
 }
 

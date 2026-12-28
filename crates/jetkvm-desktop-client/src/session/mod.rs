@@ -21,8 +21,9 @@ use std::sync::Arc;
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 
+use futures_util::future::BoxFuture;
 use futures_util::stream::FuturesUnordered;
-use futures_util::{SinkExt as _, StreamExt as _};
+use futures_util::{FutureExt as _, SinkExt as _, StreamExt as _};
 use jetkvm_desktop_pairing::viewer::Occupied;
 use jetkvm_desktop_pairing::{MessageError, Name, PublicKey};
 use semver::Version;
@@ -67,7 +68,9 @@ pub use self::channel::{
 };
 pub use self::cipher::Cipher;
 use self::computer::Known;
-pub use self::computer::{Acquaintance, Destination, Expected, PairError, PairOptions, pair};
+pub use self::computer::{
+    Acquaintance, Destination, Expected, PairError, PairOptions, PairedAt, pair,
+};
 use self::input::{HidQueue, InputState};
 use self::intake::Arrivals;
 pub use self::intake::{Intake, LATENCY_LOG};
@@ -543,6 +546,7 @@ pub struct Session {
     kind: Kind,
     /// The key of a computer.
     computer: Option<PublicKey>,
+    address: DeviceAddress,
     passed_over: Vec<DeviceAddress>,
     commands: mpsc::UnboundedSender<Command>,
     /// Asks for a keyframe, once however often it is asked before the task sends the request.
@@ -631,52 +635,31 @@ impl Session {
         video: SyncSender<EncodedFrame>,
         audio: Option<SyncSender<EncodedAudio>>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<SessionEvent>), ConnectError> {
-        let Opened {
-            mut socket,
-            first,
-            kind,
-            passed_over,
-            mut setup,
-        } = open(&options.destination, options.login.as_ref()).await?;
-        let computer = match kind {
-            Kind::JetKvm => None,
-            Kind::Computer => Some(Known::recognize(
-                &first,
-                options.destination.expected,
-                &options.acquaintance,
-            )?),
+        let mut candidates = Candidates::new(&options.destination, options.login.as_ref());
+        let joined = loop {
+            let opened = candidates.next().await?;
+            let address = opened.address.clone();
+            match join(opened, &options, audio.clone()).await {
+                // Only the right computer signs an answer, so nothing else ends the search for it.
+                Err(err) if !matches!(err, ConnectError::Occupied { .. }) => {
+                    candidates.pass_over(address, err);
+                }
+                joined => break joined?,
+            }
         };
-        let computer_key = computer.as_ref().map(|computer| computer.key);
-
-        // Offer, with the one host candidate inside it
-        // Media goes the way signaling works, whichever address the name lists first.
-        let signaling_address = socket.get_ref().local_addr();
-        let local_ip = signaling_address.map_err(ConnectError::Socket)?.ip();
-        let bound = bind_media_socket(local_ip).await;
-        let (udp, local_address) = bound.map_err(ConnectError::Socket)?;
-        let mut rtc = peer_connection(&options, kind, audio.is_some(), local_address)?;
-        let takes_video = kind == Kind::JetKvm || options.video_from_computer;
-        let Some(Offer {
+        let Joined {
+            address,
+            socket,
+            setup,
+            kind,
+            computer,
+            rtc,
+            udp,
+            local_address,
             video_mid,
             audio,
             channels,
-            sdp,
-            pending,
-        }) = create_offer(&mut rtc, takes_video, audio)
-        else {
-            return Err(ConnectError::Ended(CloseReason::lost("nothing to offer")));
-        };
-        let sdp = sdp.to_sdp_string();
-        if let Some(computer) = computer {
-            let answer = computer.answer(&mut setup, &mut socket, &sdp).await?;
-            rtc.sdp_api().accept_answer(pending, answer)?;
-        } else {
-            let offer = Message::text(signaling::encode_offer(&sdp));
-            setup.step(async { Ok(socket.send(offer).await?) }).await?;
-            setup
-                .step(accept_answer(&mut socket, &mut rtc, pending))
-                .await?;
-        }
+        } = joined;
 
         let voice_codec = voice_codec(&rtc, audio.as_ref());
         let (commands, command_receiver) = mpsc::unbounded_channel();
@@ -722,8 +705,9 @@ impl Session {
         Ok((
             Self {
                 kind,
-                computer: computer_key,
-                passed_over,
+                computer,
+                address,
+                passed_over: candidates.passed_over,
                 commands,
                 keyframe,
                 voice_codec,
@@ -746,6 +730,12 @@ impl Session {
     #[must_use]
     pub fn computer(&self) -> Option<PublicKey> {
         self.computer
+    }
+
+    /// Returns the address of the [`Destination`] where this device answered.
+    #[must_use]
+    pub fn address(&self) -> &DeviceAddress {
+        &self.address
     }
 
     /// Returns the addresses of the [`Destination`] where something else answered before this device did.
@@ -899,6 +889,7 @@ impl Session {
         Self {
             kind: Kind::JetKvm,
             computer: None,
+            address: Endpoint::from(SocketAddr::from(([127, 0, 0, 1], 80))).into(),
             passed_over: Vec::new(),
             commands,
             keyframe: Arc::default(),
@@ -1926,71 +1917,179 @@ fn own_version() -> Version {
 
 /// A device that has introduced itself.
 struct Opened {
+    address: DeviceAddress,
     socket: WebSocket,
     /// Its first message.
     first: String,
     kind: Kind,
-    /// The addresses where something else answered before it.
-    passed_over: Vec<DeviceAddress>,
     /// The step after that is underway.
     setup: Setup,
 }
 
-/// Opens signaling at whichever of the addresses answers first, of which each has a head start on the next.
+/// The devices that answer at the addresses of a [`Destination`], of which each has a head start on the
+/// next.
 ///
-/// So one where nothing answers, such as that of the home network elsewhere, holds up none of the others.
-/// Where a computer has to be, nothing gets the `login`, and an address where something else answers is
-/// passed over: an address can belong to another computer later, and only the key tells which one it is.
-async fn open(destination: &Destination, login: Option<&Login>) -> Result<Opened, ConnectError> {
-    let Destination {
-        addresses,
-        expected,
-    } = destination;
-    let is_computer = matches!(expected, Expected::Computer(_));
-    let login = login.filter(|_| !is_computer);
-    let mut unreachable = None;
-    let mut passed_over = Vec::new();
-    let attempts = addresses.iter().zip(0..).map(|(address, turn)| async move {
-        tokio::time::sleep(HEAD_START * turn).await;
-        (address, open_at(address, login).await)
-    });
-    let mut attempts: FuturesUnordered<_> = attempts.collect();
-    while let Some((address, opened)) = attempts.next().await {
-        match opened {
-            Err(
-                err @ (ConnectError::NotFound(_)
-                | ConnectError::Resolve { .. }
-                | ConnectError::Connect(_)
-                | ConnectError::Timeout),
-            ) => {
-                tracing::debug!(%address, %err, "the device cannot be reached there");
-                unreachable.get_or_insert(err);
-            }
-            Ok(Opened {
-                kind: Kind::JetKvm, ..
-            })
-            | Err(ConnectError::PasswordRequired { .. })
-                if is_computer =>
-            {
-                tracing::debug!(%address, "no computer answers there");
-                passed_over.push(address.clone());
-            }
-            Ok(Opened { first, .. }) if expected.is_another(&first) => {
-                tracing::debug!(%address, "another computer answers there");
-                passed_over.push(address.clone());
-            }
-            opened => {
-                return opened.map(|opened| Opened {
-                    passed_over,
-                    ..opened
-                });
-            }
+/// An address where nothing answers, such as that of the home network elsewhere, holds up none of the
+/// others.
+struct Candidates<'a> {
+    attempts: FuturesUnordered<BoxFuture<'a, (DeviceAddress, Result<Opened, ConnectError>)>>,
+    expected: Expected,
+    /// Where something else answered than what is expected.
+    passed_over: Vec<DeviceAddress>,
+    /// What went wrong with the first one that said it is the expected one.
+    failure: Option<ConnectError>,
+    unreachable: Option<ConnectError>,
+}
+
+impl<'a> Candidates<'a> {
+    /// Begins to open signaling at each of the addresses.
+    ///
+    /// Where a computer has to be, nothing gets the `login`.
+    fn new(destination: &'a Destination, login: Option<&'a Login>) -> Self {
+        let Destination {
+            addresses,
+            expected,
+        } = destination;
+        let is_computer = matches!(expected, Expected::Computer(_));
+        let login = login.filter(|_| !is_computer);
+        let attempts = addresses.iter().zip(0..).map(|(address, turn)| {
+            let attempt = async move {
+                tokio::time::sleep(HEAD_START * turn).await;
+                (address.clone(), open_at(address, login).await)
+            };
+            attempt.boxed()
+        });
+        Self {
+            attempts: attempts.collect(),
+            expected: *expected,
+            passed_over: Vec::new(),
+            failure: None,
+            unreachable: None,
         }
     }
-    Err(if passed_over.is_empty() {
-        unreachable.unwrap_or(ConnectError::NoAddress)
+
+    /// Returns the next device that says it is what is expected, or why there is none.
+    async fn next(&mut self) -> Result<Opened, ConnectError> {
+        let is_computer = matches!(self.expected, Expected::Computer(_));
+        while let Some((address, opened)) = self.attempts.next().await {
+            match opened {
+                Err(
+                    err @ (ConnectError::NotFound(_)
+                    | ConnectError::Resolve { .. }
+                    | ConnectError::Connect(_)
+                    | ConnectError::Timeout),
+                ) => {
+                    tracing::debug!(%address, %err, "the device cannot be reached there");
+                    self.unreachable.get_or_insert(err);
+                }
+                Ok(Opened {
+                    kind: Kind::JetKvm, ..
+                })
+                | Err(ConnectError::PasswordRequired { .. })
+                    if is_computer =>
+                {
+                    self.pass_over(address, self.expected.missed());
+                }
+                Err(err @ ConnectError::PasswordRequired { .. }) => return Err(err),
+                Err(err) => self.pass_over(address, err),
+                Ok(opened) => return Ok(opened),
+            }
+        }
+        let missed = (!self.passed_over.is_empty()).then(|| self.expected.missed());
+        let failure = self.failure.take().or(missed).or(self.unreachable.take());
+        Err(failure.unwrap_or(ConnectError::NoAddress))
+    }
+
+    /// Leaves out the device at `address`, which did not prove that it is the expected one.
+    fn pass_over(&mut self, address: DeviceAddress, err: ConnectError) {
+        tracing::debug!(%address, %err, "passed over what answers there");
+        if matches!(err, ConnectError::AnotherKey | ConnectError::NoComputer) {
+            self.passed_over.push(address);
+        } else {
+            self.failure.get_or_insert(err);
+        }
+    }
+}
+
+/// A device that has answered the offer, and proved its key if it is a computer.
+struct Joined {
+    address: DeviceAddress,
+    socket: WebSocket,
+    setup: Setup,
+    kind: Kind,
+    computer: Option<PublicKey>,
+    rtc: Rtc,
+    udp: UdpSocket,
+    local_address: SocketAddr,
+    video_mid: Option<Mid>,
+    audio: Option<AudioStream>,
+    channels: Channels,
+}
+
+/// Makes an offer to a device that has introduced itself, and applies the answer.
+async fn join(
+    opened: Opened,
+    options: &SessionOptions,
+    audio: Option<SyncSender<EncodedAudio>>,
+) -> Result<Joined, ConnectError> {
+    let Opened {
+        address,
+        mut socket,
+        first,
+        kind,
+        mut setup,
+    } = opened;
+    let known = match kind {
+        Kind::JetKvm => None,
+        Kind::Computer => Some(Known::recognize(
+            &first,
+            options.destination.expected,
+            &options.acquaintance,
+        )?),
+    };
+    let computer = known.as_ref().map(|known| known.key);
+
+    // Offer, with the one host candidate inside it
+    // Media goes the way signaling works, whichever address the name lists first.
+    let signaling_address = socket.get_ref().local_addr();
+    let local_ip = signaling_address.map_err(ConnectError::Socket)?.ip();
+    let bound = bind_media_socket(local_ip).await;
+    let (udp, local_address) = bound.map_err(ConnectError::Socket)?;
+    let mut rtc = peer_connection(options, kind, audio.is_some(), local_address)?;
+    let takes_video = kind == Kind::JetKvm || options.video_from_computer;
+    let Some(Offer {
+        video_mid,
+        audio,
+        channels,
+        sdp,
+        pending,
+    }) = create_offer(&mut rtc, takes_video, audio)
+    else {
+        return Err(ConnectError::Ended(CloseReason::lost("nothing to offer")));
+    };
+    let sdp = sdp.to_sdp_string();
+    if let Some(known) = known {
+        let answer = known.answer(&mut setup, &mut socket, &sdp).await?;
+        rtc.sdp_api().accept_answer(pending, answer)?;
     } else {
-        expected.missed()
+        let offer = Message::text(signaling::encode_offer(&sdp));
+        setup.step(async { Ok(socket.send(offer).await?) }).await?;
+        setup
+            .step(accept_answer(&mut socket, &mut rtc, pending))
+            .await?;
+    }
+    Ok(Joined {
+        address,
+        socket,
+        setup,
+        kind,
+        computer,
+        rtc,
+        udp,
+        local_address,
+        video_mid,
+        audio,
+        channels,
     })
 }
 
@@ -2017,10 +2116,10 @@ async fn open_at(address: &DeviceAddress, login: Option<&Login>) -> Result<Opene
         .await?;
     let (first, kind) = setup.step(introduction(&mut socket)).await?;
     Ok(Opened {
+        address: address.clone(),
         socket,
         first,
         kind,
-        passed_over: Vec::new(),
         setup,
     })
 }
