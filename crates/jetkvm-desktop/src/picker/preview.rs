@@ -98,35 +98,42 @@ fn mixed() -> Computers {
     }
 }
 
-/// The states of the questions about a computer, with the text typed in each.
-fn questions() -> Vec<(&'static str, Question, &'static str)> {
-    let again = |reason| {
-        let mut pairing = Pairing::new();
+fn pair(reason: Option<Reason>) -> Question {
+    let mut pairing = Pairing::new();
+    if let Some(reason) = reason {
         pairing.ask_again(reason);
-        Question::Pair(pairing)
-    };
-    let settings = || Origin::Settings {
+    }
+    Question::Pair(pairing)
+}
+
+fn settings() -> Origin {
+    Origin::Settings {
         file: "~/.config/jetkvm-desktop/config.toml".into(),
-    };
-    let pair = || Question::Pair(Pairing::new());
-    vec![
-        ("code", pair(), ""),
-        ("code-typing", pair(), "48215"),
-        ("code-connecting", pair(), "4821 5093"),
-        ("code-forgotten", again(Reason::Forgotten), ""),
-        ("code-wrong", again(Reason::Wrong), ""),
-        ("code-none", again(Reason::NoneShown), ""),
-        (
-            "take-over",
-            Question::TakeOver {
-                by: "laptop".into(),
-            },
-            "",
-        ),
-        ("another-key", Question::AnotherKey(Origin::Code), ""),
-        ("another-key-declared", Question::AnotherKey(settings()), ""),
+    }
+}
+
+/// What the start window asks, with the text typed there.
+fn asked_at_the_start() -> [(&'static str, Question, &'static str); 7] {
+    [
+        ("code", pair(None), ""),
+        ("code-typing", pair(None), "48215"),
+        ("code-connecting", pair(None), "4821 5093"),
+        ("code-wrong", pair(Some(Reason::Wrong)), ""),
+        ("code-none", pair(Some(Reason::NoneShown)), ""),
         ("forget", Question::Forget(Origin::Code), ""),
         ("forget-declared", Question::Forget(settings()), ""),
+    ]
+}
+
+/// What the viewer asks where there is no picture yet.
+fn asked_in_the_viewer() -> [(&'static str, Question); 5] {
+    let by = "laptop".to_owned();
+    [
+        ("code", pair(None)),
+        ("code-forgotten", pair(Some(Reason::Forgotten))),
+        ("take-over", Question::TakeOver { by }),
+        ("another-key", Question::AnotherKey(Origin::Code)),
+        ("another-key-declared", Question::AnotherKey(settings())),
     ]
 }
 
@@ -196,7 +203,7 @@ fn draw_the_picker() -> eyre::Result<()> {
                     view.show(ui, computers);
                 })?;
             }
-            for (name, mut question, typed) in questions() {
+            for (name, mut question, typed) in asked_at_the_start() {
                 let mut frame = 0;
                 album.draw(&format!("{name}{suffix}"), theme, size, &[], |ui| {
                     frame += 1;
@@ -243,16 +250,10 @@ fn draw_the_picker_in_the_viewer() -> eyre::Result<()> {
             let now = start + std::time::Duration::from_millis(16) * frames;
             notices.paint(ui.ctx(), now, true);
         })?;
-        for (name, size, text, remedy) in [
-            (
-                "viewer-taken-over",
-                VIEWER,
-                "laptop took over.",
-                "Take Back",
-            ),
+        for (name, text, remedy) in [
+            ("viewer-taken-over", "laptop took over.", "Take Back"),
             (
                 "viewer-cancelled",
-                FIRST_VIEWER,
                 "laptop is connected to office.",
                 "Reconnect",
             ),
@@ -261,17 +262,14 @@ fn draw_the_picker_in_the_viewer() -> eyre::Result<()> {
                 headline: "Disconnected",
                 text: text.into(),
             };
-            album.draw(name, theme, size, &[], |ui| {
+            album.draw(name, theme, FIRST_VIEWER, &[], |ui| {
                 ui.painter()
                     .rect_filled(ui.max_rect(), 0, egui::Color32::BLACK);
                 prompts::absence(ui.ctx(), &absence, Some(remedy));
             })?;
         }
         // The viewer is dark in either theme, as all that it says besides the picture.
-        for (name, mut question, _) in questions() {
-            if !["code", "take-over", "another-key"].contains(&name) {
-                continue;
-            }
+        for (name, mut question) in asked_in_the_viewer() {
             album.draw(&format!("viewer-{name}"), theme, FIRST_VIEWER, &[], |ui| {
                 ui.painter()
                     .rect_filled(ui.max_rect(), 0, egui::Color32::BLACK);
