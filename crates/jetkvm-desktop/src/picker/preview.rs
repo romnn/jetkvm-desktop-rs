@@ -160,6 +160,38 @@ impl Album {
     }
 }
 
+/// Writes the pictures of the guides, to `docs/screenshots`.
+#[test]
+#[ignore = "changes the pictures of the documentation"]
+fn draw_the_guides() -> eyre::Result<()> {
+    /// A viewer's window with little more than what it asks.
+    const SMALL_VIEWER: [u16; 2] = [480, 300];
+
+    let gpu = Gpu::new(wgpu::Features::empty())?;
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/screenshots");
+    // The site and the README take the plain name for dark.
+    for (theme, suffix) in [(Theme::Light, "-light"), (Theme::Dark, "")] {
+        let mut code = pair(None);
+        let file = directory.join(format!("pairing-code{suffix}.png"));
+        let [(size, _), _] = SIZES;
+        preview::draw(&gpu, &file, size, theme, &[], |ui, _| {
+            let palette = Palette::of(theme);
+            ui.painter().rect_filled(ui.max_rect(), 0, palette.surface);
+            code.show(ui.ctx(), "office", &palette);
+        })?;
+        let mut take_over = Question::TakeOver {
+            by: "laptop".into(),
+        };
+        let file = directory.join(format!("take-over{suffix}.png"));
+        preview::draw(&gpu, &file, SMALL_VIEWER, theme, &[], |ui, _| {
+            ui.painter()
+                .rect_filled(ui.max_rect(), 0, egui::Color32::BLACK);
+            take_over.show(ui.ctx(), "office", &Palette::of(Theme::Dark));
+        })?;
+    }
+    Ok(())
+}
+
 /// Writes the window's states, light and dark, in its first and its least size, to `target/picker`.
 #[test]
 #[ignore = "draws on a GPU, for a person to look at"]

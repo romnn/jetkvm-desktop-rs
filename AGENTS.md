@@ -130,6 +130,8 @@ and states, light and dark, to `target/side-window`.
 both windows again, to `docs/screenshots`; run it after a change to how the side window looks.
 `cargo nextest run -p jetkvm-desktop --run-ignored only draw_the_picker` draws the window that asks
 for the machine, to `target/picker`.
+`cargo nextest run -p jetkvm-desktop --run-ignored only draw_the_guides` draws the pictures of pairing
+in the documentation again, to `docs/screenshots`; run it after a change to how these questions look.
 `cargo nextest run -p jetkvm-desktop --run-ignored only draw_the_notices` draws what the viewer says
 over the picture, to `target/notices`, without the blur and the fades.
 
