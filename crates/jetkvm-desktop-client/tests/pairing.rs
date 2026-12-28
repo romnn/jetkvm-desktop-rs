@@ -325,9 +325,21 @@ async fn addresses_are_tried_in_order() -> googletest::Result<()> {
     let (session, _events) = connect(options(to(addresses, Expected::Any), &viewer)).await?;
     expect_that!(session.computer(), eq(first.key()));
 
-    // Somebody else at the first one is no reason to go on.
+    // Somebody else has the first one now, or a JetKVM.
     let expected = Expected::Computer(second.key());
-    let refused = connect(options(to(addresses, expected), &viewer)).await;
+    let jetkvm = Device::start(DeviceOptions::default()).await?;
+    for other in [&at_first, &address_of(&jetkvm)?] {
+        let to = to([&nobody, other, &at_second], expected);
+        let (session, _events) = connect(options(to, &viewer)).await?;
+        expect_that!(session.computer(), eq(second.key()));
+    }
+
+    // It is nowhere, and that somebody else answers says more than that nobody does.
+    let refused = connect(options(
+        to([&nobody, &at_first, &nobody], expected),
+        &viewer,
+    ))
+    .await;
     expect_that!(
         refused.err(),
         some(matches_pattern!(ConnectError::AnotherKey))

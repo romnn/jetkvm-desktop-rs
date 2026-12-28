@@ -26,7 +26,8 @@ use crate::address::DeviceAddress;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Destination {
     /// Where the device may be.
-    /// The next one counts only when the one before cannot be reached.
+    /// The next one counts only when the one before cannot be reached, or when something else than what is
+    /// expected answers there.
     pub addresses: Vec<DeviceAddress>,
     /// What it has to be.
     pub expected: Expected,
@@ -64,6 +65,14 @@ impl Expected {
             Self::Any | Self::JetKvm | Self::Computer(None) => ConnectError::NoComputer,
         }
     }
+
+    /// Whether the computer whose first message is `first` says that it is another one.
+    pub(super) fn is_another(self, first: &str) -> bool {
+        let Self::Computer(Some(key)) = self else {
+            return false;
+        };
+        introduction(first).is_ok_and(|introduction| introduction.key() != key)
+    }
 }
 
 /// What makes this viewer and computers known to each other.
@@ -81,7 +90,7 @@ pub struct Acquaintance {
 #[derive(Debug)]
 pub struct PairOptions<'a> {
     /// Where the computer may be.
-    /// The next one counts only when the one before cannot be reached.
+    /// The next one counts only when no computer answers at the one before.
     pub addresses: &'a [DeviceAddress],
     /// The code that it shows.
     pub code: &'a Code,

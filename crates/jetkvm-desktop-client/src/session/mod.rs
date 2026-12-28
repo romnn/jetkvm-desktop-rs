@@ -1923,7 +1923,8 @@ struct Opened {
 
 /// Opens signaling at the first of the addresses where that can be reached.
 ///
-/// Where a computer has to be, nothing gets the `login`, and only a computer is taken.
+/// Where a computer has to be, nothing gets the `login`, and an address where something else answers is
+/// passed over: an address can belong to another computer later, and only the key tells which one it is.
 async fn open(destination: &Destination, login: Option<&Login>) -> Result<Opened, ConnectError> {
     let Destination {
         addresses,
@@ -1932,6 +1933,7 @@ async fn open(destination: &Destination, login: Option<&Login>) -> Result<Opened
     let is_computer = matches!(expected, Expected::Computer(_));
     let login = login.filter(|_| !is_computer);
     let mut unreachable = None;
+    let mut missed = None;
     for address in addresses {
         match open_at(address, login).await {
             Err(
@@ -1949,12 +1951,17 @@ async fn open(destination: &Destination, login: Option<&Login>) -> Result<Opened
             | Err(ConnectError::PasswordRequired { .. })
                 if is_computer =>
             {
-                return Err(expected.missed());
+                tracing::debug!(%address, "no computer answers there");
+                missed = Some(expected.missed());
+            }
+            Ok(Opened { first, .. }) if expected.is_another(&first) => {
+                tracing::debug!(%address, "another computer answers there");
+                missed = Some(expected.missed());
             }
             opened => return opened,
         }
     }
-    Err(unreachable.unwrap_or(ConnectError::NoAddress))
+    Err(missed.or(unreachable).unwrap_or(ConnectError::NoAddress))
 }
 
 async fn open_at(address: &DeviceAddress, login: Option<&Login>) -> Result<Opened, ConnectError> {

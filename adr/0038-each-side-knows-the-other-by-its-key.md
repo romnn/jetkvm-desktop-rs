@@ -289,13 +289,15 @@ The viewer:
    So an older viewer can still tell its user to update when a 2.0.0 answers.
    A computer whose version cannot be read is refused, unlike in ADR 33.
 3. **Then the key.**
-   When it expects one, another key ends the attempt, and so does an answer without a key: "This may not be
+   When it expects one, another key does not count, and neither does an answer without a key: "This may not be
    office. Somebody else may answer in its place, or OS Services was installed anew there."
    The user can pair again, which replaces a paired key.
    When it expects none, as at an address that was typed, a key that it knows is that computer, and the one it
    expects until the user connects to something else.
    With any other it asks for a code.
-   Of several addresses, it tries the next one only when it cannot reach one.
+   Of several addresses, it tries the next one when it cannot reach one or when something else answers there,
+   and says so only when the computer is at none of them.
+   A router can give the address of a computer to another one, so only the key tells which one it is.
    One that the search found comes after the saved ones, as anybody there can claim a key, and would
    otherwise keep the viewer from a computer that it knows.
 4. **In pairing, KE2.**
