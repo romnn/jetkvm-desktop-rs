@@ -602,8 +602,8 @@ impl Config {
         let mut there = paired.iter().filter(is_there);
         match (there.next(), there.next()) {
             (Some(one), Some(other)) => Whom::Unclear(format!(
-                "{name} has addresses of {} and of {}, and `key` in the settings decides which of the two \
-                 it is",
+                "the addresses of {name} belong to {} and to {}, and `key` in the settings decides which of \
+                 the two it is",
                 one.name, other.name
             )),
             (one, _) => Whom::Computer(one.map(|computer| self.keyring.known(computer.key))),

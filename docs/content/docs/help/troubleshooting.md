@@ -44,7 +44,7 @@ Above a list with other computers, and when you start one by its name, the viewe
 Then start the viewer anew, as it reads the file only when it starts.
 Until you do, a JetKVM and the computers whose `key` is in [your settings]({{< ref "/docs/settings/reference.md#in-the-settings-file" >}}) still work, from the list or by their name or address.
 
-### "office has addresses of desk and of couch"
+### "The addresses of office belong to desk and to couch"
 
 The addresses in `direct` of this connection belong to two computers that you paired, and the viewer does not guess which one you mean.
 Write [the `key`]({{< ref "/docs/direct/without-codes.md#the-keys" >}}) of the right one into the connection, and start the viewer anew.
