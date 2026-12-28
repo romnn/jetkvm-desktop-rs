@@ -582,6 +582,10 @@ impl Link<'_> {
         };
         if let Some(key) = session.computer() {
             self.expect(key);
+            // Those belong to something else now, whose answer says nothing when this computer is gone for a
+            // while.
+            let addresses = &mut self.destination.addresses;
+            addresses.retain(|address| !session.passed_over().contains(address));
         }
         let (audio_settings, settings) = oneshot::channel();
         let output = Arc::new(DecoderOutput::default());
@@ -1959,6 +1963,57 @@ mod tests {
         expect_that!(folder.paired().or_fail()?, len(eq(1)));
         within(device.accept()).await?;
         reconnect.or_fail()?.send(()).ok();
+        within(device.accept()).await?.or_fail()?;
+        Ok(())
+    }
+
+    /// A computer that is gone for a while comes back, also when another one has its old address.
+    #[gtest]
+    #[tokio::test]
+    async fn another_computer_at_an_old_address_asks_nothing() -> googletest::Result<()> {
+        let start = |address, key| {
+            Device::start(DeviceOptions {
+                address,
+                computer: Some(Computer {
+                    key,
+                    ..Computer::default()
+                }),
+                ..DeviceOptions::default()
+            })
+        };
+        let another = start(any_port(), Arc::new(KeyPair::generate())).await?;
+        let mut device = start(any_port(), Arc::clone(&KEY)).await?;
+        let at = device.address();
+        let addresses = [&another, &device].map(|device| Endpoint::from(device.address()).into());
+        let data = tempfile::tempdir()?;
+        let keyring = Keyring::for_test(data.path(), vec![KEY.public()]);
+        let route = Route {
+            name: "office".into(),
+            main: Destination {
+                addresses: addresses.into(),
+                expected: Expected::Computer(Some(KEY.public())),
+            },
+            password_file: None,
+            direct: None,
+            key: Some(keyring.known(KEY.public())),
+            keyring,
+        };
+        let mut app = App::follow(route, data);
+        within(device.accept()).await?.or_fail()?;
+        app.next(|event| matches!(event, UserEvent::Session { .. }).then_some(()))
+            .await?;
+
+        device.stop().await;
+        // Each failure shows until the next attempt has ended, so the third is that of an attempt.
+        for _ in 0..3 {
+            let failed = app.next(|event| match event {
+                UserEvent::Status(_, Status::AnotherKey { .. }) => Some(false),
+                UserEvent::Status(_, Status::Connecting { failure: Some(_) }) => Some(true),
+                _ => None,
+            });
+            expect_that!(failed.await?, eq(true));
+        }
+        let mut device = start(at, Arc::clone(&KEY)).await?;
         within(device.accept()).await?.or_fail()?;
         Ok(())
     }

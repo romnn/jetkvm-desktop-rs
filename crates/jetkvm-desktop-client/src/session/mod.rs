@@ -539,6 +539,7 @@ pub struct Session {
     kind: Kind,
     /// The key of a computer.
     computer: Option<PublicKey>,
+    passed_over: Vec<DeviceAddress>,
     commands: mpsc::UnboundedSender<Command>,
     /// Asks for a keyframe, once however often it is asked before the task sends the request.
     keyframe: Arc<Notify>,
@@ -630,6 +631,7 @@ impl Session {
             mut socket,
             first,
             kind,
+            passed_over,
             mut setup,
         } = open(&options.destination, options.login.as_ref()).await?;
         let computer = match kind {
@@ -718,6 +720,7 @@ impl Session {
             Self {
                 kind,
                 computer: computer_key,
+                passed_over,
                 commands,
                 keyframe,
                 voice_codec,
@@ -740,6 +743,12 @@ impl Session {
     #[must_use]
     pub fn computer(&self) -> Option<PublicKey> {
         self.computer
+    }
+
+    /// Returns the addresses of the [`Destination`] where something else answered than this device.
+    #[must_use]
+    pub fn passed_over(&self) -> &[DeviceAddress] {
+        &self.passed_over
     }
 
     /// Sends a HID report to the target.
@@ -1917,6 +1926,8 @@ struct Opened {
     /// Its first message.
     first: String,
     kind: Kind,
+    /// The addresses before its own where something else answered.
+    passed_over: Vec<DeviceAddress>,
     /// The step after that is underway.
     setup: Setup,
 }
@@ -1933,7 +1944,7 @@ async fn open(destination: &Destination, login: Option<&Login>) -> Result<Opened
     let is_computer = matches!(expected, Expected::Computer(_));
     let login = login.filter(|_| !is_computer);
     let mut unreachable = None;
-    let mut missed = None;
+    let mut passed_over = Vec::new();
     for address in addresses {
         match open_at(address, login).await {
             Err(
@@ -1952,16 +1963,25 @@ async fn open(destination: &Destination, login: Option<&Login>) -> Result<Opened
                 if is_computer =>
             {
                 tracing::debug!(%address, "no computer answers there");
-                missed = Some(expected.missed());
+                passed_over.push(address.clone());
             }
             Ok(Opened { first, .. }) if expected.is_another(&first) => {
                 tracing::debug!(%address, "another computer answers there");
-                missed = Some(expected.missed());
+                passed_over.push(address.clone());
             }
-            opened => return opened,
+            opened => {
+                return opened.map(|opened| Opened {
+                    passed_over,
+                    ..opened
+                });
+            }
         }
     }
-    Err(missed.or(unreachable).unwrap_or(ConnectError::NoAddress))
+    Err(if passed_over.is_empty() {
+        unreachable.unwrap_or(ConnectError::NoAddress)
+    } else {
+        expected.missed()
+    })
 }
 
 async fn open_at(address: &DeviceAddress, login: Option<&Login>) -> Result<Opened, ConnectError> {
@@ -1990,6 +2010,7 @@ async fn open_at(address: &DeviceAddress, login: Option<&Login>) -> Result<Opene
         socket,
         first,
         kind,
+        passed_over: Vec::new(),
         setup,
     })
 }

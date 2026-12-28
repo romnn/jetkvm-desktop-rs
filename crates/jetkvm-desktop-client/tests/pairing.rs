@@ -332,6 +332,7 @@ async fn addresses_are_tried_in_order() -> googletest::Result<()> {
         let to = to([&nobody, other, &at_second], expected);
         let (session, _events) = connect(options(to, &viewer)).await?;
         expect_that!(session.computer(), eq(second.key()));
+        expect_that!(session.passed_over(), elements_are![eq(other)]);
     }
 
     // It is nowhere, and that somebody else answers says more than that nobody does.

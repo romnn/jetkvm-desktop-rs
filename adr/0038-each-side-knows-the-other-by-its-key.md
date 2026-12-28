@@ -298,6 +298,8 @@ The viewer:
    Of several addresses, it tries the next one when it cannot reach one or when something else answers there,
    and says so only when the computer is at none of them.
    A router can give the address of a computer to another one, so only the key tells which one it is.
+   Once the computer has proved its key, it is not looked for any more where something else answered, so that
+   it is only unreachable when its network goes.
    One that the search found comes after the saved ones, as anybody there can claim a key, and would
    otherwise keep the viewer from a computer that it knows.
 4. **In pairing, KE2.**
