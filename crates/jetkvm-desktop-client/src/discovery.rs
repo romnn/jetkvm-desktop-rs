@@ -124,16 +124,13 @@ pub(crate) async fn locate(
 /// Looks everywhere once, and hands over each machine as soon as it answers.
 pub async fn look_around(found: impl Fn(Machine)) {
     let local = async {
-        let addresses = neighbours();
-        let candidates = [JETKVM_PORT, OS_SERVICES_PORT]
-            .into_iter()
-            .flat_map(|port| {
-                addresses.iter().map(move |address| Candidate {
-                    name: address.to_string(),
-                    endpoint: SocketAddr::from((*address, port)).into(),
-                    by_name: Vec::new(),
-                })
-            });
+        let candidates = neighbours().into_iter().flat_map(|address| {
+            [JETKVM_PORT, OS_SERVICES_PORT].map(|port| Candidate {
+                name: address.to_string(),
+                endpoint: SocketAddr::from((address, port)).into(),
+                by_name: Vec::new(),
+            })
+        });
         ask_all(candidates, LOCAL_PATIENCE, &found).await;
     };
     let tailnet = async {
