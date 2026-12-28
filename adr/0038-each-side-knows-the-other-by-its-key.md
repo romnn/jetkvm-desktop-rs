@@ -296,6 +296,8 @@ The viewer:
    expects until the user connects to something else.
    With any other it asks for a code.
    Of several addresses, it tries the next one only when it cannot reach one.
+   One that the search found comes after the saved ones, as anybody there can claim a key, and would
+   otherwise keep the viewer from a computer that it knows.
 4. **In pairing, KE2.**
    If it does not fit, the viewer sends nothing more and says that the code is wrong.
    Somebody in between would look the same.
