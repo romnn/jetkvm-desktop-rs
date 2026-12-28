@@ -17,6 +17,7 @@ use egui::Key;
 use futures_util::future::join_all;
 use jetkvm_desktop_client::address::{AddressError, DeviceAddress};
 use jetkvm_desktop_client::discovery::{self, Kind, Machine};
+use jetkvm_desktop_client::pairing::PublicKey;
 use tokio::task::AbortHandle;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
@@ -464,7 +465,7 @@ impl Machines {
                 found.any(|found| address.leads_to(found))
             });
             let key = known.key.as_ref().map(|known| known.key);
-            if !is_there && (key.is_none() || key != machine.key) {
+            if !is_same(key, machine.key, is_there) {
                 continue;
             }
             if !is_there && !connection.elsewhere.contains(&machine.address) {
@@ -476,8 +477,8 @@ impl Machines {
         // The key is what the machine says, which is enough to show it once.
         let mut found = self.found.iter_mut();
         let same = found.find(|found| {
-            let has_key = machine.key.is_some() && found.machine.key == machine.key;
-            has_key || found.addresses.contains(&machine.address)
+            let is_there = found.addresses.contains(&machine.address);
+            is_same(found.machine.key, machine.key, is_there)
         });
         let Some(same) = same else {
             self.found.push(Found {
@@ -564,6 +565,16 @@ impl Machines {
             searching: self.searches == 0,
             problem: self.problem.clone(),
         }
+    }
+}
+
+/// Whether a machine with the key `known` and one that `says` its key are the same.
+///
+/// Their address decides only where a key is missing, as another machine can have that address later.
+fn is_same(known: Option<PublicKey>, says: Option<PublicKey>, is_at_its_address: bool) -> bool {
+    match (known, says) {
+        (Some(known), Some(says)) => known == says,
+        _ => is_at_its_address,
     }
 }
 
@@ -785,6 +796,34 @@ mod tests {
         let Computers { saved, found, .. } = machines.listed();
         expect_that!(saved.last().map(|attic| attic.reachable), some(eq(true)));
         expect_that!(found, len(eq(2)));
+        Ok(())
+    }
+
+    /// Where a router gave the address of a known computer to another one, the list has both.
+    #[gtest]
+    fn an_address_can_belong_to_another_computer_later() -> eyre::Result<()> {
+        let says = |key, address: &str| -> eyre::Result<Machine> {
+            Ok(Machine {
+                key: Some(key),
+                ..machine(address, address, &[])?
+            })
+        };
+        let known = known_key();
+        let mut machines = machines()?;
+        if let Some(attic) = machines.connections.last_mut() {
+            attic.known.key = Some(known.clone());
+        }
+        machines.searches += 1;
+        let another = KeyPair::generate().public();
+        machines.add(says(another, "attic.example.ts.net:8080")?);
+        let Computers { saved, found, .. } = machines.listed();
+        expect_that!(saved.last().map(|attic| attic.reachable), some(eq(false)));
+        expect_that!(found, len(eq(3)));
+
+        machines.add(says(known.key, "192.0.2.30:8080")?);
+        let Computers { saved, found, .. } = machines.listed();
+        expect_that!(saved.last().map(|attic| attic.reachable), some(eq(true)));
+        expect_that!(found, len(eq(3)));
         Ok(())
     }
 
