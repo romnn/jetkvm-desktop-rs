@@ -381,7 +381,7 @@ pub enum ConnectError {
     #[error(transparent)]
     NotFound(#[from] NotFound),
     /// There is no address to connect to.
-    #[error("no address is given")]
+    #[error("nobody knows where it is now, and the list of computers finds it once it answers")]
     NoAddress,
     /// The device's address did not resolve.
     #[error("failed to resolve {address}")]
@@ -446,14 +446,11 @@ pub enum ConnectError {
     /// What answers does not have the key of the computer that this viewer knows.
     #[error("somebody else may answer in its place, or OS Services was installed anew there")]
     AnotherKey,
-    /// Another viewer is connected to the computer, and nothing changes for them.
-    #[error("{} is connected", .by.name())]
-    Occupied {
-        /// The other viewer, for [`Acquaintance::take_over`].
-        by: Occupied,
-        /// The key of the computer.
-        computer: PublicKey,
-    },
+    /// This other viewer is connected to the computer, and nothing changes for them.
+    ///
+    /// [`Acquaintance::take_over`] takes it.
+    #[error("{} is connected", .0.name())]
+    Occupied(Occupied),
     /// A message of the computer does not follow the protocol, or it did not sign its answer.
     #[error("the computer did not answer as OS Services does")]
     Pairing(#[from] MessageError),
@@ -475,6 +472,28 @@ pub enum ConnectError {
     /// The local ICE candidate could not be created.
     #[error("invalid local ice candidate")]
     Ice(#[from] str0m::error::IceError),
+}
+
+/// Why there is no session, and with whom.
+#[derive(Debug)]
+pub struct NoSession {
+    /// What went wrong.
+    pub reason: Box<ConnectError>,
+    /// The key of the computer that it was about, also when the attempt found out only on the way which one
+    /// that is.
+    pub computer: Option<PublicKey>,
+}
+
+impl std::fmt::Display for NoSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.reason.fmt(f)
+    }
+}
+
+impl std::error::Error for NoSession {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.reason.source()
+    }
 }
 
 /// A request that did not produce a result.
@@ -628,25 +647,20 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// Returns [`ConnectError`] when the device is unreachable, needs a password, or does
-    /// not complete the offer and answer exchange in time.
+    /// Returns [`NoSession`] when the device is unreachable, needs a password, or does not complete the
+    /// offer and answer exchange in time.
     pub async fn connect(
-        options: SessionOptions,
+        mut options: SessionOptions,
         video: SyncSender<EncodedFrame>,
         audio: Option<SyncSender<EncodedAudio>>,
-    ) -> Result<(Self, mpsc::UnboundedReceiver<SessionEvent>), ConnectError> {
+    ) -> Result<(Self, mpsc::UnboundedReceiver<SessionEvent>), NoSession> {
+        let consent = options.acquaintance.take_over.take();
         let mut candidates = Candidates::new(&options.destination, options.login.as_ref());
-        let joined = loop {
-            let opened = candidates.next().await?;
-            let address = opened.address.clone();
-            match join(opened, &options, audio.clone()).await {
-                // Only the right computer signs an answer, so nothing else ends the search for it.
-                Err(err) if !matches!(err, ConnectError::Occupied { .. }) => {
-                    candidates.pass_over(address, err);
-                }
-                joined => break joined?,
-            }
-        };
+        let joined = candidates.join(&options, consent, audio.as_ref()).await;
+        let joined = joined.map_err(|reason| NoSession {
+            reason: Box::new(reason),
+            computer: candidates.expected.computer(),
+        })?;
         let Joined {
             address,
             socket,
@@ -2000,6 +2014,48 @@ impl<'a> Candidates<'a> {
         Err(failure.unwrap_or(ConnectError::NoAddress))
     }
 
+    /// Makes an offer to one device after the other, until one has proved that it is the expected one.
+    ///
+    /// The first computer that this viewer knows is the expected one for all other addresses, where any
+    /// would do.
+    /// The user's `consent` to replace somebody goes with one offer alone: when that gets no answer, it may
+    /// have worked, and somebody else may be there by the next.
+    async fn join(
+        &mut self,
+        options: &SessionOptions,
+        mut consent: Option<Occupied>,
+        audio: Option<&SyncSender<EncodedAudio>>,
+    ) -> Result<Joined, ConnectError> {
+        loop {
+            let opened = self.next().await?;
+            let address = opened.address.clone();
+            let known = match opened.kind {
+                Kind::JetKvm => Ok(None),
+                Kind::Computer => {
+                    let known =
+                        Known::recognize(&opened.first, self.expected, &options.acquaintance);
+                    known.map(Some)
+                }
+            };
+            let joined = match known {
+                Ok(known) => {
+                    if let Some(known) = &known {
+                        self.expected = Expected::Computer(Some(known.key));
+                    }
+                    join(opened, known, options, &mut consent, audio.cloned()).await
+                }
+                Err(err) => Err(err),
+            };
+            match joined {
+                // Only the right computer signs an answer, so nothing else ends the search for it.
+                Err(err) if !matches!(err, ConnectError::Occupied(_)) => {
+                    self.pass_over(address, err);
+                }
+                joined => return joined,
+            }
+        }
+    }
+
     /// Leaves out the device at `address`, which did not prove that it is the expected one.
     fn pass_over(&mut self, address: DeviceAddress, err: ConnectError) {
         tracing::debug!(%address, %err, "passed over what answers there");
@@ -2026,27 +2082,22 @@ struct Joined {
     channels: Channels,
 }
 
-/// Makes an offer to a device that has introduced itself, and applies the answer.
+/// Makes an offer to a device that has introduced itself, a computer that is `known`, and applies the
+/// answer.
 async fn join(
     opened: Opened,
+    known: Option<Known<'_>>,
     options: &SessionOptions,
+    consent: &mut Option<Occupied>,
     audio: Option<SyncSender<EncodedAudio>>,
 ) -> Result<Joined, ConnectError> {
     let Opened {
         address,
         mut socket,
-        first,
         kind,
         mut setup,
+        ..
     } = opened;
-    let known = match kind {
-        Kind::JetKvm => None,
-        Kind::Computer => Some(Known::recognize(
-            &first,
-            options.destination.expected,
-            &options.acquaintance,
-        )?),
-    };
     let computer = known.as_ref().map(|known| known.key);
 
     // Offer, with the one host candidate inside it
@@ -2069,7 +2120,7 @@ async fn join(
     };
     let sdp = sdp.to_sdp_string();
     if let Some(known) = known {
-        let answer = known.answer(&mut setup, &mut socket, &sdp).await?;
+        let answer = known.answer(&mut setup, &mut socket, &sdp, consent).await?;
         rtc.sdp_api().accept_answer(pending, answer)?;
     } else {
         let offer = Message::text(signaling::encode_offer(&sdp));
@@ -2284,7 +2335,8 @@ mod tests {
         let address = DeviceAddress::for_test(Ipv4Addr::LOCALHOST, [other_port, port]);
         let connect = async |address: DeviceAddress, login: Option<Login>| {
             let (video, _) = std::sync::mpsc::sync_channel(1);
-            Session::connect(options(address, login), video, None).await
+            let connected = Session::connect(options(address, login), video, None).await;
+            connected.map_err(|err| *err.reason)
         };
 
         // Nothing is there yet

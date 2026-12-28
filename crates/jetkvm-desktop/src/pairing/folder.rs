@@ -38,12 +38,18 @@ pub struct PairedComputer {
     /// What it called itself.
     pub name: Name,
     pub key: PublicKey,
-    /// Where it was then, or later.
+    /// Where it proved its key, the last one first, and none of which another computer has.
     #[serde(with = "addresses")]
     pub addresses: Vec<DeviceAddress>,
 }
 
 impl PairedComputer {
+    /// Whether it was the last one that proved its key at this address.
+    pub fn is_at(&self, address: &DeviceAddress) -> bool {
+        let mut addresses = self.addresses.iter();
+        addresses.any(|own| address.leads_to(own) || own.leads_to(address))
+    }
+
     /// Returns where OS Services on it was.
     pub fn addresses(&self) -> Vec<DeviceAddress> {
         let addresses = self.addresses.iter().cloned();
@@ -148,37 +154,49 @@ impl Folder {
         Ok(computers)
     }
 
-    /// Saves `computer` in the place of the one with the same key, and of the one it `replaces`.
+    /// Saves `computer`, which proved its key at its first address, in the place of the one with the same key
+    /// and of the one it `replaces`.
     ///
     /// # Errors
     ///
     /// Fails when the file is broken, which this does not change, or cannot be written.
-    pub fn save(&self, computer: PairedComputer, replaces: Option<PublicKey>) -> eyre::Result<()> {
+    pub fn save(
+        &self,
+        mut computer: PairedComputer,
+        replaces: Option<PublicKey>,
+    ) -> eyre::Result<()> {
         self.change(|computers| {
-            computers.retain(|old| old.key != computer.key && Some(old.key) != replaces);
+            computers.retain_mut(|old| {
+                if old.key == computer.key {
+                    computer.addresses.append(&mut old.addresses);
+                    return false;
+                }
+                Some(old.key) != replaces
+            });
+            let (key, address) = (computer.key, computer.addresses.first().cloned());
             computers.push(computer);
+            if let Some(address) = address {
+                proved(computers, &key, &address);
+            }
         })
     }
 
-    /// Puts `address` before the others of the computer with this key, if it is a new one.
+    /// Takes it that the computer with this key has proved it at `address`, which no other has any more.
     ///
     /// # Errors
     ///
     /// Fails when the file is broken, which this does not change, or cannot be written.
     pub fn remember(&self, key: &PublicKey, address: &DeviceAddress) -> eyre::Result<()> {
-        let is_new = |computer: &PairedComputer| {
-            let known = computer.addresses();
-            computer.key == *key && !known.iter().any(|known| address.leads_to(known))
+        let computers = self.paired()?;
+        let has_it = computers.iter().find(|computer| computer.is_at(address));
+        let is_news = match has_it {
+            Some(computer) => computer.key != *key,
+            None => computers.iter().any(|computer| computer.key == *key),
         };
-        if !self.paired()?.iter().any(is_new) {
-            return Ok(());
+        if is_news {
+            self.change(|computers| proved(computers, key, address))?;
         }
-        self.change(|computers| {
-            if let Some(computer) = computers.iter_mut().find(|computer| is_new(computer)) {
-                computer.addresses.insert(0, address.clone());
-                computer.addresses.truncate(ADDRESSES);
-            }
-        })
+        Ok(())
     }
 
     /// Forgets the computer with this key, and returns whether it was there.
@@ -199,7 +217,7 @@ impl Folder {
         let path = self.path(PAIRED);
         let write = || -> eyre::Result<T> {
             let folder = self.open()?;
-            let lock = File::create(self.path(LOCK))?;
+            let lock = private::create_file(&self.path(LOCK))?;
             lock.lock()?;
             let mut computers = self.paired()?;
             let output = change(&mut computers);
@@ -243,6 +261,22 @@ impl Folder {
     }
 }
 
+/// Gives `address` to the computer with this key, and takes it from any other.
+fn proved(computers: &mut [PairedComputer], key: &PublicKey, address: &DeviceAddress) {
+    for PairedComputer {
+        key: own,
+        addresses,
+        ..
+    } in computers
+    {
+        addresses.retain(|other| !address.leads_to(other) && !other.leads_to(address));
+        if own == key {
+            addresses.insert(0, address.clone());
+            addresses.truncate(ADDRESSES);
+        }
+    }
+}
+
 /// Reads a file of this program, which nobody else can have changed.
 fn read_private(file: File) -> eyre::Result<zeroize::Zeroizing<String>> {
     private::check(&file)?;
@@ -254,7 +288,7 @@ cfg_select! {
         /// What keeps a folder and a file from other users.
         mod private {
             use std::fs::File;
-            use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+            use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
             use std::path::Path;
 
             use color_eyre::eyre;
@@ -267,6 +301,11 @@ cfg_select! {
                     std::fs::set_permissions(path, permissions)?;
                 }
                 Ok(())
+            }
+
+            /// Opens an empty file.
+            pub fn create_file(path: &Path) -> std::io::Result<File> {
+                File::options().write(true).create(true).truncate(true).mode(0o600).open(path)
             }
 
             /// Refuses a file that others can get at.
@@ -289,6 +328,11 @@ cfg_select! {
 
             pub fn create_folder(path: &Path) -> std::io::Result<()> {
                 std::fs::create_dir_all(path)
+            }
+
+            /// Opens an empty file.
+            pub fn create_file(path: &Path) -> std::io::Result<File> {
+                File::create(path)
             }
 
             #[expect(clippy::unnecessary_wraps, reason = "it can fail on other systems")]
@@ -389,8 +433,12 @@ mod tests {
             addresses: vec!["attic".parse()?],
             ..office.clone()
         };
-        folder.save(moved.clone(), None)?;
-        expect_that!(folder.paired()?, container_eq([laptop.clone(), moved]));
+        folder.save(moved, None)?;
+        let both = PairedComputer {
+            addresses: vec!["attic".parse()?, "office:8080".parse()?],
+            ..office.clone()
+        };
+        expect_that!(folder.paired()?, container_eq([laptop.clone(), both]));
         let anew = computer("office", "attic")?;
         folder.save(anew.clone(), Some(office.key))?;
         expect_that!(
@@ -404,7 +452,7 @@ mod tests {
         Ok(())
     }
 
-    /// A new address of a known computer comes first, and the oldest go in time.
+    /// An address belongs to the computer that last proved its key there, whose oldest ones go in time.
     #[gtest]
     fn a_computer_that_moved_is_remembered() -> eyre::Result<()> {
         let data = tempfile::tempdir()?;
@@ -417,6 +465,9 @@ mod tests {
         }
         // One that no code paired stays unknown.
         folder.remember(&KeyPair::generate().public(), &"laptop".parse()?)?;
+        // Another computer has the address now, and later one that only the settings know.
+        folder.remember(&attic.key, &"b".parse()?)?;
+        folder.remember(&KeyPair::generate().public(), &"attic".parse()?)?;
 
         let kept = folder.paired()?;
         let kept = kept.iter().map(|computer| {
@@ -425,7 +476,7 @@ mod tests {
         });
         expect_that!(
             kept.collect::<Vec<_>>(),
-            elements_are![eq("d c b a"), eq("attic")]
+            elements_are![eq("d c a"), eq("b")]
         );
         Ok(())
     }

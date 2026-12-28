@@ -11,7 +11,7 @@ use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::pairing::{Code, PublicKey};
 
 pub use self::folder::{Folder, PairedComputer};
-pub use self::keyring::Keyring;
+pub use self::keyring::{Failure, Keyring};
 
 /// What made the key of a computer known to this viewer.
 #[derive(Debug, Clone, PartialEq, Eq)]

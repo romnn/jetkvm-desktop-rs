@@ -58,6 +58,14 @@ pub enum Expected {
 }
 
 impl Expected {
+    /// Returns the key of the one computer that is expected.
+    pub(super) fn computer(self) -> Option<PublicKey> {
+        match self {
+            Self::Computer(key) => key,
+            Self::Any | Self::JetKvm => None,
+        }
+    }
+
     /// Why something that is no computer is not what this viewer expects.
     pub(super) fn missed(self) -> ConnectError {
         match self {
@@ -227,7 +235,6 @@ pub(super) struct Known<'a> {
     computer: Computer,
     pub(super) key: PublicKey,
     own: &'a KeyPair,
-    take_over: Option<&'a Occupied>,
 }
 
 impl<'a> Known<'a> {
@@ -237,11 +244,7 @@ impl<'a> Known<'a> {
         expected: Expected,
         acquaintance: &'a Acquaintance,
     ) -> Result<Self, ConnectError> {
-        let Acquaintance {
-            own,
-            known,
-            take_over,
-        } = acquaintance;
+        let Acquaintance { own, known, .. } = acquaintance;
         let introduction = introduction(first)?;
         let key = match expected {
             Expected::JetKvm => return Err(ConnectError::NoJetKvm),
@@ -259,24 +262,22 @@ impl<'a> Known<'a> {
             computer: recognized.map_err(|_| ConnectError::AnotherKey)?,
             key,
             own: own.as_deref().ok_or(ConnectError::NoKey)?,
-            take_over: take_over.as_ref(),
         })
     }
 
-    /// Offers `sdp`, and returns the answer that the computer signed.
+    /// Offers `sdp`, with the user's `consent` to replace somebody if there still is one, and returns the
+    /// answer that the computer signed.
     pub(super) async fn answer(
         self,
         setup: &mut Setup,
         socket: &mut WebSocket,
         sdp: &str,
+        consent: &mut Option<Occupied>,
     ) -> Result<SdpAnswer, ConnectError> {
-        let offer = self.computer.offer(self.own, sdp, self.take_over);
+        let offer = self.computer.offer(self.own, sdp, consent.take().as_ref());
         match exchange(setup, socket, offer).await?.place {
             Place::Given { sdp } => Ok(SdpAnswer::from_sdp_string(&sdp)?),
-            Place::Occupied(by) => Err(ConnectError::Occupied {
-                by,
-                computer: self.key,
-            }),
+            Place::Occupied(by) => Err(ConnectError::Occupied(by)),
         }
     }
 }

@@ -10,16 +10,16 @@ use jetkvm_desktop_client::pairing::Code;
 use jetkvm_desktop_client::pairing::viewer::Occupied;
 use jetkvm_desktop_client::power::{Action, Offer, Power};
 use jetkvm_desktop_client::session::{
-    Cipher, CloseReason, ConnectError, Destination, Expected, Session, SessionEvent,
-    SessionOptions, VideoCodecs,
+    Acquaintance, Cipher, CloseReason, ConnectError, Destination, Expected, NoSession, Session,
+    SessionEvent, SessionOptions, VideoCodecs,
 };
 use tokio::sync::mpsc;
 
 use super::{question, terminal};
 use crate::config::{Config, Target};
-use crate::pairing::{Before, Keyring, KnownBy, KnownKey, PairOptions, Partner};
+use crate::pairing::{Before, Failure, Keyring, KnownBy, KnownKey, PairOptions, Partner};
 use crate::password_file::PasswordFile;
-use crate::route::Goal;
+use crate::route::{Goal, Whom};
 
 /// Powers the machine behind a JetKVM, or opens the shell of a target.
 ///
@@ -199,53 +199,59 @@ pub(super) fn open(
     runtime: &tokio::runtime::Runtime,
 ) -> eyre::Result<Session> {
     let attempt = Attempt {
-        destination: target.route.main.destination(),
+        destination: target.route.main.destination()?,
         cipher: target.settings.cipher.unwrap_or_default(),
         login: None,
         replaces: None,
     };
     let keyring = &target.route.keyring;
     let connected = match runtime.block_on(connect(attempt.clone(), keyring)) {
-        Err(ConnectError::PasswordRequired { device }) => {
-            let file = target.route.password_file.as_ref();
-            let login = log_in(&device, file, interactive, runtime)?;
-            let destination = Destination {
-                addresses: vec![device.into()],
-                // Only a JetKVM asks for a password.
-                expected: Expected::JetKvm,
-            };
-            let attempt = Attempt {
-                destination,
-                login,
-                ..attempt
-            };
-            runtime.block_on(connect(attempt, keyring))
-        }
-        Err(ConnectError::Occupied { by, computer }) if take_over => {
-            let attempt = Attempt {
-                destination: Destination {
-                    expected: Expected::Computer(Some(computer)),
-                    ..attempt.destination
-                },
-                replaces: Some(by),
-                ..attempt
-            };
-            runtime.block_on(connect(attempt, keyring))
-        }
+        Err(Failure::NoSession(NoSession { reason, computer })) => match *reason {
+            ConnectError::PasswordRequired { device } => {
+                let file = target.route.password_file.as_ref();
+                let login = log_in(&device, file, interactive, runtime)?;
+                let destination = Destination {
+                    addresses: vec![device.into()],
+                    // Only a JetKVM asks for a password.
+                    expected: Expected::JetKvm,
+                };
+                let attempt = Attempt {
+                    destination,
+                    login,
+                    ..attempt
+                };
+                runtime.block_on(connect(attempt, keyring))
+            }
+            ConnectError::Occupied(by) if take_over => {
+                let attempt = Attempt {
+                    destination: Destination {
+                        expected: Expected::Computer(computer),
+                        ..attempt.destination
+                    },
+                    replaces: Some(by),
+                    ..attempt
+                };
+                runtime.block_on(connect(attempt, keyring))
+            }
+            reason => Err(Failure::NoSession(NoSession {
+                reason: Box::new(reason),
+                computer,
+            })),
+        },
         connected => connected,
     };
-    let (session, mut events) = connected.map_err(|err| match err {
-        ConnectError::NotPaired | ConnectError::NoKey => {
-            let broken = runtime.block_on(keyring.check()).err();
-            broken.unwrap_or_else(|| not_paired("this viewer does not know the computer"))
-        }
-        ConnectError::Ended(CloseReason::NotKnown) => {
-            not_paired("the computer does not know this viewer")
-        }
-        err @ ConnectError::Occupied { .. } => {
-            eyre::eyre!("{err}, and --take-over connects in their place")
-        }
-        err => err.into(),
+    let (session, mut events) = connected.map_err(|failure| match failure {
+        Failure::Files(err) => err,
+        Failure::NoSession(NoSession { reason, .. }) => match *reason {
+            ConnectError::NotPaired => not_paired("this viewer does not know the computer"),
+            ConnectError::Ended(CloseReason::NotKnown) => {
+                not_paired("the computer does not know this viewer")
+            }
+            reason @ ConnectError::Occupied(_) => {
+                eyre::eyre!("{reason}, and --take-over connects in their place")
+            }
+            reason => reason.into(),
+        },
     })?;
     runtime.block_on(async {
         loop {
@@ -281,7 +287,7 @@ pub(super) struct Attempt {
 pub(super) async fn connect(
     attempt: Attempt,
     keyring: &Keyring,
-) -> Result<(Session, mpsc::UnboundedReceiver<SessionEvent>), ConnectError> {
+) -> Result<(Session, mpsc::UnboundedReceiver<SessionEvent>), Failure> {
     let Attempt {
         destination,
         cipher,
@@ -292,7 +298,10 @@ pub(super) async fn connect(
     let (video, _) = std::sync::mpsc::sync_channel(1);
     let options = SessionOptions {
         cipher,
-        acquaintance: keyring.acquaintance(destination.expected, replaces).await,
+        acquaintance: Acquaintance {
+            take_over: replaces,
+            ..Acquaintance::default()
+        },
         destination,
         codecs: VideoCodecs {
             h265: true,
@@ -303,7 +312,7 @@ pub(super) async fn connect(
         statistics: false,
         tap: None,
     };
-    Session::connect(options, video, None).await
+    keyring.connect(options, video, None).await
 }
 
 /// Pairs with the computer at `address` by the `code` that it shows.
@@ -315,20 +324,14 @@ fn pair(
 ) -> eyre::Result<()> {
     let route = config.find(address)?.route;
     let Goal { addresses, whom } = route.to_computer().clone();
-    let before = match whom.key() {
-        None => Before::Nothing,
-        Some(KnownKey {
-            key,
-            by: KnownBy::Code,
-        }) => Before::Replaced(*key),
-        Some(KnownKey {
-            by: KnownBy::Settings { file },
-            ..
-        }) => eyre::bail!(
-            "{} is in your settings, which need no code. If its key has changed, change it in {}",
-            route.name,
-            file.display()
-        ),
+    let before = match whom {
+        Whom::Unclear(reason) => eyre::bail!("{reason}"),
+        Whom::Anybody | Whom::JetKvm | Whom::Computer(None) => Before::Nothing,
+        Whom::Computer(Some(KnownKey { key, by })) => match by {
+            KnownBy::Code => Before::Replaced(key),
+            // That this viewer knows the computer does not mean that the computer knows this viewer.
+            KnownBy::Settings { .. } => Before::Same(key),
+        },
     };
     let options = PairOptions {
         partner: Partner { addresses, before },
@@ -479,6 +482,10 @@ mod tests {
     use indoc::formatdoc;
     use jetkvm_desktop_client::pairing::KeyPair;
     use jetkvm_desktop_client::power::{Extension, WakeOnLanDevice};
+    use jetkvm_desktop_device::{Computer, Device, DeviceOptions};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use tempfile::TempDir;
 
     fn offers(extension: Option<Extension>, names: &[&str]) -> Vec<Offer> {
         Power {
@@ -495,25 +502,40 @@ mod tests {
         .offers()
     }
 
-    /// A code changes nothing about a computer whose key is in the settings, so none is sent.
+    /// A computer whose key is in the settings may still have to get to know this viewer, and a code pairs with
+    /// no other one there.
     #[test]
-    fn a_declared_computer_takes_no_code() -> googletest::Result<()> {
+    fn a_declared_computer_pairs_as_itself() -> googletest::Result<()> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let (key, code) = (Arc::new(KeyPair::generate()), Code::random());
+        let options = DeviceOptions {
+            computer: Some(Computer {
+                key: Arc::clone(&key),
+                viewers: Some(HashMap::new()),
+                code: Some(code.clone()),
+                ..Computer::default()
+            }),
+            ..DeviceOptions::default()
+        };
+        let device = runtime.block_on(Device::start(options))?;
+        let config = |key: &KeyPair, data: &TempDir| {
+            let text = formatdoc! {r#"
+                [connections.office]
+                direct = "{}"
+                key = "{}"
+            "#, device.address(), key.public()};
+            Config::for_test(&text, data.path()).or_fail()
+        };
+
         let data = tempfile::tempdir()?;
-        let key = KeyPair::generate().public();
-        let text = formatdoc! {r#"
-            [connections.office]
-            direct = "127.0.0.1:1"
-            key = "{key}"
-        "#};
-        let config = Config::for_test(&text, data.path()).or_fail()?;
-        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        for address in ["office", "127.0.0.1:1"] {
-            let refused = pair(&config, address, "12345678".parse()?, &runtime);
-            assert_that!(
-                refused,
-                err(displays_as(contains_substring("is in your settings")))
-            );
-        }
+        let another = config(&KeyPair::generate(), &data)?;
+        let refused = pair(&another, "office", code.clone(), &runtime);
+        assert_that!(refused, err(anything()));
+        assert_that!(another.connections().paired, is_empty());
+
+        let own = config(&key, &data)?;
+        pair(&own, "office", code, &runtime).or_fail()?;
+        assert_that!(own.connections().paired, elements_are![eq(&key.public())]);
         Ok(())
     }
 

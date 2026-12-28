@@ -16,6 +16,7 @@ use jetkvm_desktop_client::session::{
 use jetkvm_desktop_device::{Computer, Device, DeviceOptions};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::{self, protocol::CloseFrame};
 
 type Events = UnboundedReceiver<SessionEvent>;
@@ -46,7 +47,8 @@ fn options(destination: Destination, acquaintance: &Acquaintance) -> SessionOpti
 
 async fn connect(options: SessionOptions) -> std::result::Result<(Session, Events), ConnectError> {
     let (video, _) = std::sync::mpsc::sync_channel(1);
-    Session::connect(options, video, None).await
+    let connected = Session::connect(options, video, None).await;
+    connected.map_err(|err| *err.reason)
 }
 
 /// Starts OS Services on a computer.
@@ -286,11 +288,10 @@ async fn a_viewer_is_replaced_only_by_name() -> googletest::Result<()> {
     let (_session, mut events) = connect(options(destination.clone(), &laptop)).await?;
 
     let refused = connect(options(destination.clone(), &tablet)).await;
-    let Err(ConnectError::Occupied { by, computer }) = refused else {
+    let Err(ConnectError::Occupied(by)) = refused else {
         return fail!("expected to hear who is connected");
     };
     expect_that!(by.name().as_str(), eq("laptop"));
-    expect_that!(Some(computer), eq(device.key()));
 
     // Pairing is complete although the place is taken, and takes it from nobody.
     let paired = pair_with(&destination.addresses, &viewer(), &code).await?;
@@ -307,6 +308,115 @@ async fn a_viewer_is_replaced_only_by_name() -> googletest::Result<()> {
         closed(&mut events).await?,
         eq(&CloseReason::TakenOver { by })
     );
+    Ok(())
+}
+
+/// The consent to replace somebody is good for one offer, also when its answer gets lost and the computer has
+/// another address.
+#[gtest]
+#[tokio::test]
+async fn somebody_who_came_back_is_not_replaced_again() -> googletest::Result<()> {
+    let (mut laptop, mut tablet) = (viewer(), viewer());
+    let names = [(&laptop, "laptop"), (&tablet, "tablet")];
+    let names = names.map(|(viewer, name)| {
+        let own = viewer.own.as_ref().or_fail()?;
+        googletest::Result::Ok((own.public(), Name::new(name)?))
+    });
+    let device = start(Computer {
+        viewers: Some(names.into_iter().collect::<googletest::Result<_>>()?),
+        ..Computer::default()
+    })
+    .await?;
+    for viewer in [&mut laptop, &mut tablet] {
+        viewer.known.extend(device.key());
+    }
+    let destination = Destination::any(address_of(&device)?);
+    let (_session, mut events) = connect(options(destination.clone(), &laptop)).await?;
+    let place = async |viewer: &Acquaintance| {
+        let refused = connect(options(destination.clone(), viewer)).await;
+        let by = match refused {
+            Err(ConnectError::Occupied(by)) => Some(by),
+            _ => None,
+        };
+        by.or_fail()
+    };
+
+    // The tablet replaces the laptop at the first address, and does not hear of it.
+    tablet.take_over = Some(place(&tablet).await?);
+    let (relay, cut) = relay(&device).await?;
+    let both = Destination {
+        addresses: vec![relay, address_of(&device)?],
+        expected: Expected::Computer(device.key()),
+    };
+    let takes = tokio::spawn(connect(options(both, &tablet)));
+    let replaced = closed(&mut events).await?;
+    expect_that!(replaced, matches_pattern!(CloseReason::TakenOver { .. }));
+
+    // The laptop takes its place back before the tablet gets to the second one.
+    laptop.take_over = Some(place(&laptop).await?);
+    let (_session, mut events) = connect(options(destination.clone(), &laptop)).await?;
+    cut.send(()).ok();
+    let refused = takes.await?;
+    expect_that!(
+        refused.err(),
+        some(matches_pattern!(ConnectError::Occupied(_)))
+    );
+    expect_that!(
+        events.try_recv().ok(),
+        not(some(matches_pattern!(SessionEvent::Closed(_))))
+    );
+    Ok(())
+}
+
+/// Starts something that hands one offer to `device` and never the answer back, until it is told to go.
+async fn relay(device: &Device) -> googletest::Result<(DeviceAddress, oneshot::Sender<()>)> {
+    let url = format!("ws://{}/webrtc/signaling/client", device.address());
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?.to_string().parse()?;
+    let (cut, is_cut) = oneshot::channel();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await?;
+        let mut viewer = tokio_tungstenite::accept_async(stream).await?;
+        let (mut computer, _) = tokio_tungstenite::connect_async(url).await?;
+        if let Some(first) = computer.next().await {
+            viewer.send(first?).await?;
+        }
+        if let Some(offer) = viewer.next().await {
+            computer.send(offer?).await?;
+        }
+        is_cut.await.ok();
+        Ok::<_, tungstenite::Error>(())
+    });
+    Ok((address, cut))
+}
+
+/// Where any known computer would do, the first that answers is meant, and no other stands in for it.
+#[gtest]
+#[tokio::test]
+async fn the_first_known_computer_is_the_one() -> googletest::Result<()> {
+    let forgetful = start(Computer {
+        viewers: Some(HashMap::new()),
+        ..Computer::default()
+    })
+    .await?;
+    let other = start(Computer::default()).await?;
+    let mut viewer = viewer();
+    let known = [forgetful.key(), other.key()];
+    viewer.known.extend(known.into_iter().flatten());
+    for expected in [Expected::Any, Expected::Computer(None)] {
+        let destination = Destination {
+            addresses: vec![address_of(&forgetful)?, address_of(&other)?],
+            expected,
+        };
+        let (video, _) = std::sync::mpsc::sync_channel(1);
+        let refused = Session::connect(options(destination, &viewer), video, None).await;
+        let refused = refused.err().or_fail()?;
+        expect_that!(refused.computer, eq(forgetful.key()));
+        expect_that!(
+            *refused.reason,
+            matches_pattern!(ConnectError::Ended(eq(&CloseReason::NotKnown)))
+        );
+    }
     Ok(())
 }
 

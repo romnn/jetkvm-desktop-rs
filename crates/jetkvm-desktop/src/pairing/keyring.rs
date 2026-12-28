@@ -1,19 +1,34 @@
 //! The key of this viewer and those it knows, from the settings and from its own folder together.
 
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Arc;
+use std::sync::mpsc::SyncSender;
 
 use color_eyre::eyre;
 use jetkvm_desktop_client::address::DeviceAddress;
-use jetkvm_desktop_client::pairing::viewer::Occupied;
+use jetkvm_desktop_client::audio::EncodedAudio;
 use jetkvm_desktop_client::pairing::{KeyPair, Name, PublicKey};
-use jetkvm_desktop_client::session::{self, Acquaintance, ConnectError, Expected, PairedAt};
+use jetkvm_desktop_client::session::{
+    self, ConnectError, EncodedFrame, Expected, NoSession, PairedAt, Session, SessionEvent,
+    SessionOptions,
+};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use super::{
     Before, Folder, Forgotten, KnownBy, KnownKey, PairFailure, PairOptions, PairedComputer, Partner,
 };
 use crate::connection::error_chain;
+
+/// Why there is no session.
+#[derive(Debug, thiserror::Error)]
+pub enum Failure {
+    /// A file of this viewer does not work, without which nobody knows who answers.
+    #[error("{0:#}")]
+    Files(eyre::Report),
+    #[error(transparent)]
+    NoSession(NoSession),
+}
 
 /// The keys that this viewer has and knows.
 ///
@@ -22,23 +37,23 @@ use crate::connection::error_chain;
 pub struct Keyring {
     folder: Folder,
     /// The keys of computers in the settings.
-    declared: Vec<PublicKey>,
-    settings: PathBuf,
+    declared: Arc<[PublicKey]>,
+    settings: Arc<Path>,
 }
 
 impl Keyring {
-    pub fn new(folder: Folder, declared: Vec<PublicKey>, settings: PathBuf) -> Self {
+    pub fn new(folder: Folder, declared: Vec<PublicKey>, settings: &Path) -> Self {
         Self {
             folder,
-            declared,
-            settings,
+            declared: declared.into(),
+            settings: settings.into(),
         }
     }
 
     /// Returns one with its own folder at `path` that knows the computers with these keys.
     #[cfg(test)]
-    pub fn for_test(path: &std::path::Path, declared: Vec<PublicKey>) -> Self {
-        Self::new(Folder::for_test(path), declared, "config.toml".into())
+    pub fn for_test(path: &Path, declared: Vec<PublicKey>) -> Self {
+        Self::new(Folder::for_test(path), declared, "config.toml".as_ref())
     }
 
     /// Returns the key pair of this viewer, which it makes when there is none yet.
@@ -50,50 +65,60 @@ impl Keyring {
         self.folder.key()
     }
 
-    /// Returns what a connection needs to be known where this is `expected`, and to replace whom the
-    /// user agreed to.
-    ///
-    /// What is broken is left out, as it may not matter there; [`Self::check`] says what it is.
-    pub async fn acquaintance(
-        &self,
-        expected: Expected,
-        take_over: Option<Occupied>,
-    ) -> Acquaintance {
-        // One key alone is expected or none counts, whatever else this viewer knows.
-        let (needs_own, needs_known) = match expected {
-            Expected::JetKvm => (false, false),
-            Expected::Computer(Some(_)) => (true, false),
-            Expected::Any | Expected::Computer(None) => (true, true),
-        };
-        let read = self.on_disk(move |keyring| {
-            let own = needs_own.then(|| keyring.own().ok()).flatten();
-            let paired = needs_known.then(|| keyring.folder.paired().ok()).flatten();
-            Ok((own, paired.unwrap_or_default()))
-        });
-        let (own, paired) = read.await.ok().and_then(Result::ok).unwrap_or_default();
-        let paired = paired.into_iter().map(|computer| computer.key);
-        Acquaintance {
-            own,
-            known: self.declared.iter().copied().chain(paired).collect(),
-            take_over,
-        }
-    }
-
-    /// Finds out whether the files of this viewer work.
+    /// Connects as this viewer, with the keys that it takes where these `options` lead.
     ///
     /// # Errors
     ///
-    /// Fails with what does not.
-    pub async fn check(&self) -> eyre::Result<()> {
-        let read = self.on_disk(|keyring| {
-            keyring.own()?;
-            keyring.folder.paired()?;
-            Ok(())
-        });
-        read.await?
+    /// Fails when there is no session, or a file does not work without which nobody knows who answers.
+    pub async fn connect(
+        &self,
+        mut options: SessionOptions,
+        video: SyncSender<EncodedFrame>,
+        audio: Option<SyncSender<EncodedAudio>>,
+    ) -> Result<(Session, mpsc::UnboundedReceiver<SessionEvent>), Failure> {
+        let expected = options.destination.expected;
+        let mut broken = None;
+        match self.keys_for(expected).await {
+            Ok((own, known)) => {
+                options.acquaintance.own = own;
+                options.acquaintance.known = known;
+            }
+            // A JetKVM may be there, which has no key, and no computer is known then.
+            Err(err) if expected == Expected::Any => broken = Some(err),
+            Err(err) => return Err(Failure::Files(err)),
+        }
+        // Its future is large and runs once, so it lives on the heap instead of in every caller's future.
+        let connected = Box::pin(Session::connect(options, video, audio)).await;
+        connected.map_err(|err| match broken {
+            Some(broken) if matches!(*err.reason, ConnectError::NotPaired) => {
+                Failure::Files(broken)
+            }
+            _ => Failure::NoSession(err),
+        })
     }
 
-    /// Remembers that the computer with this key proved it at `address`, if a code paired it.
+    /// Returns the viewer's key pair if it takes one, and the keys of the computers of which any would do.
+    async fn keys_for(
+        &self,
+        expected: Expected,
+    ) -> eyre::Result<(Option<Arc<KeyPair>>, Vec<PublicKey>)> {
+        match expected {
+            Expected::JetKvm => Ok((None, Vec::new())),
+            Expected::Computer(Some(_)) => {
+                let own = self.on_disk(Self::own).await??;
+                Ok((Some(own), Vec::new()))
+            }
+            Expected::Any | Expected::Computer(None) => {
+                let read = self.on_disk(|keyring| Ok((keyring.own()?, keyring.folder.paired()?)));
+                let (own, paired) = read.await??;
+                let paired = paired.into_iter().map(|computer| computer.key);
+                let known = self.declared.iter().copied().chain(paired);
+                Ok((Some(own), known.collect()))
+            }
+        }
+    }
+
+    /// Remembers that the computer with this key proved it at `address`.
     pub fn remember(&self, key: PublicKey, address: DeviceAddress) {
         self.on_disk(move |keyring| {
             let remembered = keyring.folder.remember(&key, &address);
@@ -108,7 +133,7 @@ impl Keyring {
     pub fn known(&self, key: PublicKey) -> KnownKey {
         let by = if self.declared.contains(&key) {
             KnownBy::Settings {
-                file: self.settings.clone(),
+                file: self.settings.to_path_buf(),
             }
         } else {
             KnownBy::Code
@@ -171,12 +196,11 @@ impl Keyring {
             session::PairError::Connect(err) => PairFailure::Other(error_chain(&err)),
         })?;
         let PairedAt { computer, address } = paired;
-        // The others may be anybody's, and count only after the one where it proved itself.
-        let others = addresses.into_iter().filter(|other| *other != address);
         let computer = PairedComputer {
             name: computer.name().clone(),
             key: computer.key(),
-            addresses: std::iter::once(address.clone()).chain(others).collect(),
+            // The others may be anybody's.
+            addresses: vec![address],
         };
         let saved = self.on_disk({
             let computer = computer.clone();

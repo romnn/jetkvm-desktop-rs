@@ -69,7 +69,8 @@ impl Client {
         let (frames, video) = std::sync::mpsc::sync_channel(8);
         // The stand-in sends no sound, but takes the user's voice on the same line.
         let (sound, _) = std::sync::mpsc::sync_channel(1);
-        let (session, events) = Session::connect(options, frames, Some(sound)).await?;
+        let connected = Session::connect(options, frames, Some(sound)).await;
+        let (session, events) = connected.map_err(|err| *err.reason)?;
         Ok(Self {
             session,
             events,

@@ -1,5 +1,6 @@
 //! Where the viewer connects, and whom it expects there.
 
+use color_eyre::eyre;
 use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::pairing::PublicKey;
 use jetkvm_desktop_client::session::{Destination, Expected};
@@ -15,6 +16,9 @@ pub enum Whom {
     JetKvm,
     /// A computer that runs OS Services: the one with this key, or else any that this viewer knows.
     Computer(Option<KnownKey>),
+    /// A computer that runs OS Services, but nobody can tell which one, for this reason.
+    /// So nothing connects there until the user has changed that and starts anew.
+    Unclear(String),
 }
 
 impl Whom {
@@ -22,15 +26,7 @@ impl Whom {
     pub fn key(&self) -> Option<&KnownKey> {
         match self {
             Self::Computer(known) => known.as_ref(),
-            Self::Anybody | Self::JetKvm => None,
-        }
-    }
-
-    pub fn expected(&self) -> Expected {
-        match self {
-            Self::Anybody => Expected::Any,
-            Self::JetKvm => Expected::JetKvm,
-            Self::Computer(known) => Expected::Computer(known.as_ref().map(|known| known.key)),
+            Self::Anybody | Self::JetKvm | Self::Unclear(_) => None,
         }
     }
 }
@@ -44,11 +40,22 @@ pub struct Goal {
 }
 
 impl Goal {
-    pub fn destination(&self) -> Destination {
-        Destination {
+    /// Returns what the client needs to connect there.
+    ///
+    /// # Errors
+    ///
+    /// Fails when nobody can tell who is expected.
+    pub fn destination(&self) -> eyre::Result<Destination> {
+        let expected = match &self.whom {
+            Whom::Anybody => Expected::Any,
+            Whom::JetKvm => Expected::JetKvm,
+            Whom::Computer(known) => Expected::Computer(known.as_ref().map(|known| known.key)),
+            Whom::Unclear(reason) => eyre::bail!("{reason}"),
+        };
+        Ok(Destination {
             addresses: self.addresses.clone(),
-            expected: self.whom.expected(),
-        }
+            expected,
+        })
     }
 }
 

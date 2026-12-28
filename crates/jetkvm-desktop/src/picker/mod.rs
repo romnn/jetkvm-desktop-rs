@@ -234,7 +234,7 @@ impl<'a> Picker<'a> {
                 let palette = Palette::of(ui.ctx().theme());
                 ui.painter().rect_filled(ui.max_rect(), 0, palette.surface);
                 let begin = |options| {
-                    let keyring = self.config.keyring();
+                    let keyring = self.config.keyring().clone();
                     Exchange::begin(options, keyring, &self.runtime, self.proxy.clone().into())
                 };
                 outcome = dialog.show(ui.ctx(), &palette, begin).or(outcome.take());
@@ -327,7 +327,7 @@ impl<'a> Picker<'a> {
                 let known = asked.and_then(|(_, target)| self.machines.known(target));
                 if let Some(known) = known.and_then(|known| known.route.to_computer().whom.key()) {
                     let key = known.key;
-                    let keyring = self.config.keyring();
+                    let keyring = self.config.keyring().clone();
                     let proxy = self.proxy.clone();
                     self.runtime.spawn_blocking(move || {
                         let forgotten = keyring.forget(&key);
@@ -553,7 +553,7 @@ impl Machines {
             target: connection.known.route.name.clone(),
             access: match &connection.known.route.to_computer().whom {
                 Whom::Computer(Some(_)) => Access::Known,
-                Whom::JetKvm | Whom::Anybody => Access::Open,
+                Whom::JetKvm | Whom::Anybody | Whom::Unclear(_) => Access::Open,
                 Whom::Computer(None) if connection.known.route.direct.is_some() => Access::Open,
                 Whom::Computer(None) => Access::Unknown,
             },

@@ -19,8 +19,8 @@ use jetkvm_desktop_client::pairing::viewer::Occupied;
 use jetkvm_desktop_client::pairing::{Name, PublicKey};
 use jetkvm_desktop_client::power::{Power, Reading};
 use jetkvm_desktop_client::session::{
-    CallError, Cipher, CloseReason, ConnectError, EncodedFrame, Session, SessionEvent,
-    SessionOptions, VideoCodecs,
+    Acquaintance, CallError, Cipher, CloseReason, ConnectError, EncodedFrame, NoSession, Session,
+    SessionEvent, SessionOptions, VideoCodecs,
 };
 use jetkvm_desktop_client::state::DeviceState;
 use jetkvm_desktop_client::system_state::{self, Broker, Feed};
@@ -28,7 +28,7 @@ use jetkvm_desktop_video::VideoContext;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::audio::{AudioWorker, DeviceSettings, Sound};
-use crate::pairing::{Before, Keyring, KnownKey, Partner};
+use crate::pairing::{Before, Failure, Keyring, KnownKey, Partner};
 use crate::password_file::PasswordFile;
 use crate::pipeline::{DecoderAttempt, DecoderOutput, DecoderWorker, VIDEO_QUEUE};
 use crate::route::{Goal, Route, Whom};
@@ -126,16 +126,16 @@ pub enum Why {
 /// Each prompt has its own, so an answer can never reach a later prompt.
 pub type Answer<T> = Option<oneshot::Sender<T>>;
 
-/// What follows a connection attempt.
+/// What follows a connection attempt, once the user has decided what there was to decide.
 enum Next {
     /// Connect again after the backoff.
     Retry(String),
     /// Connect again only when the user wants it.
     Stop(Why),
-    /// Ask the user, or stop where nobody waits for the connection.
-    Ask(Finding),
     /// Connect again at once, as this side closed the session.
     Again,
+    /// Connect again at once, as the user has answered, and may have agreed to replace this one.
+    Answered(Option<Occupied>),
 }
 
 /// What an attempt found out that the user has to decide on.
@@ -246,7 +246,6 @@ pub async fn run(options: Options, video_context: VideoContext, window: WindowPr
         way,
         goal,
         cause: Cause::Start,
-        take_over: None,
         decoder,
         preference: preference.clone(),
         needs_h264: tv.needs_h264.clone(),
@@ -304,8 +303,6 @@ struct Link<'a> {
     /// Where it goes and whom it is for, also when an attempt found that out.
     goal: Goal,
     cause: Cause,
-    /// Whom the next attempt replaces, as the user agreed to.
-    take_over: Option<Occupied>,
     decoder: Arc<DecoderWorker>,
     preference: watch::Receiver<Preference>,
     needs_h264: watch::Receiver<bool>,
@@ -322,33 +319,59 @@ impl Link<'_> {
     /// The login lives only here, in memory, and is used again for every reconnect until the
     /// device refuses it.
     async fn run(mut self) {
+        let way = self.way;
+        if let Whom::Unclear(reason) = &self.goal.whom {
+            self.shared.report(News::Ended(way));
+            // Another try would find the same, so there is nothing to ask for.
+            let stopped = Status::Stopped {
+                why: Why::Failed(reason.clone()),
+                reconnect: None,
+            };
+            if self.show(stopped).is_ok() {
+                std::future::pending::<()>().await;
+            }
+            return;
+        }
         let mut retry = FIRST_RETRY;
         let mut login: Option<Login> = None;
+        // Whom the next attempt replaces, as the user agreed to.
+        let mut consent = None;
         loop {
-            let way = self.way;
             let wanted = |preference: &Preference| way.is_wanted(*preference);
-            // Where this has to wait, it goes on because the user asks for this way.
+            // Where this has to wait, it goes on because the user asks for this way, and for no more.
             if !wanted(&self.preference.borrow()) {
                 self.cause = Cause::User;
+                consent = None;
             }
             if self.preference.wait_for(wanted).await.is_err() || self.show_connecting().is_err() {
                 return;
             }
-            let Ended { stable, next } = self.attempt(&mut login).await;
+            let Ended { stable, next } = self.attempt(&mut login, consent.take()).await;
             self.failure = None;
             let cause = std::mem::replace(&mut self.cause, Cause::Itself);
-            let stop = match next {
-                Next::Ask(finding) if self.is_to_ask(cause, &finding) => {
+            let next = match next {
+                Ok(next) => next,
+                Err(finding) if self.is_to_ask(cause, &finding) => {
+                    self.shared.report(News::Asking(way));
                     match self.ask(finding).await {
-                        Ok(stop) => stop,
+                        Ok(next) => next,
                         Err(WindowGone) => return,
                     }
                 }
-                Next::Ask(finding) => Some(finding.why()),
-                Next::Stop(why) => Some(why),
-                Next::Again => None,
+                Err(finding) => Next::Stop(finding.why()),
+            };
+            self.shared.report(match next {
+                Next::Answered(_) => News::Answered(way),
+                Next::Retry(_) | Next::Stop(_) | Next::Again => News::Ended(way),
+            });
+            match next {
+                Next::Again => {}
+                Next::Answered(given) => {
+                    self.cause = Cause::User;
+                    consent = given;
+                    retry = FIRST_RETRY;
+                }
                 Next::Retry(reason) => {
-                    self.shared.report(News::Ended(way));
                     // A session that held long enough starts the backoff over.
                     if stable {
                         retry = FIRST_RETRY;
@@ -363,23 +386,21 @@ impl Link<'_> {
                         return;
                     }
                     retry = (retry * 2).min(LAST_RETRY);
-                    continue;
                 }
-            };
-            if let Some(why) = stop {
-                self.shared.report(News::Ended(way));
-                let (reconnect, wanted_again) = oneshot::channel();
-                let reconnect = Some(reconnect);
-                if self.show(Status::Stopped { why, reconnect }).is_err()
-                    || wanted_again.await.is_err()
-                {
-                    return;
+                Next::Stop(why) => {
+                    let (reconnect, wanted_again) = oneshot::channel();
+                    let reconnect = Some(reconnect);
+                    if self.show(Status::Stopped { why, reconnect }).is_err()
+                        || wanted_again.await.is_err()
+                    {
+                        return;
+                    }
+                    self.cause = Cause::User;
+                    // Whoever took the device over has logged in, which ended this login.
+                    login = None;
+                    retry = FIRST_RETRY;
                 }
-                self.cause = Cause::User;
-                // Whoever took the device over has logged in, which ended this login.
-                login = None;
             }
-            retry = FIRST_RETRY;
         }
     }
 
@@ -394,9 +415,8 @@ impl Link<'_> {
         }
     }
 
-    /// Has the user decide on `finding`, and prepares the attempt that they want, or returns why there is
-    /// to be none.
-    async fn ask(&mut self, finding: Finding) -> Result<Option<Why>, WindowGone> {
+    /// Has the user decide on `finding`, and returns what follows from that.
+    async fn ask(&mut self, finding: Finding) -> Result<Next, WindowGone> {
         let partner = |before| Partner {
             addresses: self.goal.addresses.clone(),
             before,
@@ -418,29 +438,27 @@ impl Link<'_> {
             },
         };
         let way = self.way;
-        self.shared.report(News::Asking(way));
         let (answer, decision) = oneshot::channel();
         self.show(Status::Asking(Pending {
             request,
             answer: Some(answer),
         }))?;
         let decision = tokio::select! {
-            decision = decision => decision.map_err(|_| WindowGone)?,
-            // The user chose the JetKVM instead.
+            biased;
+            // The user chose the JetKVM instead, which counts also when both come at once.
             Ok(_) = self.preference.wait_for(|preference| !way.is_wanted(*preference)) => {
                 Decision::Cancelled
             }
+            decision = decision => decision.map_err(|_| WindowGone)?,
         };
-        match (finding, decision) {
+        Ok(match (finding, decision) {
             (Finding::NotPaired { .. } | Finding::AnotherKey(_), Decision::Paired(key)) => {
                 self.expect(key);
+                Next::Answered(None)
             }
-            (Finding::Occupied(by), Decision::TakeOver) => self.take_over = Some(by),
-            (finding, _) => return Ok(Some(finding.why())),
-        }
-        self.cause = Cause::User;
-        self.shared.report(News::Answered(way));
-        Ok(None)
+            (Finding::Occupied(by), Decision::TakeOver) => Next::Answered(Some(by)),
+            (finding, _) => Next::Stop(finding.why()),
+        })
     }
 
     /// Expects the computer with this key from now on.
@@ -453,70 +471,63 @@ impl Link<'_> {
     /// The attempt is about one device: that which asks for a password gets it, and the session after
     /// the login.
     /// If it is gone by then, so is the attempt, and the next one finds out anew who answers.
-    async fn attempt(&mut self, login: &mut Option<Login>) -> Ended {
-        let session = match self.session(self.goal.clone(), login).await {
-            Err(ConnectError::PasswordRequired { device }) => {
-                self.failure = None;
-                match self.log_in(&device).await {
-                    Ok(new) => *login = new,
-                    Err(err) => {
-                        let next = Next::Retry(error_chain(err.as_ref()));
-                        return Ended {
-                            stable: false,
-                            next,
-                        };
-                    }
+    async fn attempt(&mut self, login: &mut Option<Login>, consent: Option<Occupied>) -> Ended {
+        let mut session = self.session(self.goal.clone(), consent, login).await;
+        if let Err(Failure::NoSession(err)) = &session
+            && let ConnectError::PasswordRequired { device } = &*err.reason
+        {
+            self.failure = None;
+            match self.log_in(device).await {
+                Ok(new) => *login = new,
+                Err(err) => {
+                    let next = Next::Retry(error_chain(err.as_ref()));
+                    return Ended {
+                        stable: false,
+                        next: Ok(next),
+                    };
                 }
-                // Only a JetKVM asks for a password.
-                let goal = Goal {
-                    addresses: vec![device.into()],
-                    whom: Whom::JetKvm,
-                };
-                self.session(goal, login).await
             }
-            session => session,
-        };
-        let next = match session {
-            Ok(ended) => return ended,
-            Err(err) => {
-                let to = self.goal.addresses.iter().map(ToString::to_string);
-                let to: Vec<_> = to.collect();
-                tracing::warn!(?to, reason = %error_chain(&err), "connecting failed");
-                self.next_after_failure(err).await
-            }
-        };
-        Ended {
-            stable: false,
-            next,
+            // Only a JetKVM asks for a password.
+            let goal = Goal {
+                addresses: vec![device.clone().into()],
+                whom: Whom::JetKvm,
+            };
+            session = self.session(goal, None, login).await;
         }
+        session.unwrap_or_else(|failure| {
+            let to = self.goal.addresses.iter().map(ToString::to_string);
+            let to: Vec<_> = to.collect();
+            tracing::warn!(?to, reason = error_chain(&failure), "connecting failed");
+            Ended {
+                stable: false,
+                next: self.next_after_failure(failure),
+            }
+        })
     }
 
-    /// Decides from why there is no session what follows.
-    async fn next_after_failure(&mut self, err: ConnectError) -> Next {
-        match err {
+    /// Decides from why there is no session whether to try again, to stop or to ask the user.
+    fn next_after_failure(&self, failure: Failure) -> Result<Next, Finding> {
+        let text = error_chain(&failure);
+        let Failure::NoSession(NoSession { reason, .. }) = failure else {
+            return Ok(Next::Stop(Why::Failed(text)));
+        };
+        match *reason {
             // It ends for the same reasons as a session does.
             ConnectError::Ended(reason) => next_after(&reason, None),
-            ConnectError::NotPaired | ConnectError::NoKey => {
-                match self.shared.keyring.check().await {
-                    Ok(()) => Next::Ask(Finding::NotPaired { forgotten: false }),
-                    // It cannot tell whom it knows.
-                    Err(err) => Next::Stop(Why::Failed(format!("{err:#}"))),
-                }
-            }
-            ConnectError::AnotherKey => Next::Ask(match self.goal.whom.key() {
+            ConnectError::NotPaired => Err(Finding::NotPaired { forgotten: false }),
+            ConnectError::AnotherKey => Err(match self.goal.whom.key() {
                 Some(known) => Finding::AnotherKey(known.clone()),
                 None => Finding::NotPaired { forgotten: false },
             }),
-            ConnectError::Occupied { by, computer } => {
-                self.expect(computer);
-                Next::Ask(Finding::Occupied(by))
-            }
+            ConnectError::Occupied(by) => Err(Finding::Occupied(by)),
             // Another try helps only once the user has changed something.
-            err @ (ConnectError::OtherProtocol { .. }
+            ConnectError::OtherProtocol { .. }
             | ConnectError::NoVersion
             | ConnectError::NoComputer
-            | ConnectError::NoJetKvm) => Next::Stop(Why::Failed(err.to_string())),
-            err => Next::Retry(error_chain(&err)),
+            | ConnectError::NoJetKvm
+            | ConnectError::NoKey
+            | ConnectError::NoAddress => Ok(Next::Stop(Why::Failed(text))),
+            _ => Ok(Next::Retry(text)),
         }
     }
 
@@ -607,20 +618,20 @@ impl Link<'_> {
     async fn session(
         &mut self,
         goal: Goal,
+        consent: Option<Occupied>,
         login: &mut Option<Login>,
-    ) -> Result<Ended, ConnectError> {
-        let destination = goal.destination();
+    ) -> Result<Ended, Failure> {
+        let destination = goal.destination().map_err(Failure::Files)?;
         let (video_sender, video) = std::sync::mpsc::sync_channel(VIDEO_QUEUE);
         let (audio_sender, packets) = self.shared.audio.then(crate::audio::packets).unzip();
         let only_h264 = *self.needs_h264.borrow_and_update();
         let tap = Arc::new(SessionTap::new(Arc::clone(&self.shared.outlet)));
-        let keyring = &self.shared.keyring;
-        // The user agreed to replace somebody only this once.
-        let take_over = self.take_over.take();
-        let acquaintance = keyring.acquaintance(destination.expected, take_over).await;
         let options = SessionOptions {
             destination,
-            acquaintance,
+            acquaintance: Acquaintance {
+                take_over: consent,
+                ..Acquaintance::default()
+            },
             codecs: VideoCodecs {
                 h265: !only_h264,
                 h264: true,
@@ -631,16 +642,18 @@ impl Link<'_> {
             statistics: true,
             tap: Some(Arc::<SessionTap>::clone(&tap)),
         };
-        let connected = Session::connect(options, video_sender, audio_sender).await;
-        let (session, events) = match connected {
-            Ok(connected) => connected,
-            Err(err) => {
-                if matches!(err, ConnectError::PasswordRequired { .. }) {
+        let keyring = &self.shared.keyring;
+        let connected = keyring.connect(options, video_sender, audio_sender).await;
+        let (session, events) = connected.inspect_err(|failure| {
+            if let Failure::NoSession(NoSession { reason, computer }) = failure {
+                if let Some(key) = computer {
+                    self.expect(*key);
+                }
+                if matches!(**reason, ConnectError::PasswordRequired { .. }) {
                     *login = None;
                 }
-                return Err(err);
             }
-        };
+        })?;
         // The user has what they started, and a session that ends later asks nobody.
         self.cause = Cause::Itself;
         match session.computer() {
@@ -671,7 +684,6 @@ impl Link<'_> {
             .follow(&session, events, media, audio_settings, only_h264)
             .await;
         self.decoder.end(&output);
-        self.shared.report(News::Ended(self.way));
         if self.way == Way::JetKvm {
             self.shared.window.tell(UserEvent::Hardware(None));
         }
@@ -844,29 +856,30 @@ struct Media {
     tap: Arc<SessionTap>,
 }
 
-/// Decides from how a session ended what follows.
+/// Decides from how a session ended what follows, or finds what the user has to decide on.
 ///
-/// A client that took the device over keeps it, also when this side had just `given_up` the session, which
-/// says what follows only when nothing else ended it.
-fn next_after(reason: &CloseReason, given_up: Option<Next>) -> Next {
+/// Why the other side closed it counts before why this side had just `given_up`: a client that took the
+/// device over keeps it.
+fn next_after(reason: &CloseReason, given_up: Option<Next>) -> Result<Next, Finding> {
     let text = reason.to_string();
-    match reason {
+    Ok(match reason {
         // Only the next attempt hears why the device ended a login, by which it logs in again or stops.
         CloseReason::Disconnected(_)
         | CloseReason::Failed(_)
         | CloseReason::SessionExpired
         | CloseReason::NoCode => Next::Retry(text),
         CloseReason::TakenOver { by } => Next::Stop(Why::TakenOver { by: by.clone() }),
-        CloseReason::NotKnown => Next::Ask(Finding::NotPaired { forgotten: true }),
+        CloseReason::NotKnown => return Err(Finding::NotPaired { forgotten: true }),
         CloseReason::Closed => given_up.unwrap_or(Next::Again),
-    }
+    })
 }
 
 /// How an attempt to connect ended.
 struct Ended {
     /// Whether its session was of use long enough to reset the backoff.
     stable: bool,
-    next: Next,
+    /// What follows, or else what the user has to decide on.
+    next: Result<Next, Finding>,
 }
 
 /// Wakes the window for what the session has to tell besides its events.
@@ -1115,7 +1128,7 @@ mod tests {
     use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage};
     use jetkvm_desktop_client::pairing::{Code, KeyPair};
     use jetkvm_desktop_client::power::Offer;
-    use jetkvm_desktop_client::session::{Acquaintance, Destination};
+    use jetkvm_desktop_client::session::Destination;
     use jetkvm_desktop_device::{
         Call, Computer, Device, DeviceOptions, Event, HidInput, VideoFrame, Viewer,
     };
@@ -1688,12 +1701,12 @@ mod tests {
         expect_that!(
             matches!(
                 after(CloseReason::TakenOver { by: None }),
-                Next::Stop(Why::TakenOver { by: None })
+                Ok(Next::Stop(Why::TakenOver { by: None }))
             ),
             eq(true)
         );
         expect_that!(
-            matches!(after(CloseReason::Closed), Next::Retry(_)),
+            matches!(after(CloseReason::Closed), Ok(Next::Retry(_))),
             eq(true)
         );
     }
@@ -1796,7 +1809,8 @@ mod tests {
             statistics: false,
             tap: None,
         };
-        let (session, _) = Session::connect(options, video, None).await?;
+        let connected = Session::connect(options, video, None).await;
+        let (session, _) = connected.map_err(|err| *err.reason)?;
         Ok(session)
     }
 
@@ -1889,6 +1903,98 @@ mod tests {
         Ok(())
     }
 
+    /// Who chooses the JetKVM just as they agree to replace somebody replaces nobody, and is asked again.
+    #[gtest]
+    #[tokio::test]
+    async fn a_consent_ends_with_its_attempt() -> googletest::Result<()> {
+        let jetkvm = StandIn::jetkvm().await?;
+        let (mut device, [laptop, tablet]) = strict(["laptop", "tablet"], None).await?;
+        let laptop = another_viewer(&device, &laptop, None).await?;
+        within(device.accept()).await?;
+        let mut app = App::with(
+            Endpoint::from(jetkvm.address),
+            Some(device.address()),
+            files_with(&tablet)?,
+        );
+        let Pending { answer, .. } = app.next(asked).await?;
+        answer.or_fail()?.send(Decision::TakeOver).ok();
+        app.preference.send_replace(Preference::JetKvm);
+        let stopped = app.next(|event| match event {
+            UserEvent::Status(Way::Direct, Status::Stopped { why, reconnect }) => {
+                Some((why, reconnect))
+            }
+            _ => None,
+        });
+        let (why, reconnect) = stopped.await?;
+        expect_that!(why, matches_pattern!(Why::Occupied { .. }));
+
+        app.preference.send_replace(Preference::Automatic);
+        reconnect.or_fail()?.send(()).ok();
+        let Pending { request, .. } = app.next(asked).await?;
+        expect_that!(request, matches_pattern!(Request::Place { .. }));
+        let ended = tokio::time::timeout(Duration::from_millis(100), laptop.closed()).await;
+        expect_that!(ended.is_err(), eq(true), "the laptop was replaced");
+        Ok(())
+    }
+
+    /// While the paired computers cannot be read, no other known computer passes for one of them, and the
+    /// JetKVM works as ever.
+    #[gtest]
+    #[tokio::test]
+    async fn a_broken_list_opens_no_other_computer() -> googletest::Result<()> {
+        let device = Device::start(DeviceOptions {
+            computer: Some(os_services()),
+            ..DeviceOptions::default()
+        })
+        .await?;
+        let address = DeviceAddress::from(Endpoint::from(device.address()));
+        let broken = || -> googletest::Result<TempDir> {
+            let data = files_with(&KeyPair::generate())?;
+            Folder::for_test(data.path())
+                .forget(&KEY.public())
+                .or_fail()?;
+            std::fs::write(data.path().join("paired.toml"), "computers = 7")?;
+            Ok(data)
+        };
+        let failed = |event| match event {
+            UserEvent::Status(_, Status::Stopped { why, reconnect }) => Some((why, reconnect)),
+            _ => None,
+        };
+        let names_the_file = || matches_pattern!(Why::Failed(contains_substring("paired.toml")));
+
+        // Typed, any computer that this viewer knows would do.
+        let mut app = App::with(address.clone(), None, broken()?);
+        let (why, reconnect) = app.next(failed).await?;
+        expect_that!(why, names_the_file());
+        expect_that!(reconnect.is_some(), eq(true));
+
+        let jetkvm = StandIn::jetkvm().await?;
+        let data = broken()?;
+        let mut route = App::route(
+            Endpoint::from(jetkvm.address).into(),
+            Some(device.address()),
+            &data,
+        );
+        if let Some(direct) = &mut route.direct {
+            direct.whom = Whom::Unclear("reading paired.toml failed".into());
+        }
+        let mut app = App::follow(route, data);
+        let (mut stopped, mut in_use) = (None, None);
+        app.next(|event| {
+            match event {
+                UserEvent::Session { way, .. } => in_use = Some(way),
+                event => stopped = stopped.take().or(failed(event)),
+            }
+            (stopped.is_some() && in_use.is_some()).then_some(())
+        })
+        .await?;
+        expect_that!(in_use, some(eq(Way::JetKvm)));
+        let (why, reconnect) = stopped.or_fail()?;
+        expect_that!(why, names_the_file());
+        expect_that!(reconnect.is_none(), eq(true));
+        Ok(())
+    }
+
     /// A viewer that was replaced hears by whom, and is asked before it takes the place back from whoever
     /// has it by then.
     #[gtest]
@@ -1898,7 +2004,7 @@ mod tests {
         let mut app = App::with(Endpoint::from(device.address()), None, files_with(&tablet)?);
         within(device.accept()).await?;
         let refused = another_viewer(&device, &laptop, None).await;
-        let Err(ConnectError::Occupied { by, .. }) = refused else {
+        let Err(ConnectError::Occupied(by)) = refused else {
             return fail!("expected the place to be taken");
         };
         let _laptop = another_viewer(&device, &laptop, Some(by)).await?;
