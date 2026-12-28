@@ -25,7 +25,6 @@ builds:
           - x86_64-pc-windows-gnu
           - aarch64-pc-windows-gnullvm
       env:
-          # Read on Linux only; FFmpeg is a Linux dependency.
           - JETKVM_DESKTOP_FFMPEG_CACHE={{ .Env.PWD }}/target/ffmpeg/release
           # The oldest macOS the binaries start on, the first one for Apple silicon.
           # Without it, zig picks a newer one of its own.
