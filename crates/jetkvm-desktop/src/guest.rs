@@ -102,10 +102,10 @@ pub fn input_problem(input: GuestInput) -> Option<Problem> {
             keyboard: false, ..
         } => Some(Problem {
             reason: "The target takes no keyboard or mouse yet. On Linux, run OS Services there \
-                     with sudo and --install-linux-input-access, then sign in again. On a Mac, \
-                     allow it under Privacy & Security: System & App Protection Override, which is \
-                     Device Control and Data Access before macOS 27.3 and Accessibility before \
-                     macOS 27.",
+                     with sudo and --install-linux-input-access, then restart the target. On a \
+                     Mac, allow it under Privacy & Security: System & App Protection Override, \
+                     which is Device Control and Data Access before macOS 27.3 and Accessibility \
+                     before macOS 27.",
             message: Message::NO_INPUT,
         }),
     }
