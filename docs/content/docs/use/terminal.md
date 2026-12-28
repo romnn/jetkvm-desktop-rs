@@ -21,7 +21,7 @@ Without that, the command ends with **OS Services on the target offers no termin
 
 > [!WARNING]
 > Every viewer that you [paired]({{< ref "/docs/direct/who-can-connect.md" >}}) with the computer can then open a shell as you, also while the screen is locked.
-> So can everybody who reaches the web page of a JetKVM that you allowed there.
+> So can anyone with access to the terminal of a JetKVM that you allowed there.
 
 1. On the other computer, write this line into the file, above `[viewers]` if that is there:
 
@@ -40,9 +40,12 @@ It needs no picture, so it works where the other computer cannot show its screen
 
 ## Through a JetKVM
 
-This needs [OS Services behind the JetKVM]({{< ref "/docs/behind-jetkvm" >}}), with the same line in its settings.
-Without the line, the terminal in the JetKVM's web page has no shell either.
-OS Services 1.0.0 does not ask for the line there.
+This needs [OS Services behind the JetKVM]({{< ref "/docs/behind-jetkvm" >}}), and two have to allow a shell:
+
+- **The JetKVM,** in its own settings.
+- **The other computer,** with the same line in [its settings]({{< ref "/docs/settings/os-services.md" >}}).
+  It counts from the next connection of the two, and also for the terminal in the JetKVM's web page.
+  Version 1.0.0 of this project's OS Services, and JetKVM's own, do not ask for the line there.
 
 ## Which connection it uses
 

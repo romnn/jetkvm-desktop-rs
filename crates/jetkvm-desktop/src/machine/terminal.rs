@@ -102,9 +102,18 @@ async fn wait_for_offer(session: &Session) -> eyre::Result<()> {
     }
     let problem = Services::of(&video).problem();
     eyre::bail!(problem.unwrap_or_else(|| {
-        "OS Services on the target offers no terminal: its settings have to say \
-         allow-terminal = true"
-            .into()
+        match session.kind() {
+            Kind::Computer => {
+                "OS Services on the target offers no terminal: its settings have to say \
+                 allow-terminal = true"
+            }
+            // It does not say which of the two allows none.
+            Kind::JetKvm => {
+                "OS Services on the target offers no terminal: look whether the JetKVM's settings \
+                 allow it, and whether those of OS Services say allow-terminal = true"
+            }
+        }
+        .into()
     }))
 }
 

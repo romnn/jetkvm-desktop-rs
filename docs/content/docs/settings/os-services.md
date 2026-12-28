@@ -8,7 +8,7 @@ description: "The settings file of OS Services on the other computer: whether vi
 
 This file is on the other computer, the one that you want to see.
 It is for [a direct connection]({{< ref "/docs/direct" >}}), which works without the file too.
-[Behind a JetKVM]({{< ref "/docs/behind-jetkvm" >}}), only `allow-terminal` counts.
+[Behind a JetKVM]({{< ref "/docs/behind-jetkvm" >}}), it is only for `allow-terminal`.
 
 | The other computer | The file |
 |---|---|
@@ -31,13 +31,14 @@ laptop = "pair_u7Xc…"
 
 | Key | Default | What it does |
 |---|---|---|
-| {{< def "allow-terminal" >}}allow-terminal{{< /def >}} | `false` | lets every paired viewer, and a JetKVM that you allowed, [open a shell]({{< ref "/docs/use/terminal.md" >}}) as you |
+| {{< def "allow-terminal" >}}allow-terminal{{< /def >}} | `false` | lets every paired viewer [open a shell]({{< ref "/docs/use/terminal.md" >}}) as you, and a JetKVM whose own settings allow it |
 | {{< def "reachable-from-local-network" >}}reachable-from-local-network{{< /def >}} | `false` | lets paired viewers connect [from the local network]({{< ref "/docs/direct/local-network.md" >}}) too, in every network that the computer joins |
 | {{< def "viewers" >}}[viewers]{{< /def >}} | none | a name and [the public key]({{< ref "/docs/direct/without-codes.md" >}}) of each viewer that needs no code |
 
 The first two stand above `[viewers]`, and count from the next start of the service.
 [Restart it]({{< ref "/docs/run/start.md#restart" >}}) after you changed one.
 A viewer counts at once, and one that you delete is disconnected.
+For a JetKVM, `allow-terminal` counts from its next connection with the computer.
 
 No program writes into this file.
 Whom a code paired is in [a file of its own]({{< ref "/docs/direct/who-can-connect.md#keys-and-files" >}}).
@@ -49,6 +50,7 @@ Nobody from the file can connect until it is gone, so that a viewer that you wan
 
 - Whom a code paired can still connect, and `--forget-viewer` still removes them.
 - Whoever is connected at the moment stays.
+- No viewer and no JetKVM gets a shell.
 
 This names the line:
 

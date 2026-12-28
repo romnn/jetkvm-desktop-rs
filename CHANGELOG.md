@@ -5,8 +5,8 @@
 - The picture no longer stutters while the mouse moves, which on X11 with an NVIDIA card showed only every fourth one.
 - **From a connection that fails back to the list:** below the reason, such as a mistyped name, the viewer
   offers **Choose Another Computer**.
-- `jetkvm-desktop machine terminal` through a JetKVM says which setting of the other computer allows a
-  shell, which newer versions of OS Services need there too.
+- `jetkvm-desktop machine terminal` through a JetKVM says which two settings to look at when there is no
+  shell: the JetKVM's, and `allow-terminal` of OS Services, which versions after 1.0.0 need there too.
 
 ## v1.0.0
 
