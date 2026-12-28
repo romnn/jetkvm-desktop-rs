@@ -144,10 +144,9 @@ fn render(
     let Measurement {
         statistics,
         rates,
-        counts,
+        newest: timing,
         ..
     } = measurement;
-    let timing = counts.shown.newest;
     let stream_size = picture.map_or_else(dash, |picture| {
         format!("{}×{}", picture.size.width, picture.size.height)
     });
@@ -298,7 +297,7 @@ mod tests {
     #[test]
     fn the_first_measurement_shows_only_what_is_known() {
         let mut hud = Hud::new(false);
-        let measurement = Meter::default().measure(
+        let measurement = Meter::begin(Instant::now()).measure(
             Statistics {
                 ice_round_trip: Some(Duration::from_micros(1500)),
                 network_hint: None,

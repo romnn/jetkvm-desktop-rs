@@ -477,7 +477,7 @@ mod tests {
     }
 
     /// The sum has the name of the whole latency only with the time to encode in it, and where that is
-    /// unknown, the tab says so and why.
+    /// unknown, the tab says so, also for a target that does not say it.
     #[gtest]
     fn the_latency_is_end_to_end_only_with_all_its_parts() {
         let start = Instant::now();
@@ -502,7 +502,7 @@ mod tests {
                 ("Encode unknown", !known),
                 ("Target", target_encodes),
                 (
-                    "This time needs a newer OS Services on the target.",
+                    "OS Services does not say how long it takes. Version 1.0.0 never does.",
                     target_encodes && !known,
                 ),
             ] {

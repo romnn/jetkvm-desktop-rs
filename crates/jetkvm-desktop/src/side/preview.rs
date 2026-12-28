@@ -20,6 +20,7 @@ use crate::audio::microphone::{Light, MicrophoneId, MicrophoneView, Switch};
 use crate::audio::{AudioStatus, Output};
 use crate::guest::{Services, TOO_LONG_THERE, Transfer, input_problem};
 use crate::machine::{Controls, Question, QuestionId};
+use crate::measure::Latency;
 use crate::tv;
 use crate::ways::Preference;
 
@@ -95,9 +96,11 @@ fn history(state: State, start: Instant) -> History {
         let hot = f64::from(u8::from(state == State::Overheating));
         let round_trip = 1.8 + busy + slow_network * (30.0 + 22.0 * busy);
         let values = Values {
-            encode: known.then_some(7.0 + 2.0 * busy + slow_target * (26.0 + 9.0 * busy)),
-            network: Some(round_trip / 2.0 + 2.5 + busy + slow_network * 18.0 + late * 1220.0),
-            decode: Some(9.0 + 0.6 * working + slow_client * 26.0),
+            latency: Some(Latency {
+                encode: known.then_some(7.0 + 2.0 * busy + slow_target * (26.0 + 9.0 * busy)),
+                network: round_trip / 2.0 + 2.5 + busy + slow_network * 18.0 + late * 1220.0,
+                decode: 9.0 + 0.6 * working + slow_client * 26.0,
+            }),
             bitrate: Some((18.0 + 26.0 * busy) * (1.0 - 0.5 * slow_network)),
             round_trip: Some(round_trip),
             jitter: Some(0.6 + 0.5 * busy + slow_network * (9.0 + 9.0 * busy)),

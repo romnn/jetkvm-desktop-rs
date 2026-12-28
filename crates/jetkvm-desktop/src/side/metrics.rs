@@ -2,17 +2,18 @@
 //! and this client.
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
 use super::counter::Counter;
 use super::graph;
-use super::history::{History, Metric, Values};
+use super::history::{CALM, History, LAG, Metric, SPAN, Values};
 use super::snapshot::{Picture, Snapshot, Stream};
 use super::theme::{Face, Palette, ink_on, mix};
 use super::view::{MARGIN, SMALL, TEXT, write, write_dotted, write_number};
 use crate::audio::microphone::Light;
+use crate::measure::Latency;
 
 /// The points a curve gets between two measurements, which are about 10 points apart.
 const CURVE_STEPS: u32 = 8;
@@ -42,20 +43,22 @@ const SECTION: f32 = 82.0;
 const PART_MIN_WIDTH: f32 = 44.0;
 const PART_GAP: f32 = 2.0;
 
+/// What the Target section says while the pictures do not say how long they took there.
+///
+/// That is so with OS Services 1.0.0 and with a later one that cannot tell, which look the same
+/// from here.
+const ENCODE_UNKNOWN: &str =
+    "OS Services does not say how long it takes. Version 1.0.0 never does.";
+
 /// A part of the latency.
 struct Part {
     name: &'static str,
     metric: Metric,
+    /// Its share of a latency, if that is known.
+    of: fn(Latency) -> Option<f64>,
     /// What it usually takes, in ms.
     usual: f64,
     trouble: &'static str,
-}
-
-impl Part {
-    /// Its value in `values`, unless there is no latency: only that is stacked and split.
-    fn stacked(&self, values: &Values) -> Option<f64> {
-        values.latency().and(values.get(self.metric))
-    }
 }
 
 /// A part of the latency, with its color now.
@@ -69,18 +72,21 @@ static PARTS: [Part; 3] = [
     Part {
         name: "Encode",
         metric: Metric::Encode,
+        of: |latency| latency.encode,
         usual: 14.0,
         trouble: "High encode latency",
     },
     Part {
         name: "Network",
         metric: Metric::Network,
+        of: |latency| Some(latency.network),
         usual: 4.0,
         trouble: "High network latency",
     },
     Part {
         name: "Decode",
         metric: Metric::Decode,
+        of: |latency| Some(latency.decode),
         usual: 10.0,
         trouble: "High decode latency",
     },
@@ -200,6 +206,10 @@ struct Frame<'a> {
     palette: &'a Palette,
     history: &'a History,
     now: Instant,
+    /// The latency of the last seconds, which is the large number.
+    live: Option<Latency>,
+    /// The latency of the time the graphs show, which the bar splits.
+    shown: Option<Latency>,
 }
 
 impl Metrics {
@@ -217,6 +227,8 @@ impl Metrics {
             palette,
             history: &snapshot.history,
             now,
+            live: snapshot.history.latency(now, Duration::ZERO..=CALM),
+            shown: snapshot.history.latency(now, LAG..=LAG + SPAN),
         };
         let has = |section: &&Section| match section.owner {
             Owner::Target => snapshot.target_encodes,
@@ -251,6 +263,7 @@ impl Metrics {
         latency_graph(&frame, row(LATENCY_MIN_HEIGHT + 5.0 * share), &parts);
         row(LATENCY_MARGIN);
         let from_hdmi = matches!(&snapshot.stream, Stream::Picture(picture) if picture.from_hdmi);
+        let encode_unknown = frame.live.is_some_and(|latency| latency.encode.is_none());
         for section in sections {
             let rect = row(SECTION + GRAPH_MIN_HEIGHT + share);
             let color = match section.owner {
@@ -261,8 +274,7 @@ impl Metrics {
                 Owner::Client => palette.client,
             };
             let problem = match section.owner {
-                Owner::Target => (snapshot.history.counts_encode() == Some(false))
-                    .then_some("This time needs a newer OS Services on the target."),
+                Owner::Target => encode_unknown.then_some(ENCODE_UNKNOWN),
                 Owner::Device => snapshot.device_problem.as_deref(),
                 Owner::Network => snapshot.network_hint,
                 Owner::Client => None,
@@ -294,13 +306,13 @@ impl Metrics {
         for metric in [Metric::Shown, Metric::Sent] {
             live(Number::Live(metric), recent(metric));
         }
-        live(Number::Latency, history.latency(now));
+        live(Number::Latency, frame.live.map(|latency| latency.sum()));
         for part in &PARTS {
             let counter = self
                 .numbers
                 .entry(Number::Average(part.metric))
                 .or_default();
-            counter.follow(history.average(now, part.metric), now);
+            counter.follow(frame.shown.and_then(part.of), now);
             step(counter);
         }
 
@@ -339,7 +351,7 @@ impl Metrics {
                 color,
             );
         };
-        let counts_encode = frame.history.counts_encode();
+        let counts_encode = frame.live.map(|latency| latency.encode.is_some());
         let name = match counts_encode {
             Some(true) => "End-to-end latency",
             Some(false) | None => "Latency",
@@ -450,28 +462,21 @@ impl Metrics {
     /// The latency split into its parts, by their averages, and their names.
     fn bar(&self, frame: &Frame<'_>, rect: Rect, parts: &[Layer]) {
         let Frame {
-            ui,
-            palette,
-            history,
-            now,
+            ui, palette, shown, ..
         } = frame;
+        let Some(shown) = *shown else {
+            return;
+        };
         let bar = Rect::from_min_size(
             pos2(rect.left() + MARGIN - 6.0, rect.top() + 18.0),
             vec2(rect.width() - 2.0 * (MARGIN - 6.0), 22.0),
         );
         // Without it, the parts would pass for the whole.
-        let unknown = history.counts_encode() == Some(false);
-        let known = || {
-            let known = |layer: &&Layer| !unknown || layer.part.metric != Metric::Encode;
-            parts.iter().filter(known)
-        };
-        // A part that has just appeared has no average yet.
-        let split: Vec<_> = known()
-            .filter_map(|layer| Some((layer, history.average(*now, layer.part.metric)?)))
+        let unknown = shown.encode.is_none();
+        let split: Vec<_> = parts
+            .iter()
+            .filter_map(|layer| Some((layer, (layer.part.of)(shown)?)))
             .collect();
-        if split.is_empty() {
-            return;
-        }
         let corners = |first, last| {
             let corner = |outer| if outer { 7 } else { 2 };
             CornerRadius {
@@ -517,7 +522,9 @@ impl Metrics {
         }
 
         let unknown = unknown.then_some(("Encode unknown", palette.quiet));
-        let known = known().map(|layer| (layer.part.name, layer.color));
+        let known = split
+            .iter()
+            .map(|(layer, _)| (layer.part.name, layer.color));
         let mut legend = rect.left() + MARGIN;
         for (name, color) in unknown.into_iter().chain(known) {
             let name = write_dotted(
@@ -726,11 +733,9 @@ fn latency_graph(frame: &Frame<'_>, rect: Rect, parts: &[Layer]) {
         ui, history, now, ..
     } = frame;
     let sum = |values: &Values, from: usize| {
-        parts
-            .iter()
-            .skip(from)
-            .map(|layer| layer.part.stacked(values))
-            .sum::<Option<f64>>()
+        let parts = parts.iter().skip(from);
+        let parts = parts.map(|layer| values.latency.and_then(layer.part.of));
+        parts.sum::<Option<f64>>()
     };
     let highest = parts
         .iter()
@@ -760,6 +765,7 @@ fn metric_graph(
         palette,
         history,
         now,
+        ..
     } = frame;
     let Scale { top, floor, .. } = scale(metric);
     let highest = history.highest(metric).unwrap_or(top).max(top);

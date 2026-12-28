@@ -1,13 +1,17 @@
-//! What the window measures of a session, once with every report of the session's statistics.
+//! What the window measures of the pictures of one source, once with every report of the session's
+//! statistics.
 
 use std::time::{Duration, Instant};
 
 use cpu_time::ProcessTime;
 use jetkvm_desktop_client::session::{Statistics, VideoStatistics};
+use jetkvm_desktop_client::state::VideoState;
 
 /// How long a frame took on its way, from the first packet of its access unit.
 #[derive(Debug, Clone, Copy)]
 pub struct Timing {
+    /// When that packet was read, which says whether the frame is of what a [`Meter`] measures.
+    pub received: Instant,
     /// Before it, from the target's screen to the target sending the picture, where that is known.
     pub encode: Option<Duration>,
     /// To its access unit being complete.
@@ -18,43 +22,11 @@ pub struct Timing {
     pub submitted: Duration,
 }
 
-/// The frames the current session showed, and how long they took.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Shown {
-    /// Frames whose picture the renderer installed and presented.
-    pub frames: u64,
-    /// The frames whose picture could be matched to its access unit, and the sum of their
-    /// times.
-    timed: u32,
-    complete: Duration,
-    submitted: Duration,
-    /// Those of them whose time to encode is known, and the sum of these times.
-    encode_timed: u32,
-    encode: Duration,
-    /// The newest frame's timing, unless its picture could not be matched.
-    pub newest: Option<Timing>,
-}
-
-impl Shown {
-    pub fn record(&mut self, timing: Option<Timing>) {
-        self.frames += 1;
-        self.newest = timing;
-        if let Some(timing) = timing {
-            self.timed += 1;
-            self.complete += timing.complete;
-            self.submitted += timing.submitted;
-            if let Some(encode) = timing.encode {
-                self.encode_timed += 1;
-                self.encode += encode;
-            }
-        }
-    }
-}
-
 /// The counts the window keeps itself, as of one measurement.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Counts {
-    pub shown: Shown,
+    /// Frames whose picture the renderer installed and presented.
+    pub shown: u64,
     /// Pictures a newer one replaced before the renderer took them.
     pub replaced: u64,
     /// Access units the decoder thread took that gave no picture to show.
@@ -63,28 +35,81 @@ pub struct Counts {
     pub decoded: u64,
 }
 
-/// One measurement of the current session.
+/// One measurement of what a [`Meter`] measures.
 #[derive(Debug, Clone, Copy)]
 pub struct Measurement {
     pub taken: Instant,
     pub statistics: Statistics,
-    pub counts: Counts,
     pub rates: Rates,
-    /// The average over the frames shown since the measurement before, if there were any.
+    /// How long the frames shown since the measurement before took, or the last ones before them
+    /// while a still screen sends none.
     pub latency: Option<Latency>,
+    /// The timing of the newest frame that it counted.
+    pub newest: Option<Timing>,
     /// The share of the computer's processor time this process took since then, from 0 to 1.
     pub cpu: Option<f64>,
 }
 
-/// Where the frames of one measurement spent their time in the target and in this client, on average.
+/// Where a set of frames spent their time on average, in ms.
+///
+/// Its parts are of the same frames, so they add up to the latency of these.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Latency {
-    /// From the target's screen to the target sending a frame, where that is known of every one.
-    pub encode: Option<Duration>,
-    /// From the first packet of a frame to the last one it needed.
-    pub arrival: Duration,
+    /// From the target's screen to the target sending a frame, if each of the frames says so.
+    pub encode: Option<f64>,
+    /// From there to the whole frame being here: half a round trip, as no clock that both sides
+    /// share says how long exactly, and the time from its first packet to the last one it needed.
+    pub network: f64,
     /// From there to the submission for presentation: queueing, decoding and drawing.
-    pub display: Duration,
+    pub decode: f64,
+}
+
+impl Latency {
+    /// Returns the parts that are known, added up.
+    pub fn sum(&self) -> f64 {
+        self.encode.unwrap_or_default() + self.network + self.decode
+    }
+}
+
+/// What a set of frames took, added up.
+#[derive(Debug, Clone, Copy)]
+struct Sum {
+    frames: u32,
+    /// The times to encode, unless a frame did not say its own.
+    encode: Option<Duration>,
+    /// The times from the first packet to the last.
+    arrival: Duration,
+    /// The times from there to the submission.
+    display: Duration,
+}
+
+impl Sum {
+    /// Returns `sum` with one more frame.
+    fn with(sum: Option<Self>, timing: &Timing) -> Self {
+        let sum = sum.unwrap_or(Self {
+            frames: 0,
+            encode: Some(Duration::ZERO),
+            arrival: Duration::ZERO,
+            display: Duration::ZERO,
+        });
+        let encode = sum.encode.zip(timing.encode);
+        Self {
+            frames: sum.frames + 1,
+            encode: encode.map(|(sum, encode)| sum + encode),
+            arrival: sum.arrival + timing.complete,
+            display: sum.display + timing.submitted.saturating_sub(timing.complete),
+        }
+    }
+
+    /// Returns the averages, with half of `round_trip` as the way to here.
+    fn latency(&self, round_trip: Duration) -> Option<Latency> {
+        let average = |sum: Duration| sum.checked_div(self.frames).map(milliseconds);
+        Some(Latency {
+            encode: self.encode.and_then(average),
+            network: milliseconds(round_trip) / 2.0 + average(self.arrival)?,
+            decode: average(self.display)?,
+        })
+    }
 }
 
 /// Events per second between two measurements, each over the time between the moments its
@@ -102,10 +127,21 @@ pub struct Rates {
     pub plis_sent: Option<f64>,
 }
 
-/// Measures the current session: it keeps the counts of the measurement before, from which
-/// the next one computes its rates.
-#[derive(Debug, Default)]
+/// Measures the pictures that come from one source, in one session and without a pause.
+///
+/// All that is known of them is in here.
+/// So a new one, which takes its place when the session ends or [`ends`] says that other
+/// pictures follow, knows nothing of them.
+#[derive(Debug)]
 pub struct Meter {
+    /// When the window learned of these pictures.
+    began: Instant,
+    /// The frames shown since the measurement before.
+    shown: Option<Sum>,
+    /// Those of the last measurement that had any.
+    last: Option<Sum>,
+    newest: Option<Timing>,
+    /// The counts of the measurement before, from which the next one computes its rates.
     before: Option<Baseline>,
 }
 
@@ -120,7 +156,28 @@ struct Baseline {
 }
 
 impl Meter {
-    /// Measures the session as of its new `statistics` and the window's `counts`.
+    /// Returns one for the pictures whose first packet is read from `now` on.
+    pub fn begin(now: Instant) -> Self {
+        Self {
+            began: now,
+            shown: None,
+            last: None,
+            newest: None,
+            before: None,
+        }
+    }
+
+    /// Counts a frame that was shown, unless its first packet was read before these pictures began.
+    ///
+    /// Such a one is of the pictures before, and was still on its way to the screen.
+    pub fn record(&mut self, timing: Timing) {
+        if timing.received >= self.began {
+            self.shown = Some(Sum::with(self.shown, &timing));
+            self.newest = Some(timing);
+        }
+    }
+
+    /// Measures as of the session's new `statistics` and the window's `counts`.
     pub fn measure(&mut self, statistics: Statistics, counts: Counts) -> Measurement {
         let current = Baseline {
             statistics,
@@ -129,37 +186,26 @@ impl Meter {
             processor: ProcessTime::try_now().ok(),
         };
         let before = self.before.replace(current);
+        self.last = self.shown.take().or(self.last);
+        let latency = self.last.zip(statistics.ice_round_trip);
         Measurement {
             taken: current.taken,
             statistics,
-            counts,
             rates: before.map_or_else(Rates::default, |before| Rates::between(&before, &current)),
-            // A session starts with no frames, so its first measurement has a latency already.
-            latency: Latency::between(
-                &before.map_or_else(Counts::default, |before| before.counts),
-                &counts,
-            ),
+            latency: latency.and_then(|(sum, round_trip)| sum.latency(round_trip)),
+            newest: self.newest,
             cpu: before.and_then(|before| cpu_between(&before, &current)),
         }
     }
 }
 
-impl Latency {
-    fn between(before: &Counts, now: &Counts) -> Option<Self> {
-        let (before, now) = (&before.shown, &now.shown);
-        let frames = now.timed.saturating_sub(before.timed);
-        let average =
-            |before: Duration, now: Duration| now.saturating_sub(before).checked_div(frames);
-        let arrival = average(before.complete, now.complete)?;
-        let encode_timed = now.encode_timed.saturating_sub(before.encode_timed);
-        let encode = average(before.encode, now.encode);
-        Some(Self {
-            // The average of some of the frames would pass for that of all.
-            encode: encode.filter(|_| encode_timed == frames),
-            arrival,
-            display: average(before.submitted, now.submitted)?.saturating_sub(arrival),
-        })
-    }
+/// Returns whether the pictures that the device told of in `video` end with `next`: none follow, as while
+/// the target's screen is off, or they are from another source.
+///
+/// Their end counts and not the next ones' beginning, as the first of those can be here before the device
+/// tells of them, and a still screen sends no other.
+pub fn ends(video: &VideoState, next: &VideoState) -> bool {
+    video.ready && !(next.ready && next.source == video.source)
 }
 
 fn cpu_between(before: &Baseline, now: &Baseline) -> Option<f64> {
@@ -191,7 +237,7 @@ impl Rates {
         Self {
             received: video_rate(|video| video.received),
             decoded: local_rate(|counts| counts.decoded),
-            shown: local_rate(|counts| counts.shown.frames),
+            shown: local_rate(|counts| counts.shown),
             dropped: video_rate(|video| video.dropped),
             replaced: local_rate(|counts| counts.replaced),
             skipped: local_rate(|counts| counts.skipped),
@@ -242,13 +288,6 @@ mod tests {
         }
     }
 
-    fn shown(frames: u64) -> Shown {
-        Shown {
-            frames,
-            ..Shown::default()
-        }
-    }
-
     /// Rates divide each count by the time between the moments it was taken: the session's
     /// counts by str0m's clock, the window's by the moments it took the measurements.
     #[test]
@@ -262,7 +301,7 @@ mod tests {
             },
             start,
             Counts {
-                shown: shown(10),
+                shown: 10,
                 replaced: 0,
                 skipped: 0,
                 decoded: 50,
@@ -277,7 +316,7 @@ mod tests {
             },
             start + Duration::from_secs(4),
             Counts {
-                shown: shown(30),
+                shown: 30,
                 replaced: 4,
                 skipped: 8,
                 decoded: 90,
@@ -309,7 +348,7 @@ mod tests {
             },
             start + Duration::from_secs(1),
             Counts {
-                shown: shown(60),
+                shown: 60,
                 ..Counts::default()
             },
         );
@@ -318,56 +357,106 @@ mod tests {
         assert_that!(rates.shown, some(eq(60.0)));
     }
 
-    /// The latency averages the frames since the measurement before, leaves out those whose
-    /// access unit is unknown, and is unknown itself when none was shown.
-    #[test]
-    fn latency_averages_the_frames_in_between() {
-        let timing = |encode: Option<u64>, complete, submitted| {
-            Some(Timing {
-                encode: encode.map(Duration::from_millis),
-                complete: Duration::from_millis(complete),
-                handed_out: Duration::from_millis(submitted),
-                submitted: Duration::from_millis(submitted),
-            })
-        };
-        let mut shown = Shown::default();
-        shown.record(timing(Some(300), 500, 900));
-        let before = Counts {
-            shown,
-            ..Counts::default()
-        };
-        assert_that!(Latency::between(&before, &before), none());
-        shown.record(timing(Some(6), 2, 10));
-        shown.record(None);
-        shown.record(timing(Some(8), 4, 16));
-        let now = Counts {
-            shown,
-            ..Counts::default()
-        };
-        assert_that!(
-            Latency::between(&before, &now),
-            some(eq(Latency {
-                encode: Some(Duration::from_millis(7)),
-                arrival: Duration::from_millis(3),
-                display: Duration::from_millis(10),
-            }))
-        );
+    const STATISTICS: Statistics = Statistics {
+        ice_round_trip: Some(Duration::from_millis(2)),
+        network_hint: None,
+        video: None,
+    };
 
-        // The picture comes from elsewhere from the second frame on, where nobody says how long
-        // encoding takes
-        shown.record(timing(Some(6), 3, 12));
-        shown.record(timing(None, 5, 16));
-        let later = Counts {
-            shown,
-            ..Counts::default()
+    /// A frame whose first packet was read at `received`, with its times in ms.
+    fn frame(received: Instant, encode: Option<u64>, complete: u64, submitted: u64) -> Timing {
+        Timing {
+            received,
+            encode: encode.map(Duration::from_millis),
+            complete: Duration::from_millis(complete),
+            handed_out: Duration::from_millis(submitted),
+            submitted: Duration::from_millis(submitted),
+        }
+    }
+
+    fn latency(meter: &mut Meter) -> Option<Latency> {
+        meter.measure(STATISTICS, Counts::default()).latency
+    }
+
+    /// The parts of a latency are averages over the same frames, those since the measurement
+    /// before, and the time to encode is unknown as soon as one of them does not say it.
+    #[gtest]
+    fn the_parts_of_a_latency_are_of_the_same_frames() {
+        let start = Instant::now();
+        let mut meter = Meter::begin(start);
+        expect_that!(latency(&mut meter), none());
+        meter.record(frame(start, Some(6), 2, 10));
+        meter.record(frame(start, Some(8), 4, 16));
+        let all = Latency {
+            encode: Some(7.0),
+            network: 4.0,
+            decode: 10.0,
         };
-        assert_that!(
-            Latency::between(&now, &later),
+        expect_that!(latency(&mut meter), some(eq(all)));
+        expect_that!(all.sum(), eq(21.0));
+
+        meter.record(frame(start, Some(6), 3, 12));
+        meter.record(frame(start, None, 5, 16));
+        let without_encode = Latency {
+            encode: None,
+            network: 5.0,
+            decode: 10.0,
+        };
+        expect_that!(latency(&mut meter), some(eq(without_encode)));
+        expect_that!(without_encode.sum(), eq(15.0));
+        // A still screen sends no frame, and the last ones stand.
+        expect_that!(latency(&mut meter), some(eq(without_encode)));
+    }
+
+    /// A frame of the source before, which waited for the decoder or the renderer when the source
+    /// changed, is shown after that and counts for nothing.
+    #[gtest]
+    fn a_frame_of_the_source_before_counts_for_nothing() {
+        let start = Instant::now();
+        let changed = start + Duration::from_millis(50);
+        let mut meter = Meter::begin(changed);
+        meter.record(frame(start, Some(300), 500, 900));
+        let measurement = meter.measure(STATISTICS, Counts::default());
+        expect_that!(measurement.latency, none());
+        expect_that!(measurement.newest, none());
+
+        meter.record(frame(changed, None, 2, 10));
+        expect_that!(
+            latency(&mut meter),
             some(eq(Latency {
                 encode: None,
-                arrival: Duration::from_millis(4),
-                display: Duration::from_millis(10),
+                network: 3.0,
+                decode: 8.0,
             }))
         );
+    }
+
+    /// The target's screen goes off and on again: what is measured from then on is of new frames
+    /// only, with the first one that comes before the device says that the screen is on.
+    #[gtest]
+    fn the_same_source_starts_anew_after_a_pause() {
+        let video = |ready, source: &str| VideoState {
+            ready,
+            source: source.to_owned(),
+            ..VideoState::default()
+        };
+        let (awake, asleep) = (video(true, "guest"), video(false, "guest"));
+        expect_true!(ends(&awake, &video(true, "physical")));
+
+        let start = Instant::now();
+        let mut meter = Meter::begin(start);
+        meter.record(frame(start, Some(6), 2, 10));
+        expect_that!(latency(&mut meter), some(anything()));
+        // The window does this with each report of the device.
+        expect_false!(ends(&awake, &awake));
+        expect_true!(ends(&awake, &asleep));
+        let pause = start + Duration::from_secs(1);
+        meter = Meter::begin(pause);
+        expect_that!(latency(&mut meter), none());
+
+        meter.record(frame(pause + Duration::from_secs(1), Some(8), 2, 10));
+        expect_false!(ends(&asleep, &awake));
+        let first = latency(&mut meter).and_then(|latency| latency.encode);
+        expect_that!(first, some(eq(8.0)));
     }
 }

@@ -24,6 +24,10 @@ The bar has the average (**avg**) of each part over the last 30 seconds, so its 
 The longer a part of the bar, the larger its share.
 The time that your monitor takes to show the picture is in none of them.
 
+Both are of the pictures that you see now.
+When the picture begins to come from elsewhere, as from HDMI instead of OS Services or over the other connection, and when it comes back after the screen was off, they start anew and the graph has a gap.
+They show nothing until a new picture has arrived.
+
 Through a JetKVM, the time that it takes to pass a picture on is in none of them either, and **+ JetKVM** stands beside the number.
 
 ### When the encode time is unknown
@@ -32,8 +36,9 @@ The large number is then only called **Latency**, with **+ encode** beside it, a
 The bar has a **?** in the place of the missing one.
 That is so in two cases:
 
-- **The other computer has OS Services 1.0.0,** which does not tell the time.
-  [Update it]({{< ref "/docs/run/update.md" >}}).
+- **OS Services does not say the time,** and **Target** says so.
+  Version 1.0.0 never does, so [update it]({{< ref "/docs/run/update.md" >}}).
+  A later one leaves the time out when it does not know it.
 - **The JetKVM captures the picture from HDMI,** and encodes it by itself without saying how long that takes.
 
 Below it, one line says whether all is well:
