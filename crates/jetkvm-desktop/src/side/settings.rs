@@ -237,10 +237,10 @@ fn connection(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut
             ("Direct", Way::Direct, &ways.direct),
             ("JetKVM", Way::JetKvm, &ways.jetkvm),
         ] {
-            let value = if state.gave_up {
+            let value = if let Some(label) = state.remedy {
                 Value::Button {
                     id: Id::unique(("reconnect", name)),
-                    label: "Reconnect",
+                    label,
                     action: Action::Reconnect(way),
                 }
             } else {

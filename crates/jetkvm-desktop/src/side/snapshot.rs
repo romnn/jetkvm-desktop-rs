@@ -77,8 +77,8 @@ pub struct WayState {
     pub name: &'static str,
     /// What keeps it from being ready, if anything does.
     pub problem: Option<String>,
-    /// Whether it tries again only when the user asks it to.
-    pub gave_up: bool,
+    /// What the button says with which the user has it go on, where it does not by itself.
+    pub remedy: Option<&'static str>,
 }
 
 /// What the viewer shows.
@@ -175,7 +175,7 @@ impl WayState {
         let state = |name| Self {
             name,
             problem: None,
-            gave_up: false,
+            remedy: None,
         };
         let with_problem = |name, reason: &str| Self {
             problem: Some(sentence(reason)),
@@ -183,7 +183,7 @@ impl WayState {
         };
         // After its own name, so a name in it stays as it is.
         let gave_up = |reason: String| Self {
-            gave_up: true,
+            remedy: Some("Reconnect"),
             problem: Some(format!("{reason}.")),
             ..state("Disconnected")
         };
@@ -204,7 +204,7 @@ impl WayState {
                 failure: Some(reason),
             } => with_problem("Waiting for a picture", reason),
             Status::Stopped { reason, .. } => Self {
-                gave_up: true,
+                remedy: Some("Reconnect"),
                 ..with_problem("Disconnected", reason)
             },
             Status::PasswordRequired {
@@ -215,7 +215,10 @@ impl WayState {
                 "Locked",
                 "choose JetKVM under Preferred to enter its password",
             ),
-            Status::NotPaired { .. } => gave_up("not paired yet".to_owned()),
+            Status::NotPaired { .. } => Self {
+                remedy: Some("Pair"),
+                ..gave_up("not paired yet".to_owned())
+            },
             Status::AnotherKey { .. } => gave_up("something else may answer there".to_owned()),
             // It may be gone by now, as the viewer does not ask again by itself.
             Status::Occupied { by, .. } => gave_up(format!("{by} was connected")),
@@ -447,7 +450,7 @@ mod tests {
             let expected = WayState {
                 name,
                 problem: problem.map(Into::into),
-                gave_up: false,
+                remedy: None,
             };
             expect_that!(
                 WayState::of(way, status, in_use, preference),

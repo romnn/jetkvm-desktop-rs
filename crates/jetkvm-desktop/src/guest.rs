@@ -78,7 +78,7 @@ pub fn takes_files(state: &VideoState) -> Result<(), String> {
 }
 
 /// Something that does not work for a while.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem {
     /// What the side window says for as long as it lasts, with what helps.
     pub reason: &'static str,
@@ -231,7 +231,7 @@ async fn share_clipboard<T: Clipboard + Clone + PartialEq>(
         let Some(mut target) = target else {
             continue;
         };
-        let told = exchange.problem;
+        let told = exchange.problem.clone();
         if focused {
             let moot = || usage.has_changed().unwrap_or(true);
             exchange.begin(uses, &mut local, &mut target, moot).await;
@@ -244,7 +244,7 @@ async fn share_clipboard<T: Clipboard + Clone + PartialEq>(
             }
         }
         if exchange.problem != told {
-            tell(exchange.problem);
+            tell(exchange.problem.clone());
         }
     }
 }
@@ -815,7 +815,7 @@ mod tests {
                 }
             }
             let last = said.pop().flatten();
-            expect_that!(last, some(eq(word)));
+            expect_that!(last, some(eq(&word)));
             expect_that!(said, each(none()), "{word:?}");
         }
     }
@@ -913,12 +913,12 @@ mod tests {
         shared.target.copy("a long one again");
         shared.set(false, true).await;
         shared.assert("", "a long one again");
-        assert_that!(*shared.problem.lock(), some(eq(TOO_LONG_THERE)));
+        assert_that!(*shared.problem.lock(), some(eq(&TOO_LONG_THERE)));
 
         shared.local.copy("a long one here");
         shared.set(true, true).await;
         shared.assert("a long one here", "a long one again");
-        assert_that!(*shared.problem.lock(), some(eq(TOO_LONG_HERE)));
+        assert_that!(*shared.problem.lock(), some(eq(&TOO_LONG_HERE)));
 
         shared.set(false, true).await;
         shared.local.copy("short");
@@ -937,7 +937,7 @@ mod tests {
         shared.set(true, true).await;
         shared.set(false, true).await;
         shared.assert("password", "old");
-        assert_that!(*shared.problem.lock(), some(eq(PASSWORD_HERE)));
+        assert_that!(*shared.problem.lock(), some(eq(&PASSWORD_HERE)));
 
         // The session is lost and comes back within one use.
         shared.set(true, true).await;
@@ -950,7 +950,7 @@ mod tests {
 
         shared.local.copy_password("password");
         shared.set(true, true).await;
-        assert_that!(*shared.problem.lock(), some(eq(PASSWORD_HERE)));
+        assert_that!(*shared.problem.lock(), some(eq(&PASSWORD_HERE)));
         shared.set(false, true).await;
         shared.local.copy("here");
         shared.set(true, true).await;
@@ -998,7 +998,7 @@ mod tests {
         shared.set(true, true).await;
         drop(slow);
         tokio::task::yield_now().await;
-        assert_that!(*shared.problem.lock(), some(eq(PASSWORD_HERE)));
+        assert_that!(*shared.problem.lock(), some(eq(&PASSWORD_HERE)));
         shared.set(false, true).await;
         shared.assert("password", "copied");
     }

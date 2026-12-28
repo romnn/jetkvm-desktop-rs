@@ -532,7 +532,10 @@ impl App {
                 .session
                 .as_ref()
                 .map(|_| Services::of(&self.video_state)),
-            clipboard_problem: self.clipboard_problem.map(|problem| problem.reason),
+            clipboard_problem: self
+                .clipboard_problem
+                .as_ref()
+                .map(|problem| problem.reason),
             input_problem: self
                 .guest_input()
                 .and_then(guest::input_problem)
@@ -775,10 +778,10 @@ impl App {
 
     /// Takes why a text was not shared, if that is so.
     fn on_clipboard(&mut self, problem: Option<Problem>) {
-        self.clipboard_problem = problem;
-        if let Some(Problem { message, .. }) = problem {
-            self.notices.say(message, Instant::now());
+        if let Some(Problem { message, .. }) = &problem {
+            self.notices.say(message.clone(), Instant::now());
         }
+        self.clipboard_problem = problem;
     }
 
     /// Sends the files of one drop to the target, and lists what becomes of each until the next drop.
@@ -1046,6 +1049,16 @@ impl App {
         if asks {
             self.ask_about(way);
         }
+        self.say_not_paired();
+    }
+
+    /// Says that the direct way takes a code, where nothing else would tell, as the picture comes
+    /// through the JetKVM.
+    fn say_not_paired(&mut self) {
+        let is_missing = matches!(self.statuses.direct, Status::NotPaired { .. });
+        if is_missing && self.way == Some(Way::JetKvm) {
+            self.notices.not_paired(&self.route.name, Instant::now());
+        }
     }
 
     /// Asks what the connection on `way` waits for; returns whether there is something to ask.
@@ -1142,7 +1155,7 @@ impl App {
                 self.microphone.turn_on(id);
                 if self.microphone.light() == Light::On {
                     self.notices
-                        .withdraw(Message::MICROPHONE_STOPPED, Instant::now());
+                        .withdraw(&Message::MICROPHONE_STOPPED, Instant::now());
                 }
             }
             Action::TurnMicrophoneOff => self.end_microphone(),
@@ -1792,6 +1805,7 @@ impl App {
             } => {
                 self.way = Some(way);
                 self.notices.use_way(way, Instant::now());
+                self.say_not_paired();
                 self.has_jetkvm = way == Way::Direct || session.kind() == Kind::JetKvm;
                 self.device_state = Some(session.device_state());
                 self.statistics = Some(session.statistics());

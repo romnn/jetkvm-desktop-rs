@@ -7,6 +7,7 @@
 //! the target as without it.
 //! See [ADR 21](../../../adr/0021-a-viewer-and-a-side-window.md).
 
+use std::borrow::Cow;
 use std::f32::consts::FRAC_PI_2;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -122,75 +123,86 @@ const SHADOW_SHADE: f32 = 0.28;
 const MARGIN: f32 = 16.0;
 
 /// What the banner says: a line, and a quiet one with the reason or with what helps.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
-    line: &'static str,
+    line: Cow<'static, str>,
     quiet: Option<&'static str>,
 }
 
 impl Message {
     pub const FILE_NOT_SENT: Self = Self {
-        line: "File not sent",
+        line: Cow::Borrowed("File not sent"),
         quiet: Some("The other computer cannot receive files"),
     };
     pub const FILE_FAILED: Self = Self {
-        line: "File not sent",
+        line: Cow::Borrowed("File not sent"),
         quiet: Some("Settings says why"),
     };
     pub const FILES_FAILED: Self = Self {
-        line: "Files not sent",
+        line: Cow::Borrowed("Files not sent"),
         quiet: Some("Settings says why"),
     };
     pub const SOME_FAILED: Self = Self {
-        line: "Some files not sent",
+        line: Cow::Borrowed("Some files not sent"),
         quiet: Some("Settings says why"),
     };
     pub const SENDING: Self = Self {
-        line: "Sending to the Downloads folder",
+        line: Cow::Borrowed("Sending to the Downloads folder"),
         quiet: Some("Settings shows how far it is"),
     };
     pub const SENT: Self = Self {
-        line: "Sent to the Downloads folder",
+        line: Cow::Borrowed("Sent to the Downloads folder"),
         quiet: None,
     };
     pub const TEXT_TOO_LONG: Self = Self {
-        line: "Copied text not shared",
+        line: Cow::Borrowed("Copied text not shared"),
         quiet: Some("It is too long"),
     };
     pub const PASSWORD: Self = Self {
-        line: "Copied password not shared",
+        line: Cow::Borrowed("Copied password not shared"),
         quiet: Some("The settings file can allow it"),
     };
     pub const NO_MOUSE: Self = Self {
-        line: "The mouse does not work on this display",
+        line: Cow::Borrowed("The mouse does not work on this display"),
         quiet: Some("Settings says why"),
     };
     pub const NO_INPUT: Self = Self {
-        line: "The target takes no keyboard or mouse yet",
+        line: Cow::Borrowed("The target takes no keyboard or mouse yet"),
         quiet: Some("Settings says why"),
     };
 
     pub const MICROPHONE_STOPPED: Self = Self {
-        line: "Microphone stopped",
+        line: Cow::Borrowed("Microphone stopped"),
         quiet: Some("Settings says why"),
     };
 
     /// Said over the first picture after a code was right.
     pub const PAIRED: Self = Self {
-        line: "Paired",
+        line: Cow::Borrowed("Paired"),
         quiet: Some("Next time, one click connects"),
     };
+
+    /// Said where the JetKVM stands in for the direct way to the computer `name`.
+    fn not_paired(name: &str) -> Self {
+        Self {
+            line: format!("Not paired with {name}").into(),
+            quiet: Some("Pair in the side window, under Settings"),
+        }
+    }
 
     fn connected(way: Way) -> Self {
         let line = match way {
             Way::Direct => "Connected directly",
             Way::JetKvm => "Connected through the JetKVM",
         };
-        Self { line, quiet: None }
+        Self {
+            line: line.into(),
+            quiet: None,
+        }
     }
 
-    fn characters(self) -> usize {
-        let lines = [Some(self.line), self.quiet];
+    fn characters(&self) -> usize {
+        let lines = [Some(self.line.as_ref()), self.quiet];
         lines
             .iter()
             .flatten()
@@ -199,7 +211,7 @@ impl Message {
     }
 
     /// Lays it out for `window`.
-    fn layout(self, painter: &Painter, window: Rect) -> Arc<Galley> {
+    fn layout(&self, painter: &Painter, window: Rect) -> Arc<Galley> {
         let scale = scale(window);
         let palette = Palette::of(egui::Theme::Dark);
         let format = |face: Face, [size, height]: [f32; 2], ink| egui::TextFormat {
@@ -213,7 +225,7 @@ impl Message {
         job.wrap.max_width = window.width() - MARGIN - (PADDING * scale).sum().x;
         let ink = |ink| ink_added_to(palette.floating, ink);
         let line = format(Face::Medium, LINE, ink(palette.ink));
-        job.append(self.line, 0.0, line);
+        job.append(&self.line, 0.0, line);
         if let Some(quiet) = self.quiet {
             let quiet_ink = mix(palette.quiet, palette.ink, 0.4);
             let format = format(Face::Regular, QUIET, ink(quiet_ink));
@@ -229,6 +241,8 @@ impl Message {
 pub struct Notices {
     banner: Option<Banner>,
     way: Option<Way>,
+    /// Whether it was said that the computer is not paired.
+    said_not_paired: bool,
     input: Option<Message>,
     light: Light,
     /// What the microphone's label says since its light changed last.
@@ -236,7 +250,6 @@ pub struct Notices {
 }
 
 /// The message in the middle of the picture.
-#[derive(Clone, Copy)]
 struct Banner {
     message: Message,
     stage: Stage,
@@ -291,7 +304,7 @@ impl Notices {
     ///
     /// The same one said again does not stay for longer.
     pub fn say(&mut self, message: Message, now: Instant) {
-        let over = match self.banner {
+        let over = match &self.banner {
             None => None,
             Some(banner) => match banner.stage {
                 Stage::Shown { words, .. } if now >= words.gone => None,
@@ -305,9 +318,9 @@ impl Notices {
     }
 
     /// Takes `message` back at `now`, as what it says is over.
-    pub fn withdraw(&mut self, message: Message, now: Instant) {
+    pub fn withdraw(&mut self, message: &Message, now: Instant) {
         let banner = self.banner.as_mut();
-        if let Some(banner) = banner.filter(|banner| banner.message == message) {
+        if let Some(banner) = banner.filter(|banner| banner.message == *message) {
             match &mut banner.stage {
                 Stage::Waiting { .. } => self.banner = None,
                 Stage::Shown { words, turn, last } => {
@@ -328,17 +341,24 @@ impl Notices {
         }
     }
 
+    /// Says that the computer `name` is not paired, the first time only.
+    pub fn not_paired(&mut self, name: &str, now: Instant) {
+        if !std::mem::replace(&mut self.said_not_paired, true) {
+            self.say(Message::not_paired(name), now);
+        }
+    }
+
     /// Takes what there is to say of the keyboard and mouse by what the target said last, and says it
     /// if that is new.
     pub fn use_input(&mut self, message: Option<Message>, now: Instant) {
-        let before = std::mem::replace(&mut self.input, message);
-        if before == message {
+        if self.input == message {
             return;
         }
+        let before = std::mem::replace(&mut self.input, message.clone());
         if let Some(message) = message {
             self.say(message, now);
         } else if let Some(before) = before {
-            self.withdraw(before, now);
+            self.withdraw(&before, now);
         }
     }
 
@@ -368,14 +388,14 @@ impl Notices {
             painter.set_opacity(opacity(level));
             painter
         };
-        let banner = self.banner.filter(|_| middle_is_free);
+        let banner = self.banner.as_ref().filter(|_| middle_is_free);
         let text = banner.map(|banner| banner.message.layout(&painter(1.0), window));
         self.begin_draw(now, text.as_ref().map(|text| text.size() / scale(window)));
         if let Some(Label { text, last, .. }) = self.label {
             paint_label(&painter(last), window, text);
         }
         if let Some(text) = text
-            && let Some(Stage::Shown { last, .. }) = self.banner.map(|banner| banner.stage)
+            && let Some(Stage::Shown { last, .. }) = self.banner.as_ref().map(|banner| banner.stage)
         {
             paint_banner(&mut painter(last.level), window, text, last);
         }
@@ -433,7 +453,7 @@ impl Notices {
     /// Returns how much the picture is blurred in the draw that [`Self::paint`] was for, as it comes
     /// and goes with the banner.
     pub fn blur(&self) -> f32 {
-        match self.banner.map(|banner| banner.stage) {
+        match self.banner.as_ref().map(|banner| banner.stage) {
             Some(Stage::Shown { last, .. }) => BLUR * opacity(last.level),
             _ => 0.0,
         }
@@ -450,7 +470,7 @@ impl Notices {
         showed_new: bool,
         refresh: impl FnOnce() -> Duration,
     ) -> Option<Duration> {
-        let banner = self.banner.and_then(|banner| match banner.stage {
+        let banner = self.banner.as_ref().and_then(|banner| match banner.stage {
             Stage::Waiting { .. } => None,
             Stage::Shown { words, turn, last } => {
                 let turns = turn.since.is_some() && last.turned < 1.0;
@@ -614,12 +634,15 @@ mod tests {
         }
 
         fn message(&self) -> Option<Message> {
-            self.notices.banner.map(|banner| banner.message)
+            self.notices
+                .banner
+                .as_ref()
+                .map(|banner| banner.message.clone())
         }
 
         /// The banner as it was painted last.
         fn plate(&self) -> Option<Plate> {
-            match self.notices.banner?.stage {
+            match self.notices.banner.as_ref()?.stage {
                 Stage::Shown { last, .. } => Some(last),
                 Stage::Waiting { .. } => None,
             }
@@ -716,7 +739,7 @@ mod tests {
         window.text.x = 300.0;
         let (_, next) = window.draw(1010);
         expect_that!(next, eq(Some(REFRESH)));
-        expect_that!(window.message(), some(eq(Message::NO_INPUT)));
+        expect_that!(window.message(), some(eq(&Message::NO_INPUT)));
         expect_that!(window.width(), some(near(100.0, 0.1)));
         window.draw(1060);
         let between = window.width().unwrap_or_default();
@@ -748,7 +771,7 @@ mod tests {
         window.free = true;
         // As dark as any that is new, whatever showed before
         expect_that!(window.draw(70_000), eq((0.0, Some(REFRESH))));
-        expect_that!(window.message(), some(eq(Message::FILE_FAILED)));
+        expect_that!(window.message(), some(eq(&Message::FILE_FAILED)));
         // 0.3 + 1 + 0.06 × 30 s, and 0.4 s to go
         expect_that!(window.draw(73_100).0, near(1.0, 1e-3));
         expect_that!(window.draw(73_500), eq(NOTHING));
@@ -817,7 +840,7 @@ mod tests {
         window.draw(1000);
         window.say(1100, Message::SENT);
         window.mouse(1200, true);
-        expect_that!(window.message(), some(eq(Message::SENT)));
+        expect_that!(window.message(), some(eq(&Message::SENT)));
     }
 
     /// A message that is over while it takes the place of another gets no more of its text.
@@ -854,8 +877,20 @@ mod tests {
         ] {
             window.mouse(at, works);
             window.draw(at);
-            expect_that!(window.message(), eq(said), "at {at}");
+            expect_that!(window.message(), eq(&said), "at {at}");
         }
+    }
+
+    /// Every new attempt meets the same computer, and says nothing more of it.
+    #[gtest]
+    fn an_unpaired_computer_is_said_once() {
+        let mut window = Window::new();
+        window.notices.not_paired("office", window.at(0));
+        expect_that!(window.message(), some(eq(&Message::not_paired("office"))));
+        window.draw(0);
+        window.draw(10_000);
+        window.notices.not_paired("office", window.at(10_000));
+        expect_that!(window.message(), none());
     }
 
     /// The microphone's label shows each change of it for as long as that takes to read, whatever is in
@@ -906,11 +941,17 @@ mod tests {
         let jetkvm = Message::connected(Way::JetKvm);
         for (theme, desktop) in [("light", hero::LIGHT), ("dark", hero::DARK)] {
             for (name, size, message) in [
-                ("one-line", [1280, 720], jetkvm),
+                ("one-line", [1280, 720], jetkvm.clone()),
                 ("two-lines", [1280, 720], Message::FILE_NOT_SENT),
-                ("large-one-line", [2560, 1440], jetkvm),
+                ("large-one-line", [2560, 1440], jetkvm.clone()),
                 ("large-two-lines", [2560, 1440], Message::FILE_NOT_SENT),
                 ("narrow", [320, 480], Message::NO_INPUT),
+                ("not-paired", [1280, 720], Message::not_paired("office")),
+                (
+                    "narrow-not-paired",
+                    [320, 480],
+                    Message::not_paired("office"),
+                ),
             ] {
                 let file = directory.join(format!("{theme}-{name}.png"));
                 let mut notices = Notices::default();

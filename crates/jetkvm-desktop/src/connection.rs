@@ -1626,7 +1626,7 @@ mod tests {
         };
         let shown = WayState::of(Way::Direct, &status, false, Preference::Automatic);
         expect_that!(shown.problem, some(contains_substring(help)));
-        expect_that!(shown.gave_up, eq(true));
+        expect_that!(shown.remedy, some(eq("Reconnect")));
         expect_that!(direct.next().await?, eq(&Seen::Viewer));
         expect_that!(direct.next().await?, eq(&Seen::Left));
 
