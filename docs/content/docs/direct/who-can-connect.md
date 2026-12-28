@@ -185,9 +185,9 @@ They are not told which viewers are paired, or whether one is connected.
 
 **They can disturb,** for as long as they keep trying:
 
-- No other viewer gets through while they hold all connections that the service takes at a time.
+- No other viewer in the same network gets through while they hold all connections that the service takes there at a time.
   Whoever is connected already stays.
-- Nobody can pair with a code while they use up its three tries.
+- Nobody in any network can pair with a code while they use up its three tries.
   Viewers [in the settings]({{< ref "/docs/direct/without-codes.md" >}}) need no code.
 
 **They cannot** see, hear or control anything, show a dialog on the computer, or leave anything there but lines in its log.
@@ -195,8 +195,9 @@ They are not told which viewers are paired, or whether one is connected.
 ### What remains
 
 - **Guessing** has 3 chances in 100 million, for each code that the computer shows.
-- **Somebody who listens in the network** gets the names, the public keys and the addresses.
-  The picture, the sound and your input are encrypted, and what they hear of a pairing does not help them to find the code.
+- **Somebody who listens in the local network** gets the names, the public keys and the addresses, and can break a connection with forged packets.
+  They still see, hear and control nothing, as the picture, the sound and your input are encrypted, and what they hear of a pairing does not help them to find the code.
+  Over Tailscale, they can neither read nor forge anything, as it encrypts all of it.
 - **Somebody between the two computers** can break a connection, or have the viewer show a wrong reason.
   That lets nobody in.
 - **Every program that runs as you,** on either computer, can read the keys, and so can whoever uses your account.
