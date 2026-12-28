@@ -14,7 +14,7 @@ The second page is also for a JetKVM that you use in a browser.
 
 ## The viewer does not connect
 
-The viewer tries again by itself, after at most 10 seconds, except where it shows a button such as <kbd>Reconnect</kbd>, or says that you have to start it anew.
+The viewer tries again by itself, after at most 10 seconds, except where it shows a button such as <kbd>Reconnect</kbd>, or where you have to change a file first.
 
 ### The computer is not in the list
 
@@ -28,20 +28,20 @@ Enter its name at the bottom of the window:
 
 ### "The list cannot be read"
 
-When you start a computer by its name, the viewer says "Reading the paired computers in … failed" instead.
-Both name the file with the computers that you paired, `paired.toml`.
+This is about the file with the computers that you paired, `paired.toml`, which the line below names.
+When you start a computer by its name, the viewer says "Reading the paired computers in … failed" instead, and why:
 
-- **On Linux and a Mac, other users may be able to read it,** as after a copy.
+- **"Other users can get at it",** on Linux and a Mac, as after a copy.
   Then this is enough:
 
   ```sh
   chmod 600 ~/.local/share/jetkvm-desktop/paired.toml
   ```
 
-- **Otherwise, it is damaged.**
+- **"TOML parse error at line 1, column 13",** or anything else: the file is damaged.
   Delete it, and pair with your computers again.
 
-Then start the viewer anew.
+Then start the viewer anew, as it reads the file only when it starts.
 Until you do, a JetKVM and the computers whose `key` is in [your settings]({{< ref "/docs/settings/reference.md#in-the-settings-file" >}}) still work, by their name or address.
 
 ### "office has addresses of desk and of couch"
