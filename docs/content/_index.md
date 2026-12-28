@@ -4,11 +4,11 @@ description: "Show and control another computer, with or without a JetKVM: a vie
 intro:
   lead: Show and control another computer, with or without a JetKVM.
   about: >-
-    A desktop app that reaches it directly over Tailscale, with a small program on the other
-    computer, or through a JetKVM, a small device on its video port and USB.
+    A desktop app for Linux, macOS and Windows. Connect directly over Tailscale, or through a JetKVM,
+    a small device that you plug into the other computer.
   install:
     command: brew install romnn/tap/jetkvm-desktop
-    systems: 'For Linux and macOS. [Windows and other ways to install]({{< ref "docs/getting-started/install.md" >}}). Next, [set up the other computer](#two-ways).'
+    systems: 'Homebrew, on Linux and macOS. [Windows and other ways to install]({{< ref "docs/getting-started/install.md" >}}). Next, [set up the other computer](#two-ways).'
   picture:
     name: hero
     alt: >-
@@ -23,24 +23,35 @@ intro:
   ways:
     - name: Directly
       between: Tailscale
-      choose: The fast way, for Linux, Windows 11 or macOS, once you have signed in there.
-      more: The other computer runs OS Services, a small program.
-      next: 'Set it up on [Linux]({{< ref "docs/direct/linux.md" >}}), [Windows]({{< ref "docs/direct/windows.md" >}}) or [a Mac]({{< ref "docs/direct/mac.md" >}})'
+      why: It is the fast way, with no device in between.
+      facts:
+        - name: Works with
+          text: Linux, Windows 11 and macOS, once you have signed in there
+        - name: Needs
+          text: Tailscale on both computers, and OS Services, a small program, on the other
+        - name: Set it up
+          text: '[Linux]({{< ref "docs/direct/linux.md" >}}), [Windows]({{< ref "docs/direct/windows.md" >}}) or [Mac]({{< ref "docs/direct/mac.md" >}})'
     - name: Through a JetKVM
       device: JetKVM
-      choose: The way that always works, with any system and in the BIOS. It can also switch the computer on.
-      more: 'OS Services [behind it]({{< ref "docs/behind-jetkvm" >}}) adds the clipboard and files.'
-      next: 'Set it up with [a JetKVM]({{< ref "docs/jetkvm/connect.md" >}})'
+      why: It works before the system starts, and can switch the computer on.
+      facts:
+        - name: Works with
+          text: Any system, and the BIOS
+        - name: Needs
+          text: A JetKVM on the video port and USB of the other computer
+        - name: Set it up
+          text: '[First connection]({{< ref "docs/jetkvm/connect.md" >}})'
 ---
 
 With both, the JetKVM [takes over by itself]({{< ref "docs/jetkvm/both.md" >}}) when the direct way fails.
+A JetKVM alone has no clipboard and files, which [OS Services adds]({{< ref "docs/behind-jetkvm" >}}).
 
 ## What it is not for
 
-- **Administering Windows directly.**
-  You can use it, but its lock screen and [a few other things]({{< ref "docs/direct/windows.md#what-does-not-work" >}}) need a JetKVM.
+- **The lock screen of Windows, directly.**
+  That and [a few other things]({{< ref "docs/direct/windows.md#what-does-not-work" >}}) need a JetKVM.
 - **Music through a JetKVM**, whose sound has speech quality.
 - **Several viewers at once.**
   A new one takes the place of the last.
 
-[The viewer](https://github.com/romnn/jetkvm-desktop-rs) and [OS Services](https://github.com/romnn/os-services) are open source.
+The source is on GitHub: [the viewer](https://github.com/romnn/jetkvm-desktop-rs) and [OS Services](https://github.com/romnn/os-services).

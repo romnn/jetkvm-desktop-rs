@@ -39,9 +39,13 @@
         {{- with .device }}<span class="route__line"></span><span class="route__device">{{ . }}</span><span class="route__line"></span>{{ end }}
         <span>Other computer</span>
       </div>
-      <p>{{ .choose }}</p>
-      <p class="way__more">{{ $.RenderString .more }}</p>
-      <p class="way__next">{{ $.RenderString .next }}</p>
+      <p class="way__why">{{ .why }}</p>
+      <dl class="facts">
+        {{- range .facts }}
+        <dt>{{ .name }}</dt>
+        <dd>{{ $.RenderString .text }}</dd>
+        {{- end }}
+      </dl>
     </section>
     {{- end }}
   </div>
