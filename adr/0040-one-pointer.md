@@ -31,6 +31,9 @@ Only that arrow says where a click lands, as each click carries its position
 - **A pointer that is hidden there is hidden here until the hand moves.**
   So a program there can never take away what the user aims with.
 - **An unknown shape is the arrow.**
+- **winit comes from the `jetkvm` branch of the fork `romnn/winit`,** which is winit 0.30.13 with one fix.
+  Under a Wayland compositor without the cursor-shape protocol, such as GNOME 46, winit drew the arrow in the
+  size of the last shape, with its tip up to 58 pixels beside the place of the click.
 - **Nothing confirms from which picture on the pointer is gone.**
   While the capture or a TV changes that, the late pointer can show for a fraction of a second under the true
   one, as version 1.0.0 shows it all the time.
