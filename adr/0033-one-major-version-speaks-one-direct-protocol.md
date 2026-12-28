@@ -1,6 +1,6 @@
 # 33. One major version speaks one direct protocol
 
-**Status:** accepted · **Date:** 2026-12-27
+**Status:** accepted, partly superseded by [ADR 38](0038-each-side-knows-the-other-by-its-key.md) · **Date:** 2026-12-27
 
 Extends [ADR 26](0026-one-way-to-the-target-is-in-use.md) with a computer that the direct way does not
 work with.
