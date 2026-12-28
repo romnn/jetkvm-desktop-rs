@@ -66,14 +66,24 @@ jobs:
                   # Where there is no such device, the run itself says so.
                   sudo chmod o+rw /dev/kvm || true
             # Until OS Services has a release to name here.
+            # A build there has this file only when the tests passed on Linux, whatever became of its other
+            # systems.
             - name: Get the newest build of OS Services
               env:
                   GH_TOKEN: ${{ github.token }}
               run: |
-                  run=$(gh run list --repo romnn/os-services --workflow Build --branch main \
-                      --status success --limit 1 --json databaseId --jq '.[0].databaseId')
-                  gh run download "$run" --repo romnn/os-services --name linux-x86_64 --dir os-services
-                  echo "SERVICE=$(realpath os-services/*.AppImage)" >> "$GITHUB_ENV"
+                  builds=$(gh run list --repo romnn/os-services --workflow Build --branch main \
+                      --status completed --limit 20 --json databaseId --jq '.[].databaseId')
+                  for build in $builds; do
+                      if gh run download "$build" --repo romnn/os-services --name linux-x86_64 --dir os-services
+                      then
+                          echo "from https://github.com/romnn/os-services/actions/runs/$build"
+                          echo "SERVICE=$(realpath os-services/*.AppImage)" >> "$GITHUB_ENV"
+                          exit
+                      fi
+                  done
+                  echo "::error::none of the newest builds of OS Services has a program for Linux"
+                  exit 1
             # Saved only when the desktop's sessions passed, so that no image stays on which none can.
             - uses: actions/cache@v6
               with:
