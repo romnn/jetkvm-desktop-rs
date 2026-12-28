@@ -12,14 +12,16 @@ use super::list::{Access, Computer, Computers, View};
 use super::question::{Origin, Pairing, Question, Reason};
 use crate::notices::Message;
 use crate::side::snapshot::Absence;
+use crate::side::theme::Palette;
 use crate::side::{hero, preview, theme};
 use crate::{notices, prompts};
 
 /// The window's sizes in points, and what stands for them in a file's name.
 const SIZES: [([u16; 2], &str); 2] = [([340, 480], ""), ([300, 340], "-small")];
 
-/// The size of the viewer.
+/// The size of the viewer around a picture, and the one that it opens with.
 const VIEWER: [u16; 2] = [960, 540];
+const FIRST_VIEWER: [u16; 2] = [800, 600];
 
 /// The window from one frame to the next, in its first size.
 pub struct Pages {
@@ -207,7 +209,9 @@ fn draw_the_picker() -> eyre::Result<()> {
                         "forget" | "forget-declared" => "laptop",
                         _ => "office",
                     };
-                    question.show(ui, about);
+                    let palette = Palette::of(theme);
+                    ui.painter().rect_filled(ui.max_rect(), 0, palette.surface);
+                    question.show(ui.ctx(), about, &palette);
                 })?;
             }
         }
@@ -215,8 +219,8 @@ fn draw_the_picker() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Writes what the viewer shows as the first picture after a pairing comes, and once another one has
-/// taken its place, to `target/picker`.
+/// Writes what the viewer shows as the first picture after a pairing comes, once another one has taken
+/// its place, and where it asks something itself, to `target/picker`.
 #[test]
 #[ignore = "draws on a GPU, for a person to look at"]
 fn draw_the_picker_in_the_viewer() -> eyre::Result<()> {
@@ -239,15 +243,41 @@ fn draw_the_picker_in_the_viewer() -> eyre::Result<()> {
             let now = start + std::time::Duration::from_millis(16) * frames;
             notices.paint(ui.ctx(), now, true);
         })?;
-        album.draw("viewer-taken-over", theme, VIEWER, &[], |ui| {
-            ui.painter()
-                .rect_filled(ui.max_rect(), 0, egui::Color32::BLACK);
-            let taken = Absence {
+        for (name, size, text, remedy) in [
+            (
+                "viewer-taken-over",
+                VIEWER,
+                "laptop took over.",
+                "Take Back",
+            ),
+            (
+                "viewer-cancelled",
+                FIRST_VIEWER,
+                "laptop is connected to office.",
+                "Reconnect",
+            ),
+        ] {
+            let absence = Absence {
                 headline: "Disconnected",
-                text: "laptop took over.".into(),
+                text: text.into(),
             };
-            prompts::absence(ui.ctx(), &taken, Some("Take Back"));
-        })?;
+            album.draw(name, theme, size, &[], |ui| {
+                ui.painter()
+                    .rect_filled(ui.max_rect(), 0, egui::Color32::BLACK);
+                prompts::absence(ui.ctx(), &absence, Some(remedy));
+            })?;
+        }
+        // The viewer is dark in either theme, as all that it says besides the picture.
+        for (name, mut question, _) in questions() {
+            if !["code", "take-over", "another-key"].contains(&name) {
+                continue;
+            }
+            album.draw(&format!("viewer-{name}"), theme, FIRST_VIEWER, &[], |ui| {
+                ui.painter()
+                    .rect_filled(ui.max_rect(), 0, egui::Color32::BLACK);
+                question.show(ui.ctx(), "office", &Palette::of(Theme::Dark));
+            })?;
+        }
     }
     Ok(())
 }

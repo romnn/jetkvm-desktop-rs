@@ -1,4 +1,5 @@
-//! What the window asks about one computer, in place of the list.
+//! What the user is asked about one computer: in place of the list, or in the viewer where there is no
+//! picture yet.
 
 use std::sync::Arc;
 
@@ -30,7 +31,7 @@ const BUTTON: Vec2 = vec2(114.0, 30.0);
 /// The space between two buttons.
 const BETWEEN: f32 = 8.0;
 
-/// What the window asks before it connects to a computer or forgets one.
+/// What the user is asked before this viewer connects to a computer or forgets one.
 #[derive(Debug, Clone)]
 pub enum Question {
     /// The computer does not know this viewer.
@@ -93,17 +94,21 @@ pub enum Reason {
 }
 
 impl Question {
-    /// Asks about the computer `name` in the whole window; returns the answer once there is one.
-    pub fn show(&mut self, ui: &mut Ui, name: &str) -> Option<Answer> {
-        let palette = Palette::of(ui.ctx().theme());
-        let window = ui.max_rect();
-        ui.painter()
-            .rect_filled(window, CornerRadius::ZERO, palette.surface);
+    /// Asks about the computer `name` in the middle of the window, in the colors of `palette`; returns
+    /// the answer once there is one.
+    pub fn show(
+        &mut self,
+        context: &egui::Context,
+        name: &str,
+        palette: &Palette,
+    ) -> Option<Answer> {
+        let palette = *palette;
+        let window = context.content_rect();
         // A click on one question is none on another.
         let id = Id::unique(("question", name, std::mem::discriminant(self)));
         egui::Area::new(id)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ui.ctx(), |ui| {
+            .show(context, |ui| {
                 ui.set_width((window.width() - 2.0 * INSET).min(WIDTH));
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 let title = Face::Medium.format(17.0, palette.ink);
@@ -259,6 +264,8 @@ impl Pairing {
             shown.response.request_focus();
         }
 
+        // In the colors of the question, whatever the theme of the window that it is in
+        ui.visuals_mut().text_cursor.stroke = Stroke::new(1.5, palette.accent);
         // A dot stands for each digit that is still to come.
         let caret = shown.cursor_range.map(|range| range.primary.index.0);
         let glyphs = whole.rows.iter().flat_map(|row| &row.glyphs);
@@ -402,7 +409,8 @@ mod tests {
 
         fn show(&mut self, events: Vec<Event>) -> Option<Answer> {
             let Self { pages, question } = self;
-            pages.show(events, |ui| question.show(ui, "office"))
+            let palette = Palette::of(egui::Theme::Light);
+            pages.show(events, |ui| question.show(ui.ctx(), "office", &palette))
         }
 
         fn type_in(&mut self, text: &str) -> Option<Answer> {
@@ -470,7 +478,8 @@ mod tests {
             let Window { pages, question } = &mut window;
             let answers = (0..48).filter_map(|step: u8| {
                 let position = pos2(110.0, f32::from(step) * 10.0);
-                pages.click(position, |ui| question.show(ui, "office"))
+                let palette = Palette::of(egui::Theme::Light);
+                pages.click(position, |ui| question.show(ui.ctx(), "office", &palette))
             });
             let answers: Vec<_> = answers.collect();
             expect_that!(answers, all![not(is_empty()), each(eq(&answer))]);
