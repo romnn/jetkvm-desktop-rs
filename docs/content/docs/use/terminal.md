@@ -14,13 +14,14 @@ jetkvm-desktop machine terminal office
 
 It takes the name of a connection in [the settings file]({{< ref "/docs/settings/file.md" >}}), as here, or [an address]({{< ref "/docs/use/choose.md#addresses" >}}).
 
-## Allow it for a direct connection
+## Allow it
 
 OS Services offers a shell only if [its settings]({{< ref "/docs/settings/os-services.md" >}}) on the other computer allow it.
 Without that, the command ends with **OS Services on the target offers no terminal**.
 
 > [!WARNING]
 > Every viewer that you [paired]({{< ref "/docs/direct/who-can-connect.md" >}}) with the computer can then open a shell as you, also while the screen is locked.
+> So can everybody who reaches the web page of a JetKVM that you allowed there.
 
 1. On the other computer, write this line into the file, above `[viewers]` if that is there:
 
@@ -31,7 +32,7 @@ Without that, the command ends with **OS Services on the target offers no termin
    On Windows, the file is `%APPDATA%\ipkvm-os-services\config.toml`.
 
 2. [Start the service again]({{< ref "/docs/run/start.md#restart" >}}).
-   Its log then says `direct: viewers can open a shell`.
+   For a direct connection, its log then says `direct: viewers can open a shell`.
 
 To take that away, delete the line, and start the service again.
 
@@ -39,7 +40,9 @@ It needs no picture, so it works where the other computer cannot show its screen
 
 ## Through a JetKVM
 
-This needs [OS Services behind the JetKVM]({{< ref "/docs/behind-jetkvm" >}}).
+This needs [OS Services behind the JetKVM]({{< ref "/docs/behind-jetkvm" >}}), with the same line in its settings.
+Without the line, the terminal in the JetKVM's web page has no shell either.
+OS Services 1.0.0 does not ask for the line there.
 
 ## Which connection it uses
 

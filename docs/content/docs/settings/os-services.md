@@ -7,7 +7,8 @@ description: "The settings file of OS Services on the other computer: whether vi
 # Settings of OS Services
 
 This file is on the other computer, the one that you want to see.
-It is only for [a direct connection]({{< ref "/docs/direct" >}}), which works without the file too.
+It is for [a direct connection]({{< ref "/docs/direct" >}}), which works without the file too.
+[Behind a JetKVM]({{< ref "/docs/behind-jetkvm" >}}), only `allow-terminal` counts.
 
 | The other computer | The file |
 |---|---|
@@ -30,7 +31,7 @@ laptop = "pair_u7Xc…"
 
 | Key | Default | What it does |
 |---|---|---|
-| {{< def "allow-terminal" >}}allow-terminal{{< /def >}} | `false` | lets every paired viewer [open a shell]({{< ref "/docs/use/terminal.md" >}}) as you |
+| {{< def "allow-terminal" >}}allow-terminal{{< /def >}} | `false` | lets every paired viewer, and a JetKVM that you allowed, [open a shell]({{< ref "/docs/use/terminal.md" >}}) as you |
 | {{< def "reachable-from-local-network" >}}reachable-from-local-network{{< /def >}} | `false` | lets paired viewers connect [from the local network]({{< ref "/docs/direct/local-network.md" >}}) too, in every network that the computer joins |
 | {{< def "viewers" >}}[viewers]{{< /def >}} | none | a name and [the public key]({{< ref "/docs/direct/without-codes.md" >}}) of each viewer that needs no code |
 
