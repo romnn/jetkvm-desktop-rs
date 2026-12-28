@@ -14,7 +14,7 @@ The second page is also for a JetKVM that you use in a browser.
 
 ## The viewer does not connect
 
-The viewer tries again by itself, after at most 10 seconds, except where it shows <kbd>Reconnect</kbd> or <kbd>Pair</kbd>.
+The viewer tries again by itself, after at most 10 seconds, except where it shows a button such as <kbd>Reconnect</kbd>, or says that you have to start it anew.
 
 ### The computer is not in the list
 
@@ -28,11 +28,32 @@ Enter its name at the bottom of the window:
 
 ### "The list cannot be read"
 
-The line below names the file with the computers that you paired, `paired.toml`.
-The file is damaged, or the viewer may not read it.
+When you start a computer by its name, the viewer says "Reading the paired computers in … failed" instead.
+Both name the file with the computers that you paired, `paired.toml`.
 
-Delete it, and pair with your computers again.
-Those in [your settings]({{< ref "/docs/settings/file.md#names-for-your-connections" >}}) stay.
+- **On Linux and a Mac, other users may be able to read it,** as after a copy.
+  Then this is enough:
+
+  ```sh
+  chmod 600 ~/.local/share/jetkvm-desktop/paired.toml
+  ```
+
+- **Otherwise, it is damaged.**
+  Delete it, and pair with your computers again.
+
+Then start the viewer anew.
+Until you do, a JetKVM and the computers whose `key` is in [your settings]({{< ref "/docs/settings/reference.md#in-the-settings-file" >}}) still work, by their name or address.
+
+### "office has addresses of desk and of couch"
+
+The addresses in `direct` of this connection belong to two computers that you paired, and the viewer does not guess which one you mean.
+Write [the `key`]({{< ref "/docs/direct/without-codes.md#the-keys" >}}) of the right one into the connection, and start the viewer anew.
+A JetKVM in the same connection works meanwhile.
+
+### "The connections … both have the address …"
+
+You gave an address that two connections in your settings have, also if the viewer says that they "have different keys" for it.
+Start one of them by its name.
 
 ### "Neither a JetKVM nor OS Services answers"
 
@@ -53,12 +74,12 @@ Somebody else sees and controls that computer at the moment, or you do from anot
 ### "laptop took over"
 
 The user of `laptop` was asked, and wanted the computer.
-**Take Back** disconnects `laptop` again.
+**Take Back** connects again, and asks first if somebody is still connected.
 
-### "Another client took over the device"
+### "Another client took over"
 
 Another viewer or a browser connected to the JetKVM, and the last one wins there.
-<kbd>Reconnect</kbd> takes the computer back.
+**Take Back** takes the computer back without a question.
 
 ### "OS Services on the target is version …"
 
@@ -135,7 +156,7 @@ Show a code there, and type it here.
 ### "This may not be office"
 
 The computer that answers has another key than the one that this viewer knows.
-The side window says "Something else may answer there", and <kbd>Reconnect</kbd> asks what to do.
+After **Cancel**, or while the picture comes through a JetKVM, it says "Something else may answer there", and <kbd>Reconnect</kbd> asks what to do.
 
 - **If OS Services was set up anew there,** or [its key was deleted]({{< ref "/docs/direct/who-can-connect.md#a-viewer-that-you-no-longer-trust" >}}), this is expected.
   Choose **Pair Again**, and type a new code.

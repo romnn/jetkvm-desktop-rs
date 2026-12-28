@@ -43,6 +43,8 @@ direct = ["office", "office.lan"]
 key = "pair_QHk2…"
 ```
 
+If the addresses in `direct` belong to two computers that you paired, `key` decides which one it is.
+
 The viewer does not start with a key that it does not know, and names the line.
 
 ## On the command line

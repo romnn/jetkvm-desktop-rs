@@ -59,7 +59,7 @@ If `laptop` is connected to `office`, the next viewer says so, and asks:
 - **Cancel** changes nothing.
 
 On `laptop`, the picture then stops, and the viewer says who took over.
-**Take Back** there takes the computer back.
+**Take Back** there connects again, and asks the same question if you are still connected.
 
 A viewer that connects again by itself, as after a break in the network, never takes over from another one.
 It says who is connected instead, and asks when you press <kbd>Reconnect</kbd>.

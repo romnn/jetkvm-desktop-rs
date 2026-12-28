@@ -69,7 +69,8 @@ jetkvm-desktop office:9000
 **A connection in the settings file** goes by [its own name]({{< ref "/docs/settings/file.md#names-for-your-connections" >}}), which wins over a computer that has the same one.
 
 **A computer that you paired** goes by the name that the list shows under **Saved**.
-If its address has changed since, choose it in the list, which recognizes it at the new one.
+The viewer then asks only at the addresses where it found that computer before.
+At a new one, such as its address in Tailscale after you paired the two at home, choose it in the list once: the list recognizes it there, and a click saves that address too.
 
 The viewer speaks plain HTTP only, which a JetKVM serves by default, so leave out `https://`.
 
