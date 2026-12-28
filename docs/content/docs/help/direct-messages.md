@@ -80,6 +80,7 @@ Those of containers, of virtual machines and of most VPNs do not count.
 
 **Fix:** Connect the computer to your network, by cable or Wi-Fi.
 The service goes on by itself.
+Over Tailscale, viewers connect meanwhile.
 
 </details>
 
