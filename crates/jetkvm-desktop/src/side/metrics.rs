@@ -4,7 +4,9 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{
+    Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
+};
 
 use super::counter::Counter;
 use super::graph;
@@ -360,10 +362,9 @@ impl Metrics {
                 color,
             );
         };
-        let counts_encode = frame.live.map(|latency| latency.encode.is_some());
-        let name = match counts_encode {
-            Some(true) => "End-to-end latency",
-            Some(false) | None => "Latency",
+        let name = match frame.live {
+            Some(latency) if latency.encode.is_some() => "End-to-end latency",
+            Some(_) | None => "Latency",
         };
         line(rect.top() + 8.0, name, palette.quiet);
         let verdict = rect.top() + 92.0;
@@ -378,37 +379,7 @@ impl Metrics {
                     TEXT,
                     palette.quiet,
                 );
-                let number = Number::Latency {
-                    counts_encode: counts_encode == Some(true),
-                };
-                let (latency, unit) = self.text(number, "ms");
-                let digits = write(
-                    ui,
-                    pos2(left - 3.0, rect.top() + 59.0),
-                    Align2::LEFT_CENTER,
-                    &latency,
-                    Face::Headline,
-                    60.0,
-                    palette.ink,
-                );
-                let unit = write(
-                    ui,
-                    pos2(digits.right() + 3.0, rect.top() + 85.0),
-                    Align2::LEFT_BOTTOM,
-                    unit,
-                    Face::Regular,
-                    22.0,
-                    palette.quiet,
-                );
-                write(
-                    ui,
-                    pos2(unit.right() + 6.0, rect.top() + 82.0),
-                    Align2::LEFT_BOTTOM,
-                    left_out(counts_encode, picture),
-                    Face::Regular,
-                    TEXT,
-                    palette.quiet,
-                );
+                self.latency(frame, pos2(left, rect.top()), picture);
                 match trouble {
                     Some(trouble) => line(verdict, trouble.text, palette.trouble_ink),
                     None => line(verdict, "Normal", palette.ink),
@@ -449,6 +420,43 @@ impl Metrics {
             microphone,
             TEXT,
             [palette.trouble, palette.quiet],
+        );
+    }
+
+    /// The latency in large with its unit, and which part of the way is not in it, below `top_left`.
+    fn latency(&self, frame: &Frame<'_>, top_left: Pos2, picture: &Picture) {
+        let Frame { ui, palette, .. } = frame;
+        let counts_encode = frame.live.map(|latency| latency.encode.is_some());
+        let number = Number::Latency {
+            counts_encode: counts_encode == Some(true),
+        };
+        let (latency, unit) = self.text(number, "ms");
+        let digits = write(
+            ui,
+            top_left + vec2(-3.0, 59.0),
+            Align2::LEFT_CENTER,
+            &latency,
+            Face::Headline,
+            60.0,
+            palette.ink,
+        );
+        let unit = write(
+            ui,
+            pos2(digits.right() + 3.0, top_left.y + 85.0),
+            Align2::LEFT_BOTTOM,
+            unit,
+            Face::Regular,
+            22.0,
+            palette.quiet,
+        );
+        write(
+            ui,
+            pos2(unit.right() + 6.0, top_left.y + 82.0),
+            Align2::LEFT_BOTTOM,
+            left_out(counts_encode, picture),
+            Face::Regular,
+            TEXT,
+            palette.quiet,
         );
     }
 
