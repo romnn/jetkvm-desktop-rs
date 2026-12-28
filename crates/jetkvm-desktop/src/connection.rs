@@ -834,10 +834,10 @@ struct Media {
     tap: Arc<SessionTap>,
 }
 
-/// Decides from how a session ended whether to connect again on its own.
+/// Decides from how a session ended what follows.
 ///
-/// What this side `given_up` the session for counts only where nothing else ended it: a client that
-/// took the device over just then keeps it.
+/// A client that took the device over keeps it, also when this side had just `given_up` the session, which
+/// says what follows only when nothing else ended it.
 fn next_after(reason: &CloseReason, given_up: Option<Next>) -> Next {
     let text = reason.to_string();
     match reason {

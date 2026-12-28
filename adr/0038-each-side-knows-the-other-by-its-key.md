@@ -408,7 +408,8 @@ It can cause:
 
 - eight open connections of ten seconds each in every network, which keep new ones from there out for as long
   as somebody goes on with it;
-- the three tries of each code to run out, in all networks together, which prevents pairing as long; declared keys need no pairing;
+- the three tries of each code to run out, in all networks together, which prevents pairing as long;
+  declared keys need no pairing;
 - three answers of OPAQUE for each code, and for each connection one check of a signature if it has
   overheard the public key of a known viewer.
 

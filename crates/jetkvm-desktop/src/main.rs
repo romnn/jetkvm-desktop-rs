@@ -225,7 +225,7 @@ pub enum UserEvent {
     PowerReading(jetkvm_desktop_client::power::Reading),
     /// News of the search for machines to connect to.
     Search(picker::Finding),
-    /// The pairing that a window waits for has ended, as the window learns where it waits.
+    /// Wakes the window to collect how a pairing ended.
     PairingEnded,
     /// The user wanted a computer forgotten, which was done or not.
     Forgotten(Result<Forgotten, String>),
