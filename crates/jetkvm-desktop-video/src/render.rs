@@ -3,6 +3,9 @@
 //! The renderer knows nothing about windows: the app creates the device and the surface,
 //! hands it each new frame, and records the draw into its own render pass.
 
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
 use strum::VariantArray as _;
 use wgpu::util::DeviceExt as _;
 
@@ -159,8 +162,8 @@ pub struct TooLarge {
 
 /// Draws decoded frames.
 pub struct VideoRenderer {
-    nv12: Pipelines,
-    planar: Pipelines,
+    nv12: Arc<Pipelines>,
+    planar: Arc<Pipelines>,
     sampler: wgpu::Sampler,
     conversion: wgpu::Buffer,
     color_space: ColorSpace,
@@ -172,14 +175,19 @@ pub struct VideoRenderer {
     packed: Vec<u8>,
 }
 
-/// The pipelines that draw pictures of one [`Layout`], one per [`Scaling`], and the layout
-/// of the bind group they share.
+/// The pipelines that draw pictures of one [`Layout`], one per [`Scaling`], each created once by
+/// the first that needs it, and what they are created from.
 struct Pipelines {
-    bilinear: wgpu::RenderPipeline,
-    area: wgpu::RenderPipeline,
-    bicubic: wgpu::RenderPipeline,
-    lanczos: wgpu::RenderPipeline,
+    bilinear: OnceLock<wgpu::RenderPipeline>,
+    area: OnceLock<wgpu::RenderPipeline>,
+    bicubic: OnceLock<wgpu::RenderPipeline>,
+    lanczos: OnceLock<wgpu::RenderPipeline>,
     bind_group_layout: wgpu::BindGroupLayout,
+    pipeline_layout: wgpu::PipelineLayout,
+    layout: Layout,
+    target_format: wgpu::TextureFormat,
+    shader: wgpu::ShaderModule,
+    device: wgpu::Device,
 }
 
 /// The picture drawn, with the bind group that samples its planes.
@@ -263,14 +271,22 @@ impl Drawn {
 }
 
 impl VideoRenderer {
-    /// Creates the pipelines for a render target of `target_format`, for every layout and
-    /// every [`Scaling`], so that switching costs nothing.
+    /// Creates the renderer for a render target of `target_format`, and lets a thread create the
+    /// pipelines, those for `scaling` first.
+    ///
+    /// A driver can take seconds to compile them all, and a draw waits for its own alone.
     ///
     /// The target should not be an sRGB format: decoded video is already gamma-encoded.
     #[must_use]
-    pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+    pub fn new(
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+        scaling: Scaling,
+    ) -> Self {
         let shader = device.create_shader_module(wgpu::include_wgsl!("video.wgsl"));
-        let pipeline = |layout| Pipelines::new(device, &shader, target_format, layout);
+        let [nv12, planar] = [Layout::Nv12, Layout::Planar]
+            .map(|layout| Arc::new(Pipelines::new(device, &shader, target_format, layout)));
+        create_ahead([Arc::clone(&nv12), Arc::clone(&planar)], scaling);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("video"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -288,8 +304,8 @@ impl VideoRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         Self {
-            nv12: pipeline(Layout::Nv12),
-            planar: pipeline(Layout::Planar),
+            nv12,
+            planar,
             blur: Blur::new(device, target_format, sampler.clone()),
             sampler,
             conversion,
@@ -431,7 +447,7 @@ impl VideoRenderer {
             let mut pass = self
                 .blur
                 .shrink(device, encoder, drawn.size, viewport.width);
-            pass.set_pipeline(&pipelines.area);
+            pass.set_pipeline(pipelines.scaled(Scaling::Area));
             pass.set_bind_group(0, &drawn.bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -522,7 +538,7 @@ impl VideoRenderer {
 }
 
 impl Pipelines {
-    /// Creates the pipelines that draw pictures of `layout` with `shader`.
+    /// Creates what the pipelines that draw pictures of `layout` with `shader` share.
     fn new(
         device: &wgpu::Device,
         shader: &wgpu::ShaderModule,
@@ -570,50 +586,84 @@ impl Pipelines {
             bind_group_layouts: &[Some(&bind_group_layout)],
             immediate_size: 0,
         });
-        let pipeline = |scaling: Scaling| {
-            let constants = [("SCALING", scaling.constant())];
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        Self {
+            bilinear: OnceLock::new(),
+            area: OnceLock::new(),
+            bicubic: OnceLock::new(),
+            lanczos: OnceLock::new(),
+            bind_group_layout,
+            pipeline_layout,
+            layout,
+            target_format,
+            shader: shader.clone(),
+            device: device.clone(),
+        }
+    }
+
+    /// Returns the pipeline that scales with `scaling`, and creates it if nothing has yet.
+    fn scaled(&self, scaling: Scaling) -> &wgpu::RenderPipeline {
+        let pipeline = match scaling {
+            Scaling::Bilinear => &self.bilinear,
+            Scaling::Area => &self.area,
+            Scaling::Bicubic => &self.bicubic,
+            Scaling::Lanczos => &self.lanczos,
+        };
+        pipeline.get_or_init(|| self.create(scaling))
+    }
+
+    fn create(&self, scaling: Scaling) -> wgpu::RenderPipeline {
+        let started = Instant::now();
+        let pipeline = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("video"),
-                layout: Some(&pipeline_layout),
+                layout: Some(&self.pipeline_layout),
                 vertex: wgpu::VertexState {
-                    module: shader,
+                    module: &self.shader,
                     entry_point: Some("vertex_main"),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                     buffers: &[],
                 },
                 fragment: Some(wgpu::FragmentState {
-                    module: shader,
-                    entry_point: Some(layout.fragment_entry_point()),
+                    module: &self.shader,
+                    entry_point: Some(self.layout.fragment_entry_point()),
                     compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &constants,
+                        constants: &[("SCALING", scaling.constant())],
                         ..wgpu::PipelineCompilationOptions::default()
                     },
-                    targets: &[Some(target_format.into())],
+                    targets: &[Some(self.target_format.into())],
                 }),
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
                 cache: None,
-            })
-        };
-        Self {
-            bilinear: pipeline(Scaling::Bilinear),
-            area: pipeline(Scaling::Area),
-            bicubic: pipeline(Scaling::Bicubic),
-            lanczos: pipeline(Scaling::Lanczos),
-            bind_group_layout,
-        }
+            });
+        tracing::debug!(
+            layout = ?self.layout,
+            %scaling,
+            took = ?started.elapsed(),
+            "created a video pipeline"
+        );
+        pipeline
     }
+}
 
-    /// Returns the pipeline that scales with `scaling`.
-    fn scaled(&self, scaling: Scaling) -> &wgpu::RenderPipeline {
-        match scaling {
-            Scaling::Bilinear => &self.bilinear,
-            Scaling::Area => &self.area,
-            Scaling::Bicubic => &self.bicubic,
-            Scaling::Lanczos => &self.lanczos,
-        }
+/// Lets a thread create all of `pipelines`, first those for `scaling`, then those for area, which
+/// the blur shrinks the picture with, so that nothing waits for a compiler in the middle of a
+/// session.
+fn create_ahead(pipelines: [Arc<Pipelines>; 2], scaling: Scaling) {
+    let started = std::thread::Builder::new()
+        .name("shaders".into())
+        .spawn(move || {
+            for scaling in [scaling, Scaling::Area].iter().chain(Scaling::all()) {
+                for pipelines in &pipelines {
+                    pipelines.scaled(*scaling);
+                }
+            }
+        });
+    if let Err(err) = started {
+        tracing::warn!(%err, "the video pipelines are created only as they are needed");
     }
 }
 
@@ -750,6 +800,20 @@ fn conversion_for(color_space: ColorSpace) -> Conversion {
             0.0,
             luma_offset + blue_from_cb * chroma_offset,
         ],
+    }
+}
+
+#[cfg(test)]
+impl VideoRenderer {
+    /// Creates a renderer that has all of its pipelines, for a test: a driver can crash if the process
+    /// ends while a thread still compiles, which the app avoids by how it ends.
+    pub(crate) fn complete(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+        let renderer = Self::new(device, target_format, Scaling::Bilinear);
+        for &scaling in Scaling::all() {
+            renderer.nv12.scaled(scaling);
+            renderer.planar.scaled(scaling);
+        }
+        renderer
     }
 }
 
@@ -980,7 +1044,7 @@ mod tests {
     #[ignore = "draws on a GPU adapter"]
     fn flat_fields_keep_their_level() {
         let gpu = gpu();
-        let mut renderer = VideoRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+        let mut renderer = VideoRenderer::complete(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
         // An odd size, whose chroma planes round up.
         let size = FrameSize {
             width: 37,
@@ -1091,7 +1155,7 @@ mod tests {
     #[ignore = "draws on a GPU adapter"]
     fn edges_match_the_kernels() {
         let gpu = gpu();
-        let mut renderer = VideoRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+        let mut renderer = VideoRenderer::complete(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
         let color_space = ColorSpace {
             matrix: ColorMatrix::Bt709,
             full_range: true,
@@ -1190,7 +1254,7 @@ mod tests {
     #[ignore = "draws on a GPU adapter"]
     fn area_spreads_its_taps_past_the_budget() {
         let gpu = gpu();
-        let mut renderer = VideoRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+        let mut renderer = VideoRenderer::complete(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
         let color_space = ColorSpace {
             matrix: ColorMatrix::Bt709,
             full_range: true,
@@ -1230,7 +1294,7 @@ mod tests {
     #[ignore = "draws on a GPU adapter"]
     fn chroma_edges_follow_the_siting() {
         let gpu = gpu();
-        let mut renderer = VideoRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+        let mut renderer = VideoRenderer::complete(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
         let size = FrameSize {
             width: 17,
             height: 15,
@@ -1332,7 +1396,7 @@ mod tests {
     fn the_blur_is_a_gaussian() {
         const WIDTH: u16 = 1920;
         let gpu = gpu();
-        let mut renderer = VideoRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+        let mut renderer = VideoRenderer::complete(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
         let level = |x: u32| match x {
             0..200 => 24,
             300 => 226,
@@ -1373,7 +1437,7 @@ mod tests {
     #[ignore = "draws on a GPU adapter"]
     fn moving_stripes_blur_to_one_level() {
         let gpu = gpu();
-        let mut renderer = VideoRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+        let mut renderer = VideoRenderer::complete(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
         for (width, period, [target, height], strength) in [
             (1920, 3_u8, [960, 270], 1.0),
             (3840, 3, [960, 270], 1.0),
@@ -1417,7 +1481,7 @@ mod tests {
     fn the_blur_begins_at_the_sharp_picture() {
         const STEPS: u8 = 100;
         let gpu = gpu();
-        let mut renderer = VideoRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+        let mut renderer = VideoRenderer::complete(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
         let size = FrameSize {
             width: 1920,
             height: 1080,
@@ -1447,7 +1511,7 @@ mod tests {
     #[ignore = "draws on a GPU adapter"]
     fn letterboxed_pictures_keep_their_pixels() {
         let gpu = gpu();
-        let mut renderer = VideoRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+        let mut renderer = VideoRenderer::complete(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
         let size = FrameSize {
             width: 33,
             height: 19,

@@ -49,6 +49,11 @@ override WIDEST: f32 = select(16.0 / RADIUS, 1e9, SCALING == 1u);
 // so a pixel's cost stays bounded however small the target.
 const AREA_TAPS: u32 = 64u;
 
+// Whether two neighbouring texels can need a tap each, which area's never do, as it weighs none
+// negatively.
+// DirectX's compiler takes long over code that never runs, unless a constant rules it out.
+override HAS_SECOND_TAPS: bool = SCALING != 1u;
+
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -127,7 +132,7 @@ struct Pair {
 // nearer the heavier, which weighs both exactly; weights of opposite signs, next to a zero
 // crossing of the kernel, get a tap each on their texel's centre.
 fn pair(texel: f32, first: f32, second: f32) -> Pair {
-    if first * second >= 0.0 {
+    if !HAS_SECOND_TAPS || first * second >= 0.0 {
         let weight = first + second;
         let toward_second = select(0.5, second / weight, abs(weight) > 1e-6);
         return Pair(Tap(texel + 0.5 + toward_second, weight), Tap(texel + 0.5, 0.0));
@@ -249,7 +254,7 @@ fn shrink_line(plane: texture_2d<f32>, size: vec2<f32>, y: f32, axis: Axis) -> W
         line.sum += textureSampleLevel(plane, picture_sampler, vec2<f32>(x.first.position, y) / size, 0.0)
             * x.first.weight;
         line.total += x.first.weight;
-        if x.second.weight != 0.0 {
+        if HAS_SECOND_TAPS && x.second.weight != 0.0 {
             line.sum += textureSampleLevel(plane, picture_sampler, vec2<f32>(x.second.position, y) / size, 0.0)
                 * x.second.weight;
             line.total += x.second.weight;
@@ -271,7 +276,7 @@ fn shrink(plane: texture_2d<f32>, size: vec2<f32>, centre: vec2<f32>, footprint:
         let line = shrink_line(plane, size, y.first.position, horizontal);
         sum += line.sum * y.first.weight;
         total += line.total * y.first.weight;
-        if y.second.weight != 0.0 {
+        if HAS_SECOND_TAPS && y.second.weight != 0.0 {
             let second = shrink_line(plane, size, y.second.position, horizontal);
             sum += second.sum * y.second.weight;
             total += second.total * y.second.weight;
