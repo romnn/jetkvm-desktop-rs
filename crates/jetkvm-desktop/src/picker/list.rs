@@ -44,10 +44,6 @@ pub enum Access {
     /// A connection, as this viewer knows the key of the computer until the user has that forgotten.
     Known,
     /// The question for the code of the computer.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no computer asks for a code yet")
-    )]
     Unknown,
 }
 
@@ -56,6 +52,8 @@ pub enum Access {
 pub enum Pick {
     /// Chose the computer with this name or address.
     Connect(String),
+    /// Chose the computer with this name or address, which has to be paired first.
+    Pair(String),
     /// Wants the computer with this name or address forgotten.
     Forget(String),
 }
@@ -237,9 +235,11 @@ impl Computer {
             }
             _ => self.state(ui, frame, palette),
         }
-        response
-            .clicked()
-            .then(|| Pick::Connect(self.target.clone()))
+        let target = || self.target.clone();
+        response.clicked().then(|| match self.access {
+            Access::Unknown => Pick::Pair(target()),
+            Access::Open | Access::JetKvm | Access::Known => Pick::Connect(target()),
+        })
     }
 
     /// Writes what is worth knowing before a click, which is nothing where that connects.
@@ -285,7 +285,7 @@ mod tests {
             (Access::Known, 150.0, Pick::Connect(office())),
             (Access::Open, 306.0, Pick::Connect(office())),
             (Access::JetKvm, 306.0, Pick::Connect(office())),
-            (Access::Unknown, 306.0, Pick::Connect(office())),
+            (Access::Unknown, 306.0, Pick::Pair(office())),
         ] {
             let computers = Computers {
                 saved: vec![Computer {

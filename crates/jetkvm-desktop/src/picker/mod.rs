@@ -1,4 +1,5 @@
 //! The window that asks which machine to connect to, when the app starts without one.
+//! It also pairs with one that this viewer does not know, and forgets one that it does.
 //!
 //! It shows the connections in the settings file and the machines that [`discovery`] finds, and takes
 //! an address too.
@@ -6,15 +7,7 @@
 
 mod list;
 #[cfg(test)]
-mod preview;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the protocol that leads to these questions is not there yet"
-    )
-)]
-mod question;
+pub mod preview;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,7 +15,7 @@ use std::time::{Duration, Instant};
 use color_eyre::eyre;
 use egui::Key;
 use futures_util::future::join_all;
-use jetkvm_desktop_client::address::AddressError;
+use jetkvm_desktop_client::address::{AddressError, DeviceAddress};
 use jetkvm_desktop_client::discovery::{self, Kind, Machine};
 use tokio::task::AbortHandle;
 use winit::dpi::LogicalSize;
@@ -32,10 +25,12 @@ use winit::window::Window;
 
 use crate::config::{Config, Known, Target};
 use crate::connection::error_chain;
+use crate::pairing::{Forgotten, KnownBy, KnownKey};
+use crate::question::{About, Dialog, Exchange, Outcome, Question};
 use crate::side::canvas::{Acquired, Canvas};
 use crate::side::snapshot::sentence;
-use crate::side::theme;
-use crate::{UserEvent, graphics};
+use crate::side::theme::{self, Palette};
+use crate::{UserEvent, WindowProxy, graphics};
 use list::{Access, Computer, Computers, Pick, View};
 
 const SIZE: LogicalSize<f64> = LogicalSize::new(340.0, 480.0);
@@ -50,8 +45,8 @@ const RETRY: Duration = Duration::from_millis(100);
 /// News of the search.
 #[derive(Debug)]
 pub enum Finding {
-    /// Whether the machine of the connection at this place in the settings answers.
-    Connection { index: usize, reachable: bool },
+    /// The machine of the connection with this name answered.
+    Connection(String),
     /// A machine answered.
     Machine(Machine),
     /// Every place was looked at once more.
@@ -62,7 +57,9 @@ pub enum Finding {
 pub enum Next {
     Ask,
     /// The user picked this one.
-    Connect(Target),
+    Connect(Box<Target>),
+    /// The user picked this one, and it was paired for that.
+    Paired(Box<Target>),
     /// The user closed the window.
     Quit,
 }
@@ -74,13 +71,18 @@ pub struct Picker<'a> {
     instance: wgpu::Instance,
     machines: Machines,
     view: View,
+    /// What stands in place of the list, and for which [`Computer::target`].
+    dialog: Option<(Dialog, String)>,
     window: Option<Open>,
-    search: AbortHandle,
+    proxy: EventLoopProxy<UserEvent>,
+    search: Option<AbortHandle>,
 }
 
 impl Drop for Picker<'_> {
     fn drop(&mut self) {
-        self.search.abort();
+        if let Some(search) = &self.search {
+            search.abort();
+        }
     }
 }
 
@@ -103,19 +105,19 @@ impl<'a> Picker<'a> {
         instance: wgpu::Instance,
         proxy: EventLoopProxy<UserEvent>,
     ) -> Self {
-        let connections = config.connections().unwrap_or_else(|err| {
-            tracing::error!("the list leaves out what a code paired: {err:#}");
-            Vec::new()
-        });
-        Self {
+        let mut picker = Self {
             config,
-            machines: Machines::new(&connections),
+            machines: Machines::default(),
             view: View::default(),
+            dialog: None,
             window: None,
-            search: runtime.spawn(search(connections, proxy)).abort_handle(),
+            search: None,
+            proxy,
             runtime,
             instance,
-        }
+        };
+        picker.look_again();
+        picker
     }
 
     /// Opens the window, unless it is open.
@@ -139,15 +141,44 @@ impl<'a> Picker<'a> {
 
     pub fn on_finding(&mut self, finding: Finding) {
         match finding {
-            Finding::Connection { index, reachable } => {
-                if let Some(connection) = self.machines.connections.get_mut(index) {
-                    connection.reachable = Some(reachable);
-                }
-            }
+            Finding::Connection(name) => self.machines.on_answer(&name),
             Finding::Machine(machine) => self.machines.add(machine),
             Finding::Everywhere => self.machines.searches += 1,
         }
         self.redraw();
+    }
+
+    /// Takes what came of forgetting a computer, and says so where it stays known.
+    pub fn on_forgotten(&mut self, outcome: Result<Forgotten, String>) {
+        match outcome {
+            Ok(Forgotten::Removed) => self.look_again(),
+            Ok(Forgotten::Settings { file }) => {
+                if let Some((dialog, _)) = &mut self.dialog {
+                    let question = Question::Forget(KnownBy::Settings { file });
+                    *dialog = Dialog::new(dialog.about().clone(), question);
+                }
+            }
+            Err(reason) => {
+                self.dialog = None;
+                self.view.problem = Some(sentence(&reason));
+            }
+        }
+        self.redraw();
+    }
+
+    /// Goes to the list with the connections there are now, and looks for them.
+    fn look_again(&mut self) {
+        self.dialog = None;
+        let connections = self.config.connections().unwrap_or_else(|err| {
+            self.view.problem = Some(sentence(&error_chain(err.as_ref())));
+            Vec::new()
+        });
+        self.machines.connect(&connections);
+        let search = search(connections, self.proxy.clone());
+        let search = self.runtime.spawn(search).abort_handle();
+        if let Some(before) = self.search.replace(search) {
+            before.abort();
+        }
     }
 
     pub fn on_window_event(&mut self, event_loop: &ActiveEventLoop, event: &WindowEvent) -> Next {
@@ -190,8 +221,24 @@ impl<'a> Picker<'a> {
         let input = open.input.take_egui_input(&open.window);
         let context = open.input.egui_ctx().clone();
         let mut picked = None;
-        let mut output = context.run_ui(input, |ui| {
-            picked = self.view.show(ui, &self.machines.listed());
+        let mut outcome = None;
+        // egui may run it more than once for a frame.
+        let mut output = context.run_ui(input, |ui| match &mut self.dialog {
+            Some((dialog, _)) => {
+                let palette = Palette::of(ui.ctx().theme());
+                ui.painter().rect_filled(ui.max_rect(), 0, palette.surface);
+                let begin = |options| {
+                    let keyring = self.config.keyring();
+                    Exchange::begin(options, keyring, &self.runtime, self.proxy.clone().into())
+                };
+                outcome = dialog.show(ui.ctx(), &palette, begin).or(outcome.take());
+            }
+            None => {
+                picked = self
+                    .view
+                    .show(ui, &self.machines.listed())
+                    .or(picked.take());
+            }
         });
         let platform = std::mem::take(&mut output.platform_output);
         open.input.handle_platform_output(&open.window, platform);
@@ -206,20 +253,85 @@ impl<'a> Picker<'a> {
         }) {
             return Next::Quit;
         }
-        let picked = match picked {
-            Some(Pick::Connect(picked)) => picked,
-            // Only a computer whose key this viewer knows can be forgotten.
-            Some(Pick::Forget(_)) | None => return Next::Ask,
-        };
-        match self.config.find(&picked) {
-            Ok(target) => return Next::Connect(target),
-            Err(err) => {
-                // Beside the field, what is wrong with the address says it all.
-                let reason = match err.downcast_ref::<AddressError>() {
-                    Some(err) => err.to_string(),
-                    None => error_chain(err.as_ref()),
-                };
-                self.view.problem = Some(sentence(&reason));
+        if let Some(outcome) = outcome {
+            return self.decide(outcome);
+        }
+        match picked {
+            None => Next::Ask,
+            Some(Pick::Connect(target)) => self.connect(&target).map_or(Next::Ask, Next::Connect),
+            Some(Pick::Pair(target)) => {
+                self.ask(target, Question::pair(None));
+                Next::Ask
+            }
+            Some(Pick::Forget(target)) => {
+                let known = self.machines.known(&target);
+                if let Some(KnownKey { by, .. }) = known.and_then(|known| known.key.clone()) {
+                    self.ask(target, Question::Forget(by));
+                }
+                Next::Ask
+            }
+        }
+    }
+
+    /// Returns the machine called `target` or at that address, or else says why there is none.
+    fn connect(&mut self, target: &str) -> Option<Box<Target>> {
+        let mut found = self.config.find(target);
+        if let Ok(found) = &mut found {
+            for address in self.machines.elsewhere(target) {
+                found.route.also_at(address.clone());
+            }
+        }
+        self.or_problem(found)
+    }
+
+    /// Returns what was `found`, or else says why there is none.
+    fn or_problem(&mut self, found: eyre::Result<Target>) -> Option<Box<Target>> {
+        let found = found.inspect_err(|err| {
+            // Beside the field, what is wrong with the address says it all.
+            let reason = match err.downcast_ref::<AddressError>() {
+                Some(err) => err.to_string(),
+                None => error_chain(err.as_ref()),
+            };
+            self.view.problem = Some(sentence(&reason));
+            self.redraw();
+        });
+        found.ok().map(Box::new)
+    }
+
+    /// Puts `question` about the computer `target` in place of the list.
+    fn ask(&mut self, target: String, question: Question) {
+        if let Some(about) = self.machines.about(&target) {
+            self.dialog = Some((Dialog::new(about, question), target));
+            self.redraw();
+        }
+    }
+
+    /// Goes on with what came of the dialog.
+    fn decide(&mut self, outcome: Outcome) -> Next {
+        match outcome {
+            Outcome::Paired(key) => {
+                self.dialog = None;
+                let paired = self.config.find_key(&key);
+                return self.or_problem(paired).map_or(Next::Ask, Next::Paired);
+            }
+            Outcome::Forget => {
+                let key = self
+                    .dialog
+                    .as_ref()
+                    .and_then(|(dialog, _)| dialog.about().key);
+                if let Some(key) = key {
+                    let keyring = self.config.keyring();
+                    let proxy = self.proxy.clone();
+                    self.runtime.spawn_blocking(move || {
+                        let forgotten = keyring.forget(&key);
+                        let outcome = forgotten.map_err(|err| error_chain(err.as_ref()));
+                        WindowProxy::from(proxy).tell(UserEvent::Forgotten(outcome));
+                    });
+                }
+            }
+            // Only the viewer asks whether to take over.
+            Outcome::Cancelled | Outcome::TakeOver => {
+                self.dialog = None;
                 self.redraw();
             }
         }
@@ -284,7 +396,8 @@ struct Machines {
     /// None of them goes again, and new ones come last, so that no row moves away under the
     /// pointer.
     found: Vec<Found>,
-    /// How many times the search has looked everywhere.
+    /// How many times the search has looked everywhere, after a certain number of which a machine counts
+    /// as gone.
     searches: u32,
 }
 
@@ -292,49 +405,127 @@ struct Machines {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Found {
     machine: Machine,
-    /// How many searches were over when it answered last.
-    answered: u32,
+    /// Where the same one answered too, the local network first.
+    addresses: Vec<DeviceAddress>,
+    /// See [`Machines::searches`].
+    gone_after: u32,
 }
 
-/// A connection in the settings file.
+/// A connection that is saved.
 #[derive(Debug)]
 struct Connection {
     known: Known,
-    /// Whether its machine answers, once that is known.
-    reachable: Option<bool>,
+    /// Where a computer says to have its key too, which the connection makes it prove.
+    elsewhere: Vec<DeviceAddress>,
+    /// See [`Machines::searches`].
+    gone_after: u32,
 }
 
 impl Machines {
-    fn new(connections: &[Known]) -> Self {
+    /// Takes these for the connections there are, which the next search is to find.
+    fn connect(&mut self, connections: &[Known]) {
         let connections = connections.iter().map(|known| Connection {
             known: known.clone(),
-            reachable: None,
+            elsewhere: Vec::new(),
+            gone_after: self.searches + 1,
         });
-        Self {
-            connections: connections.collect(),
-            ..Self::default()
+        self.connections = connections.collect();
+    }
+
+    /// Returns after how many searches a machine is gone that answers now: once a whole one that begins
+    /// after this did not reach it.
+    fn gone_after(&self) -> u32 {
+        self.searches + 2
+    }
+
+    /// Takes it that the machine of the connection called `name` answered.
+    fn on_answer(&mut self, name: &str) {
+        let gone_after = self.gone_after();
+        let mut connections = self.connections.iter_mut();
+        if let Some(connection) = connections.find(|connection| connection.known.name == name) {
+            connection.gone_after = gone_after;
         }
     }
 
     /// Takes in a machine that answered, unless it is there already, by its connection or itself.
     fn add(&mut self, machine: Machine) {
-        let mut connected = self
-            .connections
-            .iter()
-            .flat_map(|connection| connection.known.addresses());
-        let is_known = connected.any(|address| {
-            let mut found = std::iter::once(&machine.address).chain(&machine.by_name);
-            found.any(|found| address.leads_to(found))
-        });
-        if is_known {
+        let gone_after = self.gone_after();
+        for connection in &mut self.connections {
+            let known = &connection.known;
+            let is_there = known.addresses().any(|address| {
+                let mut found = std::iter::once(&machine.address).chain(&machine.by_name);
+                found.any(|found| address.leads_to(found))
+            });
+            let key = known.key.as_ref().map(|known| known.key);
+            if !is_there && (key.is_none() || key != machine.key) {
+                continue;
+            }
+            if !is_there && !connection.elsewhere.contains(&machine.address) {
+                connection.elsewhere.push(machine.address);
+            }
+            connection.gone_after = gone_after;
             return;
         }
-        let answered = self.searches;
+        // The key is what the machine says, which is enough to show it once.
         let mut found = self.found.iter_mut();
-        match found.find(|found| found.machine.address == machine.address) {
-            Some(found) => found.answered = answered,
-            None => self.found.push(Found { machine, answered }),
+        let same = found.find(|found| {
+            let has_key = machine.key.is_some() && found.machine.key == machine.key;
+            has_key || found.addresses.contains(&machine.address)
+        });
+        let Some(same) = same else {
+            self.found.push(Found {
+                addresses: vec![machine.address.clone()],
+                machine,
+                gone_after,
+            });
+            return;
+        };
+        same.gone_after = gone_after;
+        if !same.addresses.contains(&machine.address) {
+            // Only one in the tailnet has names there.
+            let place = if machine.by_name.is_empty() {
+                0
+            } else {
+                same.addresses.len()
+            };
+            same.addresses.insert(place, machine.address);
         }
+    }
+
+    /// Returns the connection called `name`.
+    fn known(&self, name: &str) -> Option<&Known> {
+        let mut known = self.connections.iter().map(|connection| &connection.known);
+        known.find(|known| known.name == name)
+    }
+
+    /// Returns where the computer of the connection called `name` answered besides.
+    fn elsewhere(&self, name: &str) -> &[DeviceAddress] {
+        let mut connections = self.connections.iter();
+        let connection = connections.find(|connection| connection.known.name == name);
+        connection.map_or(&[], |connection| &connection.elsewhere)
+    }
+
+    /// Returns what a question about the computer `target` of the list needs.
+    fn about(&self, target: &str) -> Option<About> {
+        if let Some(Known {
+            name,
+            computer,
+            key,
+            ..
+        }) = self.known(target)
+        {
+            return Some(About {
+                name: name.clone(),
+                addresses: computer.clone(),
+                key: key.as_ref().map(|known| known.key),
+            });
+        }
+        let found = self.found.iter().find(|found| found.target() == target)?;
+        Some(About {
+            name: found.name(),
+            addresses: found.addresses.clone(),
+            key: None,
+        })
     }
 
     /// Returns what the list shows of them.
@@ -342,17 +533,23 @@ impl Machines {
         let saved = self.connections.iter().map(|connection| Computer {
             name: connection.known.name.clone(),
             target: connection.known.name.clone(),
-            access: Access::Open,
-            reachable: connection.reachable != Some(false),
+            access: match connection.known {
+                Known { key: Some(_), .. } => Access::Known,
+                Known {
+                    jetkvm: Some(_), ..
+                } => Access::Open,
+                Known { .. } => Access::Unknown,
+            },
+            reachable: self.searches < connection.gone_after,
         });
         let found = self.found.iter().map(|found| Computer {
-            name: found.machine.name.clone(),
-            target: found.machine.address.to_string(),
+            name: found.name(),
+            target: found.target(),
             access: match found.machine.kind {
                 Kind::JetKvm => Access::JetKvm,
-                Kind::Computer => Access::Open,
+                Kind::Computer => Access::Unknown,
             },
-            reachable: self.answers(found),
+            reachable: self.searches < found.gone_after,
         });
         Computers {
             saved: saved.collect(),
@@ -360,10 +557,18 @@ impl Machines {
             searching: self.searches == 0,
         }
     }
+}
 
-    /// Whether `found` answered the last whole search, or the one that is under way.
-    fn answers(&self, found: &Found) -> bool {
-        found.answered + 1 >= self.searches
+impl Found {
+    /// Returns what it calls itself, or else its name in the tailnet or its address.
+    fn name(&self) -> String {
+        let own = self.machine.own_name.as_ref();
+        own.map_or_else(|| self.machine.name.clone(), ToString::to_string)
+    }
+
+    /// Returns the address that stands for it, which stays the same.
+    fn target(&self) -> String {
+        self.machine.address.to_string()
     }
 }
 
@@ -374,14 +579,15 @@ async fn search(connections: Vec<Known>, proxy: EventLoopProxy<UserEvent>) {
             tracing::debug!("a machine was found after the app ended");
         }
     };
-    let ask = async |(index, known): (usize, &Known)| {
+    let ask = async |known: &Known| {
         let answers = known.addresses().map(discovery::identify);
-        let reachable = join_all(answers).await.iter().any(Option::is_some);
-        tell(Finding::Connection { index, reachable });
+        if join_all(answers).await.iter().any(Option::is_some) {
+            tell(Finding::Connection(known.name.clone()));
+        }
     };
     loop {
         tokio::join!(
-            join_all(connections.iter().enumerate().map(ask)),
+            join_all(connections.iter().map(ask)),
             discovery::look_around(|machine| tell(Finding::Machine(machine))),
         );
         tell(Finding::Everywhere);
@@ -392,7 +598,9 @@ async fn search(connections: Vec<Known>, proxy: EventLoopProxy<UserEvent>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use color_eyre::eyre::OptionExt as _;
     use googletest::prelude::*;
+    use jetkvm_desktop_client::pairing::{KeyPair, Name};
 
     fn machine(name: &str, address: &str, by_name: &[&str]) -> eyre::Result<Machine> {
         let by_name = by_name.iter().map(|name| name.parse());
@@ -410,23 +618,21 @@ mod tests {
         })
     }
 
-    /// One connection that may answer, one that does not, and two machines that were found.
+    /// Two connections, one of them with a JetKVM, and two machines that were found.
     fn machines() -> eyre::Result<Machines> {
-        let known = |name: &str, addresses: &[&str]| -> eyre::Result<Known> {
-            let addresses = addresses.iter().map(|address| address.parse());
+        let known = |name: &str, jetkvm: Option<&str>, computer: &str| -> eyre::Result<Known> {
             Ok(Known {
                 name: name.into(),
-                jetkvm: None,
-                computer: addresses.collect::<std::result::Result<_, _>>()?,
+                jetkvm: jetkvm.map(str::parse).transpose()?,
+                computer: vec![computer.parse()?],
                 key: None,
             })
         };
-        let office = known("office", &["192.0.2.50", "office:8080"])?;
-        let attic = known("attic", &["attic.example.ts.net"])?;
-        let mut machines = Machines::new(&[office, attic]);
-        for connection in machines.connections.iter_mut().skip(1) {
-            connection.reachable = Some(false);
-        }
+        let mut machines = Machines::default();
+        machines.connect(&[
+            known("office", Some("192.0.2.50"), "office:8080")?,
+            known("attic", None, "attic.example.ts.net:8080")?,
+        ]);
         machines.add(machine("lab", "100.64.0.7:8080", &[])?);
         machines.add(machine("192.0.2.77", "192.0.2.77:80", &[])?);
         Ok(machines)
@@ -464,22 +670,120 @@ mod tests {
     #[gtest]
     fn a_machine_that_is_gone_says_so() -> eyre::Result<()> {
         let mut machines = machines()?;
-        let answers = |machines: &Machines| -> Vec<bool> {
-            let found = machines.found.iter();
-            found.map(|found| machines.answers(found)).collect()
+        let reachable = |machines: &Machines| -> Vec<bool> {
+            let Computers { saved, found, .. } = machines.listed();
+            let computers = saved.iter().chain(&found);
+            computers.map(|computer| computer.reachable).collect()
         };
-        let other = || machine("192.0.2.77", "192.0.2.77:80", &[]);
+        let lab = || machine("lab", "100.64.0.7:8080", &[]);
+        expect_that!(reachable(&machines), eq(&[true, true, true, true]));
 
-        // The search that found both ends, and only one answers the next.
+        // The first search ends, and one connection has not answered.
+        machines.on_answer("office");
         machines.searches += 1;
-        machines.add(other()?);
-        expect_that!(answers(&machines), elements_are![eq(&true), eq(&true)]);
+        expect_that!(reachable(&machines), eq(&[true, false, true, true]));
+        // Only one answers the next.
+        machines.add(lab()?);
         machines.searches += 1;
-        expect_that!(answers(&machines), elements_are![eq(&false), eq(&true)]);
-
+        expect_that!(reachable(&machines), eq(&[false, false, true, false]));
         // Back in the search after that, before it is over
-        machines.add(machine("lab", "100.64.0.7:8080", &[])?);
-        expect_that!(answers(&machines), elements_are![eq(&true), eq(&true)]);
+        machines.on_answer("attic");
+        expect_that!(reachable(&machines), eq(&[false, true, true, false]));
         Ok(())
+    }
+
+    /// A computer that answers in both networks shows once, by the key and the name that it says, and is
+    /// paired with in the local network first.
+    #[gtest]
+    fn a_computer_in_two_networks_shows_once() -> eyre::Result<()> {
+        let key = Some(KeyPair::generate().public());
+        let says = |machine| Machine {
+            own_name: Name::new("studio").ok(),
+            key,
+            ..machine
+        };
+        let mut machines = Machines::default();
+        machines.add(says(machine("lab", "100.64.0.7:8080", &["lab:8080"])?));
+        machines.add(says(machine("192.0.2.30", "192.0.2.30:8080", &[])?));
+
+        let studio = Computer {
+            name: "studio".into(),
+            target: "100.64.0.7:8080".into(),
+            access: Access::Unknown,
+            reachable: true,
+        };
+        expect_that!(machines.listed().found, elements_are![eq(&studio)]);
+        let about = machines.about(&studio.target).ok_or_eyre("no computer")?;
+        let addresses: Vec<_> = about.addresses.iter().map(ToString::to_string).collect();
+        expect_that!(
+            addresses,
+            elements_are![eq("192.0.2.30:8080"), eq("100.64.0.7:8080")]
+        );
+
+        // Another one with the same name is another computer.
+        machines.add(Machine {
+            own_name: Name::new("studio").ok(),
+            ..machine("192.0.2.31", "192.0.2.31:8080", &[])?
+        });
+        expect_that!(machines.listed().found, len(eq(2)));
+        Ok(())
+    }
+
+    /// A saved computer asks for a code while its key is not known, unless its JetKVM leads there without
+    /// one.
+    #[gtest]
+    fn a_saved_computer_without_a_key_asks_for_a_code() -> eyre::Result<()> {
+        let mut machines = machines()?;
+        let access = |machines: &Machines| -> Vec<Access> {
+            let saved = machines.listed().saved.into_iter();
+            saved.map(|computer| computer.access).collect()
+        };
+        expect_that!(access(&machines), eq(&[Access::Open, Access::Unknown]));
+        for connection in &mut machines.connections {
+            connection.known.key = Some(known_key());
+        }
+        expect_that!(access(&machines), eq(&[Access::Known, Access::Known]));
+        Ok(())
+    }
+
+    /// A code is for the computer alone, and its JetKVM never gets it.
+    #[gtest]
+    fn a_code_never_goes_to_a_jetkvm() -> eyre::Result<()> {
+        let machines = machines()?;
+        let about = machines.about("office").ok_or_eyre("no computer")?;
+        let addresses: Vec<_> = about.addresses.iter().map(ToString::to_string).collect();
+        expect_that!(addresses, elements_are![eq("office:8080")]);
+        Ok(())
+    }
+
+    /// A computer that this viewer knows is the same one where it answers besides, and nothing new.
+    #[gtest]
+    fn a_known_computer_answers_elsewhere() -> eyre::Result<()> {
+        let mut machines = machines()?;
+        let known = known_key();
+        if let Some(attic) = machines.connections.last_mut() {
+            attic.known.key = Some(known.clone());
+        }
+        machines.searches += 1;
+        for _ in 0..2 {
+            machines.add(Machine {
+                key: Some(known.key),
+                ..machine("192.0.2.30", "192.0.2.30:8080", &[])?
+            });
+        }
+        let addresses = machines.elsewhere("attic").iter();
+        let addresses: Vec<_> = addresses.map(ToString::to_string).collect();
+        expect_that!(addresses, elements_are![eq("192.0.2.30:8080")]);
+        let Computers { saved, found, .. } = machines.listed();
+        expect_that!(saved.last().map(|attic| attic.reachable), some(eq(true)));
+        expect_that!(found, len(eq(2)));
+        Ok(())
+    }
+
+    fn known_key() -> KnownKey {
+        KnownKey {
+            key: KeyPair::generate().public(),
+            by: KnownBy::Code,
+        }
     }
 }

@@ -11,6 +11,7 @@ use winit::window::WindowId;
 
 use crate::app::App;
 use crate::config::{Config, Target};
+use crate::notices::Message;
 use crate::picker::{Next, Picker};
 use crate::{Options, QUIT_PATIENCE, UserEvent, graphics};
 
@@ -130,7 +131,11 @@ impl Stages<'_> {
         let viewer = match next {
             Ok(Next::Ask) => return,
             Ok(Next::Quit) => return event_loop.exit(),
-            Ok(Next::Connect(target)) => self.start.viewer(target),
+            Ok(Next::Connect(target)) => self.start.viewer(*target),
+            Ok(Next::Paired(target)) => self.start.viewer(*target).map(|mut viewer| {
+                viewer.app.say(Message::PAIRED);
+                viewer
+            }),
             Err(err) => Err(err),
         };
         match viewer {
@@ -185,6 +190,8 @@ impl ApplicationHandler<UserEvent> for Stages<'_> {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match (&mut self.stage, event) {
             (Stage::Pick(picker), UserEvent::Search(finding)) => picker.on_finding(finding),
+            (Stage::Pick(picker), UserEvent::PairingEnded) => picker.redraw(),
+            (Stage::Pick(picker), UserEvent::Forgotten(outcome)) => picker.on_forgotten(outcome),
             (Stage::View(viewer), event) => viewer.app.user_event(event_loop, event),
             (Stage::Pick(_), event) => tracing::debug!(?event, "an event before the viewer"),
         }

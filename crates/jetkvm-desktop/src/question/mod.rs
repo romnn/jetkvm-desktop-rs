@@ -1,6 +1,11 @@
 //! What the user is asked about one computer: in place of the list, or in the viewer where there is no
 //! picture yet.
 
+mod dialog;
+
+pub use dialog::{About, Dialog, Exchange, Outcome};
+
+use std::path::Path;
 use std::sync::Arc;
 
 use egui::text::LayoutJob;
@@ -10,6 +15,11 @@ use egui::{
     Vec2, pos2, vec2,
 };
 
+use jetkvm_desktop_client::pairing::Code;
+
+use crate::connection::Status;
+use crate::pairing::{KnownBy, PairFailure, Reason};
+use crate::side::snapshot::sentence;
 use crate::side::theme::{Face, Palette, mix};
 use crate::side::view::{INSET, TEXT, button, write};
 
@@ -39,27 +49,17 @@ pub enum Question {
     /// The viewer named `by` is connected to the computer.
     TakeOver { by: String },
     /// What answers does not prove that it is the computer that this viewer knows.
-    AnotherKey(Origin),
+    AnotherKey(KnownBy),
     /// The user wants the computer forgotten.
-    Forget(Origin),
-}
-
-/// What made a computer known to this viewer.
-#[derive(Debug, Clone)]
-pub enum Origin {
-    /// A code, after which this viewer has saved the key by itself.
-    Code,
-    /// A line in this `file`, which only the user changes.
-    Settings { file: String },
+    Forget(KnownBy),
 }
 
 /// What the user answered.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum Answer {
-    /// Goes back to the list.
+    /// Goes back to where the user was before the question.
     Cancel,
-    /// Pairs with this code, which is digits only.
-    Pair(String),
+    Pair(Code),
     TakeOver,
     /// Asks for the code of what answers now, which only the user's own computer shows.
     PairAgain,
@@ -74,26 +74,42 @@ pub struct Pairing {
     state: State,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum State {
     /// The user has to enter the code, once more if there is a reason.
-    Asking(Option<Reason>),
+    Asking(Option<Again>),
     /// The computer checks it, and connects if it is right.
     Checking,
 }
 
-/// Why a code is asked for once more.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Reason {
-    /// The computer was paired, and does not know this viewer any more.
-    Forgotten,
-    /// The code was wrong.
-    Wrong,
-    /// The computer shows none now: there was none, or its time or its tries are over.
-    NoneShown,
+/// What the user reads who has to enter a code once more.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Again {
+    Reason(Reason),
+    /// A sentence on what else went wrong.
+    Failure(String),
 }
 
 impl Question {
+    /// Asks for the code, once more if there is a `reason`.
+    pub fn pair(reason: Option<Reason>) -> Self {
+        Self::Pair(Pairing::new(reason))
+    }
+
+    /// Returns what `status` asks the user, if anything.
+    pub fn of(status: &Status) -> Option<Self> {
+        Some(match status {
+            Status::NotPaired { reason, .. } => Self::pair(*reason),
+            Status::AnotherKey { known, .. } => Self::AnotherKey(known.by.clone()),
+            Status::Occupied { by, .. } => Self::TakeOver { by: by.to_string() },
+            Status::Connecting { .. }
+            | Status::Connected { .. }
+            | Status::Stopped { .. }
+            | Status::PasswordRequired { .. }
+            | Status::TakenOver { .. } => return None,
+        })
+    }
+
     /// Asks about the computer `name` in the middle of the window, in the colors of `palette`; returns
     /// the answer once there is one.
     pub fn show(
@@ -124,7 +140,7 @@ impl Question {
                         looks: [accented, palette],
                     }
                     .show(ui, id, &palette),
-                    Self::AnotherKey(Origin::Code) => Decision {
+                    Self::AnotherKey(KnownBy::Code) => Decision {
                         text: &format!(
                             "If {name} was set up again, pair anew. Otherwise, something else \
                              answers there."
@@ -134,18 +150,18 @@ impl Question {
                         looks: [palette, accented],
                     }
                     .show(ui, id, &palette),
-                    Self::Forget(Origin::Code) => Decision {
+                    Self::Forget(KnownBy::Code) => Decision {
                         text: "To connect again, you need a new code.",
                         verb: "Forget",
                         answer: Answer::Forget,
                         looks: [palette, accented],
                     }
                     .show(ui, id, &palette),
-                    Self::AnotherKey(Origin::Settings { file }) => {
+                    Self::AnotherKey(KnownBy::Settings { file }) => {
                         let text = format!("If {name} was set up again, change its key in");
                         point_to(ui, id, &text, file, &palette)
                     }
-                    Self::Forget(Origin::Settings { file }) => {
+                    Self::Forget(KnownBy::Settings { file }) => {
                         point_to(ui, id, "To forget it, remove its key from", file, &palette)
                     }
                 }
@@ -158,21 +174,31 @@ impl Question {
             Self::Pair(_) => format!("Enter the code from {name}"),
             Self::TakeOver { by } => format!("{by} is connected to {name}"),
             Self::AnotherKey(_) => format!("This may not be {name}"),
-            Self::Forget(Origin::Code) => format!("Forget {name}?"),
-            Self::Forget(Origin::Settings { .. }) => format!("{name} is in your settings"),
+            Self::Forget(KnownBy::Code) => format!("Forget {name}?"),
+            Self::Forget(KnownBy::Settings { .. }) => format!("{name} is in your settings"),
         }
     }
 }
 
 /// Writes `text` and the `file` that it is about, which the user has to change; returns the answer
 /// once the user has read it.
-fn point_to(ui: &mut Ui, id: Id, text: &str, file: &str, palette: &Palette) -> Option<Answer> {
+fn point_to(ui: &mut Ui, id: Id, text: &str, file: &Path, palette: &Palette) -> Option<Answer> {
+    let file = from_home(file);
     ui.add_space(8.0);
     let quiet = Face::Regular.format(TEXT, palette.quiet);
     let path = Face::Number.format(12.0, palette.ink);
-    paragraph(ui, [(text, quiet.clone()), ("\n", quiet), (file, path)]);
+    paragraph(ui, [(text, quiet.clone()), ("\n", quiet), (&file, path)]);
     ui.add_space(18.0);
     back(ui, id, "OK", palette)
+}
+
+/// Returns `file` as text, from the `~` of a shell on where it is the user's own.
+fn from_home(file: &Path) -> String {
+    let own = std::env::home_dir().and_then(|home| file.strip_prefix(home).ok());
+    match own {
+        Some(own) => Path::new("~").join(own).display().to_string(),
+        None => file.display().to_string(),
+    }
 }
 
 /// A question to go on or not.
@@ -209,17 +235,22 @@ impl Decision<'_> {
 }
 
 impl Pairing {
-    pub fn new() -> Self {
+    fn new(reason: Option<Reason>) -> Self {
         Self {
             typed: String::new(),
-            state: State::Asking(None),
+            state: State::Asking(reason.map(Again::Reason)),
         }
     }
 
-    /// Asks once more, for this `reason`.
-    pub fn ask_again(&mut self, reason: Reason) {
+    /// Asks once more after this `failure`.
+    pub fn fail(&mut self, failure: PairFailure) {
+        let again = match failure {
+            PairFailure::WrongCode => Again::Reason(Reason::Wrong),
+            PairFailure::NoneShown => Again::Reason(Reason::NoneShown),
+            PairFailure::Other(text) => Again::Failure(sentence(&text)),
+        };
         self.typed.clear();
-        self.state = State::Asking(Some(reason));
+        self.state = State::Asking(Some(again));
     }
 
     /// Asks for the code; returns it with its last digit, and shows from then on that it is checked.
@@ -239,7 +270,7 @@ impl Pairing {
 
     /// Draws the field for the digits in `rect`, which has the keyboard while a code is asked for;
     /// returns the code once it is complete.
-    fn field(&mut self, ui: &mut Ui, id: Id, rect: Rect, palette: &Palette) -> Option<String> {
+    fn field(&mut self, ui: &mut Ui, id: Id, rect: Rect, palette: &Palette) -> Option<Code> {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(10), palette.raised);
         let asking = matches!(self.state, State::Asking(_));
@@ -286,13 +317,11 @@ impl Pairing {
         // Whatever a pasted code has between its digits
         self.typed.retain(|character| character.is_ascii_digit());
         self.typed.truncate(DIGITS);
-        if !asking || self.typed.len() < DIGITS {
-            return None;
-        }
+        let code = self.typed.parse().ok().filter(|_| asking)?;
         self.state = State::Checking;
         // The caret of the next code starts at the front again.
         ui.data_mut(|data| data.remove::<egui::text_edit::TextEditState>(id));
-        Some(self.typed.clone())
+        Some(code)
     }
 
     /// Writes why a code is asked for once more, or how to get one.
@@ -300,18 +329,24 @@ impl Pairing {
     /// It names no command, as that differs with the way in which OS Services was installed.
     /// What answers could name one, but nobody should run what a stranger in the network says.
     fn note(&self, ui: &mut Ui, name: &str, palette: &Palette) {
-        let (text, ink) = match self.state {
-            State::Checking => ("Connecting…".to_owned(), palette.quiet),
-            State::Asking(None) => (format!("No code? Show one on {name}."), palette.quiet),
-            State::Asking(Some(Reason::Forgotten)) => {
+        let State::Asking(again) = &self.state else {
+            return paragraph(
+                ui,
+                [("Connecting…", Face::Regular.format(12.0, palette.quiet))],
+            );
+        };
+        let (text, ink) = match again {
+            None => (format!("No code? Show one on {name}."), palette.quiet),
+            Some(Again::Reason(Reason::Forgotten)) => {
                 let text = format!("{name} does not know this computer any more.");
                 (text, palette.quiet)
             }
-            State::Asking(Some(Reason::Wrong)) => ("Wrong code".to_owned(), palette.trouble_ink),
-            State::Asking(Some(Reason::NoneShown)) => {
+            Some(Again::Reason(Reason::Wrong)) => ("Wrong code".to_owned(), palette.trouble_ink),
+            Some(Again::Reason(Reason::NoneShown)) => {
                 let text = format!("No code is valid now. Show one on {name}.");
                 (text, palette.trouble_ink)
             }
+            Some(Again::Failure(text)) => (text.clone(), palette.trouble_ink),
         };
         paragraph(ui, [(&text, Face::Regular.format(12.0, ink))]);
     }
@@ -429,36 +464,40 @@ mod tests {
         }
     }
 
-    fn pairs_with(code: &str) -> Answer {
-        Answer::Pair(code.to_owned())
+    /// Returns the code that the answer pairs with, if it does.
+    fn code(answer: Option<Answer>) -> Option<String> {
+        match answer {
+            Some(Answer::Pair(code)) => Some(code.as_str().to_owned()),
+            _ => None,
+        }
     }
 
     /// A code is sent once, with its last digit, and the one after a refusal starts anew.
     #[gtest]
     fn a_code_is_done_at_its_eighth_digit() {
-        let mut window = Window::new(Question::Pair(Pairing::new()));
-        expect_that!(window.type_in("4821"), none());
-        expect_that!(window.type_in("x509"), none());
-        expect_that!(window.type_in("3"), some(eq(&pairs_with("48215093"))));
+        let mut window = Window::new(Question::pair(None));
+        expect_that!(window.type_in("4821").is_none(), eq(true));
+        expect_that!(window.type_in("x509").is_none(), eq(true));
+        expect_that!(code(window.type_in("3")), some(eq("48215093")));
 
         // While the computer checks it
-        expect_that!(window.type_in("7"), none());
+        expect_that!(window.type_in("7").is_none(), eq(true));
 
         if let Question::Pair(pairing) = &mut window.question {
-            pairing.ask_again(Reason::Wrong);
+            pairing.fail(PairFailure::WrongCode);
         }
         window.show(vec![]);
-        expect_that!(window.type_in("1111"), none());
-        expect_that!(window.type_in("2222"), some(eq(&pairs_with("11112222"))));
+        expect_that!(window.type_in("1111").is_none(), eq(true));
+        expect_that!(code(window.type_in("2222")), some(eq("11112222")));
     }
 
     /// A code can be pasted as the other computer shows it, in two groups.
     #[gtest]
     fn a_code_can_be_pasted() {
         for pasted in ["48215093", "4821 5093", " 4821-5093\n"] {
-            let mut window = Window::new(Question::Pair(Pairing::new()));
+            let mut window = Window::new(Question::pair(None));
             let answer = window.show(vec![Event::Paste(pasted.to_owned())]);
-            expect_that!(answer, some(eq(&pairs_with("48215093"))), "{pasted:?}");
+            expect_that!(code(answer), some(eq("48215093")), "{pasted:?}");
         }
     }
 
@@ -468,21 +507,22 @@ mod tests {
     fn nobody_goes_on_by_habit() {
         let by = "laptop".to_owned();
         for (question, answer) in [
-            (Question::TakeOver { by }, Answer::TakeOver),
-            (Question::AnotherKey(Origin::Code), Answer::PairAgain),
-            (Question::Forget(Origin::Code), Answer::Forget),
+            (Question::TakeOver { by }, "TakeOver"),
+            (Question::AnotherKey(KnownBy::Code), "PairAgain"),
+            (Question::Forget(KnownBy::Code), "Forget"),
         ] {
             let mut window = Window::new(question);
-            expect_that!(window.press(Key::Enter), none());
-            expect_that!(window.press(Key::Escape), some(eq(&Answer::Cancel)));
+            let name = |answer: Option<Answer>| answer.map(|answer| format!("{answer:?}"));
+            expect_that!(name(window.press(Key::Enter)), none());
+            expect_that!(name(window.press(Key::Escape)), some(eq("Cancel")));
             let Window { pages, question } = &mut window;
             let answers = (0..48).filter_map(|step: u8| {
                 let position = pos2(110.0, f32::from(step) * 10.0);
                 let palette = Palette::of(egui::Theme::Light);
-                pages.click(position, |ui| question.show(ui.ctx(), "office", &palette))
+                name(pages.click(position, |ui| question.show(ui.ctx(), "office", &palette)))
             });
             let answers: Vec<_> = answers.collect();
-            expect_that!(answers, all![not(is_empty()), each(eq(&answer))]);
+            expect_that!(answers, all![not(is_empty()), each(eq(answer))]);
         }
     }
 }

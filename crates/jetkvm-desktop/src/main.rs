@@ -23,6 +23,7 @@ mod password_file;
 mod picker;
 mod pipeline;
 mod prompts;
+mod question;
 mod reach;
 mod side;
 mod stages;
@@ -53,7 +54,7 @@ use crate::connection::Status;
 use crate::guest::{Problem, TransferUpdate};
 use crate::machine::MenuPick;
 use crate::machine::command::MachineOptions;
-use crate::pairing::Folder;
+use crate::pairing::{Folder, Forgotten};
 use crate::pipeline::DecoderOutput;
 use crate::ways::Way;
 
@@ -222,6 +223,10 @@ pub enum UserEvent {
     PowerReading(jetkvm_desktop_client::power::Reading),
     /// News of the search for machines to connect to.
     Search(picker::Finding),
+    /// The pairing that a window waits for has ended, as the window learns where it waits.
+    PairingEnded,
+    /// The user wanted a computer forgotten, which was done or not.
+    Forgotten(Result<Forgotten, String>),
     /// The user pressed Caps Lock, whose release goes unreported.
     CapsLock,
     /// The user picked an item of the Machine menu.

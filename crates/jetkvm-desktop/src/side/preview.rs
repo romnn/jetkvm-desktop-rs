@@ -308,13 +308,11 @@ fn without_direct(normal: &Snapshot, reason: &str) -> Snapshot {
             name: "Disconnected",
             problem: Some(reason.into()),
             gave_up: true,
-            occupied_by: None,
         },
         jetkvm: WayState {
             name: "In use",
             problem: None,
             gave_up: false,
-            occupied_by: None,
         },
     });
     snapshot
@@ -392,6 +390,8 @@ fn draw_the_side_window() -> eyre::Result<()> {
         write("settings", &[settings], &normal)?;
         let taken = without_direct(&normal, "Another client took over the device.");
         write("settings-ways", &[settings], &taken)?;
+        let occupied = without_direct(&normal, "laptop was connected.");
+        write("settings-ways-occupied", &[settings], &occupied)?;
         if let Some(problem) = input_problem(GuestInput::default()) {
             let refused = without_direct(&normal, problem.reason);
             write("settings-ways-no-input", &[settings], &refused)?;

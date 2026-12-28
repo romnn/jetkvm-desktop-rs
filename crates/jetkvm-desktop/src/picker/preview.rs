@@ -9,8 +9,9 @@ use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Theme, Ui, pos
 use jetkvm_desktop_offscreen::Gpu;
 
 use super::list::{Access, Computer, Computers, View};
-use super::question::{Origin, Pairing, Question, Reason};
 use crate::notices::Message;
+use crate::pairing::{KnownBy, PairFailure, Reason};
+use crate::question::Question;
 use crate::side::snapshot::Absence;
 use crate::side::theme::Palette;
 use crate::side::{hero, preview, theme};
@@ -98,29 +99,28 @@ fn mixed() -> Computers {
     }
 }
 
-fn pair(reason: Option<Reason>) -> Question {
-    let mut pairing = Pairing::new();
-    if let Some(reason) = reason {
-        pairing.ask_again(reason);
-    }
-    Question::Pair(pairing)
-}
-
-fn settings() -> Origin {
-    Origin::Settings {
-        file: "~/.config/jetkvm-desktop/config.toml".into(),
+fn settings() -> KnownBy {
+    let folder = std::env::home_dir().unwrap_or_default();
+    KnownBy::Settings {
+        file: folder.join(".config/jetkvm-desktop/config.toml"),
     }
 }
 
 /// What the start window asks, with the text typed there.
-fn asked_at_the_start() -> [(&'static str, Question, &'static str); 7] {
+fn asked_at_the_start() -> [(&'static str, Question, &'static str); 8] {
+    let mut failed = Question::pair(None);
+    if let Question::Pair(pairing) = &mut failed {
+        let text = "the computer cannot save this viewer, as its disk is full";
+        pairing.fail(PairFailure::Other(text.into()));
+    }
     [
-        ("code", pair(None), ""),
-        ("code-typing", pair(None), "48215"),
-        ("code-connecting", pair(None), "4821 5093"),
-        ("code-wrong", pair(Some(Reason::Wrong)), ""),
-        ("code-none", pair(Some(Reason::NoneShown)), ""),
-        ("forget", Question::Forget(Origin::Code), ""),
+        ("code", Question::pair(None), ""),
+        ("code-typing", Question::pair(None), "48215"),
+        ("code-connecting", Question::pair(None), "4821 5093"),
+        ("code-wrong", Question::pair(Some(Reason::Wrong)), ""),
+        ("code-none", Question::pair(Some(Reason::NoneShown)), ""),
+        ("code-failed", failed, ""),
+        ("forget", Question::Forget(KnownBy::Code), ""),
         ("forget-declared", Question::Forget(settings()), ""),
     ]
 }
@@ -129,10 +129,10 @@ fn asked_at_the_start() -> [(&'static str, Question, &'static str); 7] {
 fn asked_in_the_viewer() -> [(&'static str, Question); 5] {
     let by = "laptop".to_owned();
     [
-        ("code", pair(None)),
-        ("code-forgotten", pair(Some(Reason::Forgotten))),
+        ("code", Question::pair(None)),
+        ("code-forgotten", Question::pair(Some(Reason::Forgotten))),
         ("take-over", Question::TakeOver { by }),
-        ("another-key", Question::AnotherKey(Origin::Code)),
+        ("another-key", Question::AnotherKey(KnownBy::Code)),
         ("another-key-declared", Question::AnotherKey(settings())),
     ]
 }
@@ -171,7 +171,7 @@ fn draw_the_guides() -> eyre::Result<()> {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/screenshots");
     // The site and the README take the plain name for dark.
     for (theme, suffix) in [(Theme::Light, "-light"), (Theme::Dark, "")] {
-        let mut code = pair(None);
+        let mut code = Question::pair(None);
         let file = directory.join(format!("pairing-code{suffix}.png"));
         let [(size, _), _] = SIZES;
         preview::draw(&gpu, &file, size, theme, &[], |ui, _| {
@@ -284,11 +284,7 @@ fn draw_the_picker_in_the_viewer() -> eyre::Result<()> {
         })?;
         for (name, text, remedy) in [
             ("viewer-taken-over", "laptop took over.", "Take Back"),
-            (
-                "viewer-cancelled",
-                "laptop is connected to office.",
-                "Reconnect",
-            ),
+            ("viewer-cancelled", "laptop is connected.", "Reconnect"),
         ] {
             let absence = Absence {
                 headline: "Disconnected",
