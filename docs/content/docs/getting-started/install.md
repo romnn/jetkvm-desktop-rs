@@ -52,7 +52,7 @@ The graphics card also decodes the video where it can.
   ```
 
   Homebrew does this for you.
-- **The first connection** to a JetKVM on your network needs [the Local Network permission]({{< ref "/docs/jetkvm/connect.md#local-network-on-macos" >}}).
+- **The first connection** to a computer or a JetKVM on your local network needs [the Local Network permission]({{< ref "/docs/jetkvm/connect.md#local-network-on-macos" >}}).
 
 ## Windows
 
@@ -98,5 +98,5 @@ That takes a few minutes more.
 
 ## Next
 
-- **[Connect directly]({{< ref "/docs/direct" >}})** to Linux, a Mac or Windows 11, over Tailscale
+- **[Connect directly]({{< ref "/docs/direct" >}})** to Linux, a Mac or Windows 11, over Tailscale or your home network
 - **[Connect through a JetKVM]({{< ref "/docs/jetkvm/connect.md" >}})** for any other system, and for the BIOS

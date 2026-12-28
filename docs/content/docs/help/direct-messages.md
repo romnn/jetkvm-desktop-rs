@@ -22,6 +22,7 @@ direct: capturing card0-DP-1 at 2560x1440 with h264_vaapi
 ```
 
 - **`waiting for a viewer`** means that the service runs, and at which address and port.
+  With [the local network]({{< ref "/docs/direct/local-network.md" >}}) allowed, there is one such line for each address.
   Without this line, the log says what the service waits for.
 - **`connected`** means that the viewer reached the service.
   Without this line, [it does not get through](#the-viewer-does-not-get-through).
@@ -34,19 +35,23 @@ The service for a JetKVM takes no direct connections.
 
 ## The viewer does not get through
 
-- **The name:** use that of the other computer in Tailscale, such as `office`, and not its name or address in the local network.
+- **The name:** use that of the other computer in Tailscale, such as `office`.
+  Its name or address in the local network works only if it [allows that network]({{< ref "/docs/direct/local-network.md" >}}).
   If the first line names another port than 8080, it belongs to the name, as in `office:8081`.
   [Where names do not work]({{< ref "/docs/use/choose.md#names" >}}), use the address in that line.
 - **The access controls of Tailscale** have to allow the port 8080, for TCP and for UDP.
   A computer that shows up under **Found** in the viewer proves only TCP.
-  [Who can connect]({{< ref "/docs/direct/who-can-connect.md#allow-only-your-own-devices" >}}) has a rule that does.
-- **The firewall of the other computer** has to let the port through on Tailscale's interface, also for both.
+  [Who can connect]({{< ref "/docs/direct/who-can-connect.md#allow-fewer-computers-in-tailscale" >}}) has a rule that does.
+- **The firewall of the other computer** has to let the port through, also for both, on Tailscale's interface and, for the local network, on that one.
+  [At home, without Tailscale]({{< ref "/docs/direct/local-network.md#set-it-up" >}}) has the commands.
   The one of macOS asks whether the app may accept connections, if you turned it on.
 
 ### The firewall of Windows
 
 Tailscale lets viewers through the firewall.
-A rule may still block the program: Windows makes one when it asks whether the app may communicate and the answer is no, or comes from a user who is no administrator.
+For the local network, [two rules]({{< ref "/docs/direct/local-network.md#set-it-up" >}}) do, and only in networks that Windows has as private.
+
+A rule may still block it: Windows makes one when it asks whether the app may communicate and the answer is no, or comes from a user who is no administrator.
 
 An administrator can delete the rules named `ipkvm-os-services` under **Windows Defender Firewall with Advanced Security → Inbound Rules**.
 
@@ -63,6 +68,29 @@ Look for the message of your log, and open it to see the fix.
 
 **Fix:** Run `tailscale status`, and sign in.
 The service goes on by itself.
+
+If you use only [the local network]({{< ref "/docs/direct/local-network.md" >}}), without Tailscale, the line stays and means nothing.
+
+</details>
+
+<details>
+<summary>{{< def "waiting-for-the-local-network" >}}direct: waiting for the local network{{< /def >}}</summary>
+
+**Cause:** The settings allow the local network, but the computer has no address in one that viewers can use.
+The service needs a private IPv4 address, such as `192.168.50.20`, in a network with a router.
+Those of containers, of virtual machines and of most VPNs do not count.
+
+**Fix:** Connect the computer to your network, by cable or Wi-Fi.
+The service goes on by itself.
+
+</details>
+
+<details>
+<summary>{{< def "not-of-that-network" >}}direct: refused a connection: … is not another computer of that network{{< /def >}}</summary>
+
+**Cause:** The address is that of a computer in another network, such as one behind a second router, or of a container, or it is that of this computer itself.
+
+**Fix:** Connect both computers to the same network, or use Tailscale on both.
 
 </details>
 

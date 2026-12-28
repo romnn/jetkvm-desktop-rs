@@ -10,20 +10,22 @@ weight: 3
 This page says what to do otherwise.
 The numbers of the steps are those of that page.
 
-> [!WARNING]
-> Once OS Services runs with `--serve`, every computer in your Tailscale network can see and control this computer, without a password.
-> To allow only your own devices, change [who can connect]({{< ref "/docs/direct/who-can-connect.md#allow-only-your-own-devices" >}}) first.
-
 ## Over SSH
 
 Do the steps as the user of the desktop.
 This user also has to be signed in at the computer, again after the restart in step 4, unless [the desktop does that by itself]({{< ref "/docs/direct/no-monitor.md#sign-in-by-itself" >}}).
 
 In GNOME and KDE, this command then says `active`, and the service starts at once.
-Otherwise it starts at the next sign-in there.
+Otherwise it starts at the next sign-in there, and step 5 shows no code yet.
 
 ```sh
 systemctl --user is-active graphical-session.target
+```
+
+Once somebody has signed in, this shows a code, in the terminal of the SSH connection too:
+
+```sh
+ipkvm-os-services --pair
 ```
 
 Over SSH, `echo "$XDG_SESSION_TYPE"` says `tty`.
@@ -57,3 +59,4 @@ ipkvm-os-services --serve
 ```
 
 It runs until you press Ctrl+C.
+Meanwhile, `ipkvm-os-services --pair` shows a code in another terminal.

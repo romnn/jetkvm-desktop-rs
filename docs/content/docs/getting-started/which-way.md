@@ -1,7 +1,7 @@
 ---
 title: Which way is yours
 weight: 1
-description: "Reach the other computer directly over Tailscale, through a JetKVM, or both, and the page to go on with."
+description: "Reach the other computer directly over the network, through a JetKVM, or both, and the page to go on with."
 ---
 
 # Which way is yours
@@ -12,10 +12,11 @@ description: "Reach the other computer directly over Tailscale, through a JetKVM
 ## Directly
 
 You need no other device.
-The other computer runs OS Services, a small program, and the viewer reaches it over [Tailscale](https://tailscale.com).
+The other computer runs OS Services, a small program, and the viewer reaches it over [Tailscale](https://tailscale.com), or without that [in the same home network]({{< ref "/docs/direct/local-network.md" >}}).
 
 - **It is the fast way,** as no device in between has to pass the picture on.
 - **The other computer** has Linux, macOS or Windows 11.
+- **You pair the two once,** with a code, and nobody else gets in.
 - **You have to be signed in there.**
   So there is no picture of the BIOS, or right after a restart.
 
@@ -51,4 +52,5 @@ Set up each by itself first, then [use both]({{< ref "/docs/jetkvm/both.md" >}})
 - **Music through a JetKVM**, whose sound has speech quality.
   The direct way does not have this limit.
 - **Several viewers at once.**
-  Each of the two ways has one, and the last one to connect takes its place.
+  Each of the two ways has one.
+  A new one asks before it takes over the direct way, and at a JetKVM the last one to connect wins.

@@ -84,26 +84,35 @@
 }
 
 /* The picture follows the scheme of the page: that of the system, or the one picked in the theme. */
-.picture .picture--dark {
+:is(.picture, .window) .picture--dark {
   display: none;
 }
 
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) .picture .picture--light {
+  :root:not([data-theme="light"]) :is(.picture, .window) .picture--light {
     display: none;
   }
 
-  :root:not([data-theme="light"]) .picture .picture--dark {
+  :root:not([data-theme="light"]) :is(.picture, .window) .picture--dark {
     display: block;
   }
 }
 
-:root[data-theme="dark"] .picture .picture--light {
+:root[data-theme="dark"] :is(.picture, .window) .picture--light {
   display: none;
 }
 
-:root[data-theme="dark"] .picture .picture--dark {
+:root[data-theme="dark"] :is(.picture, .window) .picture--dark {
   display: block;
+}
+
+/* A window of the app, in a guide */
+.window img {
+  max-width: 100%;
+  height: auto;
+  margin: 1rem 0 1.25rem;
+  border-radius: 0.625rem;
+  box-shadow: 0 0 0 1px var(--gray-200), 0 0.5rem 1.5rem var(--shadow);
 }
 
 /* The two ways to the other computer, side by side */

@@ -29,6 +29,8 @@ The other computer needs:
    sudo tailscale up
    ```
 
+   Without Tailscale, two computers [in the same home network]({{< ref "/docs/direct/local-network.md" >}}) reach each other too.
+
 2. On your computer, install the viewer with [Homebrew](https://brew.sh), or [without it]({{< ref "/docs/getting-started/install.md" >}}):
 
    ```sh
@@ -41,10 +43,6 @@ The other computer needs:
    ```sh
    echo "$XDG_SESSION_TYPE"
    ```
-
-> [!WARNING]
-> Once the service runs, every computer in your Tailscale network can see and control the other computer, without a password.
-> To allow only your own devices, change [who can connect]({{< ref "/docs/direct/who-can-connect.md#allow-only-your-own-devices" >}}) before you go on.
 
 ## Set it up
 
@@ -90,25 +88,45 @@ A display at [another graphics card]({{< ref "/docs/getting-started/encoders.md#
    ipkvm-os-services --install-service --serve
    ```
 
-6. On your computer, start the viewer with the name of the other computer in Tailscale:
+   It shows a code of eight digits, which is valid for two minutes, and the command for another one:
 
-   ```sh
-   jetkvm-desktop office
+   ```text
+   The code is 4821 5093
    ```
 
+6. On your computer, start the viewer:
+
+   ```sh
+   jetkvm-desktop
+   ```
+
+   After some seconds, the other computer appears under **Found**, with **Pair** beside it.
+   Click it, and type the code.
+
+   {{< window "pairing-code" "The viewer asks for the code from office, with a field for eight digits" >}}
+
+   If the other computer is not in the list, enter its name in Tailscale at the bottom of the window.
    Tailscale's app shows the name, and `tailscale status` lists it.
-   Without a name, the viewer lists what it finds in your networks: choose the other computer under **Found**.
 
 You now see the desktop, and can type and click there.
 If not, [Troubleshooting]({{< ref "/docs/help/troubleshooting.md" >}}) goes on from what you see.
-To give the computer a name, write it into [the settings file]({{< ref "/docs/settings/file.md" >}}).
+
+**Next time,** the other computer stands under **Saved**, and one click connects without a code.
+
+**If the code was too old,** or for another viewer, this shows a new one on the other computer:
+
+```sh
+ipkvm-os-services --pair
+```
+
+[Who can connect]({{< ref "/docs/direct/who-can-connect.md" >}}) says how to see and remove viewers.
 
 ## Without Homebrew
 
 Download the file that ends in `linux_amd64.AppImage`, or in `linux_arm64.AppImage` for ARM, from the [latest release](https://github.com/romnn/os-services/releases/latest).
 In the folder with the file, these commands take the place of steps 1 to 3 and 5 above, which say what they allow.
 
-The first two start the service if the desktop runs, so decide [who can connect]({{< ref "/docs/direct/who-can-connect.md" >}}) before.
+The first two start the service if the desktop runs, and show a code then.
 **With NVIDIA's own driver and X11,** stop after those two, and go on with step 6.
 
 ```sh
@@ -124,7 +142,12 @@ sudo usermod -aG ipkvm-capture "$USER"
 sudo ~/.local/share/ipkvm-os-services/app/AppRun --install-linux-input-access
 ```
 
-Then restart the computer, sign in there, and go on with step 6.
+Then restart the computer, and sign in there.
+The service runs by itself now, and this shows a new code for step 6:
+
+```sh
+~/.local/share/ipkvm-os-services/app/AppRun --pair
+```
 
 The program is now `~/.local/share/ipkvm-os-services/app/AppRun`.
 Use that where these pages say `ipkvm-os-services`.

@@ -33,9 +33,11 @@ It can also share the clipboard, send files, and play the picture on a TV.
 
 There are two ways to reach the other computer, and you need only one:
 
-- **Directly, over [Tailscale](https://tailscale.com).**
+- **Directly, over [Tailscale](https://tailscale.com)** or
+  [your home network](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/local-network/).
   The other computer runs a small program,
-  [this fork of OS Services](https://github.com/romnn/os-services).
+  [this fork of OS Services](https://github.com/romnn/os-services), and lets in only viewers that you
+  paired with it.
   Choose this for Linux, a Mac or Windows 11.
   After a restart, you have to sign in at that computer first.
 - **Through a [JetKVM](https://jetkvm.com)**, a small device that you plug into the other computer.
@@ -76,7 +78,7 @@ Not for:
   [does not play on Bluetooth](https://romnn.github.io/jetkvm-desktop-rs/docs/help/jetkvm-sound/).
   The direct way has neither limit.
 - **Several viewers at once.**
-  Each of the two ways has one, and the last one to connect takes its place.
+  Each of the two ways has one.
 
 ## Install
 
@@ -110,14 +112,12 @@ Nobody has used the viewer on [some of these systems](#not-tried-yet) yet.
 
 ## Connect directly
 
-> [!WARNING]
-> Once OS Services runs with `--serve`, every computer in your Tailscale network can see and control
-> the other computer, without a password.
-> To allow only your own devices, see
-> [Who can connect](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/who-can-connect/) first.
+You pair the two computers once, with a code.
+After that, one click connects, and [nobody else can](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/who-can-connect/).
 
 1. Install [Tailscale](https://tailscale.com/download) on both computers, and sign in to the same
    network.
+   [At home, it also works without](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/local-network/).
 
 2. On the other computer, install OS Services.
 
@@ -168,18 +168,17 @@ Nobody has used the viewer on [some of these systems](#not-tried-yet) yet.
    [two permissions](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/mac/).
    Allow both, and run the command again.
 
+   On each system, the command shows a code, which is valid for two minutes, and how to get another
+   one.
+
 4. On your computer, start the viewer:
 
    ```bash
    jetkvm-desktop
    ```
 
-   Choose the other computer under **Found**.
-   If it is not there, give its name in Tailscale:
-
-   ```bash
-   jetkvm-desktop office
-   ```
+   Choose the other computer under **Found**, and type the code.
+   If it is not there, enter its name in Tailscale, such as `office`.
 
 If there is no picture, see
 [Troubleshooting](https://romnn.github.io/jetkvm-desktop-rs/docs/help/troubleshooting/).

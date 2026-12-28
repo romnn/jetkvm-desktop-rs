@@ -1,29 +1,222 @@
 ---
 title: Who can connect
-description: "The service asks for no password. Which computers can see and control yours, the Tailscale rule that allows only your own devices, and what the service refuses."
+description: "Only a viewer that you paired with the computer can connect: how to pair one, how to see and remove them, and what a stranger in the network can learn and disturb."
 weight: 1
 ---
 
 # Who can connect
 
+Only a viewer that you paired with the other computer can see and control it.
+That holds in every network, in Tailscale too, and no setting turns it off.
+
+You pair the two once: the other computer shows a code, and you type it into the viewer.
+From then on, they recognize each other.
+
 > [!WARNING]
-> As soon as OS Services runs for a direct connection, every computer in your Tailscale network can see and control the other computer, without a password.
+> A paired viewer can do nearly all that you can do at that computer.
+> So pair only devices of people whom you would let sit at it.
 
-Such a computer can also:
+It can:
 
-- read and replace the clipboard
-- send files
-- hear the sound
-- on Linux, talk to programs
-- with [`--terminal`]({{< ref "/docs/use/terminal.md" >}}), open a shell as you, also while the screen is locked
+- see the screen, type and click
+- hear the sound, and on Linux talk to programs
+- read and replace the clipboard, and send files
+- with [`allow-terminal`]({{< ref "/docs/use/terminal.md" >}}), open a shell as you, also while the screen is locked
 
 Nothing on the screen of the other computer tells that a viewer is connected.
-The [log]({{< ref "/docs/run/logs.md" >}}) names each one.
+The [log]({{< ref "/docs/run/logs.md" >}}) has each connection.
 
-## Allow only your own devices
+## Pair a viewer
 
-Tailscale encrypts the connection, and its [access controls](https://tailscale.com/kb/1018/acls) decide who reaches the service.
-This rule allows only your own devices:
+1. On the other computer, show a code.
+   The setup shows the first one by itself, and this command another one, also over SSH:
+
+   {{< tabs group="other-computer" >}}
+   {{< tab name="linux" label="Linux" >}}
+
+   ```sh
+   # With Homebrew
+   ipkvm-os-services --pair
+
+   # With the AppImage
+   ~/.local/share/ipkvm-os-services/app/AppRun --pair
+   ```
+
+   {{< /tab >}}
+   {{< tab name="windows" label="Windows" >}}
+
+   ```powershell
+   & "$env:LOCALAPPDATA\IP-KVM OS Services\ipkvm-os-services.exe" --pair
+   ```
+
+   {{< /tab >}}
+   {{< tab name="mac" label="Mac" >}}
+
+   ```sh
+   ipkvm-os-services --pair
+   ```
+
+   {{< /tab >}}
+   {{< /tabs >}}
+
+   It prints a code of eight digits, such as `4821 5093`, which is valid for two minutes, three tries and one viewer.
+
+2. On your computer, start `jetkvm-desktop`, choose the other computer under **Found**, and type the code.
+
+The picture appears, and next time one click connects.
+
+- **From a terminal or a script,** this pairs without a window:
+
+  ```sh
+  jetkvm-desktop machine pair office 48215093
+  ```
+
+  It prints `paired with office`, or else why not, such as `the code is wrong`.
+
+- **For several computers of your own,** you can write the keys into the settings, and [need no code]({{< ref "/docs/direct/without-codes.md" >}}).
+
+## See and remove viewers
+
+On the other computer, this lists who can connect:
+
+```console
+$ ipkvm-os-services --list-viewers
+studio  pair_u7Xc…  from the settings
+laptop  pair_Zk3p…  by a code
+```
+
+- **`by a code`:** remove it with its name.
+
+  ```sh
+  ipkvm-os-services --forget-viewer laptop
+  ```
+
+- **`from the settings`:** delete its line in [the settings of OS Services]({{< ref "/docs/settings/os-services.md" >}}).
+
+A viewer that is connected at that moment is disconnected about a second later.
+
+On Windows and with the AppImage, write [the full path of the program]({{< ref "/docs/run/start.md#where-the-program-is" >}}) in place of `ipkvm-os-services`.
+
+**In the viewer,** the cross beside a computer under **Saved** forgets that computer.
+The computer still knows the viewer then, so remove it there too.
+
+### A viewer that you no longer trust
+
+A laptop that was stolen is one, or a device that somebody else used while it was paired.
+
+1. Remove it, as above, on every computer that knows it.
+
+2. Give each of those computers a new key.
+   Whoever could type there, or had a shell, can have copied the old one, and could pretend to be that computer.
+   Delete the key and start the service again:
+
+   {{< tabs group="other-computer" >}}
+   {{< tab name="linux" label="Linux" >}}
+
+   ```sh
+   rm ~/.local/share/ipkvm-os-services/key
+   systemctl --user restart ipkvm-os-services-direct
+   ```
+
+   {{< /tab >}}
+   {{< tab name="windows" label="Windows" >}}
+
+   ```powershell
+   Remove-Item "$env:LOCALAPPDATA\ipkvm-os-services\key"
+   & "$env:LOCALAPPDATA\IP-KVM OS Services\ipkvm-os-services.exe" `
+     --install-service --serve
+   ```
+
+   {{< /tab >}}
+   {{< tab name="mac" label="Mac" >}}
+
+   ```sh
+   rm ~/Library/Application\ Support/ipkvm-os-services/key
+   ipkvm-os-services --install-service --serve
+   ```
+
+   {{< /tab >}}
+   {{< /tabs >}}
+
+3. Pair your other viewers with it again.
+   Each says **This may not be office**, as the key is another one: choose **Pair Again**.
+   Where the key stands in [the viewer's settings]({{< ref "/docs/settings/reference.md#in-the-settings-file" >}}), change it there.
+
+What the viewer has seen or copied before stays with whoever has it, so change the passwords that were within its reach.
+
+## Keys and files
+
+Each of the two programs makes a key pair for itself when it first needs one, and uses it for nothing else.
+Neither touches your SSH keys.
+
+- **The private key** proves who the program is, and stays in the file `key`.
+  Whoever has a copy of it is that device for all others, so never copy it to another computer: each makes its own.
+- **The public key** is a text such as `pair_u7Xc…`, and no secret.
+  `--print-key` prints it, in both programs.
+
+Each has a folder of its own, which only you can open:
+
+| System | `jetkvm-desktop`, on your computer | OS Services, on the other one |
+| --- | --- | --- |
+| Linux | `~/.local/share/jetkvm-desktop` | `~/.local/share/ipkvm-os-services` |
+| Mac | `~/.local/share/jetkvm-desktop` | `~/Library/Application Support/ipkvm-os-services` |
+| Windows | `%APPDATA%\jetkvm-desktop` | `%LOCALAPPDATA%\ipkvm-os-services` |
+
+- **`key`** is the private key.
+- **`paired.toml`** has whom a code paired.
+  Only the program writes it.
+- **`code`,** only for OS Services, is the last code that it showed.
+
+What you write yourself stands in the settings, [of the viewer]({{< ref "/docs/settings/file.md" >}}) and [of OS Services]({{< ref "/docs/settings/os-services.md" >}}), which no program changes for this.
+
+## What a stranger can learn and disturb
+
+A stranger is anybody who reaches the service and is not paired.
+In Tailscale, that is every computer in your network, with all programs and containers on it.
+If you turned on [`reachable-from-local-network`]({{< ref "/docs/direct/local-network.md" >}}), it is every device in the same home, office or hotel network too.
+
+**They learn:**
+
+- that OS Services runs there, and its version
+- the name of the computer and its public key, by which they recognize it in another network
+- whether a code is valid at the moment
+
+They are not told which viewers are paired, or whether one is connected.
+
+**They can disturb,** for as long as they keep trying:
+
+- No other viewer gets through while they hold all connections that the service takes at a time.
+  Whoever is connected already stays.
+- Nobody can pair with a code while they use up its three tries.
+  Viewers [in the settings]({{< ref "/docs/direct/without-codes.md" >}}) need no code.
+
+**They cannot** see, hear or control anything, show a dialog on the computer, or leave anything there but lines in its log.
+
+### What remains
+
+- **Guessing** has 3 chances in 100 million, for each code that the computer shows.
+- **Somebody who listens in the network** gets the names, the public keys and the addresses.
+  The picture, the sound and your input are encrypted, and what they hear of a pairing does not help them to find the code.
+- **Somebody between the two computers** can break a connection, or have the viewer show a wrong reason.
+  That lets nobody in.
+- **Every program that runs as you,** on either computer, can read the keys, and so can whoever uses your account.
+- **A JetKVM at the other computer** is another way in.
+  Whoever connects to that sees and controls the computer at the same time, so [give it a password]({{< ref "/docs/jetkvm/connect.md#the-password" >}}).
+
+[ADR 38](https://github.com/romnn/jetkvm-desktop-rs/blob/main/adr/0038-each-side-knows-the-other-by-its-key.md) specifies how the two programs do this.
+
+## In which networks
+
+- **Tailscale:** the service listens at port 8080 of the computer's address there, and needs no setting.
+- **The local network:** only with [`reachable-from-local-network`]({{< ref "/docs/direct/local-network.md" >}}), and then in every network that the computer joins, but only for the computers in the same one.
+
+It takes no connections from the same computer or from web pages.
+With Tailscale's [userspace networking](https://tailscale.com/docs/concepts/userspace-networking), which has no network interface, it only waits.
+
+### Allow fewer computers in Tailscale
+
+This is a second lock, and keeps the strangers away too.
+Tailscale's [access controls](https://tailscale.com/kb/1018/acls) decide which computers reach the service, and this rule allows only your own devices:
 
 ```json
 {
@@ -39,55 +232,4 @@ Rules only add to each other, so two things belong into the same edit:
   This one has no effect until then.
 - **Add rules for the other connections that you need,** such as SSH and a JetKVM, or you lock yourself out.
 
-A device with a [tag](https://tailscale.com/kb/1068/tags) belongs to no user, so the rule above leaves it out.
-
-## Who shares an address
-
-The service cannot tell apart who uses an address of the network.
-So once a computer may connect, all of these can:
-
-- every program and every user on it
-- every container on it, which Docker by default lets out under the address of the computer
-- every device in a network whose router passes connections on under its own address
-
-Give a [tag](https://tailscale.com/kb/1068/tags) to a server whose programs or containers must not reach your desktop.
-
-A JetKVM at the other computer is another way in: whoever connects to that sees and controls the computer at the same time.
-
-## What the service refuses
-
-Who in your Tailscale network can connect is up to Tailscale.
-Besides that, the service refuses:
-
-- to listen on any other address, such as one of the local network
-- connections from other users of the same computer
-- connections from web pages
-- on Linux, everything that does not come in through Tailscale's network interface, `tailscale0`
-
-Tailscale needs a network interface on the computer: with its [userspace networking](https://tailscale.com/docs/concepts/userspace-networking), the service only waits.
-When you switch Tailscale to another network, its computers can connect, and those of the one before cannot.
-
-While your service does not run, another user of the computer can listen at its port, and a viewer cannot tell the difference.
-
-### On Windows
-
-The service knows Tailscale's network interface by the ID that Tailscale gives it.
-With its default network settings, Windows drops packets for its address that come in elsewhere.
-No other program can listen at the same address and port while the service has them open.
-
-If you turned on that Windows forwards packets for other computers, it takes them, and the service refuses every viewer that it would not answer through Tailscale.
-As a subnet router or an exit node, Tailscale does not turn that on.
-
-The service decides this when a viewer comes.
-If on such a computer only the way to that viewer changes later, for example because you remove its computer from the network, the packets of the open connection can go to the local network until the service notices the loss.
-The one time that we tried it, that took 13 seconds.
-
-Nobody there can read the picture, the sound or the input, which are encrypted, or take control.
-The packets that only check the connection are signed, but not encrypted.
-
-### On a Mac
-
-A Mac has no name for Tailscale's interface to go by.
-There the service listens at the address of the first `utun` interface that has one in Tailscale's range `fd7a:115c:a1e0::/48`.
-
-With its default network settings, macOS drops packets for that address that come in elsewhere, unless the Mac forwards packets for other computers.
+A device with a [tag](https://tailscale.com/kb/1068/tags) belongs to no user, so this rule leaves it out.

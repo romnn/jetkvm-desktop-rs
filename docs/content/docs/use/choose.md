@@ -16,18 +16,31 @@ With `JETKVM_ADDRESS` set, it connects there and does not open this window.
 
 ## The list
 
-- **Connections** are those of your [settings file]({{< ref "/docs/settings/file.md" >}}).
-  One is **Not reachable** when neither of its addresses answers.
-- **Found** has what answered since the window opened:
-  - JetKVMs on your local network, at port 80.
-    In a large network, the viewer asks only the 254 addresses around its own.
-  - JetKVMs and computers in your Tailscale network, at the ports 80 and 8080.
-    For that, `tailscale status --json` has to work on your computer.
+- **Saved** has the computers that you paired, and the connections of your [settings file]({{< ref "/docs/settings/file.md" >}}).
+  A click connects.
+  One is **Not reachable** when nothing answers at its addresses.
+- **Found** has what answered since the window opened, in your local network and in Tailscale:
+  - **Pair** stands beside a computer with OS Services that does not know this viewer yet.
+    A click asks for [the code]({{< ref "/docs/direct/who-can-connect.md#pair-a-viewer" >}}) that the other computer shows.
+  - **JetKVM** stands beside a JetKVM.
 - **The field at the bottom** takes any other address, such as one in another network or with another port.
 
 The viewer looks again every 30 seconds.
 What you turn off stays under **Found**, and the next search marks it **Not reachable**.
-What is in both networks is there twice.
+A computer that is in both networks is there once.
+
+- **In the local network,** a computer with OS Services answers only if [its owner allowed that]({{< ref "/docs/direct/local-network.md" >}}).
+  In a large network, the viewer asks only the 254 addresses around its own.
+- **In Tailscale,** the viewer finds something only if `tailscale status --json` works on your computer.
+
+### Forget a computer
+
+Move the pointer over a computer under **Saved**, click the cross, and then **Forget**.
+To connect again, you need a new code.
+
+This changes only your side.
+[Remove the viewer]({{< ref "/docs/direct/who-can-connect.md#see-and-remove-viewers" >}}) on the other computer too, if it is not to connect any more.
+A computer whose key is in your settings goes only from there, and the viewer names the file.
 
 ## Addresses
 
@@ -55,7 +68,10 @@ jetkvm-desktop office:9000
 
 **A connection in the settings file** goes by [its own name]({{< ref "/docs/settings/file.md#names-for-your-connections" >}}), which wins over a computer that has the same one.
 
-The viewer speaks plain HTTP only, which a JetKVM serves by default, and refuses an `https://` address.
+**A computer that you paired** goes by the name that the list shows under **Saved**.
+If its address has changed since, choose it in the list, which recognizes it at the new one.
+
+The viewer speaks plain HTTP only, which a JetKVM serves by default, so leave out `https://`.
 
 ## Names
 

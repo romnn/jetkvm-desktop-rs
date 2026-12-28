@@ -1,12 +1,12 @@
 ---
 title: Connect directly
-description: "Show and control another computer straight over Tailscale, without a device in between, and what to expect there."
+description: "Show and control another computer straight over Tailscale or your home network, without a device in between, and what to expect there."
 weight: 2
 ---
 
 # Connect directly
 
-The viewer shows and controls another computer straight over [Tailscale](https://tailscale.com), and no device in between has to pass the picture on.
+The viewer shows and controls another computer straight over [Tailscale](https://tailscale.com) or your home network, and no device in between has to pass the picture on.
 For that, the other computer runs [this fork of OS Services](https://github.com/romnn/os-services), which these pages also call the service.
 The [original](https://github.com/jetkvm/os-services) takes no direct connections.
 
@@ -14,13 +14,16 @@ The [original](https://github.com/jetkvm/os-services) takes no direct connection
 
 ## Set up the other computer
 
-The service asks for no password.
-Read [who can connect]({{< ref "/docs/direct/who-can-connect.md" >}}) first.
-Then one page goes from nothing to the first picture:
+One page goes from nothing to the first picture, over Tailscale:
 
 - **[Linux]({{< ref "/docs/direct/linux.md" >}})**, or [Linux without a desktop environment, or over SSH]({{< ref "/docs/direct/linux-ssh.md" >}})
 - **[Windows]({{< ref "/docs/direct/windows.md" >}})** 11
 - **[Mac]({{< ref "/docs/direct/mac.md" >}})** with macOS 12.3 or later
+
+These two do it in another way:
+
+- **[At home, without Tailscale]({{< ref "/docs/direct/local-network.md" >}}),** where both computers are in the same network
+- **[Your own computers, without a code]({{< ref "/docs/direct/without-codes.md" >}}),** where a dotfile manager or a script has your settings
 
 ## What the other computer needs
 
@@ -32,8 +35,8 @@ Then one page goes from nothing to the first picture:
 
 ## What to expect
 
-- **It asks for no password.**
-  Tailscale decides [who can connect]({{< ref "/docs/direct/who-can-connect.md" >}}).
+- **You pair the two computers once,** with a code that the other one shows.
+  Nobody else [can connect]({{< ref "/docs/direct/who-can-connect.md" >}}).
 - **The keyboard and the mouse** need one more step on a Wayland desktop, and a permission on a Mac.
   Until then, the settings in [the side window]({{< ref "/docs/use/keyboard-and-mouse.md#the-side-window" >}}) say how to allow them.
 - **Windows keeps some things to itself,** such as its lock screen.
@@ -45,9 +48,20 @@ Then one page goes from nothing to the first picture:
 
 [Use it]({{< ref "/docs/use" >}}) says what works then, from the keyboard to the microphone.
 
-## When somebody else connects
+## When somebody else is connected
 
-OS Services serves one viewer at a time, and the last one to connect wins.
-The picture then stops, and <kbd>Reconnect</kbd> takes the computer back.
+OS Services serves one viewer at a time.
+If `laptop` is connected to `office`, the next viewer says so, and asks:
+
+{{< window "take-over" "The viewer says that laptop is connected to office, with the buttons Take Over and Cancel" >}}
+
+- **Take Over** connects you, and `laptop` is disconnected.
+- **Cancel** changes nothing.
+
+On `laptop`, the picture then stops, and the viewer says who took over.
+**Take Back** there takes the computer back.
+
+A viewer that connects again by itself, as after a break in the network, never takes over from another one.
+It says who is connected instead, and asks when you press <kbd>Reconnect</kbd>.
 
 Someone at a JetKVM on that computer still sees and controls it while you are connected directly.

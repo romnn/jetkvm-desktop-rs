@@ -1,0 +1,12 @@
+{{- /* A picture of one of the app's windows, which follows the scheme of the page:
+       {{< window "pairing-code" "What it shows" >}}. */ -}}
+{{- $name := .Get 0 }}
+{{- $alt := .Get 1 }}
+{{- $size := images.Config (printf "screenshots/%s.png" $name) }}
+{{- $html := "" }}
+{{- range $scheme, $file := dict "light" (printf "%s-light" $name) "dark" $name }}
+  {{- $source := printf "screenshots/%s.png" $file | relURL }}
+  {{- /* Two of its pixels are one point of the window. */}}
+  {{- $html = printf `%s<img class="picture--%s" src="%s" alt="%s" width="%d" height="%d">` $html $scheme $source (htmlEscape $alt) (div $size.Width 2) (div $size.Height 2) }}
+{{- end }}
+{{- partial "recto/nested.html" (dict "shortcode" . "html" (safeHTML (printf `<span class="window">%s</span>` $html))) }}
