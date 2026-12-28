@@ -425,7 +425,10 @@ pub enum ConnectError {
     #[error("no OS Services answers there")]
     NoComputer,
     /// A computer answers where a JetKVM has to be.
-    #[error("a computer with OS Services answers there, not a JetKVM")]
+    #[error(
+        "a computer with OS Services answers there, not a JetKVM; \
+         in the settings, its address belongs under `direct`"
+    )]
     NoJetKvm,
     /// This viewer does not know the computer that answers.
     #[error("this viewer does not know the computer")]

@@ -211,7 +211,8 @@ impl Switch {
     }
 
     fn put_in_use(&mut self, way: Way, standby: Standby) {
-        tracing::info!(?way, "the way to the target is in use");
+        // Without a JetKVM, the computer has that way.
+        tracing::info!(to = ?standby.session.kind(), "the way to the target is in use");
         let Standby {
             session,
             output,

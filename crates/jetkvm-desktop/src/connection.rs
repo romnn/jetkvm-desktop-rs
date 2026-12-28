@@ -382,7 +382,6 @@ impl Link<'_> {
     /// the login.
     /// If it is gone by then, so is the attempt, and the next one finds out anew who answers.
     async fn attempt(&mut self, login: &mut Option<Login>) -> Ended {
-        let way = self.way;
         let session = match self.session(self.destination.clone(), login).await {
             Err(ConnectError::PasswordRequired { device }) => {
                 self.failure = None;
@@ -413,7 +412,9 @@ impl Link<'_> {
         let next = match session {
             Ok(ended) => return ended,
             Err(err) => {
-                tracing::warn!(?way, reason = %error_chain(&err), "connecting failed");
+                let to = self.destination.addresses.iter().map(ToString::to_string);
+                let to: Vec<_> = to.collect();
+                tracing::warn!(?to, reason = %error_chain(&err), "connecting failed");
                 self.next_after_failure(err).await
             }
         };
