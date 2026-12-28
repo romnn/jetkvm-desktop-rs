@@ -11,11 +11,18 @@ const LETTER: f32 = 17.0;
 const PADDING: f32 = 16.0;
 
 /// What stands in the question for the password, which goes on until the JetKVM has let this viewer in.
-#[derive(Debug, Default)]
-pub struct Password {
-    typed: String,
-    /// Whether the JetKVM checks a password, for which as many letters stand in `typed`.
-    checking: bool,
+#[derive(Debug)]
+pub enum Password {
+    /// The user has typed this much of one.
+    Typing(String),
+    /// The JetKVM checks one of this many letters.
+    Checking { letters: usize },
+}
+
+impl Default for Password {
+    fn default() -> Self {
+        Self::Typing(String::new())
+    }
 }
 
 /// What the JetKVM says to a password.
@@ -32,18 +39,18 @@ pub enum Gate {
 impl Password {
     /// Whether the user has begun to type.
     pub fn is_typed(&self) -> bool {
-        !self.typed.is_empty() && !self.checking
+        matches!(self, Self::Typing(typed) if !typed.is_empty())
     }
 
     /// Whether the JetKVM checks a password from here.
     pub fn is_checking(&self) -> bool {
-        self.checking
+        matches!(self, Self::Checking { .. })
     }
 
     /// Takes it that the check is over.
     pub fn checked(&mut self) {
-        if std::mem::take(&mut self.checking) {
-            self.typed.clear();
+        if self.is_checking() {
+            *self = Self::default();
         }
     }
 
@@ -73,7 +80,7 @@ impl Password {
             // A reason with a path in it takes more than two lines.
             ui.add_space((top + NOTE - ui.cursor().top()).max(16.0));
 
-            let ready = matches!(gate, Gate::Open { .. }) && !self.typed.is_empty();
+            let ready = matches!(gate, Gate::Open { .. }) && self.is_typed();
             let look = if ready { accented(palette) } else { *palette };
             let button = middle(ui);
             let pressed = press(ui, button, id.with("log in"), "Log In", ready, &look);
@@ -82,16 +89,27 @@ impl Password {
             }
             // The field's undo history holds what was typed, in plain text.
             ui.data_mut(|data| data.remove::<egui::text_edit::TextEditState>(id.with("field")));
-            self.checking = true;
-            let letters = "•".repeat(self.typed.chars().count());
-            Some(std::mem::replace(&mut self.typed, letters))
+            let Self::Typing(typed) = self else {
+                return None;
+            };
+            let typed = std::mem::take(typed);
+            let letters = typed.chars().count();
+            *self = Self::Checking { letters };
+            Some(typed)
         })
     }
 
     /// Draws the field, which has the keyboard while the JetKVM takes a password; returns whether the
     /// user ended it with the Enter key.
     fn field(&mut self, ui: &mut Ui, id: Id, gate: &Gate, palette: &Palette) -> bool {
-        let open = matches!(gate, Gate::Open { .. });
+        let mut letters;
+        let (typed, open) = match self {
+            Self::Typing(typed) => (typed, matches!(gate, Gate::Open { .. })),
+            Self::Checking { letters: count } => {
+                letters = "•".repeat(*count);
+                (&mut letters, false)
+            }
+        };
         ui.add_space(16.0);
         let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), FIELD.y), Sense::hover());
         let rect = Rect::from_center_size(row.center(), FIELD);
@@ -99,7 +117,7 @@ impl Password {
             .rect_filled(rect, CornerRadius::same(10), palette.raised);
         let inside = rect.shrink2(vec2(PADDING, 0.0));
         let ink = if open { palette.ink } else { palette.quiet };
-        let field = egui::TextEdit::singleline(&mut self.typed)
+        let field = egui::TextEdit::singleline(typed)
             .id(id)
             .password(true)
             .frame(egui::Frame::NONE)
@@ -159,7 +177,7 @@ mod tests {
         }
     }
 
-    /// The Enter key sends a password once, of which nothing stays in the window but its length, and the
+    /// The Enter key sends a password once, of which only the length stays in the window, and the
     /// field is empty for the next one.
     #[gtest]
     fn a_password_is_sent_once() {
@@ -169,7 +187,10 @@ mod tests {
             window.enter(&OPEN, "open says me"),
             some(eq("open says me"))
         );
-        expect_that!(window.password.typed, eq(&"•".repeat(12)));
+        expect_that!(
+            window.password,
+            matches_pattern!(Password::Checking { letters: eq(&12) })
+        );
         expect_that!(window.enter(&Gate::Checking, "more"), none());
 
         window.password.checked();

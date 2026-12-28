@@ -190,7 +190,7 @@ impl ApplicationHandler<UserEvent> for Stages<'_> {
         match (&mut self.stage, event) {
             (Stage::Pick(picker), UserEvent::Search(finding)) => picker.on_finding(finding),
             (Stage::Pick(picker), UserEvent::PairingEnded) => picker.redraw(),
-            (Stage::Pick(picker), UserEvent::Forgotten(outcome)) => picker.on_forgotten(outcome),
+            (Stage::Pick(picker), UserEvent::Forgotten) => picker.on_forgotten(),
             (Stage::View(viewer), event) => viewer.app.user_event(event_loop, event),
             (Stage::Pick(_), event) => tracing::debug!(?event, "an event before the viewer"),
         }

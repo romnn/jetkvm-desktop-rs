@@ -18,7 +18,6 @@ use egui::Key;
 use futures_util::future::join_all;
 use jetkvm_desktop_client::address::{AddressError, DeviceAddress};
 use jetkvm_desktop_client::discovery::{self, Machine};
-use jetkvm_desktop_client::pairing::PublicKey;
 use tokio::task::AbortHandle;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
@@ -26,13 +25,13 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::Window;
 
 use crate::config::{Config, Listed, Target};
-use crate::connection::error_chain;
-use crate::pairing::{Before, Forgotten, KnownBy, KnownKey, Partner};
-use crate::question::{Dialog, Exchange, Outcome, Question};
+use crate::connection::{brief, error_chain};
+use crate::pairing::{Before, KnownBy, KnownKey, Partner};
+use crate::question::{Dialog, Forgetting, Outcome, Question, Work};
 use crate::side::canvas::{Acquired, Canvas};
 use crate::side::snapshot::sentence;
 use crate::side::theme::{self, Palette};
-use crate::{UserEvent, WindowProxy, graphics};
+use crate::{UserEvent, graphics};
 use list::{Pick, View};
 use machines::{Machines, Selected};
 
@@ -87,19 +86,11 @@ impl Drop for Picker<'_> {
     }
 }
 
-/// A question about a computer of the list, and what the answer is for.
+/// A question about a computer of the list.
 struct Asking {
     dialog: Dialog,
-    purpose: Purpose,
-}
-
-enum Purpose {
-    /// To connect to a computer that was found, and is saved with the pairing.
-    Found,
-    /// To connect to the computer of this connection.
-    Saved(Box<Target>),
-    /// To forget the computer with this key.
-    Forget(PublicKey),
+    /// The connection that the computer is paired for, unless the pairing makes a new one.
+    target: Option<Box<Target>>,
 }
 
 /// The window while it is open.
@@ -163,30 +154,16 @@ impl<'a> Picker<'a> {
         self.redraw();
     }
 
-    /// Takes what came of forgetting a computer, and says so where it stays known.
-    pub fn on_forgotten(&mut self, outcome: Result<Forgotten, String>) {
-        match outcome {
-            Ok(Forgotten::Removed) => self.look_again(),
-            Ok(Forgotten::Settings { file }) => {
-                let asked = self.asking.take();
-                self.look_again();
-                self.asking = asked.map(|Asking { dialog, purpose }| {
-                    let question = Question::Forget(KnownBy::Settings { file });
-                    let dialog = Dialog::new(dialog.name().to_owned(), question);
-                    Asking { dialog, purpose }
-                });
-            }
-            Err(reason) => {
-                self.asking = None;
-                self.view.problem = Some(sentence(&reason));
-            }
-        }
+    /// Shows the connections there are after one was forgotten.
+    pub fn on_forgotten(&mut self) {
+        self.look_again();
         self.redraw();
     }
 
-    /// Goes to the list with the connections there are now, and looks for them.
+    /// Lists the connections there are now, and looks for them.
+    ///
+    /// A question that stands keeps its own computer.
     fn look_again(&mut self) {
-        self.asking = None;
         let Listed {
             targets,
             paired,
@@ -195,7 +172,7 @@ impl<'a> Picker<'a> {
         self.machines.problem = problem.map(|err| {
             // What a parser found is several lines, which belong in the log.
             tracing::error!("the paired computers are missing: {err:#}");
-            sentence(&err.to_string())
+            sentence(&brief(&err))
         });
         let search = search(targets.clone(), self.proxy.clone());
         self.machines.connect(targets, &paired);
@@ -251,9 +228,9 @@ impl<'a> Picker<'a> {
             Some(Asking { dialog, .. }) => {
                 let palette = Palette::of(ui.ctx().theme());
                 ui.painter().rect_filled(ui.max_rect(), 0, palette.surface);
-                let begin = |options| {
+                let begin = |task| {
                     let keyring = self.config.keyring().clone();
-                    Exchange::begin(options, keyring, &self.runtime, self.proxy.clone().into())
+                    Work::begin(task, keyring, &self.runtime, self.proxy.clone().into())
                 };
                 outcome = dialog.show(ui.ctx(), &palette, begin).or(outcome.take());
             }
@@ -301,7 +278,7 @@ impl<'a> Picker<'a> {
                 Some(Selected::JetKvm(address)) => {
                     return Next::Connect(Box::new(self.config.jetkvm_at(address)));
                 }
-                Some(Selected::Saved { target, .. }) if self.is_saved(&target) => {
+                Some(Selected::Saved { target, .. }) if self.is_known(&target) => {
                     return Next::Connect(target);
                 }
                 // Another viewer has forgotten it meanwhile.
@@ -310,11 +287,11 @@ impl<'a> Picker<'a> {
             },
             Pick::Pair(row) => {
                 self.asking = self.machines.selected(row).and_then(|selected| {
-                    let (name, addresses, purpose) = match selected {
-                        Selected::Computer { name, addresses } => (name, addresses, Purpose::Found),
+                    let (name, addresses, target) = match selected {
+                        Selected::Computer { name, addresses } => (name, addresses, None),
                         Selected::Saved { target, .. } => {
                             let addresses = target.route.to_computer().addresses.clone();
-                            (target.route.name.clone(), addresses, Purpose::Saved(target))
+                            (target.route.name.clone(), addresses, Some(target))
                         }
                         Selected::JetKvm(_) => return None,
                     };
@@ -323,7 +300,7 @@ impl<'a> Picker<'a> {
                         before: Before::Nothing,
                     };
                     let dialog = Dialog::new(name, Question::pair(partner, None));
-                    Some(Asking { dialog, purpose })
+                    Some(Asking { dialog, target })
                 });
             }
             Pick::Forget(row) => {
@@ -331,11 +308,18 @@ impl<'a> Picker<'a> {
                     && let Some(KnownKey { key, by }) = target.route.to_computer().whom.key()
                 {
                     // What a code made known goes first, whatever the settings say too.
-                    let by = if is_paired { KnownBy::Code } else { by.clone() };
-                    let question = Question::Forget(by);
+                    let question = match by {
+                        KnownBy::Settings { file } if !is_paired => {
+                            Question::Declared { file: file.clone() }
+                        }
+                        _ => Question::Forget {
+                            key: *key,
+                            state: Forgetting::Asked,
+                        },
+                    };
                     self.asking = Some(Asking {
                         dialog: Dialog::new(target.route.name.clone(), question),
-                        purpose: Purpose::Forget(*key),
+                        target: None,
                     });
                 }
             }
@@ -344,44 +328,30 @@ impl<'a> Picker<'a> {
         Next::Ask
     }
 
-    /// Whether the connection of a row is still the one that the user saw there.
-    fn is_saved(&self, target: &Target) -> bool {
-        let Listed { targets, .. } = self.config.connections();
-        targets.iter().any(|saved| {
-            saved.route.name == target.route.name
-                && saved.route.to_computer().whom == target.route.to_computer().whom
-        })
+    /// Whether this viewer still knows the computer of a row, where only a code made it known.
+    fn is_known(&self, target: &Target) -> bool {
+        match target.route.to_computer().whom.key() {
+            Some(KnownKey {
+                key,
+                by: KnownBy::Code,
+            }) => self.config.keyring().is_paired(key).unwrap_or(false),
+            _ => true,
+        }
     }
 
     /// Goes on with what came of the dialog.
     fn decide(&mut self, outcome: Outcome) -> Next {
-        let purpose = match outcome {
-            Outcome::Forget => self.asking.as_ref().map(|asking| &asking.purpose),
-            _ => None,
-        };
-        if let Some(Purpose::Forget(key)) = purpose {
-            let key = *key;
-            let keyring = self.config.keyring().clone();
-            let proxy = self.proxy.clone();
-            // The question stays until that is done.
-            self.runtime.spawn_blocking(move || {
-                let forgotten = keyring.forget(&key);
-                let outcome = forgotten.map_err(|err| error_chain(err.as_ref()));
-                WindowProxy::from(proxy).tell(UserEvent::Forgotten(outcome));
-            });
-            return Next::Ask;
-        }
         let asked = self.asking.take();
         self.redraw();
         let Outcome::Paired(computer) = outcome else {
             return Next::Ask;
         };
-        Next::Paired(match asked.map(|asked| asked.purpose) {
-            Some(Purpose::Saved(mut target)) => {
+        Next::Paired(match asked.and_then(|asked| asked.target) {
+            Some(mut target) => {
                 target.route.expect(computer.key);
                 target
             }
-            _ => Box::new(self.config.just_paired(&computer)),
+            None => Box::new(self.config.just_paired(&computer)),
         })
     }
 }

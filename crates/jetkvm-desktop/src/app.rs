@@ -5,7 +5,6 @@
 //! Every key release reaches the target regardless, so a key pressed before the focus
 //! moved is never left held there.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -28,13 +27,12 @@ use winit::event::{
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::KeyCode;
 use winit::window::{Window, WindowId};
-use zeroize::Zeroizing;
 
 use crate::audio::SessionAudio;
 use crate::audio::microphone::{Light, Microphone};
 use crate::config::Settings;
 use crate::connection::{self, Answer, Decision, Pending, Status, Why};
-use crate::guest::{self, ClipboardSync, Problem, Secret, Services, Transfer};
+use crate::guest::{self, ClipboardSync, FileDrop, Problem, Refusal, Services, Transfer};
 use crate::hud::Hud;
 use crate::input::ScrollAccumulator;
 use crate::keymap;
@@ -42,7 +40,7 @@ use crate::machine::{Machine, Picked};
 use crate::measure::{Counts, Latency, Meter, Shown, Timing, milliseconds};
 use crate::notices::{Message, Notices};
 use crate::pipeline::{DecoderOutput, Fate, PictureReport, ReadyFrame};
-use crate::question::{Dialog, Exchange, Gate, Outcome, Password, Question};
+use crate::question::{Dialog, Gate, Outcome, Password, Question, Work};
 use crate::reach::{Drag, Reach};
 use crate::route::Route;
 use crate::side::history::{History, Values};
@@ -128,8 +126,8 @@ pub struct App {
     changes: mpsc::UnboundedSender<Settings>,
     /// The settings file that does not have them all, and why, if that is so.
     settings_unsaved: Option<String>,
-    /// The files of the drop that the window is being told about, one after the other.
-    dropped: Vec<PathBuf>,
+    /// The drop that the window is being told about, one file after the other.
+    dropped: Option<FileDrop<Session>>,
     /// The files that were dropped last, and those before that were still on their way.
     transfers: Vec<Transfer>,
     next_transfer: u64,
@@ -304,7 +302,7 @@ impl App {
             tv: streaming,
             pointer: Pointer::default(),
             scroll: ScrollAccumulator::default(),
-            dropped: Vec::new(),
+            dropped: None,
             transfers: Vec::new(),
             next_transfer: 0,
             transfer_turns: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -811,25 +809,33 @@ impl App {
         self.clipboard_problem = problem;
     }
 
+    /// Begins a drop, for which it counts what the viewer does now.
+    fn begin_drop(&self) -> FileDrop<Session> {
+        FileDrop::new(self.session.as_ref(), &self.video_state, self.is_asking())
+    }
+
+    /// Takes what Wayland tells of a drop.
+    #[cfg(target_os = "linux")]
+    fn on_drop(&mut self, news: crate::wayland_drops::News) {
+        match news {
+            crate::wayland_drops::News::Began => self.dropped = Some(self.begin_drop()),
+            crate::wayland_drops::News::Files(paths) => {
+                if let Some(FileDrop { to, .. }) = self.dropped.take() {
+                    self.on_dropped_files(FileDrop { to, paths });
+                }
+            }
+        }
+    }
+
     /// Sends the files of one drop to the target, and lists what becomes of each until the next drop.
-    fn on_dropped_files(&mut self, paths: Vec<PathBuf>) {
-        let takes = match &self.session {
-            _ if self.is_asking() => Err((
-                "the viewer was waiting for your answer".into(),
-                Message::FILE_FAILED,
-            )),
-            Some(session) => guest::takes_files(&self.video_state)
-                .map(|()| session)
-                .map_err(|reason| (reason, Message::FILE_NOT_SENT)),
-            None => Err(("there is no connection".into(), Message::FILE_FAILED)),
-        };
+    fn on_dropped_files(&mut self, FileDrop { to, paths }: FileDrop<Session>) {
         if self.transfers.iter().all(|file| file.outcome.is_some()) {
             self.transfers.clear();
         }
         for path in paths {
             let id = self.next_transfer;
             self.next_transfer += 1;
-            self.transfers.push(match &takes {
+            self.transfers.push(match &to {
                 Ok(session) => guest::start_transfer(
                     id,
                     path,
@@ -838,10 +844,10 @@ impl App {
                     &self.runtime,
                     &self.proxy,
                 ),
-                Err((reason, _)) => Transfer::refused(id, &path, reason.clone()),
+                Err(Refusal { reason, .. }) => Transfer::refused(id, &path, reason.clone()),
             });
         }
-        let message = takes.map_or_else(|(_, message)| message, |_| Message::SENDING);
+        let message = to.map_or_else(|refusal| refusal.message, |_| Message::SENDING);
         self.notices.say(message, Instant::now());
     }
 
@@ -1045,8 +1051,6 @@ impl App {
         match choice {
             Choice::Reconnect | Choice::Pair | Choice::TakeBack => self.reconnect(self.shown_way()),
             Choice::LogIn(entered) => {
-                let secret = Secret::Password(Zeroizing::new(entered.clone()));
-                self.clipboard.withhold(secret);
                 if let Status::PasswordRequired { password, .. } = &mut self.statuses.jetkvm {
                     answer(password, entered);
                 }
@@ -1075,9 +1079,7 @@ impl App {
         if way == Way::JetKvm && !matches!(status, Status::Connecting { failure: None }) {
             self.password.checked();
         }
-        if self.dialog.as_ref().is_some_and(|(asked, _)| *asked == way) {
-            self.close_dialog();
-        }
+        self.dialog.take_if(|(asked, _)| *asked == way);
         if let Status::Asking(Pending { request, .. }) = &status {
             // The dialog has the keyboard and the mouse from now on.
             self.release_all();
@@ -1103,37 +1105,24 @@ impl App {
         }
     }
 
-    /// Takes the dialog away, and returns the way that it was about.
-    fn close_dialog(&mut self) -> Option<Way> {
-        let (way, dialog) = self.dialog.take()?;
-        if dialog.asks_for_code() {
-            self.clipboard.withhold(Secret::Code);
-        }
-        Some(way)
-    }
-
     /// Says that the computer was paired for this viewer, by a code that the user may have copied.
     pub fn say_paired(&mut self) {
-        self.clipboard.withhold(Secret::Code);
+        self.clipboard.withhold();
         self.say(Message::PAIRED);
     }
 
     /// Hands the connection that asked what came of the dialog.
     fn decide(&mut self, outcome: Outcome) {
-        let Some(way) = self.close_dialog() else {
+        let Some((way, _)) = self.dialog.take() else {
             return;
         };
         let decision = match outcome {
-            Outcome::Cancelled => Decision::Cancelled,
+            Outcome::Closed => Decision::Cancelled,
             Outcome::Paired(computer) => {
                 self.say(Message::PAIRED);
                 Decision::Paired(computer.key)
             }
             Outcome::TakeOver => Decision::TakeOver,
-            Outcome::Forget => {
-                tracing::error!("only the list asks whether to forget a computer");
-                Decision::Cancelled
-            }
         };
         if let Status::Asking(Pending { answer: to, .. }) = self.statuses.of_mut(way) {
             answer(to, decision);
@@ -1226,9 +1215,9 @@ impl App {
         let mut choice = None;
         let mut middle_is_free = false;
         if let Some((_, dialog)) = &mut self.dialog {
-            let begin = |options| {
+            let begin = |task| {
                 let keyring = self.route.keyring.clone();
-                Exchange::begin(options, keyring, &self.runtime, self.proxy.clone().into())
+                Work::begin(task, keyring, &self.runtime, self.proxy.clone().into())
             };
             let palette = Palette::of(egui::Theme::Dark);
             choice = dialog.show(context, &palette, begin).map(Choice::Decide);
@@ -1736,8 +1725,7 @@ impl App {
 
     pub fn about_to_wait(&mut self) {
         // By now, winit has told about every file of a drop.
-        let dropped = std::mem::take(&mut self.dropped);
-        if !dropped.is_empty() {
+        if let Some(dropped) = self.dropped.take_if(|dropped| !dropped.paths.is_empty()) {
             self.on_dropped_files(dropped);
             self.update_side();
             if let Some(view) = &self.view {
@@ -1811,7 +1799,7 @@ impl App {
             // Only the HUD and the side window show it, neither of which redraws the viewer.
             UserEvent::Statistics => return self.take_statistics(),
             // The window that asked for the machine is gone.
-            UserEvent::Search(_) | UserEvent::Forgotten(_) => return,
+            UserEvent::Search(_) | UserEvent::Forgotten => return,
             UserEvent::Session {
                 way,
                 session,
@@ -1850,7 +1838,7 @@ impl App {
             UserEvent::PairingEnded => {}
             UserEvent::Audio => {}
             #[cfg(target_os = "linux")]
-            UserEvent::DroppedFiles(paths) => self.on_dropped_files(paths),
+            UserEvent::Drop(news) => self.on_drop(news),
             UserEvent::Clipboard(problem) => self.on_clipboard(problem),
             UserEvent::Microphone(news) => {
                 if self.microphone.hear(news) {
@@ -1970,7 +1958,10 @@ impl App {
                 }
                 self.share_clipboard();
             }
-            WindowEvent::DroppedFile(path) => self.dropped.push(path),
+            WindowEvent::DroppedFile(path) => {
+                let drop = self.dropped.take().unwrap_or_else(|| self.begin_drop());
+                self.dropped.insert(drop).paths.push(path);
+            }
             // Synthetic events stand for keys held while the focus moved, which the target
             // must not see as presses; `release_all` covers the focus leaving.
             WindowEvent::KeyboardInput {

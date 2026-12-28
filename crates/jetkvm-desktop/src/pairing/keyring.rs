@@ -214,6 +214,16 @@ impl Keyring {
         Ok(computer)
     }
 
+    /// Whether the computer with this `key` is still paired, which another viewer can end.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the list of the paired computers cannot be read.
+    pub fn is_paired(&self, key: &PublicKey) -> eyre::Result<bool> {
+        let paired = self.folder.paired()?;
+        Ok(paired.iter().any(|computer| computer.key == *key))
+    }
+
     /// Forgets the key that a code made known.
     ///
     /// # Errors

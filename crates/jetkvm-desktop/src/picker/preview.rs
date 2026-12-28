@@ -5,14 +5,15 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use color_eyre::eyre;
-use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Theme, Ui, pos2, vec2};
+use egui::{Event, Id, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Theme, Ui, pos2, vec2};
+use jetkvm_desktop_client::pairing::KeyPair;
 use jetkvm_desktop_offscreen::Gpu;
 
 use super::list::{Access, Computer, Computers, RowId, View};
 use crate::notices::{Message, Notices};
 use crate::pairing::{Before, KnownBy, PairFailure, Partner, Reason};
 use crate::prompts;
-use crate::question::{Gate, Password, Question};
+use crate::question::{Forgetting, Gate, Password, Question};
 use crate::side::snapshot::Absence;
 use crate::side::theme::Palette;
 use crate::side::{hero, preview, theme};
@@ -111,11 +112,9 @@ fn mixed() -> Computers {
     }
 }
 
-fn settings() -> KnownBy {
+fn settings_file() -> PathBuf {
     let folder = std::env::home_dir().unwrap_or_default();
-    KnownBy::Settings {
-        file: folder.join(".config/jetkvm-desktop/config.toml"),
-    }
+    folder.join(".config/jetkvm-desktop/config.toml")
 }
 
 /// Whom a question in a test is about.
@@ -136,10 +135,12 @@ fn another_key(by: KnownBy) -> Question {
 /// What the start window asks, with the text typed there.
 fn asked_at_the_start() -> [(&'static str, Question, &'static str); 9] {
     let mut failed = Question::pair(partner(), None);
-    if let Question::Pair(pairing) = &mut failed {
-        let text = "the computer cannot save this viewer, as its disk is full";
-        pairing.fail(PairFailure::Other(text.into()));
-    }
+    let text = "the computer cannot save this viewer, as its disk is full";
+    failed.fail(PairFailure::Other(text.into()));
+    let forget = Question::Forget {
+        key: KeyPair::generate().public(),
+        state: Forgetting::Asked,
+    };
     [
         ("code", Question::pair(partner(), None), ""),
         ("code-typing", Question::pair(partner(), None), "48215"),
@@ -164,8 +165,14 @@ fn asked_at_the_start() -> [(&'static str, Question, &'static str); 9] {
             "",
         ),
         ("code-failed", failed, ""),
-        ("forget", Question::Forget(KnownBy::Code), ""),
-        ("forget-declared", Question::Forget(settings()), ""),
+        ("forget", forget, ""),
+        (
+            "forget-declared",
+            Question::Declared {
+                file: settings_file(),
+            },
+            "",
+        ),
     ]
 }
 
@@ -180,7 +187,12 @@ fn asked_in_the_viewer() -> [(&'static str, Question); 5] {
         ),
         ("take-over", Question::TakeOver { by }),
         ("another-key", another_key(KnownBy::Code)),
-        ("another-key-declared", another_key(settings())),
+        (
+            "another-key-declared",
+            another_key(KnownBy::Settings {
+                file: settings_file(),
+            }),
+        ),
     ]
 }
 
@@ -228,7 +240,7 @@ fn draw_the_guides() -> eyre::Result<()> {
         preview::draw(&gpu, &file, size, theme, &[], |ui, _| {
             let palette = Palette::of(theme);
             ui.painter().rect_filled(ui.max_rect(), 0, palette.surface);
-            code.show(ui.ctx(), "office", &palette);
+            code.show(ui.ctx(), Id::unique("question"), "office", &palette);
         })?;
         let mut take_over = Question::TakeOver {
             by: "laptop".into(),
@@ -237,7 +249,12 @@ fn draw_the_guides() -> eyre::Result<()> {
         preview::draw(&gpu, &file, SMALL_VIEWER, theme, &[], |ui, _| {
             ui.painter()
                 .rect_filled(ui.max_rect(), 0, egui::Color32::BLACK);
-            take_over.show(ui.ctx(), "office", &Palette::of(Theme::Dark));
+            take_over.show(
+                ui.ctx(),
+                Id::unique("question"),
+                "office",
+                &Palette::of(Theme::Dark),
+            );
         })?;
     }
     Ok(())
@@ -268,7 +285,8 @@ fn draw_the_picker() -> eyre::Result<()> {
     };
     let broken = Computers {
         problem: Some(
-            "Reading the paired computers in /home/you/.local/share/jetkvm-desktop/paired.toml failed."
+            "Reading the paired computers in /home/you/.local/share/jetkvm-desktop/paired.toml failed: \
+             TOML parse error at line 7, column 8."
                 .into(),
         ),
         ..Computers::default()
@@ -314,7 +332,7 @@ fn draw_the_picker() -> eyre::Result<()> {
                     };
                     let palette = Palette::of(theme);
                     ui.painter().rect_filled(ui.max_rect(), 0, palette.surface);
-                    question.show(ui.ctx(), about, &palette);
+                    question.show(ui.ctx(), Id::unique("question"), about, &palette);
                 })?;
             }
         }
@@ -440,7 +458,12 @@ fn draw_the_picker_in_the_viewer() -> eyre::Result<()> {
             album.draw(&format!("viewer-{name}"), theme, FIRST_VIEWER, &[], |ui| {
                 ui.painter()
                     .rect_filled(ui.max_rect(), 0, egui::Color32::BLACK);
-                question.show(ui.ctx(), "office", &Palette::of(Theme::Dark));
+                question.show(
+                    ui.ctx(),
+                    Id::unique("question"),
+                    "office",
+                    &Palette::of(Theme::Dark),
+                );
             })?;
         }
     }

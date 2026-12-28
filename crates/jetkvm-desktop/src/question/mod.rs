@@ -4,10 +4,10 @@
 mod dialog;
 mod password;
 
-pub use dialog::{Dialog, Exchange, Outcome};
+pub use dialog::{Dialog, Outcome, Work};
 pub use password::{Gate, Password};
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use egui::text::LayoutJob;
@@ -17,7 +17,7 @@ use egui::{
     Vec2, pos2, vec2,
 };
 
-use jetkvm_desktop_client::pairing::Code;
+use jetkvm_desktop_client::pairing::{Code, PublicKey};
 
 use crate::connection::Request;
 use crate::pairing::{KnownBy, PairFailure, PairOptions, Partner, Reason};
@@ -52,8 +52,20 @@ pub enum Question {
     TakeOver { by: String },
     /// What answers does not prove that it is the computer that this viewer knows by its key.
     AnotherKey { by: KnownBy, partner: Partner },
-    /// The user wants the computer forgotten.
-    Forget(KnownBy),
+    /// The user wants the computer with this key forgotten, which a code made known.
+    Forget { key: PublicKey, state: Forgetting },
+    /// The user wants a computer forgotten whose key is in this settings file.
+    Declared { file: PathBuf },
+}
+
+/// How far the user is with forgetting a computer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Forgetting {
+    Asked,
+    /// The user agreed, and it is being done.
+    Agreed,
+    /// It did not work, for this reason.
+    Failed(String),
 }
 
 /// What the user answered.
@@ -65,7 +77,8 @@ pub enum Answer {
     TakeOver,
     /// Asks for the code of what answers now, which only the user's own computer shows.
     PairAgain(Partner),
-    Forget,
+    /// Forgets the computer with this key.
+    Forget(PublicKey),
 }
 
 /// The exchange that makes the computer and this viewer known to each other.
@@ -118,29 +131,42 @@ impl Question {
         }
     }
 
+    /// Asks once more after this `failure`.
+    pub fn fail(&mut self, failure: PairFailure) {
+        match self {
+            Self::Pair(pairing) => pairing.fail(failure),
+            Self::Forget { state, .. } => {
+                *state = Forgetting::Failed(sentence(&failure.to_string()));
+            }
+            Self::TakeOver { .. } | Self::AnotherKey { .. } | Self::Declared { .. } => {}
+        }
+    }
+
     /// Asks about the computer `name` in the middle of the window, in the colors of `palette`; returns
     /// the answer once there is one.
+    ///
+    /// Its buttons are those of `id`, of which each question has one of its own.
     pub fn show(
         &mut self,
         context: &egui::Context,
+        id: Id,
         name: &str,
         palette: &Palette,
     ) -> Option<Answer> {
         let palette = *palette;
-        // A click on one question is none on another.
-        let id = Id::unique(("question", name, std::mem::discriminant(self)));
         let title = self.title(name);
         let accented = accented(&palette);
         frame(context, id, &title, &palette, |ui| match self {
             Self::Pair(pairing) => pairing.show(ui, id, name, &palette),
             Self::TakeOver { by } => Decision {
                 text: &format!("If you take over, {by} is disconnected."),
+                ink: palette.quiet,
                 verb: "Take Over",
-                answer: Answer::TakeOver,
+                answer: Some(Answer::TakeOver),
                 // The other one can take it back.
                 looks: [accented, palette],
             }
-            .show(ui, id, &palette),
+            .show(ui, id),
             Self::AnotherKey {
                 by: KnownBy::Code,
                 partner,
@@ -149,18 +175,33 @@ impl Question {
                     "If {name} was set up again, pair anew. Otherwise, something else \
                              answers there."
                 ),
+                ink: palette.quiet,
                 verb: "Pair Again",
-                answer: Answer::PairAgain(partner.clone()),
+                answer: Some(Answer::PairAgain(partner.clone())),
                 looks: [palette, accented],
             }
-            .show(ui, id, &palette),
-            Self::Forget(KnownBy::Code) => Decision {
-                text: "To connect again, you need a new code.",
-                verb: "Forget",
-                answer: Answer::Forget,
-                looks: [palette, accented],
+            .show(ui, id),
+            Self::Forget { key, state } => {
+                let is_asked = *state != Forgetting::Agreed;
+                let (text, ink) = match state {
+                    Forgetting::Failed(reason) => (reason.as_str(), palette.trouble_ink),
+                    Forgetting::Asked | Forgetting::Agreed => {
+                        ("To connect again, you need a new code.", palette.quiet)
+                    }
+                };
+                let answer = Decision {
+                    text,
+                    ink,
+                    verb: "Forget",
+                    answer: is_asked.then_some(Answer::Forget(*key)),
+                    looks: [palette, accented],
+                }
+                .show(ui, id)?;
+                if let Answer::Forget(_) = answer {
+                    *state = Forgetting::Agreed;
+                }
+                Some(answer)
             }
-            .show(ui, id, &palette),
             Self::AnotherKey {
                 by: KnownBy::Settings { file },
                 ..
@@ -168,7 +209,7 @@ impl Question {
                 let text = format!("If {name} was set up again, change its key in");
                 point_to(ui, id, &text, file, &palette)
             }
-            Self::Forget(KnownBy::Settings { file }) => {
+            Self::Declared { file } => {
                 point_to(ui, id, "To forget it, remove its key from", file, &palette)
             }
         })
@@ -179,8 +220,8 @@ impl Question {
             Self::Pair(_) => format!("Enter the code from {name}"),
             Self::TakeOver { by } => format!("{by} is connected to {name}"),
             Self::AnotherKey { .. } => format!("This may not be {name}"),
-            Self::Forget(KnownBy::Code) => format!("Forget {name}?"),
-            Self::Forget(KnownBy::Settings { .. }) => format!("{name} is in your settings"),
+            Self::Forget { .. } => format!("Forget {name}?"),
+            Self::Declared { .. } => format!("{name} is in your settings"),
         }
     }
 }
@@ -230,9 +271,10 @@ fn from_home(file: &Path) -> String {
 /// A question to go on or not.
 struct Decision<'a> {
     text: &'a str,
-    /// The label of the button that goes on, and what that answers.
+    ink: Color32,
+    /// The label of the button that goes on, and what that answers, unless the user has pressed it.
     verb: &'a str,
-    answer: Answer,
+    answer: Option<Answer>,
     /// The colors of that button and of the one that cancels.
     looks: [Palette; 2],
 }
@@ -241,28 +283,29 @@ impl Decision<'_> {
     /// Draws it, and returns what the user decided.
     ///
     /// No key goes on, unless the user moved to that button, so nobody does so by habit.
-    fn show(self, ui: &mut Ui, id: Id, palette: &Palette) -> Option<Answer> {
+    fn show(self, ui: &mut Ui, id: Id) -> Option<Answer> {
         let Self {
             text,
+            ink,
             verb,
             answer,
             looks: [go_on, cancel],
         } = self;
         ui.add_space(8.0);
-        paragraph(ui, [(text, Face::Regular.format(TEXT, palette.quiet))]);
+        paragraph(ui, [(text, Face::Regular.format(TEXT, ink))]);
         ui.add_space(18.0);
         let [left, right] = buttons(ui);
-        let went_on = push(ui, left, id.with("go on"), verb, &go_on);
+        let went_on = press(ui, left, id.with("go on"), verb, answer.is_some(), &go_on);
         if push(ui, right, id.with("cancel"), "Cancel", &cancel) || escaped(ui) {
             return Some(Answer::Cancel);
         }
-        went_on.then_some(answer)
+        answer.filter(|_| went_on)
     }
 }
 
 impl Pairing {
     /// Asks once more after this `failure`.
-    pub fn fail(&mut self, failure: PairFailure) {
+    fn fail(&mut self, failure: PairFailure) {
         let again = match failure {
             PairFailure::WrongCode { at } => {
                 self.partner.leave_for_last(at);
@@ -473,6 +516,7 @@ mod tests {
 
     use super::*;
     use crate::picker::preview::{Pages, partner};
+    use jetkvm_desktop_client::pairing::KeyPair;
 
     /// The window with one question in it.
     struct Window {
@@ -494,7 +538,9 @@ mod tests {
         fn show(&mut self, events: Vec<Event>) -> Option<Answer> {
             let Self { pages, question } = self;
             let palette = Palette::of(egui::Theme::Light);
-            pages.show(events, |ui| question.show(ui.ctx(), "office", &palette))
+            pages.show(events, |ui| {
+                question.show(ui.ctx(), Id::unique("question"), "office", &palette)
+            })
         }
 
         fn type_in(&mut self, text: &str) -> Option<Answer> {
@@ -532,11 +578,9 @@ mod tests {
         // While the computer checks it
         expect_that!(window.type_in("7").is_none(), eq(true));
 
-        if let Question::Pair(pairing) = &mut window.question {
-            pairing.fail(PairFailure::WrongCode {
-                at: "office".parse()?,
-            });
-        }
+        window.question.fail(PairFailure::WrongCode {
+            at: "office".parse()?,
+        });
         window.show(vec![]);
         expect_that!(window.type_in("1111").is_none(), eq(true));
         expect_that!(code(window.type_in("2222")), some(eq("11112222")));
@@ -567,7 +611,13 @@ mod tests {
                 },
                 "PairAgain",
             ),
-            (Question::Forget(KnownBy::Code), "Forget"),
+            (
+                Question::Forget {
+                    key: KeyPair::generate().public(),
+                    state: Forgetting::Asked,
+                },
+                "Forget",
+            ),
         ] {
             let mut window = Window::new(question);
             let name = |answer: Option<Answer>| {
@@ -580,7 +630,9 @@ mod tests {
             let answers = (0..48).filter_map(|step: u8| {
                 let position = pos2(110.0, f32::from(step) * 10.0);
                 let palette = Palette::of(egui::Theme::Light);
-                name(pages.click(position, |ui| question.show(ui.ctx(), "office", &palette)))
+                name(pages.click(position, |ui| {
+                    question.show(ui.ctx(), Id::unique("question"), "office", &palette)
+                }))
             });
             let answers: Vec<_> = answers.collect();
             expect_that!(answers, all![not(is_empty()), each(eq(answer))]);

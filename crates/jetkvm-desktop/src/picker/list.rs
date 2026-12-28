@@ -171,6 +171,15 @@ fn choose(ui: &mut Ui, computers: &Computers, palette: &Palette) -> Option<Pick>
         }
         return None;
     }
+    if let Some(problem) = problem {
+        let mut text = centered(problem, palette.trouble_ink);
+        text.wrap.max_width = ui.available_width() - 2.0 * (INSET + PADDING);
+        let text = ui.painter().layout_job(text);
+        let room = vec2(ui.available_width(), text.size().y + 24.0);
+        let (place, _) = ui.allocate_exact_size(room, Sense::hover());
+        let top = place.center_top() + vec2(0.0, 12.0);
+        ui.painter().galley(top, text, palette.trouble_ink);
+    }
     let mut picked = None;
     for (title, computers) in [("Saved", saved), ("Found", found)] {
         if computers.is_empty() {
@@ -180,15 +189,6 @@ fn choose(ui: &mut Ui, computers: &Computers, palette: &Palette) -> Option<Pick>
         for (computer, frame) in computers.iter().zip(frames) {
             picked = computer.show(ui, frame, palette).or(picked);
         }
-    }
-    if let Some(problem) = problem {
-        let mut text = centered(problem, palette.trouble_ink);
-        text.wrap.max_width = ui.available_width() - 2.0 * (INSET + PADDING);
-        let text = ui.painter().layout_job(text);
-        let room = vec2(ui.available_width(), text.size().y + 24.0);
-        let (place, _) = ui.allocate_exact_size(room, Sense::hover());
-        let top = place.center_top() + vec2(0.0, 12.0);
-        ui.painter().galley(top, text, palette.trouble_ink);
     }
     if *searching {
         let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
@@ -372,5 +372,28 @@ mod tests {
             let pick = Pages::new().click(pos2(x, 53.0), |ui| view.show(ui, &computers));
             expect_that!(pick, some(eq(&picked)), "{access:?} at {x}");
         }
+    }
+
+    /// The computers that are there can be chosen also where the list of the paired ones is broken.
+    #[gtest]
+    fn a_broken_list_hides_no_computer() {
+        const ROW: RowId = RowId(7);
+        let computers = Computers {
+            found: vec![Computer {
+                name: "192.0.2.77".into(),
+                row: ROW,
+                access: Access::JetKvm,
+                reachable: true,
+            }],
+            problem: Some("Reading the paired computers failed.".into()),
+            ..Computers::default()
+        };
+        let picks = (0..40).filter_map(|step: u8| {
+            let mut view = View::default();
+            let position = pos2(150.0, f32::from(step) * 10.0);
+            Pages::new().click(position, |ui| view.show(ui, &computers))
+        });
+        let picks: Vec<_> = picks.collect();
+        expect_that!(picks, all![not(is_empty()), each(eq(&Pick::Connect(ROW)))]);
     }
 }

@@ -29,3 +29,13 @@ pub enum Held {
     /// What may be a password, which it keeps to itself.
     Withheld,
 }
+
+impl Held {
+    /// Returns its text, if it has one.
+    pub fn text(self) -> Option<String> {
+        match self {
+            Self::Text(text) => Some(text),
+            Self::Nothing | Self::TooLong | Self::Withheld => None,
+        }
+    }
+}

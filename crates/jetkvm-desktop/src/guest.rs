@@ -17,7 +17,6 @@ use jetkvm_desktop_client::state::{GuestClipboard, GuestInput, VideoState};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::block_in_place;
 use winit::event_loop::EventLoopProxy;
-use zeroize::Zeroizing;
 
 use crate::UserEvent;
 use crate::clipboard::{Held, Reader};
@@ -67,7 +66,7 @@ impl Services {
 }
 
 /// Checks that the target takes files as of `state`; returns why not otherwise.
-pub fn takes_files(state: &VideoState) -> Result<(), String> {
+fn takes_files(state: &VideoState) -> Result<(), String> {
     if state.guest_file.is_some_and(|file| file.receive) {
         return Ok(());
     }
@@ -76,6 +75,50 @@ pub fn takes_files(state: &VideoState) -> Result<(), String> {
     }
     let problem = Services::of(state).problem();
     Err(problem.unwrap_or_else(|| "OS Services on the target takes no files".into()))
+}
+
+/// Files that are dropped together, for the target `T` that took them as they were dropped.
+///
+/// The user can answer a question or lose the connection before all of them are known, which changes
+/// nothing for them.
+#[derive(Debug)]
+pub struct FileDrop<T> {
+    pub to: Result<T, Refusal>,
+    pub paths: Vec<PathBuf>,
+}
+
+/// Why no files are taken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub reason: String,
+    /// What the viewer says.
+    pub message: Message,
+}
+
+impl<T: Clone> FileDrop<T> {
+    /// Begins a drop on the viewer, while it has this `target` with this `state` or `is_asking` the
+    /// user something.
+    pub fn new(target: Option<&T>, state: &VideoState, is_asking: bool) -> Self {
+        let refuse = |reason: &str, message| Refusal {
+            reason: reason.into(),
+            message,
+        };
+        let to = match target {
+            _ if is_asking => Err(refuse(
+                "the viewer was waiting for your answer",
+                Message::FILE_FAILED,
+            )),
+            None => Err(refuse("there is no connection", Message::FILE_FAILED)),
+            Some(target) => match takes_files(state) {
+                Ok(()) => Ok(target.clone()),
+                Err(reason) => Err(refuse(&reason, Message::FILE_NOT_SENT)),
+            },
+        };
+        Self {
+            to,
+            paths: Vec::new(),
+        }
+    }
 }
 
 /// Something that does not work for a while.
@@ -153,28 +196,8 @@ struct Usage<T> {
     target: Option<T>,
     /// While the viewer asks something, neither side gets anything.
     paused: bool,
-    /// What the viewer asked for so far, for which the user may have copied it.
-    secrets: Vec<Secret>,
-}
-
-/// What the user enters in the viewer, and no target is to get.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Secret {
-    /// The code of a computer, which may have been copied and not entered.
-    Code,
-    /// This password of a JetKVM.
-    Password(Zeroizing<String>),
-}
-
-impl Secret {
-    /// Whether `text` holds it.
-    fn is_in(&self, text: &str) -> bool {
-        match self {
-            // A code has eight, and may stand in a message.
-            Self::Code => text.chars().filter(char::is_ascii_digit).count() == 8,
-            Self::Password(password) => text.trim_end() == password.as_str(),
-        }
-    }
+    /// How many questions the viewer has closed so far, which tells of one also where it goes unseen.
+    questions: u64,
 }
 
 impl<T: PartialEq> Usage<T> {
@@ -184,7 +207,7 @@ impl<T: PartialEq> Usage<T> {
             uses: 0,
             target: None,
             paused: false,
-            secrets: Vec::new(),
+            questions: 0,
         })
     }
 
@@ -194,6 +217,7 @@ impl<T: PartialEq> Usage<T> {
             let now = (focused, &target, paused);
             let changed = (usage.focused, &usage.target, usage.paused) != now;
             usage.uses += u64::from(focused && !usage.focused);
+            usage.questions += u64::from(usage.paused && !paused);
             usage.focused = focused;
             usage.target = target;
             usage.paused = paused;
@@ -224,9 +248,9 @@ impl ClipboardSync {
         Self { usage }
     }
 
-    /// Keeps `secret` from every target, if that is what the user has copied by now.
-    pub fn withhold(&self, secret: Secret) {
-        self.usage.send_modify(|usage| usage.secrets.push(secret));
+    /// Keeps what the clipboard holds now from every target, until the user copies something else.
+    pub fn withhold(&self) {
+        self.usage.send_modify(|usage| usage.questions += 1);
     }
 
     /// Takes how things stand, which exchanges the clipboards when it differs from the last time, unless
@@ -257,21 +281,26 @@ async fn share_clipboard<T: Clipboard + Clone + PartialEq>(
 ) {
     let mut exchange = Exchange::new();
     let mut was_focused = false;
-    // How many secrets the exchange knows
-    let mut asked = 0;
+    let mut closed = 0;
     while usage.changed().await.is_ok() {
         let Usage {
             focused,
             uses,
             target,
             paused,
-            secrets,
+            questions,
         } = usage.borrow_and_update().clone();
-        let before = std::mem::replace(&mut asked, secrets.len());
-        exchange.secrets.extend(secrets.into_iter().skip(before));
         // A target that comes back only later must not replace what was copied here since.
         let left = was_focused && !focused;
         was_focused = focused;
+        // The user may have copied a code or a password for the question, whatever else is in the text.
+        if questions != closed {
+            let Some(held) = local.read().await else {
+                continue;
+            };
+            closed = questions;
+            exchange.withheld = held.text();
+        }
         let Some(mut target) = target.filter(|_| !paused) else {
             continue;
         };
@@ -412,9 +441,7 @@ struct Exchange<T> {
     last: Option<T>,
     /// Why the last text that was copied is not on both, if it is not.
     problem: Option<Problem>,
-    /// What the viewer asked for since the local clipboard was read last.
-    secrets: Vec<Secret>,
-    /// The text with one of them, for as long as it is on the local clipboard.
+    /// The text that the local clipboard held as the last question closed, for as long as it does.
     withheld: Option<String>,
 }
 
@@ -426,7 +453,6 @@ impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
             looked: 0,
             last: None,
             problem: None,
-            secrets: Vec::new(),
             withheld: None,
         }
     }
@@ -445,11 +471,9 @@ impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
         moot: impl Fn() -> bool,
     ) {
         let held = local.read().await;
-        if let Some(Held::Text(text)) = &held {
-            let mut secrets = std::mem::take(&mut self.secrets).into_iter();
-            let is_secret =
-                secrets.any(|secret| secret.is_in(text)) || self.withheld.as_ref() == Some(text);
-            self.withheld = is_secret.then(|| text.clone());
+        if let Some(held) = &held {
+            self.withheld
+                .take_if(|text| !matches!(held, Held::Text(now) if now == text));
         }
         if moot() {
             return;
@@ -460,11 +484,11 @@ impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
         let stays = match held {
             None | Some(Held::Nothing) => false,
             Some(Held::Text(text)) if text.is_empty() => false,
-            Some(Held::Text(_)) if self.withheld.is_some() => true,
             Some(Held::Text(text)) if text == self.shared => {
                 may_be_lost = new_session;
                 false
             }
+            Some(Held::Text(_)) if self.withheld.is_some() => true,
             Some(Held::Text(text)) => {
                 if self.send(&text, target).await {
                     return;
@@ -882,6 +906,19 @@ mod tests {
         }
     }
 
+    /// Files that are dropped while a question stands are refused, which is settled as they are dropped.
+    #[gtest]
+    fn files_are_refused_while_a_question_stands() {
+        let takes = VideoState {
+            guest_file: Some(GuestFile { receive: true }),
+            ..VideoState::default()
+        };
+        let drop = |is_asking| FileDrop::new(Some(&"target"), &takes, is_asking).to;
+        let refusal = drop(true).map_err(|refusal| refusal.message);
+        expect_that!(refusal, err(eq(&Message::FILE_FAILED)));
+        expect_that!(drop(false), ok(eq(&"target")));
+    }
+
     /// Files go to a target that says so, and every other one has a reason for the user.
     #[gtest]
     fn a_target_that_takes_no_files_has_a_reason() {
@@ -1020,15 +1057,14 @@ mod tests {
         assert_that!(*shared.problem.lock(), none());
     }
 
-    /// What was copied for a question goes nowhere, neither while it stands nor afterwards, and the next
-    /// text that is copied does.
+    /// What was copied for a question goes nowhere, neither while it stands nor afterwards, whether the
+    /// user entered it or not, and the next text that is copied does.
     #[tokio::test]
     async fn what_was_copied_for_a_question_stays_here() {
-        let password = || Secret::Password(Zeroizing::new("open sesame".into()));
-        for (copied, secret) in [
-            ("4821 5093", Secret::Code),
-            ("The code is 48215093.", Secret::Code),
-            ("open sesame", password()),
+        for copied in [
+            "4821 5093",
+            "The code is 48215093, until 14:30.",
+            "open sesame",
         ] {
             let shared = Shared::new("here", "old");
             shared.set(true, true).await;
@@ -1039,7 +1075,6 @@ mod tests {
             shared.ask(true, true, true).await;
             shared.assert(copied, "here");
 
-            shared.usage.send_modify(|usage| usage.secrets.push(secret));
             shared.set(true, true).await;
             shared.set(false, true).await;
             shared.set(true, true).await;
@@ -1053,17 +1088,26 @@ mod tests {
         }
     }
 
-    /// A question changes nothing for a text that has nothing to do with it.
+    /// The same where the question was one of the window before, so nobody saw it stand.
     #[tokio::test]
-    async fn another_text_is_shared_after_a_question() {
-        let shared = Shared::new("here", "old");
-        shared.ask(true, true, true).await;
-        shared.assert("here", "old");
-        shared
-            .usage
-            .send_modify(|usage| usage.secrets.push(Secret::Code));
+    async fn a_question_that_goes_unseen_keeps_its_text_here() {
+        let shared = Shared::new("4821 5093", "old");
+        shared.usage.send_modify(|usage| usage.questions += 1);
         shared.set(true, true).await;
-        shared.assert("here", "here");
+        shared.assert("4821 5093", "old");
+    }
+
+    /// A text that cannot be read as the question closes is not sent once it can.
+    #[tokio::test]
+    async fn an_unreadable_text_stays_here_after_a_question() {
+        let shared = Shared::new("4821 5093", "old");
+        let copied = shared.local.content.lock().take();
+        shared.ask(true, true, true).await;
+        shared.set(true, true).await;
+        *shared.local.content.lock() = copied;
+        shared.set(false, true).await;
+        shared.set(true, true).await;
+        shared.assert("4821 5093", "old");
     }
 
     /// What was copied here since does not give way to an older text of the target that could not be

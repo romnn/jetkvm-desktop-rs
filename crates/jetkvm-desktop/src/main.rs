@@ -55,7 +55,7 @@ use crate::connection::Status;
 use crate::guest::{Problem, TransferUpdate};
 use crate::machine::MenuPick;
 use crate::machine::command::MachineOptions;
-use crate::pairing::{Folder, Forgotten};
+use crate::pairing::Folder;
 use crate::pipeline::DecoderOutput;
 use crate::ways::Way;
 
@@ -212,9 +212,9 @@ pub enum UserEvent {
     DeviceState(Arc<AtomicBool>),
     /// The state of this way's connection changed, whether or not it is in use.
     Status(Way, Status),
-    /// Files were dropped together on the viewer under Wayland.
+    /// Files are dropped on the viewer under Wayland.
     #[cfg(target_os = "linux")]
-    DroppedFiles(Vec<PathBuf>),
+    Drop(wayland_drops::News),
     /// A file drop progressed or ended.
     Transfer(TransferUpdate),
     /// The JetKVM takes calls, or its session ended.
@@ -227,8 +227,8 @@ pub enum UserEvent {
     Search(picker::Finding),
     /// Wakes the window to collect how a pairing ended.
     PairingEnded,
-    /// The user wanted a computer forgotten, which was done or not.
-    Forgotten(Result<Forgotten, String>),
+    /// The user had a computer forgotten, so the list may have changed.
+    Forgotten,
     /// The user pressed Caps Lock, whose release goes unreported.
     CapsLock,
     /// The user picked an item of the Machine menu.
