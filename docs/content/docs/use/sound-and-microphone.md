@@ -1,0 +1,95 @@
+---
+title: Sound and microphone
+weight: 4
+description: "Hear what the other computer plays, and let programs there hear you, directly or through a JetKVM."
+---
+
+# Sound and microphone
+
+## Sound
+
+The viewer plays what the other computer plays, on the default output of your computer.
+It plays about 12 dB quieter than there, so you may have to turn your computer up.
+
+- **To mute it,** use **Audio** in the settings of the side window.
+- **To leave out the sound and the microphone,** start the viewer with `--no-audio`.
+- **It stays on the output that was the default** when the connection started.
+  After you choose another default, connect again.
+
+### Directly
+
+You hear it in stereo, on any output, and the other computer's own speakers go on playing.
+Its own microphone is never sent.
+
+- **On Linux,** it is what goes to the default output there.
+  When another output becomes the default, such as headphones that somebody plugs in, the sound follows after a moment.
+  Turning that computer's volume down or muting it can change what you hear too, depending on its sound card.
+- **On Windows,** it is what goes to the default output there, and the sound follows when another one becomes that.
+  It includes the programs of other users who are signed in too.
+  Once one of them uses the screen, the sound ends about a second later.
+- **On a Mac,** it is what all programs play.
+
+It needs:
+
+- **on Linux,** PipeWire with its PulseAudio server, which nearly all desktops have, or PulseAudio
+- **on a Mac,** macOS 13 or newer
+
+Without these, you see the screen without sound.
+
+### Through a JetKVM
+
+You hear what the computer plays into the JetKVM's USB sound card.
+First, turn the audio on under **Audio & Camera** on the JetKVM's web page.
+
+It is speech quality, G.722 at 16 kHz, so music sounds dull.
+It does not play on every output of your computer: if you hear nothing, see [No sound through a JetKVM]({{< ref "/docs/help/jetkvm-sound.md" >}}).
+
+## Microphone
+
+Turn on **Microphone** in the settings of the side window, and programs on the other computer hear you, as in a call.
+
+- **It is off at first** in every connection, even after a reconnect or when the JetKVM takes over.
+  It never turns itself on.
+- **While it is on,** the side window says **Microphone on** under **Metrics**.
+  The viewer says it only for a few seconds, as it goes on and off.
+- **To turn it off,** use the switch, or close the side window.
+
+> [!WARNING]
+> A program there that goes on recording after you turn it off can get that computer's own microphone.
+> So mute the call itself if you must not be heard.
+
+Which microphone a program gets then is up to the sound server there, which also remembers the one that you chose for a program.
+
+### Where there is a switch
+
+- **Directly to Linux:** yes.
+  Choose the microphone **jetkvm-desktop** in the program there.
+- **Directly to a Mac or Windows:** no, because only an installed driver can add a microphone there.
+- **Through a JetKVM:** yes, once its USB microphone is on.
+  Turn that on under **Audio & Camera** on the JetKVM's web page.
+  Until then, the settings say **Off in the JetKVM**.
+  Nobody has tried this with a real JetKVM yet.
+
+### Directly to Linux
+
+The other computer needs PipeWire 1.0 with its PulseAudio server, or PulseAudio 16.
+Older ones have not been tried.
+
+A program hears you about 70 ms late with PipeWire and 50 ms late with PulseAudio, besides the time that your microphone and the network take.
+If the network varies a lot, it is later than that.
+Once the network is even again, the voice catches up within seconds.
+
+### Which microphone it records
+
+The viewer records the default microphone of your computer, and stays with that one until you turn it off.
+It refuses:
+
+- a USB microphone that may be a JetKVM's, which would send your voice in circles
+- one that it cannot identify.
+  On some Windows laptops, that is a USB headset, because Intel's driver does not say what it is.
+- on Linux, a source that repeats what your computer plays
+
+On a Mac, the system asks once whether the app may use the microphone.
+If you started the viewer in a terminal, it asks for the terminal.
+
+Echo from speakers into a microphone in the same room is not removed.

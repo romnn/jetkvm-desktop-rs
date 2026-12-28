@@ -1,0 +1,55 @@
+{{- /* The landing page: what the viewer is, how to install it, what it looks like, and which of the
+       two ways to the other computer is the reader's.
+       Its text is in content/_index.md. */ -}}
+{{- define "main" }}
+<div class="landing">
+  {{- with .Params.intro }}
+  <header class="intro">
+    <h1 class="intro__lead">{{ .lead }}</h1>
+    <p class="intro__about">{{ .about }}</p>
+    {{- with .install }}
+    <div class="install">
+      <code class="install__command">{{ .command }}</code>
+      <button type="button" class="icon-button" data-copy="{{ .command }}" aria-label="Copy the command">{{ partial "recto/icon.html" "copy" }}{{ partial "recto/icon.html" "check" }}</button>
+    </div>
+    <p class="install__systems">{{ $.RenderString .systems }}</p>
+    {{- end }}
+  </header>
+  {{- with $picture := .picture }}
+  {{- $size := images.Config (printf "screenshots/%s.png" .name) }}
+  {{- /* A phone shows two parts of the picture, the screen and the side window over it; elsewhere, the first is the whole. */}}
+  <div class="picture">
+    {{- range $part, $alt := dict "screen" .alt "side" "" }}
+    <div class="picture__{{ $part }}">
+      <img class="picture--light" src="{{ printf "screenshots/%s-light.png" $picture.name | relURL }}" alt="{{ $alt }}" width="{{ $size.Width }}" height="{{ $size.Height }}">
+      <img class="picture--dark" src="{{ printf "screenshots/%s.png" $picture.name | relURL }}" alt="{{ $alt }}" width="{{ $size.Width }}" height="{{ $size.Height }}">
+    </div>
+    {{- end }}
+  </div>
+  {{- end }}
+  <p class="does">{{ $.RenderString .does }}</p>
+  <h2 class="ways__title" id="two-ways">{{ .choice }}</h2>
+  <div class="ways">
+    {{- range .ways }}
+    <section class="way">
+      <h3 class="way__name">{{ .name }}</h3>
+      <div class="route" aria-hidden="true">
+        <span>Your computer</span>
+        {{- with .between }}<span class="route__line route__line--named">{{ . }}</span>{{ end }}
+        {{- with .device }}<span class="route__line"></span><span class="route__device">{{ . }}</span><span class="route__line"></span>{{ end }}
+        <span>Other computer</span>
+      </div>
+      <p class="way__why">{{ .why }}</p>
+      <dl class="facts">
+        {{- range .facts }}
+        <dt>{{ .name }}</dt>
+        <dd>{{ $.RenderString .text }}</dd>
+        {{- end }}
+      </dl>
+    </section>
+    {{- end }}
+  </div>
+  {{- end }}
+  <div class="prose">{{ partial "recto/content.html" . }}</div>
+</div>
+{{- end }}

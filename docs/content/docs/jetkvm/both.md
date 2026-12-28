@@ -1,0 +1,78 @@
+---
+title: Use both ways
+weight: 3
+description: "Connect directly and let the JetKVM take over when that fails: when it does, when it gives way again, and how to choose by hand."
+---
+
+# Use both ways
+
+With OS Services on the other computer and a JetKVM plugged into it, the viewer uses the direct way and changes to the JetKVM by itself when that fails.
+First, get [the direct way]({{< ref "/docs/direct" >}}) and [the JetKVM]({{< ref "/docs/jetkvm/connect.md" >}}) to work, each by itself.
+
+Then give both, as the viewer cannot tell which computer a JetKVM is plugged into:
+
+```sh
+jetkvm-desktop jetkvm --direct office:8080
+```
+
+Here, `jetkvm` and `office` are the names of the JetKVM and of the computer in Tailscale.
+For a JetKVM that is not in your Tailscale network, give the address that you open in the browser.
+
+To keep both, name the connection in [the settings file]({{< ref "/docs/settings/file.md" >}}):
+
+```toml {title="~/.config/jetkvm-desktop/config.toml"}
+[connections.office]
+# The JetKVM
+address = "jetkvm"
+
+# The computer that it is plugged into
+direct = "office:8080"
+```
+
+Then choose **office** in the window, or start it by its name:
+
+```sh
+jetkvm-desktop office
+```
+
+## When the JetKVM takes over
+
+One of the two is in use at a time, and has the picture, the sound, your input, the clipboard and files.
+Unless you choose, that is the direct one whenever it works.
+
+The JetKVM takes over:
+
+- when the direct connection breaks, or nothing has come over it for two seconds
+- as long as OS Services does not run there, as in the BIOS and before you sign in
+- while Windows is locked or asks whether an app may make changes, or another user has the screen
+- when OS Services has not taken your keyboard and mouse for two seconds
+- when another viewer connects directly
+
+In the last two cases, the direct connection waits until you press <kbd>Reconnect</kbd> in the settings.
+Otherwise it comes back by itself, such as one to two seconds after somebody unlocks Windows.
+
+Each change cancels file transfers and turns the microphone off, and the viewer says briefly which connection it is.
+
+## Choose by hand
+
+**Settings** in the side window has the rest under **Connection**:
+
+- **Preferred** chooses the JetKVM by hand.
+  This lasts until you change it back or close the viewer.
+- **Direct** and **JetKVM** say how each connection is doing, and what is wrong with it.
+
+The JetKVM does not take over for a Windows program that runs as an administrator, which you see but cannot use directly.
+Choose **JetKVM** under **Preferred** for that.
+
+## A JetKVM with a password
+
+It is **Locked** under **Connection** at first.
+Until you enter the password, there is no power control, and the viewer asks for it when the JetKVM takes over.
+
+To enter it before that:
+
+1. Choose **JetKVM** under **Preferred**.
+2. Enter the password in the viewer.
+3. Choose **Direct** again.
+
+The JetKVM then stays logged in.

@@ -1,0 +1,102 @@
+---
+title: Install the viewer
+weight: 2
+description: "Install the viewer with Homebrew, from an archive or from source, and what Linux, macOS and Windows need."
+---
+
+# Install the viewer
+
+The viewer goes on your computer, the one that you sit at.
+On Linux and macOS, [Homebrew](https://brew.sh) installs it:
+
+```sh
+brew install romnn/tap/jetkvm-desktop
+```
+
+On Windows, or without Homebrew, download the archive for your computer from the [latest release](https://github.com/romnn/jetkvm-desktop-rs/releases/latest), and extract it:
+
+| Your computer | The name ends in |
+|---|---|
+| Linux | `linux_amd64.tar.gz` |
+| Linux on ARM | `linux_arm64.tar.gz` |
+| Mac with Apple silicon | `darwin_arm64.tar.gz` |
+| Mac with an Intel processor | `darwin_amd64.tar.gz` |
+| Windows | `windows_amd64.zip` |
+| Windows on ARM | `windows_arm64.zip` |
+
+Start the program in it with `./jetkvm-desktop`, or `.\jetkvm-desktop.exe` on Windows, also where these pages say `jetkvm-desktop`.
+
+Nobody has used the viewer on [some of these systems]({{< ref "/docs/help/not-tried.md" >}}) yet.
+
+## Linux
+
+- **glibc** 2.30 or newer, which Debian has since version 11 and Ubuntu since 20.04.
+- **To draw the windows:** Vulkan.
+  Without a Vulkan driver, as on an old computer or in a virtual machine, OpenGL 3.3 or OpenGL ES 3.0.
+  Under Wayland, NVIDIA's OpenGL without its Vulkan driver does not work.
+- **For the sound:** PulseAudio or PipeWire.
+
+The graphics card also decodes the video where it can.
+[Picture quality]({{< ref "/docs/settings/picture.md#decoders" >}}) has the order in which the viewer tries that.
+
+## macOS
+
+- **macOS** 11 or newer, on Apple silicon or an Intel processor.
+- **Intel Macs** decode H.265 in hardware from Intel's 6th generation on, which most have since 2016.
+  Older ones decode it in software.
+- **The program in the archive** is not signed with an Apple account, so macOS refuses to open it after you downloaded it in a browser.
+  Allow it once, in the folder with the program:
+
+  ```sh
+  xattr -d com.apple.quarantine jetkvm-desktop
+  ```
+
+  Homebrew does this for you.
+- **The first connection** to a JetKVM on your network needs [the Local Network permission]({{< ref "/docs/jetkvm/connect.md#local-network-on-macos" >}}).
+
+## Windows
+
+- **Windows** 10 or newer.
+- **The program is not signed,** so Windows may warn you when you start it the first time.
+- **There is no installer:** put `jetkvm-desktop.exe` in a folder of your choice, and start it there or in a terminal.
+
+## Build from source
+
+Install [Rust](https://rustup.rs) first, then what your system needs.
+
+**On Debian and Ubuntu:**
+
+```sh
+sudo apt install build-essential curl python3 xz-utils pkg-config libclang-dev
+```
+
+**On macOS:**
+
+```sh
+xcode-select --install
+```
+
+**On Windows,** install [MSYS2](https://www.msys2.org/), and open its **MINGW64** shell.
+The viewer builds with Rust's GNU toolchain there, not with the one for Visual Studio, and only in a path without spaces.
+
+```sh
+pacman -S make diffutils mingw-w64-x86_64-gcc mingw-w64-x86_64-clang
+
+# The shell does not look where Rust is
+export PATH="$PATH:$(cygpath -u "$USERPROFILE")/.cargo/bin"
+rustup default stable-x86_64-pc-windows-gnu
+```
+
+Then build and install the viewer, which takes a few minutes:
+
+```sh
+cargo install --locked --git https://github.com/romnn/jetkvm-desktop-rs jetkvm-desktop
+```
+
+On Linux and Windows, this also compiles the FFmpeg that the viewer links, from pinned sources that it downloads.
+That takes a few minutes more.
+
+## Next
+
+- **[Connect directly]({{< ref "/docs/direct" >}})** to Linux, a Mac or Windows 11, over Tailscale
+- **[Connect through a JetKVM]({{< ref "/docs/jetkvm/connect.md" >}})** for any other system, and for the BIOS

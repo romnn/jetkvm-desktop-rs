@@ -1,1 +1,5 @@
 min-age = "7d"
+
+[global]
+# docs/go.mod only pins the theme of the documentation site.
+exclude-folders = ["/docs"]

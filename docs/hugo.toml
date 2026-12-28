@@ -1,0 +1,59 @@
+baseURL = 'https://romnn.github.io/jetkvm-desktop-rs/'
+title = 'jetkvm-desktop'
+locale = 'en-us'
+
+disablePathToLower = true
+# Pages show the date of their last change, for which the pages workflow checks out the full history.
+enableGitInfo = true
+enableRobotsTXT = true
+
+# The recto theme is a Hugo module, pinned in go.mod and go.sum.
+[module]
+[[module.imports]]
+path = 'github.com/romnn/hugo-recto'
+# Any mount replaces Hugo's own folders, so those that the site has are named again.
+[[module.mounts]]
+source = 'content'
+target = 'content'
+[[module.mounts]]
+source = 'layouts'
+target = 'layouts'
+[[module.mounts]]
+source = 'assets'
+target = 'assets'
+# The README's picture
+[[module.mounts]]
+source = 'screenshots'
+target = 'static/screenshots'
+
+# Every page also has a Markdown copy, which llms.txt lists, and search.json is the search index.
+[outputs]
+home = ['html', 'rss', 'markdown', 'llms', 'searchindex']
+section = ['html', 'rss', 'markdown']
+page = ['html', 'markdown']
+
+[markup]
+# The pages have <kbd> for keys and buttons.
+[markup.goldmark.renderer]
+  unsafe = true
+[markup.tableOfContents]
+  startLevel = 2
+  endLevel = 3
+  ordered = false
+
+[params]
+  description = 'Show and control another computer, with or without a JetKVM.'
+
+[params.recto]
+  # The page's path in the content directory follows.
+  editURL = 'https://github.com/romnn/jetkvm-desktop-rs/edit/main/docs/content/'
+
+[menu]
+[[menu.links]]
+  name = 'Viewer on GitHub'
+  url = 'https://github.com/romnn/jetkvm-desktop-rs'
+  weight = 10
+[[menu.links]]
+  name = 'OS Services on GitHub'
+  url = 'https://github.com/romnn/os-services'
+  weight = 20

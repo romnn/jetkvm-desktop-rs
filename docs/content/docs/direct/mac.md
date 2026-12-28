@@ -1,0 +1,101 @@
+---
+title: Connect directly to a Mac
+linkTitle: Mac
+description: "From nothing to the first picture of a Mac in the viewer, over Tailscale, with the two permissions that macOS asks for."
+weight: 5
+---
+
+# Connect directly to a Mac
+
+This page sets up OS Services, the service, on a Mac with macOS 12.3 or later, so that you see and control it from your computer.
+**The Mac** is the computer that you want to see, and **your computer** is the one that you sit at.
+
+The service starts when you sign in at the Mac, so nobody can connect before that.
+The Mac also has to be awake, and needs a display.
+
+## Before you start
+
+1. Install [Tailscale](https://tailscale.com/download) on both computers, and sign in to the same network.
+2. On your computer, install the viewer with [Homebrew](https://brew.sh), or [without it]({{< ref "/docs/getting-started/install.md" >}}):
+
+   ```sh
+   brew install romnn/tap/jetkvm-desktop
+   ```
+
+3. If the Mac already has **IP-KVM OS Services** from JetKVM, [remove it]({{< ref "/docs/run/remove.md#on-a-mac" >}}) first, because Homebrew does not replace it.
+
+> [!WARNING]
+> Once the service runs, every computer in your Tailscale network can see and control the Mac, without a password.
+> To allow only your own devices, change [who can connect]({{< ref "/docs/direct/who-can-connect.md#allow-only-your-own-devices" >}}) before you go on.
+
+## Set it up
+
+Do steps 1 to 5 on the Mac.
+
+1. Install the service with [Homebrew](https://brew.sh):
+
+   ```sh
+   brew install romnn/tap/os-services
+   ```
+
+   This also puts **IP-KVM OS Services** into **Applications**, since macOS gives permissions only to an app.
+   Do not open it: that starts the service for a JetKVM.
+
+2. Start the service, now and each time you sign in:
+
+   ```sh
+   ipkvm-os-services --install-service --serve
+   ```
+
+   macOS may say that the app added items that run in the background.
+
+3. macOS asks for two permissions.
+   Turn on **IP-KVM OS Services** for both in **System Settings → Privacy & Security**:
+
+   - **Screen & System Audio Recording,** or up to macOS 13 **Screen Recording,** lets the viewer see the screen and, from macOS 13 on, hear the sound.
+   - **Accessibility** lets the viewer use the keyboard and the mouse.
+
+   [macOS 27 has other names](#the-second-permission-on-macos-27) for the second one.
+
+4. Run the command of step 2 again.
+   The permissions count from then on.
+
+5. If a permission is still missing, the log says which one:
+
+   ```sh
+   tail ~/Library/Logs/IP-KVM\ OS\ Services/direct.log
+   ```
+
+6. On your computer, start the viewer with the name of the other computer in Tailscale, and port 8080:
+
+   ```sh
+   jetkvm-desktop office:8080
+   ```
+
+   Tailscale's app shows the name, and `tailscale status` lists it.
+   Without a name, the viewer lists what it finds in your networks: choose the other computer under **Found**.
+
+You now see the desktop, and can type and click there.
+If not, [Troubleshooting]({{< ref "/docs/help/troubleshooting.md" >}}) goes on from what you see.
+To give the Mac a name, write it into [the settings file]({{< ref "/docs/settings/file.md" >}}).
+
+### The second permission on macOS 27
+
+- **From 27.0 to 27.2,** it is called **Device Control and Data Access**.
+- **From 27.3 on,** it is **System & App Protection Override**.
+  If the app is not in that list, add it.
+  Then click **Bypass System Protections**, so that the viewer can control the whole desktop.
+
+## What to know on a Mac
+
+- **The picture** is as sharp as macOS draws the desktop, also on a Retina display.
+- **Without the first permission,** a viewer gets neither picture nor sound.
+  Without the second one, it cannot type or click, but it still sees the screen, exchanges clipboard text and sends files.
+- **From macOS 15 on,** macOS asks again from time to time whether the app may go on recording the screen.
+  Until someone allows that at the Mac, a viewer may get no picture.
+- **If the service does not start after you sign in,** turn the app on in **System Settings → General → Login Items & Extensions**.
+- **To keep the Mac awake,** look for **Prevent automatic sleeping** in its energy or battery settings.
+- **A Mac without a display** has neither picture nor sound.
+  [An HDMI plug that stands in for a display]({{< ref "/docs/direct/no-monitor.md" >}}) helps.
+- **A Mac with an Intel processor** has not been tried yet.
+  Homebrew warns that it no longer supports such a Mac, but installs the service.

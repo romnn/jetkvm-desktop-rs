@@ -1,0 +1,121 @@
+---
+title: Connect directly to a Windows computer
+linkTitle: Windows
+description: "From nothing to the first picture of a Windows 11 computer in the viewer, over Tailscale, and what Windows does not allow."
+weight: 4
+---
+
+# Connect directly to a Windows computer
+
+This page sets up OS Services, the service, on a computer with Windows 11, so that you see and control it from yours.
+**The other computer** is the one with Windows that you want to see, and **your computer** is the one that you sit at.
+
+The other computer needs:
+
+- **A display,** or [something that stands in for one]({{< ref "/docs/direct/no-monitor.md" >}}).
+- **Someone who has signed in.**
+  Nobody can connect before that, so not right after a restart either.
+- **To be awake.**
+  A computer that sleeps cannot be reached.
+
+[Some things do not work](#what-does-not-work) without a JetKVM, such as the lock screen.
+
+## Before you start
+
+1. Install [Tailscale](https://tailscale.com/download) on both computers, and sign in to the same network.
+2. On your computer, install the viewer with [Homebrew](https://brew.sh), or [without it]({{< ref "/docs/getting-started/install.md" >}}):
+
+   ```sh
+   brew install romnn/tap/jetkvm-desktop
+   ```
+
+> [!WARNING]
+> Once the service runs, every computer in your Tailscale network can see and control the other computer, without a password.
+> To allow only your own devices, change [who can connect]({{< ref "/docs/direct/who-can-connect.md#allow-only-your-own-devices" >}}) before you go on.
+
+## Set it up
+
+Do steps 1 and 2 on the other computer.
+
+1. Download the file that ends in `windows_amd64_setup.exe`, or in `windows_arm64_setup.exe` for ARM, from the [latest release](https://github.com/romnn/os-services/releases/latest), and run it.
+   It needs no administrator.
+   It is not signed, so Windows may warn you.
+
+   The setup also starts the service for a JetKVM, which does nothing without one.
+
+2. Open **PowerShell**, but not as an administrator: [the limits below](#what-does-not-work) hold only for a service without those rights.
+   Start the service, now and each time you sign in:
+
+   ```powershell
+   & "$env:LOCALAPPDATA\IP-KVM OS Services\ipkvm-os-services.exe" `
+     --install-service --serve
+   ```
+
+   Windows asks for no permission.
+   If its firewall asks about the program, allow it.
+
+3. On your computer, start the viewer with the name of the other computer in Tailscale, and port 8080:
+
+   ```sh
+   jetkvm-desktop office:8080
+   ```
+
+   Tailscale's app shows the name, and `tailscale status` lists it.
+   Without a name, the viewer lists what it finds in your networks: choose the other computer under **Found**.
+
+You now see the desktop, and can type and click there.
+If not, [Troubleshooting]({{< ref "/docs/help/troubleshooting.md" >}}) goes on from what you see.
+To give the computer a name, write it into [the settings file]({{< ref "/docs/settings/file.md" >}}).
+
+## What does not work
+
+Windows allows these only to programs that Microsoft or an administrator trusts.
+Someone at the computer can do them, and so can a JetKVM.
+
+### The lock screen and the sign-in screen
+
+The viewer says that the computer is locked, and has no picture until someone unlocks it.
+So do not lock it from the viewer.
+
+Windows also locks it on its own, unless this setting is **Never**: **Settings → Accounts → Sign-in options → If you've been away, when should Windows require you to sign in again?**
+
+**Anyone who can touch the computer can then use it as you,** so choose that only where nobody else gets to it.
+
+### The question whether an app may make changes
+
+The screen turns dark while Windows shows this question on its secure desktop, as it does by default.
+The viewer says so, and the picture returns once someone has answered.
+
+Where Windows is set to ask on the normal desktop instead, the viewer sees the question, but cannot answer it.
+
+### Programs that run as an administrator
+
+You see the window of such a program, for example Task Manager or an installer, but it takes no typing and no clicks.
+While it is in front:
+
+- the other windows take nothing from the viewer either, not even a click
+- the pointer stays where it is
+- a display that is off does not turn on
+
+Someone at the computer has to bring another window to the front or close it, or use a JetKVM.
+
+### Ctrl+Alt+Delete
+
+Windows takes it only from someone at the computer, or from a JetKVM.
+
+## What still works then
+
+The service tells the viewer that neither the keyboard nor the mouse works while Windows:
+
+- is locked
+- asks for permission on its secure desktop
+- shows the desktop of another user
+
+A viewer that also reaches a JetKVM can switch to it.
+If the viewer keeps the direct connection, clipboard, files and, with [`--terminal`]({{< ref "/docs/use/terminal.md" >}}), shells go on.
+The sound stops only while another user has the screen.
+
+## What nobody has tried yet
+
+Nobody has tried this on a real Windows computer, with a graphics card that encodes the picture, or with several displays.
+It works in virtual machines with one display, where the processor encodes.

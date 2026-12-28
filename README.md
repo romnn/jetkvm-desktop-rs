@@ -70,10 +70,10 @@ Not for:
 - **Administering Windows without a JetKVM.**
   Windows keeps some things from the direct way: its lock screen, its questions whether an app may
   make changes, and input to programs that run as an administrator.
-  [The guide of OS Services](https://github.com/romnn/os-services/blob/main/docs/direct.md#what-to-know-on-windows)
+  [The guide for Windows](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/windows/#what-does-not-work)
   has the details.
 - **Music through a JetKVM**, whose sound has speech quality and
-  [does not play on Bluetooth](docs/sound.md#why-a-jetkvm-may-stay-silent).
+  [does not play on Bluetooth](https://romnn.github.io/jetkvm-desktop-rs/docs/help/jetkvm-sound/).
   The direct way has neither limit.
 - **Several viewers at once.**
   Each of the two ways has one, and the last one to connect takes its place.
@@ -98,14 +98,14 @@ Its name ends in:
   It needs glibc 2.30 or newer, and a graphics driver for Vulkan or OpenGL.
 - **macOS** 11 or newer: `darwin_arm64.tar.gz` for Apple silicon, or `darwin_amd64.tar.gz` for
   Intel.
-  macOS opens it only after [one more command](docs/install.md#macos).
+  macOS opens it only after [one more command](https://romnn.github.io/jetkvm-desktop-rs/docs/getting-started/install/#macos).
 - **Windows** 10 or newer: `windows_amd64.zip`, or `windows_arm64.zip` for ARM.
 
 Start the program in it with `./jetkvm-desktop`, or `.\jetkvm-desktop.exe` on Windows, also where
 the steps below say `jetkvm-desktop`.
 
-[Install](docs/install.md) has more: each system, updating, removing, and
-[what to install before a build from source](docs/install.md#build-from-source).
+[Install](https://romnn.github.io/jetkvm-desktop-rs/docs/getting-started/install/) has more: what each system needs, and
+[what to install before a build from source](https://romnn.github.io/jetkvm-desktop-rs/docs/getting-started/install/#build-from-source).
 Nobody has used the viewer on [some of these systems](#not-tried-yet) yet.
 
 ## Connect directly
@@ -114,7 +114,7 @@ Nobody has used the viewer on [some of these systems](#not-tried-yet) yet.
 > Once OS Services runs with `--serve`, every computer in your Tailscale network can see and control
 > the other computer, without a password.
 > To allow only your own devices, see
-> [Who can connect](https://github.com/romnn/os-services/blob/main/docs/direct.md#who-can-connect) first.
+> [Who can connect](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/who-can-connect/) first.
 
 1. Install [Tailscale](https://tailscale.com/download) on both computers, and sign in to the same
    network.
@@ -132,13 +132,13 @@ Nobody has used the viewer on [some of these systems](#not-tried-yet) yet.
    ```
 
    Without Homebrew on Linux, follow
-   [its guide](https://github.com/romnn/os-services/blob/main/docs/direct.md#without-homebrew), then go
+   [its guide](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/linux/#without-homebrew), then go
    on with step 4.
 
    **On Linux,** let it see the screen and, on a Wayland desktop, type and click.
    **Every program that you run there can then do that too.**
    Over SSH, or with NVIDIA graphics,
-   [some steps differ](https://github.com/romnn/os-services/blob/main/docs/direct.md#on-linux).
+   [some steps differ](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/linux/).
 
    ```bash
    sudo "$(command -v ipkvm-os-services)" --install-linux-capture-access
@@ -165,7 +165,7 @@ Nobody has used the viewer on [some of these systems](#not-tried-yet) yet.
    ```
 
    **On a Mac,** macOS then asks for
-   [two permissions](https://github.com/romnn/os-services/blob/main/docs/direct.md#on-a-mac).
+   [two permissions](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/mac/).
    Allow both, and run the command again.
 
 4. On your computer, start the viewer:
@@ -175,15 +175,14 @@ Nobody has used the viewer on [some of these systems](#not-tried-yet) yet.
    ```
 
    Choose the other computer under **Found**.
-   If it is not there, give port 8080 and the address that `tailscale ip -4` prints on it, or
-   [the log](https://github.com/romnn/os-services/blob/main/docs/direct.md#on-a-mac) on a Mac:
+   If it is not there, give its name in Tailscale and port 8080:
 
    ```bash
-   jetkvm-desktop 100.64.0.7:8080
+   jetkvm-desktop office:8080
    ```
 
 If there is no picture, see
-[Troubleshooting](https://github.com/romnn/os-services/blob/main/docs/troubleshooting.md).
+[Troubleshooting](https://romnn.github.io/jetkvm-desktop-rs/docs/help/troubleshooting/).
 
 ## Connect through a JetKVM
 
@@ -197,30 +196,31 @@ If there is no picture, see
    jetkvm-desktop
    ```
 
-   Choose the JetKVM under **Found**, or give the address that you opened in the browser:
+   Choose the JetKVM under **Found**, or give the address that you opened in the browser, or its name
+   in Tailscale:
 
    ```bash
-   jetkvm-desktop 192.168.1.50
+   jetkvm-desktop jetkvm
    ```
 
 3. If the JetKVM has a password, enter it in the window.
 
-- **For the sound,** turn on audio in the JetKVM's web interface, under **Audio & Camera**.
+- **For the sound,** turn on the audio under **Audio & Camera** on the JetKVM's web page.
 - **From another network,** the viewer reaches a JetKVM that is
   [in your Tailscale network](https://jetkvm.com/docs/networking/tailscale).
 - **For the clipboard and files,** turn on
-  [OS Services](https://jetkvm.com/docs/using-jetkvm/os-services) in the JetKVM's settings first, then
+  [OS Services](https://romnn.github.io/jetkvm-desktop-rs/docs/behind-jetkvm/) in the JetKVM's settings first, then
   install it on the other computer.
 
 If macOS asks whether your terminal may find devices on your local network,
-[allow it](docs/connect.md#local-network-on-macos).
+[allow it](https://romnn.github.io/jetkvm-desktop-rs/docs/jetkvm/connect/#local-network-on-macos).
 
 ## Use both
 
-Give both addresses, as the viewer cannot tell which computer a JetKVM is plugged into:
+Give both names, as the viewer cannot tell which computer a JetKVM is plugged into:
 
 ```bash
-jetkvm-desktop 192.168.1.50 --direct 100.64.0.7:8080
+jetkvm-desktop jetkvm --direct office:8080
 ```
 
 To keep them, name the connection in `~/.config/jetkvm-desktop/config.toml`, or
@@ -229,31 +229,31 @@ To keep them, name the connection in `~/.config/jetkvm-desktop/config.toml`, or
 ```toml
 [connections.office]
 # The JetKVM
-address = "192.168.1.50"
+address = "jetkvm"
 
 # The computer that it is plugged into
-direct = "100.64.0.7:8080"
+direct = "office:8080"
 ```
 
 Then choose **office** in the window, or start it with `jetkvm-desktop office`.
 
 - **The JetKVM takes over** when the direct connection fails, and while you are not signed in there
   or Windows is locked.
-  [Connect](docs/connect.md#directly-with-a-jetkvm-beside-it) says when it gives way again.
+  [Use both ways](https://romnn.github.io/jetkvm-desktop-rs/docs/jetkvm/both/) says when it gives way again.
 - **Settings → Preferred** in the side window chooses the JetKVM by hand.
 
 ## Documentation
 
-- **[Install](docs/install.md):** each system, updating, removing, and building from source
-- **[Connect](docs/connect.md):** finding computers, addresses, using both ways, versions and
-  passwords
-- **[Use the windows](docs/use.md):** the keyboard, the latency, a shared clipboard, sending files,
-  and a shell of the other computer in your terminal
-- **[Sound and microphone](docs/sound.md):** where the sound plays, and calls on the other computer
-- **[TV](docs/tv.md):** the picture and the sound on an Apple TV, a Chromecast or a Google TV
-- **[What a JetKVM adds](docs/jetkvm.md):** switching the other computer on and off, and the
-  JetKVM's temperature
-- **[Settings](docs/settings.md):** the settings file, all options, and how the picture is scaled
+[romnn.github.io/jetkvm-desktop-rs](https://romnn.github.io/jetkvm-desktop-rs/) has the guides to the viewer and to OS Services:
+
+- **[Which way is yours](https://romnn.github.io/jetkvm-desktop-rs/docs/getting-started/which-way/),** and installing the viewer
+- **[Connect directly](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/)** to Linux, Windows or a Mac
+- **[Connect through a JetKVM](https://romnn.github.io/jetkvm-desktop-rs/docs/jetkvm/),** its power controls, and both ways together
+- **[OS Services behind a JetKVM](https://romnn.github.io/jetkvm-desktop-rs/docs/behind-jetkvm/):** the clipboard, files and a sharper picture, also in a browser
+- **[Use it](https://romnn.github.io/jetkvm-desktop-rs/docs/use/):** the keyboard, the clipboard, files, the sound, the latency, a shell and a TV
+- **[Settings](https://romnn.github.io/jetkvm-desktop-rs/docs/settings/):** the settings file, all options, and the quality of the picture
+- **[Keep it running](https://romnn.github.io/jetkvm-desktop-rs/docs/run/):** updating, restarting, logs and removing
+- **[Help](https://romnn.github.io/jetkvm-desktop-rs/docs/help/):** troubleshooting, and the messages of the log
 
 ## Not tried yet
 

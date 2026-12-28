@@ -1,0 +1,77 @@
+---
+title: Picture quality
+weight: 3
+description: "How the picture is scaled to the window, what decodes it on each system, the way around a broken decoder, and its size and rate."
+---
+
+# Picture quality
+
+## Scaling
+
+This is how a picture is fitted to a window of another size, from the cheapest to the sharpest.
+In a window much smaller than the picture, `area` is smoother than the default, and costs little more.
+
+| Algorithm | A 4K picture in a small window | GPU time at 1920x1080 |
+|---|---|---|
+| `bilinear` (default) | jagged, shimmering text | 0.04 ms |
+| `area` | smooth, without a halo | 0.12 to 0.16 ms |
+| `bicubic` | sharper, a faint halo along hard edges | 0.7 to 0.9 ms |
+| `lanczos` | sharpest, a stronger halo | 1.8 to 2.3 ms |
+
+The times are those of [one NVIDIA RTX 5060 Ti](https://github.com/romnn/jetkvm-desktop-rs/blob/main/adr/0012-scaling-in-the-one-video-pass.md#measurements).
+Where the CPU draws the windows, `bicubic` and `lanczos` take so long that each picture is late.
+
+Choose one under **Scaling** in the settings of the side window, which saves it, or for one start:
+
+```sh
+jetkvm-desktop --scaling area office
+```
+
+## Decoders
+
+The viewer decodes the video with the first of these that works.
+**Settings** in the side window names the one in use.
+
+**On Linux:**
+
+1. Vulkan video
+2. NVDEC, on NVIDIA graphics
+3. VAAPI, on Intel and AMD graphics, with the libva of your system
+4. The processor, which needs [a fast core](https://github.com/romnn/jetkvm-desktop-rs/blob/main/adr/0011-software-decoding-is-the-last-backend.md#measurements) for 4K at 60 pictures a second
+
+**On Windows:**
+
+1. Vulkan video, except on Intel graphics
+2. Direct3D 11
+3. The processor
+
+**On a Mac:**
+
+1. The hardware decoder of macOS
+2. The software decoder of macOS, such as for H.265 on an Intel processor older than the 6th generation, which most Macs have since 2016
+
+### A broken decoder
+
+If the picture is broken, or the viewer ends by itself, try the address that you used before without the graphics card's decoder:
+
+```sh
+jetkvm-desktop --software-decoding office:8080
+```
+
+The windows still need Vulkan or OpenGL then.
+This works on every system.
+
+## The size and the rate of the picture
+
+They come from the other computer, and **Video** in the settings says what arrives, such as `3840 × 2160, 60 Hz, H.265`:
+
+- **Directly,** OS Services captures [the display there]({{< ref "/docs/use/keyboard-and-mouse.md#several-monitors" >}}), and [its graphics card]({{< ref "/docs/getting-started/encoders.md" >}}) encodes the video.
+- **Through a JetKVM,** the picture is the one from HDMI, or [the one from OS Services]({{< ref "/docs/behind-jetkvm" >}}).
+
+### A lower rate for a slow path
+
+This is for a JetKVM with OS Services behind it.
+**Target video** in the settings of the side window sets the rate of the picture from OS Services: **Automatic**, or 2.5 Mbit/s at 30 pictures a second.
+
+The lower one can keep the picture and your input from falling behind on a slow path, such as the JetKVM's own Tailscale.
+This is a setting of the JetKVM, so it stays until you change it, for its web page too.
