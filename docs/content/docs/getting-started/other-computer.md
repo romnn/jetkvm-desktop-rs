@@ -9,7 +9,7 @@ weight: 3
 [Through a JetKVM]({{< ref "/docs/jetkvm/connect.md" >}}) alone, the other computer needs no program.
 This page is about OS Services, a small program on the other computer that sends its screen to yours, and takes your keyboard and mouse:
 
-- A [direct connection]({{< ref "/docs/direct" >}}) needs it.
+- A [direct connection]({{< ref "/docs/direct" >}}) needs it, and Tailscale on both computers or [the same home network]({{< ref "/docs/direct/local-network.md" >}}).
 - [Behind a JetKVM]({{< ref "/docs/behind-jetkvm" >}}), it adds the clipboard, files, a terminal and a sharper picture.
 
 ## Systems

@@ -79,6 +79,7 @@ Not for:
   The direct way has neither limit.
 - **Several viewers at once.**
   Each of the two ways has one.
+  A new one asks before it takes over, except on a JetKVM.
 
 ## Install
 
@@ -114,6 +115,8 @@ Nobody has used the viewer on [some of these systems](#not-tried-yet) yet.
 
 You pair the two computers once, with a code.
 After that, one click connects, and [nobody else can](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/who-can-connect/).
+A paired viewer can do nearly all that you can do at that computer, so pair only devices of people
+whom you would let sit at it.
 
 1. Install [Tailscale](https://tailscale.com/download) on both computers, and sign in to the same
    network.

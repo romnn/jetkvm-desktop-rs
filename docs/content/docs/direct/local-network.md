@@ -65,13 +65,14 @@ From outside your home, you need [Tailscale]({{< ref "/docs/direct" >}}).
    {{< tabs group="other-computer" >}}
    {{< tab name="linux" label="Linux" >}}
 
-   That of Ubuntu is off unless you turned it on, and that of Fedora is on.
+   Ubuntu, Fedora Workstation and Fedora KDE let viewers through, unless you changed their firewall.
+   Fedora Server and the other desktops of Fedora do not.
 
    ```sh
-   # With ufw, as on Ubuntu, if `sudo ufw status` says that it is active
+   # With ufw, if `sudo ufw status` says that it is active
    sudo ufw allow 8080
 
-   # With firewalld, as on Fedora
+   # With firewalld, as on Fedora Server
    sudo firewall-cmd --permanent --add-port=8080/tcp --add-port=8080/udp
    sudo firewall-cmd --reload
    ```

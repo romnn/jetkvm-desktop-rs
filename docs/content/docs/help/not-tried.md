@@ -28,6 +28,8 @@ If you do, say how it went, also when it works: in an issue [of the viewer](http
 - **A real Windows computer, shown directly.**
   It works in virtual machines with one display, where the processor encodes the picture.
   Nobody has tried a graphics card that encodes it, or several displays.
+- **A Mac or a real Windows computer [in the home network]({{< ref "/docs/direct/local-network.md" >}}),** without Tailscale.
+  That was tried with Linux in a virtual machine, and the rules for the firewall of Windows on Windows Server 2025.
 - **A Mac with an Intel processor,** directly or behind a JetKVM.
   The tests of OS Services pass on GitHub's.
 - **An ARM computer with Linux or Windows.**
