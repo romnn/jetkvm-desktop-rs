@@ -2051,8 +2051,7 @@ mod tests {
         let address = DeviceAddress::for_test(Ipv4Addr::LOCALHOST, ports);
         let (video, _) = std::sync::mpsc::sync_channel(1);
         let connected = Session::connect(options(address, None), video, None);
-        let connected = tokio::time::timeout(SETUP_STEP_TIMEOUT / 2, connected).await?;
-        expect_that!(connected.is_ok(), eq(true));
+        let _connected = tokio::time::timeout(SETUP_STEP_TIMEOUT / 2, connected).await??;
         expect_that!(device.accept().await, some(anything()));
         Ok(())
     }

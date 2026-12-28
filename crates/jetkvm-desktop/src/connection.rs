@@ -274,13 +274,11 @@ impl Link<'_> {
     /// If it is gone by then, so is the attempt, and the next one finds out anew who answers.
     async fn attempt(&mut self, login: &mut Option<Login>) -> Ended {
         let way = self.way;
-        let session = match self.session(self.address.clone(), login.clone()).await {
+        let had_login = login.is_some();
+        let session = match self.session(self.address.clone(), login).await {
             Err(ConnectError::PasswordRequired { device }) if way == Way::JetKvm => {
                 self.failure = None;
-                // A login the device refuses expired, or a login elsewhere replaced it; either way
-                // only a new password helps.
-                let refused = login.take();
-                let reason = refused.map(|_| "the device no longer accepts the login".into());
+                let reason = had_login.then(|| "the device no longer accepts the login".into());
                 match self.log_in(&device, reason).await {
                     Ok(new) => *login = new,
                     Err(err) => {
@@ -291,7 +289,7 @@ impl Link<'_> {
                         };
                     }
                 }
-                self.session(device.into(), login.clone()).await
+                self.session(device.into(), login).await
             }
             session => session,
         };
@@ -378,22 +376,26 @@ impl Link<'_> {
         }
     }
 
-    /// Runs one session, from connecting until it ends.
+    /// Runs one session, from connecting until it ends, and drops a `login` that is refused.
     async fn session(
         &mut self,
         address: DeviceAddress,
-        login: Option<Login>,
+        login: &mut Option<Login>,
     ) -> Result<Ended, ConnectError> {
         let (video_sender, video) = std::sync::mpsc::sync_channel(VIDEO_QUEUE);
         let (audio_sender, packets) = self.shared.audio.then(crate::audio::packets).unzip();
         let only_h264 = *self.needs_h264.borrow_and_update();
         let tap = Arc::new(SessionTap::new(Arc::clone(&self.shared.outlet)));
-        let options = self.options(address, login, only_h264, Arc::clone(&tap));
+        let options = self.options(address, login.clone(), only_h264, Arc::clone(&tap));
         let connected = Session::connect(options, video_sender, audio_sender).await;
         let (session, events) = match connected {
             Ok(connected) => connected,
             Err(err) => {
                 self.shared.report(News::Ended(self.way));
+                // It expired, or a login elsewhere replaced it; either way only a new password helps.
+                if matches!(err, ConnectError::PasswordRequired { .. }) {
+                    *login = None;
+                }
                 return Err(err);
             }
         };
