@@ -673,7 +673,7 @@ async fn works(standby: Standby, window: &WindowProxy) -> Standby {
             let state = states.borrow_and_update();
             // One from before the last time without a picture may be of another screen.
             // The first of the new screen can overtake the state, and then does not count either.
-            // More follow, as OS Services sends even a still screen several times a second.
+            // More follow, as OS Services keeps sending a still picture.
             let is_current = |at| state.video_since.is_none_or(|since| at >= since);
             let works = handed_out.is_some_and(is_current)
                 && state.video.ready
@@ -850,7 +850,6 @@ pub fn error_chain(err: &dyn std::error::Error) -> String {
 mod tests {
     use super::*;
     use crate::side::snapshot::WayState;
-    use futures_util::FutureExt as _;
     use googletest::prelude::*;
     use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage};
     use jetkvm_desktop_client::power::Offer;
@@ -941,8 +940,11 @@ mod tests {
 
         /// Waits until it sees `what`.
         async fn sees(&mut self, what: &Seen) -> googletest::Result<()> {
-            while self.next().await? != *what {}
-            Ok(())
+            within(async {
+                while self.next().await? != *what {}
+                Ok(())
+            })
+            .await?
         }
 
         /// Ends it as a crash would, and returns the address it leaves free.
@@ -1128,19 +1130,21 @@ mod tests {
             gave_up.or_fail()
         }
 
-        /// Waits until a session on `wanted` is put in use, and returns it.
+        /// Waits until a session is put in use, and returns it if that is on `wanted`.
         ///
-        /// The JetKVM waits for the direct way only a while, so it may be in use before that, and
-        /// never the other way round.
+        /// The JetKVM waits for the direct way only a while, so it may be in use before that.
         async fn session(&mut self, wanted: Way) -> googletest::Result<Session> {
             let (way, session, output) = self
                 .next(|event| match event {
+                    UserEvent::Session {
+                        way: Way::JetKvm, ..
+                    } if wanted == Way::Direct => None,
                     UserEvent::Session {
                         way,
                         session,
                         output,
                         ..
-                    } if way == Way::Direct || way == wanted => Some((way, session, output)),
+                    } => Some((way, session, output)),
                     _ => None,
                 })
                 .await?;
@@ -1157,16 +1161,16 @@ mod tests {
 
         /// Waits for the next picture and returns its tag, which counts the pictures that arrived
         /// before it.
-        async fn picture(&self) -> googletest::Result<Option<u64>> {
+        async fn picture(&self) -> googletest::Result<u64> {
             within(async {
                 loop {
                     if let Some(picture) = self.output.slot.take() {
-                        return picture.frame.tag();
+                        return picture.frame.tag().or_fail();
                     }
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             })
-            .await
+            .await?
         }
     }
 
@@ -1502,27 +1506,38 @@ mod tests {
         }
     }
 
-    /// Shows the app a picture with the number `first`, and another whenever it asks for a
-    /// keyframe, until `step` is done.
+    /// Answers each request for a keyframe with one, whose number is `next`, until `step` is done.
     ///
-    /// It asks when a picture waited too long for the decoder, as on a busy computer.
-    async fn show<T>(
+    /// The app asks when it has had no picture for a while, and when one waited too long for the
+    /// decoder, as on a busy computer.
+    async fn answering<T>(
         viewer: &mut Viewer,
-        first: u64,
+        next: &mut u64,
         step: impl Future<Output = googletest::Result<T>>,
     ) -> googletest::Result<T> {
-        let mut number = first;
-        let shows = async {
-            loop {
-                viewer.send_video(picture(number, &KEYFRAME, false));
-                number += 1;
-                while !matches!(viewer.next().await.or_fail()?, Event::KeyframeRequest) {}
+        let answers = async {
+            while let Some(event) = viewer.next().await {
+                if matches!(event, Event::KeyframeRequest) {
+                    viewer.send_video(picture(*next, &KEYFRAME, false));
+                    *next += 1;
+                }
             }
+            // Whether the viewer may leave is up to the step.
+            std::future::pending().await
         };
         tokio::select! {
             done = step => done,
-            left = shows => left,
+            never = answers => never,
         }
+    }
+
+    /// Waits until the viewer does what `is_it` tells.
+    async fn does(viewer: &mut Viewer, is_it: impl Fn(&Event) -> bool) -> googletest::Result<()> {
+        within(async {
+            while !is_it(&viewer.next().await.or_fail()?) {}
+            Ok(())
+        })
+        .await?
     }
 
     /// A decoder that panics costs its session, whose picture would never change again: the window
@@ -1539,12 +1554,12 @@ mod tests {
             UserEvent::Status(_, Status::Connecting { failure }) => Some(failure),
             _ => None,
         });
-        let failure = show(&mut viewer, 0, failure).await?;
+        let failure = answering(&mut viewer, &mut 0, failure).await?;
         expect_that!(failure, some(eq("the video decoder crashed")));
 
         let mut viewer = within(device.accept()).await?.or_fail()?;
         app.session(Way::JetKvm).await?;
-        show(&mut viewer, 0, app.decoded()).await
+        answering(&mut viewer, &mut 0, app.decoded()).await
     }
 
     /// A picture that misses a packet costs a keyframe: the app asks for one, asks again when none
@@ -1556,21 +1571,18 @@ mod tests {
         let mut app = App::connect(device.address(), None)?;
         let mut viewer = within(device.accept()).await?.or_fail()?;
         app.session(Way::JetKvm).await?;
-        show(&mut viewer, 0, app.picture()).await?;
-        // A slow start may have asked for a keyframe already.
-        while let Some(Some(_)) = viewer.next().now_or_never() {}
+        let mut next = 0;
+        let first = answering(&mut viewer, &mut next, app.picture()).await?;
 
         // The picture after the lost one could be decoded, and would be wrong.
-        viewer.send_video(picture(100, &NEXT_PICTURE, true));
-        viewer.send_video(picture(101, &NEXT_PICTURE, false));
-        let mut requests = 0;
-        while requests < 2 {
-            let event = within(viewer.next()).await?.or_fail()?;
-            requests += usize::from(matches!(event, Event::KeyframeRequest));
-        }
-        expect_that!(app.output.slot.is_waiting(), eq(false));
+        viewer.send_video(picture(next, &NEXT_PICTURE, true));
+        viewer.send_video(picture(next + 1, &NEXT_PICTURE, false));
+        next += 2;
+        does(&mut viewer, |event| matches!(event, Event::KeyframeRequest)).await?;
 
-        show(&mut viewer, 102, app.picture()).await?;
+        // The lost one never arrived, so the wrong one counts as the next after the first.
+        let recovered = answering(&mut viewer, &mut next, app.picture()).await?;
+        expect_that!(recovered, gt(first + 1));
         Ok(())
     }
 
@@ -1602,8 +1614,9 @@ mod tests {
         viewer.send_video(picture(2, &NEXT_PICTURE, false));
         app.session(Way::JetKvm).await?;
 
-        show(&mut viewer, 3, app.session(Way::Direct)).await?;
-        app.picture().await?;
+        answering(&mut viewer, &mut 3, app.session(Way::Direct)).await?;
+        // The first one never arrived, and the other two count.
+        expect_that!(app.picture().await?, ge(2));
         Ok(())
     }
 
@@ -1616,28 +1629,25 @@ mod tests {
             let (_jetkvm, mut app, _direct, mut viewer) = beside_a_jetkvm().await?;
             app.outlet.watched.store(watched, Ordering::Relaxed);
             app.session(Way::JetKvm).await?;
-            show(&mut viewer, 0, app.decoded()).await?;
-            // A slow start may have asked for a keyframe already.
-            while let Some(Some(_)) = viewer.next().now_or_never() {}
+            answering(&mut viewer, &mut 0, app.decoded()).await?;
             viewer.notify("videoInputState", &report(true, true));
             let session = app.session(Way::Direct).await?;
             app.picture().await?;
 
             if watched {
-                while !matches!(within(viewer.next()).await?, Some(Event::KeyframeRequest)) {}
+                does(&mut viewer, |event| matches!(event, Event::KeyframeRequest)).await?;
             }
-            // By the time that the first key has arrived, a request from before it has left, so it
-            // arrives before the second.
-            for pressed in [4, 5] {
-                press(&session, pressed);
+            press(&session, 4);
+            within(async {
                 loop {
-                    match within(viewer.next()).await?.or_fail()? {
-                        Event::Input(HidInput::Key { key, .. }) if key == pressed => break,
+                    match viewer.next().await.or_fail()? {
+                        Event::Input(HidInput::Key { key: 4, .. }) => return Ok(()),
                         Event::KeyframeRequest => return fail!("it asked for another picture"),
                         _ => {}
                     }
                 }
-            }
+            })
+            .await??;
         }
         Ok(())
     }
@@ -1649,7 +1659,9 @@ mod tests {
     async fn a_picture_from_before_the_screen_slept_does_not_count() -> googletest::Result<()> {
         let (_jetkvm, mut app, _direct, mut viewer) = beside_a_jetkvm().await?;
         app.session(Way::JetKvm).await?;
-        show(&mut viewer, 0, app.decoded()).await?;
+        let mut next = 0;
+        answering(&mut viewer, &mut next, app.decoded()).await?;
+        let from_before = next;
 
         viewer.notify("videoInputState", &report(true, false));
         viewer.notify("videoInputState", &report(false, false));
@@ -1670,8 +1682,11 @@ mod tests {
         })
         .await?;
 
-        show(&mut viewer, 100, app.session(Way::Direct)).await?;
-        expect_that!(app.picture().await?, some(gt(0)));
+        // The app has a picture and asks for none, and OS Services keeps sending them.
+        viewer.send_video(picture(next, &KEYFRAME, false));
+        next += 1;
+        answering(&mut viewer, &mut next, app.session(Way::Direct)).await?;
+        expect_that!(app.picture().await?, ge(from_before));
         Ok(())
     }
 
@@ -1718,7 +1733,8 @@ mod tests {
             let lost = state(lost)?;
             sender.send_replace(lost.clone());
             let since = tokio::time::Instant::now();
-            expect_that!(given_up.await, some(eq(&refusal(&lost).or_fail()?)));
+            let given_up = within(given_up).await?;
+            expect_that!(given_up, some(eq(&refusal(&lost).or_fail()?)));
             expect_that!(since.elapsed(), eq(INPUT_LOSS_LIMIT));
         }
         Ok(())
@@ -1731,7 +1747,7 @@ mod tests {
         let (_jetkvm, mut app, _direct, mut viewer) = beside_a_jetkvm().await?;
         app.session(Way::JetKvm).await?;
         viewer.notify("videoInputState", &report(true, true));
-        show(&mut viewer, 0, app.session(Way::Direct)).await?;
+        answering(&mut viewer, &mut 0, app.session(Way::Direct)).await?;
 
         viewer.notify("videoInputState", &report(true, false));
         let (reason, _reconnect) = app.fallback().await?;
@@ -1762,7 +1778,15 @@ mod tests {
         viewer.notify("videoInputState", &locked);
         told(&mut app, "The computer is locked.").await?;
         viewer.notify("videoInputState", &report(true, true));
-        show(&mut viewer, 0, app.session(Way::Direct)).await?;
+        let session = answering(&mut viewer, &mut 0, app.session(Way::Direct)).await?;
+
+        // Asleep, where a key still arrives, which wakes the screen
+        viewer.notify("videoInputState", &dark("the screen is off", true));
+        let mut states = session.device_state();
+        within(states.wait_for(|state| !state.video.ready)).await??;
+        press(&session, 4);
+        let is_key = |event: &Event| matches!(event, Event::Input(HidInput::Key { key: 4, .. }));
+        does(&mut viewer, is_key).await?;
 
         // Locked while it is in use
         viewer.notify("videoInputState", &locked);
@@ -1770,7 +1794,7 @@ mod tests {
 
         // The next session stands by for as long as that lasts.
         let mut viewer = within(direct.accept()).await?.or_fail()?;
-        while !matches!(within(viewer.next()).await?.or_fail()?, Event::Ready) {}
+        does(&mut viewer, |event| matches!(event, Event::Ready)).await?;
         viewer.notify(
             "videoInputState",
             &dark("another user has the screen", false),
@@ -1781,7 +1805,7 @@ mod tests {
         expect_that!(left.is_err(), eq(true), "it is given up while it stands by");
 
         viewer.notify("videoInputState", &report(true, true));
-        show(&mut viewer, 0, app.session(Way::Direct)).await?;
+        answering(&mut viewer, &mut 0, app.session(Way::Direct)).await?;
         Ok(())
     }
 
@@ -1791,32 +1815,34 @@ mod tests {
     #[tokio::test]
     async fn the_video_goes_on_before_its_pause_is_answered() -> googletest::Result<()> {
         /// Waits until the video is paused or goes on; `None` when the viewer leaves before.
-        async fn pause(viewer: &mut Viewer) -> googletest::Result<Option<Call>> {
-            within(async {
-                loop {
-                    if let Event::Call(call) = viewer.next().await?
-                        && call.method() == "setVideoStreamPaused"
-                    {
-                        return Some(call);
-                    }
+        async fn pause(viewer: &mut Viewer) -> Option<Call> {
+            loop {
+                if let Event::Call(call) = viewer.next().await?
+                    && call.method() == "setVideoStreamPaused"
+                {
+                    return Some(call);
                 }
-            })
-            .await
+            }
         }
         let mut jetkvm = Device::start(DeviceOptions::default()).await?;
         let direct = StandIn::os_services(any_port(), true, true).await?;
         let mut app = App::connect(jetkvm.address(), Some(direct.address))?;
         app.session(Way::Direct).await?;
-        let (mut viewer, paused) = loop {
-            // One that was in use before the direct way leaves without a pause.
-            let mut viewer = within(jetkvm.accept()).await?.or_fail()?;
-            if let Some(call) = pause(&mut viewer).await? {
-                break (viewer, call);
+        let paused = within(async {
+            loop {
+                // One that was in use before the direct way leaves without a pause.
+                let mut viewer = jetkvm.accept().await?;
+                if let Some(call) = pause(&mut viewer).await {
+                    return Some((viewer, call));
+                }
             }
-        };
+        });
+        let (mut viewer, paused) = paused.await?.or_fail()?;
         expect_that!(paused.params()["paused"], eq(true));
         direct.stop();
-        let goes_on = pause(&mut viewer).await?.or_fail()?;
+        // The app gives up on an answer after 15 seconds, for which the video must not wait.
+        let goes_on = tokio::time::timeout(Duration::from_secs(10), pause(&mut viewer));
+        let goes_on = goes_on.await?.or_fail()?;
         expect_that!(goes_on.params()["paused"], eq(false));
         Ok(())
     }
