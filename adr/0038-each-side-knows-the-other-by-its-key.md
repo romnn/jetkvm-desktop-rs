@@ -90,6 +90,7 @@ laptop = "pair_u7Xc…"
   line 4".
 - **`allow-terminal` lets a viewer open a shell, and `reachable-from-local-network` lets one in from there,**
   at the private IPv4 address of each interface that has a default route.
+  There it takes callers only from the subnet of the address that they reached, and never the computer itself.
   Both are `false` without a line, and count from the next start of the service.
 - **In the viewer's settings, `direct` is a computer with OS Services,** as one text or as a list that is not
   empty, and `key` belongs to it.
