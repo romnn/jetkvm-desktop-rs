@@ -1,0 +1,342 @@
+//! What a viewer and a computer make of each other's keys, with a stand-in for the computer.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use googletest::prelude::*;
+use jetkvm_desktop_client::address::DeviceAddress;
+use jetkvm_desktop_client::auth;
+use jetkvm_desktop_client::pairing::{Code, KeyPair, Name, Paired};
+use jetkvm_desktop_client::session::{
+    Acquaintance, Cipher, CloseReason, ConnectError, Destination, Expected, PairError, PairOptions,
+    Session, SessionEvent, SessionOptions, VideoCodecs, pair,
+};
+use jetkvm_desktop_device::{Computer, Device, DeviceOptions};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+type Events = UnboundedReceiver<SessionEvent>;
+
+/// A viewer that knows no computer yet.
+fn viewer() -> Acquaintance {
+    Acquaintance {
+        own: Some(Arc::new(KeyPair::generate())),
+        ..Acquaintance::default()
+    }
+}
+
+fn options(destination: Destination, acquaintance: &Acquaintance) -> SessionOptions {
+    SessionOptions {
+        destination,
+        acquaintance: acquaintance.clone(),
+        codecs: VideoCodecs {
+            h265: true,
+            h264: true,
+        },
+        video_from_computer: true,
+        cipher: Cipher::default(),
+        login: None,
+        statistics: false,
+        tap: None,
+    }
+}
+
+async fn connect(options: SessionOptions) -> std::result::Result<(Session, Events), ConnectError> {
+    let (video, _) = std::sync::mpsc::sync_channel(1);
+    Session::connect(options, video, None).await
+}
+
+/// Starts OS Services on a computer.
+async fn start(computer: Computer) -> googletest::Result<Device> {
+    let options = DeviceOptions {
+        computer: Some(computer),
+        ..DeviceOptions::default()
+    };
+    Ok(Device::start(options).await?)
+}
+
+fn address_of(device: &Device) -> googletest::Result<DeviceAddress> {
+    Ok(device.address().to_string().parse()?)
+}
+
+async fn pair_with(
+    addresses: &[DeviceAddress],
+    viewer: &Acquaintance,
+    code: &Code,
+) -> googletest::Result<std::result::Result<Paired, PairError>> {
+    let options = PairOptions {
+        addresses,
+        code,
+        own: viewer.own.as_ref().or_fail()?,
+        name: &Name::new("laptop")?,
+    };
+    Ok(pair(options).await)
+}
+
+async fn closed(events: &mut Events) -> googletest::Result<CloseReason> {
+    let reason = async {
+        loop {
+            if let SessionEvent::Closed(reason) = events.recv().await.or_fail()? {
+                return Ok(reason);
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), reason).await?
+}
+
+/// A code makes the two known to each other, after which each connection goes without one.
+#[gtest]
+#[tokio::test]
+async fn a_code_pairs_once() -> googletest::Result<()> {
+    let code = Code::random();
+    let device = start(Computer {
+        viewers: Some(HashMap::new()),
+        code: Some(code.clone()),
+        ..Computer::default()
+    })
+    .await?;
+    let address = address_of(&device)?;
+    let mut viewer = viewer();
+
+    // Strangers to each other
+    let refused = connect(options(Destination::any(address.clone()), &viewer)).await;
+    expect_that!(
+        refused.err(),
+        some(matches_pattern!(ConnectError::NotPaired))
+    );
+
+    let paired = pair_with(std::slice::from_ref(&address), &viewer, &code).await??;
+    expect_that!(Some(paired.key()), eq(device.key()));
+    expect_that!(paired.name().as_str(), eq("office"));
+
+    // By an address that was typed, and by the key that the computer has to have
+    viewer.known.push(paired.key());
+    for expected in [
+        Expected::Any,
+        Expected::Computer(None),
+        Expected::Computer(Some(paired.key())),
+    ] {
+        let destination = Destination {
+            addresses: vec![address.clone()],
+            expected,
+        };
+        let (session, _events) = connect(options(destination, &viewer)).await?;
+        expect_that!(session.computer(), some(eq(paired.key())));
+    }
+
+    // The code is used.
+    let again = pair_with(&[address], &self::viewer(), &code).await?;
+    expect_that!(again.err(), some(matches_pattern!(PairError::NoCode)));
+    Ok(())
+}
+
+/// A wrong code and a computer that shows none are told apart, and neither pairs.
+#[gtest]
+#[tokio::test]
+async fn a_wrong_code_does_not_pair() -> googletest::Result<()> {
+    let code = Code::random();
+    let wrong = loop {
+        let other = Code::random();
+        if other.as_str() != code.as_str() {
+            break other;
+        }
+    };
+    let shows = start(Computer {
+        code: Some(code.clone()),
+        ..Computer::default()
+    })
+    .await?;
+    let shows_none = start(Computer::default()).await?;
+    let jetkvm = Device::start(DeviceOptions::default()).await?;
+
+    let refused = pair_with(&[address_of(&shows)?], &viewer(), &wrong).await?;
+    expect_that!(refused.err(), some(matches_pattern!(PairError::WrongCode)));
+    let refused = pair_with(&[address_of(&shows_none)?], &viewer(), &code).await?;
+    expect_that!(refused.err(), some(matches_pattern!(PairError::NoCode)));
+    let refused = pair_with(&[address_of(&jetkvm)?], &viewer(), &code).await?;
+    expect_that!(
+        refused.err(),
+        some(matches_pattern!(PairError::Connect(matches_pattern!(
+            ConnectError::NoComputer
+        ))))
+    );
+    Ok(())
+}
+
+/// A computer that forgot the viewer says so, and one with another key is not connected to, whatever it
+/// is.
+#[gtest]
+#[tokio::test]
+async fn both_have_to_know_the_other() -> googletest::Result<()> {
+    let device = start(Computer {
+        viewers: Some(HashMap::new()),
+        ..Computer::default()
+    })
+    .await?;
+    let mut viewer = viewer();
+    let to = |device: &Device, expected| -> googletest::Result<_> {
+        Ok(Destination {
+            addresses: vec![address_of(device)?],
+            expected,
+        })
+    };
+    let expected = Expected::Computer(device.key());
+    let refused = connect(options(to(&device, expected)?, &viewer)).await;
+    expect_that!(
+        refused.err(),
+        some(matches_pattern!(ConnectError::Ended(eq(
+            &CloseReason::NotKnown
+        ))))
+    );
+
+    // Another computer, also one that this viewer knows, and a JetKVM with and without a password
+    let another = start(Computer::default()).await?;
+    viewer.known.extend(another.key());
+    let jetkvm = Device::start(DeviceOptions::default()).await?;
+    let locked = Device::start(DeviceOptions {
+        password: Some("open sesame".into()),
+        ..DeviceOptions::default()
+    })
+    .await?;
+    for device in [&another, &jetkvm, &locked] {
+        let refused = connect(options(to(device, expected)?, &viewer)).await;
+        expect_that!(
+            refused.err(),
+            some(matches_pattern!(ConnectError::AnotherKey))
+        );
+    }
+
+    // What the user says is there has to be there.
+    let refused = connect(options(to(&another, Expected::JetKvm)?, &viewer)).await;
+    expect_that!(
+        refused.err(),
+        some(matches_pattern!(ConnectError::NoJetKvm))
+    );
+    let refused = connect(options(to(&locked, Expected::Computer(None))?, &viewer)).await;
+    expect_that!(
+        refused.err(),
+        some(matches_pattern!(ConnectError::NoComputer))
+    );
+    Ok(())
+}
+
+/// A login never goes to where a computer has to be, although it is the one of the device there.
+#[gtest]
+#[tokio::test]
+async fn a_computer_is_sent_no_login() -> googletest::Result<()> {
+    let device = Device::start(DeviceOptions {
+        password: Some("open sesame".into()),
+        ..DeviceOptions::default()
+    })
+    .await?;
+    let address = address_of(&device)?;
+    let asked = connect(options(Destination::any(address.clone()), &viewer())).await;
+    let Err(ConnectError::PasswordRequired { device: asking }) = asked else {
+        return fail!("expected to be asked for the password");
+    };
+    let login = auth::login(&asking, "open sesame").await?;
+    let to = |expected| SessionOptions {
+        login: Some(login.clone()),
+        ..options(
+            Destination {
+                addresses: vec![address.clone()],
+                expected,
+            },
+            &viewer(),
+        )
+    };
+    expect_that!(
+        connect(to(Expected::Computer(None))).await.err(),
+        some(matches_pattern!(ConnectError::NoComputer))
+    );
+    connect(to(Expected::Any)).await?;
+    Ok(())
+}
+
+/// Whoever is connected stays until another viewer names them, and then hears who that was.
+#[gtest]
+#[tokio::test]
+async fn a_viewer_is_replaced_only_by_name() -> googletest::Result<()> {
+    let code = Code::random();
+    let (mut laptop, mut tablet) = (viewer(), viewer());
+    let names = [(&laptop, "laptop"), (&tablet, "tablet")];
+    let names = names.map(|(viewer, name)| {
+        let own = viewer.own.as_ref().or_fail()?;
+        googletest::Result::Ok((own.public(), Name::new(name)?))
+    });
+    let device = start(Computer {
+        viewers: Some(names.into_iter().collect::<googletest::Result<_>>()?),
+        code: Some(code.clone()),
+        ..Computer::default()
+    })
+    .await?;
+    for viewer in [&mut laptop, &mut tablet] {
+        viewer.known.extend(device.key());
+    }
+    let destination = Destination::any(address_of(&device)?);
+    let (_session, mut events) = connect(options(destination.clone(), &laptop)).await?;
+
+    let refused = connect(options(destination.clone(), &tablet)).await;
+    let Err(ConnectError::Occupied { by, computer }) = refused else {
+        return fail!("expected to hear who is connected");
+    };
+    expect_that!(by.name().as_str(), eq("laptop"));
+    expect_that!(Some(computer), eq(device.key()));
+
+    // Pairing is complete although the place is taken, and takes it from nobody.
+    let paired = pair_with(&destination.addresses, &viewer(), &code).await?;
+    expect_that!(paired, ok(anything()));
+    expect_that!(
+        events.try_recv().ok(),
+        not(some(matches_pattern!(SessionEvent::Closed(_))))
+    );
+
+    tablet.take_over = Some(by);
+    let _taken = connect(options(destination, &tablet)).await?;
+    let by = Some(Name::new("tablet")?);
+    expect_that!(
+        closed(&mut events).await?,
+        eq(&CloseReason::TakenOver { by })
+    );
+    Ok(())
+}
+
+/// The next address counts only when the one before cannot be reached.
+#[gtest]
+#[tokio::test]
+async fn addresses_are_tried_in_order() -> googletest::Result<()> {
+    let gone = start(Computer::default()).await?;
+    let nobody = address_of(&gone)?;
+    gone.stop().await;
+    let (first, second) = (
+        start(Computer::default()).await?,
+        start(Computer::default()).await?,
+    );
+    let mut viewer = viewer();
+    viewer
+        .known
+        .extend([first.key(), second.key()].into_iter().flatten());
+    let to = |addresses: [&DeviceAddress; 3], expected| Destination {
+        addresses: addresses.map(DeviceAddress::clone).into(),
+        expected,
+    };
+    let (at_first, at_second) = (address_of(&first)?, address_of(&second)?);
+    let addresses = [&nobody, &at_first, &at_second];
+    let (session, _events) = connect(options(to(addresses, Expected::Any), &viewer)).await?;
+    expect_that!(session.computer(), eq(first.key()));
+
+    // Somebody else at the first one is no reason to go on.
+    let expected = Expected::Computer(second.key());
+    let refused = connect(options(to(addresses, expected), &viewer)).await;
+    expect_that!(
+        refused.err(),
+        some(matches_pattern!(ConnectError::AnotherKey))
+    );
+
+    let missing = connect(options(to([&nobody; 3], expected), &viewer)).await;
+    expect_that!(
+        missing.err(),
+        some(matches_pattern!(ConnectError::Connect(_)))
+    );
+    Ok(())
+}

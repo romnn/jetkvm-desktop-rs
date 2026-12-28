@@ -2440,6 +2440,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "jetkvm-desktop-pairing",
  "parking_lot 0.13.0",
  "serde_json",
  "str0m",

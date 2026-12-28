@@ -11,8 +11,10 @@
 //!
 //! The messages are written out here a second time, apart from the client's own types: with
 //! shared types, a mistake in the format would agree with itself.
+//! Only the pairing is the crate that the client uses too, as another program made its examples.
 //! Whether a real device agrees is for the client's `probe` and `guest` examples to show.
 
+mod computer;
 mod connection;
 mod hid;
 mod login;
@@ -22,10 +24,12 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
+use jetkvm_desktop_pairing::PublicKey;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
+pub use computer::Computer;
 pub use hid::HidInput;
 pub use viewer::{Call, Event, FILE_CHANNEL, VideoFrame, Viewer, VoicePacket};
 
@@ -39,8 +43,8 @@ pub struct DeviceOptions {
     pub address: SocketAddr,
     /// The password viewers log in with, or `None` for a device without one.
     pub password: Option<String>,
-    /// Whether it is a computer that runs OS Services itself, rather than a JetKVM.
-    pub computer: bool,
+    /// The computer that it is, which runs OS Services itself, or `None` for a JetKVM.
+    pub computer: Option<Computer>,
     /// The version it names, of its firmware or of OS Services; by default that of this crate, which
     /// a viewer of the same build gets along with.
     pub version: String,
@@ -53,7 +57,7 @@ impl Default for DeviceOptions {
         Self {
             address: (Ipv4Addr::LOCALHOST, 0).into(),
             password: None,
-            computer: false,
+            computer: None,
             version: env!("CARGO_PKG_VERSION").into(),
             overtakes: false,
         }
@@ -64,6 +68,7 @@ impl Default for DeviceOptions {
 #[derive(Debug)]
 pub struct Device {
     address: SocketAddr,
+    key: Option<PublicKey>,
     viewers: mpsc::UnboundedReceiver<Viewer>,
     /// Dropping it ends the listener and its sessions.
     listener: JoinSet<()>,
@@ -79,12 +84,17 @@ impl Device {
         let socket = TcpListener::bind(options.address).await?;
         let address = socket.local_addr()?;
         let (entered, viewers) = mpsc::unbounded_channel();
+        let key = options
+            .computer
+            .as_ref()
+            .map(|computer| computer.key.public());
         let seat = Arc::new(Seat::new(entered, &options));
         let lock = Arc::new(Lock::new(options.password));
         let mut listener = JoinSet::new();
         listener.spawn(listen(socket, lock, seat));
         Ok(Self {
             address,
+            key,
             viewers,
             listener,
         })
@@ -94,6 +104,12 @@ impl Device {
     #[must_use]
     pub fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    /// Returns the key that a computer proves who it is with.
+    #[must_use]
+    pub fn key(&self) -> Option<PublicKey> {
+        self.key
     }
 
     /// Ends every session and waits until the address is free again.
@@ -133,7 +149,7 @@ async fn serve(stream: TcpStream, lock: Arc<Lock>, seat: Arc<Seat>) {
     let mut start = [0; 8];
     let served = match stream.peek(&mut start).await {
         Ok(_) if start.starts_with(b"POST") || start == *b"GET /dev" => {
-            login::serve(stream, &lock, seat.source).await
+            login::serve(stream, &lock, seat.gate.as_ref()).await
         }
         Ok(_) => connection::serve(stream, lock, &seat).await,
         Err(err) => Err(err.into()),

@@ -3,13 +3,17 @@
 //!
 //! Usage: `cargo run --example probe -- <address> [seconds] [output.h265]`
 
+mod common;
+
 use std::io::Write as _;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre::{self, OptionExt as _};
 use jetkvm_desktop_client::audio::EncodedAudio;
-use jetkvm_desktop_client::session::{Cipher, Session, SessionEvent, SessionOptions, VideoCodecs};
+use jetkvm_desktop_client::session::{
+    Cipher, Destination, Session, SessionEvent, SessionOptions, VideoCodecs,
+};
 use serde_json::json;
 
 #[tokio::main]
@@ -34,7 +38,8 @@ async fn main() -> eyre::Result<()> {
     let (audio_sender, audio) = std::sync::mpsc::sync_channel(8);
     let options = SessionOptions {
         cipher: Cipher::default(),
-        address,
+        destination: Destination::any(address),
+        acquaintance: common::acquaintance()?,
         codecs: VideoCodecs {
             h265: true,
             h264: true,

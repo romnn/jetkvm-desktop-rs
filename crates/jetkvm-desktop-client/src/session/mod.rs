@@ -10,11 +10,11 @@
 mod calls;
 pub mod channel;
 mod cipher;
+mod computer;
 mod input;
 mod intake;
 mod statistics;
 
-use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -22,6 +22,8 @@ use std::sync::mpsc::{SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt as _, StreamExt as _};
+use jetkvm_desktop_pairing::viewer::Occupied;
+use jetkvm_desktop_pairing::{MessageError, Name, PublicKey};
 use semver::Version;
 use serde_json::Value;
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
@@ -63,6 +65,8 @@ pub use self::channel::{
     Delivery,
 };
 pub use self::cipher::Cipher;
+use self::computer::Known;
+pub use self::computer::{Acquaintance, Destination, Expected, PairError, PairOptions, pair};
 use self::input::{HidQueue, InputState};
 use self::intake::Arrivals;
 pub use self::intake::{Intake, LATENCY_LOG};
@@ -89,6 +93,12 @@ pub const KEYFRAME_RETRY: Duration = Duration::from_secs(2);
 /// The close code the device's signaling socket ends with when it no longer accepts the
 /// login: it expired, or another login replaced it.
 const LOGIN_EXPIRED: u16 = 4003;
+
+/// The close code of OS Services for a viewer that it does not know, or no longer.
+const NOT_KNOWN: u16 = 4401;
+
+/// The close code of OS Services for a viewer that wants to pair without a valid code.
+const NO_CODE: u16 = 4403;
 
 /// The close code with which OS Services turns a viewer away for the offer of another one.
 const TAKEN_OVER: u16 = 4409;
@@ -182,8 +192,10 @@ pub struct VideoCodecs {
 /// What [`Session::connect`] needs to reach a device.
 #[derive(Debug, Clone)]
 pub struct SessionOptions {
-    /// The device's address.
-    pub address: DeviceAddress,
+    /// Where the device is, and what it has to be.
+    pub destination: Destination,
+    /// What makes this viewer and a computer known to each other.
+    pub acquaintance: Acquaintance,
     /// The codecs to offer.
     pub codecs: VideoCodecs,
     /// Whether to take video from a computer that OS Services itself serves, which captures its
@@ -296,8 +308,17 @@ pub enum CloseReason {
     #[error("this side closed the connection")]
     Closed,
     /// Another client connected to the device, which serves one session at a time.
-    #[error("another client took over the device")]
-    TakenOver,
+    #[error("{} took over", .by.as_ref().map_or("another client", Name::as_str))]
+    TakenOver {
+        /// Its name, which only a computer says.
+        by: Option<Name>,
+    },
+    /// The computer does not know this viewer, or no longer.
+    #[error("the computer does not know this viewer")]
+    NotKnown,
+    /// The computer has no code that is valid, which only pairing needs.
+    #[error("the computer shows no code now")]
+    NoCode,
     /// The device ended it for this reason, or the network path failed; a new session may succeed.
     #[error("{0}")]
     Disconnected(String),
@@ -324,7 +345,9 @@ impl CloseReason {
         if let Some(CloseFrame { code, reason }) = frame {
             match u16::from(*code) {
                 LOGIN_EXPIRED => return Self::SessionExpired,
-                TAKEN_OVER => return Self::TakenOver,
+                TAKEN_OVER => return Self::TakenOver { by: None },
+                NOT_KNOWN => return Self::NotKnown,
+                NO_CODE => return Self::NoCode,
                 _ => {}
             }
             // OS Services ends with this code and a sentence for the user.
@@ -350,6 +373,9 @@ pub enum ConnectError {
     /// The address names no port, and no device answers there.
     #[error(transparent)]
     NotFound(#[from] NotFound),
+    /// There is no address to connect to.
+    #[error("no address is given")]
+    NoAddress,
     /// The device's address did not resolve.
     #[error("failed to resolve {address}")]
     Resolve {
@@ -392,6 +418,35 @@ pub enum ConnectError {
         /// The one of the two with the lower version, and what follows its update, in words.
         outdated: &'static str,
     },
+    /// OS Services there names no version that can be read.
+    #[error("OS Services there names no version that this viewer can read")]
+    NoVersion,
+    /// Something else answers where a computer that runs OS Services has to be.
+    #[error("no OS Services answers there")]
+    NoComputer,
+    /// A computer answers where a JetKVM has to be.
+    #[error("a computer with OS Services answers there, not a JetKVM")]
+    NoJetKvm,
+    /// This viewer does not know the computer that answers.
+    #[error("this viewer does not know the computer")]
+    NotPaired,
+    /// This viewer has no key pair for the computer to know it by.
+    #[error("this viewer has no key")]
+    NoKey,
+    /// What answers does not have the key of the computer that this viewer knows.
+    #[error("somebody else may answer in its place, or OS Services was installed anew there")]
+    AnotherKey,
+    /// Another viewer is connected to the computer, and nothing changes for them.
+    #[error("{} is connected", .by.name())]
+    Occupied {
+        /// The other viewer, for [`Acquaintance::take_over`].
+        by: Occupied,
+        /// The key of the computer.
+        computer: PublicKey,
+    },
+    /// A message of the computer does not follow the protocol, or it did not sign its answer.
+    #[error("the computer did not answer as OS Services does")]
+    Pairing(#[from] MessageError),
     /// A step of the setup did not finish in time.
     #[error("the connection setup stalled for {SETUP_STEP_TIMEOUT:?}")]
     Timeout,
@@ -479,6 +534,8 @@ enum Command {
 #[derive(Debug, Clone)]
 pub struct Session {
     kind: Kind,
+    /// The key of a computer.
+    computer: Option<PublicKey>,
     commands: mpsc::UnboundedSender<Command>,
     /// Asks for a keyframe, once however often it is asked before the task sends the request.
     keyframe: Arc<Notify>,
@@ -566,33 +623,21 @@ impl Session {
         video: SyncSender<EncodedFrame>,
         audio: Option<SyncSender<EncodedAudio>>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<SessionEvent>), ConnectError> {
-        let device = locate(&options.address, SETUP_STEP_TIMEOUT).await?;
-        // A login is only for the device that gave it, and another one may answer now.
-        let login = options.login.as_ref();
-        let login = login.filter(|login| login.device == device);
-
-        let mut setup = Setup::start();
-        let resolved = async {
-            let resolved = http::resolve(&device).await;
-            resolved.map_err(|source| ConnectError::Resolve {
-                address: options.address.clone(),
-                source,
-            })
+        let Opened {
+            mut socket,
+            first,
+            kind,
+            mut setup,
+        } = open(&options.destination, options.login.as_ref()).await?;
+        let computer = match kind {
+            Kind::JetKvm => None,
+            Kind::Computer => Some(Known::recognize(
+                &first,
+                options.destination.expected,
+                &options.acquaintance,
+            )?),
         };
-        let addresses = setup.step(resolved).await?;
-
-        // Signaling: the device speaks first.
-        // The WebSocket handshake's future is large and runs once, so it lives on the heap
-        // instead of in every caller's future.
-        let mut socket = setup
-            .step(Box::pin(open_signaling(addresses, &device, login)))
-            .await?;
-        let (device_version, kind) = setup.step(introduction(&mut socket)).await?;
-        tracing::info!(%device_version, "signaling connected");
-        // The version of a JetKVM is that of its firmware, which says nothing about this.
-        if kind == Kind::Computer {
-            check_protocol(&device_version, env!("CARGO_PKG_VERSION"))?;
-        }
+        let computer_key = computer.as_ref().map(|computer| computer.key);
 
         // Offer, with the one host candidate inside it
         // Media goes the way signaling works, whichever address the name lists first.
@@ -613,12 +658,17 @@ impl Session {
         else {
             return Err(ConnectError::Ended(CloseReason::lost("nothing to offer")));
         };
-        let offer = Message::text(signaling::encode_offer(&sdp.to_sdp_string()));
-        setup.step(async { Ok(socket.send(offer).await?) }).await?;
-
-        setup
-            .step(accept_answer(&mut socket, &mut rtc, pending))
-            .await?;
+        let sdp = sdp.to_sdp_string();
+        if let Some(computer) = computer {
+            let answer = computer.answer(&mut setup, &mut socket, &sdp).await?;
+            rtc.sdp_api().accept_answer(pending, answer)?;
+        } else {
+            let offer = Message::text(signaling::encode_offer(&sdp));
+            setup.step(async { Ok(socket.send(offer).await?) }).await?;
+            setup
+                .step(accept_answer(&mut socket, &mut rtc, pending))
+                .await?;
+        }
 
         let voice_codec = voice_codec(&rtc, audio.as_ref());
         let (commands, command_receiver) = mpsc::unbounded_channel();
@@ -658,11 +708,13 @@ impl Session {
                 .then_some(SILENCE_LIMIT),
             heard: Instant::now(),
             tapped: false,
+            trickles: kind == Kind::JetKvm,
         };
         tokio::spawn(peer.run(socket, udp, command_receiver));
         Ok((
             Self {
                 kind,
+                computer: computer_key,
                 commands,
                 keyframe,
                 voice_codec,
@@ -679,6 +731,12 @@ impl Session {
     #[must_use]
     pub fn kind(&self) -> Kind {
         self.kind
+    }
+
+    /// Returns the key that a computer proved to have.
+    #[must_use]
+    pub fn computer(&self) -> Option<PublicKey> {
+        self.computer
     }
 
     /// Sends a HID report to the target.
@@ -825,6 +883,7 @@ impl Session {
         let (_, statistics) = watch::channel(None);
         Self {
             kind: Kind::JetKvm,
+            computer: None,
             commands,
             keyframe: Arc::default(),
             voice_codec: None,
@@ -985,6 +1044,8 @@ struct Peer {
     silence_limit: Option<Duration>,
     /// When something last arrived from the device.
     heard: Instant,
+    /// Whether the device may name more candidates on signaling, which a computer never does.
+    trickles: bool,
 }
 
 struct OpenedChannel {
@@ -1048,7 +1109,7 @@ impl Peer {
         // A session this side or another client ended can still release what it holds.
         if matches!(
             reason,
-            CloseReason::Closed | CloseReason::Failed(_) | CloseReason::TakenOver
+            CloseReason::Closed | CloseReason::Failed(_) | CloseReason::TakenOver { .. }
         ) {
             self.graceful_close(&udp, &mut buffer).await;
         }
@@ -1524,7 +1585,9 @@ impl Peer {
                 Ok(Incoming::Event { method, params }) => {
                     // The device serves one session and has handed this one's to another.
                     if method == "otherSessionConnected" {
-                        return Err(CloseReason::TakenOver);
+                        let by = params.get("by").and_then(Value::as_str);
+                        let by = by.and_then(|by| Name::new(by).ok());
+                        return Err(CloseReason::TakenOver { by });
                     }
                     self.on_notification(&method, params);
                 }
@@ -1576,7 +1639,7 @@ impl Peer {
             Some(Ok(message)) => message,
         };
         match message {
-            Message::Text(text) => match DeviceSignal::decode(&text) {
+            Message::Text(text) if self.trickles => match DeviceSignal::decode(&text) {
                 Ok(DeviceSignal::Candidate(candidate)) => {
                     add_remote_candidate(&mut self.rtc, &candidate.candidate);
                 }
@@ -1828,7 +1891,7 @@ async fn open_signaling(
                 None => false,
             };
             Err(if is_replaced {
-                ConnectError::Ended(CloseReason::TakenOver)
+                ConnectError::Ended(CloseReason::TakenOver { by: None })
             } else {
                 ConnectError::PasswordRequired {
                     device: device.clone(),
@@ -1839,43 +1902,112 @@ async fn open_signaling(
     }
 }
 
-/// Refuses OS Services of version `service` if this `viewer` has another major one, which stands for
-/// the protocol of a direct connection.
+/// The version of this viewer.
+fn own_version() -> Version {
+    #[expect(clippy::expect_used, reason = "Cargo refuses a version that is none")]
+    Version::parse(env!("CARGO_PKG_VERSION")).expect("a version")
+}
+
+/// A device that has introduced itself.
+struct Opened {
+    socket: WebSocket,
+    /// Its first message.
+    first: String,
+    kind: Kind,
+    /// The step after that is underway.
+    setup: Setup,
+}
+
+/// Opens signaling at the first of the addresses where that can be reached.
 ///
-/// A version that cannot be read is no reason to refuse.
-fn check_protocol(service: &str, viewer: &str) -> Result<(), ConnectError> {
-    let (Ok(service), Ok(viewer)) = (Version::parse(service), Version::parse(viewer)) else {
-        return Ok(());
+/// Where a computer has to be, nothing gets the `login`, and only a computer is taken.
+async fn open(destination: &Destination, login: Option<&Login>) -> Result<Opened, ConnectError> {
+    let Destination {
+        addresses,
+        expected,
+    } = destination;
+    let is_computer = matches!(expected, Expected::Computer(_));
+    let login = login.filter(|_| !is_computer);
+    let mut unreachable = None;
+    for address in addresses {
+        match open_at(address, login).await {
+            Err(
+                err @ (ConnectError::NotFound(_)
+                | ConnectError::Resolve { .. }
+                | ConnectError::Connect(_)
+                | ConnectError::Timeout),
+            ) => {
+                tracing::debug!(%address, %err, "the device cannot be reached there");
+                unreachable.get_or_insert(err);
+            }
+            Ok(Opened {
+                kind: Kind::JetKvm, ..
+            })
+            | Err(ConnectError::PasswordRequired { .. })
+                if is_computer =>
+            {
+                return Err(expected.missed());
+            }
+            opened => return opened,
+        }
+    }
+    Err(unreachable.unwrap_or(ConnectError::NoAddress))
+}
+
+async fn open_at(address: &DeviceAddress, login: Option<&Login>) -> Result<Opened, ConnectError> {
+    let device = locate(address, SETUP_STEP_TIMEOUT).await?;
+    // A login is only for the device that gave it, and another one may answer now.
+    let login = login.filter(|login| login.device == device);
+
+    let mut setup = Setup::start();
+    let resolved = async {
+        let resolved = http::resolve(&device).await;
+        resolved.map_err(|source| ConnectError::Resolve {
+            address: address.clone(),
+            source,
+        })
     };
-    let outdated = match service.major.cmp(&viewer.major) {
-        Ordering::Equal => return Ok(()),
-        Ordering::Less => "OS Services there, then reconnect",
-        Ordering::Greater => "the viewer",
-    };
-    Err(ConnectError::OtherProtocol {
-        service,
-        viewer,
-        outdated,
+    let addresses = setup.step(resolved).await?;
+
+    // Signaling: the device speaks first.
+    // The WebSocket handshake's future is large and runs once, so it lives on the heap
+    // instead of in every caller's future.
+    let mut socket = setup
+        .step(Box::pin(open_signaling(addresses, &device, login)))
+        .await?;
+    let (first, kind) = setup.step(introduction(&mut socket)).await?;
+    Ok(Opened {
+        socket,
+        first,
+        kind,
+        setup,
     })
 }
 
-/// Waits until the device has told its version and what it is.
+/// Waits until the device has told what it is, and returns that message.
 async fn introduction(socket: &mut WebSocket) -> Result<(String, Kind), ConnectError> {
     loop {
+        let text = next_text(socket).await?;
         if let DeviceSignal::Metadata {
             device_version,
             kind,
-        } = next_signal(socket).await?
+        } = DeviceSignal::decode(&text)?
         {
-            return Ok((device_version, kind));
+            tracing::info!(%device_version, "signaling connected");
+            return Ok((text, kind));
         }
     }
 }
 
 async fn next_signal(socket: &mut WebSocket) -> Result<DeviceSignal, ConnectError> {
+    let text = next_text(socket).await?;
+    Ok(DeviceSignal::decode(&text)?)
+}
+
+async fn next_text(socket: &mut WebSocket) -> Result<String, ConnectError> {
     let ended = loop {
         match socket.next().await {
-            Some(Ok(Message::Text(text))) => return Ok(DeviceSignal::decode(&text)?),
+            Some(Ok(Message::Text(text))) => return Ok(text.to_string()),
             Some(Ok(Message::Close(frame))) => break CloseReason::of_signaling(frame.as_ref()),
             Some(Ok(_)) => {}
             Some(Err(err)) => break CloseReason::lost(err),
@@ -1941,6 +2073,8 @@ mod tests {
     use base64::engine::general_purpose::STANDARD as BASE64;
     use googletest::prelude::*;
     use jetkvm_desktop_device::{Device, DeviceOptions};
+    use jetkvm_desktop_pairing::service::{Connection, Message as First};
+    use jetkvm_desktop_pairing::{KeyPair, Read};
     use serde_json::json;
     use std::convert::Infallible;
     use std::net::Ipv4Addr;
@@ -1975,7 +2109,8 @@ mod tests {
 
     fn options(address: DeviceAddress, login: Option<Login>) -> SessionOptions {
         SessionOptions {
-            address,
+            destination: Destination::any(address),
+            acquaintance: Acquaintance::default(),
             codecs: VideoCodecs {
                 h265: true,
                 h264: true,
@@ -2066,25 +2201,51 @@ mod tests {
         client: IpAddr,
     }
 
-    /// Connects to a stand-in whose first message is `metadata`, and returns the offer.
-    async fn offer_to(metadata: &Value, video_from_computer: bool) -> googletest::Result<Offered> {
+    /// Connects to a stand-in for a JetKVM of this version, or for a computer, and returns the offer.
+    async fn offer_to(
+        jetkvm: Option<&str>,
+        video_from_computer: bool,
+    ) -> googletest::Result<Offered> {
+        let key = Arc::new(KeyPair::generate());
+        let acquaintance = Acquaintance {
+            own: Some(Arc::new(KeyPair::generate())),
+            known: vec![key.public()],
+            take_over: None,
+        };
+        let computer = Connection::new(key, Name::new("office")?, env!("CARGO_PKG_VERSION"));
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = format!("localhost:{}", listener.local_addr()?.port());
-        let device = async {
+        let device = async move {
             let (stream, client) = listener.accept().await?;
             let mut socket = tokio_tungstenite::accept_async(stream).await?;
-            let metadata = json!({"type": "device-metadata", "data": metadata});
-            socket.send(Message::text(metadata.to_string())).await?;
+            let metadata = match jetkvm {
+                Some(version) => {
+                    let version = json!({"deviceVersion": version});
+                    json!({"type": "device-metadata", "data": version}).to_string()
+                }
+                None => computer.message().to_owned(),
+            };
+            socket.send(Message::text(metadata)).await?;
             let offer = socket.next().await.or_fail()??.into_text()?;
-            let offer = serde_json::from_str::<Value>(&offer)?;
-            let offer = BASE64.decode(offer["data"]["sd"].as_str().or_fail()?)?;
-            let offer = serde_json::from_slice::<Value>(&offer)?;
+            let sdp = if jetkvm.is_some() {
+                let offer = serde_json::from_str::<Value>(&offer)?;
+                let offer = BASE64.decode(offer["data"]["sd"].as_str().or_fail()?)?;
+                let offer = serde_json::from_slice::<Value>(&offer)?;
+                offer["sdp"].as_str().or_fail()?.into()
+            } else {
+                let offer = match computer.read(&offer)? {
+                    Read::Next(First::Offer(offer)) => Some(offer),
+                    _ => None,
+                };
+                offer.or_fail()?.check(|_| true)?.sdp().into()
+            };
             Ok(Offered {
-                sdp: offer["sdp"].as_str().or_fail()?.into(),
+                sdp,
                 client: client.ip(),
             })
         };
         let options = SessionOptions {
+            acquaintance,
             video_from_computer,
             ..options(address.parse()?, None)
         };
@@ -2100,7 +2261,7 @@ mod tests {
     /// name lists one first that nothing listens at, as `localhost` can with `::1`.
     #[tokio::test]
     async fn media_follows_signaling() -> googletest::Result<()> {
-        let Offered { sdp, client } = offer_to(&json!({"deviceVersion": "0.0.0"}), true).await?;
+        let Offered { sdp, client } = offer_to(Some("0.0.0"), true).await?;
         let candidate = sdp
             .lines()
             .find_map(|line| line.strip_prefix("a=candidate:"));
@@ -2110,41 +2271,18 @@ mod tests {
         Ok(())
     }
 
-    /// OS Services needs the major version of this viewer, unless its version cannot be read.
-    #[gtest]
-    fn a_major_version_speaks_one_protocol() {
-        for (service, viewer, expected) in [
-            ("1.4.0", "1.0.3", None),
-            ("2.1.0", "1.0.3", Some("the viewer")),
-            (
-                "1.0.3-dev202612222231",
-                "2.1.0",
-                Some("OS Services there, then reconnect"),
-            ),
-            ("unknown", "1.0.3", None),
-        ] {
-            let refused = match check_protocol(service, viewer) {
-                Err(ConnectError::OtherProtocol { outdated, .. }) => Some(outdated),
-                _ => None,
-            };
-            expect_that!(refused, eq(expected), "{service} and {viewer}");
-        }
-    }
-
     /// A computer says in its first message that it is one, and is then asked for no video unless
     /// the caller takes it; a JetKVM always is, whatever its version.
     #[gtest]
     #[tokio::test]
     async fn a_computer_is_asked_for_video_only_if_it_is_taken() -> googletest::Result<()> {
-        let jetkvm = json!({"deviceVersion": "999.0.0"});
-        let computer = json!({"deviceVersion": env!("CARGO_PKG_VERSION"), "source": "guest"});
-        for (metadata, video_from_computer, has_video) in [
-            (&jetkvm, false, true),
-            (&computer, false, false),
-            (&computer, true, true),
+        for (jetkvm, video_from_computer, has_video) in [
+            (Some("999.0.0"), false, true),
+            (None, false, false),
+            (None, true, true),
         ] {
-            let Offered { sdp, .. } = offer_to(metadata, video_from_computer).await?;
-            expect_that!(sdp.contains("m=video "), eq(has_video), "{metadata}");
+            let Offered { sdp, .. } = offer_to(jetkvm, video_from_computer).await?;
+            expect_that!(sdp.contains("m=video "), eq(has_video), "{jetkvm:?}");
         }
         Ok(())
     }
@@ -2153,10 +2291,8 @@ mod tests {
     #[gtest]
     #[tokio::test]
     async fn a_computer_is_offered_h264_for_4k() -> googletest::Result<()> {
-        let jetkvm = json!({"deviceVersion": "0.5.12"});
-        let computer = json!({"deviceVersion": env!("CARGO_PKG_VERSION"), "source": "guest"});
-        for (metadata, high, others) in [(jetkvm, "64001f", true), (computer, "640034", false)] {
-            let Offered { sdp, .. } = offer_to(&metadata, true).await?;
+        for (jetkvm, high, others) in [(Some("0.5.12"), "64001f", true), (None, "640034", false)] {
+            let Offered { sdp, .. } = offer_to(jetkvm, true).await?;
             let has = |profile| sdp.contains(&format!("profile-level-id={profile}"));
             expect_that!(has(high), eq(true), "{sdp}");
             expect_that!(has("42e01f"), eq(others), "{sdp}");
@@ -2281,7 +2417,9 @@ mod tests {
         ] {
             expect_that!(
                 refused_with(refused, replaced).await?,
-                matches_pattern!(ConnectError::Ended(eq(&CloseReason::TakenOver))),
+                matches_pattern!(ConnectError::Ended(eq(&CloseReason::TakenOver {
+                    by: None
+                }))),
                 "{replaced:?}"
             );
         }

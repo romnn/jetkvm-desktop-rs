@@ -6,11 +6,15 @@
 //! It overwrites the target's clipboard briefly, if it can restore it, runs `echo` in a
 //! terminal, and saves a small file in the target's Downloads folder.
 
+mod common;
+
 use std::time::Duration;
 
 use color_eyre::eyre::{self, OptionExt as _};
 use jetkvm_desktop_client::guest::{self, ClipboardStatus, Terminal, TerminalOutput};
-use jetkvm_desktop_client::session::{Cipher, Session, SessionEvent, SessionOptions, VideoCodecs};
+use jetkvm_desktop_client::session::{
+    Cipher, Destination, Session, SessionEvent, SessionOptions, VideoCodecs,
+};
 
 #[tokio::main]
 async fn main() -> eyre::Result<()> {
@@ -29,7 +33,8 @@ async fn main() -> eyre::Result<()> {
     let (video, _) = std::sync::mpsc::sync_channel(1);
     let options = SessionOptions {
         cipher: Cipher::default(),
-        address,
+        destination: Destination::any(address),
+        acquaintance: common::acquaintance()?,
         codecs: VideoCodecs {
             h265: true,
             h264: true,

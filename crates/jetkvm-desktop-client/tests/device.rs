@@ -16,14 +16,15 @@ use jetkvm_desktop_client::guest::{
 };
 use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage};
 use jetkvm_desktop_client::microphone::{self, Offer, Voice, VoiceCodec, VoicePacket};
+use jetkvm_desktop_client::pairing::KeyPair;
 use jetkvm_desktop_client::rpc::RpcError;
 use jetkvm_desktop_client::session::{
-    CallError, Cipher, CloseReason, ConnectError, EncodedFrame, Session, SessionEvent,
-    SessionOptions, VideoCodecs,
+    Acquaintance, CallError, Cipher, CloseReason, ConnectError, Destination, EncodedFrame, Session,
+    SessionEvent, SessionOptions, VideoCodecs,
 };
 use jetkvm_desktop_client::state::GuestInput;
 use jetkvm_desktop_device::{
-    Device, DeviceOptions, Event, FILE_CHANNEL, HidInput, VideoFrame, Viewer,
+    Computer, Device, DeviceOptions, Event, FILE_CHANNEL, HidInput, VideoFrame, Viewer,
 };
 use nanoaudio_g722::G722Encoder;
 use serde_json::json;
@@ -44,8 +45,17 @@ impl Client {
         address: &DeviceAddress,
         login: Option<Login>,
     ) -> std::result::Result<Self, ConnectError> {
+        Self::connect_as(Acquaintance::default(), address, login).await
+    }
+
+    async fn connect_as(
+        acquaintance: Acquaintance,
+        address: &DeviceAddress,
+        login: Option<Login>,
+    ) -> std::result::Result<Self, ConnectError> {
         let options = SessionOptions {
-            address: address.clone(),
+            destination: Destination::any(address.clone()),
+            acquaintance,
             codecs: VideoCodecs {
                 h265: true,
                 h264: true,
@@ -103,7 +113,12 @@ async fn within<T>(step: impl Future<Output = T>) -> googletest::Result<T> {
 /// Starts a session with `device` and returns both sides of it, ready for input.
 async fn session(device: &mut Device) -> googletest::Result<(Client, Viewer)> {
     let address = device.address().to_string().parse()?;
-    let mut client = Client::connect(&address, None).await?;
+    let acquaintance = Acquaintance {
+        own: Some(Arc::new(KeyPair::generate())),
+        known: device.key().into_iter().collect(),
+        take_over: None,
+    };
+    let mut client = Client::connect_as(acquaintance, &address, None).await?;
     let mut viewer = within(device.accept()).await?.or_fail()?;
     client.ready().await?;
     assert_that!(
@@ -186,7 +201,10 @@ async fn a_second_viewer_takes_over() -> googletest::Result<()> {
     first_viewer.keys_down(0, &[0x04]);
 
     let (second, mut second_viewer) = session(&mut device).await?;
-    assert_that!(first.closed().await?, eq(&CloseReason::TakenOver));
+    assert_that!(
+        first.closed().await?,
+        eq(&CloseReason::TakenOver { by: None })
+    );
     assert_that!(
         rest(&mut first_viewer).await?,
         elements_are![eq(&NOTHING_HELD)]
@@ -310,7 +328,7 @@ async fn a_refused_call_tells_no_usb_identity() -> googletest::Result<()> {
 /// A computer without a JetKVM.
 fn computer() -> DeviceOptions {
     DeviceOptions {
-        computer: true,
+        computer: Some(Computer::default()),
         ..DeviceOptions::default()
     }
 }
@@ -521,7 +539,7 @@ async fn the_state_of_the_video_is_followed() -> googletest::Result<()> {
 #[tokio::test]
 async fn a_newer_service_is_understood() -> googletest::Result<()> {
     let options = DeviceOptions {
-        computer: true,
+        computer: Some(Computer::default()),
         ..DeviceOptions::default()
     };
     let mut device = Device::start(options).await?;
@@ -812,7 +830,7 @@ async fn a_device_is_recognized() -> googletest::Result<()> {
 #[tokio::test]
 async fn a_silent_computer_is_given_up() -> googletest::Result<()> {
     let options = DeviceOptions {
-        computer: true,
+        computer: Some(Computer::default()),
         ..DeviceOptions::default()
     };
     let mut computer = Device::start(options).await?;

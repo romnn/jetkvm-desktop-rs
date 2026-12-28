@@ -11,6 +11,8 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
+use crate::computer::Gate;
+
 /// The password of a device, and the one login that is valid.
 #[derive(Debug)]
 pub(crate) struct Lock {
@@ -98,9 +100,18 @@ impl Lock {
 pub(crate) async fn serve(
     stream: TcpStream,
     lock: &Lock,
-    source: Option<&str>,
+    computer: Option<&Gate>,
 ) -> eyre::Result<()> {
-    let status = json!({"isSetup": true, "source": source}).to_string();
+    let status = match computer {
+        None => json!({"isSetup": true}),
+        Some(Gate { key, name, .. }) => json!({
+            "isSetup": true,
+            "source": "guest",
+            "key": key.public().to_string(),
+            "name": name.as_str(),
+        }),
+    };
+    let status = status.to_string();
     let answer = service_fn(async |request: Request<Incoming>| {
         let (head, body) = request.into_parts();
         let body = body.collect().await?.to_bytes();

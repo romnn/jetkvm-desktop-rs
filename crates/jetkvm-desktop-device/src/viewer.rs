@@ -1,5 +1,6 @@
 //! One viewer's session, as the test that plays the device sees it.
 
+use jetkvm_desktop_pairing::Name;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -78,8 +79,8 @@ pub(crate) enum Command {
     ExpireLogin,
     /// Ends the session for this reason.
     Fail(String),
-    /// Tells the viewer that another one took over, and lets it leave.
-    TakeOver,
+    /// Tells the viewer that another one took over, by its name if it has one, and lets it leave.
+    TakeOver(Option<Name>),
     /// Says nothing more, and leaves the session open.
     FallSilent,
 }

@@ -11,9 +11,13 @@
 //! Leaving drops what is not sent yet, so a script keeps the input open until its last line has
 //! had its effect.
 
+mod common;
+
 use color_eyre::eyre::{self, OptionExt as _};
 use jetkvm_desktop_client::hid::{AbsoluteCoordinate, ClientMessage, KeyUsage, MouseButtons};
-use jetkvm_desktop_client::session::{Cipher, Session, SessionEvent, SessionOptions, VideoCodecs};
+use jetkvm_desktop_client::session::{
+    Cipher, Destination, Session, SessionEvent, SessionOptions, VideoCodecs,
+};
 use tokio::sync::mpsc;
 
 #[tokio::main]
@@ -34,7 +38,8 @@ async fn main() -> eyre::Result<()> {
     let (video, _) = std::sync::mpsc::sync_channel(1);
     let options = SessionOptions {
         cipher: Cipher::default(),
-        address,
+        destination: Destination::any(address),
+        acquaintance: common::acquaintance()?,
         codecs: VideoCodecs {
             h265: true,
             h264: true,
