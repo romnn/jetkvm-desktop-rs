@@ -39,6 +39,7 @@ use crate::keymap;
 use crate::machine::{Machine, Picked};
 use crate::measure::{Counts, Latency, Meter, Shown, Timing, milliseconds};
 use crate::notices::{Message, Notices};
+use crate::passes::Passes;
 use crate::pipeline::{DecoderOutput, Fate, PictureReport, ReadyFrame};
 use crate::question::{Dialog, Gate, Outcome, Password, Question, Work};
 use crate::reach::{Drag, Reach};
@@ -182,6 +183,14 @@ struct View {
     egui: egui::Context,
     egui_input: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
+    passes: Passes,
+}
+
+/// What a pass of egui comes to.
+struct Pass {
+    output: egui::FullOutput,
+    /// What the user chose in it.
+    choice: Option<Choice>,
 }
 
 /// Why the surface has to be configured again; each variant covers the ones before it.
@@ -359,8 +368,8 @@ impl App {
     /// Turns the microphone off with the side window, whose switch is the way to do that.
     fn end_microphone(&mut self) {
         self.microphone.turn_off();
-        if let Some(view) = &self.view {
-            view.window.request_redraw();
+        if let Some(view) = &mut self.view {
+            view.request_redraw();
         }
     }
 
@@ -958,9 +967,8 @@ impl App {
         // draw, and replacing a picture in the decoder's images gives them back to the
         // decoder to write, so both wait for that here.
         // Until then this thread submits nothing and looks again shortly.
-        let waits_for_gpu =
-            (view.repair.is_some() || view.video.draws_decoder_images()) && !view.draws_finished();
-        if waits_for_gpu && (view.repair.is_some() || self.output.slot.is_waiting()) {
+        let replaces_picture = view.video.draws_decoder_images() && self.output.slot.is_waiting();
+        if (view.repair.is_some() || replaces_picture) && !view.draws_finished() {
             self.redraw_at = after(GPU_POLL_INTERVAL);
             return;
         }
@@ -975,8 +983,10 @@ impl App {
         let Some(surface_texture) = view.acquire() else {
             return;
         };
-        // A frame that arrived after the check above asks for a redraw of its own.
-        let ready = if waits_for_gpu {
+        // The GPU has had time to finish meanwhile, which this asks anew for a frame that arrived since
+        // the check above.
+        // One that still has to wait asks for a redraw of its own.
+        let ready = if view.video.draws_decoder_images() && !view.draws_finished() {
             None
         } else {
             self.output.slot.take()
@@ -1011,32 +1021,25 @@ impl App {
                 self.update_side();
             }
         }
-        let Some(view) = self.view.as_mut() else {
+        let now = Instant::now();
+        let Some(Pass { output, choice }) = self.run_pass(now) else {
             return;
         };
-        let raw_input = view.egui_input.take_egui_input(&view.window);
-        let egui = view.egui.clone();
-        let mut action = None;
-        let now = Instant::now();
-        let output = egui.run_pass(raw_input, |context| {
-            action = self.panels(context, now);
-        });
         // What the viewer asks has the window for itself, also where there is a picture on the other way.
         let shows_picture = matches!(self.stream(), Stream::Picture(_)) && !self.is_asking();
         if let Some(view) = self.view.as_mut() {
-            // After a full draw the timer serves the notices and egui, which may want the next redraw
-            // at once, after a delay, as for a blinking cursor, or never.
             let look = shows_picture.then(|| Look {
                 scaling: self.scaling,
                 blur: self.notices.blur(),
             });
-            let repaint_delay = view.draw(surface_texture, output, look);
+            view.passes.drawn(&output, now);
+            view.draw(surface_texture, output, look);
             let refresh = || graphics::refresh(&view.window);
             let notices = self.notices.next_draw(now, timing.is_some(), refresh);
             // Counted from the start of this draw, so that a fade keeps pace with the display
             let next_draw =
                 notices.map_or(Duration::MAX, |wait| wait.saturating_sub(now.elapsed()));
-            self.redraw_at = after(repaint_delay.min(next_draw));
+            self.redraw_at = after(next_draw);
             if let Some((unit, handed_out, taken)) = timing {
                 let presented = Instant::now();
                 let timing = unit.as_ref().map(|unit| Timing {
@@ -1054,8 +1057,43 @@ impl App {
                 }
             }
         }
-        if let Some(action) = action {
-            self.act(event_loop, action);
+        self.conclude(event_loop, choice);
+    }
+
+    /// Gives egui what has happened since its last pass, or returns nothing without a window.
+    fn run_pass(&mut self, now: Instant) -> Option<Pass> {
+        let view = self.view.as_mut()?;
+        let raw_input = view.egui_input.take_egui_input(&view.window);
+        let egui = view.egui.clone();
+        let mut choice = None;
+        let output = egui.run_pass(raw_input, |context| {
+            choice = self.panels(context, now);
+        });
+        Some(Pass { output, choice })
+    }
+
+    /// Lets egui look at its panels, and draws the window again if they changed.
+    fn update_panels(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        let Some(Pass { output, choice }) = self.run_pass(now) else {
+            return;
+        };
+        if let Some(view) = self.view.as_mut() {
+            if view.passes.changed(&output, now) {
+                view.request_redraw();
+            }
+            view.take_undrawn(output);
+        }
+        self.conclude(event_loop, choice);
+    }
+
+    /// Does what the user chose in a pass, if anything, and shows what comes of it.
+    fn conclude(&mut self, event_loop: &ActiveEventLoop, choice: Option<Choice>) {
+        if let Some(choice) = choice {
+            self.act(event_loop, choice);
+            if let Some(view) = &mut self.view {
+                view.request_redraw();
+            }
         }
         self.share_clipboard();
     }
@@ -1493,7 +1531,13 @@ impl View {
             egui,
             egui_input,
             egui_renderer,
+            passes: Passes::default(),
         }
+    }
+
+    fn request_redraw(&mut self) {
+        self.passes.await_draw();
+        self.window.request_redraw();
     }
 
     /// Returns the next surface texture, or `None` when this redraw has to be skipped.
@@ -1505,17 +1549,17 @@ impl View {
             | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => Some(texture),
             wgpu::CurrentSurfaceTexture::Outdated => {
                 self.needs(SurfaceRepair::Outdated);
-                self.window.request_redraw();
+                self.request_redraw();
                 None
             }
             wgpu::CurrentSurfaceTexture::Lost => {
                 self.needs(SurfaceRepair::Lost);
-                self.window.request_redraw();
+                self.request_redraw();
                 None
             }
             wgpu::CurrentSurfaceTexture::Timeout => {
                 tracing::debug!("surface texture acquire timed out");
-                self.window.request_redraw();
+                self.request_redraw();
                 None
             }
             other => {
@@ -1568,23 +1612,17 @@ impl View {
     }
 
     /// Draws the picture uploaded last with its `look`, or black without one, with what lies over it,
-    /// and presents the result; returns how long egui wants the next redraw to wait.
+    /// and presents the result.
     fn draw(
         &mut self,
         surface_texture: wgpu::SurfaceTexture,
         output: egui::FullOutput,
         look: Option<Look>,
-    ) -> Duration {
+    ) {
         self.egui_input
             .handle_platform_output(&self.window, output.platform_output);
         let jobs = self.egui.tessellate(output.shapes, output.pixels_per_point);
-        let mut textures_delta = output.textures_delta;
-        for (id, deltas) in &textures_delta.set {
-            for delta in deltas {
-                self.egui_renderer
-                    .update_texture(&self.device, &self.queue, *id, delta);
-            }
-        }
+        self.update_textures(&output.textures_delta);
         let screen = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [self.config.width, self.config.height],
             pixels_per_point: output.pixels_per_point,
@@ -1647,17 +1685,33 @@ impl View {
             self.window.pre_present_notify();
         }
         self.queue.present(surface_texture);
+        self.free_textures(output.textures_delta);
+    }
+
+    /// Takes the output of a pass that nothing is drawn of.
+    fn take_undrawn(&mut self, output: egui::FullOutput) {
+        self.egui_input
+            .handle_platform_output(&self.window, output.platform_output);
+        self.update_textures(&output.textures_delta);
+        self.free_textures(output.textures_delta);
+    }
+
+    fn update_textures(&mut self, textures_delta: &egui::TexturesDelta) {
+        for (id, deltas) in &textures_delta.set {
+            for delta in deltas {
+                self.egui_renderer
+                    .update_texture(&self.device, &self.queue, *id, delta);
+            }
+        }
+    }
+
+    /// Frees what egui no longer draws with, once its other changes are applied.
+    fn free_textures(&mut self, mut textures_delta: egui::TexturesDelta) {
         for id in &textures_delta.free {
             self.egui_renderer.free_texture(id);
         }
         // Every change is applied, which egui requires to be acknowledged.
         textures_delta.clear();
-        output
-            .viewport_output
-            .values()
-            .map(|viewport| viewport.repaint_delay)
-            .min()
-            .unwrap_or(Duration::MAX)
     }
 
     /// Returns where the picture is drawn, once a picture exists.
@@ -1706,6 +1760,11 @@ fn is_for_egui(egui: &egui::Context, event: &WindowEvent) -> bool {
             state: ElementState::Pressed,
             ..
         } => egui.egui_wants_pointer_input(),
+        // The app takes dropped files itself, and egui would want a pass after the other for as long as
+        // some are held over the window.
+        WindowEvent::HoveredFile(_)
+        | WindowEvent::HoveredFileCancelled
+        | WindowEvent::DroppedFile(_) => false,
         _ => true,
     }
 }
@@ -1740,8 +1799,8 @@ impl App {
         }
         if self.redraw_at.is_some_and(|due| due <= self.round) {
             self.redraw_at = None;
-            if let Some(view) = &self.view {
-                view.window.request_redraw();
+            if let Some(view) = &mut self.view {
+                view.request_redraw();
             }
         }
     }
@@ -1751,15 +1810,23 @@ impl App {
         if let Some(dropped) = self.dropped.take_if(|dropped| !dropped.paths.is_empty()) {
             self.on_dropped_files(dropped);
             self.update_side();
-            if let Some(view) = &self.view {
-                view.window.request_redraw();
+            if let Some(view) = &mut self.view {
+                view.request_redraw();
             }
+        }
+        // All that has happened by now goes into one pass.
+        let pass_at = |app: &Self| app.view.as_ref().and_then(|view| view.passes.due());
+        if pass_at(self).is_some_and(|due| due <= Instant::now()) {
+            self.update_panels(event_loop);
         }
         // By now, this thread has handled every key release from before this round began, but maybe not
         // one from since then, as when drawing held it up.
         let session = self.session.as_ref();
         let confirm_at = session.and_then(|session| session.confirm_keys(self.round));
-        let wake_at = [self.redraw_at, confirm_at].into_iter().flatten().min();
+        let wake_at = [self.redraw_at, pass_at(self), confirm_at]
+            .into_iter()
+            .flatten()
+            .min();
         event_loop.set_control_flow(wake_at.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
@@ -1797,9 +1864,9 @@ impl App {
             self.runtime
                 .spawn(connection::run(options, video_context, window));
         }
-        let view = View::new(canvas);
+        let mut view = View::new(canvas);
         view.video.create_ahead(self.scaling);
-        view.window.request_redraw();
+        view.request_redraw();
         #[cfg(target_os = "linux")]
         crate::wayland_drops::watch(
             &view.window,
@@ -1819,9 +1886,9 @@ impl App {
             // A redraw since the wake-up may have taken the picture already.
             UserEvent::FrameReady => {
                 if self.output.slot.is_waiting()
-                    && let Some(view) = &self.view
+                    && let Some(view) = &mut self.view
                 {
-                    view.window.request_redraw();
+                    view.request_redraw();
                 }
                 return;
             }
@@ -1921,8 +1988,8 @@ impl App {
         }
         self.update_side();
         self.share_clipboard();
-        if let Some(view) = &self.view {
-            view.window.request_redraw();
+        if let Some(view) = &mut self.view {
+            view.request_redraw();
         }
     }
 
@@ -1955,7 +2022,7 @@ impl App {
                 .on_window_event(&view.window, &event)
                 .repaint
         {
-            view.window.request_redraw();
+            view.passes.on_input(Instant::now());
         }
         let over_panel = view.egui.egui_wants_pointer_input();
         let scale_factor = view.window.scale_factor();
@@ -1965,12 +2032,12 @@ impl App {
             WindowEvent::Occluded(occluded) => {
                 self.occluded = occluded;
                 if !occluded {
-                    view.window.request_redraw();
+                    view.request_redraw();
                 }
             }
             WindowEvent::Resized(size) => {
                 view.resize(size);
-                view.window.request_redraw();
+                view.request_redraw();
             }
             WindowEvent::Focused(focused) => {
                 if !focused {
