@@ -946,12 +946,6 @@ mod tests {
                 ("large-one-line", [2560, 1440], jetkvm.clone()),
                 ("large-two-lines", [2560, 1440], Message::FILE_NOT_SENT),
                 ("narrow", [320, 480], Message::NO_INPUT),
-                ("not-paired", [1280, 720], Message::not_paired("office")),
-                (
-                    "narrow-not-paired",
-                    [320, 480],
-                    Message::not_paired("office"),
-                ),
             ] {
                 let file = directory.join(format!("{theme}-{name}.png"));
                 let mut notices = Notices::default();

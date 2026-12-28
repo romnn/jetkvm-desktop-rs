@@ -325,6 +325,8 @@ impl Route {
     pub fn beside(self, direct: DeviceAddress) -> Self {
         let addresses = self.main.addresses.into_iter();
         Self {
+            // Its name so far may be the address of the JetKVM, which is not what is paired.
+            name: direct.to_string(),
             main: Destination {
                 addresses: addresses.map(DeviceAddress::of_jetkvm).collect(),
                 expected: Expected::JetKvm,
@@ -434,7 +436,8 @@ impl Config {
         Keyring::new(self.folder.clone(), declared, self.path.clone())
     }
 
-    /// Returns the connections in the file, and then the computers that only a code paired.
+    /// Returns the connections in the file, and then the computers that only a code paired, each with a
+    /// name by which [`Self::find`] finds it.
     ///
     /// # Errors
     ///
@@ -462,10 +465,22 @@ impl Config {
                     .is_some_and(|key| key.key == computer.key)
             };
             if !known.iter().any(has) {
+                let addresses = computer.addresses();
+                // Computers name themselves, and two may do so alike.
+                let mut others = keys.paired.iter().filter(|other| other.key != computer.key);
+                let is_taken = others.any(|other| other.name == computer.name)
+                    || self
+                        .contents
+                        .connections
+                        .contains_key(computer.name.as_str());
+                let name = match addresses.first() {
+                    Some(address) if is_taken => address.to_string(),
+                    _ => computer.name.to_string(),
+                };
                 known.push(Known {
-                    name: computer.name.to_string(),
+                    name,
                     jetkvm: None,
-                    computer: computer.addresses(),
+                    computer: addresses,
                     key: Some(keys.keyring.known(computer.key)),
                 });
             }
@@ -914,6 +929,49 @@ mod tests {
                 .chain(direct.iter().flat_map(|it| &it.addresses));
             let asked: Vec<_> = known.addresses().collect();
             expect_that!(asked, eq(&goes_to.collect::<Vec<_>>()), "{}", known.name);
+        }
+        Ok(())
+    }
+
+    /// A code goes to the computer, and never to its JetKVM.
+    #[gtest]
+    fn a_code_never_goes_to_a_jetkvm() -> eyre::Result<()> {
+        let data = tempfile::tempdir()?;
+        let config = config(FILE, data.path());
+        let office = config.find("office")?.route;
+        expect_that!(
+            office.to_computer(),
+            eq(&computer(&["office.example.ts.net"], None)?)
+        );
+        // A question about that names the computer, too.
+        let beside = config.find("192.0.2.50")?.route.beside("studio".parse()?);
+        expect_that!(beside.to_computer(), eq(&computer(&["studio"], None)?));
+        expect_that!(beside.name, eq("studio"));
+        Ok(())
+    }
+
+    /// Computers that call themselves the same are several entries, each of which leads to its own.
+    #[gtest]
+    fn computers_with_one_name_stay_apart() -> eyre::Result<()> {
+        let data = tempfile::tempdir()?;
+        let config = config(FILE, data.path());
+        for (name, address) in [
+            ("office", "192.0.2.30"),
+            ("studio", "192.0.2.31"),
+            ("studio", "192.0.2.32"),
+        ] {
+            let computer = PairedComputer {
+                name: Name::new(name)?,
+                key: KeyPair::generate().public(),
+                addresses: vec![address.parse()?],
+            };
+            config.folder.save(computer, None)?;
+        }
+        let known = config.connections()?;
+        expect_that!(known, len(eq(5)));
+        for known in known {
+            let key = config.find(&known.name)?.route.key;
+            expect_that!(key, eq(&known.key), "{}", known.name);
         }
         Ok(())
     }

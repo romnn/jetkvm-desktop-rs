@@ -169,10 +169,15 @@ impl<'a> Picker<'a> {
     /// Goes to the list with the connections there are now, and looks for them.
     fn look_again(&mut self) {
         self.dialog = None;
-        let connections = self.config.connections().unwrap_or_else(|err| {
-            self.view.problem = Some(sentence(&error_chain(err.as_ref())));
-            Vec::new()
-        });
+        let (connections, problem) = match self.config.connections() {
+            Ok(connections) => (connections, None),
+            Err(err) => {
+                // What a parser found is several lines, which belong in the log.
+                tracing::error!("there is no list of computers: {err:#}");
+                (Vec::new(), Some(sentence(&err.to_string())))
+            }
+        };
+        self.machines.problem = problem;
         self.machines.connect(&connections);
         let search = search(connections, self.proxy.clone());
         let search = self.runtime.spawn(search).abort_handle();
@@ -396,6 +401,8 @@ struct Machines {
     /// None of them goes again, and new ones come last, so that no row moves away under the
     /// pointer.
     found: Vec<Found>,
+    /// Why the connections are not known.
+    problem: Option<String>,
     /// How many times the search has looked everywhere, after a certain number of which a machine counts
     /// as gone.
     searches: u32,
@@ -555,6 +562,7 @@ impl Machines {
             saved: saved.collect(),
             found: found.collect(),
             searching: self.searches == 0,
+            problem: self.problem.clone(),
         }
     }
 }

@@ -9,13 +9,13 @@ use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Theme, Ui, pos
 use jetkvm_desktop_offscreen::Gpu;
 
 use super::list::{Access, Computer, Computers, View};
-use crate::notices::Message;
+use crate::notices::{Message, Notices};
 use crate::pairing::{KnownBy, PairFailure, Reason};
+use crate::prompts;
 use crate::question::Question;
 use crate::side::snapshot::Absence;
 use crate::side::theme::Palette;
 use crate::side::{hero, preview, theme};
-use crate::{notices, prompts};
 
 /// The window's sizes in points, and what stands for them in a file's name.
 const SIZES: [([u16; 2], &str); 2] = [([340, 480], ""), ([300, 340], "-small")];
@@ -96,6 +96,7 @@ fn mixed() -> Computers {
             computer("192.0.2.77", Access::JetKvm, true),
         ],
         searching: false,
+        problem: None,
     }
 }
 
@@ -215,6 +216,13 @@ fn draw_the_picker() -> eyre::Result<()> {
         searching: true,
         ..mixed()
     };
+    let broken = Computers {
+        problem: Some(
+            "Reading the paired computers in /home/you/.local/share/jetkvm-desktop/paired.toml failed."
+                .into(),
+        ),
+        ..Computers::default()
+    };
     let mut refused = View::default();
     refused.typed = "https://office".into();
     refused.problem = Some("Leave out https://.".into());
@@ -224,6 +232,7 @@ fn draw_the_picker() -> eyre::Result<()> {
             for (name, view, computers, clicks) in [
                 ("searching", View::default(), &searching, [].as_slice()),
                 ("nothing", View::default(), &nothing, &[]),
+                ("broken", View::default(), &broken, &[]),
                 ("first", View::default(), &first, &[]),
                 ("more", View::default(), &more, &[]),
                 ("all", View::default(), &mixed(), &[]),
@@ -272,16 +281,20 @@ fn draw_the_picker_in_the_viewer() -> eyre::Result<()> {
     let desktops = [(Theme::Light, hero::LIGHT), (Theme::Dark, hero::DARK)];
     for (theme, desktop) in desktops {
         let start = Instant::now();
-        let mut notices = notices::Notices::default();
-        notices.say(Message::PAIRED, start);
-        let mut frames = 0;
-        album.draw("viewer-paired", theme, VIEWER, &[], |ui| {
-            let screen = Rect::from_min_size(Pos2::ZERO, VIEWER.map(f32::from).into());
-            desktop.show(ui, screen);
-            frames += 1;
-            let now = start + std::time::Duration::from_millis(16) * frames;
-            notices.paint(ui.ctx(), now, true);
-        })?;
+        let mut paired = Notices::default();
+        paired.say(Message::PAIRED, start);
+        let mut not_paired = Notices::default();
+        not_paired.not_paired("office", start);
+        for (name, mut notices) in [("viewer-paired", paired), ("viewer-not-paired", not_paired)] {
+            let mut frames = 0;
+            album.draw(name, theme, VIEWER, &[], |ui| {
+                let screen = Rect::from_min_size(Pos2::ZERO, VIEWER.map(f32::from).into());
+                desktop.show(ui, screen);
+                frames += 1;
+                let now = start + std::time::Duration::from_millis(16) * frames;
+                notices.paint(ui.ctx(), now, true);
+            })?;
+        }
         for (name, text, remedy) in [
             ("viewer-taken-over", "laptop took over.", "Take Back"),
             ("viewer-cancelled", "laptop is connected.", "Reconnect"),

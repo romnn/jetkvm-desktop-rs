@@ -1183,7 +1183,13 @@ impl App {
             Action::Prefer(preference) => {
                 self.preference.send_replace(preference);
             }
-            Action::Reconnect(way) => self.reconnect(way),
+            Action::Reconnect(way) => {
+                self.reconnect(way);
+                // The viewer asks what there is to ask, and its keyboard is to answer.
+                if let (Some(_), Some(view)) = (&self.dialog, &self.view) {
+                    view.window.focus_window();
+                }
+            }
             Action::Ask(offer) => self.ask(event_loop, offer),
             Action::Answer { question, send } => {
                 if let Some(offer) = self.machine.answer(question, send)

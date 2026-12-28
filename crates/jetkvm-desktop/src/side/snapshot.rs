@@ -256,10 +256,7 @@ impl Stream {
                 "Not paired",
                 "To connect, it takes a code from the computer.",
             ),
-            Status::AnotherKey { .. } => absent(
-                "Disconnected",
-                "Somebody else may answer in its place, or OS Services was installed anew there.",
-            ),
+            Status::AnotherKey { .. } => absent("Disconnected", "Something else may answer there."),
             Status::Occupied { by, .. } => absent("Disconnected", &format!("{by} is connected.")),
             Status::TakenOver { by: Some(by), .. } => {
                 absent("Disconnected", &format!("{by} took over."))

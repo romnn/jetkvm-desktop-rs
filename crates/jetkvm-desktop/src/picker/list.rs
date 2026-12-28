@@ -21,6 +21,8 @@ pub struct Computers {
     pub found: Vec<Computer>,
     /// Whether the first search is under way.
     pub searching: bool,
+    /// Why there is no list, where one that is saved is broken.
+    pub problem: Option<String>,
 }
 
 /// A computer to choose.
@@ -141,7 +143,12 @@ fn choose(ui: &mut Ui, computers: &Computers, palette: &Palette) -> Option<Pick>
         saved,
         found,
         searching,
+        problem,
     } = computers;
+    if let Some(problem) = problem {
+        explain(ui, "The list cannot be read", problem, palette);
+        return None;
+    }
     if saved.is_empty() && found.is_empty() {
         nothing(ui, *searching, palette);
         return None;
@@ -165,24 +172,30 @@ fn choose(ui: &mut Ui, computers: &Computers, palette: &Palette) -> Option<Pick>
 
 /// Says in the middle that there is no computer, and what helps once all were asked.
 fn nothing(ui: &mut Ui, searching: bool, palette: &Palette) {
-    let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
-    let middle = rect.center();
     if searching {
-        centered(ui, middle, "Looking for computers…", palette);
+        let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+        centered(ui, rect.center(), "Looking for computers…", palette);
         return;
     }
+    let help = "Turn the other computer on and join its network, or enter its name below.";
+    explain(ui, "No computer found", help, palette);
+}
+
+/// Says in the middle why there is no list, in `text` below a `title`.
+fn explain(ui: &mut Ui, title: &str, text: &str, palette: &Palette) {
+    let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+    let middle = rect.center();
     let (at, anchor) = (middle - vec2(0.0, 14.0), Align2::CENTER_BOTTOM);
-    let title = "No computer found";
     write(ui, at, anchor, title, Face::Medium, 15.0, palette.ink);
-    let mut help = egui::text::LayoutJob::single_section(
-        "Turn the other computer on and join its network, or enter its name below.".to_owned(),
+    let mut text = egui::text::LayoutJob::single_section(
+        text.to_owned(),
         Face::Regular.format(TEXT, palette.quiet),
     );
-    help.halign = egui::Align::Center;
-    help.wrap.max_width = rect.width().min(300.0) - 2.0 * INSET;
-    let help = ui.painter().layout_job(help);
+    text.halign = egui::Align::Center;
+    text.wrap.max_width = rect.width().min(300.0) - 2.0 * INSET;
+    let text = ui.painter().layout_job(text);
     ui.painter()
-        .galley(middle - vec2(0.0, 6.0), help, palette.quiet);
+        .galley(middle - vec2(0.0, 6.0), text, palette.quiet);
 }
 
 fn centered(ui: &Ui, at: egui::Pos2, text: &str, palette: &Palette) {
