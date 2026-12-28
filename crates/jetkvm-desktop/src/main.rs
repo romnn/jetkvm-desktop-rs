@@ -379,14 +379,14 @@ pub fn end(failed: bool) -> ! {
 ///
 /// The list never comes back in the same process, as some of a viewer lasts as long as that:
 ///
-/// - With OpenGL, all windows draw through one context, and wgpu panics when a surface goes while a
-///   thread compiles shaders, as one of the viewer's may.
-/// - GNOME tells only one receiver in a process about dropped files, and the viewer's has no end.
+/// - With OpenGL, the list and the viewer draw through one context, and wgpu panics when a surface goes
+///   while a thread compiles shaders, as one of the viewer's may.
+/// - GNOME tells only one receiver on winit's connection about dropped files, and the viewer's has no end.
 /// - On a Mac, neither the menu nor the watcher for Caps Lock has one.
 ///
 /// # Errors
 ///
-/// Fails when the program is not where it was, such as after an update.
+/// Fails when the program does not start, such as when an update has moved it.
 pub fn start_with_list() -> std::io::Result<()> {
     std::process::Command::new(std::env::current_exe()?)
         .arg("--list")
