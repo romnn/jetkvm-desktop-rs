@@ -22,9 +22,10 @@ cfg_select! {
 /// mouse would then reach the local shell, and the next one on the target, as sequences that they
 /// do not expect.
 const TAKE_BACK: &str = concat!(
-    // The screen of an editor. Leaving it moves the cursor to the place saved last, so that is
-    // the current one where no editor ran.
-    "\x1b7\x1b[?1049l",
+    // The screen of an editor. Leaving it also moves the cursor to where it was when a program
+    // last entered it, which may be long ago. Entering it first makes that the current place,
+    // and changes nothing inside an editor.
+    "\x1b[?1049h\x1b[?1049l",
     // The cursor is visible, and the text plain.
     "\x1b[?25h\x1b[m",
     // The cursor keys and the keypad send what they do by default.
