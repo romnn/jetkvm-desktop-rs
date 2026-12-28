@@ -2003,11 +2003,7 @@ mod tests {
         let (port, other_port) = (one.address().port(), other.address().port());
         one.stop().await;
         other.stop().await;
-        let address = DeviceAddress {
-            host: Ipv4Addr::LOCALHOST.to_string(),
-            given_port: None,
-            ports: vec![other_port, port],
-        };
+        let address = DeviceAddress::for_test(Ipv4Addr::LOCALHOST, [other_port, port]);
         let connect = async |address: DeviceAddress, login: Option<Login>| {
             let (video, _) = std::sync::mpsc::sync_channel(1);
             Session::connect(options(address, login), video, None).await
@@ -2041,6 +2037,23 @@ mod tests {
                 device: eq(&asking)
             }))
         );
+        Ok(())
+    }
+
+    /// A device is connected to as soon as it answers, although the other port, as behind a firewall,
+    /// says nothing.
+    #[gtest]
+    #[tokio::test]
+    async fn a_silent_port_holds_nobody_up() -> googletest::Result<()> {
+        let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let mut device = Device::start(DeviceOptions::default()).await?;
+        let ports = [silent.local_addr()?.port(), device.address().port()];
+        let address = DeviceAddress::for_test(Ipv4Addr::LOCALHOST, ports);
+        let (video, _) = std::sync::mpsc::sync_channel(1);
+        let connected = Session::connect(options(address, None), video, None);
+        let connected = tokio::time::timeout(SETUP_STEP_TIMEOUT / 2, connected).await?;
+        expect_that!(connected.is_ok(), eq(true));
+        expect_that!(device.accept().await, some(anything()));
         Ok(())
     }
 

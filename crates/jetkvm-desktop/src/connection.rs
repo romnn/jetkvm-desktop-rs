@@ -9,9 +9,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
+use color_eyre::eyre;
 use jetkvm_desktop_client::address::{DeviceAddress, Endpoint};
 use jetkvm_desktop_client::audio;
-use jetkvm_desktop_client::auth::{self, Login, LoginError};
+use jetkvm_desktop_client::auth::{self, Login, LoginError, Refusal};
 use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::guest;
 use jetkvm_desktop_client::power::{Power, Reading};
@@ -84,11 +85,6 @@ enum Next {
     Retry(String),
     /// Wait for the user to ask for a reconnect.
     Stop(String),
-    /// Wait for the user's password for `device`; `reason` says why the last login did not do.
-    LogIn {
-        device: Endpoint,
-        reason: Option<String>,
-    },
     /// Connect again at once, as this side closed the session.
     Again,
 }
@@ -230,48 +226,13 @@ impl Link<'_> {
     async fn run(mut self) {
         let mut retry = FIRST_RETRY;
         let mut login: Option<Login> = None;
-        // The device that the user has just logged in to, where the next attempt goes.
-        let mut logged_in_to: Option<Endpoint> = None;
         loop {
             let way = self.way;
             let wanted = |preference: &Preference| way.is_wanted(*preference);
             if self.preference.wait_for(wanted).await.is_err() || self.show_connecting().is_err() {
                 return;
             }
-            let address = match logged_in_to.take() {
-                Some(device) => device.into(),
-                None => self.address.clone(),
-            };
-            let attempt = self.attempt(address, login.clone()).await;
-            let (next, stable) = match attempt {
-                Attempt::Ended { stable, next } => (next, stable),
-                // OS Services has no password, so whatever answers there is something else.
-                Attempt::Failed(ConnectError::PasswordRequired { .. }) if way == Way::Direct => (
-                    Next::Stop("what answers there asks for a password".into()),
-                    false,
-                ),
-                // Another try helps only once the user has updated one of the two.
-                Attempt::Failed(err @ ConnectError::OtherProtocol { .. }) => {
-                    (Next::Stop(err.to_string()), false)
-                }
-                // A login the device refuses expired, or a login elsewhere replaced it; either
-                // way only a new password helps.
-                Attempt::Failed(ConnectError::PasswordRequired { device }) => {
-                    let refused = login.take();
-                    let reason = refused.map(|_| "the device no longer accepts the login".into());
-                    (Next::LogIn { device, reason }, false)
-                }
-                Attempt::Failed(err) => {
-                    let reason = error_chain(&err);
-                    tracing::warn!(?way, %reason, "connecting failed");
-                    let next = match &err {
-                        // It ends for the same reasons as a session does.
-                        ConnectError::Ended(reason) => next_after(reason, None),
-                        _ => Next::Retry(reason),
-                    };
-                    (next, false)
-                }
-            };
+            let Ended { stable, next } = self.attempt(&mut login).await;
             self.failure = None;
             match next {
                 Next::Again => {}
@@ -302,14 +263,59 @@ impl Link<'_> {
                     }
                     retry = FIRST_RETRY;
                 }
-                Next::LogIn { device, reason } => {
-                    if self.log_in(&device, reason, &mut login).await.is_err() {
-                        return;
+            }
+        }
+    }
+
+    /// Makes one attempt to connect, until its session ends or there is none.
+    ///
+    /// The attempt is about one device: that which asks for a password gets it, and the session after
+    /// the login.
+    /// If it is gone by then, so is the attempt, and the next one finds out anew who answers.
+    async fn attempt(&mut self, login: &mut Option<Login>) -> Ended {
+        let way = self.way;
+        let session = match self.session(self.address.clone(), login.clone()).await {
+            Err(ConnectError::PasswordRequired { device }) if way == Way::JetKvm => {
+                self.failure = None;
+                // A login the device refuses expired, or a login elsewhere replaced it; either way
+                // only a new password helps.
+                let refused = login.take();
+                let reason = refused.map(|_| "the device no longer accepts the login".into());
+                match self.log_in(&device, reason).await {
+                    Ok(new) => *login = new,
+                    Err(err) => {
+                        let next = Next::Retry(error_chain(err.as_ref()));
+                        return Ended {
+                            stable: false,
+                            next,
+                        };
                     }
-                    logged_in_to = Some(device);
-                    retry = FIRST_RETRY;
+                }
+                self.session(device.into(), login.clone()).await
+            }
+            session => session,
+        };
+        let next = match session {
+            Ok(ended) => return ended,
+            // OS Services has no password, so whatever answers there is something else.
+            Err(ConnectError::PasswordRequired { .. }) if way == Way::Direct => {
+                Next::Stop("what answers there asks for a password".into())
+            }
+            // Another try helps only once the user has updated one of the two.
+            Err(err @ ConnectError::OtherProtocol { .. }) => Next::Stop(err.to_string()),
+            Err(err) => {
+                let reason = error_chain(&err);
+                tracing::warn!(?way, %reason, "connecting failed");
+                match &err {
+                    // It ends for the same reasons as a session does.
+                    ConnectError::Ended(reason) => next_after(reason, None),
+                    _ => Next::Retry(reason),
                 }
             }
+        };
+        Ended {
+            stable: false,
+            next,
         }
     }
 
@@ -324,61 +330,60 @@ impl Link<'_> {
         self.shared.window.send_event(event)
     }
 
-    /// Asks for the password of `device` until a login succeeds, and puts the new login in
-    /// `login`.
+    /// Logs in to `device`, for which it asks the user for the password until the device takes it.
     ///
-    /// It stays empty when the device turns out to have no password any more.
+    /// There is no login when the device turns out to have no password any more.
+    ///
+    /// # Errors
+    ///
+    /// Fails as soon as the device does not answer a password, or the window is gone.
     async fn log_in(
         &self,
         device: &Endpoint,
         mut reason: Option<String>,
-        login: &mut Option<Login>,
-    ) -> Result<(), WindowGone> {
-        // The device refused the old login, so it goes before the prompt waits for the user.
-        *login = None;
+    ) -> eyre::Result<Option<Login>> {
+        let show = |status| self.shared.window.tell(UserEvent::Status(self.way, status));
         loop {
             let (password, answer) = oneshot::channel();
-            let status = Status::PasswordRequired {
-                reason: reason.take(),
+            show(Status::PasswordRequired {
+                reason,
                 password: Some(password),
-            };
-            self.show(status)?;
+            });
             // The password lives only for its one login, not through the waits that follow.
             let outcome = {
-                let password = answer.await.map_err(|_| WindowGone)?;
-                self.show_connecting()?;
+                let password = answer.await?;
+                show(Status::Connecting { failure: None });
                 auth::login(device, &password).await
             };
-            let refused = match outcome {
-                Ok(new) => {
-                    *login = Some(new);
-                    return Ok(());
-                }
-                // A device whose password was removed needs no login.
-                Err(LoginError::NoPassword) => return Ok(()),
-                Err(LoginError::LockedOut {
-                    retry_after: Some(after),
-                }) => {
-                    // The device refuses every login until then, so none is asked for.
-                    let status = Status::PasswordRequired {
-                        reason: Some(format!(
-                            "too many failed attempts; the device accepts logins again in {} s",
-                            after.as_secs()
-                        )),
-                        password: None,
-                    };
-                    self.show(status)?;
-                    tokio::time::sleep(after).await;
-                    "too many failed attempts".to_owned()
-                }
-                Err(err) => error_chain(&err),
+            let refusal = match outcome {
+                Err(LoginError::Refused(refusal)) => refusal,
+                Err(LoginError::NoPassword) => return Ok(None),
+                outcome => return Ok(Some(outcome?)),
             };
-            reason = Some(refused);
+            reason = Some(refusal.to_string());
+            if let Refusal::LockedOut {
+                retry_after: Some(after),
+            } = refusal
+            {
+                // The device refuses every login until then, so none is asked for.
+                show(Status::PasswordRequired {
+                    reason: Some(format!(
+                        "{refusal}; the device accepts logins again in {} s",
+                        after.as_secs()
+                    )),
+                    password: None,
+                });
+                tokio::time::sleep(after).await;
+            }
         }
     }
 
     /// Runs one session, from connecting until it ends.
-    async fn attempt(&mut self, address: DeviceAddress, login: Option<Login>) -> Attempt {
+    async fn session(
+        &mut self,
+        address: DeviceAddress,
+        login: Option<Login>,
+    ) -> Result<Ended, ConnectError> {
         let (video_sender, video) = std::sync::mpsc::sync_channel(VIDEO_QUEUE);
         let (audio_sender, packets) = self.shared.audio.then(crate::audio::packets).unzip();
         let only_h264 = *self.needs_h264.borrow_and_update();
@@ -389,7 +394,7 @@ impl Link<'_> {
             Ok(connected) => connected,
             Err(err) => {
                 self.shared.report(News::Ended(self.way));
-                return Attempt::Failed(err);
+                return Err(err);
             }
         };
         let (audio_settings, settings) = oneshot::channel();
@@ -412,7 +417,7 @@ impl Link<'_> {
         if self.way == Way::JetKvm {
             self.shared.window.tell(UserEvent::Hardware(None));
         }
-        ended
+        Ok(ended)
     }
 
     /// What a session with this `login` asks the device for, which is H.265 too unless it may
@@ -481,7 +486,7 @@ impl Link<'_> {
         media: Media,
         audio_settings: oneshot::Sender<DeviceSettings>,
         only_h264: bool,
-    ) -> Attempt {
+    ) -> Ended {
         let shared = self.shared;
         let way = self.way;
         let unwanted = |preference: &Preference| !way.is_wanted(*preference);
@@ -582,7 +587,7 @@ impl Link<'_> {
         };
         let stable = useful_since.is_some_and(|since| since.elapsed() >= stable_session(way));
         let next = next_after(&reason, given_up);
-        Attempt::Ended { stable, next }
+        Ended { stable, next }
     }
 }
 
@@ -611,13 +616,11 @@ fn next_after(reason: &CloseReason, given_up: Option<Next>) -> Next {
     }
 }
 
-enum Attempt {
-    /// The session ran and ended; `stable` says it was of use long enough to reset the backoff.
-    Ended {
-        stable: bool,
-        next: Next,
-    },
-    Failed(ConnectError),
+/// How an attempt to connect ended.
+struct Ended {
+    /// Whether its session was of use long enough to reset the backoff.
+    stable: bool,
+    next: Next,
 }
 
 /// Wakes the window for what the session has to tell besides its events.
@@ -865,7 +868,7 @@ mod tests {
     use jetkvm_desktop_client::power::Offer;
     use jetkvm_desktop_device::{Call, Device, DeviceOptions, Event, HidInput, VideoFrame, Viewer};
     use serde_json::json;
-    use std::net::SocketAddr;
+    use std::net::{Ipv4Addr, SocketAddr};
     use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
     use tokio::task::JoinSet;
 
@@ -1030,12 +1033,19 @@ mod tests {
 
     impl App {
         fn connect(jetkvm: SocketAddr, direct: Option<SocketAddr>) -> googletest::Result<Self> {
+            Self::connect_to(jetkvm.to_string().parse()?, direct)
+        }
+
+        fn connect_to(
+            address: DeviceAddress,
+            direct: Option<SocketAddr>,
+        ) -> googletest::Result<Self> {
             let (sender, events) = unbounded_channel();
             let preference = watch::Sender::default();
             let needs_h264 = watch::Sender::new(false);
             let outlet = Arc::<Outlet>::default();
             let options = Options {
-                address: jetkvm.to_string().parse()?,
+                address,
                 direct: direct
                     .map(|direct| direct.to_string().parse())
                     .transpose()?,
@@ -1373,6 +1383,48 @@ mod tests {
         Ok(())
     }
 
+    /// Reads the device's question for the password out of what the window is told.
+    fn question(event: UserEvent) -> Option<(Option<String>, Answer<String>)> {
+        match event {
+            UserEvent::Status(_, Status::PasswordRequired { reason, password }) => {
+                Some((reason, password))
+            }
+            _ => None,
+        }
+    }
+
+    /// When the device that asked for the password is gone before the user has typed it, the viewer finds
+    /// what answers at the other port by then, instead of asking again.
+    #[gtest]
+    #[tokio::test]
+    async fn a_password_prompt_ends_with_its_device() -> googletest::Result<()> {
+        let options = DeviceOptions {
+            password: Some("open sesame".into()),
+            ..DeviceOptions::default()
+        };
+        let device = Device::start(options).await?;
+        let other = StandIn::jetkvm().await?.stop();
+        let ports = [device.address().port(), other.port()];
+        let address = DeviceAddress::for_test(Ipv4Addr::LOCALHOST, ports);
+        let mut app = App::connect_to(address, None)?;
+        let (_, password) = app.next(question).await?;
+
+        device.stop().await;
+        let mut computer = StandIn::os_services(other, true, true).await?;
+        expect_that!(
+            password.or_fail()?.send("open sesame".into()),
+            ok(anything())
+        );
+        let connected = app.next(|event| match event {
+            UserEvent::Session { .. } => Some(true),
+            UserEvent::Status(_, Status::PasswordRequired { .. }) => Some(false),
+            _ => None,
+        });
+        expect_that!(connected.await?, eq(true));
+        expect_that!(computer.next().await?, eq(&Seen::Viewer));
+        Ok(())
+    }
+
     /// The password gets the viewer in, and once the device has ended that login, it asks for the password
     /// again.
     #[gtest]
@@ -1384,13 +1436,7 @@ mod tests {
         };
         let mut device = Device::start(options).await?;
         let mut app = App::connect(device.address(), None)?;
-        let asked = |event| match event {
-            UserEvent::Status(_, Status::PasswordRequired { reason, password }) => {
-                Some((reason, password))
-            }
-            _ => None,
-        };
-        let (reason, password) = app.next(asked).await?;
+        let (reason, password) = app.next(question).await?;
         expect_that!(reason, none());
         expect_that!(
             password.or_fail()?.send("open sesame".into()),
@@ -1399,7 +1445,7 @@ mod tests {
         app.session(Way::JetKvm).await?;
 
         within(device.accept()).await?.or_fail()?.expire_login();
-        let (reason, _) = app.next(asked).await?;
+        let (reason, _) = app.next(question).await?;
         let expected = "the device no longer accepts the login";
         expect_that!(reason.as_deref(), some(eq(expected)));
         Ok(())

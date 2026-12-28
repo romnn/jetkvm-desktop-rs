@@ -273,12 +273,14 @@ impl Config {
     pub fn connections(&self) -> Vec<Known> {
         let connections = self.contents.connections.iter();
         connections
-            .map(|(name, connection)| Known {
-                name: name.clone(),
-                addresses: std::iter::once(&connection.address)
-                    .chain(&connection.direct)
-                    .cloned()
-                    .collect(),
+            .map(|(name, connection)| {
+                let target = self.target(connection.address.clone(), Some((name, connection)));
+                Known {
+                    name: name.clone(),
+                    addresses: std::iter::once(target.address)
+                        .chain(target.direct)
+                        .collect(),
+                }
             })
             .collect()
     }
@@ -291,10 +293,7 @@ impl Config {
     /// Fails when `target` is neither a connection's name nor an address, or several
     /// connections have that address.
     pub fn find(&self, target: &str) -> eyre::Result<Target> {
-        let Contents {
-            settings: every,
-            connections,
-        } = &self.contents;
+        let connections = &self.contents.connections;
         let (address, found) = if let Some((name, connection)) = connections.get_key_value(target) {
             (connection.address.clone(), Some((name, connection)))
         } else {
@@ -313,21 +312,27 @@ impl Config {
             }
             (address, found)
         };
+        Ok(self.target(address, found))
+    }
+
+    /// Returns the target at `address`, for which `found` is the connection in the file.
+    fn target(&self, address: DeviceAddress, found: Option<(&String, &Connection)>) -> Target {
+        let every = self.contents.settings.clone();
         let own = found.map(|(_, connection)| connection.settings.clone());
         let target = Target {
             address,
             direct: None,
-            settings: own.unwrap_or_default().or(every.clone()),
+            settings: own.unwrap_or_default().or(every),
             place: Place {
                 path: self.path.clone(),
                 connection: found.map(|(name, _)| name.clone()),
             },
         };
         let direct = found.and_then(|(_, connection)| connection.direct.clone());
-        Ok(match direct {
+        match direct {
             Some(direct) => target.beside(direct),
             None => target,
-        })
+        }
     }
 }
 
@@ -506,6 +511,18 @@ mod tests {
                 "{target}"
             );
             expect_that!(found.settings, eq(&settings), "{target}");
+        }
+        Ok(())
+    }
+
+    /// The list asks for a connection where the viewer would connect to it.
+    #[gtest]
+    fn a_connection_is_looked_for_where_it_goes() -> eyre::Result<()> {
+        let config = config(FILE);
+        for Known { name, addresses } in config.connections() {
+            let found = config.find(&name)?;
+            let goes_to: Vec<_> = std::iter::once(found.address).chain(found.direct).collect();
+            expect_that!(addresses, eq(&goes_to), "{name}");
         }
         Ok(())
     }

@@ -25,6 +25,7 @@ Taking port 80 whenever none is named finds only a JetKVM.
   The one that asks for a password is the one that gets it, and the connection after the login goes there
   again.
   The login is sent to no other device.
+  If the device is gone before the user has typed the password, the attempt ends without it.
 - **Every new attempt asks again,** so a computer that is off, or runs OS Services later, is found once it
   is there.
 - **A port that is named is taken as it is,** without the question.

@@ -46,9 +46,9 @@ impl fmt::Debug for Login {
     }
 }
 
-/// A login the device refused or that did not complete.
+/// Why a device lets nobody in with a password, after which another try may help.
 #[derive(Debug, thiserror::Error)]
-pub enum LoginError {
+pub enum Refusal {
     /// The password is wrong.
     #[error("wrong password")]
     WrongPassword,
@@ -58,6 +58,14 @@ pub enum LoginError {
         /// How long the device refuses logins, when it says.
         retry_after: Option<Duration>,
     },
+}
+
+/// A login the device refused or that did not complete.
+#[derive(Debug, thiserror::Error)]
+pub enum LoginError {
+    /// The device refused the password.
+    #[error(transparent)]
+    Refused(#[from] Refusal),
     /// The device has no password, so it needs no login.
     #[error("the device has no password")]
     NoPassword,
@@ -85,9 +93,8 @@ pub enum LoginError {
 ///
 /// # Errors
 ///
-/// Returns [`LoginError::WrongPassword`] for a wrong password, [`LoginError::LockedOut`]
-/// while the device refuses logins after failed attempts, and [`LoginError::NoPassword`]
-/// when the device has no password to log in with.
+/// Returns [`LoginError::Refused`] for a wrong password, and while the device refuses logins after
+/// failed attempts, and [`LoginError::NoPassword`] when the device has no password to log in with.
 ///
 /// [`ConnectError::PasswordRequired`]: crate::session::ConnectError::PasswordRequired
 pub async fn login(device: &Endpoint, password: &str) -> Result<Login, LoginError> {
@@ -115,14 +122,15 @@ async fn log_in(device: &Endpoint, password: &str) -> Result<Login, LoginError> 
                 cookie,
             })
             .ok_or(LoginError::NoCookie),
-        StatusCode::UNAUTHORIZED => Err(LoginError::WrongPassword),
-        StatusCode::TOO_MANY_REQUESTS => Err(LoginError::LockedOut {
+        StatusCode::UNAUTHORIZED => Err(Refusal::WrongPassword.into()),
+        StatusCode::TOO_MANY_REQUESTS => Err(Refusal::LockedOut {
             retry_after: response
                 .headers()
                 .get(RETRY_AFTER)
                 .and_then(|value| value.to_str().ok()?.trim().parse().ok())
                 .map(Duration::from_secs),
-        }),
+        }
+        .into()),
         // The device answers a well-formed login with 400 only when it has no password.
         StatusCode::BAD_REQUEST => Err(LoginError::NoPassword),
         status => Err(LoginError::Unexpected {
@@ -206,7 +214,9 @@ mod tests {
         let (address, _) = device(&["HTTP/1.1 401 Unauthorized", "Content-Length: 0"]).await?;
         assert_that!(
             login(&address, "wrong").await,
-            err(matches_pattern!(LoginError::WrongPassword))
+            err(matches_pattern!(LoginError::Refused(matches_pattern!(
+                Refusal::WrongPassword
+            ))))
         );
 
         let (address, _) = device(&[
@@ -217,9 +227,11 @@ mod tests {
         .await?;
         assert_that!(
             login(&address, "wrong").await,
-            err(matches_pattern!(LoginError::LockedOut {
-                retry_after: some(eq(&Duration::from_secs(30))),
-            }))
+            err(matches_pattern!(LoginError::Refused(matches_pattern!(
+                Refusal::LockedOut {
+                    retry_after: some(eq(&Duration::from_secs(30))),
+                }
+            ))))
         );
 
         let (address, _) = device(&["HTTP/1.1 400 Bad Request", "Content-Length: 0"]).await?;

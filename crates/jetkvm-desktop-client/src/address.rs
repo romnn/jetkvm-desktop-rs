@@ -1,7 +1,7 @@
 //! The address a device is reached at.
 
 use std::fmt;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 
 use tokio_tungstenite::tungstenite::http::uri::Authority;
@@ -24,14 +24,33 @@ pub(crate) const OS_SERVICES_PORT: u16 = 8080;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceAddress {
     /// The host name or IP address, an IPv6 address in brackets.
-    pub(crate) host: String,
-    /// The port that was given with it.
-    pub(crate) given_port: Option<u16>,
-    /// Every port where the device can be.
-    pub(crate) ports: Vec<u16>,
+    host: String,
+    port: Port,
+}
+
+/// Where at its host a device listens, as far as that is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Port {
+    /// At the port that was given with the address.
+    Given(u16),
+    /// At that of the only kind of device it can be.
+    Known(u16),
+    /// At either of these.
+    Open([u16; 2]),
 }
 
 impl DeviceAddress {
+    /// Returns the address of a device that listens at either of two `ports`, in the place of those of
+    /// real devices, where a test cannot listen.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn for_test(host: Ipv4Addr, ports: [u16; 2]) -> Self {
+        Self {
+            host: host.to_string(),
+            port: Port::Open(ports),
+        }
+    }
+
     /// Returns the address of a JetKVM, whose port is 80 unless this names another.
     #[must_use]
     pub fn of_jetkvm(self) -> Self {
@@ -45,9 +64,19 @@ impl DeviceAddress {
     }
 
     fn or_port(self, port: u16) -> Self {
-        Self {
-            ports: vec![self.given_port.unwrap_or(port)],
-            ..self
+        match self.port {
+            Port::Given(_) => self,
+            Port::Known(_) | Port::Open(_) => Self {
+                port: Port::Known(port),
+                ..self
+            },
+        }
+    }
+
+    fn ports(&self) -> &[u16] {
+        match &self.port {
+            Port::Given(port) | Port::Known(port) => std::slice::from_ref(port),
+            Port::Open(ports) => ports,
         }
     }
 
@@ -55,12 +84,12 @@ impl DeviceAddress {
     /// port.
     #[must_use]
     pub fn leads_to(&self, found: &Self) -> bool {
-        self.host == found.host && found.ports.iter().all(|port| self.ports.contains(port))
+        self.host == found.host && found.ports().iter().all(|port| self.ports().contains(port))
     }
 
-    /// Returns the one place where the device can be, or `None` when there are several.
+    /// Returns the one place where the device can be, or `None` when there are two.
     pub(crate) fn endpoint(&self) -> Option<Endpoint> {
-        match *self.ports {
+        match *self.ports() {
             [port] => Some(self.at(port)),
             _ => None,
         }
@@ -68,7 +97,7 @@ impl DeviceAddress {
 
     /// Returns every place where the device can be.
     pub(crate) fn endpoints(&self) -> impl Iterator<Item = Endpoint> {
-        self.ports.iter().map(|port| self.at(*port))
+        self.ports().iter().map(|port| self.at(*port))
     }
 
     fn at(&self, port: u16) -> Endpoint {
@@ -81,9 +110,9 @@ impl DeviceAddress {
 
 impl fmt::Display for DeviceAddress {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.given_port {
-            Some(port) => write!(formatter, "{}:{port}", self.host),
-            None => formatter.write_str(&self.host),
+        match self.port {
+            Port::Given(port) => write!(formatter, "{}:{port}", self.host),
+            Port::Known(_) | Port::Open(_) => formatter.write_str(&self.host),
         }
     }
 }
@@ -133,17 +162,13 @@ impl FromStr for DeviceAddress {
         }
         // An http URL always has a host.
         let host = url.host_str().ok_or(ParseError::EmptyHost)?;
-        let given_port = checked.port_u16();
-        if given_port == Some(0) {
-            // No server can be there, and connecting to it would go to port 80.
-            return Err(ParseError::InvalidPort.into());
-        }
         let address = Self {
             host: host.to_owned(),
-            given_port,
-            ports: match given_port {
-                Some(port) => vec![port],
-                None => vec![JETKVM_PORT, OS_SERVICES_PORT],
+            port: match checked.port_u16() {
+                // No server can be there, and connecting to it would go to port 80.
+                Some(0) => return Err(ParseError::InvalidPort.into()),
+                Some(port) => Port::Given(port),
+                None => Port::Open([JETKVM_PORT, OS_SERVICES_PORT]),
             },
         };
         // The url crate decodes a percent-encoded host, which can bring back a character, such
@@ -189,8 +214,7 @@ impl From<Endpoint> for DeviceAddress {
     fn from(endpoint: Endpoint) -> Self {
         Self {
             host: endpoint.host,
-            given_port: Some(endpoint.port),
-            ports: vec![endpoint.port],
+            port: Port::Given(endpoint.port),
         }
     }
 }

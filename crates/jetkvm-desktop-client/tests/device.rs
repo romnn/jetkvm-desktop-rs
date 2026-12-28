@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use googletest::prelude::*;
 use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::audio::UsbIdentity;
-use jetkvm_desktop_client::auth::{self, Login, LoginError};
+use jetkvm_desktop_client::auth::{self, Login, LoginError, Refusal};
 use jetkvm_desktop_client::discovery::{Kind, identify};
 use jetkvm_desktop_client::guest::{
     ClipboardStatus, FileDropError, FileOutcome, Progress, Terminal, TerminalOutput, clipboard_get,
@@ -239,7 +239,9 @@ async fn an_expired_login_needs_the_password_again() -> googletest::Result<()> {
     };
     assert_that!(
         auth::login(&asking, "open says me").await,
-        err(matches_pattern!(LoginError::WrongPassword))
+        err(matches_pattern!(LoginError::Refused(matches_pattern!(
+            Refusal::WrongPassword
+        ))))
     );
 
     let login = auth::login(&asking, "open sesame").await?;
