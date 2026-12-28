@@ -233,17 +233,16 @@ async fn an_expired_login_needs_the_password_again() -> googletest::Result<()> {
     };
     let mut device = Device::start(options).await?;
     let address = device.address().to_string().parse()?;
-    let refused = Client::connect(&address, None).await;
+    let refused = Client::connect(&address, None).await.err();
+    let Some(ConnectError::PasswordRequired { device: asking }) = refused else {
+        return fail!("expected to be asked for the password and got {refused:?}");
+    };
     assert_that!(
-        refused.err(),
-        some(matches_pattern!(ConnectError::PasswordRequired))
-    );
-    assert_that!(
-        auth::login(&address, "open says me").await,
+        auth::login(&asking, "open says me").await,
         err(matches_pattern!(LoginError::WrongPassword))
     );
 
-    let login = auth::login(&address, "open sesame").await?;
+    let login = auth::login(&asking, "open sesame").await?;
     let mut client = Client::connect(&address, Some(login.clone())).await?;
     let viewer = within(device.accept()).await?.or_fail()?;
     client.ready().await?;
@@ -253,7 +252,7 @@ async fn an_expired_login_needs_the_password_again() -> googletest::Result<()> {
     let refused = Client::connect(&address, Some(login)).await;
     assert_that!(
         refused.err(),
-        some(matches_pattern!(ConnectError::PasswordRequired))
+        some(matches_pattern!(ConnectError::PasswordRequired { .. }))
     );
     Ok(())
 }
@@ -798,7 +797,7 @@ async fn a_device_is_recognized() -> googletest::Result<()> {
         ..DeviceOptions::default()
     })
     .await?;
-    let address = device.address().into();
+    let address = device.address().to_string().parse()?;
     expect_that!(identify(&address).await, some(eq(Kind::JetKvm)));
     drop(device);
     expect_that!(identify(&address).await, none());

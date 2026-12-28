@@ -152,21 +152,20 @@ impl Connection {
         struct Addressed {
             #[serde(deserialize_with = "address")]
             address: DeviceAddress,
-            #[serde(default, deserialize_with = "direct")]
+            #[serde(default, deserialize_with = "optional_address")]
             direct: Option<DeviceAddress>,
         }
 
         fn address<'de, D: Deserializer<'de>>(deserializer: D) -> Result<DeviceAddress, D::Error> {
-            let text = String::deserialize(deserializer)?;
-            text.parse().map_err(D::Error::custom)
+            String::deserialize(deserializer)?
+                .parse()
+                .map_err(D::Error::custom)
         }
 
-        fn direct<'de, D: Deserializer<'de>>(
+        fn optional_address<'de, D: Deserializer<'de>>(
             deserializer: D,
         ) -> Result<Option<DeviceAddress>, D::Error> {
-            let text = String::deserialize(deserializer)?;
-            let address = DeviceAddress::of_os_services(&text);
-            address.map(Some).map_err(D::Error::custom)
+            address(deserializer).map(Some)
         }
 
         let Addressed { address, direct } = from_document(DocumentMut::from(table.clone()))?;
@@ -202,6 +201,19 @@ pub struct Target {
     pub direct: Option<DeviceAddress>,
     pub settings: Settings,
     pub place: Place,
+}
+
+impl Target {
+    /// Returns the target with OS Services at `direct`.
+    ///
+    /// The other address is then that of its JetKVM, as nothing else can stand in.
+    pub fn beside(self, direct: DeviceAddress) -> Self {
+        Self {
+            address: self.address.of_jetkvm(),
+            direct: Some(direct.of_os_services()),
+            ..self
+        }
+    }
 }
 
 /// Where the settings of a [`Target`] are saved.
@@ -302,14 +314,19 @@ impl Config {
             (address, found)
         };
         let own = found.map(|(_, connection)| connection.settings.clone());
-        Ok(Target {
+        let target = Target {
             address,
-            direct: found.and_then(|(_, connection)| connection.direct.clone()),
+            direct: None,
             settings: own.unwrap_or_default().or(every.clone()),
             place: Place {
                 path: self.path.clone(),
                 connection: found.map(|(name, _)| name.clone()),
             },
+        };
+        let direct = found.and_then(|(_, connection)| connection.direct.clone());
+        Ok(match direct {
+            Some(direct) => target.beside(direct),
+            None => target,
         })
     }
 }
@@ -451,7 +468,7 @@ mod tests {
         for (target, address, direct, connection, settings) in [
             (
                 "office",
-                "192.168.1.50",
+                "192.168.1.50:80",
                 Some("office.example.ts.net:8080"),
                 Some("office"),
                 Settings {
@@ -546,7 +563,7 @@ mod tests {
                     address = "https://jetkvm.local"
                 "#},
                 2,
-                "over http, not https",
+                "leave out https://",
             ),
             (
                 indoc! {r#"
@@ -555,7 +572,7 @@ mod tests {
                     direct = "https://office.local"
                 "#},
                 3,
-                "over http, not https",
+                "leave out https://",
             ),
             (
                 indoc! {r#"

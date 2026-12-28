@@ -631,7 +631,7 @@ mod tests {
         };
         let refused = View {
             typed: "https://office".into(),
-            problem: Some("The client reaches devices over http, not https.".into()),
+            problem: Some("Leave out https://.".into()),
             opened: false,
         };
         for (theme, name) in [(egui::Theme::Light, "light"), (egui::Theme::Dark, "dark")] {

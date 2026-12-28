@@ -12,7 +12,7 @@ First, get [the direct way]({{< ref "/docs/direct" >}}) and [the JetKVM]({{< ref
 Then give both, as the viewer cannot tell which computer a JetKVM is plugged into:
 
 ```sh
-jetkvm-desktop jetkvm --direct office:8080
+jetkvm-desktop jetkvm --direct office
 ```
 
 Here, `jetkvm` and `office` are the names of the JetKVM and of the computer in Tailscale.
@@ -26,7 +26,7 @@ To keep both, name the connection in [the settings file]({{< ref "/docs/settings
 address = "jetkvm"
 
 # The computer that it is plugged into
-direct = "office:8080"
+direct = "office"
 ```
 
 Then choose **office** in the window, or start it by its name:

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use jetkvm_desktop_client::address::DeviceAddress;
+use jetkvm_desktop_client::address::{DeviceAddress, Endpoint};
 use jetkvm_desktop_client::audio;
 use jetkvm_desktop_client::auth::{self, Login, LoginError};
 use jetkvm_desktop_client::discovery::Kind;
@@ -84,8 +84,11 @@ enum Next {
     Retry(String),
     /// Wait for the user to ask for a reconnect.
     Stop(String),
-    /// Wait for the user's password.
-    LogIn(Option<String>),
+    /// Wait for the user's password for `device`; `reason` says why the last login did not do.
+    LogIn {
+        device: Endpoint,
+        reason: Option<String>,
+    },
     /// Connect again at once, as this side closed the session.
     Again,
 }
@@ -227,17 +230,23 @@ impl Link<'_> {
     async fn run(mut self) {
         let mut retry = FIRST_RETRY;
         let mut login: Option<Login> = None;
+        // The device that the user has just logged in to, where the next attempt goes.
+        let mut logged_in_to: Option<Endpoint> = None;
         loop {
             let way = self.way;
             let wanted = |preference: &Preference| way.is_wanted(*preference);
             if self.preference.wait_for(wanted).await.is_err() || self.show_connecting().is_err() {
                 return;
             }
-            let attempt = self.attempt(login.clone()).await;
+            let address = match logged_in_to.take() {
+                Some(device) => device.into(),
+                None => self.address.clone(),
+            };
+            let attempt = self.attempt(address, login.clone()).await;
             let (next, stable) = match attempt {
                 Attempt::Ended { stable, next } => (next, stable),
                 // OS Services has no password, so whatever answers there is something else.
-                Attempt::Failed(ConnectError::PasswordRequired) if way == Way::Direct => (
+                Attempt::Failed(ConnectError::PasswordRequired { .. }) if way == Way::Direct => (
                     Next::Stop("what answers there asks for a password".into()),
                     false,
                 ),
@@ -247,14 +256,11 @@ impl Link<'_> {
                 }
                 // A login the device refuses expired, or a login elsewhere replaced it; either
                 // way only a new password helps.
-                Attempt::Failed(ConnectError::PasswordRequired) => (
-                    Next::LogIn(
-                        login
-                            .take()
-                            .map(|_| "the device no longer accepts the login".to_owned()),
-                    ),
-                    false,
-                ),
+                Attempt::Failed(ConnectError::PasswordRequired { device }) => {
+                    let refused = login.take();
+                    let reason = refused.map(|_| "the device no longer accepts the login".into());
+                    (Next::LogIn { device, reason }, false)
+                }
                 Attempt::Failed(err) => {
                     let reason = error_chain(&err);
                     tracing::warn!(?way, %reason, "connecting failed");
@@ -296,10 +302,11 @@ impl Link<'_> {
                     }
                     retry = FIRST_RETRY;
                 }
-                Next::LogIn(reason) => {
-                    if self.log_in(reason, &mut login).await.is_err() {
+                Next::LogIn { device, reason } => {
+                    if self.log_in(&device, reason, &mut login).await.is_err() {
                         return;
                     }
+                    logged_in_to = Some(device);
                     retry = FIRST_RETRY;
                 }
             }
@@ -317,12 +324,13 @@ impl Link<'_> {
         self.shared.window.send_event(event)
     }
 
-    /// Asks for the device's password until a login succeeds, and puts the new login in
+    /// Asks for the password of `device` until a login succeeds, and puts the new login in
     /// `login`.
     ///
     /// It stays empty when the device turns out to have no password any more.
     async fn log_in(
         &self,
+        device: &Endpoint,
         mut reason: Option<String>,
         login: &mut Option<Login>,
     ) -> Result<(), WindowGone> {
@@ -339,7 +347,7 @@ impl Link<'_> {
             let outcome = {
                 let password = answer.await.map_err(|_| WindowGone)?;
                 self.show_connecting()?;
-                auth::login(&self.address, &password).await
+                auth::login(device, &password).await
             };
             let refused = match outcome {
                 Ok(new) => {
@@ -370,12 +378,12 @@ impl Link<'_> {
     }
 
     /// Runs one session, from connecting until it ends.
-    async fn attempt(&mut self, login: Option<Login>) -> Attempt {
+    async fn attempt(&mut self, address: DeviceAddress, login: Option<Login>) -> Attempt {
         let (video_sender, video) = std::sync::mpsc::sync_channel(VIDEO_QUEUE);
         let (audio_sender, packets) = self.shared.audio.then(crate::audio::packets).unzip();
         let only_h264 = *self.needs_h264.borrow_and_update();
         let tap = Arc::new(SessionTap::new(Arc::clone(&self.shared.outlet)));
-        let options = self.options(login, only_h264, Arc::clone(&tap));
+        let options = self.options(address, login, only_h264, Arc::clone(&tap));
         let connected = Session::connect(options, video_sender, audio_sender).await;
         let (session, events) = match connected {
             Ok(connected) => connected,
@@ -411,12 +419,13 @@ impl Link<'_> {
     /// have `only_h264`.
     fn options(
         &self,
+        address: DeviceAddress,
         login: Option<Login>,
         only_h264: bool,
         tap: Arc<SessionTap>,
     ) -> SessionOptions {
         SessionOptions {
-            address: self.address.clone(),
+            address,
             codecs: VideoCodecs {
                 h265: !only_h264,
                 h264: true,
@@ -593,9 +602,11 @@ struct Media {
 fn next_after(reason: &CloseReason, given_up: Option<Next>) -> Next {
     let text = reason.to_string();
     match reason {
-        CloseReason::Disconnected(_) | CloseReason::Failed(_) => Next::Retry(text),
+        // After the end of a login, the next attempt is told who asks for the password.
+        CloseReason::Disconnected(_) | CloseReason::Failed(_) | CloseReason::SessionExpired => {
+            Next::Retry(text)
+        }
         CloseReason::TakenOver => Next::Stop(text),
-        CloseReason::SessionExpired => Next::LogIn(Some(text)),
         CloseReason::Closed => given_up.unwrap_or(Next::Again),
     }
 }
@@ -1359,6 +1370,38 @@ mod tests {
             })
             .await?;
         expect_that!(reason, eq("another client took over the device"));
+        Ok(())
+    }
+
+    /// The password gets the viewer in, and once the device has ended that login, it asks for the password
+    /// again.
+    #[gtest]
+    #[tokio::test]
+    async fn an_ended_login_needs_the_password_again() -> googletest::Result<()> {
+        let options = DeviceOptions {
+            password: Some("open sesame".into()),
+            ..DeviceOptions::default()
+        };
+        let mut device = Device::start(options).await?;
+        let mut app = App::connect(device.address(), None)?;
+        let asked = |event| match event {
+            UserEvent::Status(_, Status::PasswordRequired { reason, password }) => {
+                Some((reason, password))
+            }
+            _ => None,
+        };
+        let (reason, password) = app.next(asked).await?;
+        expect_that!(reason, none());
+        expect_that!(
+            password.or_fail()?.send("open sesame".into()),
+            ok(anything())
+        );
+        app.session(Way::JetKvm).await?;
+
+        within(device.accept()).await?.or_fail()?.expire_login();
+        let (reason, _) = app.next(asked).await?;
+        let expected = "the device no longer accepts the login";
+        expect_that!(reason.as_deref(), some(eq(expected)));
         Ok(())
     }
 

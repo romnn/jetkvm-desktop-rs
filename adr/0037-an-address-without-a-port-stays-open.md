@@ -21,17 +21,25 @@ Taking port 80 whenever none is named finds only a JetKVM.
 - **The first device that answers is taken.**
   The other port may be one that a firewall keeps silent, for which every connection would wait in vain.
   Two devices under one name would need a port, but on a tailnet each has a name of its own.
-- **The answer holds for one connection.**
-  Every attempt asks again, so a computer that is off, or runs OS Services later, is found once it is
-  there.
+- **An attempt to connect is about one device.**
+  The one that asks for a password is the one that gets it, and the connection after the login goes there
+  again.
+  The login is sent to no other device.
+- **Every new attempt asks again,** so a computer that is off, or runs OS Services later, is found once it
+  is there.
 - **A port that is named is taken as it is,** without the question.
-- **The address of a direct connection means port 8080,** as only OS Services is behind it.
+- **With `direct`, both addresses mean one port each,** also without the question: 8080 for the direct one,
+  as only OS Services is behind it, and 80 for the other, as only a JetKVM can stand in for it
+  ([ADR 26](0026-one-way-to-the-target-is-in-use.md)).
 
 ## Consequences
 
-- A connection without a port takes two more round trips, for the question.
+- A connection without a port takes two more round trips, for the question, and up to ten seconds more
+  where nothing answers.
 - A machine that the search found is in the list only as the connection that names it, with or without a
   port, by its IP address, its full name on the tailnet or its short one.
+- The side window shows the address of a JetKVM beside a direct connection with its port, such as
+  `jetkvm:80`.
 - A device at any other port needs that port in its address.
 
 ## References

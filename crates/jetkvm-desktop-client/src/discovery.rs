@@ -8,12 +8,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
+use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::Stdio;
 use std::time::Duration;
 
-use futures_util::future::select_ok;
-use futures_util::stream::{self, StreamExt as _};
+use futures_util::stream::{self, FuturesUnordered, StreamExt as _};
 use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper::header::HOST;
@@ -22,7 +22,7 @@ use if_addrs::IfAddr;
 use serde::Deserialize;
 use tokio::process::Command;
 
-use crate::address::{DeviceAddress, Endpoint, HTTP_PORT, PORTS};
+use crate::address::{DeviceAddress, Endpoint, JETKVM_PORT, OS_SERVICES_PORT};
 use crate::http::exchange;
 
 /// How long a machine on the local network has to answer, and one that may be far away.
@@ -87,7 +87,7 @@ pub struct Machine {
 /// Asks the machine at `address` what it is; `None` when it does not answer in time, or is
 /// something else.
 pub async fn identify(address: &DeviceAddress) -> Option<Kind> {
-    let found = find(address.endpoints(), PATIENCE).await.ok()?;
+    let found = find(address, PATIENCE).await.ok()?;
     Some(found.kind)
 }
 
@@ -96,25 +96,21 @@ pub async fn identify(address: &DeviceAddress) -> Option<Kind> {
 #[error("neither a JetKVM nor OS Services answers at {address}")]
 pub struct NotFound {
     address: DeviceAddress,
+    /// What the system says of the connections, where that is the same for every port, such as that
+    /// it does not know the name.
     #[source]
-    reason: Box<dyn Error + Send + Sync>,
+    cause: Option<Box<dyn Error + Send + Sync>>,
 }
 
-/// Returns where the device at `address` is: at the port that it names, or else at the one where a
-/// device answers now.
-///
-/// Whatever connects asks again each time, as a computer that was off or did not run OS Services has
-/// no port yet.
-pub(crate) async fn locate(address: &DeviceAddress) -> Result<Endpoint, NotFound> {
-    if let Some(endpoint) = address.endpoint() {
-        return Ok(endpoint);
-    }
-    match find(address.endpoints(), PATIENCE).await {
-        Ok(found) => Ok(found.endpoint),
-        Err(reason) => Err(NotFound {
-            address: address.clone(),
-            reason,
-        }),
+/// Returns where to connect to the device at `address`: at the port that it names, or else where a
+/// device answers within `patience`.
+pub(crate) async fn locate(
+    address: &DeviceAddress,
+    patience: Duration,
+) -> Result<Endpoint, NotFound> {
+    match address.endpoint() {
+        Some(endpoint) => Ok(endpoint),
+        None => find(address, patience).await.map(|found| found.endpoint),
     }
 }
 
@@ -124,7 +120,7 @@ pub async fn look_around(found: impl Fn(Machine)) {
         let addresses = neighbours();
         let candidates = addresses.into_iter().map(|address| Candidate {
             name: address.to_string(),
-            address: SocketAddr::from((address, HTTP_PORT)).into(),
+            endpoint: SocketAddr::from((address, JETKVM_PORT)).into(),
             by_name: Vec::new(),
         });
         ask_all(candidates, LOCAL_PATIENCE, &found).await;
@@ -143,10 +139,10 @@ async fn ask_all(
     found: &impl Fn(Machine),
 ) {
     let ask = async |candidate: Candidate| {
-        if let Ok(Found { kind, .. }) = find(candidate.address.endpoints(), patience).await {
+        if let Ok(Some(Found { endpoint, kind })) = ask(candidate.endpoint, patience).await {
             found(Machine {
                 name: candidate.name,
-                address: candidate.address,
+                address: endpoint.into(),
                 by_name: candidate.by_name,
                 kind,
             });
@@ -158,31 +154,49 @@ async fn ask_all(
 }
 
 /// A device that answered.
-#[derive(Debug, PartialEq, Eq)]
 struct Found {
     endpoint: Endpoint,
     kind: Kind,
 }
 
-/// Asks at all `endpoints` at once, and takes the first device that answers.
+/// Asks at once wherever the device at `address` can be, and takes the first one that answers.
 ///
 /// It does not wait for the others, which may be ports that a firewall keeps silent.
-/// When none answers, the error is the last one's.
-async fn find(
-    endpoints: Vec<Endpoint>,
-    patience: Duration,
-) -> Result<Found, Box<dyn Error + Send + Sync>> {
-    let asked = endpoints.into_iter();
-    let asked = asked.map(|endpoint| Box::pin(ask(endpoint, patience)));
-    let (found, _) = select_ok(asked).await?;
-    Ok(found)
+async fn find(address: &DeviceAddress, patience: Duration) -> Result<Found, NotFound> {
+    let asked = address.endpoints().map(|endpoint| ask(endpoint, patience));
+    let mut answers: FuturesUnordered<_> = asked.collect();
+    let mut causes = BTreeSet::new();
+    while let Some(answer) = answers.next().await {
+        match answer {
+            Ok(Some(found)) => return Ok(found),
+            Ok(None) => causes.insert(None),
+            Err(err) => causes.insert(system_error(&*err)),
+        };
+    }
+    Err(NotFound {
+        address: address.clone(),
+        cause: match causes.pop_first() {
+            Some(Some(cause)) if causes.is_empty() => Some(cause.into()),
+            _ => None,
+        },
+    })
 }
 
-/// Asks the device at `endpoint` what it says about itself before a login.
+/// Returns what the system says of a connection that failed, or `None` where it only took too long.
+fn system_error(mut err: &(dyn Error + 'static)) -> Option<String> {
+    while let Some(source) = err.source() {
+        err = source;
+    }
+    let err = err.downcast_ref::<std::io::Error>()?;
+    (err.kind() != ErrorKind::TimedOut).then(|| err.to_string())
+}
+
+/// Asks the device at `endpoint` what it says about itself before a login; `None` when something else
+/// answers there.
 async fn ask(
     endpoint: Endpoint,
     patience: Duration,
-) -> Result<Found, Box<dyn Error + Send + Sync>> {
+) -> Result<Option<Found>, Box<dyn Error + Send + Sync>> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Status {
@@ -197,21 +211,21 @@ async fn ask(
     let request = Request::get("/device/status")
         .header(HOST, endpoint.to_string())
         .body(Full::new(Bytes::new()))?;
-    let answer = tokio::time::timeout(patience, exchange(&endpoint, request, patience))
-        .await
-        .map_err(|_| "no answer in time")??;
-    let status = Some(answer)
-        .filter(|answer| answer.status() == StatusCode::OK)
-        .and_then(|answer| serde_json::from_slice::<Status>(answer.body()).ok())
-        .ok_or("another web server answers there")?;
-    let kind = Kind::from_source(status.source.as_deref());
-    Ok(Found { endpoint, kind })
+    let answer = tokio::time::timeout(patience, exchange(&endpoint, request, patience)).await??;
+    if answer.status() != StatusCode::OK {
+        return Ok(None);
+    }
+    let status = serde_json::from_slice::<Status>(answer.body()).ok();
+    Ok(status.map(|status| Found {
+        endpoint,
+        kind: Kind::from_source(status.source.as_deref()),
+    }))
 }
 
 /// A machine that may be one to connect to.
 struct Candidate {
     name: String,
-    address: DeviceAddress,
+    endpoint: Endpoint,
     by_name: Vec<DeviceAddress>,
 }
 
@@ -306,13 +320,13 @@ impl Peer {
         let (short, _) = full.split_once('.').unwrap_or((full, ""));
         let address = self.addresses.iter().flatten().next().copied();
         address.into_iter().flat_map(move |address| {
-            PORTS.map(|port| Candidate {
+            [JETKVM_PORT, OS_SERVICES_PORT].map(|port| Candidate {
                 name: if short.is_empty() {
                     address.to_string()
                 } else {
                     short.to_owned()
                 },
-                address: SocketAddr::from((address, port)).into(),
+                endpoint: SocketAddr::from((address, port)).into(),
                 by_name: [full, short]
                     .iter()
                     .filter_map(|name| format!("{name}:{port}").parse().ok())
@@ -326,11 +340,9 @@ impl Peer {
 mod tests {
     use super::*;
     use googletest::prelude::*;
-    use jetkvm_desktop_device::{Device, DeviceOptions};
     use serde_json::json;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
-    use tokio::task::JoinSet;
 
     /// Each computer that is online is asked where a JetKVM and OS Services listen, by its address,
     /// and is known by its names there.
@@ -366,7 +378,11 @@ mod tests {
             .map(|candidate| {
                 let by_name = candidate.by_name.iter().map(ToString::to_string);
                 let by_name: Vec<_> = by_name.collect();
-                (candidate.name, candidate.address.to_string(), by_name)
+                (
+                    candidate.name,
+                    DeviceAddress::from(candidate.endpoint).to_string(),
+                    by_name,
+                )
             })
             .collect();
         let expected = [
@@ -438,7 +454,7 @@ mod tests {
             ("404 Not Found", r#"{"isSetup": true}"#, None),
         ] {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-            let address = listener.local_addr()?.into();
+            let address = Endpoint::from(listener.local_addr()?).into();
             let answer = async {
                 let (mut stream, _) = listener.accept().await?;
                 let mut request = [0; 1024];
@@ -457,44 +473,6 @@ mod tests {
             expect_that!(kind, eq(expected), "{status} {body:.40}");
             expect_that!(asked, ok(eq(&true)));
         }
-        Ok(())
-    }
-    /// The device is found beside another web server and a port that says nothing, without waiting for
-    /// the latter.
-    #[gtest]
-    #[tokio::test]
-    async fn the_first_device_to_answer_is_taken() -> googletest::Result<()> {
-        let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-        let other = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-        let device = Device::start(DeviceOptions {
-            computer: true,
-            ..DeviceOptions::default()
-        })
-        .await?;
-        let mut endpoints = Vec::new();
-        for address in [silent.local_addr()?, other.local_addr()?, device.address()] {
-            endpoints.push(DeviceAddress::from(address).endpoint().or_fail()?);
-        }
-        let mut web_server = JoinSet::new();
-        web_server.spawn(async move {
-            while let Ok((mut stream, _)) = other.accept().await {
-                let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
-                stream.write_all(answer).await.ok();
-            }
-        });
-
-        let patience = Duration::from_secs(30);
-        let found = tokio::time::timeout(patience / 2, find(endpoints.clone(), patience)).await?;
-        let there = Found {
-            endpoint: endpoints.last().or_fail()?.clone(),
-            kind: Kind::Computer,
-        };
-        expect_that!(found, ok(eq(&there)));
-
-        // Nothing is left of the device, as when it is off.
-        device.stop().await;
-        let found = find(endpoints, Duration::from_millis(200)).await;
-        expect_that!(found, err(anything()));
         Ok(())
     }
 }

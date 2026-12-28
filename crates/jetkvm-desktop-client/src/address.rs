@@ -7,14 +7,11 @@ use std::str::FromStr;
 use tokio_tungstenite::tungstenite::http::uri::Authority;
 use url::{ParseError, Url};
 
-/// The port that an HTTP URL leaves out, where a JetKVM's web server listens.
-pub(crate) const HTTP_PORT: u16 = 80;
+/// The port of a JetKVM's web server, which an HTTP URL leaves out.
+pub(crate) const JETKVM_PORT: u16 = 80;
 
-/// The port that OS Services listens at for viewers, by its own instructions.
-const OS_SERVICES_PORT: u16 = 8080;
-
-/// Where a device can answer whose address names no port.
-pub(crate) const PORTS: [u16; 2] = [HTTP_PORT, OS_SERVICES_PORT];
+/// The port of OS Services, by its own instructions.
+pub(crate) const OS_SERVICES_PORT: u16 = 8080;
 
 /// A device's address as the user gives it: the host of its web server, and its port if one is named.
 ///
@@ -23,47 +20,57 @@ pub(crate) const PORTS: [u16; 2] = [HTTP_PORT, OS_SERVICES_PORT];
 /// `http://jetkvm.local/`, whose path it ignores.
 /// It displays in the same way, with the port only when it names one.
 ///
-/// A port that is named means that port alone.
-/// Without one, the device is looked for at port 80, where a JetKVM listens, and at 8080, where OS
-/// Services does, each time that something connects to it.
+/// Without a port, it can be that of a JetKVM or of OS Services, and each connection finds out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceAddress {
     /// The host name or IP address, an IPv6 address in brackets.
-    host: String,
-    port: Option<u16>,
+    pub(crate) host: String,
+    /// The one port that the address names, or every port where a device can be.
+    pub(crate) ports: Vec<u16>,
 }
 
 impl DeviceAddress {
-    /// Reads an address that only OS Services can be at, which is port 8080 unless `text` names
-    /// another.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AddressError`] for the same text as parsing does.
-    pub fn of_os_services(text: &str) -> Result<Self, AddressError> {
-        let Self { host, port } = text.parse()?;
-        let port = port.or(Some(OS_SERVICES_PORT));
-        Ok(Self { host, port })
+    /// Returns the address of a JetKVM, whose port is 80 unless this names another.
+    #[must_use]
+    pub fn of_jetkvm(self) -> Self {
+        self.or_port(JETKVM_PORT)
+    }
+
+    /// Returns the address of OS Services, whose port is 8080 unless this names another.
+    #[must_use]
+    pub fn of_os_services(self) -> Self {
+        self.or_port(OS_SERVICES_PORT)
+    }
+
+    fn or_port(self, port: u16) -> Self {
+        Self {
+            ports: vec![self.named_port().unwrap_or(port)],
+            host: self.host,
+        }
+    }
+
+    fn named_port(&self) -> Option<u16> {
+        match *self.ports {
+            [port] => Some(port),
+            _ => None,
+        }
     }
 
     /// Returns whether this address leads to the device that was found at `found`, which names its
     /// port.
     #[must_use]
     pub fn leads_to(&self, found: &Self) -> bool {
-        self.host == found.host && (self.port.is_none() || self.port == found.port)
+        self.host == found.host && found.ports.iter().all(|port| self.ports.contains(port))
     }
 
-    /// Returns the one place that the address names, or `None` when it leaves the port open.
+    /// Returns the one place that the address names, or `None` when it names no port.
     pub(crate) fn endpoint(&self) -> Option<Endpoint> {
-        self.port.map(|port| self.at(port))
+        self.named_port().map(|port| self.at(port))
     }
 
-    /// Returns every place where the device can answer.
-    pub(crate) fn endpoints(&self) -> Vec<Endpoint> {
-        match self.endpoint() {
-            Some(endpoint) => vec![endpoint],
-            None => PORTS.map(|port| self.at(port)).into(),
-        }
+    /// Returns every place where the device can be.
+    pub(crate) fn endpoints(&self) -> impl Iterator<Item = Endpoint> {
+        self.ports.iter().map(|port| self.at(*port))
     }
 
     fn at(&self, port: u16) -> Endpoint {
@@ -74,21 +81,9 @@ impl DeviceAddress {
     }
 }
 
-impl From<SocketAddr> for DeviceAddress {
-    fn from(address: SocketAddr) -> Self {
-        Self {
-            host: match address.ip() {
-                IpAddr::V4(ip) => ip.to_string(),
-                IpAddr::V6(ip) => format!("[{ip}]"),
-            },
-            port: Some(address.port()),
-        }
-    }
-}
-
 impl fmt::Display for DeviceAddress {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.port {
+        match self.named_port() {
             Some(port) => write!(formatter, "{}:{port}", self.host),
             None => formatter.write_str(&self.host),
         }
@@ -131,20 +126,24 @@ impl FromStr for DeviceAddress {
         // The url crate repairs text the way a browser does, skipping line breaks and control
         // characters and reading a backslash as a slash, so the authority must first hold only
         // what RFC 3986 allows, which none of those are.
-        // It also knows a port 80 that was named, which the url crate drops as the default.
-        let port = authority
+        let checked = authority
             .parse::<Authority>()
-            .map_err(|_| ParseError::InvalidDomainCharacter)?
-            .port_u16();
+            .map_err(|_| ParseError::InvalidDomainCharacter)?;
         let url = Url::parse(&format!("http://{authority}"))?;
         if !url.username().is_empty() || url.password().is_some() {
             return Err(AddressError::Login);
         }
         // An http URL always has a host.
         let host = url.host_str().ok_or(ParseError::EmptyHost)?;
+        let ports = match checked.port_u16() {
+            // No server can be there, and connecting to it would go to port 80.
+            Some(0) => return Err(ParseError::InvalidPort.into()),
+            Some(port) => vec![port],
+            None => vec![JETKVM_PORT, OS_SERVICES_PORT],
+        };
         let address = Self {
             host: host.to_owned(),
-            port,
+            ports,
         };
         // The url crate decodes a percent-encoded host, which can bring back a character, such
         // as `"`, that the requests to the device cannot carry.
@@ -156,9 +155,9 @@ impl FromStr for DeviceAddress {
     }
 }
 
-/// Where a device's web server is, to connect to.
+/// The host and the port that one connection goes to.
 ///
-/// It displays as the authority of the server's URLs, which leaves out port 80.
+/// It displays as the authority of a URL, which leaves out port 80.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {
     host: String,
@@ -172,9 +171,31 @@ impl Endpoint {
     }
 }
 
+impl From<SocketAddr> for Endpoint {
+    fn from(address: SocketAddr) -> Self {
+        Self {
+            host: match address.ip() {
+                IpAddr::V4(ip) => ip.to_string(),
+                IpAddr::V6(ip) => format!("[{ip}]"),
+            },
+            port: address.port(),
+        }
+    }
+}
+
+/// The address names the port, so a connection to it goes there and nowhere else.
+impl From<Endpoint> for DeviceAddress {
+    fn from(endpoint: Endpoint) -> Self {
+        Self {
+            host: endpoint.host,
+            ports: vec![endpoint.port],
+        }
+    }
+}
+
 impl fmt::Display for Endpoint {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.port == HTTP_PORT {
+        if self.port == JETKVM_PORT {
             formatter.write_str(&self.host)
         } else {
             write!(formatter, "{}:{}", self.host, self.port)
@@ -189,7 +210,7 @@ pub enum AddressError {
     #[error("not a host name, IP address or URL")]
     Malformed(#[from] ParseError),
     /// The URL names a scheme other than `http`, the only one the client speaks.
-    #[error("the client reaches devices over http, not {0}")]
+    #[error("leave out {0}://")]
     Scheme(String),
     /// The URL carries a user name or password, which the device does not take there.
     #[error("the device takes its password when the client logs in, not in the address")]
@@ -236,22 +257,28 @@ mod tests {
         Ok(())
     }
 
-    /// Without a port, a device can be a JetKVM or a computer; a port that is named is the only one,
-    /// and only OS Services is where a direct connection goes.
+    /// Without a port, a device can be a JetKVM or a computer that runs OS Services, unless it can only
+    /// be one of them; a port that is named is the only one.
     #[test]
     fn an_address_leads_to_the_ports_of_a_device() -> googletest::Result<()> {
         let places = |address: DeviceAddress| -> Vec<_> {
             let endpoints = address.endpoints();
-            endpoints.iter().map(Endpoint::host_and_port).collect()
+            endpoints.map(|endpoint| endpoint.host_and_port()).collect()
         };
-        for (input, any, direct) in [
-            ("office", vec!["office:80", "office:8080"], "office:8080"),
-            ("office:80", vec!["office:80"], "office:80"),
-            ("[::1]:9000", vec!["[::1]:9000"], "[::1]:9000"),
+        for (input, any, jetkvm, os_services) in [
+            (
+                "office",
+                vec!["office:80", "office:8080"],
+                "office:80",
+                "office:8080",
+            ),
+            ("office:80", vec!["office:80"], "office:80", "office:80"),
+            ("[::1]:9000", vec!["[::1]:9000"], "[::1]:9000", "[::1]:9000"),
         ] {
-            assert_that!(places(input.parse()?), eq(&any), "{input}");
-            let of_os_services = DeviceAddress::of_os_services(input)?;
-            assert_that!(places(of_os_services), eq(&[direct]), "{input}");
+            let address = input.parse::<DeviceAddress>()?;
+            assert_that!(places(address.clone()), eq(&any), "{input}");
+            assert_that!(places(address.clone().of_jetkvm()), eq(&[jetkvm]));
+            assert_that!(places(address.of_os_services()), eq(&[os_services]));
         }
         Ok(())
     }
@@ -284,6 +311,7 @@ mod tests {
             "https://jetkvm.local",
             "jetkvm.local:808O",
             "http://jetkvm.local:65536/",
+            "jetkvm.local:0",
             "http://[::1]typo/",
             "fe80::1%3",
             "admin:secret@jetkvm.local",

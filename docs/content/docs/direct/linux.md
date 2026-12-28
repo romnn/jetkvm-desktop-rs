@@ -90,10 +90,10 @@ A display at [another graphics card]({{< ref "/docs/getting-started/encoders.md#
    ipkvm-os-services --install-service --serve
    ```
 
-6. On your computer, start the viewer with the name of the other computer in Tailscale, and port 8080:
+6. On your computer, start the viewer with the name of the other computer in Tailscale:
 
    ```sh
-   jetkvm-desktop office:8080
+   jetkvm-desktop office
    ```
 
    Tailscale's app shows the name, and `tailscale status` lists it.

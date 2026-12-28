@@ -20,16 +20,17 @@ The viewer tries again by itself, after at most 10 seconds, except where it show
 
 Give its address instead of choosing it:
 
-- **Directly,** that is its name in Tailscale and port 8080, such as `office:8080`.
+- **Directly,** that is its name in Tailscale, such as `office`.
 - **Through a JetKVM,** it is the address at which its web page opens in a browser.
 
 [The list]({{< ref "/docs/use/choose.md#the-list" >}}) says where the viewer looks.
 
-### "Failed to reach the device"
+### "Neither a JetKVM nor OS Services answers"
 
-Nothing answers at that address and port.
-If it says "Failed to resolve", the system does not know [the name]({{< ref "/docs/use/choose.md#names" >}}).
+Nothing at that address is a computer that the viewer can show.
+With a port in the address, or with both addresses, it says "Failed to reach the device" or "Failed to resolve" instead.
 
+- **With "failed to lookup address information",** or "No such host is known" on Windows, the system does not know [the name]({{< ref "/docs/use/choose.md#names" >}}).
 - **Directly,** check that the other computer is on, and that someone has signed in there.
   Then go on with [The viewer does not get through]({{< ref "/docs/help/direct-messages.md#the-viewer-does-not-get-through" >}}).
 - **Through a JetKVM,** check that its web page opens in a browser on your computer.
@@ -48,7 +49,7 @@ The two programs have different major versions.
 ### "What answers there asks for a password"
 
 The address after `--direct` is that of a JetKVM.
-It has to be that of the computer itself, with port 8080, such as `office:8080`.
+It has to be that of the computer itself, such as `office`.
 
 ### The password is refused
 
@@ -88,7 +89,7 @@ Over a direct connection, [the log of the other computer]({{< ref "/docs/help/di
 Try it without [the graphics card's decoder]({{< ref "/docs/settings/picture.md#a-broken-decoder" >}}):
 
 ```sh
-jetkvm-desktop --software-decoding office:8080
+jetkvm-desktop --software-decoding office
 ```
 
 ### Late or jerky

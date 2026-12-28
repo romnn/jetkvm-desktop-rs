@@ -79,12 +79,7 @@ struct Options {
     /// The address of OS Services on the computer behind the JetKVM, such as `office`, for a direct
     /// connection that the JetKVM stands in for whenever it fails; its port is 8080 unless the
     /// address names another.
-    #[arg(
-        long,
-        value_name = "ADDRESS",
-        requires = "address",
-        value_parser = DeviceAddress::of_os_services
-    )]
+    #[arg(long, value_name = "ADDRESS", requires = "address")]
     direct: Option<DeviceAddress>,
     /// Shows a heads-up display of the stream's frame rates, latency and network
     /// statistics in a corner of the video, and of the device's temperature, load and
@@ -284,7 +279,10 @@ fn run(mut options: Options) -> eyre::Result<()> {
         // Looked up only here, so a `JETKVM_ADDRESS` set for the window cannot fail a subcommand.
         None => {
             let address = options.address.take();
-            let target = address.map(|address| config.find(&address)).transpose()?;
+            let mut target = address.map(|address| config.find(&address)).transpose()?;
+            if let Some(direct) = options.direct.take() {
+                target = target.map(|target| target.beside(direct));
+            }
             stages::run(event_loop()?, target, &options, &config, &runtime)
         }
     };

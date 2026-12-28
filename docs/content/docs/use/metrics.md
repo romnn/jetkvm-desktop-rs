@@ -120,5 +120,5 @@ jetkvm-desktop --mqtt-broker broker.example.com:1883 office
 This writes the stream's rates, latency and losses into a corner of the picture, with more of them than the side window has:
 
 ```sh
-jetkvm-desktop --hud office:8080
+jetkvm-desktop --hud office
 ```

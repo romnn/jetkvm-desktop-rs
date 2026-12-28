@@ -32,28 +32,28 @@ What is in both networks is there twice.
 ## Addresses
 
 An address in the command skips the list.
-
-**A computer that runs OS Services** answers at port 8080, and goes by its name in Tailscale:
-
-```sh
-jetkvm-desktop office:8080
-```
-
-**A JetKVM** answers at port 80, which you can leave out:
-
-```sh
-# By its name in Tailscale
-jetkvm-desktop jetkvm
-
-# By the address of its web page
-jetkvm-desktop http://jetkvm.local/
-```
-
-**A connection in the settings file** goes by its own name:
+The name of the other computer or of its JetKVM in Tailscale is enough:
 
 ```sh
 jetkvm-desktop office
 ```
+
+The viewer finds out by itself whether OS Services answers there, at port 8080, or a JetKVM, at port 80.
+It asks each time it connects, so the computer may still be off when you start the viewer.
+
+**A JetKVM that is not in your Tailscale network** goes by the address of its web page:
+
+```sh
+jetkvm-desktop http://jetkvm.local/
+```
+
+**Another port** belongs to the address, and the viewer then tries that one alone:
+
+```sh
+jetkvm-desktop office:9000
+```
+
+**A connection in the settings file** goes by [its own name]({{< ref "/docs/settings/file.md#names-for-your-connections" >}}), which wins over a computer that has the same one.
 
 The viewer speaks plain HTTP only, which a JetKVM serves by default, and refuses an `https://` address.
 
