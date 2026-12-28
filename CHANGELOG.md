@@ -48,6 +48,8 @@
   does not queue fast motion and play it back late; a key, wheel or button goes out at once.
   A device too busy to take that many, as one sending 4K OS Services video over its own Tailscale,
   still falls behind.
+- **A tap stays a tap while the viewer stands still,** as on a very busy computer: the target lets go of the key
+  before it would repeat it, and a key that you do hold goes down again.
 - **A direct connection to the target,** without the JetKVM in between, where
   [this fork of OS Services](https://github.com/romnn/os-services) runs there: name its address with
   `--direct` or as `direct` in the settings file.

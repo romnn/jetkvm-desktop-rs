@@ -87,6 +87,10 @@ pub struct App {
     /// The JetKVM, while it is connected and says how it powers the target.
     hardware: Option<Hardware>,
     view: Option<View>,
+    /// When the event loop last woke.
+    round: Instant,
+    /// When the window has to be drawn again without anything happening before, if ever.
+    redraw_at: Option<Instant>,
     /// What the connection on this way asks the user.
     dialog: Option<(Way, Dialog)>,
     password: Password,
@@ -284,6 +288,8 @@ impl App {
             output: Arc::default(),
             hardware: None,
             view: None,
+            round: Instant::now(),
+            redraw_at: None,
             dialog: None,
             password: Password::default(),
             device_state: None,
@@ -947,13 +953,13 @@ impl App {
         let waits_for_gpu =
             (view.repair.is_some() || view.video.draws_decoder_images()) && !view.draws_finished();
         if waits_for_gpu && (view.repair.is_some() || self.output.slot.is_waiting()) {
-            redraw_after(event_loop, GPU_POLL_INTERVAL);
+            self.redraw_at = after(GPU_POLL_INTERVAL);
             return;
         }
         if let Some(repair) = view.repair.take()
             && !view.repair_surface(&self.instance, repair)
         {
-            redraw_after(event_loop, SURFACE_RETRY_INTERVAL);
+            self.redraw_at = after(SURFACE_RETRY_INTERVAL);
             return;
         }
         // Acquire the surface before taking the frame, so waiting for the surface cannot
@@ -1022,7 +1028,7 @@ impl App {
             // Counted from the start of this draw, so that a fade keeps pace with the display
             let next_draw =
                 notices.map_or(Duration::MAX, |wait| wait.saturating_sub(now.elapsed()));
-            redraw_after(event_loop, repaint_delay.min(next_draw));
+            self.redraw_at = after(repaint_delay.min(next_draw));
             if let Some((unit, handed_out, taken)) = timing {
                 let presented = Instant::now();
                 let timing = unit.as_ref().map(|unit| Timing {
@@ -1692,19 +1698,16 @@ fn answer<T>(answer: &mut Answer<T>, value: T) {
     }
 }
 
-/// Asks for a redraw once `delay` has passed, on the event loop's one timer, which a delay
-/// too long to reach, such as egui's `Duration::MAX` for none, stops.
-fn redraw_after(event_loop: &ActiveEventLoop, delay: Duration) {
-    event_loop.set_control_flow(
-        Instant::now()
-            .checked_add(delay)
-            .map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
-    );
+/// Returns when `delay` has passed, or `None` for one too long to reach, such as egui's
+/// `Duration::MAX` for no redraw.
+fn after(delay: Duration) -> Option<Instant> {
+    Instant::now().checked_add(delay)
 }
 
 /// What the event loop calls while the viewer is open.
 impl App {
-    pub fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
+    pub fn new_events(&mut self, cause: StartCause) {
+        self.round = Instant::now();
         if matches!(cause, StartCause::Init) {
             self.machine.install_menu();
             let proxy = self.proxy.clone();
@@ -1714,16 +1717,15 @@ impl App {
                 }
             });
         }
-        // The only timer is the one `redraw_after` sets.
-        if matches!(cause, StartCause::ResumeTimeReached { .. }) {
-            event_loop.set_control_flow(ControlFlow::Wait);
+        if self.redraw_at.is_some_and(|due| due <= self.round) {
+            self.redraw_at = None;
             if let Some(view) = &self.view {
                 view.window.request_redraw();
             }
         }
     }
 
-    pub fn about_to_wait(&mut self) {
+    pub fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         // By now, winit has told about every file of a drop.
         if let Some(dropped) = self.dropped.take_if(|dropped| !dropped.paths.is_empty()) {
             self.on_dropped_files(dropped);
@@ -1732,6 +1734,12 @@ impl App {
                 view.window.request_redraw();
             }
         }
+        // By now, this thread has handled every key release from before this round began, but maybe not
+        // one from since then, as when drawing held it up.
+        let session = self.session.as_ref();
+        let confirm_at = session.and_then(|session| session.confirm_keys(self.round));
+        let wake_at = [self.redraw_at, confirm_at].into_iter().flatten().min();
+        event_loop.set_control_flow(wake_at.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
     /// Takes the windows down while the event loop still has its connection to the display,

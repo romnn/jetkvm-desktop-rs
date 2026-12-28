@@ -139,6 +139,19 @@ async fn input(viewer: &mut Viewer) -> googletest::Result<HidInput> {
     }
 }
 
+/// Waits for the next input as [`input`] does, while the window of the `client` runs and confirms the
+/// keys that it holds.
+async fn input_while_running(client: &Client, viewer: &mut Viewer) -> googletest::Result<HidInput> {
+    let mut input = std::pin::pin!(input(viewer));
+    loop {
+        let now = Instant::now();
+        let next = client.session.confirm_keys(now).unwrap_or(now + STEP_LIMIT);
+        if let Ok(input) = tokio::time::timeout_at(next.into(), &mut input).await {
+            return input;
+        }
+    }
+}
+
 /// Returns the input other than keep-alives until the viewer left.
 async fn rest(viewer: &mut Viewer) -> googletest::Result<Vec<HidInput>> {
     let mut inputs = Vec::new();
@@ -169,7 +182,7 @@ async fn a_key_the_device_let_go_of_is_pressed_again() -> googletest::Result<()>
     for key in [held, lost] {
         client.key(key, true);
         assert_that!(
-            input(&mut viewer).await?,
+            input_while_running(&client, &mut viewer).await?,
             eq(&HidInput::Key { key, pressed: true })
         );
     }
@@ -177,7 +190,7 @@ async fn a_key_the_device_let_go_of_is_pressed_again() -> googletest::Result<()>
     viewer.keys_down(0, &[held, lost]);
     viewer.keys_down(0, &[held]);
     assert_that!(
-        input(&mut viewer).await?,
+        input_while_running(&client, &mut viewer).await?,
         eq(&HidInput::Key {
             key: lost,
             pressed: true
@@ -189,16 +202,35 @@ async fn a_key_the_device_let_go_of_is_pressed_again() -> googletest::Result<()>
     Ok(())
 }
 
+/// While the window stands still and says nothing, the device lets go of a key by itself, and gets it
+/// again when the window is back and the key still down.
+#[gtest]
+#[tokio::test]
+async fn a_window_that_stands_still_holds_no_key() -> googletest::Result<()> {
+    let mut device = Device::start(DeviceOptions::default()).await?;
+    let (client, mut viewer) = session(&mut device).await?;
+    let key = 0x04;
+    let [down, up] = [true, false].map(|pressed| HidInput::Key { key, pressed });
+    client.key(key, true);
+    assert_that!(input(&mut viewer).await?, eq(&down));
+    assert_that!(input(&mut viewer).await?, eq(&up));
+
+    let again = input_while_running(&client, &mut viewer).await?;
+    assert_that!(again, eq(&down));
+    client.key(key, false);
+    assert_that!(input(&mut viewer).await?, eq(&up));
+    Ok(())
+}
+
 /// A second viewer ends the first one's session, which lets go of its keys before it leaves.
 #[gtest]
 #[tokio::test]
 async fn a_second_viewer_takes_over() -> googletest::Result<()> {
     let mut device = Device::start(DeviceOptions::default()).await?;
     let (mut first, mut first_viewer) = session(&mut device).await?;
-    first.key(0x04, true);
+    // Shift, which stays down although no window confirms it, however long this takes
+    first.key(0xe1, true);
     input(&mut first_viewer).await?;
-    // The device holds the key, so the client does not press it again however long this takes.
-    first_viewer.keys_down(0, &[0x04]);
 
     let (second, mut second_viewer) = session(&mut device).await?;
     assert_that!(

@@ -140,7 +140,7 @@ impl Stages<'_> {
         match viewer {
             Ok(mut viewer) => {
                 // The loop has started already, so the viewer hears of it here.
-                viewer.app.new_events(event_loop, StartCause::Init);
+                viewer.app.new_events(StartCause::Init);
                 // The picker goes before the viewer opens: with OpenGL, both draw through one
                 // context, which wgpu locks for each apart, and it panics when the picker's surface
                 // goes while the viewer's shaders compile on their thread.
@@ -169,7 +169,7 @@ impl ApplicationHandler<UserEvent> for Stages<'_> {
                     picker.redraw();
                 }
             }
-            Stage::View(viewer) => viewer.app.new_events(event_loop, cause),
+            Stage::View(viewer) => viewer.app.new_events(cause),
         }
     }
 
@@ -206,9 +206,9 @@ impl ApplicationHandler<UserEvent> for Stages<'_> {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if let Stage::View(viewer) = &mut self.stage {
-            viewer.app.about_to_wait();
+            viewer.app.about_to_wait(event_loop);
         }
     }
 
