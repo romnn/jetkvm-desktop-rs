@@ -48,6 +48,8 @@ pub struct Snapshot {
     pub has_jetkvm: bool,
     /// The two ways to the target, where there are two.
     pub ways: Option<Ways>,
+    /// Whether OS Services on the target captured and encoded the last picture, not the JetKVM.
+    pub target_encodes: bool,
     /// Why the JetKVM's own numbers are missing, if they are.
     pub device_problem: Option<String>,
     /// What may bring the session to a faster path.

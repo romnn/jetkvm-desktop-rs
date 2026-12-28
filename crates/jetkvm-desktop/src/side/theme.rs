@@ -15,7 +15,7 @@ pub const CHOICES: &str = "\u{e140}";
 
 /// The colors of one theme.
 ///
-/// In both, any two of `device`, `network`, `client` and `trouble` stay apart with each kind
+/// In both, any two of `encode`, `network`, `client` and `trouble` stay apart with each kind
 /// of color blindness, as a part of the latency turns from its own color to `trouble`.
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
@@ -28,7 +28,8 @@ pub struct Palette {
     pub ink: Color32,
     pub quiet: Color32,
     pub line: Color32,
-    pub device: Color32,
+    /// For whoever encodes the picture: the target or the JetKVM.
+    pub encode: Color32,
     pub network: Color32,
     pub client: Color32,
     pub trouble: Color32,
@@ -50,7 +51,7 @@ const LIGHT: Palette = Palette {
     ink: Color32::from_rgb(0x1d, 0x1d, 0x1f),
     quiet: Color32::from_rgb(0x6e, 0x6e, 0x73),
     line: Color32::from_rgba_premultiplied(0, 0, 0, 20),
-    device: Color32::from_rgb(0xea, 0xa8, 0x43),
+    encode: Color32::from_rgb(0xea, 0xa8, 0x43),
     network: Color32::from_rgb(0xa7, 0x87, 0x91),
     client: Color32::from_rgb(0x8a, 0x5a, 0xd1),
     trouble: Color32::from_rgb(0xe5, 0x3e, 0x44),
@@ -69,7 +70,7 @@ const DARK: Palette = Palette {
     ink: Color32::from_rgb(0xf5, 0xf5, 0xf7),
     quiet: Color32::from_rgb(0x98, 0x98, 0x9d),
     line: Color32::from_rgba_premultiplied(20, 20, 20, 20),
-    device: Color32::from_rgb(0xec, 0xc1, 0x6c),
+    encode: Color32::from_rgb(0xec, 0xc1, 0x6c),
     network: Color32::from_rgb(0xc2, 0x8f, 0x9a),
     client: Color32::from_rgb(0x8b, 0x6f, 0xde),
     trouble: Color32::from_rgb(0xf8, 0x3b, 0x4c),

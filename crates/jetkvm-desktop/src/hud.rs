@@ -179,6 +179,10 @@ fn render(
     let dropped = cell(rates.dropped, "dropped/s");
     let shown = cell(rates.shown, "fps");
     let replaced = cell(rates.replaced, "replaced/s");
+    let encode = cell(
+        timing.and_then(|timing| timing.encode).map(milliseconds),
+        "ms",
+    );
     let handed_out = cell(
         timing.map(|timing| milliseconds(timing.handed_out)),
         "ms hand-out",
@@ -204,6 +208,7 @@ fn render(
         format!("received   {received}{bitrate}"),
         format!("decoded    {decoded}{dropped}"),
         format!("shown      {shown}{replaced}"),
+        format!("encode     {encode}"),
         format!("1st pkt→   {handed_out}{submitted}"),
         format!("network    {round_trip}{jitter}"),
         format!("RR loss    {loss}"),

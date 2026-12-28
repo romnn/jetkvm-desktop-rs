@@ -87,6 +87,8 @@ pub struct App {
     output: Arc<DecoderOutput>,
     /// Whether the target is known to have a JetKVM.
     has_jetkvm: bool,
+    /// Whether OS Services on the target captured the last picture.
+    target_encodes: bool,
     /// The JetKVM, while it is connected and says how it powers the target.
     hardware: Option<Hardware>,
     view: Option<View>,
@@ -292,6 +294,7 @@ impl App {
             instance,
             proxy,
             has_jetkvm: route.direct.is_some(),
+            target_encodes: false,
             route,
             preference: watch::Sender::default(),
             statuses: ByWay {
@@ -416,6 +419,9 @@ impl App {
                 // The new picture may have come before this report, and a still screen sends no other.
                 self.request_keyframe();
             }
+            if video.ready {
+                self.target_encodes = video.source == "guest";
+            }
             self.video_state = video;
             self.video_rate = video_rate;
             if let Some(input) = self.guest_input() {
@@ -476,6 +482,7 @@ impl App {
         self.history.push(
             measurement.taken,
             Values {
+                encode: latency.and_then(|latency| latency.encode).map(milliseconds),
                 // Packets take about half a round trip; no clock both sides share says how long
                 // exactly.
                 network: latency
@@ -572,6 +579,7 @@ impl App {
             decoder: self.shown().and_then(|picture| picture.backend),
             address: self.route.address(),
             has_jetkvm: self.has_jetkvm,
+            target_encodes: self.target_encodes,
             ways: self.ways(),
             device_problem: self
                 .hardware
@@ -1053,6 +1061,7 @@ impl App {
             if let Some((unit, handed_out, taken)) = timing {
                 let presented = Instant::now();
                 let timing = unit.as_ref().map(|unit| Timing {
+                    encode: unit.message.encode,
                     complete: unit.handed_over.saturating_duration_since(unit.received),
                     handed_out: handed_out.saturating_duration_since(unit.received),
                     submitted: presented.saturating_duration_since(unit.received),

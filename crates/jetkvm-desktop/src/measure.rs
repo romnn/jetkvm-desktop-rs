@@ -8,6 +8,8 @@ use jetkvm_desktop_client::session::{Statistics, VideoStatistics};
 /// How long a frame took on its way, from the first packet of its access unit.
 #[derive(Debug, Clone, Copy)]
 pub struct Timing {
+    /// Before it, from the target's screen to the target sending the picture, where that is known.
+    pub encode: Option<Duration>,
     /// To its access unit being complete.
     pub complete: Duration,
     /// To the decoder handing the picture out, complete on the GPU.
@@ -26,6 +28,9 @@ pub struct Shown {
     timed: u32,
     complete: Duration,
     submitted: Duration,
+    /// Those of them whose time to encode is known, and the sum of these times.
+    encode_timed: u32,
+    encode: Duration,
     /// The newest frame's timing, unless its picture could not be matched.
     pub newest: Option<Timing>,
 }
@@ -38,6 +43,10 @@ impl Shown {
             self.timed += 1;
             self.complete += timing.complete;
             self.submitted += timing.submitted;
+            if let Some(encode) = timing.encode {
+                self.encode_timed += 1;
+                self.encode += encode;
+            }
         }
     }
 }
@@ -67,9 +76,11 @@ pub struct Measurement {
     pub cpu: Option<f64>,
 }
 
-/// Where the frames of one measurement spent their time in this client, on average.
+/// Where the frames of one measurement spent their time in the target and in this client, on average.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Latency {
+    /// From the target's screen to the target sending a frame, where that is known.
+    pub encode: Option<Duration>,
     /// From the first packet of a frame to the last one it needed.
     pub arrival: Duration,
     /// From there to the submission for presentation: queueing, decoding and drawing.
@@ -136,15 +147,18 @@ impl Meter {
 impl Latency {
     fn between(before: &Counts, now: &Counts) -> Option<Self> {
         let (before, now) = (&before.shown, &now.shown);
-        let frames = now
-            .timed
-            .checked_sub(before.timed)
-            .filter(|&frames| frames > 0)?;
-        let average = |before: Duration, now: Duration| now.saturating_sub(before) / frames;
-        let arrival = average(before.complete, now.complete);
+        let frames = now.timed.saturating_sub(before.timed);
+        let average =
+            |before: Duration, now: Duration| now.saturating_sub(before).checked_div(frames);
+        let arrival = average(before.complete, now.complete)?;
+        let encode_timed = now.encode_timed.saturating_sub(before.encode_timed);
         Some(Self {
+            encode: now
+                .encode
+                .saturating_sub(before.encode)
+                .checked_div(encode_timed),
             arrival,
-            display: average(before.submitted, now.submitted).saturating_sub(arrival),
+            display: average(before.submitted, now.submitted)?.saturating_sub(arrival),
         })
     }
 }
@@ -309,23 +323,24 @@ mod tests {
     /// access unit is unknown, and is unknown itself when none was shown.
     #[test]
     fn latency_averages_the_frames_in_between() {
-        let timing = |complete, submitted| {
+        let timing = |encode: Option<u64>, complete, submitted| {
             Some(Timing {
+                encode: encode.map(Duration::from_millis),
                 complete: Duration::from_millis(complete),
                 handed_out: Duration::from_millis(submitted),
                 submitted: Duration::from_millis(submitted),
             })
         };
         let mut shown = Shown::default();
-        shown.record(timing(500, 900));
+        shown.record(timing(Some(300), 500, 900));
         let before = Counts {
             shown,
             ..Counts::default()
         };
         assert_that!(Latency::between(&before, &before), none());
-        shown.record(timing(2, 10));
+        shown.record(timing(Some(6), 2, 10));
         shown.record(None);
-        shown.record(timing(4, 16));
+        shown.record(timing(Some(8), 4, 16));
         let now = Counts {
             shown,
             ..Counts::default()
@@ -333,7 +348,23 @@ mod tests {
         assert_that!(
             Latency::between(&before, &now),
             some(eq(Latency {
+                encode: Some(Duration::from_millis(7)),
                 arrival: Duration::from_millis(3),
+                display: Duration::from_millis(10),
+            }))
+        );
+
+        // The picture comes from elsewhere now, where nobody says how long encoding takes
+        shown.record(timing(None, 4, 14));
+        let later = Counts {
+            shown,
+            ..Counts::default()
+        };
+        assert_that!(
+            Latency::between(&now, &later),
+            some(eq(Latency {
+                encode: None,
+                arrival: Duration::from_millis(4),
                 display: Duration::from_millis(10),
             }))
         );

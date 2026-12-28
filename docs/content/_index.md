@@ -13,7 +13,7 @@ intro:
     name: hero
     alt: >-
       Another computer's desktop in the viewer, and beside it the side window with the latency, the
-      JetKVM, the network and this computer
+      target, the JetKVM and the network
   does: >-
     You see its screen, [hear its sound]({{< ref "docs/use/sound-and-microphone.md" >}}), and use your
     own keyboard and mouse there.

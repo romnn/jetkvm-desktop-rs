@@ -456,19 +456,7 @@ mod tests {
         let texts = |state, light, tab| {
             let mut snapshot = preview::snapshot(state, start);
             snapshot.microphone.light = light;
-            let context = egui::Context::default();
-            crate::side::theme::dress(&context);
-            let mut view = View { tab, ..View::new() };
-            let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(312.0, 790.0))),
-                ..RawInput::default()
-            };
-            let mut output = context.run_ui(input, |ui| {
-                view.show(ui, &snapshot, start);
-            });
-            output.textures_delta.clear();
-            let texts = output.shapes.iter().filter_map(text_in_sight);
-            texts.collect::<Vec<_>>()
+            texts_of(&snapshot, tab, start)
         };
         for state in [State::Normal, State::Disconnected] {
             for (light, words) in [
@@ -486,6 +474,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The sum has the name of the whole latency only with the time to encode in it, and where that is
+    /// unknown, the tab says so and why.
+    #[gtest]
+    fn the_latency_is_end_to_end_only_with_all_its_parts() {
+        let start = Instant::now();
+        for (state, known, target_encodes) in [
+            (State::Normal, true, true),
+            (State::WithoutJetkvm, true, true),
+            (State::ThroughJetkvm, true, true),
+            (State::OlderService, false, true),
+            (State::Overheating, false, false),
+        ] {
+            let snapshot = preview::snapshot(state, start);
+            let texts = texts_of(&snapshot, Tab::Metrics, start + preview::HISTORY);
+            for (text, expected) in [
+                ("End-to-end latency", known),
+                ("Latency", !known),
+                ("+ encode", !known),
+                ("Encode unknown", !known),
+                ("Target", target_encodes),
+                (
+                    "This time needs a newer OS Services on the target.",
+                    target_encodes && !known,
+                ),
+            ] {
+                let said = texts.iter().any(|said| said == text);
+                expect_that!(said, eq(expected), "{text} in {state:?}");
+            }
+        }
+    }
+
+    /// What the tab says as of `now`.
+    fn texts_of(snapshot: &Snapshot, tab: Tab, now: Instant) -> Vec<String> {
+        let context = egui::Context::default();
+        crate::side::theme::dress(&context);
+        let mut view = View { tab, ..View::new() };
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(312.0, 790.0))),
+            ..RawInput::default()
+        };
+        let mut output = context.run_ui(input, |ui| {
+            view.show(ui, snapshot, now);
+        });
+        output.textures_delta.clear();
+        output.shapes.iter().filter_map(text_in_sight).collect()
     }
 
     fn text_in_sight(shape: &ClippedShape) -> Option<String> {

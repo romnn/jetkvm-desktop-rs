@@ -18,6 +18,8 @@ pub const CALM: Duration = Duration::from_secs(4);
 /// Something the side window measures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Metric {
+    /// From the target's screen showing a picture to that leaving the target, in ms.
+    Encode,
     /// From the target's packets leaving the JetKVM to a whole frame being here, in ms.
     Network,
     /// From a whole frame being here to its submission for display, in ms.
@@ -49,6 +51,7 @@ pub enum Metric {
 /// One measurement of every metric, `None` where there was nothing to measure.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Values {
+    pub encode: Option<f64>,
     pub network: Option<f64>,
     pub decode: Option<f64>,
     pub bitrate: Option<f64>,
@@ -65,8 +68,14 @@ pub struct Values {
 }
 
 impl Values {
+    /// The latency: its parts from the network on, and encoding where its time is known.
+    pub fn latency(&self) -> Option<f64> {
+        Some(self.encode.unwrap_or_default() + self.network? + self.decode?)
+    }
+
     pub fn get(&self, metric: Metric) -> Option<f64> {
         match metric {
+            Metric::Encode => self.encode,
             Metric::Network => self.network,
             Metric::Decode => self.decode,
             Metric::Bitrate => self.bitrate,
@@ -140,6 +149,15 @@ impl History {
                 .take_while(|sample| now.saturating_duration_since(sample.taken) <= CALM)
                 .map_while(|sample| value(&sample.values)),
         )
+    }
+
+    /// Whether the newest latency counts encoding, or `None` without a latency.
+    pub fn counts_encode(&self) -> Option<bool> {
+        let mut newest = self.samples.iter().rev();
+        newest.find_map(|sample| {
+            sample.values.latency()?;
+            Some(sample.values.encode.is_some())
+        })
     }
 
     /// Whether the graphs still show a measurement, and so move.
@@ -271,6 +289,33 @@ mod tests {
             none()
         );
         expect_that!(measured.recent(now, |values| values.loss), none());
+    }
+
+    /// Whether the latency counts encoding follows its newest value, also across the end of a session.
+    #[gtest]
+    fn the_newest_latency_says_whether_it_counts_encoding() {
+        let mut measured = History::default();
+        expect_that!(measured.counts_encode(), none());
+        let direct = Values {
+            encode: Some(7.0),
+            network: Some(4.0),
+            decode: Some(9.0),
+            ..Values::default()
+        };
+        let through_jetkvm = Values {
+            encode: None,
+            ..direct
+        };
+        expect_that!(direct.latency(), some(eq(20.0)));
+        expect_that!(through_jetkvm.latency(), some(eq(13.0)));
+        for (values, counts) in [
+            (direct, true),
+            (Values::default(), true),
+            (through_jetkvm, false),
+        ] {
+            measured.push(Instant::now(), values);
+            expect_that!(measured.counts_encode(), some(eq(counts)));
+        }
     }
 
     /// After a gap, a live number starts afresh instead of averaging across it.
