@@ -16,6 +16,9 @@ pub(crate) const LONGEST: usize = 64 * 1024;
 /// OPAQUE's context has both, and room for less than 64 KiB.
 pub(crate) const LONGEST_FIRST: usize = 4 * 1024;
 
+/// What OS Services calls itself in the first message.
+pub(crate) const SOURCE: &str = "guest";
+
 /// What signed bytes, and OPAQUE's context, are for.
 pub(crate) const PAIR: &str = "os-services-direct/1 pair";
 pub(crate) const OFFER: &str = "os-services-direct/1 offer";
@@ -30,7 +33,7 @@ pub enum MessageError {
     /// It is not JSON of the expected shape.
     #[error("malformed message")]
     Malformed(#[from] serde_json::Error),
-    /// A message that the other side sends at another place, or once, came here.
+    /// It has its place elsewhere in the exchange.
     #[error("a message out of order")]
     Order,
     /// The other side did not sign it, or signed something else.
@@ -46,9 +49,30 @@ pub enum MessageError {
 
 /// A message as it is on the wire.
 #[derive(Serialize)]
-struct Outgoing<'a, T> {
-    r#type: &'a str,
+struct Outgoing<T> {
+    r#type: Kind,
     data: T,
+}
+
+/// The types of the messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Kind {
+    DeviceMetadata,
+    Pair,
+    Offer,
+    Answer,
+    /// One that this version does not know, and ignores.
+    #[serde(other)]
+    Unknown,
+}
+
+/// What the first message has in every major version, so that a viewer can always say what to update.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Lasting {
+    pub device_version: Option<String>,
+    pub source: Option<String>,
 }
 
 /// The first message, from the service.
@@ -141,7 +165,7 @@ impl<'de, const N: usize> Deserialize<'de> for Bytes<N> {
 }
 
 /// Writes a message.
-pub(crate) fn encode(kind: &str, data: impl Serialize) -> String {
+pub(crate) fn encode(kind: Kind, data: impl Serialize) -> String {
     json(&Outgoing { r#type: kind, data })
 }
 
@@ -156,29 +180,43 @@ pub(crate) fn json(value: &impl Serialize) -> String {
 }
 
 /// A message whose type is known, but not what it holds.
-///
-/// What it holds stays text, so that a field which is there twice is refused with the rest.
-#[derive(Deserialize)]
 pub(crate) struct Incoming<'a> {
-    #[serde(rename = "type")]
-    pub kind: String,
-    #[serde(borrow)]
-    data: Option<&'a RawValue>,
+    pub kind: Kind,
+    pub text: &'a str,
+    /// Still text, so that a field which is there twice is refused with the rest.
+    data: &'a str,
 }
 
 impl<'a> Incoming<'a> {
-    /// Reads a message of at most `longest` bytes.
-    pub(crate) fn read(text: &'a str, longest: usize) -> Result<Self, MessageError> {
-        if text.len() > longest {
+    pub(crate) fn read(text: &'a str) -> Result<Self, MessageError> {
+        #[derive(Deserialize)]
+        struct Outer<'a> {
+            r#type: Kind,
+            #[serde(borrow)]
+            data: Option<&'a RawValue>,
+        }
+
+        if text.len() > LONGEST {
             return Err(MessageError::TooLong);
         }
-        Ok(serde_json::from_str(text)?)
+        let Outer { r#type, data } = serde_json::from_str(text)?;
+        Ok(Self {
+            kind: r#type,
+            text,
+            data: data.map_or("null", RawValue::get),
+        })
     }
 
     pub(crate) fn data<T: DeserializeOwned>(&self) -> Result<T, MessageError> {
-        Ok(serde_json::from_str(
-            self.data.map_or("null", RawValue::get),
-        )?)
+        Ok(serde_json::from_str(self.data)?)
+    }
+
+    /// Reads what one of the messages holds that have less room.
+    pub(crate) fn first_data<T: DeserializeOwned>(&self) -> Result<T, MessageError> {
+        if self.text.len() > LONGEST_FIRST {
+            return Err(MessageError::TooLong);
+        }
+        self.data()
     }
 }
 

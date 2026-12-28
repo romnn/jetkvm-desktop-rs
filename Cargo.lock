@@ -2474,6 +2474,7 @@ dependencies = [
  "googletest",
  "opaque-ke",
  "rand 0.8.8",
+ "semver",
  "serde",
  "serde_json",
  "sha2",

@@ -103,7 +103,8 @@ laptop = "pair_u7Xc…"
 
 A public key is `pair_` and its 32 bytes in base64url without padding, 43 characters, in messages, in files
 and on the screen.
-The file `key` holds `private_pair_`, the 32-byte Ed25519 seed in the same way, and a line end.
+The file `key` holds `private_pair_` and the 32-byte Ed25519 seed in the same way.
+White space at its end does not count.
 Each key has one text alone: the unused bits at the end are zero, and nothing else is read.
 A program that makes a key pair tries until the text of the public key has no `-`, so that a double click
 marks all of it.
@@ -137,8 +138,9 @@ One that pairs sends 5 right after 4.
   Messages 1 and 2 have 4096 at most, the others 65,536.
 - **An unknown type or field is ignored** and changes nothing, so a minor version can add some.
 - **These end the connection:** a known type at another place in this order, a field that is missing or
-  malformed, and one that is there twice.
+  malformed, and a known one that is there twice.
   `null` counts as missing.
+  After the answer, nothing counts but the closing of the WebSocket.
 - **Base64** is the standard alphabet with padding, and lengths are those of the bytes in it.
 
 **1. `device-metadata`**
@@ -408,10 +410,11 @@ It cannot make the service store anything but lines in its log, or show a dialog
 The crate `jetkvm-desktop-pairing` in this repository has both roles.
 Text goes in and text comes out; it opens no connection and no file, and knows no str0m and no clock.
 The service takes it as a git dependency at a fixed revision, as both programs take str0m.
-Fixed examples in its tests say whether a later revision still speaks the same.
-What has to come first is in its types: the service gets an offer that it can answer only from a check of
-the list and the signature, and the viewer can make one only to a computer whose key was compared or paired,
-and take over only from somebody it was told about.
+Its tests have fixed examples, which another program made from this text alone, and which say whether a later
+revision still speaks the same.
+The order is in its types, as each step gives the next: the service gets an offer that it can answer only from
+a check of its lists or a pairing, and of the signature, and the viewer can make one only to a computer whose
+key was compared or that knows the code, and take over only from somebody it was told about.
 
 `opaque-ke` does OPAQUE and `ed25519-dalek` the signatures, with random bytes from the system.
 
@@ -447,7 +450,7 @@ and take over only from somebody it was told about.
 
 ## References
 
-- `crates/jetkvm-desktop-pairing`, and `tests/examples.json` there
+- `crates/jetkvm-desktop-pairing`, and `examples.json` and `examples.py` in its `tests`
 - `src/direct/newcomer.rs` and `src/direct/viewer.rs` of OS Services
 - [RFC 9807](https://www.rfc-editor.org/rfc/rfc9807.html), OPAQUE,
   [RFC 8032](https://www.rfc-editor.org/rfc/rfc8032.html), Ed25519, and

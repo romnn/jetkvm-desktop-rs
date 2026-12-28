@@ -17,6 +17,7 @@ ed25519-dalek = { version = "2.2.0", features = ["rand_core"] }
 opaque-ke = { version = "4.0.1", default-features = false, features = ["ristretto255"] }
 # The version that the two above take their random numbers from.
 rand = { version = "0.8.8", default-features = false, features = ["getrandom"] }
+semver = "1.0.28"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["raw_value"] }
 sha2 = "0.10.9"

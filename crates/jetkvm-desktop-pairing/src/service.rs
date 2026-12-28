@@ -1,9 +1,13 @@
 //! The part of OS Services.
 //!
-//! [`Connection::new`] begins each connection.
-//! An [`Offer`] comes only from [`UncheckedOffer::check`], so whoever has one knows that a known
-//! viewer made it, for this connection.
-//! To pair, an [`OpenCode`] answers a [`PairRequest`], and [`Exchange::finish`] says who knew the code.
+//! [`Connection::new`] begins each connection, and each step gives the next one:
+//!
+//! - A viewer that is known: [`Connection::read`], [`UncheckedOffer::check`].
+//! - One that pairs: [`Connection::read`], [`OpenCode::answer`], [`Exchange::read`],
+//!   [`Proven::read`].
+//!
+//! Both end in an [`Offer`], so whoever has one knows that a known viewer made it, for this
+//! connection.
 
 use std::fmt;
 use std::sync::Arc;
@@ -12,20 +16,17 @@ use ed25519_dalek::Signature;
 use rand::Rng as _;
 use rand::rngs::OsRng;
 
-use crate::message::{self, Incoming, MessageError};
+use crate::message::{self, Incoming, Kind, MessageError};
 use crate::opaque::{self, Registration, ServiceState, Step};
-use crate::{Code, KeyPair, Name, PublicKey};
+use crate::{Code, KeyPair, Name, Paired, PublicKey, Read};
 
 /// The most tries of a code, whoever makes them.
 const TRIES: u8 = 3;
 
-/// One connection of a newcomer, which begins with the introduction of the service.
+/// A connection that begins, with the introduction of the service.
 #[derive(Debug)]
 #[cfg_attr(test, derive(Clone))]
-pub struct Connection {
-    introduction: Introduction,
-    stage: Stage,
-}
+pub struct Connection(Introduction);
 
 /// The first message to a newcomer, and whose it is.
 #[derive(Debug, Clone)]
@@ -34,41 +35,22 @@ struct Introduction {
     text: String,
 }
 
-/// What the newcomer has sent so far.
-#[derive(Debug, Clone, Copy)]
-enum Stage {
-    Nothing,
-    /// It wants to pair, with this key.
-    Pair(PublicKey),
-    Offer,
-}
-
-/// A message from a newcomer.
+/// What a newcomer wants.
 #[derive(Debug)]
 pub enum Message {
-    /// It wants to be known.
+    /// To be known.
     Pair(PairRequest),
-    /// It wants to connect.
+    /// To connect, as somebody who is known.
     Offer(UncheckedOffer),
-    /// One that this version does not know, and ignores.
-    Other,
 }
 
 /// A viewer that wants to be known.
 pub struct PairRequest {
-    viewer: Viewer,
+    introduction: Introduction,
+    viewer: Paired,
     /// Boxed, as it is larger than all else that a message can be.
     ke1: Box<opaque::Request>,
     context: Vec<u8>,
-}
-
-/// Who paired.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Viewer {
-    /// The key of the viewer.
-    pub key: PublicKey,
-    /// What it calls itself, which another viewer can do as well.
-    pub name: Name,
 }
 
 /// A code that is shown.
@@ -86,9 +68,10 @@ pub struct OpenCode {
 #[error("the code has no more tries")]
 pub struct UsedUp;
 
-/// One try of a code, which waits for the viewer.
+/// One try of a code, which waits for the viewer's proof.
 pub struct Exchange {
-    viewer: Viewer,
+    introduction: Introduction,
+    viewer: Paired,
     state: ServiceState,
     context: Vec<u8>,
     message: String,
@@ -107,12 +90,17 @@ pub enum PairError {
     NotValid,
 }
 
+/// A viewer that knows the code, and whose offer is due.
+#[derive(Debug)]
+pub struct Proven {
+    introduction: Introduction,
+    viewer: Paired,
+}
+
 /// An offer that anybody can have sent.
 #[derive(Debug)]
 pub struct UncheckedOffer {
     introduction: Introduction,
-    /// The key with which it wanted to pair on this connection, if it did.
-    paired_as: Option<PublicKey>,
     viewer: PublicKey,
     signed: String,
     signature: Signature,
@@ -126,9 +114,9 @@ pub enum OfferError {
     /// Which of the two it was is nobody's business who gets refused.
     #[error("the viewer is not known here")]
     NotKnown,
-    /// A known viewer signed something that is no offer.
-    #[error("malformed offer")]
-    Malformed(#[from] serde_json::Error),
+    /// The message does not follow the protocol.
+    #[error(transparent)]
+    Message(#[from] MessageError),
 }
 
 /// An offer that a known viewer made for this connection.
@@ -139,6 +127,7 @@ pub struct Offer {
     signed: String,
     sdp: String,
     take_over: Option<PublicKey>,
+    paired: Option<Paired>,
 }
 
 impl Connection {
@@ -159,86 +148,74 @@ impl Connection {
         challenge: [u8; 32],
     ) -> Self {
         let text = message::encode(
-            "device-metadata",
+            Kind::DeviceMetadata,
             message::Metadata {
                 device_version: version.to_owned(),
-                source: "guest".to_owned(),
+                source: message::SOURCE.to_owned(),
                 key: service.public(),
                 name,
                 challenge: message::Bytes(challenge),
             },
         );
-        Self {
-            introduction: Introduction { service, text },
-            stage: Stage::Nothing,
-        }
+        Self(Introduction { service, text })
     }
 
     /// What somebody without the key of the service sends who repeats its introduction `text`.
     #[cfg(test)]
     pub(crate) fn repeating(impostor: Arc<KeyPair>, text: String) -> Self {
-        Self {
-            introduction: Introduction {
-                service: impostor,
-                text,
-            },
-            stage: Stage::Nothing,
-        }
+        Self(Introduction {
+            service: impostor,
+            text,
+        })
     }
 
     /// The message to send.
     #[must_use]
     pub fn message(&self) -> &str {
-        &self.introduction.text
+        &self.0.text
     }
 
-    /// Reads a message of the newcomer: one that begins a pairing, or its one offer.
+    /// Reads what the newcomer wants.
     ///
     /// # Errors
     ///
-    /// Fails when it is malformed or out of order, which ends the connection.
-    pub fn read(&mut self, text: &str) -> Result<Message, MessageError> {
-        let incoming = Incoming::read(text, message::LONGEST)?;
-        match incoming.kind.as_str() {
-            "pair" => self.read_pair(text).map(Message::Pair),
-            "offer" => self.read_offer(&incoming).map(Message::Offer),
-            _ => Ok(Message::Other),
-        }
+    /// Fails when the message is malformed or out of order, which ends the connection.
+    pub fn read(self, text: &str) -> Result<Read<Message, Self>, MessageError> {
+        let incoming = Incoming::read(text)?;
+        let Self(introduction) = self;
+        Ok(match incoming.kind {
+            Kind::Pair => Read::Next(Message::Pair(introduction.pair(&incoming)?)),
+            Kind::Offer => Read::Next(Message::Offer(introduction.offer(&incoming)?)),
+            Kind::Unknown => Read::Unknown(Self(introduction)),
+            Kind::DeviceMetadata | Kind::Answer => return Err(MessageError::Order),
+        })
     }
+}
 
-    fn read_pair(&mut self, text: &str) -> Result<PairRequest, MessageError> {
-        if !matches!(self.stage, Stage::Nothing) {
-            return Err(MessageError::Order);
-        }
+impl Introduction {
+    fn pair(self, incoming: &Incoming) -> Result<PairRequest, MessageError> {
         let message::Pair {
             key,
             name,
             message: message::Bytes(ke1),
-        } = Incoming::read(text, message::LONGEST_FIRST)?.data()?;
-        self.stage = Stage::Pair(key);
-        let parts = [self.introduction.text.as_bytes(), text.as_bytes()];
+        } = incoming.first_data()?;
+        let parts = [self.text.as_bytes(), incoming.text.as_bytes()];
         Ok(PairRequest {
-            viewer: Viewer { key, name },
-            ke1: Box::new(opaque::Request::read(&ke1).map_err(|_| MessageError::KeyExchange)?),
             context: message::joined(message::PAIR, &parts),
+            introduction: self,
+            viewer: Paired { key, name },
+            ke1: Box::new(opaque::Request::read(&ke1).map_err(|_| MessageError::KeyExchange)?),
         })
     }
 
-    fn read_offer(&mut self, incoming: &Incoming) -> Result<UncheckedOffer, MessageError> {
-        let paired_as = match self.stage {
-            Stage::Nothing => None,
-            Stage::Pair(key) => Some(key),
-            Stage::Offer => return Err(MessageError::Order),
-        };
-        self.stage = Stage::Offer;
+    fn offer(self, incoming: &Incoming) -> Result<UncheckedOffer, MessageError> {
         let message::Offer {
             key,
             signed,
             signature: message::Bytes(signature),
         } = incoming.data()?;
         Ok(UncheckedOffer {
-            introduction: self.introduction.clone(),
-            paired_as,
+            introduction: self,
             viewer: key,
             signed,
             signature: Signature::from_bytes(&signature),
@@ -283,6 +260,7 @@ impl OpenCode {
     /// Panics when the system has no random numbers.
     pub fn answer(&mut self, request: PairRequest) -> Result<Exchange, UsedUp> {
         let PairRequest {
+            introduction,
             viewer,
             ke1,
             context,
@@ -296,10 +274,11 @@ impl OpenCode {
         let Step { message, state } = answered.expect("the context has room");
         let message = message::Bytes(message);
         Ok(Exchange {
+            introduction,
             viewer,
             state,
             context,
-            message: message::encode("pair", message::Exchanged { message }),
+            message: message::encode(Kind::Pair, message::Exchanged { message }),
             code: Arc::clone(&self.tries),
         })
     }
@@ -310,6 +289,7 @@ impl Exchange {
     #[cfg(test)]
     pub(crate) fn resumed(code: &OpenCode, request: PairRequest, state: ServiceState) -> Self {
         Self {
+            introduction: request.introduction,
             viewer: request.viewer,
             state,
             context: request.context,
@@ -324,19 +304,20 @@ impl Exchange {
         &self.message
     }
 
-    /// Reads the next message, and returns the viewer when it knew the code.
-    ///
-    /// `code` then lets nobody else in.
-    /// Returns `None` when the message is one that this version does not know.
+    /// Reads the viewer's proof that it knows `code`, which then lets nobody else in.
     ///
     /// # Errors
     ///
     /// Returns [`PairError::NotValid`] when the viewer does not know the code, or `code` is over or
     /// not the one that this try began with.
-    pub fn finish(&self, code: &mut OpenCode, text: &str) -> Result<Option<Viewer>, PairError> {
-        let incoming = Incoming::read(text, message::LONGEST)?;
-        if incoming.kind != "pair" {
-            return Ok(None);
+    pub fn read(self, code: &mut OpenCode, text: &str) -> Result<Read<Proven, Self>, PairError> {
+        let incoming = Incoming::read(text)?;
+        match incoming.kind {
+            Kind::Pair => {}
+            Kind::Unknown => return Ok(Read::Unknown(self)),
+            Kind::DeviceMetadata | Kind::Offer | Kind::Answer => {
+                return Err(MessageError::Order.into());
+            }
         }
         let message::Exchanged {
             message: message::Bytes(ke3),
@@ -350,26 +331,56 @@ impl Exchange {
         // The other tries that are under way belong to no code any more.
         code.tries_left = 0;
         code.tries = Arc::default();
-        Ok(Some(self.viewer.clone()))
+        Ok(Read::Next(Proven {
+            introduction: self.introduction,
+            viewer: self.viewer,
+        }))
+    }
+}
+
+impl Proven {
+    /// Reads the offer, which only the key that paired can make.
+    ///
+    /// Whoever sits in between could otherwise let the pairing pass and offer with a key of their
+    /// own.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OfferError::NotKnown`] when another key made the offer, or it is not signed for
+    /// this connection.
+    pub fn read(self, text: &str) -> Result<Read<Offer, Self>, OfferError> {
+        let incoming = Incoming::read(text)?;
+        match incoming.kind {
+            Kind::Offer => {}
+            Kind::Unknown => return Ok(Read::Unknown(self)),
+            Kind::DeviceMetadata | Kind::Pair | Kind::Answer => {
+                return Err(MessageError::Order.into());
+            }
+        }
+        let Self {
+            introduction,
+            viewer,
+        } = self;
+        let offer = introduction.offer(&incoming)?;
+        let offer = offer.check(|key| *key == viewer.key)?;
+        Ok(Read::Next(Offer {
+            paired: Some(viewer),
+            ..offer
+        }))
     }
 }
 
 impl UncheckedOffer {
     /// Checks that `is_known` knows the viewer, and that it signed this offer for this connection.
     ///
-    /// A viewer that has just paired on this connection is known too.
-    /// After a message that began to pair, only the key in that one counts, whatever `is_known` says:
-    /// whoever sits in between could otherwise let the pairing pass and offer with a key of their own.
-    ///
-    /// Nothing in the offer is read before all of that holds.
+    /// Nothing in the offer is read before both hold.
     ///
     /// # Errors
     ///
-    /// Returns [`OfferError::NotKnown`] when it does not hold.
+    /// Returns [`OfferError::NotKnown`] when one of the two does not hold.
     pub fn check(self, is_known: impl FnOnce(&PublicKey) -> bool) -> Result<Offer, OfferError> {
         let Self {
             introduction,
-            paired_as,
             viewer,
             signed,
             signature,
@@ -379,17 +390,18 @@ impl UncheckedOffer {
             viewer.as_bytes(),
             signed.as_bytes(),
         ];
-        let another = paired_as.is_some_and(|key| key != viewer);
-        if another || !is_known(&viewer) || !viewer.signed(message::OFFER, &parts, &signature) {
+        if !is_known(&viewer) || !viewer.signed(message::OFFER, &parts, &signature) {
             return Err(OfferError::NotKnown);
         }
-        let message::Offered { sdp, take_over } = serde_json::from_str(&signed)?;
+        let message::Offered { sdp, take_over } =
+            serde_json::from_str(&signed).map_err(MessageError::from)?;
         Ok(Offer {
             introduction,
             viewer,
             signed,
             sdp,
             take_over,
+            paired: None,
         })
     }
 }
@@ -405,6 +417,12 @@ impl Offer {
     #[must_use]
     pub fn sdp(&self) -> &str {
         &self.sdp
+    }
+
+    /// The viewer to save before it gets an answer, when a code has just paired it.
+    #[must_use]
+    pub fn paired(&self) -> Option<&Paired> {
+        self.paired.as_ref()
     }
 
     /// Whether the viewer gets the place that `connected` has: it is the same one, or its user
@@ -443,7 +461,7 @@ impl Offer {
         ];
         let signature = service.sign(message::ANSWER, &parts);
         message::encode(
-            "answer",
+            Kind::Answer,
             message::Answer {
                 signed,
                 signature: message::Bytes(signature.to_bytes()),

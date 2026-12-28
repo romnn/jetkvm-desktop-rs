@@ -17,13 +17,12 @@ pub struct NameError;
 pub struct Name(String);
 
 impl Name {
-    /// Takes `text` as a name, without the white space around it.
+    /// Takes `text` as a name, as it is.
     ///
     /// # Errors
     ///
-    /// Fails when nothing is left, or more than 64 bytes, or control characters are in it.
+    /// Fails when it is empty, or has more than 64 bytes or a control character.
     pub fn new(text: &str) -> Result<Self, NameError> {
-        let text = text.trim();
         let fits = (1..=LONGEST).contains(&text.len()) && !text.chars().any(char::is_control);
         fits.then(|| Self(text.to_owned())).ok_or(NameError)
     }
