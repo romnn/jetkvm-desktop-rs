@@ -79,8 +79,8 @@ The viewer reads only one file, the first of these:
 3. Your own file, as above
 
 A `jetkvm-desktop.toml` in a folder may be someone else's.
-Unless you name it with `-c`, a broker in it does not get your MQTT login, and it cannot turn on `share-clipboard-passwords`.
+Unless you name it with `-c`, a broker in it does not get your MQTT login, and it cannot turn on `share-clipboard-passwords` or name a `password-file`.
 
 > [!WARNING]
 > Do not put a password in the file.
-> The viewer asks for that of a JetKVM, and takes [the login of a broker]({{< ref "/docs/use/metrics.md#numbers-of-the-jetkvm" >}}) from the environment.
+> The viewer asks for that of a JetKVM or reads it from [a file of its own]({{< ref "/docs/jetkvm/connect.md#without-typing-it" >}}), and takes [the login of a broker]({{< ref "/docs/use/metrics.md#numbers-of-the-jetkvm" >}}) from the environment.

@@ -117,7 +117,7 @@ impl Viewer {
         self.send(Command::Video(frame));
     }
 
-    /// Ends the session because its login expired; the viewer needs a new one.
+    /// Ends the session because its login timed out; the viewer needs a new one.
     pub fn expire_login(&self) {
         self.send(Command::ExpireLogin);
     }

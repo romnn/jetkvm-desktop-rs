@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 
 use super::{question, terminal};
 use crate::config::{Config, Target};
+use crate::password_file::PasswordFile;
 
 /// Powers the machine behind a JetKVM, or opens the shell of a target.
 ///
@@ -160,20 +161,23 @@ fn act(
     result
 }
 
-/// Opens a session for a machine command, logging in on the terminal to a device with a
-/// password, and waits until it takes calls.
+/// Opens a session for a machine command, logging in to a device with a password, and waits until it
+/// takes calls.
 pub(super) fn open(
     target: &Target,
     interactive: bool,
     runtime: &tokio::runtime::Runtime,
 ) -> eyre::Result<Session> {
     let Target {
-        address, settings, ..
+        address,
+        password_file,
+        settings,
+        ..
     } = target;
     let cipher = settings.cipher.unwrap_or_default();
     let (session, mut events) = match runtime.block_on(connect(address, cipher, None)) {
         Err(ConnectError::PasswordRequired { device }) => {
-            let login = log_in(&device, interactive, runtime)?;
+            let login = log_in(&device, password_file.as_ref(), interactive, runtime)?;
             runtime.block_on(connect(&device.into(), cipher, login))?
         }
         connected => connected?,
@@ -215,25 +219,44 @@ pub(super) async fn connect(
     Session::connect(options, video, None).await
 }
 
-/// Asks for the device's password on the terminal, without echo, and logs in with it.
+/// Logs in to the device with the password from its file, or else asks for it on the terminal, without
+/// echo.
 fn log_in(
     device: &Endpoint,
+    file: Option<&PasswordFile>,
     interactive: bool,
     runtime: &tokio::runtime::Runtime,
 ) -> eyre::Result<Option<Login>> {
+    let log_in = |password: String| match runtime.block_on(auth::login(device, &password)) {
+        Ok(login) => Ok(Some(login)),
+        // A device whose password was removed meanwhile needs no login.
+        Err(LoginError::NoPassword) => Ok(None),
+        Err(err) => Err(err),
+    };
+    if let Some(file) = file {
+        let problem = match file.read() {
+            Ok(password) => match log_in(password) {
+                Err(LoginError::Refused(refusal)) => {
+                    eyre::eyre!("the password file did not work: {refusal}")
+                }
+                outcome => return outcome.wrap_err("logging in failed"),
+            },
+            Err(err) => err,
+        };
+        if !interactive {
+            return Err(problem);
+        }
+        eprintln!("{problem:#}");
+    }
     if !interactive {
         eyre::bail!(
-            "the device requires a password, which this command asks for only on a terminal"
+            "the device requires a password, which this command takes from the `password-file` of a \
+             connection, or asks for on a terminal"
         );
     }
     let password = rpassword::prompt_password(format!("Password for {device}: "))
         .wrap_err("reading the password failed")?;
-    match runtime.block_on(auth::login(device, &password)) {
-        Ok(login) => Ok(Some(login)),
-        // A device whose password was removed meanwhile needs no login.
-        Err(LoginError::NoPassword) => Ok(None),
-        Err(err) => Err(err).wrap_err("logging in failed"),
-    }
+    log_in(password).wrap_err("logging in failed")
 }
 
 fn confirm_and_send(

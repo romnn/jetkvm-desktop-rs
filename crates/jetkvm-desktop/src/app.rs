@@ -41,6 +41,7 @@ use crate::keymap;
 use crate::machine::{Machine, Picked};
 use crate::measure::{Counts, Latency, Meter, Shown, Timing, milliseconds};
 use crate::notices::{Message, Notices};
+use crate::password_file::PasswordFile;
 use crate::pipeline::{DecoderOutput, Fate, PictureReport, ReadyFrame};
 use crate::reach::{Drag, Reach};
 use crate::side::history::{History, Values};
@@ -151,6 +152,8 @@ pub struct App {
     scaling: Scaling,
     /// The SRTP cipher every session asks the device for first.
     cipher: Cipher,
+    /// The file with the JetKVM's password.
+    password_file: Option<PasswordFile>,
     /// What the current session's audio player reports.
     audio: Arc<SessionAudio>,
     /// The user's microphone, which is on only for the current session and while the side window is
@@ -253,6 +256,7 @@ impl App {
             muted,
             scaling,
             cipher,
+            password_file,
             always_on_top,
             side_window,
             tv,
@@ -316,6 +320,7 @@ impl App {
             muted: Arc::new(AtomicBool::new(muted)),
             scaling,
             cipher,
+            password_file,
             audio: Arc::default(),
         }
     }
@@ -1625,6 +1630,7 @@ impl App {
                 direct: self.direct.clone(),
                 preference: self.preference.subscribe(),
                 cipher: self.cipher,
+                password_file: self.password_file.take(),
                 broker,
                 audio: self.playback.audio.then(|| Arc::clone(&self.muted)),
                 tv: self.tv.link(),

@@ -66,7 +66,9 @@ Choose **JetKVM** under **Preferred** for that.
 
 ## A JetKVM with a password
 
-It is **Locked** under **Connection** at first.
+With [its password in a file]({{< ref "/docs/jetkvm/connect.md#without-typing-it" >}}), the JetKVM can take over from the start, and still can when it has ended the login after a time without use.
+
+Otherwise, it is **Locked** under **Connection** at first.
 Until you enter the password, there is no power control, and the viewer asks for it when the JetKVM takes over.
 
 To enter it before that:
@@ -75,4 +77,4 @@ To enter it before that:
 2. Enter the password in the viewer.
 3. Choose **Direct** again.
 
-The JetKVM then stays logged in.
+The JetKVM can then take over until it ends the login, as your keyboard and mouse do not count as use while you are connected directly.

@@ -47,10 +47,41 @@ The viewer does not use JetKVM Cloud.
 ## The password
 
 The window asks for it, and logs in once.
-The viewer keeps the login until you close it, and asks again when the JetKVM ends the login or somebody logs in with a browser.
+The viewer keeps the login until you close it, but the JetKVM can end it before that:
+
+- **After a time without use,** if you set one on its web page under **Settings → Access**.
+  The window then asks again.
+- **When somebody else logs in,** also with a browser.
+  The viewer then stops, and <kbd>Reconnect</kbd> asks again.
 
 The password travels unencrypted, as it does from a browser over HTTP.
+Where others may listen to the network, put [the JetKVM into your Tailscale network](#from-another-network), which encrypts it.
 The picture, the sound and your input are encrypted.
+
+### Without typing it
+
+Write the password into a file of its own, and name that file in [the settings file]({{< ref "/docs/settings/file.md" >}}):
+
+```toml {title="~/.config/jetkvm-desktop/config.toml"}
+[connections.office]
+address = "jetkvm"
+password-file = "jetkvm-password"
+```
+
+The viewer then logs in by itself, also after the time without use, and so do the [`machine` commands]({{< ref "/docs/jetkvm/power.md#from-a-terminal-or-a-script" >}}).
+
+- **The file** has the password and nothing else, on one line.
+  Without a full path, it is in the folder of the settings file.
+- **On Linux and a Mac, only you may read it,** else the viewer does not use it:
+
+  ```sh
+  chmod 600 ~/.config/jetkvm-desktop/jetkvm-password
+  ```
+
+- **A wrong password** is tried once, as a JetKVM takes none for a while after a few.
+  The window then asks you, until you start the viewer again.
+- **When somebody else logs in,** the viewer still waits for <kbd>Reconnect</kbd>, so that it does not throw them out.
+  It can do so once when its own login had timed out before, such as while your laptop slept, as the JetKVM then does not say that somebody else is there.
 
 ## When somebody else connects
 

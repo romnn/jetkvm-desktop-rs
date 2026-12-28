@@ -29,8 +29,8 @@ The device treats every offer as a new session and retires the previous one (fir
 - A `Session` is one connection attempt: its WebSocket, peer connection, channels, pending requests and video stream live and die together.
 - When it ends, its pending requests fail and its video channel closes; nothing of it carries over into the next attempt.
 - The app reconnects after a network failure with bounded backoff and a fresh session.
-  It does not reconnect after another client took over; it shows why instead.
-  After the login expired, the next attempt asks for the password.
+  It does not reconnect after another client took over or logged in; it shows why instead.
+  Where the device says that a login has timed out, it logs in again, with the password from the file of the connection or from the user.
 
 ### Input
 

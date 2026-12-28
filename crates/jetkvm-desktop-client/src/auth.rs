@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use http_body_util::Full;
 use hyper::body::Bytes;
-use hyper::header::{CONTENT_TYPE, HOST, RETRY_AFTER, SET_COOKIE};
+use hyper::header::{CONTENT_TYPE, COOKIE, HOST, RETRY_AFTER, SET_COOKIE};
 use hyper::{Request, StatusCode};
+use serde::Deserialize;
 use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 
@@ -28,9 +29,7 @@ const COOKIE_NAME: &str = "authToken";
 ///
 /// It is for the device that gave it, and no other one gets it.
 /// It stays valid until the device's login expires from inactivity or another login
-/// replaces it; the device then refuses it with [`ConnectError::PasswordRequired`].
-///
-/// [`ConnectError::PasswordRequired`]: crate::session::ConnectError::PasswordRequired
+/// replaces it.
 #[derive(Clone)]
 pub struct Login {
     /// The device that gave it.
@@ -133,6 +132,34 @@ async fn log_in(device: &Endpoint, password: &str) -> Result<Login, LoginError> 
         .into()),
         // The device answers a well-formed login with 400 only when it has no password.
         StatusCode::BAD_REQUEST => Err(LoginError::NoPassword),
+        status => Err(LoginError::Unexpected {
+            status: status.as_u16(),
+        }),
+    }
+}
+
+/// Asks the device that refused `login` for signaling whether that has timed out.
+///
+/// Otherwise another login has replaced it.
+/// The refused upgrade says so too, but tungstenite returns only the part of its body that came with the
+/// head.
+pub(crate) async fn has_timed_out(login: &Login) -> Result<bool, LoginError> {
+    #[derive(Deserialize)]
+    struct Refusal {
+        code: String,
+    }
+
+    let request = Request::get("/device")
+        .header(HOST, login.device.to_string())
+        .header(COOKIE, login.cookie.clone())
+        .body(Full::default())
+        .map_err(LoginError::Address)?;
+    let response = http::exchange(&login.device, request, LOGIN_TIMEOUT).await?;
+    match response.status() {
+        StatusCode::UNAUTHORIZED => {
+            let refusal = serde_json::from_slice(response.body());
+            Ok(refusal.is_ok_and(|Refusal { code }| code == "session_expired"))
+        }
         status => Err(LoginError::Unexpected {
             status: status.as_u16(),
         }),
