@@ -14,6 +14,7 @@ pub mod guest;
 pub mod hid;
 mod http;
 pub mod microphone;
+pub mod pointer;
 pub mod power;
 pub mod rpc;
 pub mod session;

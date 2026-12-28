@@ -17,6 +17,7 @@ use jetkvm_desktop_client::guest::{
 use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage};
 use jetkvm_desktop_client::microphone::{self, Offer, Voice, VoiceCodec, VoicePacket};
 use jetkvm_desktop_client::pairing::KeyPair;
+use jetkvm_desktop_client::pointer::{self, Look, Shape};
 use jetkvm_desktop_client::rpc::RpcError;
 use jetkvm_desktop_client::session::{
     Acquaintance, CallError, Cipher, CloseReason, ConnectError, Destination, EncodedFrame, Session,
@@ -562,6 +563,79 @@ async fn the_state_of_the_video_is_followed() -> googletest::Result<()> {
     let state = within(state.wait_for(|state| state.video.ready)).await??;
     assert_that!(state.video.source, eq("guest"));
     assert_that!(state.video.height, eq(1080));
+    Ok(())
+}
+
+/// Waits for the next call of `guestPointerSet` and answers it, or refuses it like an OS Services that
+/// does not know it; returns what it asked for.
+async fn answer_pointer(viewer: &mut Viewer, known: bool) -> googletest::Result<bool> {
+    loop {
+        if let Event::Call(call) = within(viewer.next()).await?.or_fail()?
+            && call.method() == "guestPointerSet"
+        {
+            let drawn = call.params()["drawn"].as_bool().or_fail()?;
+            if known {
+                call.succeed(&json!(null));
+            }
+            return Ok(drawn);
+        }
+    }
+}
+
+/// The viewer hears how the pointer looks while it draws that, and no longer once a TV has it in the
+/// picture.
+/// One that it cannot read is not known.
+#[gtest]
+#[tokio::test]
+async fn the_look_of_the_pointer_is_followed() -> googletest::Result<()> {
+    let mut device = Device::start(computer()).await?;
+    let (client, mut viewer) = session(&mut device).await?;
+    let mut pointer = client.session.pointer();
+    assert_that!(*pointer.borrow_and_update(), eq(&Look::Unknown));
+    let (drawn, asked) = tokio::join!(
+        pointer::draw(&client.session, true),
+        answer_pointer(&mut viewer, true)
+    );
+    assert_that!((drawn?, asked?), eq((true, true)));
+
+    let shape = Look::Shape(Shape {
+        png: b"image".to_vec(),
+        hot_spot: (5, 7),
+    });
+    for (message, look) in [
+        (json!({"x": 5, "y": 7, "png": "aW1hZ2U="}), &shape),
+        (json!({"hidden": true}), &Look::Hidden),
+        (json!({"png": "?"}), &Look::Unknown),
+        (json!({"hidden": true}), &Look::Hidden),
+        (json!({}), &Look::Unknown),
+        (json!({"x": 5, "y": 7, "png": "aW1hZ2U=", "new": 1}), &shape),
+    ] {
+        viewer.notify("guestPointer", &message);
+        within(pointer.changed()).await??;
+        assert_that!(*pointer.borrow_and_update(), eq(look));
+    }
+
+    let (drawn, asked) = tokio::join!(
+        pointer::draw(&client.session, false),
+        answer_pointer(&mut viewer, true)
+    );
+    assert_that!((drawn?, asked?), eq((true, false)));
+    assert_that!(*pointer.borrow(), eq(&Look::Unknown));
+    Ok(())
+}
+
+/// An older OS Services, or one that cannot leave the pointer out, goes on as before.
+#[gtest]
+#[tokio::test]
+async fn an_older_computer_keeps_the_pointer_in_the_picture() -> googletest::Result<()> {
+    let mut device = Device::start(computer()).await?;
+    let (client, mut viewer) = session(&mut device).await?;
+    let (drawn, asked) = tokio::join!(
+        pointer::draw(&client.session, true),
+        answer_pointer(&mut viewer, false)
+    );
+    assert_that!((drawn?, asked?), eq((false, true)));
+    assert_that!(*client.session.pointer().borrow(), eq(&Look::Unknown));
     Ok(())
 }
 

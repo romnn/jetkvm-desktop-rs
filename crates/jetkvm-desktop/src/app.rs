@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_client::hid::{ClientMessage, Modifiers, MouseButtons};
+use jetkvm_desktop_client::pointer;
 use jetkvm_desktop_client::power::{Action as PowerAction, Offer};
 use jetkvm_desktop_client::session::{Cipher, Session, Statistics};
 use jetkvm_desktop_client::state::{DeviceState, GuestInput, VideoState};
@@ -32,6 +33,7 @@ use crate::audio::SessionAudio;
 use crate::audio::microphone::{Light, Microphone};
 use crate::config::Settings;
 use crate::connection::{self, Answer, Decision, Pending, Status, Why};
+use crate::cursor::Cursor;
 use crate::guest::{self, ClipboardSync, FileDrop, Problem, Refusal, Services, Transfer};
 use crate::hud::Hud;
 use crate::input::ScrollAccumulator;
@@ -97,6 +99,9 @@ pub struct App {
     password: Password,
     /// What the current session's device reports, until its session ends.
     device_state: Option<watch::Receiver<DeviceState>>,
+    /// How its pointer looks, as the current session tells.
+    pointer_look: Option<watch::Receiver<pointer::Look>>,
+    cursor: Cursor,
     /// The current session's statistics.
     statistics: Option<watch::Receiver<Option<Statistics>>>,
     /// What the device last reported of its video, as the window took it from there.
@@ -304,6 +309,8 @@ impl App {
             dialog: None,
             password: Password::default(),
             device_state: None,
+            pointer_look: None,
+            cursor: Cursor::default(),
             statistics: None,
             video_state: VideoState::default(),
             video_rate: None,
@@ -340,6 +347,8 @@ impl App {
     /// the next.
     fn forget_session(&mut self) {
         self.session = None;
+        self.pointer_look = None;
+        self.cursor.take(&pointer::Look::Unknown);
         self.way = None;
         self.input_ready = false;
         self.pointer.buttons = MouseButtons::default();
@@ -1027,6 +1036,7 @@ impl App {
         };
         // What the viewer asks has the window for itself, also where there is a picture on the other way.
         let shows_picture = matches!(self.stream(), Stream::Picture(_)) && !self.is_asking();
+        let icon = output.platform_output.cursor_icon;
         if let Some(view) = self.view.as_mut() {
             let look = shows_picture.then(|| Look {
                 scaling: self.scaling,
@@ -1057,6 +1067,7 @@ impl App {
                 }
             }
         }
+        self.show_cursor(event_loop, icon);
         self.conclude(event_loop, choice);
     }
 
@@ -1082,9 +1093,50 @@ impl App {
             if view.passes.changed(&output, now) {
                 view.request_redraw();
             }
+            let icon = output.platform_output.cursor_icon;
             view.take_undrawn(output);
+            self.show_cursor(event_loop, icon);
         }
         self.conclude(event_loop, choice);
+    }
+
+    fn draw_waiting_picture(&mut self) {
+        // A redraw since the wake-up may have taken it already.
+        if self.output.slot.is_waiting()
+            && let Some(view) = &mut self.view
+        {
+            view.request_redraw();
+        }
+    }
+
+    /// Takes how the pointer looks on the target, which a pass of egui shows without a draw.
+    fn follow_pointer(&mut self) {
+        // Taking one again would hide the pointer that the user has moved since.
+        if let Some(look) = &mut self.pointer_look
+            && look.has_changed().unwrap_or(false)
+            && let Some(view) = &mut self.view
+        {
+            self.cursor.take(&look.borrow_and_update());
+            view.passes.on_input(Instant::now());
+        }
+    }
+
+    /// Gives the window the target's cursor over the picture, after a pass in which egui wanted `icon`.
+    fn show_cursor(&mut self, event_loop: &ActiveEventLoop, icon: egui::CursorIcon) {
+        let picture = self.picture_at_pointer();
+        let Some(view) = &self.view else {
+            return;
+        };
+        let egui = &view.egui;
+        let scale = picture
+            .filter(|_| !egui.egui_wants_pointer_input())
+            .and_then(|picture| {
+                let size = view.video.frame_size()?;
+                Some(f64::from(picture.width) / f64::from(size.width))
+            });
+        let is_here = egui.input(|input| input.pointer.latest_pos().is_some());
+        self.cursor
+            .show(&view.window, event_loop, is_here.then_some(icon), scale);
     }
 
     /// Does what the user chose in a pass, if anything, and shows what comes of it.
@@ -1882,15 +1934,8 @@ impl App {
 
     pub fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            // A redraw since the wake-up may have taken the picture already.
-            UserEvent::FrameReady => {
-                if self.output.slot.is_waiting()
-                    && let Some(view) = &mut self.view
-                {
-                    view.request_redraw();
-                }
-                return;
-            }
+            UserEvent::FrameReady => return self.draw_waiting_picture(),
+            UserEvent::Pointer => return self.follow_pointer(),
             // Only the HUD and the side window show it, neither of which redraws the viewer.
             UserEvent::Statistics => return self.take_statistics(),
             // The window that asked for the machine is gone.
@@ -1911,7 +1956,9 @@ impl App {
                 if self.playback.audio {
                     self.microphone.offer(session.clone());
                 }
+                self.pointer_look = Some(session.pointer());
                 self.session = Some(session);
+                self.follow_pointer();
                 self.input_ready = input_ready;
                 // A wake-up still queued from the last session stands in for this one's first.
                 self.take_device_state();
@@ -2068,6 +2115,7 @@ impl App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.pointer.position = Some(position);
+                self.cursor.on_move();
                 if !over_panel && self.focused {
                     self.on_pointer_move();
                 }
