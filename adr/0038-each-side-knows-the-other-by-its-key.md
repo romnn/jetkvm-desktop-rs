@@ -82,12 +82,24 @@ laptop = "pair_u7Xc…"
   file has taken its place as a whole.
   A missing one is empty, and a broken one is an error and never replaced.
   In the viewer, it keeps nobody from a JetKVM or a declared computer.
+  Every other connection to a computer stops with that error, as "nobody is known" and "nobody can tell who is
+  known" are two things: no other known computer passes for the one that the list may have.
 - **An address of a computer is where to look, and never who it is.**
   The viewer resolves what the user typed or chose once, to a JetKVM or a computer with its key, and every
   later attempt and question is about that one.
-  After a pairing, `paired.toml` begins with the address where the computer proved itself, and one where it
-  does so later for the first time comes before the others.
-  It keeps four.
+- **An address in the viewer's `paired.toml` belongs to one computer, the last that proved its key there.**
+  Only such addresses are saved, by a pairing and by each session, and what was typed or found beside them is
+  not.
+  Where a computer proves its key at an address that another entry has, the address moves.
+  The other entry stays, also without any, and the search finds that computer by its key.
+  Each keeps its four latest.
+- **Nobody chooses between several computers.**
+  Where the addresses of a connection belong to two paired ones, it stops with their names, and its `key` in
+  the settings decides.
+  An address that is typed has the key of the connections that declare one for it, and `--direct` first that of
+  the connection it is given with; if several declare different ones, it stops as well.
+  A JetKVM beside the computer goes on.
+  Which paired computer a connection meant once is not saved, as `key` says that already.
 - **The service looks at both lists** for each offer, and about once a second while a viewer is connected.
   It then disconnects one that is in neither.
 - **Missing settings are empty ones.**
@@ -308,6 +320,8 @@ The viewer:
    Those that the search found come after the saved ones, as anybody there can claim a key.
    Only a signed answer ends this: where something else answers, or somebody who cannot prove the key, the
    next address has its turn, in a pairing too.
+   Where any known computer would do, the first that names its key is the expected one from then on, for the
+   other addresses and for the next attempts.
    The viewer says "This may not be office" only when the computer is at none.
    A router can give the address of a computer to another one.
    So once the computer has proved its key, the viewer does not look for it any more where something else
@@ -364,7 +378,9 @@ That a person was asked is up to the viewer:
 
 - **Somebody who starts to connect,** or asks for the direct way, sees "tablet is connected to office" and can
   take over.
-  The viewer then connects again, with `takeOver`.
+  The viewer then connects again, with `takeOver` in the first offer that it makes and in no other.
+  An offer whose answer gets lost may have worked, and somebody else may be there by the next.
+  The consent also ends when the user chooses the JetKVM meanwhile.
   Until there is an answer, and no longer, the JetKVM of that computer does not begin to stand in, as two
   people would then control it at once.
   Whoever says no has the JetKVM, or else the viewer stays open with the reason and a button that connects
