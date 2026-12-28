@@ -30,5 +30,11 @@ jobs:
                   cache: true
                   env: false
             - run: mise install task
-            - name: Release (dry-run)
+            # The static FFmpeg of each target, rebuilt when its recipe changes, or the taskfile, which
+            # names the image that compiles it.
+            - uses: actions/cache@v6
+              with:
+                  path: target/ffmpeg/release
+                  key: ffmpeg-cross-${{ hashFiles('crates/jetkvm-desktop-ffmpeg-sys/build-ffmpeg.sh', 'taskfile.yaml') }}
+            - name: Cross-build every target
               run: task build:goreleaser

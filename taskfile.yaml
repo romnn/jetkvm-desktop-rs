@@ -2,7 +2,8 @@
 version: "3"
 
 vars:
-    ZIGBUILD_IMAGE: ghcr.io/rust-cross/cargo-zigbuild:latest
+    # Pinned, since its zig compiles the static FFmpeg that the `build` workflow keeps.
+    ZIGBUILD_IMAGE: ghcr.io/rust-cross/cargo-zigbuild:0.25.1
     GORELEASER_VERSION: "2.17.0"
     # Pinned, since a newer nightly can lack Miri or report differently with no change here.
     MIRI_TOOLCHAIN: nightly-2026-09-05
@@ -235,6 +236,8 @@ tasks:
     release:
         desc: "release using goreleaser"
         cmds:
+            # A release builds the static FFmpeg anew, and attaches the one source that is there.
+            - rm -rf target/ffmpeg/release
             - task: goreleaser
               vars: { GORELEASER_ARGS: "release --clean" }
 

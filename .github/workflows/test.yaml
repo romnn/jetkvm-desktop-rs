@@ -90,6 +90,8 @@ jobs:
               with:
                   key: ${{ env.RUNNER_IMAGE }}
                   cache-on-failure: true
+                  # GitHub keeps 10 GB, so the copies of a few pull requests would push main's out.
+                  save-if: ${{ github.ref == 'refs/heads/main' }}
             - name: Feature-combination tests
               run: task test:fc
             - name: Doc-tests
