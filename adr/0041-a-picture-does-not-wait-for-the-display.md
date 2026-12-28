@@ -26,5 +26,5 @@ Moonlight offers the same choice as V-Sync.
 - A desktop that composes its windows hides the tear and shows a picture at its own next refresh.
   In full screen, many pass the window straight to the display, and there the tear can show.
 - OpenGL on Linux still waits, as `wgpu` offers nothing else there.
-- The time after `present` returns is not in the latency that the side window shows, so the gain is not
-  seen there.
+- What a picture waits after `present` returned is not in the latency that the side window shows, so that part
+  of the gain is not seen there.

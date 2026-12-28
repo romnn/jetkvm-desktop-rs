@@ -15,10 +15,10 @@ At 60 a second, a position waits here for up to 16.7 ms while the mouse moves.
 
 ## Decision
 
-- **To a computer, a move goes out no sooner than 4 ms after the last pointer report.**
+- **To a computer, a move that waits alone goes out no sooner than 4 ms after the last pointer report.**
 - **To a JetKVM, the limit stays,** also with OS Services behind it, as the moves go through its USB.
-- **There is a limit at all,** as a mouse can report 1000 times a second, and each report is a packet and an
-  event on the desktop there.
+- **There is a limit at all,** as a mouse can report 1000 times a second, and each report is work for the
+  desktop there.
 
 ## Consequences
 
