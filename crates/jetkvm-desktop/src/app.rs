@@ -958,9 +958,8 @@ impl App {
         // draw, and replacing a picture in the decoder's images gives them back to the
         // decoder to write, so both wait for that here.
         // Until then this thread submits nothing and looks again shortly.
-        let waits_for_gpu =
-            (view.repair.is_some() || view.video.draws_decoder_images()) && !view.draws_finished();
-        if waits_for_gpu && (view.repair.is_some() || self.output.slot.is_waiting()) {
+        let replaces_picture = view.video.draws_decoder_images() && self.output.slot.is_waiting();
+        if (view.repair.is_some() || replaces_picture) && !view.draws_finished() {
             self.redraw_at = after(GPU_POLL_INTERVAL);
             return;
         }
@@ -975,8 +974,10 @@ impl App {
         let Some(surface_texture) = view.acquire() else {
             return;
         };
-        // A frame that arrived after the check above asks for a redraw of its own.
-        let ready = if waits_for_gpu {
+        // The GPU has had time to finish meanwhile, which this asks anew for a frame that arrived since
+        // the check above.
+        // One that still has to wait asks for a redraw of its own.
+        let ready = if view.video.draws_decoder_images() && !view.draws_finished() {
             None
         } else {
             self.output.slot.take()
@@ -1257,11 +1258,9 @@ impl App {
         } else {
             middle_is_free = true;
         }
-        // On macOS, the View menu opens the side window.
-        if !cfg!(target_os = "macos")
-            && matches!(self.side, Side::Closed)
-            && prompts::side_window_button(context, &mut self.side_offered)
-        {
+        if !self.offers_side() {
+            self.side_offered = false;
+        } else if prompts::side_window_button(context, &mut self.side_offered) {
             choice = Some(Choice::ShowSide);
         }
         self.notices.use_microphone(self.microphone.light(), now);
@@ -1275,6 +1274,24 @@ impl App {
             hud.paint(context, video, self.scaling);
         }
         choice
+    }
+
+    /// Whether the viewer has the button that opens the side window.
+    ///
+    /// On macOS, the View menu opens it.
+    fn offers_side(&self) -> bool {
+        !cfg!(target_os = "macos") && matches!(self.side, Side::Closed)
+    }
+
+    /// Whether what the viewer shows beside the picture may look different after `event`.
+    fn may_change_with(&self, event: &WindowEvent, scale_factor: f64) -> bool {
+        self.is_asking()
+            || !matches!(self.stream(), Stream::Picture(_))
+            || may_change_over_picture(
+                event,
+                scale_factor,
+                self.offers_side().then_some(self.side_offered),
+            )
     }
 
     /// What may bring the picture back: a reconnect after another client took over, or the
@@ -1710,6 +1727,35 @@ fn is_for_egui(egui: &egui::Context, event: &WindowEvent) -> bool {
     }
 }
 
+/// Whether what lies over the picture may look different after `event`, where `side_button` says whether
+/// the button that opens the side window shows, if the viewer has one.
+///
+/// egui wants a redraw after nearly every event, also for the pointer that only moves over the picture.
+/// Each presents the same picture once more, and with `Fifo` the next picture waits for the display to
+/// show that first.
+fn may_change_over_picture(
+    event: &WindowEvent,
+    scale_factor: f64,
+    side_button: Option<bool>,
+) -> bool {
+    match event {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a position in a window is far below f32's exact integer range"
+        )]
+        WindowEvent::CursorMoved { position, .. } => side_button.is_some_and(|shows| {
+            shows || prompts::calls_for_side_window((position.y / scale_factor) as f32, shows)
+        }),
+        WindowEvent::KeyboardInput { .. }
+        | WindowEvent::ModifiersChanged(_)
+        | WindowEvent::MouseInput { .. }
+        | WindowEvent::MouseWheel { .. }
+        | WindowEvent::CursorEntered { .. }
+        | WindowEvent::CursorLeft { .. } => side_button == Some(true),
+        _ => true,
+    }
+}
+
 /// Gives the connection the user's answer to what the status asks, once.
 fn answer<T>(answer: &mut Answer<T>, value: T) {
     if let Some(sender) = answer.take()
@@ -1945,20 +1991,32 @@ impl App {
             self.redraw(event_loop);
             return;
         }
+        let Some(scale_factor) = self.view.as_ref().map(|view| view.window.scale_factor()) else {
+            return;
+        };
+        let may_change = self.may_change_with(&event, scale_factor);
         let Some(view) = self.view.as_mut() else {
             return;
         };
         let panel_has_keyboard = view.egui.egui_wants_keyboard_input();
-        if is_for_egui(&view.egui, &event)
-            && view
+        if is_for_egui(&view.egui, &event) {
+            let events_before = view.egui_input.egui_input().events.len();
+            let repaint = view
                 .egui_input
                 .on_window_event(&view.window, &event)
-                .repaint
-        {
-            view.window.request_redraw();
+                .repaint;
+            if !may_change {
+                // This still tells it where the pointer is, for a later click.
+                // With the event itself, egui would want another redraw after the next one.
+                view.egui_input
+                    .egui_input_mut()
+                    .events
+                    .truncate(events_before);
+            } else if repaint {
+                view.window.request_redraw();
+            }
         }
         let over_panel = view.egui.egui_wants_pointer_input();
-        let scale_factor = view.window.scale_factor();
         match event {
             // The session closes as the app exits, releasing what the target holds.
             WindowEvent::CloseRequested => self.quit(event_loop),
@@ -2031,6 +2089,25 @@ mod tests {
     use super::*;
     use googletest::prelude::*;
     use winit::event::DeviceId;
+
+    /// The pointer over the picture asks for no redraw, except where the button for the side window shows
+    /// or is called for.
+    #[test]
+    fn the_pointer_redraws_the_viewer_only_for_the_button_at_its_top_edge() {
+        let moved_to = |y: f64| WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: PhysicalPosition::new(300.0, y),
+        };
+        let changes = |y, button| may_change_over_picture(&moved_to(y), 2.0, button);
+        // Without the button, as while the side window is open
+        assert_that!(changes(0.0, None), eq(false));
+        assert_that!(changes(500.0, None), eq(false));
+        // With a button that waits for the pointer
+        assert_that!(changes(4.0, Some(false)), eq(true));
+        assert_that!(changes(5.0, Some(false)), eq(false));
+        // With the button there, which goes once the pointer is far enough
+        assert_that!(changes(500.0, Some(true)), eq(true));
+    }
 
     /// A middle click on the picture stays away from egui, which would paste with it, while other
     /// clicks reach egui and take the focus from its panels.

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The picture no longer stutters while the mouse moves, which on X11 with an NVIDIA card showed only every fourth one.
 - **From a connection that fails back to the list:** below the reason, such as a mistyped name, the viewer
   offers **Choose Another Computer**.
 
