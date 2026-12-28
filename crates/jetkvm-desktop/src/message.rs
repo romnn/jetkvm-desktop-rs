@@ -5,6 +5,9 @@
 
 use std::time::Duration;
 
+use jetkvm_desktop_client::session::VideoCodec;
+use memchr::memmem;
+
 use crate::reach::Reach;
 
 /// The UUID of the message.
@@ -25,8 +28,8 @@ pub struct Message {
 
 impl Message {
     /// Returns what `access_unit` says about the picture it holds.
-    pub fn of(access_unit: &[u8]) -> Self {
-        let fields = fields(access_unit).unwrap_or_default();
+    pub fn of(codec: VideoCodec, access_unit: &[u8]) -> Self {
+        let fields = fields(codec, access_unit).unwrap_or_default();
         let (positions, rest) = fields.split_first_chunk().unzip();
         Self {
             reach: positions
@@ -43,11 +46,37 @@ impl Message {
 }
 
 /// Returns the message's fields behind its UUID, of which a later OS Services can have more.
-fn fields(access_unit: &[u8]) -> Option<&[u8]> {
-    let uuid = memchr::memmem::find(access_unit, &MESSAGE)?;
-    // The size of the payload is right in front of it.
-    let size = usize::from(*access_unit.get(uuid.checked_sub(1)?)?);
-    access_unit.get(uuid..)?.get(..size)?.get(MESSAGE.len()..)
+fn fields(codec: VideoCodec, access_unit: &[u8]) -> Option<&[u8]> {
+    const START_CODE: [u8; 3] = [0, 0, 1];
+    // The headers of an SEI unit, then the type of the message.
+    let sei: &[u8] = match codec {
+        VideoCodec::H264 => &[0x06, 5],
+        VideoCodec::H265 => &[0x4e, 0x01, 5],
+    };
+    let mut rest = access_unit;
+    loop {
+        let start = memmem::find(rest, &START_CODE)?;
+        rest = rest.get(start + START_CODE.len()..)?;
+        let header = *rest.first()?;
+        let is_slice = match codec {
+            VideoCodec::H264 => (1..=5).contains(&(header & 0x1f)),
+            VideoCodec::H265 => (header >> 1) & 0x3f < 32,
+        };
+        // The message comes before the picture, which is too large to search.
+        if is_slice {
+            return None;
+        }
+        let Some(message) = rest.strip_prefix(sei) else {
+            continue;
+        };
+        let end = memmem::find(message, &START_CODE).unwrap_or(message.len());
+        let (size, message) = message.get(..end)?.split_first()?;
+        if let Some((payload, [0x80, ..])) = message.split_at_checked(usize::from(*size))
+            && let Some(fields) = payload.strip_prefix(&MESSAGE)
+        {
+            return Some(fields);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -77,7 +106,7 @@ mod tests {
             ([&LEFT[..], &encode].concat(), Some(7400)),
             ([&LEFT[..], &encode, &[0x81, 2]].concat(), Some(7400)),
         ] {
-            let Message { reach, encode } = Message::of(&unit(&fields)?);
+            let Message { reach, encode } = Message::of(VideoCodec::H265, &unit(&fields)?);
             expect_that!(Some(reach), eq(left));
             expect_that!(encode, eq(expected.map(Duration::from_micros)));
         }
@@ -91,14 +120,20 @@ mod tests {
             reach: Reach::ALL,
             encode: None,
         };
-        let cut_off = [&[5, 26][..], &MESSAGE, &LEFT].concat();
+        let slice = [0, 0, 0, 1, 0x26, 0x01, 0xaf];
+        let whole = unit(&[&LEFT[..], &[0x80, 74]].concat())?;
+        // The size of the message reaches into the slice, whose bytes are no part of it.
+        let message = whole.strip_suffix(&slice).unwrap_or_default();
+        let (cut_off, _) = message.split_at(message.len() - 3);
         for unit in [
-            vec![0, 0, 0, 1, 0x26, 0x01, 0xaf],
+            slice.to_vec(),
             MESSAGE.to_vec(),
-            cut_off,
+            [cut_off, &slice, &[0x80; 8]].concat(),
+            // The picture itself can have any bytes.
+            [&slice[..], &whole].concat(),
             unit(&[0xff, 0xff, 0x80, 0x00, 0x80, 0x00, 0xff, 0xff])?,
         ] {
-            expect_that!(Message::of(&unit), eq(nothing));
+            expect_that!(Message::of(VideoCodec::H265, &unit), eq(nothing));
         }
         Ok(())
     }

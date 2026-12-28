@@ -9,7 +9,7 @@ use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, U
 use super::counter::Counter;
 use super::graph;
 use super::history::{History, Metric, Values};
-use super::snapshot::{Snapshot, Stream};
+use super::snapshot::{Picture, Snapshot, Stream};
 use super::theme::{Face, Palette, ink_on, mix};
 use super::view::{MARGIN, SMALL, TEXT, write, write_dotted, write_number};
 use crate::audio::microphone::Light;
@@ -58,7 +58,7 @@ impl Part {
     }
 }
 
-/// A part that the latency has now, with its color.
+/// A part of the latency, with its color now.
 struct Layer {
     part: &'static Part,
     color: Color32,
@@ -294,13 +294,13 @@ impl Metrics {
         for metric in [Metric::Shown, Metric::Sent] {
             live(Number::Live(metric), recent(metric));
         }
-        live(Number::Latency, history.recent(now, Values::latency));
+        live(Number::Latency, history.latency(now));
         for part in &PARTS {
             let counter = self
                 .numbers
                 .entry(Number::Average(part.metric))
                 .or_default();
-            counter.follow(history.average(now, |values| part.stacked(values)), now);
+            counter.follow(history.average(now, part.metric), now);
             step(counter);
         }
 
@@ -376,18 +376,15 @@ impl Metrics {
                     22.0,
                     palette.quiet,
                 );
-                // The number is not the whole then.
-                if counts_encode == Some(false) && unit.width() > 0.0 {
-                    write(
-                        ui,
-                        pos2(unit.right() + 6.0, rect.top() + 82.0),
-                        Align2::LEFT_BOTTOM,
-                        "+ encode",
-                        Face::Regular,
-                        TEXT,
-                        palette.quiet,
-                    );
-                }
+                write(
+                    ui,
+                    pos2(unit.right() + 6.0, rect.top() + 82.0),
+                    Align2::LEFT_BOTTOM,
+                    left_out(counts_encode, picture),
+                    Face::Regular,
+                    TEXT,
+                    palette.quiet,
+                );
                 match trouble {
                     Some(trouble) => line(verdict, trouble.text, palette.trouble_ink),
                     None => line(verdict, "Normal", palette.ink),
@@ -462,11 +459,15 @@ impl Metrics {
             pos2(rect.left() + MARGIN - 6.0, rect.top() + 18.0),
             vec2(rect.width() - 2.0 * (MARGIN - 6.0), 22.0),
         );
-        let average = |part: &Part| history.average(*now, |values| part.stacked(values));
-        // A part that has just appeared has none yet.
-        let split: Vec<_> = parts
-            .iter()
-            .filter_map(|layer| Some((layer, average(layer.part)?)))
+        // Without it, the parts would pass for the whole.
+        let unknown = history.counts_encode() == Some(false);
+        let known = || {
+            let known = |layer: &&Layer| !unknown || layer.part.metric != Metric::Encode;
+            parts.iter().filter(known)
+        };
+        // A part that has just appeared has no average yet.
+        let split: Vec<_> = known()
+            .filter_map(|layer| Some((layer, history.average(*now, layer.part.metric)?)))
             .collect();
         if split.is_empty() {
             return;
@@ -484,8 +485,6 @@ impl Metrics {
             Rect::from_min_size(pos2(left, bar.top()), vec2(width, bar.height()))
         };
         let mut left = bar.left();
-        // Without it, the parts would pass for the whole.
-        let unknown = history.counts_encode() == Some(false);
         if unknown {
             let segment = segment(left, PART_MIN_WIDTH);
             left += PART_MIN_WIDTH + PART_GAP;
@@ -518,7 +517,7 @@ impl Metrics {
         }
 
         let unknown = unknown.then_some(("Encode unknown", palette.quiet));
-        let known = parts.iter().map(|layer| (layer.part.name, layer.color));
+        let known = known().map(|layer| (layer.part.name, layer.color));
         let mut legend = rect.left() + MARGIN;
         for (name, color) in unknown.into_iter().chain(known) {
             let name = write_dotted(
@@ -652,6 +651,16 @@ struct Trouble {
     part: Option<Metric>,
 }
 
+/// What the latency leaves out, while there is one.
+fn left_out(counts_encode: Option<bool>, picture: &Picture) -> &'static str {
+    match (counts_encode, picture.passed_on) {
+        (Some(true), true) => "+ JetKVM",
+        (Some(false), true) => "+ encode + JetKVM",
+        (Some(false), false) => "+ encode",
+        (Some(true), false) | (None, _) => "",
+    }
+}
+
 /// The part furthest over its usual share of the latency, once that is enough to notice.
 fn culprit(recent: &impl Fn(Metric) -> Option<f64>) -> Option<&'static Part> {
     PARTS
@@ -687,20 +696,12 @@ fn widths(averages: &[f64], room: f32) -> Vec<f32> {
     averages.iter().map(width).collect()
 }
 
-/// The parts of the latency, without encoding where the newest one does not count it, each in its
-/// color now, on its way to the color of trouble or back.
+/// The parts of the latency, each in its color now, on its way to the color of trouble or back.
 fn layers(frame: &Frame<'_>, trouble: Option<&Trouble>) -> Vec<Layer> {
-    let Frame {
-        ui,
-        palette,
-        history,
-        ..
-    } = frame;
+    let Frame { ui, palette, .. } = frame;
     let culprit = trouble.and_then(|trouble| trouble.part);
-    let counts_encode = history.counts_encode() == Some(true);
     PARTS
         .iter()
-        .filter(|part| counts_encode || part.metric != Metric::Encode)
         .map(|part| {
             let own = match part.metric {
                 Metric::Encode => palette.encode,
@@ -737,6 +738,7 @@ fn latency_graph(frame: &Frame<'_>, rect: Rect, parts: &[Layer]) {
         .sum::<f64>();
     let top = eased_top(ui, "latency", highest.max(LATENCY_TOP));
     // Each layer reaches down to the bottom and the next one is drawn over it.
+    // That of the encoding has a gap wherever its time was unknown.
     for (index, layer) in parts.iter().enumerate() {
         for curve in history.curves(*now, CURVE_STEPS, |values| sum(values, index)) {
             let line = graph::place(&curve, rect, 0.0, top);

@@ -481,19 +481,24 @@ mod tests {
     #[gtest]
     fn the_latency_is_end_to_end_only_with_all_its_parts() {
         let start = Instant::now();
-        for (state, known, target_encodes) in [
-            (State::Normal, true, true),
-            (State::WithoutJetkvm, true, true),
-            (State::ThroughJetkvm, true, true),
-            (State::OlderService, false, true),
-            (State::Overheating, false, false),
+        for (state, known, target_encodes, left_out) in [
+            (State::Normal, true, true, ""),
+            (State::WithoutJetkvm, true, true, ""),
+            (State::ThroughJetkvm, true, true, "+ JetKVM"),
+            (State::OlderService, false, true, "+ encode + JetKVM"),
+            (State::Overheating, false, false, "+ encode"),
         ] {
             let snapshot = preview::snapshot(state, start);
             let texts = texts_of(&snapshot, Tab::Metrics, start + preview::HISTORY);
+            let said: String = texts
+                .iter()
+                .map(String::as_str)
+                .filter(|text| text.starts_with('+'))
+                .collect();
+            expect_that!(said, eq(left_out), "{state:?}");
             for (text, expected) in [
                 ("End-to-end latency", known),
                 ("Latency", !known),
-                ("+ encode", !known),
                 ("Encode unknown", !known),
                 ("Target", target_encodes),
                 (

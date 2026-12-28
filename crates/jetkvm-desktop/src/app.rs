@@ -87,8 +87,6 @@ pub struct App {
     output: Arc<DecoderOutput>,
     /// Whether the target is known to have a JetKVM.
     has_jetkvm: bool,
-    /// Whether OS Services on the target captured the last picture.
-    target_encodes: bool,
     /// The JetKVM, while it is connected and says how it powers the target.
     hardware: Option<Hardware>,
     view: Option<View>,
@@ -294,7 +292,6 @@ impl App {
             instance,
             proxy,
             has_jetkvm: route.direct.is_some(),
-            target_encodes: false,
             route,
             preference: watch::Sender::default(),
             statuses: ByWay {
@@ -361,12 +358,8 @@ impl App {
         self.statistics = None;
         self.video_state = VideoState::default();
         self.video_rate = None;
-        self.stats = Stats::default();
         self.picture = None;
-        self.meter = Meter::default();
-        self.latency = None;
-        // The graphs break here instead of joining this session to the next.
-        self.history.push(Instant::now(), Values::default());
+        self.measure_anew();
         // The ended session's decoder and pictures are its connection's to retire; the window
         // draws from them no more.
         self.output = Arc::default();
@@ -375,6 +368,15 @@ impl App {
         if let Some(hud) = &mut self.hud {
             hud.reset();
         }
+    }
+
+    /// Forgets what was measured of the pictures, as the next ones are from another source.
+    fn measure_anew(&mut self) {
+        self.stats = Stats::default();
+        self.meter = Meter::default();
+        self.latency = None;
+        // The graphs break here instead of joining the one source to the next.
+        self.history.push(Instant::now(), Values::default());
     }
 
     /// Turns the microphone off with the side window, whose switch is the way to do that.
@@ -419,8 +421,8 @@ impl App {
                 // The new picture may have come before this report, and a still screen sends no other.
                 self.request_keyframe();
             }
-            if video.ready {
-                self.target_encodes = video.source == "guest";
+            if video.source != self.video_state.source {
+                self.measure_anew();
             }
             self.video_state = video;
             self.video_rate = video_rate;
@@ -579,7 +581,7 @@ impl App {
             decoder: self.shown().and_then(|picture| picture.backend),
             address: self.route.address(),
             has_jetkvm: self.has_jetkvm,
-            target_encodes: self.target_encodes,
+            target_encodes: self.video_state.source == "guest",
             ways: self.ways(),
             device_problem: self
                 .hardware

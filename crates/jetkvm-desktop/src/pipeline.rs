@@ -538,7 +538,7 @@ fn decode(attempt: DecoderAttempt, video_context: &VideoContext, window: &Window
                 received: encoded.received,
                 handed_over: encoded.handed_over,
                 codec: encoded.codec,
-                message: Message::of(&encoded.data),
+                message: Message::of(encoded.codec, &encoded.data),
                 times: dequeued.map(|(intake, dequeued)| FrameTimes {
                     intake,
                     keyframe: encoded.keyframe,
@@ -789,7 +789,7 @@ mod tests {
             received: start + std::time::Duration::from_millis(millis),
             handed_over: start + std::time::Duration::from_millis(millis),
             codec: VideoCodec::H265,
-            message: Message::of(&[]),
+            message: Message::of(VideoCodec::H265, &[]),
             times: None,
         };
         let output = DecoderOutput::default();

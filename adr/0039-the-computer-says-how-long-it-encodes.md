@@ -32,6 +32,7 @@ OS Services can: it knows when the screen showed a picture and when it hands tha
   So it has the waiting, copying, converting and encoding in it, on every system.
 - **It is a part of the latency like the other two,** before them in the bar and the graph, and an average
   over the same pictures.
+  It is known only if each of them has it.
   Only a sum with all three is called the end-to-end latency.
 - **Without it, the side window says that it is unknown:** beside the number, in the bar, and where the target
   encodes also why.
@@ -47,6 +48,7 @@ OS Services can: it knows when the screen showed a picture and when it hands tha
 - The end-to-end latency leaves out what no program can see: the way of the input to the target, the time
   until the target's screen shows a change, and that of the monitor here.
 - Through a JetKVM, it also leaves out how long that takes to pass a picture on, which nothing says.
+  The side window has "+ JetKVM" beside the number then.
 - A JetKVM that captures from HDMI encodes by itself, and does not say how long that takes.
 
 ## References

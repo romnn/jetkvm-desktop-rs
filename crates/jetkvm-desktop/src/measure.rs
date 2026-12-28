@@ -79,7 +79,7 @@ pub struct Measurement {
 /// Where the frames of one measurement spent their time in the target and in this client, on average.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Latency {
-    /// From the target's screen to the target sending a frame, where that is known.
+    /// From the target's screen to the target sending a frame, where that is known of every one.
     pub encode: Option<Duration>,
     /// From the first packet of a frame to the last one it needed.
     pub arrival: Duration,
@@ -152,11 +152,10 @@ impl Latency {
             |before: Duration, now: Duration| now.saturating_sub(before).checked_div(frames);
         let arrival = average(before.complete, now.complete)?;
         let encode_timed = now.encode_timed.saturating_sub(before.encode_timed);
+        let encode = average(before.encode, now.encode);
         Some(Self {
-            encode: now
-                .encode
-                .saturating_sub(before.encode)
-                .checked_div(encode_timed),
+            // The average of some of the frames would pass for that of all.
+            encode: encode.filter(|_| encode_timed == frames),
             arrival,
             display: average(before.submitted, now.submitted)?.saturating_sub(arrival),
         })
@@ -354,8 +353,10 @@ mod tests {
             }))
         );
 
-        // The picture comes from elsewhere now, where nobody says how long encoding takes
-        shown.record(timing(None, 4, 14));
+        // The picture comes from elsewhere from the second frame on, where nobody says how long
+        // encoding takes
+        shown.record(timing(Some(6), 3, 12));
+        shown.record(timing(None, 5, 16));
         let later = Counts {
             shown,
             ..Counts::default()

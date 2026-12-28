@@ -137,11 +137,10 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         stream: if connected {
             Stream::Picture(Picture {
                 from_hdmi: state == State::Overheating,
+                passed_on: matches!(state, State::ThroughJetkvm | State::OlderService),
                 name: match state {
                     State::Overheating => "1080p via HDMI",
-                    State::ThroughJetkvm | State::OlderService | State::WithoutJetkvm => {
-                        "4K via OS Services"
-                    }
+                    State::ThroughJetkvm | State::OlderService => "4K via OS Services",
                     _ => "4K direct",
                 }
                 .into(),
@@ -184,7 +183,7 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         decoder: Some("vulkan"),
         address: "192.168.1.50".into(),
         has_jetkvm: state != State::WithoutJetkvm,
-        target_encodes: state != State::Overheating,
+        target_encodes: !matches!(state, State::Overheating | State::Disconnected),
         ways: None,
         device_problem: None,
         network_hint: None,

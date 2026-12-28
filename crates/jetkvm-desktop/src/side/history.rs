@@ -73,6 +73,11 @@ impl Values {
         Some(self.encode.unwrap_or_default() + self.network? + self.decode?)
     }
 
+    /// Whether the latency counts encoding, or `None` without a latency.
+    pub fn counts_encode(&self) -> Option<bool> {
+        self.latency().map(|_| self.encode.is_some())
+    }
+
     pub fn get(&self, metric: Metric) -> Option<f64> {
         match metric {
             Metric::Encode => self.encode,
@@ -126,16 +131,19 @@ impl History {
         }
     }
 
-    /// The average of `value` over the time the graphs show, or `None` without one in it.
-    pub fn average(&self, now: Instant, value: impl Fn(&Values) -> Option<f64>) -> Option<f64> {
+    /// The average of `metric`, a part of the latency, over the time the graphs show: since the
+    /// latency's last gap, or `None` without a value there.
+    pub fn average(&self, now: Instant, metric: Metric) -> Option<f64> {
         mean(
             self.samples
                 .iter()
+                .rev()
+                .take_while(|sample| sample.values.latency().is_some())
                 .filter(|sample| {
                     let age = now.saturating_duration_since(sample.taken);
                     (LAG..=LAG + SPAN).contains(&age)
                 })
-                .filter_map(|sample| value(&sample.values)),
+                .filter_map(|sample| sample.values.get(metric)),
         )
     }
 
@@ -151,12 +159,17 @@ impl History {
         )
     }
 
-    /// Whether the newest latency counts encoding, or `None` without a latency.
+    /// Whether the newest measurement's latency counts encoding, or `None` if it has no latency.
     pub fn counts_encode(&self) -> Option<bool> {
-        let mut newest = self.samples.iter().rev();
-        newest.find_map(|sample| {
-            sample.values.latency()?;
-            Some(sample.values.encode.is_some())
+        self.samples.back()?.values.counts_encode()
+    }
+
+    /// The latency now, with the same parts in each measurement.
+    pub fn latency(&self, now: Instant) -> Option<f64> {
+        let counts_encode = self.counts_encode();
+        self.recent(now, |values| {
+            let latency = values.latency();
+            latency.filter(|_| values.counts_encode() == counts_encode)
         })
     }
 
@@ -291,31 +304,40 @@ mod tests {
         expect_that!(measured.recent(now, |values| values.loss), none());
     }
 
-    /// Whether the latency counts encoding follows its newest value, also across the end of a session.
+    /// What the latency is and counts is that of the newest measurement, and nothing from before a gap
+    /// or a change of its parts passes for it.
     #[gtest]
-    fn the_newest_latency_says_whether_it_counts_encoding() {
-        let mut measured = History::default();
-        expect_that!(measured.counts_encode(), none());
-        let direct = Values {
+    fn the_latency_is_of_the_source_now() {
+        let complete = Values {
             encode: Some(7.0),
             network: Some(4.0),
             decode: Some(9.0),
             ..Values::default()
         };
-        let through_jetkvm = Values {
+        let partial = Values {
             encode: None,
-            ..direct
+            network: Some(5.0),
+            ..complete
         };
-        expect_that!(direct.latency(), some(eq(20.0)));
-        expect_that!(through_jetkvm.latency(), some(eq(13.0)));
-        for (values, counts) in [
-            (direct, true),
-            (Values::default(), true),
-            (through_jetkvm, false),
+        let mut measured = History::default();
+        expect_that!(measured.counts_encode(), none());
+        let mut taken = Instant::now();
+        for (values, counts_encode, latency) in [
+            (complete, Some(true), Some(20.0)),
+            (partial, Some(false), Some(14.0)),
+            (complete, Some(true), Some(20.0)),
+            (Values::default(), None, None),
+            (partial, Some(false), Some(14.0)),
         ] {
-            measured.push(Instant::now(), values);
-            expect_that!(measured.counts_encode(), some(eq(counts)));
+            taken += Duration::from_secs(1);
+            measured.push(taken, values);
+            expect_that!(measured.counts_encode(), eq(counts_encode));
+            expect_that!(measured.latency(taken), eq(latency));
         }
+        // By now, the graphs show all of them, and only the last one is of this source.
+        let now = taken + LAG;
+        expect_that!(measured.average(now, Metric::Network), some(eq(5.0)));
+        expect_that!(measured.average(now, Metric::Encode), none());
     }
 
     /// After a gap, a live number starts afresh instead of averaging across it.
@@ -329,13 +351,20 @@ mod tests {
     /// into them, and the graphs stand still once nothing is left in them.
     #[gtest]
     fn the_average_covers_what_the_graphs_show() {
-        let (measured, now) = history(&[Some(10.0), Some(10.0), Some(90.0), Some(90.0)]);
-        expect_that!(measured.average(now, |values| values.jitter), none());
+        let mut measured = History::default();
+        let mut now = Instant::now();
+        for value in [10.0, 10.0, 90.0, 90.0] {
+            now += Duration::from_millis(500);
+            let values = Values {
+                network: Some(value),
+                decode: Some(value),
+                ..Values::default()
+            };
+            measured.push(now, values);
+        }
+        expect_that!(measured.average(now, Metric::Network), none());
         let shown = now + Duration::from_millis(1300);
-        expect_that!(
-            measured.average(shown, |values| values.jitter),
-            some(eq(10.0))
-        );
+        expect_that!(measured.average(shown, Metric::Network), some(eq(10.0)));
         expect_true!(measured.moves(now + SPAN));
         expect_false!(measured.moves(now + SPAN + LAG + Duration::from_millis(1)));
     }

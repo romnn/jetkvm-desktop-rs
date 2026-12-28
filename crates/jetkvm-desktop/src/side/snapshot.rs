@@ -48,7 +48,7 @@ pub struct Snapshot {
     pub has_jetkvm: bool,
     /// The two ways to the target, where there are two.
     pub ways: Option<Ways>,
-    /// Whether OS Services on the target captured and encoded the last picture, not the JetKVM.
+    /// Whether OS Services on the target captures and encodes the picture, not the JetKVM.
     pub target_encodes: bool,
     /// Why the JetKVM's own numbers are missing, if they are.
     pub device_problem: Option<String>,
@@ -96,6 +96,8 @@ pub enum Stream {
 pub struct Picture {
     /// Whether the JetKVM captures it from HDMI, rather than OS Services on the target.
     pub from_hdmi: bool,
+    /// Whether the JetKVM passes it on from OS Services, and does not say how long that takes.
+    pub passed_on: bool,
     /// Its size and source in short, such as `4K via OS Services`.
     pub name: String,
     /// Its size, rate and codec.
@@ -313,6 +315,7 @@ impl Picture {
         });
         Self {
             from_hdmi,
+            passed_on: way == Way::JetKvm && !from_hdmi,
             name: match way {
                 Way::Direct => format!("{size} direct"),
                 Way::JetKvm if from_hdmi => format!("{size} via HDMI"),
@@ -394,18 +397,23 @@ mod tests {
             ),
             eq(&Stream::Picture(Picture {
                 from_hdmi: true,
+                passed_on: false,
                 name: "1080p via HDMI".into(),
                 format: "1920 × 1080, 60 Hz, H.265".into(),
             }))
         );
         let guest = source("guest", None);
-        for (way, name) in [
-            (Way::JetKvm, "4K via OS Services"),
-            (Way::Direct, "4K direct"),
+        for (way, name, passed_on) in [
+            (Way::JetKvm, "4K via OS Services", true),
+            (Way::Direct, "4K direct", false),
         ] {
             expect_that!(
                 Stream::of(way, &CONNECTED, &guest, Some(&Ok(report(3840, 2160)))),
-                matches_pattern!(Stream::Picture(field!(Picture.name, eq(name))))
+                matches_pattern!(Stream::Picture(matches_pattern!(Picture {
+                    passed_on: eq(&passed_on),
+                    name: eq(name),
+                    ..
+                })))
             );
         }
     }

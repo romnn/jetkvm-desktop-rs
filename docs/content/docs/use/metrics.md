@@ -24,7 +24,7 @@ The bar has the average (**avg**) of each part over the last 30 seconds, so its 
 The longer a part of the bar, the larger its share.
 The time that your monitor takes to show the picture is in none of them.
 
-Through a JetKVM, the time that it takes to pass a picture on is in none of them either.
+Through a JetKVM, the time that it takes to pass a picture on is in none of them either, and **+ JetKVM** stands beside the number.
 
 ### When the encode time is unknown
 
