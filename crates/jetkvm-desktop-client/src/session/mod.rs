@@ -350,10 +350,10 @@ pub enum ConnectError {
     #[error(transparent)]
     NotFound(#[from] NotFound),
     /// The device's address did not resolve.
-    #[error("failed to resolve {device}")]
+    #[error("failed to resolve {address}")]
     Resolve {
         /// The address.
-        device: Endpoint,
+        address: DeviceAddress,
         /// The cause.
         #[source]
         source: std::io::Error,
@@ -566,7 +566,14 @@ impl Session {
         let login = login.filter(|login| login.device == device);
 
         let mut setup = Setup::start();
-        let addresses = setup.step(resolve(&device)).await?;
+        let resolved = async {
+            let resolved = http::resolve(&device).await;
+            resolved.map_err(|source| ConnectError::Resolve {
+                address: options.address.clone(),
+                source,
+            })
+        };
+        let addresses = setup.step(resolved).await?;
 
         // Signaling: the device speaks first.
         // The WebSocket handshake's future is large and runs once, so it lives on the heap
@@ -1794,14 +1801,6 @@ fn peer_connection(
     Ok(rtc)
 }
 
-async fn resolve(device: &Endpoint) -> Result<Vec<SocketAddr>, ConnectError> {
-    let resolved = http::resolve(device).await;
-    resolved.map_err(|source| ConnectError::Resolve {
-        device: device.clone(),
-        source,
-    })
-}
-
 /// Opens the signaling WebSocket at whichever of the `resolved` addresses answers, with the login's
 /// cookie for a device with a password.
 async fn open_signaling(
@@ -2006,6 +2005,7 @@ mod tests {
         other.stop().await;
         let address = DeviceAddress {
             host: Ipv4Addr::LOCALHOST.to_string(),
+            given_port: None,
             ports: vec![other_port, port],
         };
         let connect = async |address: DeviceAddress, login: Option<Login>| {
@@ -2153,11 +2153,7 @@ mod tests {
     #[tokio::test]
     async fn a_link_local_address_is_left_out() -> googletest::Result<()> {
         let address = SocketAddr::from(("fe80::1".parse::<IpAddr>()?, 80));
-        let resolved = resolve(&address.into()).await;
-        assert_that!(
-            resolved,
-            err(matches_pattern!(ConnectError::Resolve { .. }))
-        );
+        assert_that!(http::resolve(&address.into()).await, err(anything()));
         Ok(())
     }
 
@@ -2194,7 +2190,7 @@ mod tests {
             device: device.clone(),
             cookie: HeaderValue::from_static("authToken=7d2e"),
         };
-        let resolved = resolve(&device).await?;
+        let resolved = http::resolve(&device).await?;
         let signal = match open_signaling(resolved, &device, Some(&login)).await {
             Ok(mut socket) => next_signal(&mut socket, &device).await,
             Err(err) => Err(err),

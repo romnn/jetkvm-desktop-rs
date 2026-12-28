@@ -468,8 +468,8 @@ mod tests {
         for (target, address, direct, connection, settings) in [
             (
                 "office",
-                "192.168.1.50:80",
-                Some("office.example.ts.net:8080"),
+                "192.168.1.50",
+                Some("office.example.ts.net"),
                 Some("office"),
                 Settings {
                     scaling: Some(Scaling::Area),
@@ -489,9 +489,17 @@ mod tests {
             ("192.168.1.51", "192.168.1.51", None, None, every),
         ] {
             let found = config.find(target)?;
-            expect_that!(found.address.to_string(), eq(address), "{target}");
-            let found_direct = found.direct.map(|direct| direct.to_string());
-            expect_that!(found_direct.as_deref(), eq(direct), "{target}");
+            // Beside a direct connection, each address is that of one of the two.
+            let address = address.parse::<DeviceAddress>()?;
+            let (address, direct) = match direct {
+                Some(direct) => {
+                    let direct = direct.parse::<DeviceAddress>()?;
+                    (address.of_jetkvm(), Some(direct.of_os_services()))
+                }
+                None => (address, None),
+            };
+            expect_that!(found.address, eq(&address), "{target}");
+            expect_that!(found.direct, eq(&direct), "{target}");
             expect_that!(
                 found.place.connection.as_deref(),
                 eq(connection),

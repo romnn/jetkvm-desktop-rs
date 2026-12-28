@@ -31,6 +31,7 @@ Taking port 80 whenever none is named finds only a JetKVM.
 - **With `direct`, both addresses mean one port each,** also without the question: 8080 for the direct one,
   as only OS Services is behind it, and 80 for the other, as only a JetKVM can stand in for it
   ([ADR 26](0026-one-way-to-the-target-is-in-use.md)).
+  They are still shown as they were given.
 
 ## Consequences
 
@@ -38,8 +39,6 @@ Taking port 80 whenever none is named finds only a JetKVM.
   where nothing answers.
 - A machine that the search found is in the list only as the connection that names it, with or without a
   port, by its IP address, its full name on the tailnet or its short one.
-- The side window shows the address of a JetKVM beside a direct connection with its port, such as
-  `jetkvm:80`.
 - A device at any other port needs that port in its address.
 
 ## References

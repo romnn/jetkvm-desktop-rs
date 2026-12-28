@@ -18,14 +18,16 @@ pub(crate) const OS_SERVICES_PORT: u16 = 8080;
 /// It parses from a host name or IP address with an optional port, such as `office`,
 /// `192.168.1.50:8080` or `2001:db8::1`, or from the URL of the device's web page, such as
 /// `http://jetkvm.local/`, whose path it ignores.
-/// It displays in the same way, with the port only when it names one.
+/// It displays as the host, with the port only when one was given.
 ///
 /// Without a port, it can be that of a JetKVM or of OS Services, and each connection finds out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceAddress {
     /// The host name or IP address, an IPv6 address in brackets.
     pub(crate) host: String,
-    /// The one port that the address names, or every port where a device can be.
+    /// The port that was given with it.
+    pub(crate) given_port: Option<u16>,
+    /// Every port where the device can be.
     pub(crate) ports: Vec<u16>,
 }
 
@@ -44,15 +46,8 @@ impl DeviceAddress {
 
     fn or_port(self, port: u16) -> Self {
         Self {
-            ports: vec![self.named_port().unwrap_or(port)],
-            host: self.host,
-        }
-    }
-
-    fn named_port(&self) -> Option<u16> {
-        match *self.ports {
-            [port] => Some(port),
-            _ => None,
+            ports: vec![self.given_port.unwrap_or(port)],
+            ..self
         }
     }
 
@@ -63,9 +58,12 @@ impl DeviceAddress {
         self.host == found.host && found.ports.iter().all(|port| self.ports.contains(port))
     }
 
-    /// Returns the one place that the address names, or `None` when it names no port.
+    /// Returns the one place where the device can be, or `None` when there are several.
     pub(crate) fn endpoint(&self) -> Option<Endpoint> {
-        self.named_port().map(|port| self.at(port))
+        match *self.ports {
+            [port] => Some(self.at(port)),
+            _ => None,
+        }
     }
 
     /// Returns every place where the device can be.
@@ -83,7 +81,7 @@ impl DeviceAddress {
 
 impl fmt::Display for DeviceAddress {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.named_port() {
+        match self.given_port {
             Some(port) => write!(formatter, "{}:{port}", self.host),
             None => formatter.write_str(&self.host),
         }
@@ -135,15 +133,18 @@ impl FromStr for DeviceAddress {
         }
         // An http URL always has a host.
         let host = url.host_str().ok_or(ParseError::EmptyHost)?;
-        let ports = match checked.port_u16() {
+        let given_port = checked.port_u16();
+        if given_port == Some(0) {
             // No server can be there, and connecting to it would go to port 80.
-            Some(0) => return Err(ParseError::InvalidPort.into()),
-            Some(port) => vec![port],
-            None => vec![JETKVM_PORT, OS_SERVICES_PORT],
-        };
+            return Err(ParseError::InvalidPort.into());
+        }
         let address = Self {
             host: host.to_owned(),
-            ports,
+            given_port,
+            ports: match given_port {
+                Some(port) => vec![port],
+                None => vec![JETKVM_PORT, OS_SERVICES_PORT],
+            },
         };
         // The url crate decodes a percent-encoded host, which can bring back a character, such
         // as `"`, that the requests to the device cannot carry.
@@ -188,6 +189,7 @@ impl From<Endpoint> for DeviceAddress {
     fn from(endpoint: Endpoint) -> Self {
         Self {
             host: endpoint.host,
+            given_port: Some(endpoint.port),
             ports: vec![endpoint.port],
         }
     }
@@ -277,8 +279,13 @@ mod tests {
         ] {
             let address = input.parse::<DeviceAddress>()?;
             assert_that!(places(address.clone()), eq(&any), "{input}");
-            assert_that!(places(address.clone().of_jetkvm()), eq(&[jetkvm]));
-            assert_that!(places(address.of_os_services()), eq(&[os_services]));
+            for (only, place) in [
+                (address.clone().of_jetkvm(), jetkvm),
+                (address.of_os_services(), os_services),
+            ] {
+                assert_that!(only.to_string(), eq(input));
+                assert_that!(places(only), eq(&[place]), "{input}");
+            }
         }
         Ok(())
     }
