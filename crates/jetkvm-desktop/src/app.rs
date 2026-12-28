@@ -99,6 +99,8 @@ pub struct App {
     password: Password,
     /// What the current session's device reports, until its session ends.
     device_state: Option<watch::Receiver<DeviceState>>,
+    /// How its pointer looks, as the current session tells.
+    pointer_look: Option<watch::Receiver<pointer::Look>>,
     cursor: Cursor,
     /// The current session's statistics.
     statistics: Option<watch::Receiver<Option<Statistics>>>,
@@ -307,6 +309,7 @@ impl App {
             dialog: None,
             password: Password::default(),
             device_state: None,
+            pointer_look: None,
             cursor: Cursor::default(),
             statistics: None,
             video_state: VideoState::default(),
@@ -344,6 +347,7 @@ impl App {
     /// the next.
     fn forget_session(&mut self) {
         self.session = None;
+        self.pointer_look = None;
         self.cursor.take(&pointer::Look::Unknown);
         self.way = None;
         self.input_ready = false;
@@ -1107,8 +1111,12 @@ impl App {
 
     /// Takes how the pointer looks on the target, which a pass of egui shows without a draw.
     fn follow_pointer(&mut self) {
-        if let (Some(session), Some(view)) = (&self.session, &mut self.view) {
-            self.cursor.take(&session.pointer().borrow());
+        // Taking one again would hide the pointer that the user has moved since.
+        if let Some(look) = &mut self.pointer_look
+            && look.has_changed().unwrap_or(false)
+            && let Some(view) = &mut self.view
+        {
+            self.cursor.take(&look.borrow_and_update());
             view.passes.on_input(Instant::now());
         }
     }
@@ -1949,6 +1957,7 @@ impl App {
                 if self.playback.audio {
                     self.microphone.offer(session.clone());
                 }
+                self.pointer_look = Some(session.pointer());
                 self.session = Some(session);
                 self.follow_pointer();
                 self.input_ready = input_ready;

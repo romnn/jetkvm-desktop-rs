@@ -31,6 +31,10 @@ Only that arrow says where a click lands, as each click carries its position
 - **A pointer that is hidden there is hidden here until the hand moves.**
   So a program there can never take away what the user aims with.
 - **An unknown shape is the arrow.**
+- **Nothing confirms from which picture on the pointer is gone.**
+  While the capture or a TV changes that, the late pointer can show for a fraction of a second under the true
+  one, as version 1.0.0 shows it all the time.
+  A click lands under the true one throughout.
 
 ## Consequences
 

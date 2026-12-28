@@ -2690,9 +2690,14 @@ mod tests {
             // Other news of the TV, which asks for nothing.
             app.outlet.watched.send_replace(watched);
         }
+        let session = answering(&mut viewer, &mut 0, app.session(Way::Direct)).await?;
         viewer.notify("guestPointer", &json!({"hidden": true}));
-        app.next(|event| matches!(event, UserEvent::Pointer).then_some(()))
-            .await
+        // The window wakes for others before this one.
+        let hidden = |event| {
+            let is_hidden = *session.pointer().borrow() == pointer::Look::Hidden;
+            (matches!(event, UserEvent::Pointer) && is_hidden).then_some(())
+        };
+        app.next(hidden).await
     }
 
     /// Once OS Services had no picture, however shortly, one that was decoded before does not put the

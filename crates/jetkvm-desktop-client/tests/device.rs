@@ -584,13 +584,14 @@ async fn answer_pointer(viewer: &mut Viewer, known: bool) -> googletest::Result<
 
 /// The viewer hears how the pointer looks while it draws that, and no longer once a TV has it in the
 /// picture.
-/// What it cannot read changes nothing.
+/// One that it cannot read is not known.
 #[gtest]
 #[tokio::test]
 async fn the_look_of_the_pointer_is_followed() -> googletest::Result<()> {
     let mut device = Device::start(computer()).await?;
     let (client, mut viewer) = session(&mut device).await?;
     let mut pointer = client.session.pointer();
+    assert_that!(*pointer.borrow_and_update(), eq(&Look::Unknown));
     let (drawn, asked) = tokio::join!(
         pointer::draw(&client.session, true),
         answer_pointer(&mut viewer, true)
@@ -604,10 +605,11 @@ async fn the_look_of_the_pointer_is_followed() -> googletest::Result<()> {
     for (message, look) in [
         (json!({"x": 5, "y": 7, "png": "aW1hZ2U="}), &shape),
         (json!({"hidden": true}), &Look::Hidden),
+        (json!({"png": "?"}), &Look::Unknown),
+        (json!({"hidden": true}), &Look::Hidden),
         (json!({}), &Look::Unknown),
         (json!({"x": 5, "y": 7, "png": "aW1hZ2U=", "new": 1}), &shape),
     ] {
-        viewer.notify("guestPointer", &json!({"png": "?"}));
         viewer.notify("guestPointer", &message);
         within(pointer.changed()).await??;
         assert_that!(*pointer.borrow_and_update(), eq(look));

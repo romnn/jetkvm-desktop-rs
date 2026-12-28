@@ -17,6 +17,13 @@ use crate::graphics;
 /// The longest side of an image that is taken from the target.
 const MOST_PIXELS: u32 = 512;
 
+/// What both sides of a cursor are a multiple of.
+///
+/// A Wayland compositor can end the whole program over one that the scale of a display does not divide, or
+/// that is smaller than a point.
+/// Which scale counts there only winit knows, and this fits all of 1 to 4.
+const SIDE_STEP: u32 = 12;
+
 /// The cursor of the viewer's window, which egui sets over its panels.
 #[derive(Default)]
 pub struct Cursor {
@@ -123,7 +130,7 @@ impl Cursor {
             if cfg!(windows) || graphics::is_on_wayland(window) {
                 image.divide_by_alpha();
             }
-            self.fitted = Some((size, image.into_cursor(event_loop)));
+            self.fitted = Some((size, image.padded().into_cursor(event_loop)));
         }
         self.fitted.as_ref()?.1.clone()
     }
@@ -183,6 +190,15 @@ impl Image {
                 at(y, self.pixels.height(), height),
             ),
         }
+    }
+
+    /// Adds clear pixels on the right and at the bottom, up to the next [`SIDE_STEP`].
+    fn padded(self) -> Self {
+        let [width, height] = [self.pixels.width(), self.pixels.height()]
+            .map(|side| side.next_multiple_of(SIDE_STEP));
+        let mut pixels = RgbaImage::new(width, height);
+        imageops::replace(&mut pixels, &self.pixels, 0, 0);
+        Self { pixels, ..self }
     }
 
     fn divide_by_alpha(&mut self) {
@@ -256,6 +272,27 @@ mod tests {
             for Rgba([red, green, blue, alpha]) in scaled.pixels.pixels().copied() {
                 assert_that!((green, blue), eq((0, 0)));
                 assert_that!(red, eq(if alpha == 0 { 0 } else { 255 }));
+            }
+        }
+        Ok(())
+    }
+
+    /// The shape keeps its size and its place in an image that every Wayland compositor takes.
+    #[gtest]
+    fn a_cursor_has_sides_that_every_scale_divides() -> googletest::Result<()> {
+        let image = Image::read(&half_red()?)?;
+        for (size, sides) in [
+            ((1, 1), (12, 12)),
+            ((24, 13), (24, 24)),
+            ((67, 50), (72, 60)),
+        ] {
+            let resized = image.resized(size);
+            let padded = resized.clone().padded();
+            assert_that!(padded.pixels.dimensions(), eq(sides));
+            assert_that!(padded.hot_spot, eq(resized.hot_spot));
+            for (x, y, pixel) in padded.pixels.enumerate_pixels() {
+                let before = resized.pixels.get_pixel_checked(x, y);
+                assert_that!(pixel, eq(before.unwrap_or(&Rgba([0; 4]))));
             }
         }
         Ok(())

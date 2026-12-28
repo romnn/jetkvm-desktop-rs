@@ -841,10 +841,13 @@ impl Session {
     }
 
     /// Returns the cell of what the target's pointer looks like, once
-    /// [`pointer::draw`](crate::pointer::draw) has asked for that.
+    /// [`pointer::draw`](crate::pointer::draw) has asked for that; it starts with a change, like
+    /// [`Session::device_state`].
     #[must_use]
     pub fn pointer(&self) -> watch::Receiver<pointer::Look> {
-        self.pointer.subscribe()
+        let mut pointer = self.pointer.subscribe();
+        pointer.mark_changed();
+        pointer
     }
 
     /// Forgets how the target's pointer looked, as it is in the picture again.
@@ -1638,10 +1641,9 @@ impl Peer {
     /// Publishes the device's state if the notification `method` changes it.
     fn on_notification(&self, method: &str, params: Value) {
         if method == "guestPointer" {
-            match pointer::Look::parse(params) {
-                Ok(look) => drop(self.pointer.send_replace(look)),
-                Err(err) => tracing::warn!(%err, "the target's pointer was not understood"),
-            }
+            let look = pointer::Look::parse(params)
+                .inspect_err(|err| tracing::warn!(%err, "unexpected look of the pointer"));
+            self.pointer.send_replace(look.unwrap_or_default());
             return;
         }
         let mut applied = Ok(false);
