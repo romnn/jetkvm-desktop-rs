@@ -8,6 +8,8 @@ mod audio;
 mod clipboard;
 mod config;
 mod connection;
+#[cfg(windows)]
+mod error_window;
 mod graphics;
 mod guest;
 mod hud;
@@ -245,6 +247,15 @@ fn main() -> eyre::Result<()> {
         .display_location_section(false)
         .display_env_section(false)
         .install()?;
+    let result = run();
+    #[cfg(windows)]
+    if let Err(report) = &result {
+        error_window::show(report);
+    }
+    end(result.report() != ExitCode::SUCCESS)
+}
+
+fn run() -> eyre::Result<()> {
     // tungstenite logs the signaling upgrade request at trace level, and with it the login
     // cookie, so its handshake never logs.
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -268,7 +279,7 @@ fn main() -> eyre::Result<()> {
         }
     };
     runtime.shutdown_timeout(QUIT_PATIENCE);
-    end(result.report() != ExitCode::SUCCESS)
+    result
 }
 
 impl Options {
