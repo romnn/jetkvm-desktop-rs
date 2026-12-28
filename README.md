@@ -175,10 +175,10 @@ Nobody has used the viewer on [some of these systems](#not-tried-yet) yet.
    ```
 
    Choose the other computer under **Found**.
-   If it is not there, give its name in Tailscale and port 8080:
+   If it is not there, give its name in Tailscale:
 
    ```bash
-   jetkvm-desktop office:8080
+   jetkvm-desktop office
    ```
 
 If there is no picture, see
@@ -220,7 +220,7 @@ If macOS asks whether your terminal may find devices on your local network,
 Give both names, as the viewer cannot tell which computer a JetKVM is plugged into:
 
 ```bash
-jetkvm-desktop jetkvm --direct office:8080
+jetkvm-desktop jetkvm --direct office
 ```
 
 To keep them, name the connection in `~/.config/jetkvm-desktop/config.toml`, or
@@ -232,7 +232,7 @@ To keep them, name the connection in `~/.config/jetkvm-desktop/config.toml`, or
 address = "jetkvm"
 
 # The computer that it is plugged into
-direct = "office:8080"
+direct = "office"
 ```
 
 Then choose **office** in the window, or start it with `jetkvm-desktop office`.

@@ -311,7 +311,8 @@ impl Machines {
             .iter()
             .flat_map(|connection| &connection.known.addresses);
         let is_known = connected.any(|address| {
-            *address == machine.address || Some(address) == machine.by_name.as_ref()
+            let mut found = std::iter::once(&machine.address).chain(&machine.by_name);
+            found.any(|found| address.leads_to(found))
         });
         if is_known {
             return;
@@ -526,11 +527,12 @@ mod tests {
     use jetkvm_desktop_offscreen::Gpu;
     use std::path::Path;
 
-    fn machine(name: &str, address: &str, by_name: Option<&str>) -> eyre::Result<Machine> {
+    fn machine(name: &str, address: &str, by_name: &[&str]) -> eyre::Result<Machine> {
+        let by_name = by_name.iter().map(|name| name.parse());
         Ok(Machine {
             name: name.into(),
             address: address.parse()?,
-            by_name: by_name.map(str::parse).transpose()?,
+            by_name: by_name.collect::<std::result::Result<_, _>>()?,
             kind: if address.ends_with(":8080") {
                 Kind::Computer
             } else {
@@ -548,13 +550,14 @@ mod tests {
                 addresses: addresses.collect::<std::result::Result<_, _>>()?,
             })
         };
-        let office = known("office", &["192.0.2.50", "office.example.ts.net:8080"])?;
-        let mut machines = Machines::new(&[office, known("attic", &["192.0.2.60"])?]);
+        let office = known("office", &["192.0.2.50", "office:8080"])?;
+        let attic = known("attic", &["attic.example.ts.net"])?;
+        let mut machines = Machines::new(&[office, attic]);
         for connection in machines.connections.iter_mut().skip(1) {
             connection.reachable = Some(false);
         }
-        machines.add(machine("lab", "100.64.0.7:8080", None)?);
-        machines.add(machine("192.0.2.77", "192.0.2.77", None)?);
+        machines.add(machine("lab", "100.64.0.7:8080", &[])?);
+        machines.add(machine("192.0.2.77", "192.0.2.77:80", &[])?);
         Ok(machines)
     }
 
@@ -569,10 +572,15 @@ mod tests {
             machine(
                 "office",
                 "100.64.0.9:8080",
-                Some("office.example.ts.net:8080"),
+                &["office.example.ts.net:8080", "office:8080"],
             )?,
-            machine("192.0.2.50", "192.0.2.50", None)?,
-            machine("lab-renamed", "100.64.0.7:8080", None)?,
+            machine("192.0.2.50", "192.0.2.50:80", &[])?,
+            machine(
+                "attic",
+                "100.64.0.10:8080",
+                &["attic.example.ts.net:8080", "attic:8080"],
+            )?,
+            machine("lab-renamed", "100.64.0.7:8080", &[])?,
         ] {
             machines.add(again);
         }
@@ -589,7 +597,7 @@ mod tests {
             let found = machines.found.iter();
             found.map(|found| machines.answers(found)).collect()
         };
-        let other = || machine("192.0.2.77", "192.0.2.77", None);
+        let other = || machine("192.0.2.77", "192.0.2.77:80", &[]);
 
         // The search that found both ends, and only one answers the next.
         machines.searches += 1;
@@ -599,7 +607,7 @@ mod tests {
         expect_that!(answers(&machines), elements_are![eq(&false), eq(&true)]);
 
         // Back in the search after that, before it is over
-        machines.add(machine("lab", "100.64.0.7:8080", None)?);
+        machines.add(machine("lab", "100.64.0.7:8080", &[])?);
         expect_that!(answers(&machines), elements_are![eq(&true), eq(&true)]);
         Ok(())
     }
@@ -615,7 +623,7 @@ mod tests {
         searched.searches = 1;
         let mut gone = machines()?;
         gone.searches = 1;
-        gone.add(machine("192.0.2.77", "192.0.2.77", None)?);
+        gone.add(machine("192.0.2.77", "192.0.2.77:80", &[])?);
         gone.searches = 2;
         let nothing = Machines {
             searches: 1,

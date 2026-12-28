@@ -152,20 +152,21 @@ impl Connection {
         struct Addressed {
             #[serde(deserialize_with = "address")]
             address: DeviceAddress,
-            #[serde(default, deserialize_with = "optional_address")]
+            #[serde(default, deserialize_with = "direct")]
             direct: Option<DeviceAddress>,
         }
 
         fn address<'de, D: Deserializer<'de>>(deserializer: D) -> Result<DeviceAddress, D::Error> {
-            String::deserialize(deserializer)?
-                .parse()
-                .map_err(D::Error::custom)
+            let text = String::deserialize(deserializer)?;
+            text.parse().map_err(D::Error::custom)
         }
 
-        fn optional_address<'de, D: Deserializer<'de>>(
+        fn direct<'de, D: Deserializer<'de>>(
             deserializer: D,
         ) -> Result<Option<DeviceAddress>, D::Error> {
-            address(deserializer).map(Some)
+            let text = String::deserialize(deserializer)?;
+            let address = DeviceAddress::of_os_services(&text);
+            address.map(Some).map_err(D::Error::custom)
         }
 
         let Addressed { address, direct } = from_document(DocumentMut::from(table.clone()))?;
@@ -422,7 +423,7 @@ mod tests {
 
         [connections.office]
         address = "192.168.1.50"
-        direct = "office.example.ts.net:8080"
+        direct = "office.example.ts.net"
         scaling = "area"
 
         [connections]
@@ -685,7 +686,7 @@ mod tests {
 
                 [connections.office]
                 address = "192.168.1.50"
-                direct = "office.example.ts.net:8080"
+                direct = "office.example.ts.net"
                 scaling = "area"
                 always-on-top = false
 

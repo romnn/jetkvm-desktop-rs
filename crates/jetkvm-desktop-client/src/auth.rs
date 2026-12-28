@@ -15,6 +15,7 @@ use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 
 use crate::address::DeviceAddress;
+use crate::discovery::{NotFound, locate};
 use crate::http;
 pub use crate::http::ExchangeError;
 
@@ -70,6 +71,9 @@ pub enum LoginError {
     /// The device did not answer in time.
     #[error("the device did not answer the login in time")]
     Timeout,
+    /// The address names no port, and no device answers there.
+    #[error(transparent)]
+    NotFound(#[from] NotFound),
     /// The address does not make a valid request.
     #[error("invalid device address")]
     Address(#[source] tungstenite::http::Error),
@@ -92,13 +96,14 @@ pub async fn login(address: &DeviceAddress, password: &str) -> Result<Login, Log
 }
 
 async fn log_in(address: &DeviceAddress, password: &str) -> Result<Login, LoginError> {
+    let device = locate(address).await?;
     let body = serde_json::json!({ "password": password }).to_string();
     let request = Request::post("/auth/login-local")
-        .header(HOST, address.to_string())
+        .header(HOST, device.to_string())
         .header(CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from(body)))
         .map_err(LoginError::Address)?;
-    let response = http::exchange(address, request, LOGIN_TIMEOUT).await?;
+    let response = http::exchange(&device, request, LOGIN_TIMEOUT).await?;
     match response.status() {
         StatusCode::OK => response
             .headers()

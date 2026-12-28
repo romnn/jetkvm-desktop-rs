@@ -70,16 +70,21 @@ struct Options {
     /// directory or the user's own `jetkvm-desktop/config.toml`.
     #[arg(short, long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
-    /// The name of a connection in the settings file, the address of a JetKVM, such as
-    /// `192.168.1.50` or the URL of its web page, `http://jetkvm.local/`, or that of a computer that
-    /// runs OS Services, such as `office.example.ts.net:8080`.
-    /// Without it, a window lists the machines that it finds.
+    /// The name of a connection in the settings file, or the address of a computer that runs OS
+    /// Services, such as `office`, or of a JetKVM, such as `jetkvm.local` or the URL of its web page.
+    /// Without a port, either is found at its own, 8080 or 80.
+    /// Without an address, a window lists the machines that it finds.
     #[arg(env = "JETKVM_ADDRESS")]
     address: Option<String>,
-    /// The address of OS Services on the computer behind the JetKVM, such as
-    /// `office.example.ts.net:8080`, for a direct connection that the JetKVM stands in for
-    /// whenever it fails.
-    #[arg(long, value_name = "ADDRESS", requires = "address")]
+    /// The address of OS Services on the computer behind the JetKVM, such as `office`, for a direct
+    /// connection that the JetKVM stands in for whenever it fails; its port is 8080 unless the
+    /// address names another.
+    #[arg(
+        long,
+        value_name = "ADDRESS",
+        requires = "address",
+        value_parser = DeviceAddress::of_os_services
+    )]
     direct: Option<DeviceAddress>,
     /// Shows a heads-up display of the stream's frame rates, latency and network
     /// statistics in a corner of the video, and of the device's temperature, load and

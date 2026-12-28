@@ -49,10 +49,8 @@ enum MachineCommand {
     },
     /// Opens the target's shell in this terminal, which needs OS Services on the target.
     Terminal {
-        /// The name of a connection in the settings file, or the device's address, such as
-        /// `192.168.1.50`, `jetkvm.local:8080` or the URL of its web page,
-        /// `http://jetkvm.local/`; or that of a target that runs OS Services without a JetKVM,
-        /// such as `office.example.ts.net:8080`.
+        /// The name of a connection in the settings file, or the address of a JetKVM or of a target
+        /// that runs OS Services itself, such as `jetkvm.local` or `office`.
         address: String,
     },
 }
@@ -60,7 +58,7 @@ enum MachineCommand {
 #[derive(Debug, clap::Args)]
 struct ActionOptions {
     /// The name of a connection in the settings file, or the device's address, such as
-    /// `192.168.1.50`, `jetkvm.local:8080` or the URL of its web page, `http://jetkvm.local/`.
+    /// `jetkvm.local` or the URL of its web page, `http://jetkvm.local/`.
     address: String,
     /// Sends without asking, which is required without a terminal.
     #[arg(long)]

@@ -40,10 +40,10 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{self, Message};
 
-use crate::address::DeviceAddress;
+use crate::address::{DeviceAddress, Endpoint};
 use crate::audio::{AudioCodec, EncodedAudio};
 use crate::auth::Login;
-use crate::discovery::Kind;
+use crate::discovery::{Kind, NotFound, locate};
 use crate::guest::VideoRate;
 use crate::hid::{ClientMessage, DeviceMessage};
 use crate::http;
@@ -71,9 +71,9 @@ pub use self::statistics::{ReceiverReport, Statistics, VideoStatistics};
 
 type WebSocket = tokio_tungstenite::WebSocketStream<TcpStream>;
 
-/// How long each step of setting a session up may take: resolving the address, opening
-/// signaling, each signaling exchange, ICE and DTLS, opening the HID channel and its
-/// handshake.
+/// How long each step of setting a session up may take: finding the port that the address leaves
+/// open, resolving the address, opening signaling, each signaling exchange, ICE and DTLS, opening
+/// the HID channel and its handshake.
 ///
 /// [`Session::connect`] states this value in its documentation.
 const SETUP_STEP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -346,11 +346,14 @@ fn one_line(text: &str) -> String {
 /// A session that could not be established.
 #[derive(Debug, thiserror::Error)]
 pub enum ConnectError {
+    /// The address names no port, and no device answers there.
+    #[error(transparent)]
+    NotFound(#[from] NotFound),
     /// The device's address did not resolve.
-    #[error("failed to resolve {address}")]
+    #[error("failed to resolve {device}")]
     Resolve {
         /// The address.
-        address: DeviceAddress,
+        device: Endpoint,
         /// The cause.
         #[source]
         source: std::io::Error,
@@ -533,7 +536,7 @@ impl Setup {
 impl Session {
     /// Connects to a device and starts the session's task on the current tokio runtime.
     ///
-    /// Each step of the setup, from resolving the address to the HID handshake, must
+    /// Each step of the setup, from finding the device to the HID handshake, must
     /// finish within 10 seconds of the previous one.
     /// The steps after the answer run in the session's task, which ends with
     /// [`CloseReason::Disconnected`] when one stalls.
@@ -556,7 +559,10 @@ impl Session {
         audio: Option<SyncSender<EncodedAudio>>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<SessionEvent>), ConnectError> {
         let mut setup = Setup::start();
-        let addresses = setup.step(resolve(&options.address)).await?;
+        let device = setup
+            .step(async { Ok(locate(&options.address).await?) })
+            .await?;
+        let addresses = setup.step(resolve(&device)).await?;
 
         // Signaling: the device speaks first.
         // The WebSocket handshake's future is large and runs once, so it lives on the heap
@@ -564,7 +570,7 @@ impl Session {
         let mut socket = setup
             .step(Box::pin(open_signaling(
                 addresses,
-                &options.address,
+                &device,
                 options.login.as_ref(),
             )))
             .await?;
@@ -1788,10 +1794,10 @@ fn peer_connection(
     Ok(rtc)
 }
 
-async fn resolve(address: &DeviceAddress) -> Result<Vec<SocketAddr>, ConnectError> {
-    let resolved = http::resolve(address).await;
+async fn resolve(device: &Endpoint) -> Result<Vec<SocketAddr>, ConnectError> {
+    let resolved = http::resolve(device).await;
     resolved.map_err(|source| ConnectError::Resolve {
-        address: address.clone(),
+        device: device.clone(),
         source,
     })
 }
@@ -1800,10 +1806,10 @@ async fn resolve(address: &DeviceAddress) -> Result<Vec<SocketAddr>, ConnectErro
 /// cookie for a device with a password.
 async fn open_signaling(
     resolved: Vec<SocketAddr>,
-    address: &DeviceAddress,
+    device: &Endpoint,
     login: Option<&Login>,
 ) -> Result<WebSocket, ConnectError> {
-    let mut request = format!("ws://{address}/webrtc/signaling/client").into_client_request()?;
+    let mut request = format!("ws://{device}/webrtc/signaling/client").into_client_request()?;
     if let Some(login) = login {
         request.headers_mut().insert(COOKIE, login.cookie.clone());
     }
@@ -2067,7 +2073,8 @@ mod tests {
     /// A link-local IPv6 address, at which the device takes no media, is not connected to.
     #[tokio::test]
     async fn a_link_local_address_is_left_out() -> googletest::Result<()> {
-        let resolved = resolve(&"fe80::1".parse()?).await;
+        let address = "[fe80::1]:80".parse::<DeviceAddress>()?;
+        let resolved = resolve(&address.endpoint().or_fail()?).await;
         assert_that!(
             resolved,
             err(matches_pattern!(ConnectError::Resolve { .. }))
@@ -2083,11 +2090,8 @@ mod tests {
         close_code: u16,
     ) -> googletest::Result<(Result<DeviceSignal, ConnectError>, Option<HeaderValue>)> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let address = listener
-            .local_addr()?
-            .to_string()
-            .parse::<DeviceAddress>()?;
-        let device = tokio::spawn(async move {
+        let address = DeviceAddress::from(listener.local_addr()?);
+        let stand_in = tokio::spawn(async move {
             let (stream, _) = listener.accept().await?;
             let mut cookie = None;
             let upgraded = tokio_tungstenite::accept_hdr_async(
@@ -2110,12 +2114,13 @@ mod tests {
         let login = Login {
             cookie: HeaderValue::from_static("authToken=7d2e"),
         };
-        let resolved = resolve(&address).await?;
-        let signal = match open_signaling(resolved, &address, Some(&login)).await {
+        let device = address.endpoint().or_fail()?;
+        let resolved = resolve(&device).await?;
+        let signal = match open_signaling(resolved, &device, Some(&login)).await {
             Ok(mut socket) => next_signal(&mut socket).await,
             Err(err) => Err(err),
         };
-        Ok((signal, device.await??))
+        Ok((signal, stand_in.await??))
     }
 
     /// The upgrade carries the login's cookie, and a device that ends the login while the
