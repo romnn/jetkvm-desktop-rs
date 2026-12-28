@@ -27,6 +27,17 @@ pub(super) const MOTION_INTERVAL: Duration = Duration::from_micros(16_667);
 /// An earlier one could type the character of a slow tap twice.
 const REPEAT_DELAY: Duration = Duration::from_millis(500);
 
+/// The interval at which held keys are kept down, from the firmware's keep-alive check.
+pub(super) const KEEP_ALIVE_INTERVAL: Duration = Duration::from_millis(50);
+
+/// How long the app's word that the keys are held counts, after which the target lets go of them.
+///
+/// An app that stands still does not hear of a release, and by default most systems repeat a key once
+/// it is down for 500 ms, so a tap has to end well before that.
+/// A held key has to outlast the short stops of daily use: configuring a surface again takes 10 to
+/// 25 ms, and took up to 110 ms on a GTX 1080.
+const HOLD_LIMIT: Duration = Duration::from_millis(200);
+
 /// HID reports waiting for SCTP, in the order they were admitted.
 ///
 /// The session's handles admit reports from the app's thread and its task hands them to
@@ -47,6 +58,12 @@ struct Waiting {
     overflowed: bool,
     /// The buttons the last pointer report admitted leaves held.
     buttons: MouseButtons,
+    /// The ordinary keys the app holds after the reports admitted, and when it pressed each.
+    keys: HashMap<KeyUsage, Instant>,
+    /// Up to when the app last said that it sent every key release.
+    confirmed: Option<Instant>,
+    /// The ordinary keys the device last reported as down.
+    reported: Vec<KeyUsage>,
     /// When SCTP took the last pointer report.
     pointer_sent: Option<Instant>,
     /// When the move the last flush held back for [`MOTION_INTERVAL`] may go out.
@@ -62,9 +79,9 @@ struct Queued {
 }
 
 impl Waiting {
-    /// Queues or merges `message`, or refuses it when the queue is full; returns whether
-    /// the session's task has something new to act on.
-    fn admit(&mut self, message: ClientMessage) -> bool {
+    /// Queues or merges the `message` made at `now`, or refuses it when the queue is full; returns
+    /// whether the session's task has something new to act on.
+    fn admit(&mut self, message: ClientMessage, now: Instant) -> bool {
         if !self.open {
             tracing::debug!(?message, "input outside a ready session dropped");
             return false;
@@ -77,6 +94,13 @@ impl Waiting {
             }
             _ => false,
         };
+        track_keys(&mut self.keys, &message, now);
+        self.queue(message, motion);
+        true
+    }
+
+    /// Queues `message`, or merges a `motion` into the one that waits last.
+    fn queue(&mut self, message: ClientMessage, motion: bool) {
         if motion
             && let ClientMessage::Pointer { x, y, .. } = message
             && let Some(Queued {
@@ -97,7 +121,6 @@ impl Waiting {
         } else {
             self.reports.push_back(Queued { message, motion });
         }
-        true
     }
 
     /// When the waiting move may go out, if a move waits alone for [`MOTION_INTERVAL`] to pass
@@ -125,8 +148,6 @@ pub(super) struct InputState {
     modifiers: Modifiers,
     buttons: MouseButtons,
     position: Option<(AbsoluteCoordinate, AbsoluteCoordinate)>,
-    /// The ordinary keys the device last reported as down.
-    reported: Vec<KeyUsage>,
 }
 
 /// The usages of the eight modifier keys, from left control to right GUI, in the order of
@@ -141,7 +162,7 @@ impl HidQueue {
     /// the end of the queue; every other report, button changes included, keeps its place.
     /// A report that finds the queue full is dropped and ends the session.
     pub(super) fn admit(&self, message: ClientMessage) {
-        if self.waiting.lock().admit(message) {
+        if self.waiting.lock().admit(message, Instant::now()) {
             self.admitted.notify_one();
         }
     }
@@ -169,18 +190,62 @@ impl HidQueue {
         });
     }
 
-    /// Keeps the keys `delivered` holds down on the target, and presses those again that the
-    /// device let go of, as it does when the network holds the keep-alives back.
+    /// Whether the app holds ordinary keys, which the target lets go of unless they are kept alive.
+    pub(super) fn keys_held(&self) -> bool {
+        !self.waiting.lock().keys.is_empty()
+    }
+
+    /// Takes the app's word that it sent every key release up to `seen`, and returns when to say so
+    /// again, if it holds an ordinary key.
+    pub(super) fn confirm_keys(&self, seen: Instant) -> Option<Instant> {
+        let mut waiting = self.waiting.lock();
+        waiting.confirmed = waiting.confirmed.max(Some(seen));
+        (!waiting.keys.is_empty()).then(|| seen + KEEP_ALIVE_INTERVAL)
+    }
+
+    /// Takes the device's report of the ordinary keys it holds.
+    pub(super) fn set_reported(&self, keys: Vec<KeyUsage>) {
+        self.waiting.lock().reported = keys;
+    }
+
+    /// Keeps the keys that the app holds down on the target, and presses those again that the device
+    /// let go of, as it does when the network holds the keep-alives back.
     ///
-    /// Such a press goes ahead of the waiting reports, which may have a release of the same key.
+    /// The target lets go of an ordinary key that the app has neither pressed nor confirmed for
+    /// [`HOLD_LIMIT`], and it is pressed again too once the app confirms it.
+    /// A modifier stays down until its release, as it repeats nothing.
     pub(super) fn keep_alive(&self, delivered: &InputState, now: Instant) {
-        for (&key, &pressed) in &delivered.keys {
-            if !delivered.reported.contains(&key) && now.duration_since(pressed) >= REPEAT_DELAY {
-                tracing::debug!(?key, "the device let go of a held key; pressing it again");
-                self.push_front(ClientMessage::Keypress { key, pressed: true });
+        let mut waiting = self.waiting.lock();
+        // Another key that the app pressed since says nothing of this one, whose release can come next.
+        let counts_as_held = |pressed: Instant| {
+            let said = waiting.confirmed.map_or(pressed, |at| at.max(pressed));
+            now.saturating_duration_since(said) < HOLD_LIMIT
+        };
+        let mut reports = Vec::new();
+        for (&key, &pressed_here) in &waiting.keys {
+            let pressed_there = delivered.keys.get(&key);
+            if counts_as_held(pressed_here) {
+                let is_down = pressed_there.is_some() && waiting.reported.contains(&key);
+                let last_press = *pressed_there.unwrap_or(&pressed_here);
+                if !is_down && now.duration_since(last_press) >= REPEAT_DELAY {
+                    tracing::debug!(?key, "the target let go of a held key; pressing it again");
+                    reports.push(ClientMessage::Keypress { key, pressed: true });
+                }
+            } else if pressed_there.is_some() {
+                tracing::debug!(?key, "the app stands still; letting go of a key");
+                reports.push(ClientMessage::Keypress {
+                    key,
+                    pressed: false,
+                });
             }
         }
-        self.admit(ClientMessage::KeypressKeepAlive);
+        if waiting.keys.values().copied().any(counts_as_held) {
+            reports.push(ClientMessage::KeypressKeepAlive);
+        }
+        for report in reports {
+            waiting.queue(report, false);
+        }
+        self.admitted.notify_one();
     }
 
     /// Starts admitting the app's reports, once the HID handshake completed.
@@ -250,7 +315,6 @@ impl HidQueue {
             modifiers,
             buttons,
             position,
-            reported: _,
         } = delivered;
         let keyboard = (!keys.is_empty() || *modifiers != Modifiers::default()).then(|| {
             ClientMessage::KeyboardReport {
@@ -276,22 +340,33 @@ impl HidQueue {
             })
             .collect();
         waiting.buttons = MouseButtons::default();
+        waiting.keys.clear();
+    }
+}
+
+/// Updates `keys`, the ordinary keys held and when each was pressed, with a `message` from `now`.
+fn track_keys(keys: &mut HashMap<KeyUsage, Instant>, message: &ClientMessage, now: Instant) {
+    match message {
+        ClientMessage::Keypress { key, .. } if MODIFIER_USAGES.contains(&key.0) => {}
+        ClientMessage::Keypress { key, pressed: true } => {
+            keys.insert(*key, now);
+        }
+        ClientMessage::Keypress {
+            key,
+            pressed: false,
+        } => {
+            keys.remove(key);
+        }
+        ClientMessage::KeyboardReport { keys: held, .. } => {
+            *keys = held.iter().map(|key| (*key, now)).collect();
+        }
+        _ => {}
     }
 }
 
 impl InputState {
-    /// Whether ordinary keys are held on the target, which the firmware releases unless
-    /// kept alive.
-    pub(super) fn keys_held(&self) -> bool {
-        !self.keys.is_empty()
-    }
-
-    /// Takes the device's report of the ordinary keys it holds.
-    pub(super) fn set_reported(&mut self, keys: Vec<KeyUsage>) {
-        self.reported = keys;
-    }
-
     fn apply(&mut self, message: &ClientMessage, now: Instant) {
+        track_keys(&mut self.keys, message, now);
         match message {
             ClientMessage::Keypress { key, pressed } => {
                 if let Some(bit) = key.0.checked_sub(*MODIFIER_USAGES.start())
@@ -303,16 +378,9 @@ impl InputState {
                     } else {
                         self.modifiers.0 & !mask
                     };
-                } else if *pressed {
-                    self.keys.insert(*key, now);
-                } else {
-                    self.keys.remove(key);
                 }
             }
-            ClientMessage::KeyboardReport { modifiers, keys } => {
-                self.modifiers = *modifiers;
-                self.keys = keys.iter().map(|key| (*key, now)).collect();
-            }
+            ClientMessage::KeyboardReport { modifiers, .. } => self.modifiers = *modifiers,
             ClientMessage::Pointer { x, y, buttons } => {
                 self.buttons = *buttons;
                 self.position = Some((*x, *y));
@@ -507,12 +575,12 @@ mod tests {
         let now = Instant::now();
         let result: Result<bool, &str> = queue.flush(&mut delivered, now, |_| Err("broken"));
         assert_that!(result, err(eq("broken")));
-        assert_that!(delivered.keys_held(), eq(false));
+        assert_that!(delivered.keys, is_empty());
 
         // The next flush sends the refused press, and only then does the target hold it.
         let result: Result<bool, &str> = queue.flush(&mut delivered, now, |_| Ok(true));
         assert_that!(result, ok(eq(true)));
-        assert_that!(delivered.keys_held(), eq(true));
+        assert_that!(delivered.keys, len(eq(1)));
     }
 
     /// A report that finds the queue full is dropped and ends the session, instead of the
@@ -534,39 +602,157 @@ mod tests {
         );
     }
 
-    /// A held key the device let go of is pressed again once the target would repeat it, ahead of
-    /// its waiting release, while a key the device still holds is only kept alive.
+    /// Returns the press or release of the `key`.
+    fn keypress(key: KeyUsage, pressed: bool) -> ClientMessage {
+        ClientMessage::Keypress { key, pressed }
+    }
+
+    /// Returns what goes out at the interval at which held keys are kept down, `after` the `start`.
+    fn kept_alive(
+        queue: &HidQueue,
+        delivered: &mut InputState,
+        start: Instant,
+        after: Duration,
+    ) -> Vec<Vec<u8>> {
+        let now = start + after;
+        queue.keep_alive(delivered, now);
+        take_all(queue, delivered, now)
+    }
+
+    /// A held key the device let go of is pressed again once the target would repeat it, while a key
+    /// the device still holds is only kept alive.
     #[test]
     fn a_key_the_device_let_go_of_is_pressed_again() {
         let [lost, held] = [0x04, 0x05].map(KeyUsage);
-        let keypress = |key, pressed| ClientMessage::Keypress { key, pressed };
         let keep_alive = ClientMessage::KeypressKeepAlive.encode();
         let mut delivered = InputState::default();
         let queue = open_queue(&mut delivered);
-        let start = Instant::now();
         queue.admit(keypress(lost, true));
         queue.admit(keypress(held, true));
+        let start = Instant::now();
         take_all(&queue, &mut delivered, start);
-        delivered.set_reported(vec![held]);
+        queue.set_reported(vec![held]);
 
         // A tap may still end, which must not type twice.
-        let tap = start + Duration::from_millis(200);
-        queue.keep_alive(&delivered, tap);
+        let tap = Duration::from_millis(200);
+        queue.confirm_keys(start + tap);
         assert_that!(
-            take_all(&queue, &mut delivered, tap),
+            kept_alive(&queue, &mut delivered, start, tap),
             eq(&vec![keep_alive.clone()])
         );
 
-        let repeat = start + REPEAT_DELAY;
-        queue.admit(keypress(lost, false));
-        queue.keep_alive(&delivered, repeat);
+        queue.confirm_keys(start + REPEAT_DELAY);
         assert_that!(
-            take_all(&queue, &mut delivered, repeat),
-            eq(&vec![
-                keypress(lost, true).encode(),
-                keypress(lost, false).encode(),
-                keep_alive,
-            ])
+            kept_alive(&queue, &mut delivered, start, REPEAT_DELAY),
+            eq(&vec![keypress(lost, true).encode(), keep_alive])
         );
+    }
+
+    /// While the app stands still, the target lets go of an ordinary key before it would repeat it,
+    /// and keeps a modifier, which repeats nothing.
+    ///
+    /// Back after a short time and with the key still down, the app has it pressed again; a tap whose
+    /// release it only hears of then is over.
+    #[test]
+    fn an_app_that_stands_still_holds_no_key() {
+        let [key, shift] = [0x04, 0xE1].map(KeyUsage);
+        let millis = Duration::from_millis;
+        for still_held in [true, false] {
+            let mut delivered = InputState::default();
+            let queue = open_queue(&mut delivered);
+            queue.admit(keypress(shift, true));
+            queue.admit(keypress(key, true));
+            let start = Instant::now();
+            take_all(&queue, &mut delivered, start);
+            queue.set_reported(vec![key]);
+
+            // A short stop, as when the window changes its size, lets go of nothing.
+            for after in [50, 100, 150].map(millis) {
+                assert_that!(
+                    kept_alive(&queue, &mut delivered, start, after),
+                    eq(&vec![ClientMessage::KeypressKeepAlive.encode()])
+                );
+            }
+            // Longer, and nothing says that the key is held.
+            assert_that!(
+                kept_alive(&queue, &mut delivered, start, millis(200)),
+                eq(&vec![keypress(key, false).encode()])
+            );
+            queue.set_reported(Vec::new());
+            assert_that!(
+                kept_alive(&queue, &mut delivered, start, millis(600)),
+                is_empty()
+            );
+
+            // What the app did just before it stood still was not the last that happened.
+            queue.confirm_keys(start + millis(10));
+            assert_that!(
+                kept_alive(&queue, &mut delivered, start, millis(650)),
+                is_empty()
+            );
+            if still_held {
+                queue.confirm_keys(start + millis(660));
+                assert_that!(
+                    kept_alive(&queue, &mut delivered, start, millis(700)),
+                    eq(&vec![
+                        keypress(key, true).encode(),
+                        ClientMessage::KeypressKeepAlive.encode()
+                    ])
+                );
+            } else {
+                queue.admit(keypress(key, false));
+                assert_that!(
+                    take_all(&queue, &mut delivered, start + millis(660)),
+                    eq(&vec![keypress(key, false).encode()])
+                );
+                assert_that!(queue.keys_held(), eq(false));
+            }
+        }
+    }
+
+    /// A key whose release waits in an app that stood still is not pressed again when another key event
+    /// comes before that release, as in fast typing.
+    #[test]
+    fn another_key_does_not_confirm_the_first() {
+        let [first, second, shift] = [0x04, 0x05, 0xE1].map(KeyUsage);
+        let millis = Duration::from_millis;
+        for (other, kept) in [
+            (
+                keypress(second, true),
+                vec![ClientMessage::KeypressKeepAlive.encode()],
+            ),
+            (keypress(shift, false), Vec::new()),
+        ] {
+            let mut delivered = InputState::default();
+            let queue = open_queue(&mut delivered);
+            let start = Instant::now();
+            let admit = |message, after| {
+                queue.waiting.lock().admit(message, start + millis(after));
+            };
+            admit(keypress(shift, true), 0);
+            admit(keypress(first, true), 0);
+            take_all(&queue, &mut delivered, start);
+            assert_that!(
+                kept_alive(&queue, &mut delivered, start, millis(200)),
+                eq(&vec![keypress(first, false).encode()])
+            );
+
+            // The app is back, and the connection has its turn between the two events.
+            admit(other.clone(), 900);
+            let mut expected = vec![other.encode()];
+            expected.extend(kept.clone());
+            assert_that!(
+                kept_alive(&queue, &mut delivered, start, millis(910)),
+                eq(&expected)
+            );
+            admit(keypress(first, false), 920);
+            queue.confirm_keys(start + millis(900));
+            let mut expected = vec![keypress(first, false).encode()];
+            expected.extend(kept);
+            assert_that!(
+                kept_alive(&queue, &mut delivered, start, millis(930)),
+                eq(&expected)
+            );
+        }
     }
 }

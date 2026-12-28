@@ -71,7 +71,7 @@ use self::computer::Known;
 pub use self::computer::{
     Acquaintance, Destination, Expected, PairError, PairOptions, PairedAt, pair,
 };
-use self::input::{HidQueue, InputState};
+use self::input::{HidQueue, InputState, KEEP_ALIVE_INTERVAL};
 use self::intake::Arrivals;
 pub use self::intake::{Intake, LATENCY_LOG};
 use self::statistics::Collector;
@@ -147,9 +147,6 @@ const MAX_POLL_WAIT: Duration = Duration::from_secs(60);
 
 /// Largest UDP datagram accepted from the peer without truncation.
 const UDP_BUFFER_BYTES: usize = 65_536;
-
-/// The interval at which held keys are kept down, from the firmware's keep-alive check.
-const KEEP_ALIVE_INTERVAL: Duration = Duration::from_millis(50);
 
 /// How often a session that collects [`Statistics`] reports them.
 const STATISTICS_INTERVAL: Duration = Duration::from_secs(1);
@@ -748,6 +745,16 @@ impl Session {
         self.hid.admit(message);
     }
 
+    /// Says that every key release up to `seen` was sent, and returns when to say so again, if a key
+    /// is held.
+    ///
+    /// The target lets go of the keys after a fifth of a second without this: a caller that stands
+    /// still does not hear of a release, and the target would begin to repeat the key.
+    #[must_use]
+    pub fn confirm_keys(&self, seen: Instant) -> Option<Instant> {
+        self.hid.confirm_keys(seen)
+    }
+
     /// Returns the codec the device agreed to take the user's voice in, `None` when it takes none.
     #[must_use]
     pub fn voice_codec(&self) -> Option<VoiceCodec> {
@@ -1161,7 +1168,7 @@ impl Peer {
                 .into_iter()
                 .flatten()
                 .fold(sleep_deadline, Instant::min);
-            let keys_held = self.delivered.keys_held();
+            let keys_held = self.hid.keys_held();
             let voice = self.voice.as_ref().map(|Carried(voice)| voice.clone());
             let result = tokio::select! {
                 received = udp.recv_from(buffer) => match received {
@@ -1604,7 +1611,7 @@ impl Peer {
                     }
                 }
                 Ok(DeviceMessage::KeysDown { keys, .. }) => {
-                    self.delivered.set_reported(keys);
+                    self.hid.set_reported(keys);
                 }
                 // The window does not show the target's LEDs, and the client starts no macros.
                 Ok(DeviceMessage::KeyboardLeds(_) | DeviceMessage::MacroState { .. }) => {}

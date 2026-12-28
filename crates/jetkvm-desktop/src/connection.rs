@@ -1148,6 +1148,9 @@ mod tests {
     /// The key that freezes a [`StandIn`].
     const FREEZE: u8 = 0x48;
 
+    /// The key that a test holds, as any but a modifier goes up unless a window says that it is down.
+    const SHIFT: u8 = 0xe1;
+
     /// The key of every computer here, which a viewer still knows after it was started again.
     static KEY: LazyLock<Arc<KeyPair>> = LazyLock::new(|| Arc::new(KeyPair::generate()));
 
@@ -1570,19 +1573,19 @@ mod tests {
         let mut app = App::connect(jetkvm.address, Some(direct.address))?;
 
         let session = app.session(Way::Direct).await?;
-        press(&session, 4);
+        press(&session, SHIFT);
         expect_that!(direct.next().await?, eq(&Seen::Viewer));
-        expect_that!(direct.next().await?, eq(&Seen::Key(4)));
+        expect_that!(direct.next().await?, eq(&Seen::Key(SHIFT)));
         jetkvm.sees(&Seen::VideoPaused(true)).await?;
 
         // OS Services goes, with a key held.
         let address = direct.stop();
         let session = app.session(Way::JetKvm).await?;
-        press(&session, 5);
+        press(&session, SHIFT);
         let after = [jetkvm.next().await?, jetkvm.next().await?];
         expect_that!(
             after,
-            unordered_elements_are![eq(&Seen::VideoPaused(false)), eq(&Seen::Key(5))]
+            unordered_elements_are![eq(&Seen::VideoPaused(false)), eq(&Seen::Key(SHIFT))]
         );
 
         // Power goes to the JetKVM.
