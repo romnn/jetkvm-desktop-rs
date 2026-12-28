@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use color_eyre::eyre;
 use jetkvm_desktop_cast::{
-    Cast, Codec, Event, Feed, Options, Picture, PinRequest, Sound, Status, Tv as Device,
+    Cast, Codec, Event, Feed, Options, Picture, PinRequest, Sound, Stage, Status, Tv as Device,
 };
 use jetkvm_desktop_client::audio::EncodedAudio;
 use jetkvm_desktop_client::session::{EncodedFrame, Tap, VideoCodec};
@@ -35,6 +35,17 @@ pub enum State {
     On(Status),
     /// It cannot run, and why.
     Failed(String),
+}
+
+impl State {
+    /// Whether a TV plays the stream.
+    pub fn plays(&self) -> bool {
+        let Self::On(status) = self else {
+            return false;
+        };
+        let stage = status.playing.as_ref().map(|playing| playing.stage);
+        stage == Some(Stage::Streaming)
+    }
 }
 
 /// What the connection has to do with the TVs.

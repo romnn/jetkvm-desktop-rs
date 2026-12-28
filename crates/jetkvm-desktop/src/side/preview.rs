@@ -7,12 +7,14 @@ use color_eyre::eyre;
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Ui, pos2};
 use jetkvm_desktop_cast::{Failure, PinRequest, Playing, Stage, Status as TvStatus, Tv, TvError};
 use jetkvm_desktop_client::guest::{Progress, VideoRate};
+use jetkvm_desktop_client::network::{Network, Road};
 use jetkvm_desktop_client::power::{Extension, Power, WakeOnLanDevice};
 use jetkvm_desktop_client::state::GuestInput;
 use jetkvm_desktop_offscreen::{Gpu, Target};
 use jetkvm_desktop_video::Scaling;
 
 use super::history::{History, Values};
+use super::path::{Flow, Path as Way, Source, Standby};
 use super::snapshot::{Absence, Picture, Snapshot, Stream, WayState, Ways};
 use super::theme;
 use super::view::View;
@@ -25,10 +27,10 @@ use crate::tv;
 use crate::ways::Preference;
 
 /// The side window's size, in points.
-const SIZE: [u16; 2] = [312, 790];
+const SIZE: [u16; 2] = [312, 834];
 
 /// The smallest size it can have.
-const LEAST_SIZE: [u16; 2] = [312, 420];
+const LEAST_SIZE: [u16; 2] = [312, 418];
 
 /// The pixels to a point.
 const SCALE: u8 = 2;
@@ -124,6 +126,160 @@ fn history(state: State, start: Instant) -> History {
     history
 }
 
+/// The way the picture takes in `state`, in a tailnet over the internet.
+fn path(state: State) -> Way {
+    const NETWORK: Option<Network> = Some(Network::Tailscale(Some(Road::Internet)));
+    const PICTURE: Flow = Flow::Shown { on_tv: false };
+    let through = |source| Way::ThroughJetkvm {
+        network: NETWORK,
+        source,
+    };
+    match state {
+        State::ThroughJetkvm | State::OlderService => through(Source::Usb(PICTURE)),
+        State::Overheating => through(Source::Hdmi(PICTURE)),
+        State::Disconnected => Way::Disconnected {
+            through_jetkvm: true,
+        },
+        State::Normal
+        | State::SlowTarget
+        | State::SlowNetwork
+        | State::Late
+        | State::SlowClient
+        | State::WithoutJetkvm => Way::Direct {
+            network: NETWORK,
+            picture: PICTURE,
+            jetkvm: (state != State::WithoutJetkvm).then_some(Standby::Ready),
+        },
+    }
+}
+
+/// Every other way that the diagram has a drawing for, with the state that has its measurements.
+pub fn paths() -> Vec<(&'static str, State, Way)> {
+    use State::{Disconnected, Normal, OlderService, SlowNetwork, ThroughJetkvm, WithoutJetkvm};
+    let shown = Flow::Shown { on_tv: false };
+    let on_tv = Flow::Shown { on_tv: true };
+    let local = Some(Network::Local);
+    let tailnet = |road| Some(Network::Tailscale(road));
+    let internet = tailnet(Some(Road::Internet));
+    let relay = tailnet(Some(Road::Relay));
+    let direct = |network, picture, jetkvm| Way::Direct {
+        network,
+        picture,
+        jetkvm,
+    };
+    let through = |network, source| Way::ThroughJetkvm { network, source };
+    let ready = Some(Standby::Ready);
+    vec![
+        ("direct-local", WithoutJetkvm, direct(local, shown, None)),
+        (
+            "direct-unknown",
+            WithoutJetkvm,
+            direct(tailnet(None), shown, None),
+        ),
+        (
+            "direct-other",
+            WithoutJetkvm,
+            direct(Some(Network::Other), shown, None),
+        ),
+        ("direct-relay", SlowNetwork, direct(relay, shown, ready)),
+        (
+            "direct-tailnet-local",
+            Normal,
+            direct(tailnet(Some(Road::Local)), shown, ready),
+        ),
+        (
+            "direct-offline",
+            Normal,
+            direct(internet, shown, Some(Standby::Offline)),
+        ),
+        (
+            "direct-not-ready",
+            Normal,
+            direct(internet, shown, Some(Standby::NotReady)),
+        ),
+        ("direct-tv", WithoutJetkvm, direct(internet, on_tv, None)),
+        ("standby-tv", Normal, direct(internet, on_tv, ready)),
+        ("hdmi", OlderService, through(internet, Source::Hdmi(shown))),
+        (
+            "hdmi-tv",
+            OlderService,
+            through(internet, Source::Hdmi(on_tv)),
+        ),
+        ("usb-tv", ThroughJetkvm, through(local, Source::Usb(on_tv))),
+        (
+            "connecting",
+            Disconnected,
+            Way::Connecting {
+                through_jetkvm: false,
+            },
+        ),
+        (
+            "connecting-jetkvm",
+            Disconnected,
+            Way::Connecting {
+                through_jetkvm: true,
+            },
+        ),
+        (
+            "disconnected-direct",
+            Disconnected,
+            Way::Disconnected {
+                through_jetkvm: false,
+            },
+        ),
+        (
+            "no-signal",
+            Disconnected,
+            through(internet, Source::NoSignal),
+        ),
+        (
+            "screen-off",
+            Disconnected,
+            direct(internet, Flow::Missing, ready),
+        ),
+        (
+            "waiting",
+            Disconnected,
+            through(internet, Source::Unknown(Flow::Waiting)),
+        ),
+    ]
+}
+
+/// The window with this `path`.
+pub fn snapshot_of(state: State, path: Way, start: Instant) -> Snapshot {
+    let absence = |headline, text: &str| {
+        Stream::Absent(Absence {
+            headline,
+            text: text.into(),
+        })
+    };
+    let mut snapshot = snapshot(state, start);
+    snapshot.path = path;
+    match path {
+        Way::Connecting { .. } => {
+            snapshot.stream = absence("Connecting", "Waiting for an answer.");
+        }
+        Way::ThroughJetkvm {
+            source: Source::NoSignal,
+            ..
+        } => snapshot.stream = absence("No signal", "A key or a mouse move may wake it."),
+        _ if path.picture() == Some(Flow::Missing) => {
+            snapshot.stream = absence("No picture", "The screen is off.");
+        }
+        _ if path.picture() == Some(Flow::Waiting) => {
+            snapshot.stream = absence("Connected", "Waiting for a picture.");
+        }
+        _ if path.jetkvm_encodes() => {
+            snapshot.stream = Stream::Picture(Picture {
+                name: "1080p via HDMI".into(),
+                format: "1920 × 1080, 60 Hz, H.264".into(),
+            });
+        }
+        _ => {}
+    }
+    snapshot
+}
+
 pub fn snapshot(state: State, start: Instant) -> Snapshot {
     let offers = Power {
         extension: Some(Extension::Atx),
@@ -139,8 +295,6 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         history: history(state, start),
         stream: if connected {
             Stream::Picture(Picture {
-                from_hdmi: state == State::Overheating,
-                passed_on: matches!(state, State::ThroughJetkvm | State::OlderService),
                 name: match state {
                     State::Overheating => "1080p via HDMI",
                     State::ThroughJetkvm | State::OlderService => "4K via OS Services",
@@ -186,7 +340,8 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         decoder: Some("vulkan"),
         address: "192.168.1.50".into(),
         has_jetkvm: state != State::WithoutJetkvm,
-        target_encodes: !matches!(state, State::Overheating | State::Disconnected),
+        computer: "workbench".into(),
+        path: path(state),
         ways: None,
         device_problem: None,
         network_hint: None,
@@ -462,6 +617,32 @@ fn draw_the_side_window() -> eyre::Result<()> {
         write("confirmation", &[], &with_question(&normal))?;
         write("without-jetkvm", &[], &computer)?;
         write("settings-without-jetkvm", &[pos2(215.0, 22.0)], &computer)?;
+    }
+    Ok(())
+}
+
+/// Writes the first tab with every way of the picture, light and dark, to `target/side-window`.
+#[test]
+#[ignore = "draws on a GPU, for a person to look at"]
+fn draw_the_paths() -> eyre::Result<()> {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/side-window");
+    std::fs::create_dir_all(&directory)?;
+    let gpu = Gpu::new(wgpu::Features::empty())?;
+    let start = Instant::now();
+    let mut long = snapshot(State::Normal, start);
+    long.computer = "build-server-frankfurt-02.example.internal".into();
+    for (theme, name) in [(egui::Theme::Light, "light"), (egui::Theme::Dark, "dark")] {
+        let write = |size, what: &str, snapshot: &Snapshot| {
+            let file = directory.join(format!("{name}-path-{what}.png"));
+            let mut view = View::new();
+            draw(&gpu, &file, size, theme, &[], |ui, elapsed| {
+                view.show(ui, snapshot, start + elapsed);
+            })
+        };
+        for (what, state, path) in paths() {
+            write(SIZE, what, &snapshot_of(state, path, start))?;
+        }
+        write(LEAST_SIZE, "long-name", &long)?;
     }
     Ok(())
 }

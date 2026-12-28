@@ -27,6 +27,8 @@ pub struct Palette {
     pub floating: Color32,
     pub ink: Color32,
     pub quiet: Color32,
+    /// For what is not connected, weaker than any text.
+    pub idle: Color32,
     pub line: Color32,
     /// For whoever encodes the picture: the target or the JetKVM.
     pub encode: Color32,
@@ -50,6 +52,7 @@ const LIGHT: Palette = Palette {
     floating: Color32::WHITE,
     ink: Color32::from_rgb(0x1d, 0x1d, 0x1f),
     quiet: Color32::from_rgb(0x6e, 0x6e, 0x73),
+    idle: Color32::from_rgb(0xb9, 0xb9, 0xbe),
     line: Color32::from_rgba_premultiplied(0, 0, 0, 20),
     encode: Color32::from_rgb(0xea, 0xa8, 0x43),
     network: Color32::from_rgb(0xa7, 0x87, 0x91),
@@ -69,6 +72,7 @@ const DARK: Palette = Palette {
     floating: Color32::from_rgb(0x32, 0x32, 0x34),
     ink: Color32::from_rgb(0xf5, 0xf5, 0xf7),
     quiet: Color32::from_rgb(0x98, 0x98, 0x9d),
+    idle: Color32::from_rgb(0x5c, 0x5c, 0x60),
     line: Color32::from_rgba_premultiplied(20, 20, 20, 20),
     encode: Color32::from_rgb(0xec, 0xc1, 0x6c),
     network: Color32::from_rgb(0xc2, 0x8f, 0x9a),
@@ -106,6 +110,8 @@ pub enum Face {
     Semibold,
     /// Digits, each as wide as the others, so a number stands still while it counts.
     Number,
+    /// The same as strong as [`Self::Medium`].
+    MediumNumber,
     /// The large number at the top.
     Headline,
     Icon,
@@ -118,7 +124,7 @@ impl Face {
             Self::Medium => (FontFamily::Proportional, 500.0),
             Self::Semibold => (FontFamily::Proportional, 600.0),
             Self::Number => (FontFamily::Monospace, 400.0),
-            Self::Headline => (FontFamily::Monospace, 500.0),
+            Self::MediumNumber | Self::Headline => (FontFamily::Monospace, 500.0),
             Self::Icon => (FontFamily::Name(ICONS.into()), 300.0),
         };
         let mut format = TextFormat::simple(FontId::new(size, family), color);

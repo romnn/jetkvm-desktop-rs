@@ -36,7 +36,7 @@ The large number is then only called **Latency**, with **+ encode** beside it, a
 The bar has a **?** in the place of the missing one.
 That is so in two cases:
 
-- **OS Services does not say the time,** and **Target** says so.
+- **OS Services does not say the time,** and the section with the name of the computer says so.
   Version 1.0.0 never does, so [update it]({{< ref "/docs/run/update.md" >}}).
   A later one leaves the time out when it does not know it.
 - **The JetKVM captures the picture from HDMI,** and encodes it by itself without saying how long that takes.
@@ -56,11 +56,35 @@ On the right are two more:
 - **Where the picture comes from,** with its size: `4K direct`, `4K via OS Services` for one that OS Services captures and the JetKVM passes on, or `4K via HDMI`.
 - **The pictures a second,** such as `60 of 60 fps`: those that your window showed, of those that the other computer's picture has.
 
+## The way of the picture
+
+Below the latency, a small drawing shows the way that the picture takes now, from the other computer on the left to yours on the right:
+
+- **The thick line** is the way in use.
+  Through a JetKVM, that stands in the middle, with **HDMI** or **USB** on the cable from the computer: HDMI when the JetKVM captures the picture, and USB when OS Services on the computer does.
+- **A thin line** with **JetKVM standby** is the way that takes over when the direct one fails.
+- **The yellow device** encodes the picture, and the purple one decodes it, as in the bar below.
+- **Gray** is cut off, such as a JetKVM with **JetKVM offline**, or a computer whose screen is off.
+- **Red** is in trouble, such as the line while the network is slow.
+
+The name on the line says which network it is:
+
+| Name | What it is |
+|---|---|
+| **Local network** | your computer is in the same network |
+| **Tailscale · local** | Tailscale, straight through the local network |
+| **Tailscale · internet** | Tailscale, straight through the internet |
+| **Tailscale · relay** | Tailscale through a relay, as it found no way straight there, which is [slower](#when-the-network-is-slow) |
+| **Tailscale** | Tailscale does not say which way it takes |
+| **Network** | another one, such as a VPN |
+
+A TV that plays the picture is at the right end.
+
 ## Each number
 
 Click a number to see its graph.
 
-**Target,** which is the other computer, while OS Services captures the picture there:
+**The name of the other computer,** while OS Services captures the picture there:
 
 | Number | What it is | Red over |
 |---|---|---|
@@ -75,7 +99,7 @@ Click a number to see its graph.
 | Jitter | how unevenly the packets arrive | 5 ms |
 | Loss | the share of packets that got lost | 1% |
 
-**Client,** which is your computer:
+**This computer,** or **This Mac:**
 
 | Number | What it is | Red over |
 |---|---|---|
@@ -103,14 +127,7 @@ Click a number to see its graph.
 ## When the network is slow
 
 - **From far away,** a round trip over 10 ms is normal, and so is a red one.
-- **Over Tailscale,** look at whether the connection goes through a relay, which is slower.
-  This says so, with the name of the other side:
-
-  ```sh
-  tailscale ping office
-  ```
-
-  An answer `via DERP` came through a relay.
+- **Over Tailscale,** look at whether [the drawing](#the-way-of-the-picture) says **Tailscale · relay**, which is slower than a way straight to the other side.
 - **On a Mac, with a JetKVM in the same local network,** the video may go through a VPN although it need not.
   **Network** then says so, and [a permission]({{< ref "/docs/jetkvm/connect.md#local-network-on-macos" >}}) helps.
 - **Through a JetKVM that is far away,** a [lower rate]({{< ref "/docs/settings/picture.md#a-lower-rate-for-a-slow-path" >}}) can keep the picture and your input from falling behind.

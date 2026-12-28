@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_client::hid::{ClientMessage, Modifiers, MouseButtons};
+use jetkvm_desktop_client::network::Network;
 use jetkvm_desktop_client::pointer;
 use jetkvm_desktop_client::power::{Action as PowerAction, Offer};
 use jetkvm_desktop_client::session::{Cipher, Session, Statistics};
@@ -40,6 +41,7 @@ use crate::input::ScrollAccumulator;
 use crate::keymap;
 use crate::machine::{Machine, Picked};
 use crate::measure::{self, Counts, Meter, Timing, milliseconds};
+use crate::network;
 use crate::notices::{Message, Notices};
 use crate::passes::Passes;
 use crate::pipeline::{DecoderOutput, Fate, PictureReport, ReadyFrame};
@@ -47,6 +49,7 @@ use crate::question::{Dialog, Gate, Outcome, Password, Question, Work};
 use crate::reach::{Drag, Reach};
 use crate::route::Route;
 use crate::side::history::{History, Values};
+use crate::side::path::{Known, Path};
 use crate::side::snapshot::{
     Absence, Action, Snapshot, Stream, WayState, Ways, device_problem, may_wake,
 };
@@ -104,6 +107,10 @@ pub struct App {
     cursor: Cursor,
     /// The current session's statistics.
     statistics: Option<watch::Receiver<Option<Statistics>>>,
+    /// The network it goes over, once that is known.
+    network: Option<watch::Receiver<Option<Network>>>,
+    /// Whether the side window shows its Metrics tab.
+    metrics_seen: watch::Sender<bool>,
     /// What the device last reported of its video, as the window took it from there.
     video_state: VideoState,
     /// The rate of the target's video, as the device last reported it.
@@ -310,6 +317,8 @@ impl App {
             pointer_look: None,
             cursor: Cursor::default(),
             statistics: None,
+            network: None,
+            metrics_seen: watch::Sender::default(),
             video_state: VideoState::default(),
             video_rate: None,
             stats: Stats::default(),
@@ -353,6 +362,7 @@ impl App {
         self.scroll.reset();
         self.device_state = None;
         self.statistics = None;
+        self.network = None;
         self.video_state = VideoState::default();
         self.video_rate = None;
         self.picture = None;
@@ -545,11 +555,28 @@ impl App {
         })
     }
 
+    /// Returns the way the picture takes that the viewer shows as `stream`.
+    fn path(&self, stream: &Stream) -> Path {
+        let way = self.shown_way();
+        Path::of(&Known {
+            way,
+            status: self.statuses.of(way),
+            jetkvm: self.has_jetkvm.then_some(&self.statuses.jetkvm),
+            source: &self.video_state,
+            stream,
+            network: self.network.as_ref().and_then(|network| *network.borrow()),
+            on_tv: self.tv.state().plays(),
+        })
+    }
+
     /// Returns everything the side window shows, as of now.
     fn snapshot(&self) -> Snapshot {
+        let stream = self.stream();
         Snapshot {
             history: self.history.clone(),
-            stream: self.stream(),
+            path: self.path(&stream),
+            stream,
+            computer: self.route.name.clone(),
             machine: self.machine.controls(),
             services: self
                 .session
@@ -572,7 +599,6 @@ impl App {
             decoder: self.shown().and_then(|picture| picture.backend),
             address: self.route.address(),
             has_jetkvm: self.has_jetkvm,
-            target_encodes: self.video_state.source == "guest",
             ways: self.ways(),
             device_problem: self
                 .hardware
@@ -639,6 +665,8 @@ impl App {
         match opened {
             Ok(side) => {
                 side.keep_on_top(self.side_on_top);
+                // It opens with this tab.
+                self.metrics_seen.send_replace(true);
                 if focus {
                     side.focus();
                 }
@@ -656,6 +684,7 @@ impl App {
     fn close_side(&mut self, next: Next) {
         self.machine.cancel();
         self.end_microphone();
+        self.metrics_seen.send_replace(false);
         self.side = match std::mem::take(&mut self.side) {
             Side::Closed => Side::Closed,
             Side::Open(side) => {
@@ -686,6 +715,7 @@ impl App {
     /// Carries on after the side window's thread ended, because it `failed` or as told.
     fn side_ended(&mut self, event_loop: &ActiveEventLoop, failed: bool) {
         self.end_microphone();
+        self.metrics_seen.send_replace(false);
         let next = match std::mem::take(&mut self.side) {
             // It lost its surface, which only a new window gets back.
             Side::Open(_) if !failed => Next::Open,
@@ -1253,6 +1283,9 @@ impl App {
     /// Carries out what the user did in the side window.
     fn act_on_side(&mut self, event_loop: &ActiveEventLoop, action: Action) {
         match action {
+            Action::LookAtMetrics(seen) => {
+                self.metrics_seen.send_replace(seen);
+            }
             Action::Scale(scaling) => {
                 self.scaling = scaling;
                 self.save(Settings {
@@ -1959,6 +1992,11 @@ impl App {
                 self.has_jetkvm = way == Way::Direct || session.kind() == Kind::JetKvm;
                 self.device_state = Some(session.device_state());
                 self.statistics = Some(session.statistics());
+                self.network = Some(network::follow(
+                    &self.runtime,
+                    session.statistics(),
+                    self.metrics_seen.subscribe(),
+                ));
                 if self.playback.audio {
                     self.microphone.offer(session.clone());
                 }

@@ -10,6 +10,7 @@ use jetkvm_desktop_client::system_state::Feed;
 use jetkvm_desktop_video::{FrameSize, Scaling, TooLarge};
 
 use super::history::History;
+use super::path::Path;
 use crate::audio::AudioStatus;
 use crate::audio::microphone::{MicrophoneId, MicrophoneView};
 use crate::connection::{Status, Why};
@@ -48,8 +49,10 @@ pub struct Snapshot {
     pub has_jetkvm: bool,
     /// The two ways to the target, where there are two.
     pub ways: Option<Ways>,
-    /// Whether OS Services on the target captures and encodes the picture, not the JetKVM.
-    pub target_encodes: bool,
+    /// What the user calls the computer.
+    pub computer: String,
+    /// The way its picture takes.
+    pub path: Path,
     /// Why the JetKVM's own numbers are missing, if they are.
     pub device_problem: Option<String>,
     /// What may bring the session to a faster path.
@@ -94,10 +97,6 @@ pub enum Stream {
 /// The target's picture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Picture {
-    /// Whether the JetKVM captures it from HDMI, rather than OS Services on the target.
-    pub from_hdmi: bool,
-    /// Whether the JetKVM passes it on from OS Services, and does not say how long that takes.
-    pub passed_on: bool,
     /// Its size and source in short, such as `4K via OS Services`.
     pub name: String,
     /// Its size, rate and codec.
@@ -117,7 +116,7 @@ impl Absence {
         match source.error.as_deref()? {
             "no_signal" => Some(Self {
                 headline: "No signal",
-                text: "The target is not sending video. A key or a mouse move may wake it.".into(),
+                text: "A key or a mouse move may wake it.".into(),
             }),
             error if !source.ready => Some(Self {
                 headline: "No picture",
@@ -163,6 +162,8 @@ pub enum Action {
     /// Ends the stream on the TV.
     StopTv,
     ForgetTvs,
+    /// Shows the Metrics tab, or no longer does.
+    LookAtMetrics(bool),
     /// Asks for confirmation of a power action.
     Ask(Offer),
     /// Answers the confirmation of this ID.
@@ -314,8 +315,6 @@ impl Picture {
             VideoCodec::H265 => ", H.265",
         });
         Self {
-            from_hdmi,
-            passed_on: way == Way::JetKvm && !from_hdmi,
             name: match way {
                 Way::Direct => format!("{size} direct"),
                 Way::JetKvm if from_hdmi => format!("{size} via HDMI"),
@@ -396,21 +395,18 @@ mod tests {
                 Some(&Ok(report(1920, 1080)))
             ),
             eq(&Stream::Picture(Picture {
-                from_hdmi: true,
-                passed_on: false,
                 name: "1080p via HDMI".into(),
                 format: "1920 × 1080, 60 Hz, H.265".into(),
             }))
         );
         let guest = source("guest", None);
-        for (way, name, passed_on) in [
-            (Way::JetKvm, "4K via OS Services", true),
-            (Way::Direct, "4K direct", false),
+        for (way, name) in [
+            (Way::JetKvm, "4K via OS Services"),
+            (Way::Direct, "4K direct"),
         ] {
             expect_that!(
                 Stream::of(way, &CONNECTED, &guest, Some(&Ok(report(3840, 2160)))),
                 matches_pattern!(Stream::Picture(matches_pattern!(Picture {
-                    passed_on: eq(&passed_on),
                     name: eq(name),
                     ..
                 })))
@@ -544,7 +540,7 @@ mod tests {
                 &source("physical", Some("no_signal")),
                 Some(&last)
             ),
-            eq("No signal: The target is not sending video. A key or a mouse move may wake it.")
+            eq("No signal: A key or a mouse move may wake it.")
         );
         expect_that!(
             headline(&CONNECTED, &live, None),

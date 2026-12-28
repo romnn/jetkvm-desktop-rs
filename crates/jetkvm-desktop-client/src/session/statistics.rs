@@ -5,7 +5,7 @@
 //! that [`Session::statistics`](super::Session::statistics) returns.
 
 use std::io::{Error, ErrorKind};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use str0m::stats::{MediaIngressStats, PeerStats};
@@ -21,6 +21,8 @@ const LOCAL_NETWORK_HINT: &str = "The local network did not let the video throug
 /// The session's statistics as of its newest report.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Statistics {
+    /// The device's address that the session runs to, or `None` before one was found.
+    pub remote: Option<IpAddr>,
     /// The round-trip time of the newest ICE connectivity check on the selected candidate
     /// pair, or `None` before one completed.
     pub ice_round_trip: Option<Duration>,
@@ -78,6 +80,7 @@ impl Collector {
             received: 0,
             dropped: 0,
             statistics: Statistics {
+                remote: None,
                 ice_round_trip: None,
                 network_hint: None,
                 video: None,
@@ -108,6 +111,7 @@ impl Collector {
     /// which a receive-only session never has, so the ICE checks' round trip is used.
     pub(super) fn on_peer(&mut self, peer: &PeerStats) {
         let pair = peer.selected_candidate_pair.as_ref();
+        self.statistics.remote = pair.map(|pair| pair.remote.addr.ip());
         self.statistics.ice_round_trip = pair.and_then(|pair| pair.current_round_trip_time);
         let hint = pair.and_then(|pair| self.hint(pair.remote.addr));
         if let (Some(hint), None) = (hint, self.statistics.network_hint) {

@@ -6,11 +6,13 @@
 
 pub mod canvas;
 mod counter;
+mod diagram;
 mod graph;
 #[cfg(test)]
 pub mod hero;
 pub mod history;
 mod metrics;
+pub mod path;
 mod power;
 #[cfg(test)]
 pub mod preview;
@@ -34,8 +36,8 @@ use self::worker::{Inbox, Worker};
 use crate::{UserEvent, graphics};
 
 const TITLE: &str = concat!(env!("CARGO_PKG_NAME"), " Statistics");
-const SIZE: LogicalSize<f64> = LogicalSize::new(312.0, 790.0);
-const LEAST_SIZE: LogicalSize<f64> = LogicalSize::new(312.0, 420.0);
+const SIZE: LogicalSize<f64> = LogicalSize::new(312.0, 834.0);
+const LEAST_SIZE: LogicalSize<f64> = LogicalSize::new(312.0, 418.0);
 
 /// What the viewer is drawn with, which the side window shares unless it is OpenGL.
 pub struct Graphics<'a> {

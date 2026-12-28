@@ -295,6 +295,7 @@ mod tests {
         let start = Instant::now();
         let before = baseline(
             Statistics {
+                remote: None,
                 ice_round_trip: None,
                 network_hint: None,
                 video: Some(video(start, 100, 1_000_000)),
@@ -310,6 +311,7 @@ mod tests {
         // str0m reported two seconds later, but the window came to it only after four.
         let now = baseline(
             Statistics {
+                remote: None,
                 ice_round_trip: None,
                 network_hint: None,
                 video: Some(video(start + Duration::from_secs(2), 220, 3_000_000)),
@@ -336,6 +338,7 @@ mod tests {
     fn video_rates_need_two_video_reports() {
         let start = Instant::now();
         let peer_only = Statistics {
+            remote: None,
             ice_round_trip: Some(Duration::from_millis(2)),
             network_hint: None,
             video: None,
@@ -358,6 +361,7 @@ mod tests {
     }
 
     const STATISTICS: Statistics = Statistics {
+        remote: None,
         ice_round_trip: Some(Duration::from_millis(2)),
         network_hint: None,
         video: None,

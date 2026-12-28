@@ -345,25 +345,35 @@ fn around(address: Ipv4Addr, prefix: u8) -> impl Iterator<Item = Ipv4Addr> {
 /// What `tailscale status --json` says.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
-struct Tailnet {
+pub(crate) struct Tailnet {
     /// The other computers by their keys, `null` when there are none.
     peer: Option<BTreeMap<String, Peer>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
-struct Peer {
+pub(crate) struct Peer {
     /// Its full name in the DNS of the tailnet, with a dot at the end, empty without that DNS.
     #[serde(rename = "DNSName")]
     dns_name: String,
     #[serde(rename = "TailscaleIPs")]
     addresses: Option<Vec<IpAddr>>,
     online: bool,
+    /// Whether Tailscale sent it something in the last minutes.
+    pub(crate) active: bool,
+    /// Where Tailscale reaches it without a relay, empty while there is no such address.
+    #[serde(rename = "CurAddr")]
+    current_address: String,
+    /// The relay of Tailscale's that is nearest to it, whether or not that is in use.
+    pub(crate) relay: String,
+    /// The computer of the tailnet that passes on what is sent to it, empty without one.
+    #[serde(rename = "PeerRelay")]
+    pub(crate) forwarder: String,
 }
 
 impl Tailnet {
     /// Asks Tailscale; `None` without it, or while its service does not run.
-    async fn list() -> Option<Self> {
+    pub(crate) async fn list() -> Option<Self> {
         for program in TAILSCALE {
             let mut command = Command::new(program);
             command.args(["status", "--json"]);
@@ -386,13 +396,26 @@ impl Tailnet {
         None
     }
 
+    fn peers(&self) -> impl Iterator<Item = &Peer> {
+        self.peer.iter().flat_map(BTreeMap::values)
+    }
+
     fn online(&self) -> impl Iterator<Item = &Peer> {
-        let peers = self.peer.iter().flat_map(BTreeMap::values);
-        peers.filter(|peer| peer.online)
+        self.peers().filter(|peer| peer.online)
+    }
+
+    /// Returns the computer that has `address` itself, and not one that only leads there.
+    pub(crate) fn peer_at(&self, address: IpAddr) -> Option<&Peer> {
+        self.peers()
+            .find(|peer| peer.addresses.iter().flatten().any(|own| *own == address))
     }
 }
 
 impl Peer {
+    pub(crate) fn current_address(&self) -> Option<SocketAddr> {
+        self.current_address.parse().ok()
+    }
+
     /// Where it may be one to connect to.
     ///
     /// It is reached by the address that Tailscale vouches for.

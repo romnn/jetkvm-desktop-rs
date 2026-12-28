@@ -299,6 +299,7 @@ mod tests {
         let mut hud = Hud::new(false);
         let measurement = Meter::begin(Instant::now()).measure(
             Statistics {
+                remote: None,
                 ice_round_trip: Some(Duration::from_micros(1500)),
                 network_hint: None,
                 video: None,
