@@ -24,7 +24,7 @@ use serde::Deserialize;
 use tokio::process::Command;
 
 use crate::address::{DeviceAddress, Endpoint, JETKVM_PORT, OS_SERVICES_PORT};
-use crate::http::{ResolveError, exchange};
+use crate::http::{ExchangeError, ResolveError, exchange};
 
 /// How long a machine on the local network has to answer, and one that may be far away.
 const LOCAL_PATIENCE: Duration = Duration::from_secs(1);
@@ -197,18 +197,23 @@ async fn find(address: &DeviceAddress, patience: Duration) -> Result<Found, NotF
     let asked = address.endpoints().map(|endpoint| ask(endpoint, patience));
     let mut answers: FuturesUnordered<_> = asked.collect();
     let mut causes = BTreeSet::new();
+    let mut unknown_name = None;
     while let Some(answer) = answers.next().await {
         match answer {
             Ok(Some(found)) => return Ok(found),
             Ok(None) => causes.insert(None),
-            Err(err) => {
-                // Every port has the same name.
-                if let Some(err) = name_error(&*err) {
-                    return Err(NotFound::Name(err));
+            Err(err) => match err.downcast::<ExchangeError>().map(|err| *err) {
+                Ok(ExchangeError::Resolve(err)) => {
+                    unknown_name = Some(err);
+                    continue;
                 }
-                causes.insert(system_error(&*err))
-            }
+                Ok(err) => causes.insert(system_error(&err)),
+                Err(err) => causes.insert(system_error(&*err)),
+            },
         };
+    }
+    if let Some(err) = unknown_name {
+        return Err(NotFound::Name(err));
     }
     Err(NotFound::Silent {
         address: address.clone(),
@@ -217,16 +222,6 @@ async fn find(address: &DeviceAddress, patience: Duration) -> Result<Found, NotF
             _ => None,
         },
     })
-}
-
-/// Returns why the name led nowhere, if an exchange failed for that.
-fn name_error(mut err: &(dyn Error + 'static)) -> Option<ResolveError> {
-    loop {
-        if let Some(err) = err.downcast_ref::<ResolveError>() {
-            return Some(err.clone());
-        }
-        err = err.source()?;
-    }
 }
 
 /// Returns what the system says of a connection that failed, or `None` where it only took too long.

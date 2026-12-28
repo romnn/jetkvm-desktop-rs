@@ -57,8 +57,13 @@ Start one of them by its name.
 
 ### "Nothing called … was found"
 
-Your computer does not find [the name]({{< ref "/docs/use/choose.md#names" >}}).
-It may be mistyped, or the computer may be off: in many home networks, a name is only found while the computer is on.
+Your computer does not find [the name]({{< ref "/docs/use/choose.md#names" >}}):
+
+- **Check the name,** which may be mistyped.
+- **Check whether it is on.** In many home networks, a name is only found while the computer is on.
+- **Check your own network,** without which your computer finds no name at all.
+  For a name in your tailnet, Tailscale has to be connected on your computer.
+
 The viewer goes on trying, and connects once it finds the name.
 
 ### "Neither a JetKVM nor OS Services answers"

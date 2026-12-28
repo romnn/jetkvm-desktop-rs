@@ -1973,6 +1973,14 @@ impl<'a> Candidates<'a> {
                     | ConnectError::Connect(_)
                     | ConnectError::Timeout),
                 ) => {
+                    if let ConnectError::Resolve(ResolveError::Unknown { reason, .. })
+                    | ConnectError::NotFound(NotFound::Name(ResolveError::Unknown {
+                        reason,
+                        ..
+                    })) = &err
+                    {
+                        tracing::warn!(%address, %reason, "looking up the name failed");
+                    }
                     tracing::debug!(%address, %err, "the device cannot be reached there");
                     self.unreachable.get_or_insert(err);
                 }
@@ -2478,7 +2486,7 @@ mod tests {
             assert_that!(
                 missing,
                 some(eq(
-                    "nothing called attic.invalid was found. Is the name right, and is it on?"
+                    "nothing called attic.invalid was found. Check the name, whether it is on, and your network"
                 ))
             );
         }

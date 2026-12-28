@@ -334,7 +334,7 @@ pub fn device_problem(feed: &Feed) -> Option<String> {
 /// A lowercase reason as a sentence.
 pub fn sentence(reason: &str) -> String {
     let mut sentence = capitalized(reason);
-    if !sentence.is_empty() && !sentence.ends_with(['.', '?']) {
+    if !sentence.is_empty() && !sentence.ends_with('.') {
         sentence.push('.');
     }
     sentence
@@ -376,18 +376,6 @@ mod tests {
             source: source.into(),
             error: error.map(Into::into),
             ..VideoState::default()
-        }
-    }
-
-    /// A reason ends as a sentence does, also where it is a question already.
-    #[gtest]
-    fn a_reason_is_a_sentence() {
-        for (reason, said) in [
-            ("the disk is full", "The disk is full."),
-            ("is the name right?", "Is the name right?"),
-            ("", ""),
-        ] {
-            expect_that!(sentence(reason), eq(said));
         }
     }
 
