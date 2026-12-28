@@ -72,7 +72,8 @@ laptop = "pair_u7Xc…"
   Being asked to print the public key is such a need, so a script can collect it before the first start.
   A file that is there is used as it is, and a broken one is an error and never replaced.
 - **Each program's folder is for its user alone,** and so are the files in it.
-  On Linux and macOS, the programs create them so and refuse a key file that others can read.
+  On Linux and macOS, the programs create them so, close a folder that is open to others, and refuse a key or
+  a list that others can get at.
   On Windows, the user's profile grants them to the user, the system and administrators.
   Nobody checks the rights of the settings: whoever can write there can write the user's other settings too.
 - **A key stands for an account on a computer.**
@@ -80,6 +81,13 @@ laptop = "pair_u7Xc…"
 - **A change of `paired.toml` is one step for all processes:** a lock is held from reading it until the new
   file has taken its place as a whole.
   A missing one is empty, and a broken one is an error and never replaced.
+  In the viewer, it keeps nobody from a JetKVM or a declared computer.
+- **An address of a computer is where to look, and never who it is.**
+  The viewer resolves what the user typed or chose once, to a JetKVM or a computer with its key, and every
+  later attempt and question is about that one.
+  After a pairing, `paired.toml` begins with the address where the computer proved itself, and one where it
+  does so later for the first time comes before the others.
+  It keeps four.
 - **The service looks at both lists** for each offer, and about once a second while a viewer is connected.
   It then disconnects one that is in neither.
 - **Missing settings are empty ones.**
@@ -295,17 +303,20 @@ The viewer:
    When it expects none, as at an address that was typed, a key that it knows is that computer, and the one it
    expects until the user connects to something else.
    With any other it asks for a code.
-   It tries the addresses of a computer 250 ms apart and takes the first where that answers, so that the
-   address at home holds up nothing in another network.
-   Where something else answers, the viewer passes over it, and says so only when the computer is at none.
-   A router can give the address of a computer to another one, so only the key tells which one it is.
-   Once the computer has proved its key, it is not looked for any more where something else answered, so that
-   it is only unreachable when its network goes.
+   It tries the addresses of a computer 250 ms apart, so that the address at home holds up nothing in another
+   network.
    Those that the search found come after the saved ones, as anybody there can claim a key.
-   Whoever does and answers first can keep the viewer away, as the signature is wrong, but gets nothing.
+   Only a signed answer ends this: where something else answers, or somebody who cannot prove the key, the
+   next address has its turn, in a pairing too.
+   The viewer says "This may not be office" only when the computer is at none.
+   A router can give the address of a computer to another one.
+   So once the computer has proved its key, the viewer does not look for it any more where something else
+   answered, and it is only unreachable when its network goes.
 4. **In pairing, KE2.**
    If it does not fit, the viewer sends nothing more and says that the code is wrong.
    Somebody in between would look the same.
+   No other address gets that code, as one computer at two addresses would count two of its three tries.
+   With the next one that the user types, this address comes last.
 5. **In the answer, the signature,** and only then what is in it.
 
 The service:
@@ -354,12 +365,15 @@ That a person was asked is up to the viewer:
 - **Somebody who starts to connect,** or asks for the direct way, sees "tablet is connected to office" and can
   take over.
   The viewer then connects again, with `takeOver`.
-  Until there is an answer, the JetKVM of that computer does not begin to stand in, as two people would then
-  control it at once.
-  Whoever says no is back at the list, or stays with the JetKVM if that was in use.
+  Until there is an answer, and no longer, the JetKVM of that computer does not begin to stand in, as two
+  people would then control it at once.
+  Whoever says no has the JetKVM, or else the viewer stays open with the reason and a button that connects
+  anew.
 - **A viewer that connects by itself** never sends `takeOver` and asks nobody.
   When it hears `occupied`, it stops, and the side window says who is there.
   A JetKVM that is in use stays so.
+- **Whoever was replaced and wants the place back** connects without `takeOver`, and is asked as above if
+  somebody has it by then, whom the answer names.
 - **A `machine` command** fails and names who is there.
   With `--take-over`, it connects again as a person's click does.
 
@@ -392,9 +406,9 @@ The viewer asks by address, and a web page that gets at the answer by pointing i
 
 It can cause:
 
-- eight open connections of ten seconds each, over all networks together, which keep new ones out for as long
+- eight open connections of ten seconds each in every network, which keep new ones from there out for as long
   as somebody goes on with it;
-- the three tries of each code to run out, which prevents pairing as long; declared keys need no pairing;
+- the three tries of each code to run out, in all networks together, which prevents pairing as long; declared keys need no pairing;
 - three answers of OPAQUE for each code, and for each connection one check of a signature if it has
   overheard the public key of a known viewer.
 
@@ -407,8 +421,10 @@ It cannot make the service store anything but lines in its log, or show a dialog
 - **Somebody in the network can listen to the messages above.**
   They hold public keys, names of devices, addresses and what ICE uses as a password.
   The code is not in them, nor anything to test it with, and the session itself is encrypted.
+  In the local network, they can also end a connection with forged packets, as the WebSocket is not encrypted.
 - **Somebody in between can end or prevent any connection,** and forge the closing codes and message 1.
   That can show a wrong reason to the user, and gives no access.
+  Who only claims the key of a computer at an address of their own does not keep the viewer from it.
 - **A stolen or copied key file is that device** until its key is removed.
   A viewer that had the input or a terminal can have copied the service's own key.
   Whoever removes it for that reason deletes the service's key file as well, and pairs the others anew.
