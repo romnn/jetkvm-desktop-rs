@@ -1,8 +1,8 @@
 //! Finds the machines there are to connect to, on the local network and on the user's tailnet, and the
 //! port of one whose address names none.
 //!
-//! A JetKVM does not announce itself, so each address of the local network is asked, as is each
-//! computer that Tailscale lists.
+//! Neither a JetKVM nor OS Services announces itself, so each address of the local network is asked, as
+//! is each computer that Tailscale lists.
 //! The question is one that a device answers without a login, and it leaves whoever is connected to
 //! it alone.
 
@@ -125,11 +125,15 @@ pub(crate) async fn locate(
 pub async fn look_around(found: impl Fn(Machine)) {
     let local = async {
         let addresses = neighbours();
-        let candidates = addresses.into_iter().map(|address| Candidate {
-            name: address.to_string(),
-            endpoint: SocketAddr::from((address, JETKVM_PORT)).into(),
-            by_name: Vec::new(),
-        });
+        let candidates = [JETKVM_PORT, OS_SERVICES_PORT]
+            .into_iter()
+            .flat_map(|port| {
+                addresses.iter().map(move |address| Candidate {
+                    name: address.to_string(),
+                    endpoint: SocketAddr::from((*address, port)).into(),
+                    by_name: Vec::new(),
+                })
+            });
         ask_all(candidates, LOCAL_PATIENCE, &found).await;
     };
     let tailnet = async {

@@ -77,7 +77,9 @@ does and fails on a link to a page that does not exist.
 - `cargo run --example input -p jetkvm-desktop-client -- <address>` moves the pointer, clicks and
   presses keys as the lines of its standard input say, such as `move 0.5 0.5` and `click`.
 
-They take over the device from any other client while they run.
+They take over a JetKVM from any other client while they run.
+A computer that runs OS Services lets only a viewer in that it knows: `VIEWER_KEY` names the file with that
+viewer's key pair, and `COMPUTER_KEY` is the public key of the computer.
 
 Without a device, `cargo run -p jetkvm-desktop-device -- <clip.h265>` stands in for one that sends a
 video file in a loop, for the app to connect to at `127.0.0.1:8080`.
