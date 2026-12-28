@@ -1,0 +1,287 @@
+/* The landing page (layouts/home.html) */
+
+.intro {
+  padding-top: 1rem;
+}
+
+.intro__lead {
+  max-width: 17em;
+  margin: 0 0 0.9rem;
+  font-size: clamp(2rem, 4.4vw, 2.9rem);
+  font-weight: 650;
+  line-height: 1.12;
+  letter-spacing: -0.035em;
+  text-wrap: balance;
+}
+
+.intro__about {
+  max-width: 36rem;
+  margin: 0 0 1.5rem;
+  color: var(--muted);
+  font-size: 1.125rem;
+  line-height: 1.5;
+  text-wrap: pretty;
+}
+
+.install {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.install__command {
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 0.9375rem;
+  white-space: nowrap;
+}
+
+.install__command::before {
+  content: "$ ";
+  color: var(--faint);
+  user-select: none;
+}
+
+.install__systems {
+  margin: 0.15rem 0 0;
+  color: var(--muted);
+  font-size: 0.9375rem;
+}
+
+/* Links outside of the theme's prose, drawn as there */
+.install__systems a,
+.does a,
+.way a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in oklab, var(--accent) 45%, transparent);
+  text-underline-offset: 0.18em;
+}
+
+.picture {
+  margin: 2.25rem -0.75rem 1.5rem;
+}
+
+.picture__side {
+  display: none;
+}
+
+.does {
+  max-width: 42rem;
+  margin: 0 0 3.5rem;
+  font-size: 1.125rem;
+  line-height: 1.6;
+  text-wrap: pretty;
+}
+
+.picture img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+/* The picture follows the scheme of the page: that of the system, or the one picked in the theme. */
+.picture .picture--dark {
+  display: none;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .picture .picture--light {
+    display: none;
+  }
+
+  :root:not([data-theme="light"]) .picture .picture--dark {
+    display: block;
+  }
+}
+
+:root[data-theme="dark"] .picture .picture--light {
+  display: none;
+}
+
+:root[data-theme="dark"] .picture .picture--dark {
+  display: block;
+}
+
+/* The two ways to the other computer, side by side */
+.ways__title {
+  margin: 0 0 1.75rem;
+  font-size: 1.5rem;
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+
+.ways {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2.5rem 3.5rem;
+  margin-bottom: 2.75rem;
+}
+
+.way {
+  display: flex;
+  flex-direction: column;
+}
+
+.way__name {
+  margin: 0 0 0.6rem;
+  font-size: 1.125rem;
+}
+
+.way p {
+  margin: 0 0 0.6rem;
+  line-height: 1.5;
+  text-wrap: pretty;
+}
+
+.way .way__why {
+  color: var(--muted);
+}
+
+.way .way__next {
+  /* Both stand at the same height, however long the text above is. */
+  margin: auto 0 0;
+}
+
+/* What is between the two computers: a network, or a device */
+.route {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  height: 2rem;
+  margin-bottom: 0.9rem;
+  font-size: 0.875rem;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.route__line {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 0.6rem;
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.route__line::before,
+.route__line--named::after {
+  content: "";
+  flex: 1;
+  border-top: 1px solid var(--faint);
+}
+
+.route__device {
+  padding: 0.2rem 0.6rem;
+  border: 1px solid var(--faint);
+  border-radius: var(--radius);
+}
+
+@media (max-width: 56rem) {
+  .ways {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 40rem) {
+  /* Both parts are cut out of the same picture, by its pixels. */
+  .picture {
+    position: relative;
+    margin: 2rem 0 1.5rem;
+    padding-bottom: 9%;
+  }
+
+  .picture__screen,
+  .picture__side {
+    overflow: hidden;
+    border-radius: 0.5rem;
+    box-shadow: 0 0 0 1px var(--gray-200), 0 0.5rem 1.5rem var(--shadow);
+  }
+
+  /* From the pixel 34, 26 of the 2368 x 1604, 1400 wide and 1234 high */
+  .picture__screen {
+    aspect-ratio: 1400 / 1234;
+  }
+
+  .picture__screen img {
+    width: calc(100% * 2368 / 1400);
+    max-width: none;
+    margin: calc(-100% * 26 / 1400) 0 0 calc(-100% * 34 / 1400);
+  }
+
+  /* From the pixel 1713, 126, 623 wide and 690 high, which has the latency */
+  .picture__side {
+    display: block;
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    width: 46%;
+    aspect-ratio: 623 / 690;
+  }
+
+  .picture__side img {
+    width: calc(100% * 2368 / 623);
+    max-width: none;
+    margin: calc(-100% * 126 / 623) 0 0 calc(-100% * 1713 / 623);
+  }
+
+  .install__command {
+    font-size: 0.78rem;
+  }
+}
+
+/* The pages of messages (help/*-messages.md) fold the fix below each message, as the rows of one list. */
+.prose details:not(.toc-inline) {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-bottom: 1px solid var(--gray-200);
+  border-radius: 0;
+}
+
+.prose :not(details) + details:not(.toc-inline) {
+  border-top: 1px solid var(--gray-200);
+}
+
+.prose details:not(.toc-inline) > summary {
+  position: relative;
+  margin: 0;
+  padding: 0.7rem 0 0.7rem 1.5rem;
+  list-style: none;
+}
+
+.prose details:not(.toc-inline) > summary::-webkit-details-marker {
+  display: none;
+}
+
+.prose details:not(.toc-inline) > summary::before {
+  content: "";
+  position: absolute;
+  top: 1.4rem;
+  left: 0.2rem;
+  width: 0.4rem;
+  height: 0.4rem;
+  border: solid var(--faint);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(-45deg);
+}
+
+.prose details[open]:not(.toc-inline) > summary::before {
+  transform: rotate(45deg);
+}
+
+.prose details:not(.toc-inline) > summary .def {
+  display: inline;
+}
+
+.prose details:not(.toc-inline) > summary code {
+  padding: 0;
+  border: 0;
+  background: none;
+}
+
+.prose details:not(.toc-inline) > :not(summary) {
+  margin-left: 1.5rem;
+}

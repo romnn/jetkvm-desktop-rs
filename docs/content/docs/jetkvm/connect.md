@@ -1,0 +1,71 @@
+---
+title: Connect through a JetKVM
+linkTitle: First connection
+weight: 1
+description: "Reach a computer through the JetKVM on its video port and USB: the address, the password, other networks, and the Local Network permission of macOS."
+---
+
+# Connect through a JetKVM
+
+A [JetKVM](https://jetkvm.com) is a small device that you plug into the other computer.
+It works with any system, before you sign in and in the BIOS too.
+
+## The first connection
+
+1. Plug the JetKVM into the other computer, and set it up in a browser, as [its guide](https://jetkvm.com/docs/getting-started/quick-start) says, until its web page shows the screen.
+
+2. On your computer, start the viewer:
+
+   ```sh
+   jetkvm-desktop
+   ```
+
+   Choose the JetKVM under **Found**.
+
+3. If it is not there, give the address that you opened in the browser, or the name of the JetKVM in Tailscale:
+
+   ```sh
+   jetkvm-desktop jetkvm
+   ```
+
+4. If the JetKVM has a password, enter it in the window.
+
+If there is no picture, go on with [Troubleshooting]({{< ref "/docs/help/troubleshooting.md#the-viewer-does-not-connect" >}}).
+
+## What to turn on in the JetKVM
+
+- **For the sound,** turn on the audio under **Audio & Camera** on the JetKVM's web page.
+  It has speech quality, and [does not play on Bluetooth]({{< ref "/docs/help/jetkvm-sound.md" >}}).
+- **For the clipboard and files,** turn on [OS Services]({{< ref "/docs/behind-jetkvm" >}}), and install it on the other computer.
+- **To switch the computer on and off,** the JetKVM needs [an extension or Wake-on-LAN]({{< ref "/docs/jetkvm/power.md" >}}).
+
+## From another network
+
+Put [the JetKVM into your Tailscale network](https://jetkvm.com/docs/networking/tailscale).
+The viewer does not use JetKVM Cloud.
+
+## The password
+
+The window asks for it, and logs in once.
+The viewer keeps the login until you close it, and asks again when the JetKVM ends the login or somebody logs in with a browser.
+
+The password travels unencrypted, as it does from a browser over HTTP.
+The picture, the sound and your input are encrypted.
+
+## When somebody else connects
+
+A JetKVM serves one viewer or browser at a time, and the last one to connect wins.
+The picture then stops, and <kbd>Reconnect</kbd> takes the computer back.
+With [both ways]({{< ref "/docs/jetkvm/both.md" >}}), the viewer uses the direct one meanwhile.
+
+## Local Network on macOS
+
+macOS lets a program reach your local network only with a permission.
+It belongs to the app that you start the viewer in, such as your terminal, under **System Settings → Privacy & Security → Local Network**.
+If macOS asks whether your terminal may find devices on your local network, allow it.
+
+- **If connecting fails with "No route to host" in tmux,** start the viewer outside tmux.
+  A tmux server that was started outside your terminal cannot get the permission.
+- **If the picture is slow at the JetKVM's Tailscale address,** or one in another VPN, although you are in the same local network, the permission may be missing.
+  The video then goes through the VPN, and **Metrics** in the side window says so.
+  Allow the app, then connect again.

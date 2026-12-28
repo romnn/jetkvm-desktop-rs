@@ -48,10 +48,20 @@ recipe changes ([ADR 19](adr/0019-every-linux-build-links-one-static-ffmpeg.md),
 [ADR 20](adr/0020-windows-decodes-through-the-same-ffmpeg.md)); `task deps:linux` installs the
 packages that needs, libclang included.
 On Windows, build with Rust's GNU toolchain in an MSYS2 MINGW64 shell, as
-[`docs/install.md`](docs/install.md#build-from-source) describes.
+[the page about installing](docs/content/docs/getting-started/install.md#build-from-source) describes.
 `task build:goreleaser` cross-builds every release target in a container, the static FFmpeg of
 [ADR 6](adr/0006-releases-link-everything-they-can-statically.md) included; the `build` workflow runs it
 on every pull request.
+
+## Documentation
+
+The site in `docs/` has the guides to this viewer and to
+[OS Services](https://github.com/romnn/os-services), one page per topic, and the README leads there.
+A change that users notice changes its page too, such as a message in `help/troubleshooting.md` or a
+key in `settings/reference.md`.
+`task docs` previews the site (Hugo with the recto theme) at
+<http://localhost:1314/jetkvm-desktop-rs/>, and `task docs:build` builds it as the `pages` workflow
+does and fails on a link to a page that does not exist.
 
 ## Testing against a device
 

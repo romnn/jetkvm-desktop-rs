@@ -1,0 +1,124 @@
+---
+title: Latency and metrics
+weight: 5
+description: "What each number in the side window means, when it turns red, what helps when one is, and how to see the temperature and load of a JetKVM."
+---
+
+# Latency and metrics
+
+**Metrics** in the side window says how late the picture is, and why.
+The graphs show the last 30 seconds, and a number turns red when it is in trouble.
+
+## The latency
+
+The large number is the time that a picture takes to reach your window.
+It is the sum of two parts, which the bar and the graph below show in two colors:
+
+- **Network:** from the other side to a whole picture on your computer.
+  It is half of the round trip, and the time from the first packet of a picture to the last.
+- **Decode:** from there to your window, with waiting, decoding and drawing.
+
+It leaves out the time that the other side took to capture and encode the picture, and the time that your monitor takes to show it.
+
+Below it, one line says whether all is well:
+
+| It says | When | Go on with |
+|---|---|---|
+| **Normal** | nothing is wrong | |
+| **High network latency** | the network part is over 13 ms | [the network](#when-the-network-is-slow) |
+| **High decode latency** | the decode part is over 19 ms | [your computer](#when-your-computer-is-slow) |
+| **High JetKVM temperature** | the JetKVM is over 78 °C | [the JetKVM](#when-the-jetkvm-is-busy) |
+
+On the right are two more:
+
+- **Where the picture comes from,** with its size: `4K direct`, `4K via OS Services` for one that OS Services captures and the JetKVM passes on, or `4K via HDMI`.
+- **The pictures a second,** such as `60 of 60 fps`: those that your window showed, of those that the other computer's picture has.
+
+## Each number
+
+Click a number to see its graph.
+
+**Network:**
+
+| Number | What it is | Red over |
+|---|---|---|
+| Bitrate | how much video arrives | |
+| Round trip | to the other side and back | 10 ms |
+| Jitter | how unevenly the packets arrive | 5 ms |
+| Loss | the share of packets that got lost | 1% |
+
+**Client,** which is your computer:
+
+| Number | What it is | Red over |
+|---|---|---|
+| Decode | the decode part of the latency | 20 ms |
+| CPU | the share of all your processor cores that the viewer takes | 50% |
+| Dropped | pictures that arrived and were never shown | 1 a second |
+
+**JetKVM,** which is there only with one, and needs [a broker](#numbers-of-the-jetkvm):
+
+| Number | What it is | Red over |
+|---|---|---|
+| Load | how busy its processor was in the last minute | 100% |
+| Temperature | of the JetKVM itself | 78 °C |
+| Memory | the share that is in use | 90% |
+
+## When the network is slow
+
+- **From far away,** a round trip over 10 ms is normal, and so is a red one.
+- **Over Tailscale,** look at whether the connection goes through a relay, which is slower.
+  This says so, with the name of the other side:
+
+  ```sh
+  tailscale ping office
+  ```
+
+  An answer `via DERP` came through a relay.
+- **On a Mac, with a JetKVM in the same local network,** the video may go through a VPN although it need not.
+  **Network** then says so, and [a permission]({{< ref "/docs/jetkvm/connect.md#local-network-on-macos" >}}) helps.
+- **Through a JetKVM that is far away,** a [lower rate]({{< ref "/docs/settings/picture.md#a-lower-rate-for-a-slow-path" >}}) can keep the picture and your input from falling behind.
+
+## When your computer is slow
+
+- **Look at the decoder** in **Settings**.
+  When the processor decodes, [Picture quality]({{< ref "/docs/settings/picture.md#decoders" >}}) says what the graphics card needs to do it.
+- **Without a graphics card that draws,** as in a virtual machine, the scalings `bicubic` and `lanczos` make each picture late.
+  Choose [another one]({{< ref "/docs/settings/picture.md#scaling" >}}).
+
+## When the JetKVM is busy
+
+A JetKVM works less when it does not have to encode the picture itself:
+
+- **[Connect directly]({{< ref "/docs/jetkvm/both.md" >}})** beside it.
+  It pauses its own video while the direct connection is in use, if its firmware can do that.
+- **[Use OS Services]({{< ref "/docs/behind-jetkvm" >}})** behind it, which captures and encodes the picture on the other computer.
+
+## Numbers of the JetKVM
+
+A JetKVM only tells its temperature, load and memory over MQTT, so they need a broker:
+
+1. Turn on MQTT in the JetKVM's settings, with a broker that your computer reaches too.
+2. Connect again.
+
+The JetKVM reports every 15 seconds.
+
+To read them from another address of the broker, or with a login, name it:
+
+```sh
+export JETKVM_MQTT_USERNAME=viewer
+export JETKVM_MQTT_PASSWORD='the password'
+jetkvm-desktop --mqtt-broker broker.example.com:1883 office
+```
+
+`JETKVM_MQTT_BROKER` and [`mqtt-broker`]({{< ref "/docs/settings/reference.md#in-the-settings-file" >}}) in your own settings file do the same.
+
+- **The login goes only to a broker that you set in one of these ways,** never to the one from the JetKVM's settings.
+- **MQTT over TLS is not supported,** so the login travels unencrypted.
+
+## The numbers over the picture
+
+This writes the stream's rates, latency and losses into a corner of the picture, with more of them than the side window has:
+
+```sh
+jetkvm-desktop --hud office:8080
+```

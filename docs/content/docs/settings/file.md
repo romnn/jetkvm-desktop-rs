@@ -1,0 +1,86 @@
+---
+title: The settings file
+weight: 1
+description: "Where the settings file is, how to name your connections in it, which setting counts when several places have one, and what the side window saves."
+---
+
+# The settings file
+
+The viewer works without one.
+You need it to give a connection a name, or to keep a setting that the side window does not save.
+
+| Your system | The file |
+|---|---|
+| Linux and macOS | `~/.config/jetkvm-desktop/config.toml` |
+| Windows | `%APPDATA%\jetkvm-desktop\config.toml` |
+
+Where `XDG_CONFIG_HOME` is set, it takes the place of `~/.config`, on macOS too.
+
+## An example
+
+```toml {title="~/.config/jetkvm-desktop/config.toml"}
+# For every connection
+scaling = "bicubic"
+always-on-top = true
+
+# For this one, which `jetkvm-desktop office` starts
+[connections.office]
+# A JetKVM
+address = "jetkvm"
+
+# The computer that it is plugged into, for a direct connection
+direct = "office:8080"
+
+# Only here
+scaling = "bilinear"
+
+# A computer without a JetKVM
+[connections.laptop]
+address = "laptop:8080"
+```
+
+So `office` is scaled with `bilinear`, and `laptop` and every other address with `bicubic`.
+[All settings and options]({{< ref "/docs/settings/reference.md" >}}) lists every key.
+
+## Names for your connections
+
+- **A name** has only letters, digits, `-` and `_`.
+  It wins over a computer that has the same name in your network.
+- **An address** finds its connection too: `jetkvm-desktop jetkvm` starts with the settings of `office`.
+- **The `machine` commands,** for [power]({{< ref "/docs/jetkvm/power.md#from-a-terminal-or-a-script" >}}) and [a shell]({{< ref "/docs/use/terminal.md" >}}), take a name as well.
+
+## Which setting counts
+
+The first of these that has it:
+
+1. The command line, and [the environment variables]({{< ref "/docs/settings/reference.md#environment-variables" >}})
+2. The connection
+3. The settings for every connection
+
+## What the side window saves
+
+It saves the sound, the scaling, the TV and always on top.
+They are saved for the connection, or if that is not in the file, for every connection.
+
+Everything else in the file stays as you wrote it.
+A file that is read-only is not changed, and the settings say so.
+
+## Another file
+
+The viewer reads only one file, the first of these:
+
+1. The one that you name with `-c`:
+
+   ```sh
+   jetkvm-desktop -c work.toml office
+   ```
+
+2. A `jetkvm-desktop.toml` in the folder that you start the viewer in
+3. Your own file, as above
+
+A `jetkvm-desktop.toml` in a folder may be someone else's.
+Unless you name it with `-c`, a broker in it does not get your MQTT login, and it cannot turn on `share-clipboard-passwords`.
+
+> [!WARNING]
+> Do not put a password in the file.
+> The viewer asks for that of a JetKVM, and takes [the login of a broker]({{< ref "/docs/use/metrics.md#numbers-of-the-jetkvm" >}}) from the environment.
