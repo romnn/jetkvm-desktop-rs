@@ -50,7 +50,7 @@ Nobody from the file can connect until it is gone, so that a viewer that you wan
 
 - Whom a code paired can still connect, and `--forget-viewer` still removes them.
 - Whoever is connected at the moment stays.
-- No viewer and no JetKVM gets a shell.
+- Nobody gets a shell once the service reads the file again: at its next start, or for a JetKVM at the next connection.
 
 This names the line:
 
