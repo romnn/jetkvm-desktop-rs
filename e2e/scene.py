@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The scene that a check watches: a full-screen window that paints a number and reports its keys.
+"""The scene that a check watches: a full-screen window that paints a number and reports its input.
 
 The number is a byte.
 Its bits are eight cells side by side in the upper half of the screen, white for 1, and the lower half
@@ -7,14 +7,20 @@ has the opposite of each, so that nothing else on a screen passes for a number.
 
 A check connects to port 8081, and each line is one message as JSON:
 
-    {"ready": {"width": 1280, "height": 720}}    the window has the focus and fills a monitor of this
-                                                 many pixels
-    "unready"                                    it has not, or not any more
-    {"show": 77}                                 the one request there is: paint this number
+    {"window": {"monitor": "Virtual-1", "width": 1280, "height": 720, "input": true, "active": true}}
+                                                 the window fills this monitor of so many pixels, the
+                                                 desktop has a keyboard and a mouse, and the window has
+                                                 their focus
+    {"window": null}                             it fills no monitor
+    {"show": 77}                                 a request to paint this number
     {"shown": {"number": 77, "paused": 0.1}}     the desktop took the picture with this number, and the
                                                  window stood still for so many seconds at most since
                                                  the last one
     {"key": {"name": "a", "pressed": true}}      a key went down or up
+    {"button": {"pressed": true, "x": 9, "y": 9}}
+                                                 the mouse button went down or up on this pixel
+    {"copy": "a text"}                           a request to put this on the clipboard
+    {"copied": "a text"}                         somebody put this on the clipboard, this window included
 """
 
 import json
@@ -40,7 +46,13 @@ class Scene(Gtk.ApplicationWindow):
         keys.connect("key-pressed", self.on_key, True)
         keys.connect("key-released", self.on_key, False)
         self.add_controller(keys)
-        self.check = self.reported = self.number = None
+        click = Gtk.GestureClick()
+        click.connect("pressed", self.on_button, True)
+        click.connect("released", self.on_button, False)
+        self.add_controller(click)
+        self.get_clipboard().connect("changed", self.on_copy)
+        self.check = self.number = None
+        self.reported = ""
         self.ticked, self.paused = time.monotonic(), 0
         self.show_number(START)
         # The focus is reported as it changes; the rest settles while the desktop starts.
@@ -81,42 +93,75 @@ class Scene(Gtk.ApplicationWindow):
 
     def report_state(self):
         self.tick()
-        monitor = self.get_display().get_monitor_at_surface(self.get_surface())
-        state = "unready"
-        if monitor and self.is_active():
-            place, scale = monitor.get_geometry(), monitor.get_scale()
-            if (self.get_width(), self.get_height()) == (place.width, place.height):
-                size = {"width": round(place.width * scale), "height": round(place.height * scale)}
-                state = {"ready": size}
+        display = self.get_display()
+        # A keyboard that goes takes the focus along, and this shows both at once.
+        display.sync()
+        monitor = display.get_monitor_at_surface(self.get_surface())
+        place = monitor and monitor.get_geometry()
+        state = None
+        if place and (self.get_width(), self.get_height()) == (place.width, place.height):
+            seat, kinds = display.get_default_seat(), Gdk.SeatCapabilities
+            state = {
+                "monitor": monitor.get_connector(),
+                "width": self.pixels(place.width),
+                "height": self.pixels(place.height),
+                "input": all(map(seat.get_devices, (kinds.KEYBOARD, kinds.POINTER))),
+                "active": self.is_active(),
+            }
         if state != self.reported:
             self.reported = state
-            self.tell(state)
+            self.tell({"window": state})
         return GLib.SOURCE_CONTINUE
+
+    def pixels(self, length):
+        return int(length * self.get_surface().get_scale())
 
     def on_key(self, _keys, value, _code, _state, pressed):
         self.tell({"key": {"name": Gdk.keyval_name(value), "pressed": pressed}})
 
+    def on_button(self, _click, _presses, x, y, pressed):
+        self.tell({"button": {"pressed": pressed, "x": self.pixels(x), "y": self.pixels(y)}})
+
+    def on_copy(self, clipboard):
+        clipboard.read_text_async(None, self.on_copied)
+
+    def on_copied(self, clipboard, result):
+        try:
+            self.tell({"copied": clipboard.read_text_finish(result)})
+        except GLib.Error as error:
+            print(f"no text on the clipboard: {error.message}", flush=True)
+
     def tell(self, message):
         line = json.dumps(message)
         print(line, flush=True)
-        if self.check:
-            self.check.get_output_stream().write_all(line.encode() + b"\n")
+        try:
+            if self.check:
+                self.check.get_output_stream().write_all(line.encode() + b"\n")
+        except GLib.Error:
+            # It ended, and the next one connects anew.
+            self.check = None
 
     def on_check(self, _server, check, _source):
         self.check = check
-        self.reported = None
+        self.reported = ""
         self.read(Gio.DataInputStream.new(check.get_input_stream()))
 
     def read(self, requests):
         requests.read_line_async(GLib.PRIORITY_DEFAULT, None, self.on_request)
 
     def on_request(self, requests, result):
-        line, _length = requests.read_line_finish_utf8(result)
-        if line is None:
-            self.check = None
-            return
-        self.show_number(json.loads(line)["show"])
-        self.read(requests)
+        try:
+            line, _length = requests.read_line_finish_utf8(result)
+        except GLib.Error:
+            line = None
+        # Otherwise that check ended, and maybe the next one is there already.
+        if line is not None:
+            match json.loads(line):
+                case {"show": number}:
+                    self.show_number(number)
+                case {"copy": text}:
+                    self.get_clipboard().set(text)
+            self.read(requests)
 
 
 def start(app):

@@ -73,7 +73,9 @@ async fn main() -> eyre::Result<()> {
                 Some(Event::KeyframeRequest) => next_picture = 0,
                 Some(Event::Ready) => {
                     if let Some(viewer) = &viewer {
-                        let state = json!({"ready": true, "fps": rate});
+                        // As the direct way, it is only used while it takes all input.
+                        let input = json!({"keyboard": true, "mouse": true});
+                        let state = json!({"ready": true, "fps": rate, "guestInput": input});
                         viewer.notify("videoInputState", &state);
                     }
                     playing = true;

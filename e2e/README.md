@@ -13,6 +13,7 @@ is not newer than that of Ubuntu 24.04.
 It opens no window and touches nothing of the desktop it is started from.
 `run.py` starts it all, and the check itself is `crates/jetkvm-desktop/examples/session.rs`.
 
+`DESKTOP=xorg` or `DESKTOP=gnome` runs it under another desktop than sway.
 `task --exit-code e2e` ends with 2 for failed and 3 for inconclusive.
 To look for a rare failure, let it run until it does not pass: `while task e2e; do :; done`.
 
@@ -23,17 +24,28 @@ After `kill -9` a folder `tmp…` stays in it, or beside the image, which can go
 
 | File | What it is |
 | --- | --- |
-| `screen.png` | the screen at the end, as QEMU has it, without OS Services in between |
-| `viewer.png`, `viewer.log` | the last picture that the viewer decoded, and its log with all that the scene reported |
+| `screen-1.png`, `screen-2.png` | the two outputs of the graphics card at the end, as QEMU has them; one without a monitor is black |
+| `viewer.png` | the last picture that the viewer decoded in the last session, if it got one |
+| `viewer.log` | the viewer's log of all sessions, with all that the scene reported |
 | `service.log`, `scene.log` | what the two programs in the desktop said |
 | `journal.log`, `console.log`, `qemu.log` | the system, its start, and QEMU itself |
 
 ## The image
 
-`image.sh` makes the image of the machine from Ubuntu's cloud image and packages, both as they were on one
+`image.sh` makes the image of a machine from Ubuntu's cloud image and packages, both as they were on one
 day.
-`run.py` calls it when `~/.cache/jetkvm-desktop-e2e` has no image of this recipe yet, which takes some minutes.
-An image of a recipe from before can go.
+`run.py` calls it when `~/.cache/jetkvm-desktop-e2e` has none yet for this `image.sh` and the desktop's
+`.packages`, which takes some minutes.
+Older images can go.
+
+## A further desktop
+
+It is two files in `desktops` and an entry in the workflow's list.
+The `.packages` go into its image.
+The `.sh` names the type of its session, starts the desktop with `programs.sh` in it, and runs
+`session <monitor>` for each arrangement of monitors.
+A step of the desktop that goes wrong there says what and ends with 3, and what `session` ends with stays as
+it is.
 
 ## Rules for a check
 
@@ -50,4 +62,10 @@ An image of a recipe from before can go.
    Start with a number that looks neither like itself nor like what was there before when it is turned or
    mirrored.
 1. Give each wait a limit above those of the programs, and say what it waited for.
-1. Wait until the desktop has the keyboard before the first key, and see a release with a modifier.
+1. Wait until the window has the focus of a keyboard and a mouse.
+   Those of OS Services come with each viewer and go with it; only Xorg always has a pair, which OS Services
+   uses there.
+1. Wait for each press and each release before the next, as a desktop takes a quick click after another for a
+   button that bounces.
+   Only a modifier shows that the release of a key arrives.
+1. Take texts and files that no session before used, so that what one left passes for nothing.

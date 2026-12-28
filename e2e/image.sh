@@ -1,9 +1,10 @@
 #!/bin/sh
-# Makes the image of the computer that the checks control, `image.img` in the current folder: Ubuntu's
-# cloud image with a desktop and a user `test`.
+# `image.sh <desktop>` makes the image of a computer that the checks control, `image.img` in the current
+# folder: Ubuntu's cloud image with the packages of that desktop and a user `test`.
 # `run.py` calls it when there is no image of this recipe yet.
 # Everything else comes from there, so a change to a check needs no new image.
 set -eu
+packages=$(cat "$(dirname "$0")/desktops/$1.packages")
 
 base=https://cloud-images.ubuntu.com/minimal/releases/noble/release-20261211/ubuntu-24.04-minimal-cloudimg-amd64.img
 checksum=998917f30f02a11770923b651ee0b8526b54096b375981b4b3d1fbf232e59b60
@@ -15,8 +16,8 @@ qemu-img create -q -f qcow2 -b base.img -F qcow2 disk.img 6G
 # The cloud image runs this once, as root, at its first start.
 mkdir seed
 touch seed/meta-data
-cat > seed/user-data <<'SETUP'
-#!/bin/sh
+printf "#!/bin/sh\npackages='%s'\n" "$packages" > seed/user-data
+cat >> seed/user-data <<'SETUP'
 # Not the console, which hangs up when its login prompt starts.
 exec > /dev/ttyS1 2>&1
 trap poweroff EXIT
@@ -27,9 +28,9 @@ echo 'APT::Snapshot "20261212T000000Z";' > /etc/apt/apt.conf.d/50snapshot
 # A repository that does not answer would leave older packages in the image.
 apt-get -qq --error-on=any update
 # The service takes VAAPI, EGL and GLES from the computer, and the check draws with Vulkan.
-apt-get -qq install --no-install-recommends \
+apt-get -qq install --no-install-recommends $packages \
     dbus-user-session gir1.2-gtk-4.0 libegl1 libgles2 libva-drm2 libva2 mesa-vulkan-drivers \
-    python3-gi-cairo sway
+    python3-gi-cairo
 useradd --create-home --shell /bin/bash test
 echo 'test ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/test
 # The console is for the desktop, and no timer catches up during a check on what it missed since.

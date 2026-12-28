@@ -3,22 +3,26 @@
 //!
 //! It connects to OS Services with the viewer's client, decoder and renderer, and judges by what the
 //! window of `e2e/scene.py` reports.
+//! Its argument names the monitor that OS Services has to show.
 //! Its exit code is the verdict: 0 for passed, 2 for failed and 3 for inconclusive.
 //! What it prints on standard output is why.
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::TcpStream;
 use std::path::Path;
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre;
-use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage};
+use jetkvm_desktop_client::guest::{
+    self, ClipboardStatus, FileDropError, FileOutcome, Terminal, TerminalOutput,
+};
+use jetkvm_desktop_client::hid::{AbsoluteCoordinate, ClientMessage, KeyUsage, MouseButtons};
 use jetkvm_desktop_client::session::{
-    Cipher, ConnectError, EncodedFrame, KEYFRAME_RETRY, Session, SessionEvent, SessionOptions,
-    VideoCodec, VideoCodecs,
+    CallError, Cipher, ConnectError, EncodedFrame, KEYFRAME_RETRY, Session, SessionEvent,
+    SessionOptions, VideoCodec, VideoCodecs,
 };
 use jetkvm_desktop_offscreen::{Gpu, Target};
 use jetkvm_desktop_video::{
@@ -29,12 +33,10 @@ use tokio::runtime::Runtime;
 
 /// Where the scene listens.
 const SCENE: &str = "127.0.0.1:8081";
-/// Where OS Services listens, as `e2e/sway.conf` starts it.
+/// Where OS Services listens, as `e2e/programs.sh` starts it.
 const OS_SERVICES: &str = "127.0.0.1:8080";
 /// Where the last picture goes, beside the logs that `e2e/guest.py` brings back.
 const PICTURE: &str = "/opt/e2e/evidence/viewer.png";
-/// The name of the keyboard and mouse that OS Services gives the desktop.
-const KEYBOARD: &str = "IP-KVM OS Services";
 /// How long each wait lasts at most, which is longer than any limit of the two programs.
 const LIMIT: Duration = Duration::from_mins(1);
 /// How long to wait before looking again for what does not announce itself.
@@ -43,6 +45,8 @@ const PAUSE: Duration = Duration::from_millis(100);
 const PAUSED: Duration = Duration::from_secs(1);
 /// How many access units wait for the decoder at most, as in the viewer.
 const QUEUE: usize = 30;
+/// Where OS Services saves files for the user at the screen.
+const DOWNLOADS: &str = "/home/test/Downloads";
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 /// Why the check did not pass.
@@ -71,18 +75,24 @@ fn main() -> ExitCode {
         .with_ansi(false)
         .with_writer(std::io::stderr)
         .init();
-    let (code, reason) = match check() {
-        Ok(()) => (0, "the picture changed and the keys arrived".into()),
+    let monitor = std::env::args().nth(1).unwrap_or_default();
+    let (code, reason) = match check(&monitor) {
+        Ok(()) => (0, "all is right".into()),
         Err(Failed(reason)) => (2, reason),
         Err(Expired(reason) | Inconclusive(reason)) => (3, reason),
     };
-    println!("{reason}");
+    // The launcher takes each line for a session.
+    println!("{monitor}: {}", reason.replace('\n', " "));
     ExitCode::from(code)
 }
 
-fn check() -> Result<(), Verdict> {
-    let mut scene = Scene::connect()?;
-    let outcome = session(&mut scene);
+fn check(monitor: &str) -> Result<(), Verdict> {
+    // There is one if a session went before this one.
+    std::fs::remove_file(PICTURE).ok();
+    let mut scene = Scene::connect(monitor)?;
+    // It stays connected for the look at the scene, whose keyboard and mouse go with it.
+    let mut viewer = None;
+    let outcome = session(&mut scene, &mut viewer);
     let Err(Expired(reason)) = outcome else {
         return outcome;
     };
@@ -96,91 +106,260 @@ fn check() -> Result<(), Verdict> {
     })
 }
 
-/// A picture that changes everywhere, and keys that go down and up.
-fn session(scene: &mut Scene) -> Result<(), Verdict> {
+fn session(scene: &mut Scene, viewer: &mut Option<Viewer>) -> Result<(), Verdict> {
     // Each has the opposite of the other in every cell. Turned or mirrored, neither looks like itself
     // or like what the scene starts with.
     let [first, second] = [0x53, 0xac];
     scene.show(first)?;
-    let mut viewer = Viewer::connect(scene.monitor)?;
+    let viewer = viewer.insert(Viewer::connect(scene.window.size())?);
     viewer.wait_for_picture(first)?;
     scene.show(second)?;
     viewer.wait_for_picture(second)?;
+    viewer.wait_for_offers()?;
+    scene.wait_for_input()?;
+    use_input(scene, &viewer.session)?;
+    exchange(scene, viewer)
+}
 
-    viewer.wait_for_keyboard()?;
+/// Presses and releases keys and the mouse button, each once the one before arrived.
+///
+/// Sent at once, a desktop can take them for a switch that bounces and leave some out.
+fn use_input(scene: &mut Scene, session: &Session) -> Result<(), Verdict> {
     // OS Services releases a key by itself once it hears nothing more of it, but never a modifier, so
     // it is Shift that shows whether a release arrives.
-    let keys = [(KeyUsage(0xe1), "Shift_L"), (KeyUsage(0x04), "a")];
-    for (key, _) in keys {
+    for (key, name) in [(KeyUsage(0xe1), "Shift_L"), (KeyUsage(0x04), "a")] {
         for pressed in [true, false] {
-            let press = ClientMessage::Keypress { key, pressed };
-            viewer.session.send_hid(press);
+            session.send_hid(ClientMessage::Keypress { key, pressed });
+            let name = name.into();
+            scene.expect(&Report::Key { name, pressed })?;
         }
     }
-    for (_, name) in keys {
-        for pressed in [true, false] {
-            let name = name.into();
-            let expected = Report::Key { name, pressed };
-            match scene.next()? {
-                Some(report) if report == expected => {}
-                Some(report) => {
-                    return Err(Failed(format!(
-                        "the scene got {report:?}, not {expected:?}"
-                    )));
-                }
-                None => return Err(Expired(format!("the scene did not get {expected:?}"))),
-            }
+    // On edges of cells, where the pointer hides nothing that a check judges after this one.
+    let FrameSize { width, height } = scene.window.size();
+    for (x, y) in [(width / 8, height / 8), (width * 7 / 8, height * 7 / 8)] {
+        let place = |pixel, all| {
+            AbsoluteCoordinate::from_fraction((f64::from(pixel) + 0.5) / f64::from(all))
+        };
+        for (pressed, buttons) in [
+            (true, MouseButtons::PRIMARY),
+            (false, MouseButtons::default()),
+        ] {
+            let [x_place, y_place] = [place(x, width), place(y, height)];
+            session.send_hid(ClientMessage::Pointer {
+                x: x_place,
+                y: y_place,
+                buttons,
+            });
+            scene.expect(&Report::Button { pressed, x, y })?;
         }
     }
     Ok(())
+}
+
+/// Copies a text each way, sends a file and asks a shell.
+///
+/// The texts and the file are of this session alone, so nothing that an earlier one left passes for
+/// them.
+fn exchange(scene: &mut Scene, viewer: &Viewer) -> Result<(), Verdict> {
+    let session = &viewer.session;
+    let own = std::process::id();
+
+    // The desktop's text goes first: after one of another program, Wayland takes none from a window
+    // that got no key or click since.
+    let desktop_text = format!("copied on the desktop for {own}");
+    let viewer_text = format!("copied in the viewer for {own}");
+    scene.copy(&desktop_text)?;
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        let held = viewer.call("reading the clipboard", guest::clipboard_get(session))?;
+        match held.status {
+            ClipboardStatus::Ok if held.text == desktop_text && !held.truncated => break,
+            // What was there before, while the new text is on its way.
+            ClipboardStatus::Ok | ClipboardStatus::Empty if Instant::now() < deadline => {
+                std::thread::sleep(PAUSE);
+            }
+            ClipboardStatus::Ok | ClipboardStatus::Empty => {
+                return Err(Expired(format!("the viewer still reads {held:?}")));
+            }
+            _ => return Err(Failed(format!("the viewer reads {held:?}"))),
+        }
+    }
+    let status = viewer.call(
+        "setting the clipboard",
+        guest::clipboard_set(session, &viewer_text),
+    )?;
+    if status != ClipboardStatus::Ok {
+        return Err(Failed(format!("the clipboard takes no text: {status:?}")));
+    }
+    scene.wait_for_copy(&viewer_text)?;
+
+    // It takes many messages, and one that comes twice or late shows.
+    let lines = (0..100_000).map(|line| format!("line {line} of {own}"));
+    let contents = lines.collect::<Vec<_>>().join("\n");
+    let name = format!("file-{own}");
+    let source = std::env::temp_dir().join(&name);
+    std::fs::write(&source, &contents)?;
+    let saved = Path::new(DOWNLOADS).join(name);
+    let sent = guest::drop_file(session, &source, |_| {});
+    match viewer.runtime.block_on(sent) {
+        Ok(FileOutcome { status, path })
+            if status == "ok"
+                && path.as_deref().map(Path::new) == Some(&saved)
+                && std::fs::read_to_string(&saved).ok() == Some(contents) => {}
+        Err(err @ FileDropError::Read { .. }) => return Err(err.into()),
+        Err(err @ (FileDropError::Timeout | FileDropError::Call(CallError::Timeout))) => {
+            return Err(Expired(format!("the file: {err}")));
+        }
+        other => return Err(Failed(format!("the file is not saved: {other:?}"))),
+    }
+
+    let mut terminal = viewer.call("opening a shell", Terminal::open(session, 24, 80))?;
+    let (writer, mut reader) = terminal.split();
+    viewer.wait_for("the shell's answer", async {
+        // If the shell ended, the reader says why.
+        writer.write(b"echo $(id -un) has $((6*7))\n").await.ok();
+        let mut said = String::new();
+        while !said.contains("test has 42") {
+            match reader.recv().await {
+                Some(TerminalOutput::Bytes(bytes)) => {
+                    said += &String::from_utf8_lossy(bytes.bytes());
+                }
+                ended => return Err(Failed(format!("the shell: {ended:?} after {said:?}"))),
+            }
+        }
+        Ok(())
+    })
 }
 
 /// What the scene reports, as `e2e/scene.py` describes it.
 #[derive(Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Report {
-    Ready { width: u32, height: u32 },
-    Unready,
+    Window(Option<Window>),
     Shown { number: u8, paused: f64 },
     Key { name: String, pressed: bool },
+    Button { pressed: bool, x: u32, y: u32 },
+    Copied(String),
+}
+
+/// Where the scene's window is and what it gets.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+struct Window {
+    monitor: String,
+    width: u32,
+    height: u32,
+    /// Whether the desktop has a keyboard and a mouse.
+    input: bool,
+    /// Whether the window has their focus.
+    active: bool,
+}
+
+impl Window {
+    fn size(&self) -> FrameSize {
+        let &Self { width, height, .. } = self;
+        FrameSize { width, height }
+    }
 }
 
 struct Scene {
     reports: BufReader<TcpStream>,
-    /// The size of the monitor that its window fills.
-    monitor: FrameSize,
+    window: Window,
     /// What it was last asked to show.
     number: u8,
 }
 
 impl Scene {
-    /// Connects to the scene once its window has the focus and the whole monitor.
-    fn connect() -> Result<Self, Verdict> {
+    /// Connects to the scene once its window has the whole of the monitor `wanted`.
+    fn connect(wanted: &str) -> Result<Self, Verdict> {
         let stream = TcpStream::connect(SCENE)?;
         stream.set_read_timeout(Some(LIMIT))?;
         let mut reports = BufReader::new(stream);
         loop {
             match read(&mut reports)? {
-                Some(Report::Ready { width, height }) => {
-                    let monitor = FrameSize { width, height };
-                    let number = 0;
+                Some(Report::Window(Some(window))) if window.monitor == wanted => {
                     return Ok(Self {
                         reports,
-                        monitor,
-                        number,
+                        window,
+                        number: 0,
                     });
                 }
                 Some(_) => {}
-                None => return Err(Inconclusive("the scene did not get the focus".into())),
+                None => return Err(Inconclusive(format!("the scene is not on {wanted}"))),
             }
         }
     }
 
     /// Returns the next report, or `None` when none comes within the limit.
+    ///
+    /// The window has to stay where it is and to keep the input that it has.
     fn next(&mut self) -> Result<Option<Report>, Verdict> {
-        match read(&mut self.reports)? {
-            Some(Report::Unready) => Err(Inconclusive("the scene lost the focus".into())),
-            report => Ok(report),
+        let report = read(&mut self.reports)?;
+        if let Some(Report::Window(window)) = &report {
+            let had = &self.window;
+            let stays = |new: &&Window| new.monitor == had.monitor && new.size() == had.size();
+            let Some(window) = window.as_ref().filter(stays) else {
+                return Err(Inconclusive(format!("the scene left {had:?}")));
+            };
+            if had.input && !window.input {
+                return Err(Failed("the keyboard or mouse of OS Services went".into()));
+            }
+            if had.active && !window.active {
+                return Err(Inconclusive("the scene lost the focus".into()));
+            }
+            self.window = window.clone();
+        }
+        Ok(report)
+    }
+
+    /// Waits for the next report, which has to be `expected`.
+    fn expect(&mut self, expected: &Report) -> Result<(), Verdict> {
+        loop {
+            return match self.next()? {
+                Some(report) if report == *expected => Ok(()),
+                // Wayland shows a window the clipboard each time that it gets the focus.
+                Some(Report::Copied(_)) => continue,
+                Some(report) => Err(Failed(format!(
+                    "the scene got {report:?}, not {expected:?}"
+                ))),
+                None => Err(Expired(format!("the scene did not get {expected:?}"))),
+            };
+        }
+    }
+
+    /// Waits until the scene has the focus of the keyboard and the mouse.
+    ///
+    /// What they send before that is lost.
+    fn wait_for_input(&mut self) -> Result<(), Verdict> {
+        while !(self.window.input && self.window.active) {
+            if self.next()?.is_none() {
+                let reason = format!(
+                    "the scene has no keyboard, mouse or focus: {:?}",
+                    self.window
+                );
+                return Err(Inconclusive(reason));
+            }
+        }
+        Ok(())
+    }
+
+    /// Has the scene put `text` on the desktop's clipboard.
+    fn copy(&mut self, text: &str) -> Result<(), Verdict> {
+        writeln!(
+            self.reports.get_mut(),
+            "{}",
+            serde_json::json!({ "copy": text })
+        )?;
+        self.wait_for_copy(text)
+    }
+
+    /// Waits until the desktop's clipboard has `text`.
+    fn wait_for_copy(&mut self, text: &str) -> Result<(), Verdict> {
+        loop {
+            match self.next()? {
+                Some(Report::Copied(copied)) if copied == text => return Ok(()),
+                Some(_) => {}
+                None => return Err(Expired(format!("the scene did not see {text:?} copied"))),
+            }
         }
     }
 
@@ -291,43 +470,50 @@ impl Viewer {
         })
     }
 
-    /// Waits until OS Services takes keys and the desktop has the keyboard that they come from.
-    fn wait_for_keyboard(&mut self) -> Result<(), Verdict> {
+    /// Waits until OS Services offers all that the session uses, without which the viewer uses none of
+    /// it.
+    fn wait_for_offers(&self) -> Result<(), Verdict> {
         let mut state = self.session.device_state();
-        let said = state.wait_for(|state| state.video.guest_input.is_some());
-        let limited = async { tokio::time::timeout(LIMIT, said).await };
-        let Ok(said) = self.runtime.block_on(limited) else {
-            return Err(Expired(
-                "OS Services did not say whether it takes keys".into(),
-            ));
-        };
-        let input = said.ok().and_then(|state| state.video.guest_input);
-        if !input.is_some_and(|input| input.keyboard) {
-            return Err(Failed(format!("OS Services takes no keys: {input:?}")));
-        }
+        self.wait_for("an offer of input, clipboard, files and a shell", async {
+            let offered = state.wait_for(|state| {
+                let video = &state.video;
+                tracing::info!(?video, "OS Services offers");
+                video
+                    .guest_input
+                    .is_some_and(|input| input.keyboard && input.mouse)
+                    && video
+                        .guest_clipboard
+                        .is_some_and(|clipboard| clipboard.read && clipboard.write)
+                    && video.guest_file.is_some_and(|file| file.receive)
+                    && video.offers_terminal()
+            });
+            match offered.await {
+                Ok(_) => Ok(()),
+                Err(_) => Err(Failed("the session ended before the keys".into())),
+            }
+        })
+    }
 
-        // What a keyboard sends before the desktop opened it is lost.
-        let deadline = Instant::now() + LIMIT;
-        while Instant::now() < deadline {
-            let listed = Command::new("swaymsg")
-                .args(["--raw", "--type", "get_inputs"])
-                .output()?;
-            if !listed.status.success() {
-                let err = String::from_utf8_lossy(&listed.stderr);
-                return Err(Inconclusive(format!("the desktop does not answer: {err}")));
-            }
-            let inputs: Vec<serde_json::Value> = serde_json::from_slice(&listed.stdout)?;
-            if inputs
-                .iter()
-                .any(|input| input["name"] == KEYBOARD && input["type"] == "keyboard")
-            {
-                return Ok(());
-            }
-            std::thread::sleep(PAUSE);
-        }
-        Err(Expired(format!(
-            "the desktop did not open the keyboard of OS Services within {LIMIT:?}"
-        )))
+    /// Makes a call of the viewer, which has a time limit of its own.
+    fn call<T>(
+        &self,
+        what: &str,
+        call: impl Future<Output = Result<T, CallError>>,
+    ) -> Result<T, Verdict> {
+        self.runtime.block_on(call).map_err(|err| match err {
+            CallError::Timeout => Expired(format!("{what}: {err}")),
+            err => Failed(format!("{what}: {:#}", eyre::Report::new(err))),
+        })
+    }
+
+    fn wait_for(
+        &self,
+        what: &str,
+        happens: impl Future<Output = Result<(), Verdict>>,
+    ) -> Result<(), Verdict> {
+        let limited = async { tokio::time::timeout(LIMIT, happens).await };
+        let late = |_| Err(Expired(format!("{what} takes longer than {LIMIT:?}")));
+        self.runtime.block_on(limited).unwrap_or_else(late)
     }
 
     /// Waits for a picture that shows `number` in the size of the monitor.

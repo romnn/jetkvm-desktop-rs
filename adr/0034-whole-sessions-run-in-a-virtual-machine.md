@@ -17,8 +17,8 @@ that fails for no reason is worse than none: people learn to run it again.
   program.
   They cover only what needs both programs or a real desktop; everything else stays a unit test or a
   session with `jetkvm-desktop-device`.
-- **Each run gets a computer of its own**: a virtual machine that starts from the same image, reaches
-  no network, and is thrown away.
+- **Each run gets a computer of its own**: a virtual machine that starts from the same image of its
+  desktop, reaches no network, and is thrown away.
   The check runs inside it and connects over the loopback address, as OS Services allows, so no
   address is rewritten and no port of the two programs is forwarded.
 - **A run ends in one of three outcomes**, which the exit code of the check names.
@@ -49,5 +49,6 @@ that fails for no reason is worse than none: people learn to run it again.
 - Nobody publishes an image.
   Who has none of the recipe makes one, from Ubuntu's cloud image by its checksum and packages as of one
   day, so that all have the same.
+- A further desktop costs two files, an image and a job of its own.
 - Linux is the only target that these checks control so far, and the viewer runs there without its
   window.

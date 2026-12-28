@@ -15,8 +15,10 @@ import time
 import traceback
 from pathlib import Path
 
-from guest import HERE, Guest, Inconclusive
+from guest import HERE, LIMIT, Guest, Inconclusive
 
+# The desktop of the machine, by the name of its files.
+DESKTOP = os.environ.get("DESKTOP", "sway")
 IMAGES = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache", "jetkvm-desktop-e2e")
 
 # The verdicts, which are the exit codes of the check in the guest and of this program.
@@ -30,19 +32,19 @@ INSTALL = (
     " && for access in --install-linux-access --install-linux-input-access; do"
     " runuser -u test -- sudo ./squashfs-root/AppRun $access || exit; done"
 )
-CHECK = "SWAYSOCK=/tmp/sway.sock runuser -u test -- /opt/e2e/session 2> /opt/e2e/evidence/viewer.log"
+CHECK = "runuser -u test -- sh -c '. /opt/e2e/desktop.sh && check' 2> /opt/e2e/evidence/viewer.log"
 
 
 def image():
     """The image that `image.sh` makes, which is made when there is none of this recipe yet."""
-    recipe = HERE / "image.sh"
-    file = IMAGES / f"sway-{hashlib.sha256(recipe.read_bytes()).hexdigest()[:16]}.img"
+    recipe = (HERE / "image.sh").read_bytes() + (HERE / f"desktops/{DESKTOP}.packages").read_bytes()
+    file = IMAGES / f"{DESKTOP}-{hashlib.sha256(recipe).hexdigest()[:16]}.img"
     if not file.exists():
         print("making the image, which takes some minutes", flush=True)
         IMAGES.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=IMAGES) as scratch:
             # Ends with this program, as the guest of a check does.
-            make = ["setpriv", "--pdeathsig", "KILL", recipe]
+            make = ["setpriv", "--pdeathsig", "KILL", HERE / "image.sh", DESKTOP]
             made = subprocess.run(make, cwd=scratch, stderr=subprocess.PIPE, text=True)
             if made.returncode != 0:
                 raise Inconclusive(f"the image cannot be made: {made.stderr.strip()}")
@@ -82,17 +84,21 @@ def run(folder):
             guest.collect()
             raise
         guest.collect()
-        verdict, reason = done.returncode, done.stdout.strip()
-        if verdict not in NAMES:
-            raise Inconclusive(f"the check ended with {verdict}: {reason}{done.stderr}")
+        # Each session leaves a line, which starts with the monitor it asked for.
+        verdict, sessions = done.returncode, done.stdout.splitlines()
+        reason = "; ".join(sessions)
+        if verdict not in NAMES or not sessions:
+            raise Inconclusive(f"the check ended with {verdict}: {reason or 'no session'} {done.stderr}")
         # The programs cannot show what the desktop does not.
-        if verdict == FAILED and not guest.shows(last_number(folder)):
+        if verdict == FAILED and not guest.shows(last_number(folder), sessions[-1].partition(":")[0]):
             raise Inconclusive(f"the scene was not on the screen: {reason}")
         return verdict, reason
 
 
 def session(guest, service, check):
     guest.start()
+    guest.copy(HERE / "programs.sh", HERE / "scene.py", "guest:/opt/e2e/")
+    guest.copy(HERE / f"desktops/{DESKTOP}.sh", "guest:/opt/e2e/desktop.sh")
     guest.copy(service, "guest:/opt/e2e/os-services.AppImage")
     # Without what a debugger needs, which is most of it.
     stripped = Path(guest.scratch.name, "session")
@@ -101,7 +107,8 @@ def session(guest, service, check):
     # Comes before the sign-in, as the rights count from the next one on.
     guest.ssh(INSTALL)
     guest.sign_in()
-    return guest.run(CHECK)
+    # No recipe has more than four sessions.
+    return guest.run(CHECK, 4 * LIMIT)
 
 
 def last_number(folder):
@@ -125,10 +132,10 @@ def main():
         verdict, reason = INCONCLUSIVE, str(error)
     except Exception:
         verdict, reason = INCONCLUSIVE, f"the launcher broke: {traceback.format_exc()}"
-    print(f"{NAMES[verdict]} after {time.monotonic() - started:.0f} s: {reason}")
+    print(f"{NAMES[verdict]} with {DESKTOP} after {time.monotonic() - started:.0f} s: {reason}")
     if verdict != PASSED and "GITHUB_ACTIONS" in os.environ:
         first_line = reason.partition("\n")[0]
-        print(f"::error title=The session is {NAMES[verdict]}::{first_line}")
+        print(f"::error title=The session with {DESKTOP} is {NAMES[verdict]}::{first_line}")
     sys.exit(verdict)
 
 
