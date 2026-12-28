@@ -42,7 +42,7 @@ use crate::measure::{Counts, Latency, Meter, Shown, Timing, milliseconds};
 use crate::notices::{Message, Notices};
 use crate::pairing::{Before, Partner};
 use crate::pipeline::{DecoderOutput, Fate, PictureReport, ReadyFrame};
-use crate::question::{About, Dialog, Exchange, Outcome, Question};
+use crate::question::{About, Dialog, Exchange, Gate, Outcome, Password, Question};
 use crate::reach::{Drag, Reach};
 use crate::route::Route;
 use crate::side::history::{History, Values};
@@ -91,8 +91,7 @@ pub struct App {
     view: Option<View>,
     /// What the connection on this way asks the user.
     dialog: Option<(Way, Dialog)>,
-    /// What the password prompt holds until the user submits it.
-    password: String,
+    password: Password,
     /// What the current session's device reports, until its session ends.
     device_state: Option<watch::Receiver<DeviceState>>,
     /// The current session's statistics.
@@ -288,7 +287,7 @@ impl App {
             hardware: None,
             view: None,
             dialog: None,
-            password: String::new(),
+            password: Password::default(),
             device_state: None,
             statistics: None,
             video_state: VideoState::default(),
@@ -511,6 +510,7 @@ impl App {
                 self.statuses.of(way),
                 self.way == Some(way),
                 preference,
+                self.asks_password().is_some(),
             )
         };
         Some(Ways {
@@ -691,7 +691,27 @@ impl App {
     /// Where the direct way comes up meanwhile, the prompt stays until that is done, and the target
     /// gets no input, which would be the rest of the password.
     fn types_password(&self) -> bool {
-        !self.password.is_empty() && matches!(self.statuses.jetkvm, Status::PasswordRequired { .. })
+        self.password.is_typed() && matches!(self.statuses.jetkvm, Status::PasswordRequired { .. })
+    }
+
+    /// Returns what the JetKVM says to a password, where the viewer asks for that.
+    fn asks_password(&self) -> Option<Gate> {
+        let is_shown = self.shown_way() == Way::JetKvm;
+        match &self.statuses.jetkvm {
+            Status::PasswordRequired { reason, password } if is_shown || self.types_password() => {
+                let reason = reason.clone();
+                Some(match password {
+                    Some(_) => Gate::Open { reason },
+                    None => Gate::Shut {
+                        reason: reason.unwrap_or_default(),
+                    },
+                })
+            }
+            Status::Connecting { failure: None } if is_shown && self.password.is_checking() => {
+                Some(Gate::Checking)
+            }
+            _ => None,
+        }
     }
 
     fn takes_input(&self) -> bool {
@@ -1035,6 +1055,9 @@ impl App {
 
     /// Takes the `status` of the connection on `way`, and asks what that asks.
     fn on_status(&mut self, way: Way, status: Status) {
+        if way == Way::JetKvm && !matches!(status, Status::Connecting { failure: None }) {
+            self.password.checked();
+        }
         self.dialog.take_if(|(asked, _)| *asked == way);
         if let Status::Asking(Pending { request, .. }) = &status {
             // The dialog has the keyboard and the mouse from now on.
@@ -1191,12 +1214,12 @@ impl App {
             };
             let palette = Palette::of(egui::Theme::Dark);
             choice = dialog.show(context, &palette, begin).map(Choice::Decide);
-        } else if let Status::PasswordRequired { reason, password } = &self.statuses.jetkvm
-            && (self.shown_way() == Way::JetKvm || self.types_password())
-        {
-            let (reason, enabled) = (reason.as_deref(), password.is_some());
-            choice =
-                prompts::password(context, reason, enabled, &mut self.password).map(Choice::LogIn);
+        } else if let Some(gate) = self.asks_password() {
+            let palette = Palette::of(egui::Theme::Dark);
+            choice = self
+                .password
+                .show(context, &gate, &palette)
+                .map(Choice::LogIn);
         } else if let Stream::Absent(absence) = self.stream() {
             let remedy = self.remedy();
             let text = remedy.as_ref().map(|remedy| match remedy {

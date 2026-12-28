@@ -171,7 +171,13 @@ pub enum Action {
 impl WayState {
     /// Tells how the connection on `way` is doing from its `status`, whether it is in use, and
     /// what the user prefers.
-    pub fn of(way: Way, status: &Status, in_use: bool, preference: Preference) -> Self {
+    pub fn of(
+        way: Way,
+        status: &Status,
+        in_use: bool,
+        preference: Preference,
+        asks_password: bool,
+    ) -> Self {
         let state = |name| Self {
             name,
             problem: None,
@@ -223,6 +229,7 @@ impl WayState {
                 reason: Some(reason),
                 password: None,
             } => with_problem("Locked", reason),
+            Status::PasswordRequired { .. } if asks_password => state("Locked"),
             Status::PasswordRequired { .. } => with_problem(
                 "Locked",
                 "choose JetKVM under Preferred to enter its password",
@@ -322,15 +329,21 @@ pub fn device_problem(feed: &Feed) -> Option<String> {
 
 /// A lowercase reason as a sentence.
 pub fn sentence(reason: &str) -> String {
-    let mut characters = reason.chars();
-    let Some(first) = characters.next() else {
-        return String::new();
-    };
-    let mut sentence: String = first.to_uppercase().chain(characters).collect();
-    if !sentence.ends_with('.') {
+    let mut sentence = capitalized(reason);
+    if !sentence.is_empty() && !sentence.ends_with('.') {
         sentence.push('.');
     }
     sentence
+}
+
+/// A text with a capital at its start.
+pub fn capitalized(text: &str) -> String {
+    let mut characters = text.chars();
+    let first = characters.next().into_iter();
+    first
+        .flat_map(char::to_uppercase)
+        .chain(characters)
+        .collect()
 }
 
 #[cfg(test)]
@@ -454,11 +467,14 @@ mod tests {
                 remedy: None,
             };
             expect_that!(
-                WayState::of(way, status, in_use, preference),
+                WayState::of(way, status, in_use, preference, false),
                 eq(&expected),
                 "{way:?} {status:?}"
             );
         }
+        // While the viewer shows the question, nothing has to be chosen for it.
+        let asked = WayState::of(Way::JetKvm, &locked, false, Automatic, true);
+        expect_that!(asked.problem, none());
     }
 
     /// Only a JetKVM without a signal and a computer whose screen is off say that a mouse move may

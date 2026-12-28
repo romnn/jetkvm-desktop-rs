@@ -550,13 +550,13 @@ impl Link<'_> {
                         // A device locks its logins after a few wrong ones, so the file has no other try.
                         Err(LoginError::Refused(refusal)) => {
                             self.password_file = None;
-                            let refusal = self.wait_out(refusal).await?;
-                            reason = Some(format!("the password file did not work: {refusal}"));
+                            self.wait_out(&refusal).await?;
+                            reason = Some(format!("the password file did not work: {refusal}."));
                         }
                         outcome => return Ok(outcome?),
                     }
                 }
-                Err(err) => reason = Some(error_chain(err.as_ref())),
+                Err(err) => reason = Some(format!("{}.", error_chain(err.as_ref()))),
             }
         }
         loop {
@@ -568,29 +568,39 @@ impl Link<'_> {
             let password = answer.await?;
             self.show(Status::Connecting { failure: None })?;
             match try_password(device, password).await {
-                Err(LoginError::Refused(refusal)) => reason = Some(self.wait_out(refusal).await?),
+                Err(LoginError::Refused(refusal)) => {
+                    self.wait_out(&refusal).await?;
+                    reason = match refusal {
+                        Refusal::WrongPassword => Some(refusal.to_string()),
+                        Refusal::LockedOut { retry_after: None } => {
+                            Some(format!("{refusal}. Try again later."))
+                        }
+                        // The wait is over, and with it what was wrong.
+                        Refusal::LockedOut {
+                            retry_after: Some(_),
+                        } => None,
+                    };
+                }
                 outcome => return Ok(outcome?),
             }
         }
     }
 
-    /// Waits as long as the device refuses every login, and returns why it does.
-    async fn wait_out(&self, refusal: Refusal) -> eyre::Result<String> {
-        let reason = refusal.to_string();
+    /// Waits as long as the device refuses every login, and shows how long that still is.
+    async fn wait_out(&self, refusal: &Refusal) -> eyre::Result<()> {
         if let Refusal::LockedOut {
             retry_after: Some(after),
         } = refusal
         {
-            self.show(Status::PasswordRequired {
-                reason: Some(format!(
-                    "{reason}; the device accepts logins again in {} s",
-                    after.as_secs()
-                )),
-                password: None,
-            })?;
-            tokio::time::sleep(after).await;
+            for left in (1..=after.as_secs()).rev() {
+                self.show(Status::PasswordRequired {
+                    reason: Some(format!("{refusal}. Try again in {left} s.")),
+                    password: None,
+                })?;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
         }
-        Ok(reason)
+        Ok(())
     }
 
     /// Runs one session, from connecting until it ends, and drops a `login` that is refused.
@@ -1659,7 +1669,7 @@ mod tests {
             why: Why::Failed(reason),
             reconnect: None,
         };
-        let shown = WayState::of(Way::Direct, &status, false, Preference::Automatic);
+        let shown = WayState::of(Way::Direct, &status, false, Preference::Automatic, false);
         expect_that!(shown.problem, some(contains_substring(help)));
         expect_that!(shown.remedy, some(eq("Reconnect")));
         expect_that!(direct.next().await?, eq(&Seen::Viewer));
@@ -2182,7 +2192,7 @@ mod tests {
             Some(PasswordFile::named(file.path(), file.path())),
         )?;
         let (reason, password) = app.next(question).await?;
-        let expected = "the password file did not work: wrong password";
+        let expected = "the password file did not work: wrong password.";
         expect_that!(reason.as_deref(), some(eq(expected)));
         expect_that!(
             password.or_fail()?.send("open sesame".into()),
@@ -2586,7 +2596,8 @@ mod tests {
         async fn told(app: &mut App, expected: &str) -> googletest::Result<()> {
             app.next(|event| match event {
                 UserEvent::Status(Way::Direct, status @ Status::Connected { .. }) => {
-                    let shown = WayState::of(Way::Direct, &status, false, Preference::Automatic);
+                    let shown =
+                        WayState::of(Way::Direct, &status, false, Preference::Automatic, false);
                     (shown.problem.as_deref() == Some(expected)).then_some(())
                 }
                 _ => None,

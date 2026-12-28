@@ -1,9 +1,11 @@
-//! What the user is asked about one computer: in place of the list, or in the viewer where there is no
+//! What the user is asked about one computer, and for the password of its JetKVM: in place of the list, or in the viewer where there is no
 //! picture yet.
 
 mod dialog;
+mod password;
 
 pub use dialog::{About, Dialog, Exchange, Outcome};
+pub use password::{Gate, Password};
 
 use std::path::Path;
 use std::sync::Arc;
@@ -21,7 +23,7 @@ use crate::connection::Request;
 use crate::pairing::{KnownBy, PairFailure, Reason};
 use crate::side::snapshot::sentence;
 use crate::side::theme::{Face, Palette, mix};
-use crate::side::view::{INSET, TEXT, button, write};
+use crate::side::view::{INSET, TEXT, button, fade, write};
 
 /// How many digits a code has, in two groups.
 const DIGITS: usize = 8;
@@ -114,54 +116,45 @@ impl Question {
         palette: &Palette,
     ) -> Option<Answer> {
         let palette = *palette;
-        let window = context.content_rect();
         // A click on one question is none on another.
         let id = Id::unique(("question", name, std::mem::discriminant(self)));
-        egui::Area::new(id)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(context, |ui| {
-                ui.set_width((window.width() - 2.0 * INSET).min(WIDTH));
-                ui.spacing_mut().item_spacing = Vec2::ZERO;
-                let title = Face::Medium.format(17.0, palette.ink);
-                paragraph(ui, [(self.title(name).as_str(), title)]);
-                let accented = accented(&palette);
-                match self {
-                    Self::Pair(pairing) => pairing.show(ui, id, name, &palette),
-                    Self::TakeOver { by } => Decision {
-                        text: &format!("If you take over, {by} is disconnected."),
-                        verb: "Take Over",
-                        answer: Answer::TakeOver,
-                        // The other one can take it back.
-                        looks: [accented, palette],
-                    }
-                    .show(ui, id, &palette),
-                    Self::AnotherKey(KnownBy::Code) => Decision {
-                        text: &format!(
-                            "If {name} was set up again, pair anew. Otherwise, something else \
+        let title = self.title(name);
+        let accented = accented(&palette);
+        frame(context, id, &title, &palette, |ui| match self {
+            Self::Pair(pairing) => pairing.show(ui, id, name, &palette),
+            Self::TakeOver { by } => Decision {
+                text: &format!("If you take over, {by} is disconnected."),
+                verb: "Take Over",
+                answer: Answer::TakeOver,
+                // The other one can take it back.
+                looks: [accented, palette],
+            }
+            .show(ui, id, &palette),
+            Self::AnotherKey(KnownBy::Code) => Decision {
+                text: &format!(
+                    "If {name} was set up again, pair anew. Otherwise, something else \
                              answers there."
-                        ),
-                        verb: "Pair Again",
-                        answer: Answer::PairAgain,
-                        looks: [palette, accented],
-                    }
-                    .show(ui, id, &palette),
-                    Self::Forget(KnownBy::Code) => Decision {
-                        text: "To connect again, you need a new code.",
-                        verb: "Forget",
-                        answer: Answer::Forget,
-                        looks: [palette, accented],
-                    }
-                    .show(ui, id, &palette),
-                    Self::AnotherKey(KnownBy::Settings { file }) => {
-                        let text = format!("If {name} was set up again, change its key in");
-                        point_to(ui, id, &text, file, &palette)
-                    }
-                    Self::Forget(KnownBy::Settings { file }) => {
-                        point_to(ui, id, "To forget it, remove its key from", file, &palette)
-                    }
-                }
-            })
-            .inner
+                ),
+                verb: "Pair Again",
+                answer: Answer::PairAgain,
+                looks: [palette, accented],
+            }
+            .show(ui, id, &palette),
+            Self::Forget(KnownBy::Code) => Decision {
+                text: "To connect again, you need a new code.",
+                verb: "Forget",
+                answer: Answer::Forget,
+                looks: [palette, accented],
+            }
+            .show(ui, id, &palette),
+            Self::AnotherKey(KnownBy::Settings { file }) => {
+                let text = format!("If {name} was set up again, change its key in");
+                point_to(ui, id, &text, file, &palette)
+            }
+            Self::Forget(KnownBy::Settings { file }) => {
+                point_to(ui, id, "To forget it, remove its key from", file, &palette)
+            }
+        })
     }
 
     fn title(&self, name: &str) -> String {
@@ -173,6 +166,27 @@ impl Question {
             Self::Forget(KnownBy::Settings { .. }) => format!("{name} is in your settings"),
         }
     }
+}
+
+/// Shows a question in the middle of the window, with the `title` above what `show` draws; returns what
+/// that returned.
+fn frame<T>(
+    context: &egui::Context,
+    id: Id,
+    title: &str,
+    palette: &Palette,
+    show: impl FnOnce(&mut Ui) -> T,
+) -> T {
+    let window = context.content_rect();
+    egui::Area::new(id)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(context, |ui| {
+            ui.set_width((window.width() - 2.0 * INSET).min(WIDTH));
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            paragraph(ui, [(title, Face::Medium.format(17.0, palette.ink))]);
+            show(ui)
+        })
+        .inner
 }
 
 /// Writes `text` and the `file` that it is about, which the user has to change; returns the answer
@@ -394,17 +408,28 @@ fn buttons(ui: &mut Ui) -> [Rect; 2] {
 
 /// Draws the button that only goes back to the list; returns that answer once the user gave it.
 fn back(ui: &mut Ui, id: Id, label: &str, palette: &Palette) -> Option<Answer> {
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), BUTTON.y), Sense::hover());
-    let button = Rect::from_center_size(row.center(), BUTTON);
+    let button = middle(ui);
     let goes_back = push(ui, button, id.with("cancel"), label, palette) || escaped(ui);
     goes_back.then_some(Answer::Cancel)
 }
 
+/// Takes the room for a row with one button, and returns its place.
+fn middle(ui: &mut Ui) -> Rect {
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), BUTTON.y), Sense::hover());
+    Rect::from_center_size(row.center(), BUTTON)
+}
+
 /// Draws a button in `rect`; returns whether it was clicked.
 fn push(ui: &Ui, rect: Rect, id: Id, label: &str, palette: &Palette) -> bool {
-    let clicked = button(ui, rect, id, 8, true, palette).clicked();
+    press(ui, rect, id, label, true, palette)
+}
+
+/// Draws a button in `rect`, faded and dead unless `enabled`; returns whether it was clicked.
+fn press(ui: &Ui, rect: Rect, id: Id, label: &str, enabled: bool, palette: &Palette) -> bool {
+    let clicked = button(ui, rect, id, 8, enabled, palette).clicked();
     let (at, anchor) = (rect.center(), Align2::CENTER_CENTER);
-    write(ui, at, anchor, label, Face::Regular, TEXT, palette.ink);
+    let ink = fade(palette.ink, enabled);
+    write(ui, at, anchor, label, Face::Regular, TEXT, ink);
     clicked
 }
 

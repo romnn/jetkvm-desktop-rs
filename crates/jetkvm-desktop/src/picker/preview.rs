@@ -5,14 +5,14 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use color_eyre::eyre;
-use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Theme, Ui, pos2, vec2};
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Theme, Ui, pos2, vec2};
 use jetkvm_desktop_offscreen::Gpu;
 
 use super::list::{Access, Computer, Computers, View};
 use crate::notices::{Message, Notices};
 use crate::pairing::{KnownBy, PairFailure, Reason};
 use crate::prompts;
-use crate::question::Question;
+use crate::question::{Gate, Password, Question};
 use crate::side::snapshot::Absence;
 use crate::side::theme::Palette;
 use crate::side::{hero, preview, theme};
@@ -71,6 +71,17 @@ impl Pages {
         };
         self.show(vec![Event::PointerMoved(position)], &mut show);
         self.show(vec![event(true), event(false)], show)
+    }
+}
+
+/// The user presses `key`.
+pub fn press(key: Key) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
     }
 }
 
@@ -345,6 +356,44 @@ fn draw_the_picker_in_the_viewer() -> eyre::Result<()> {
                 ui.painter()
                     .rect_filled(ui.max_rect(), 0, egui::Color32::BLACK);
                 prompts::absence(ui.ctx(), &absence, Some(remedy));
+            })?;
+        }
+        let too_many = "too many failed attempts. Try again in 40 s.";
+        let refused = "the password file did not work: wrong password.";
+        let unread = "reading the password in /home/you/.config/jetkvm-desktop/jetkvm-password failed: \
+                      other users may read it, which `chmod 600` ends.";
+        let open = |reason: Option<&str>| Gate::Open {
+            reason: reason.map(Into::into),
+        };
+        let shut = Gate::Shut {
+            reason: too_many.into(),
+        };
+        for (name, gate, typed) in [
+            ("password", open(None), ""),
+            ("password-typing", open(None), "open sesame"),
+            ("password-checking", open(None), "open sesame"),
+            ("password-wrong", open(Some("wrong password")), ""),
+            ("password-shut", shut, ""),
+            ("password-file", open(Some(refused)), ""),
+            ("password-unread", open(Some(unread)), ""),
+        ] {
+            let mut password = Password::default();
+            let mut frame = 0;
+            let mut sent = false;
+            album.draw(&format!("viewer-{name}"), theme, FIRST_VIEWER, &[], |ui| {
+                frame += 1;
+                if frame == 5 {
+                    let typed = Event::Text(typed.to_owned());
+                    ui.input_mut(|input| input.events.push(typed));
+                }
+                ui.painter()
+                    .rect_filled(ui.max_rect(), 0, egui::Color32::BLACK);
+                if frame == 7 && name == "password-checking" {
+                    ui.input_mut(|input| input.events.push(press(Key::Enter)));
+                }
+                let gate = if sent { &Gate::Checking } else { &gate };
+                let palette = Palette::of(Theme::Dark);
+                sent |= password.show(ui.ctx(), gate, &palette).is_some();
             })?;
         }
         // The viewer is dark in either theme, as all that it says besides the picture.
