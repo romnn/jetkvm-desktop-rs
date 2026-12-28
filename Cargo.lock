@@ -2361,6 +2361,7 @@ dependencies = [
  "winit",
  "wl-clipboard-rs",
  "x11rb",
+ "zeroize",
 ]
 
 [[package]]

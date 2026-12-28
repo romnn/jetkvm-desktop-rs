@@ -31,6 +31,7 @@ egui-winit = { version = "0.38.0", default-features = false, features = [
 ] }
 etcetera = "0.11.0"
 futures-util = "0.3.34"
+indoc = "2.0.8"
 jetkvm-desktop-client.workspace = true
 jetkvm-desktop-cast.workspace = true
 jetkvm-desktop-video.workspace = true
@@ -53,6 +54,7 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 wgpu = "30"
 winit = "0.30.13"
+zeroize = "1.9.2"
 
 [lints]
 workspace = true
@@ -62,7 +64,6 @@ embed-manifest = "1.5.1"
 
 [dev-dependencies]
 googletest = "0.14.4"
-indoc = "2.0.8"
 jetkvm-desktop-device = { path = "../jetkvm-desktop-device" }
 jetkvm-desktop-offscreen = { path = "../jetkvm-desktop-offscreen" }
 tokio = { version = "1.54.1", features = ["test-util"] }

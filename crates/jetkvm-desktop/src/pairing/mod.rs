@@ -1,12 +1,16 @@
 //! Pairing with a computer, and the computers that this viewer knows by their keys.
 //!
-//! See [ADR 38](../../../adr/0038-each-side-knows-the-other-by-its-key.md).
+//! See [ADR 38](../../../../adr/0038-each-side-knows-the-other-by-its-key.md).
+
+mod folder;
 
 use std::path::PathBuf;
 
 use color_eyre::eyre;
 use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::pairing::{Code, Paired, PublicKey};
+
+pub use self::folder::{Folder, PairedComputer};
 
 /// What made the key of a computer known to this viewer.
 #[derive(Debug, Clone, PartialEq, Eq)]
