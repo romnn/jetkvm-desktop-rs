@@ -1,6 +1,9 @@
 //! The list of the computers there are to connect to, and the field for the address of another.
 
-use egui::{Align2, CornerRadius, Id, Key, Rect, Sense, Stroke, Ui, pos2, vec2};
+use std::f32::consts::TAU;
+use std::time::Duration;
+
+use egui::{Align2, CornerRadius, Id, Key, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
 use crate::side::theme::{Face, Palette, mix};
 use crate::side::view::{INSET, PADDING, TEXT, list, write, write_short};
@@ -11,6 +14,16 @@ const FOOTER_HEIGHT: f32 = 68.0;
 /// The size of the button that forgets a computer, and of the cross in it.
 const FORGET: f32 = 24.0;
 const CROSS: f32 = 7.0;
+
+/// The spokes beside the words while the search goes on: from where to where they reach, and the space to
+/// the words.
+const SPOKES: u8 = 8;
+const SPOKE_START: f32 = 2.5;
+const SPOKE_END: f32 = 5.5;
+const BESIDE_SPOKES: f32 = 7.0;
+/// How long a turn takes, and how often it is drawn, which is twice for each spoke.
+const TURN: Duration = Duration::from_millis(800);
+const STEP: Duration = Duration::from_millis(50);
 
 /// The computers to choose from.
 #[derive(Debug, Clone, Default)]
@@ -165,7 +178,7 @@ fn choose(ui: &mut Ui, computers: &Computers, palette: &Palette) -> Option<Pick>
     }
     if *searching {
         let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
-        centered(ui, line.center(), "Looking for more…", palette);
+        looking(ui, line.center(), "Looking for more…", palette);
     }
     picked
 }
@@ -174,10 +187,11 @@ fn choose(ui: &mut Ui, computers: &Computers, palette: &Palette) -> Option<Pick>
 fn nothing(ui: &mut Ui, searching: bool, palette: &Palette) {
     if searching {
         let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
-        centered(ui, rect.center(), "Looking for computers…", palette);
+        looking(ui, rect.center(), "Looking for computers…", palette);
         return;
     }
-    let help = "Turn the other computer on and join its network, or enter its name below.";
+    let help = "A computer with OS Services, or a JetKVM, appears here once it is in the same network. \
+                Or enter its name below.";
     explain(ui, "No computer found", help, palette);
 }
 
@@ -198,9 +212,36 @@ fn explain(ui: &mut Ui, title: &str, text: &str, palette: &Palette) {
         .galley(middle - vec2(0.0, 6.0), text, palette.quiet);
 }
 
-fn centered(ui: &Ui, at: egui::Pos2, text: &str, palette: &Palette) {
+/// Writes `text` around `at`, after spokes that light up one after the other as long as this is drawn.
+fn looking(ui: &Ui, at: egui::Pos2, text: &str, palette: &Palette) {
+    let aside = vec2(SPOKE_END + 0.5 * BESIDE_SPOKES, 0.0);
     let anchor = Align2::CENTER_CENTER;
-    write(ui, at, anchor, text, Face::Regular, 12.0, palette.quiet);
+    let text = write(
+        ui,
+        at + aside,
+        anchor,
+        text,
+        Face::Regular,
+        12.0,
+        palette.quiet,
+    );
+    let hub = pos2(text.left() - BESIDE_SPOKES - SPOKE_END, at.y);
+    let time = ui.input(|input| input.time);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a part of one turn needs no more"
+    )]
+    let turned = (time / TURN.as_secs_f64()).fract() as f32;
+    for spoke in 0..SPOKES {
+        let place = f32::from(spoke) / f32::from(SPOKES);
+        // How much of a turn ago it was lit
+        let ago = (turned - place).rem_euclid(1.0);
+        let ink = palette.quiet.gamma_multiply(1.0 - 0.8 * ago);
+        let direction = Vec2::angled((place - 0.25) * TAU);
+        let ends = [SPOKE_START, SPOKE_END].map(|far| hub + far * direction);
+        ui.painter().line_segment(ends, Stroke::new(1.5, ink));
+    }
+    ui.ctx().request_repaint_after(STEP);
 }
 
 impl Computer {

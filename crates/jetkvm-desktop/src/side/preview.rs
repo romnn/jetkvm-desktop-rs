@@ -184,6 +184,19 @@ pub fn draw(
     size: [u16; 2],
     theme: egui::Theme,
     clicks: &[Pos2],
+    show: impl FnMut(&mut Ui, Duration),
+) -> eyre::Result<()> {
+    draw_frame(gpu, file, size, theme, clicks, 120, show)
+}
+
+/// As [`draw`], with the picture of frame `last` at 60 a second.
+pub fn draw_frame(
+    gpu: &Gpu,
+    file: &Path,
+    size: [u16; 2],
+    theme: egui::Theme,
+    clicks: &[Pos2],
+    last: u32,
     mut show: impl FnMut(&mut Ui, Duration),
 ) -> eyre::Result<()> {
     let context = egui::Context::default();
@@ -196,8 +209,8 @@ pub fn draw(
     let [width, height] = size.map(|points| u32::from(points) * u32::from(SCALE));
     let target = Target::new(gpu, width, height, FORMAT);
     let mut clicks = clicks.iter();
-    for frame in 0..120_u32 {
-        let elapsed = frame * Duration::from_micros(16_667);
+    for frame in 1..=last {
+        let elapsed = (frame - 1) * Duration::from_micros(16_667);
         let mut input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size.map(f32::from).into())),
             time: Some(elapsed.as_secs_f64()),
@@ -207,7 +220,7 @@ pub fn draw(
         if let Some(viewport) = input.viewports.get_mut(&egui::ViewportId::ROOT) {
             viewport.native_pixels_per_point = Some(SCALE.into());
         }
-        if frame % 10 == 5
+        if frame % 10 == 6
             && let Some(&position) = clicks.next()
         {
             input.events.push(Event::PointerMoved(position));
@@ -230,7 +243,7 @@ pub fn draw(
             }
         }
         textures_delta.clear();
-        if frame < 119 {
+        if frame < last {
             continue;
         }
         let jobs = context.tessellate(output.shapes, output.pixels_per_point);

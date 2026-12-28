@@ -144,6 +144,13 @@ struct Album {
     directory: PathBuf,
 }
 
+fn theme_name(theme: Theme) -> &'static str {
+    match theme {
+        Theme::Light => "light",
+        Theme::Dark => "dark",
+    }
+}
+
 impl Album {
     fn draw(
         &self,
@@ -153,10 +160,7 @@ impl Album {
         clicks: &[Pos2],
         mut show: impl FnMut(&mut Ui),
     ) -> eyre::Result<()> {
-        let theme_name = match theme {
-            Theme::Light => "light",
-            Theme::Dark => "dark",
-        };
+        let theme_name = theme_name(theme);
         let file = self.directory.join(format!("{theme_name}-{name}.png"));
         preview::draw(&self.gpu, &file, size, theme, clicks, |ui, _| show(ui))
     }
@@ -261,6 +265,39 @@ fn draw_the_picker() -> eyre::Result<()> {
                     let palette = Palette::of(theme);
                     ui.painter().rect_filled(ui.max_rect(), 0, palette.surface);
                     question.show(ui.ctx(), about, &palette);
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Writes a turn of what the window shows while it looks for computers, light and dark, as the frames of
+/// 50 ms each, to `target/picker/looking`.
+#[test]
+#[ignore = "draws on a GPU, for a person to look at"]
+fn draw_the_search() -> eyre::Result<()> {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/picker/looking");
+    std::fs::create_dir_all(&directory)?;
+    let gpu = Gpu::new(wgpu::Features::empty())?;
+    let nothing = Computers {
+        searching: true,
+        ..Computers::default()
+    };
+    let more = Computers {
+        searching: true,
+        ..mixed()
+    };
+    let [(size, _), _] = SIZES;
+    for theme in [Theme::Light, Theme::Dark] {
+        for (name, computers) in [("searching", &nothing), ("more", &more)] {
+            for step in 0..16_u32 {
+                let mut view = View::default();
+                let theme_name = theme_name(theme);
+                let file = directory.join(format!("{theme_name}-{name}-{step:02}.png"));
+                let frame = 120 + 3 * step;
+                preview::draw_frame(&gpu, &file, size, theme, &[], frame, |ui, _| {
+                    view.show(ui, computers);
                 })?;
             }
         }
