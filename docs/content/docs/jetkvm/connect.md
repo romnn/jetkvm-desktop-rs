@@ -81,6 +81,7 @@ The viewer then logs in by itself, also after the time without use, and so do th
 - **A wrong password** is tried once, as a JetKVM takes none for a while after a few.
   The window then asks you, until you start the viewer again.
 - **When somebody else logs in,** the viewer still waits for <kbd>Reconnect</kbd>, so that it does not throw them out.
+  It can do so once when its own login had timed out before, such as while your laptop slept, as the JetKVM then does not say that somebody else is there.
 
 ## When somebody else connects
 

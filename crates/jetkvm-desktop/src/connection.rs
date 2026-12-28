@@ -349,15 +349,18 @@ impl Link<'_> {
         if let Some(file) = self.password_file.clone() {
             // The disk may take long, and this thread has the other connection too.
             match tokio::task::spawn_blocking(move || file.read()).await? {
-                Ok(password) => match self.try_password(device, password).await? {
-                    Ok(login) => return Ok(login),
-                    // A device locks its logins after a few wrong ones, so the file has no other try.
-                    Err(refusal) => {
-                        self.password_file = None;
-                        let refusal = self.wait_out(refusal).await?;
-                        reason = Some(format!("the password file did not work: {refusal}"));
+                Ok(password) => {
+                    self.show(Status::Connecting { failure: None })?;
+                    match try_password(device, password).await {
+                        // A device locks its logins after a few wrong ones, so the file has no other try.
+                        Err(LoginError::Refused(refusal)) => {
+                            self.password_file = None;
+                            let refusal = self.wait_out(refusal).await?;
+                            reason = Some(format!("the password file did not work: {refusal}"));
+                        }
+                        outcome => return Ok(outcome?),
                     }
-                },
+                }
                 Err(err) => reason = Some(error_chain(err.as_ref())),
             }
         }
@@ -367,26 +370,12 @@ impl Link<'_> {
                 reason,
                 password: Some(password),
             })?;
-            match self.try_password(device, answer.await?).await? {
-                Ok(login) => return Ok(login),
-                Err(refusal) => reason = Some(self.wait_out(refusal).await?),
+            let password = answer.await?;
+            self.show(Status::Connecting { failure: None })?;
+            match try_password(device, password).await {
+                Err(LoginError::Refused(refusal)) => reason = Some(self.wait_out(refusal).await?),
+                outcome => return Ok(outcome?),
             }
-        }
-    }
-
-    /// Logs in to `device` with a `password`, which it may refuse.
-    async fn try_password(
-        &self,
-        device: &Endpoint,
-        password: String,
-    ) -> eyre::Result<Result<Option<Login>, Refusal>> {
-        self.show(Status::Connecting { failure: None })?;
-        match auth::login(device, &password).await {
-            Ok(login) => Ok(Ok(Some(login))),
-            // A device whose password was removed needs no login.
-            Err(LoginError::NoPassword) => Ok(Ok(None)),
-            Err(LoginError::Refused(refusal)) => Ok(Err(refusal)),
-            Err(err) => Err(err.into()),
         }
     }
 
@@ -623,6 +612,14 @@ impl Link<'_> {
         let stable = useful_since.is_some_and(|since| since.elapsed() >= stable_session(way));
         let next = next_after(&reason, given_up);
         Ended { stable, next }
+    }
+}
+
+/// Logs in to `device` with a `password`, unless that was removed there and no login is needed any more.
+async fn try_password(device: &Endpoint, password: String) -> Result<Option<Login>, LoginError> {
+    match auth::login(device, &password).await {
+        Err(LoginError::NoPassword) => Ok(None),
+        outcome => outcome.map(Some),
     }
 }
 

@@ -3,7 +3,7 @@
 use color_eyre::eyre;
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::{Bytes, Incoming};
-use hyper::header::SET_COOKIE;
+use hyper::header::{COOKIE, HeaderValue, SET_COOKIE};
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -50,14 +50,24 @@ impl Lock {
         login.timed_out = login.cookie.take();
     }
 
-    /// Returns what a request with this `Cookie` header that does not get in is told.
-    pub(crate) fn refusal(&self, cookie: Option<&[u8]>) -> Value {
-        let login = self.login.lock();
-        if cookie.is_some() && login.timed_out.as_ref().map(String::as_bytes) == cookie {
-            json!({"error": "Session expired", "code": "session_expired"})
+    /// Answers a request that needs a login, which has this `Cookie` header, or says why it gets none.
+    fn answer(&self, cookie: Option<&[u8]>) -> hyper::http::Result<Response<Full<Bytes>>> {
+        let (status, body) = if self.admits(cookie) {
+            (StatusCode::OK, json!({}))
+        } else if cookie.is_some_and(|cookie| self.has_timed_out(cookie)) {
+            let expired = json!({"error": "Session expired", "code": "session_expired"});
+            (StatusCode::UNAUTHORIZED, expired)
         } else {
-            json!({"error": "Unauthorized"})
-        }
+            (StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}))
+        };
+        Response::builder()
+            .status(status)
+            .body(body.to_string().into())
+    }
+
+    fn has_timed_out(&self, cookie: &[u8]) -> bool {
+        let login = self.login.lock();
+        login.timed_out.as_ref().map(String::as_bytes) == Some(cookie)
     }
 
     /// Answers a login, which replaces the one before it.
@@ -96,6 +106,7 @@ pub(crate) async fn serve(
         let body = body.collect().await?.to_bytes();
         let answer = match head.uri.path() {
             "/auth/login-local" => lock.log_in(&body),
+            "/device" => lock.answer(head.headers.get(COOKIE).map(HeaderValue::as_bytes)),
             "/device/status" => Response::builder().body(status.clone().into()),
             _ => Response::builder()
                 .status(StatusCode::NOT_FOUND)

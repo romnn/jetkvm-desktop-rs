@@ -23,7 +23,6 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use semver::Version;
-use serde::Deserialize;
 use serde_json::Value;
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 use str0m::channel::{ChannelConfig, ChannelData, ChannelId, Reliability};
@@ -43,7 +42,7 @@ use tokio_tungstenite::tungstenite::{self, Message};
 
 use crate::address::{DeviceAddress, Endpoint};
 use crate::audio::{AudioCodec, EncodedAudio};
-use crate::auth::Login;
+use crate::auth::{self, Login, LoginError};
 use crate::discovery::{Kind, NotFound, locate};
 use crate::guest::VideoRate;
 use crate::hid::{ClientMessage, DeviceMessage};
@@ -371,6 +370,9 @@ pub enum ConnectError {
     /// Nothing answers at the device's address.
     #[error("failed to reach the device")]
     Connect(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// The device refused a login, and did not say why.
+    #[error("the device refused the login and did not say why")]
+    Login(#[from] LoginError),
     /// What answers there did not open the signaling WebSocket.
     #[error("the device did not accept the connection")]
     Signaling(#[from] tungstenite::Error),
@@ -1821,30 +1823,20 @@ async fn open_signaling(
     match tokio_tungstenite::client_async(request, stream).await {
         Ok((socket, _)) => Ok(socket),
         Err(tungstenite::Error::Http(response)) if response.status() == 401 => {
-            // What came together with the head, which is all of an answer this short.
-            let answer = response.body().as_deref().unwrap_or_default();
-            Err(if login.is_none() || has_timed_out(answer) {
+            let is_replaced = match login {
+                Some(login) => !auth::has_timed_out(login).await?,
+                None => false,
+            };
+            Err(if is_replaced {
+                ConnectError::Ended(CloseReason::TakenOver)
+            } else {
                 ConnectError::PasswordRequired {
                     device: device.clone(),
                 }
-            } else {
-                ConnectError::Ended(CloseReason::TakenOver)
             })
         }
         Err(err) => Err(err.into()),
     }
-}
-
-/// Returns whether a device that refuses a login says that it has timed out.
-///
-/// Otherwise another login has replaced it.
-fn has_timed_out(answer: &[u8]) -> bool {
-    #[derive(Deserialize)]
-    struct Refusal {
-        code: String,
-    }
-
-    serde_json::from_slice(answer).is_ok_and(|Refusal { code }| code == "session_expired")
 }
 
 /// Refuses OS Services of version `service` if this `viewer` has another major one, which stands for
@@ -1945,16 +1937,17 @@ async fn bind_media_socket(local_ip: IpAddr) -> std::io::Result<(UdpSocket, Sock
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth;
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as BASE64;
     use googletest::prelude::*;
     use jetkvm_desktop_device::{Device, DeviceOptions};
     use serde_json::json;
+    use std::convert::Infallible;
     use std::net::Ipv4Addr;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
-    use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
-    use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+    use tokio_tungstenite::tungstenite::http::HeaderValue;
     use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 
     /// A reader that comes after the device's first report still finds it, and the rate read as
@@ -2183,7 +2176,6 @@ mod tests {
     /// `answer`, and returns the outcome of reading the device's first signal together with
     /// the cookie the upgrade carried.
     async fn signal_through_stand_in(
-        answer: fn(Response) -> Result<Response, ErrorResponse>,
         close_code: u16,
     ) -> googletest::Result<(Result<DeviceSignal, ConnectError>, Option<HeaderValue>)> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -2195,7 +2187,7 @@ mod tests {
                 stream,
                 |request: &Request, response: Response| {
                     cookie = request.headers().get(COOKIE).cloned();
-                    answer(response)
+                    Ok(response)
                 },
             )
             .await;
@@ -2224,7 +2216,7 @@ mod tests {
     /// up.
     #[tokio::test]
     async fn a_login_can_end_during_setup() -> googletest::Result<()> {
-        let (signal, cookie) = signal_through_stand_in(Ok, LOGIN_EXPIRED).await?;
+        let (signal, cookie) = signal_through_stand_in(LOGIN_EXPIRED).await?;
         assert_that!(
             cookie,
             some(eq(&HeaderValue::from_static("authToken=7d2e")))
@@ -2236,34 +2228,68 @@ mod tests {
         Ok(())
     }
 
-    /// A device that refuses a login asks for the password only where it says that the login timed out;
+    /// A device that refuses a login gets the password only where it says that the login timed out;
     /// otherwise another one has replaced it.
+    #[gtest]
     #[tokio::test]
     async fn a_refused_login_has_timed_out_or_was_replaced() -> googletest::Result<()> {
-        fn refuse(body: &str) -> Result<Response, ErrorResponse> {
-            let mut refusal = ErrorResponse::new(Some(body.into()));
-            *refusal.status_mut() = StatusCode::UNAUTHORIZED;
-            Err(refusal)
-        }
+        let refused_with = async |status: &str, body: &str| {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let login = Login {
+                device: listener.local_addr()?.into(),
+                cookie: HeaderValue::from_static("authToken=7d2e"),
+            };
+            let resolved = http::resolve(&login.device).await?;
+            let refuse = async {
+                for status in ["401 Unauthorized", status] {
+                    let (mut stream, _) = listener.accept().await?;
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        stream.read_buf(&mut request).await?;
+                    }
+                    let request = String::from_utf8(request)?;
+                    verify_that!(request, contains_substring("authToken=7d2e"))?;
+                    // The body comes after the head, as it may from any device.
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\ncontent-length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    stream.write_all(head.as_bytes()).await?;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    stream.write_all(body.as_bytes()).await?;
+                }
+                std::future::pending::<googletest::Result<Infallible>>().await
+            };
+            tokio::select! {
+                signaling = open_signaling(resolved, &login.device, Some(&login)) => {
+                    signaling.err().or_fail()
+                }
+                Err(err) = refuse => Err(err),
+            }
+        };
+        let refused = "401 Unauthorized";
 
-        let timed_out = |_| refuse(r#"{"error": "Session expired", "code": "session_expired"}"#);
-        let (signal, _) = signal_through_stand_in(timed_out, LOGIN_EXPIRED).await?;
-        assert_that!(
-            signal,
-            err(matches_pattern!(ConnectError::PasswordRequired { .. }))
+        let timed_out = r#"{"error": "Session expired", "code": "session_expired"}"#;
+        expect_that!(
+            refused_with(refused, timed_out).await?,
+            matches_pattern!(ConnectError::PasswordRequired { .. })
         );
-
         for replaced in [
-            |_| refuse(r#"{"error": "Unauthorized"}"#),
-            |_| refuse(r#"{"error": "Unauthorized", "code": "other"}"#),
-            |_| refuse(""),
+            r#"{"error": "Unauthorized"}"#,
+            r#"{"error": "Unauthorized", "code": "other"}"#,
+            "",
         ] {
-            let (signal, _) = signal_through_stand_in(replaced, LOGIN_EXPIRED).await?;
-            let taken_over = err(matches_pattern!(ConnectError::Ended(eq(
-                &CloseReason::TakenOver
-            ))));
-            assert_that!(signal, taken_over);
+            expect_that!(
+                refused_with(refused, replaced).await?,
+                matches_pattern!(ConnectError::Ended(eq(&CloseReason::TakenOver))),
+                "{replaced:?}"
+            );
         }
+        // Anything else decides nothing.
+        expect_that!(
+            refused_with("502 Bad Gateway", timed_out).await?,
+            matches_pattern!(ConnectError::Login(_))
+        );
         Ok(())
     }
 }
