@@ -476,6 +476,8 @@ fn confirmed(question: &str) -> eyre::Result<bool> {
 mod tests {
     use super::*;
     use googletest::prelude::*;
+    use indoc::formatdoc;
+    use jetkvm_desktop_client::pairing::KeyPair;
     use jetkvm_desktop_client::power::{Extension, WakeOnLanDevice};
 
     fn offers(extension: Option<Extension>, names: &[&str]) -> Vec<Offer> {
@@ -491,6 +493,28 @@ mod tests {
                 .collect(),
         }
         .offers()
+    }
+
+    /// A code changes nothing about a computer whose key is in the settings, so none is sent.
+    #[test]
+    fn a_declared_computer_takes_no_code() -> googletest::Result<()> {
+        let data = tempfile::tempdir()?;
+        let key = KeyPair::generate().public();
+        let text = formatdoc! {r#"
+            [connections.office]
+            direct = "127.0.0.1:1"
+            key = "{key}"
+        "#};
+        let config = Config::for_test(&text, data.path()).or_fail()?;
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        for address in ["office", "127.0.0.1:1"] {
+            let refused = pair(&config, address, "12345678".parse()?, &runtime);
+            assert_that!(
+                refused,
+                err(displays_as(contains_substring("is in your settings")))
+            );
+        }
+        Ok(())
     }
 
     /// An action the hardware does not have is refused with what it has.
