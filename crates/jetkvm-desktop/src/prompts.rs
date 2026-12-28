@@ -11,12 +11,6 @@ use crate::side::theme::{Face, Palette};
 const CALL: f32 = 2.0;
 const LET_GO: f32 = 48.0;
 
-/// Whether the pointer calls for the button that opens the side window at `y` points below the viewer's
-/// top edge, or keeps it where it is `offered`.
-pub fn calls_for_side_window(y: f32, offered: bool) -> bool {
-    y <= if offered { LET_GO } else { CALL }
-}
-
 /// Says why there is no picture, with a button for each of the `offers`, which `label` names; returns
 /// the one that was clicked.
 pub fn absence<T>(
@@ -64,7 +58,7 @@ fn line(ui: &mut Ui, text: &str, face: Face, size: f32, color: Color32) {
 /// Returns whether it was clicked.
 pub fn side_window_button(context: &egui::Context, offered: &mut bool) -> bool {
     let height = context.input(|input| input.pointer.latest_pos().map(|position| position.y));
-    *offered = height.is_some_and(|y| calls_for_side_window(y, *offered));
+    *offered = height.is_some_and(|y| y <= if *offered { LET_GO } else { CALL });
     if !*offered {
         return false;
     }
