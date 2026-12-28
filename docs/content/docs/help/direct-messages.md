@@ -22,7 +22,7 @@ direct: capturing card0-DP-1 at 2560x1440 with h264_vaapi
 ```
 
 - **`waiting for a viewer`** means that the service runs, and at which address and port.
-  With [the local network]({{< ref "/docs/direct/local-network.md" >}}) allowed, there is one such line for each address.
+  With [the local network]({{< ref "/docs/direct/local-network.md" >}}) allowed, there is one such line for each address, and none for Tailscale while that does not run.
   Without this line, the log says what the service waits for.
 - **`connected`** means that the viewer reached the service.
   Without this line, [it does not get through](#the-viewer-does-not-get-through).
@@ -68,8 +68,6 @@ Look for the message of your log, and open it to see the fix.
 
 **Fix:** Run `tailscale status`, and sign in.
 The service goes on by itself.
-
-If you use only [the local network]({{< ref "/docs/direct/local-network.md" >}}), without Tailscale, the line stays and means nothing.
 
 </details>
 
