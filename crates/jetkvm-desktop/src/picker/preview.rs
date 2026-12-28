@@ -273,6 +273,10 @@ fn draw_the_picker() -> eyre::Result<()> {
         ),
         ..Computers::default()
     };
+    let half_broken = Computers {
+        problem: broken.problem.clone(),
+        ..mixed()
+    };
     let mut refused = View::default();
     refused.typed = "https://office".into();
     refused.problem = Some("Leave out https://.".into());
@@ -283,6 +287,7 @@ fn draw_the_picker() -> eyre::Result<()> {
                 ("searching", View::default(), &searching, [].as_slice()),
                 ("nothing", View::default(), &nothing, &[]),
                 ("broken", View::default(), &broken, &[]),
+                ("half-broken", View::default(), &half_broken, &[]),
                 ("first", View::default(), &first, &[]),
                 ("more", View::default(), &more, &[]),
                 ("all", View::default(), &mixed(), &[]),

@@ -34,7 +34,7 @@ pub struct Computers {
     pub found: Vec<Computer>,
     /// Whether the first search is under way.
     pub searching: bool,
-    /// Why there is no list, where one that is saved is broken.
+    /// Why some of those that are saved may be missing.
     pub problem: Option<String>,
 }
 
@@ -164,12 +164,11 @@ fn choose(ui: &mut Ui, computers: &Computers, palette: &Palette) -> Option<Pick>
         searching,
         problem,
     } = computers;
-    if let Some(problem) = problem {
-        explain(ui, "The list cannot be read", problem, palette);
-        return None;
-    }
     if saved.is_empty() && found.is_empty() {
-        nothing(ui, *searching, palette);
+        match problem {
+            Some(problem) => explain(ui, "The list cannot be read", problem, palette),
+            None => nothing(ui, *searching, palette),
+        }
         return None;
     }
     let mut picked = None;
@@ -181,6 +180,15 @@ fn choose(ui: &mut Ui, computers: &Computers, palette: &Palette) -> Option<Pick>
         for (computer, frame) in computers.iter().zip(frames) {
             picked = computer.show(ui, frame, palette).or(picked);
         }
+    }
+    if let Some(problem) = problem {
+        let mut text = centered(problem, palette.trouble_ink);
+        text.wrap.max_width = ui.available_width() - 2.0 * (INSET + PADDING);
+        let text = ui.painter().layout_job(text);
+        let room = vec2(ui.available_width(), text.size().y + 24.0);
+        let (place, _) = ui.allocate_exact_size(room, Sense::hover());
+        let top = place.center_top() + vec2(0.0, 12.0);
+        ui.painter().galley(top, text, palette.trouble_ink);
     }
     if *searching {
         let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
@@ -201,17 +209,21 @@ fn nothing(ui: &mut Ui, searching: bool, palette: &Palette) {
     explain(ui, "No computer found", help, palette);
 }
 
+/// Lays out `text` around its position.
+fn centered(text: &str, ink: egui::Color32) -> egui::text::LayoutJob {
+    let format = Face::Regular.format(TEXT, ink);
+    let mut job = egui::text::LayoutJob::single_section(text.to_owned(), format);
+    job.halign = egui::Align::Center;
+    job
+}
+
 /// Says in the middle why there is no list, in `text` below a `title`.
 fn explain(ui: &mut Ui, title: &str, text: &str, palette: &Palette) {
     let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
     let middle = rect.center();
     let (at, anchor) = (middle - vec2(0.0, 14.0), Align2::CENTER_BOTTOM);
     write(ui, at, anchor, title, Face::Medium, 15.0, palette.ink);
-    let mut text = egui::text::LayoutJob::single_section(
-        text.to_owned(),
-        Face::Regular.format(TEXT, palette.quiet),
-    );
-    text.halign = egui::Align::Center;
+    let mut text = centered(text, palette.quiet);
     text.wrap.max_width = rect.width().min(300.0) - 2.0 * INSET;
     let text = ui.painter().layout_job(text);
     ui.painter()
