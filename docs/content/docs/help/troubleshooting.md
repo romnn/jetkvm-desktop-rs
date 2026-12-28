@@ -29,7 +29,7 @@ Enter its name at the bottom of the window:
 ### "The list cannot be read"
 
 This is about the file with the computers that you paired, `paired.toml`, which the line below names.
-When you start a computer by its name, the viewer says "Reading the paired computers in … failed" instead, and why:
+Above a list with other computers, and when you start one by its name, the viewer says only that line, "Reading the paired computers in … failed", and why:
 
 - **"Other users can get at it",** on Linux and a Mac, as after a copy.
   Then this is enough:
@@ -42,7 +42,7 @@ When you start a computer by its name, the viewer says "Reading the paired compu
   Delete it, and pair with your computers again.
 
 Then start the viewer anew, as it reads the file only when it starts.
-Until you do, a JetKVM and the computers whose `key` is in [your settings]({{< ref "/docs/settings/reference.md#in-the-settings-file" >}}) still work, by their name or address.
+Until you do, a JetKVM and the computers whose `key` is in [your settings]({{< ref "/docs/settings/reference.md#in-the-settings-file" >}}) still work, from the list or by their name or address.
 
 ### "office has addresses of desk and of couch"
 
