@@ -309,7 +309,10 @@ The service:
    succeeded, and then the signature.
    After a message 2, no other key counts, known or not.
    Until both hold, it does not read the SDP, makes no WebRTC peer and lets go of nobody.
-4. **When it gives the place away, whether `V` is still known,** and whose place it is.
+4. **When it gives the place away, whose place it is.**
+   It looks at its lists for the offer and not again here, as the thread that sends the picture opens no
+   files, where a slow disk would stop it.
+   A viewer that is removed in between has the place until the next look, about a second later.
 
 All of this has to be done ten seconds after the connection came, up to the answer.
 Those ten seconds are measured with a clock that nobody sets, unlike the end of a code.
