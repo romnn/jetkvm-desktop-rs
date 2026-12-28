@@ -21,6 +21,11 @@ root = "jetkvm-desktop-device"
 crates = ["jetkvm-desktop-*"]
 reason = "the device's stand-in writes the protocol out itself, so that a mistake of the client's does not agree with itself"
 
+[[tool.cargo.forbid]]
+root = "jetkvm-desktop-pairing"
+crates = ["jetkvm-desktop-*", "str0m", "tokio", "winit", "wgpu", "egui"]
+reason = "OS Services builds the pairing crate too, which only turns messages into messages"
+
 [[tool.cargo.restrict]]
 crate = "winit"
 only = ["jetkvm-desktop"]

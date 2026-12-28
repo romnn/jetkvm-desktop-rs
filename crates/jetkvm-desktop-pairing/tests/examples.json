@@ -1,0 +1,42 @@
+{
+  "viewer": "private_pair_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  "viewerPublic": "pair_A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+  "service": "private_pair_ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
+  "servicePublic": "pair_Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc",
+  "other": {
+    "name": "tablet",
+    "key": "pair_JUO5L_EJVRFHatyDadtt3JM2ZaEZeN2hQE7hBmypVZ0"
+  },
+  "version": "1.0.0",
+  "name": "büro \"2\"",
+  "pairing": {
+    "challenge": "ZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1+f4CBgoM=",
+    "introduction": "{\"type\":\"device-metadata\",\"data\":{\"deviceVersion\":\"1.0.0\",\"source\":\"guest\",\"key\":\"pair_Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc\",\"name\":\"büro \\\"2\\\"\",\"challenge\":\"ZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1+f4CBgoM=\"}}",
+    "code": "00427183",
+    "name": "Anna's läptop",
+    "context": "AAAAAAAAABlvcy1zZXJ2aWNlcy1kaXJlY3QvMSBwYWlyAAAAAAAAANV7InR5cGUiOiJkZXZpY2UtbWV0YWRhdGEiLCJkYXRhIjp7ImRldmljZVZlcnNpb24iOiIxLjAuMCIsInNvdXJjZSI6Imd1ZXN0Iiwia2V5IjoicGFpcl9LYXk2NFVHOHl2Q3lMaHFVMDAwTHh6WWVVbTBMX2hMSWw1UzhreUtXYmRjIiwibmFtZSI6ImLDvHJvIFwiMlwiIiwiY2hhbGxlbmdlIjoiWkdWbVoyaHBhbXRzYlc1dmNIRnljM1IxZG5kNGVYcDdmSDErZjRDQmdvTT0ifX0AAAAAAAAA9nsidHlwZSI6InBhaXIiLCJkYXRhIjp7ImtleSI6InBhaXJfQTZFSHZfUE9FTDRkY04wWTUwdkFtV2ZrMWpDYnBRMWZIZHlHWkJKVk1iZyIsIm5hbWUiOiJBbm5hJ3MgbMOkcHRvcCIsIm1lc3NhZ2UiOiJObkVkY3ZVUzBCS2hpOUplbDluaDZyaUxVdGM4WC9CL3JQbHlyYUhSZGtTU0pqalJwVjdIVVRBMDlPcGphNjFCOGxuSW1PZmN5OW1DU1l1TWloOWtjS0RpSXNhVzI1Q29kTlg4WHFuSS9pdExEdStYK3pNL0NXZmpyejQxTHRsQyJ9fQ==",
+    "ke1": "{\"type\":\"pair\",\"data\":{\"key\":\"pair_A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg\",\"name\":\"Anna's läptop\",\"message\":\"NnEdcvUS0BKhi9Jel9nh6riLUtc8X/B/rPlyraHRdkSSJjjRpV7HUTA09Opja61B8lnImOfcy9mCSYuMih9kcKDiIsaW25CodNX8XqnI/itLDu+X+zM/CWfjrz41LtlC\"}}",
+    "ke2": "{\"type\":\"pair\",\"data\":{\"message\":\"fuCggXPDwDkAPGbpwh1NZ56bZwzzOI1M+QjY5wgvvm0RkZ0qUev4cA1XNpbUIWoTYrp6A/UAo6gJeUNXO2sFx+jcVu646UziqrE4oqHPzp7t/hWElnGtY8x3YH+4uWQbfRTWkO8QQm9u5TVHm8o9/9HfpeGgf+TsSbNQd/vztyh/h/3C3Y55XKIF8KEqDDEI3Vojhe8iZet1AvYKrtdiAZXSngbiJeb4yFkk9o5qwoghhD6Aptk9L/lMgnblZUOMnYyUhrTCoe9JF5Nsz47qcOzB6UuoK4k0utqRtC8ZVVLooa7SyzFuJ7i5/mhPb+nPJxUwinKHyJVvY4Erusu3QVsz9lTUBm6gaq2+AFrlgkVSGyQdqyOrETsy7I5dZVNUbm9dM1zaY3bxIfM1ZkEabdBGfc8NNhERpO1au/pJKEk=\"}}",
+    "ke3": "{\"type\":\"pair\",\"data\":{\"message\":\"SkMDbnxuyRoLO8rhQbRiG5bU9sDNyNH1Mswr/4Tqn82Fh44uc/+wpFt5QoHYado4PTMD/1wN56YXZUoytJ4+TA==\"}}",
+    "setup": "1zKD7WncSRMwmSE3kZmor2UHD+oxzzb6eZ3Z1Ag4fX3W0nH36e+HvLIVN527SN/DF14LLdxRr4ipyK3gZ+os8JZCjWChy+kFh9ENlmiAFHTJkRbf+ML5ozq9JsIU0SoMwiuJY0GVTKCLb4DMqpVpqBgFWnBEth4QilmhBg90Nig=",
+    "record": "mnmN/raLtz0d69k1t5aXy2p7tovxAWlHsnHRZbZfyWAvYYn1Zd1WKult2lQedI4/Vt9TltCWli4a1sPpYa8gzMgFFlnH1f4xFmZsgCE0blucXPgObXHcdzIa5BRhGdlcNsJ32hL3A/VukCe5pnZBMwc+nQz/enZOlyLR2Ac0y41D7APEJqikJchiIkMbfapHhkY5Y5Dmk4SjpPbVOqtwEn8izq46zx7BNY84XnZquxIS2FtY2rJdFJnc5VMskqae",
+    "viewerState": "56KeUgPdVvwp588qmkTr+56kITESbCW6+mL4lbR4/A02cR1y9RLQEqGL0l6X2eHquItS1zxf8H+s+XKtodF2RJImONGlXsdRMDT06mNrrUHyWciY59zL2YJJi4yKH2RwoOIixpbbkKh01fxeqcj+K0sO75f7Mz8JZ+OvPjUu2UIHjCZQnv9edCttJNILsHnpLC+/gMsHvsY53GpDxWR5AJImONGlXsdRMDT06mNrrUHyWciY59zL2YJJi4yKH2Rw",
+    "serviceState": "/T63NHlPaj87roh0IDHyjNQUA2aAylEtJPcZWtu7coNemou1tIntZDUJeFCkL5lUHpmEOmT/+K2ozbs2lG5j30pDA258bskaCzvK4UG0YhuW1PbAzcjR9TLMK/+E6p/NhYeOLnP/sKRbeUKB2GnaOD0zA/9cDeemF2VKMrSePkw="
+  },
+  "occupied": {
+    "challenge": "jI2Oj5CRkpOUlZaXmJmam5ydnp+goaKjpKWmp6ipqqs=",
+    "introduction": "{\"type\":\"device-metadata\",\"data\":{\"deviceVersion\":\"1.0.0\",\"source\":\"guest\",\"key\":\"pair_Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc\",\"name\":\"büro \\\"2\\\"\",\"challenge\":\"jI2Oj5CRkpOUlZaXmJmam5ydnp+goaKjpKWmp6ipqqs=\"}}",
+    "viewerSdp": "v=0\r\ns=\"first\"\r\n",
+    "serviceSdp": null,
+    "offer": "{\"type\":\"offer\",\"data\":{\"key\":\"pair_A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg\",\"signed\":\"{\\\"sdp\\\":\\\"v=0\\\\r\\\\ns=\\\\\\\"first\\\\\\\"\\\\r\\\\n\\\"}\",\"signature\":\"+WYbN3BVlDWGI7X9AX1rGpKqe+TXCJSGyls0vrC6RS/EWULrMiCbCYp+lIaF/OQ0DFHVXhfAhbLxM2huLRmcAg==\"}}",
+    "answer": "{\"type\":\"answer\",\"data\":{\"signed\":\"{\\\"occupied\\\":{\\\"name\\\":\\\"tablet\\\",\\\"key\\\":\\\"pair_JUO5L_EJVRFHatyDadtt3JM2ZaEZeN2hQE7hBmypVZ0\\\"}}\",\"signature\":\"sfPavfib5fS+gwHXC9PWhzSs2OiNoT9osDP9M4u/R3O9jHM7AEd/5V/Vut9KgN6QBK9c8mmluJMEqilnrfD4BQ==\"}}"
+  },
+  "takeOver": {
+    "challenge": "tLW2t7i5uru8vb6/wMHCw8TFxsfIycrLzM3Oz9DR0tM=",
+    "introduction": "{\"type\":\"device-metadata\",\"data\":{\"deviceVersion\":\"1.0.0\",\"source\":\"guest\",\"key\":\"pair_Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc\",\"name\":\"büro \\\"2\\\"\",\"challenge\":\"tLW2t7i5uru8vb6/wMHCw8TFxsfIycrLzM3Oz9DR0tM=\"}}",
+    "viewerSdp": "v=0\r\ns=second\r\n",
+    "serviceSdp": "v=0\r\ns=answer ü\r\n",
+    "offer": "{\"type\":\"offer\",\"data\":{\"key\":\"pair_A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg\",\"signed\":\"{\\\"sdp\\\":\\\"v=0\\\\r\\\\ns=second\\\\r\\\\n\\\",\\\"takeOver\\\":\\\"pair_JUO5L_EJVRFHatyDadtt3JM2ZaEZeN2hQE7hBmypVZ0\\\"}\",\"signature\":\"zYUpBKP66Hg+jLUyDNlBIN5Rd8qhMXXg/5pZ/C4Ncj4hqsRkMOMvboSTq+cETzLXpBH06lBBQmRCPY51l0R0BA==\"}}",
+    "answer": "{\"type\":\"answer\",\"data\":{\"signed\":\"{\\\"sdp\\\":\\\"v=0\\\\r\\\\ns=answer ü\\\\r\\\\n\\\"}\",\"signature\":\"2zj9dNZXY4Sq2/GEOL9HVFHMqdcCJuTnJNGUSMUyUNbYlrL5H+eD0UXQlsR4hv64QRILHAky5+EckKpsuY/oDA==\"}}"
+  }
+}

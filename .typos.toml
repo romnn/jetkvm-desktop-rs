@@ -1,5 +1,7 @@
 [files]
 ignore-files = true
+# Keys and signatures
+extend-exclude = ["crates/jetkvm-desktop-pairing/tests/examples.json"]
 
 [default]
 extend-ignore-re = [
