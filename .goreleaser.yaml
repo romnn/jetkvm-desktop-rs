@@ -2,12 +2,6 @@
 version: 2
 dist: goreleaser-dist
 
-before:
-    hooks:
-        # The Linux binaries link a static FFmpeg that jetkvm-desktop-ffmpeg-sys builds for each
-        # target; every run builds it anew, into a directory the previous run's is removed from.
-        - rm -rf target/ffmpeg/release
-
 builds:
     - id: &bin jetkvm-desktop
       builder: rust
