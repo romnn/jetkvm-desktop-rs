@@ -83,6 +83,7 @@
   Through a JetKVM whose USB microphone is on, nobody has tried it on a real one yet.
 - **The clipboard and dropped files on targets that run IP-KVM OS Services,** and their shell in
   your own terminal with `jetkvm-desktop machine terminal`, with or without a JetKVM in between.
+  Your terminal works as before afterwards, also when the connection was cut off.
   Through a JetKVM, the settings also set the bitrate and frame rate of their video, where a lower rate can keep
   the picture and the input from falling behind over a slow path.
   That rate is the device's own setting and stays until it is changed again.

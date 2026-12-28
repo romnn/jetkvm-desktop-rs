@@ -13,7 +13,7 @@ const ENABLE_PROCESSED_OUTPUT: u32 = 0x0001;
 const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
 
 /// The console in raw mode, with escape sequences both ways, until this is dropped.
-pub struct RawConsole {
+pub struct RawMode {
     _output: SavedMode,
     _input: SavedMode,
 }
@@ -41,7 +41,7 @@ impl Drop for SavedMode {
     }
 }
 
-impl RawConsole {
+impl RawMode {
     pub fn enter() -> io::Result<Self> {
         let input = SavedMode::change(Handle::current_in_handle()?, |mode| {
             mode & !(ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT)
