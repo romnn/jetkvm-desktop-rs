@@ -80,18 +80,20 @@ From outside your home, you need [Tailscale]({{< ref "/docs/direct" >}}).
    {{< /tab >}}
    {{< tab name="windows" label="Windows" >}}
 
-   In another **PowerShell**, this time as an administrator:
+   In another **PowerShell** of the same user, this time as an administrator:
 
    ```powershell
-   New-NetFirewallRule -DisplayName "IP-KVM OS Services" `
+   $program = "$env:LOCALAPPDATA\IP-KVM OS Services\ipkvm-os-services.exe"
+   New-NetFirewallRule -DisplayName "IP-KVM OS Services" -Program $program `
      -Direction Inbound -Action Allow -Protocol TCP -LocalPort 8080 `
      -RemoteAddress LocalSubnet -Profile Private
-   New-NetFirewallRule -DisplayName "IP-KVM OS Services" `
+   New-NetFirewallRule -DisplayName "IP-KVM OS Services" -Program $program `
      -Direction Inbound -Action Allow -Protocol UDP -LocalPort 8080 `
      -RemoteAddress LocalSubnet -Profile Private
    ```
 
-   These rules count only in networks that Windows has as private.
+   As they name the program, Windows does not ask about it when the service starts.
+   They count only in networks that Windows has as private.
    To make your home network one, open it under **Settings → Network & internet**, as **Ethernet** or in **Wi-Fi**, and choose **Private network**.
 
    {{< /tab >}}
