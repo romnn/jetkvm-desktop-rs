@@ -49,8 +49,8 @@ override WIDEST: f32 = select(16.0 / RADIUS, 1e9, SCALING == 1u);
 // so a pixel's cost stays bounded however small the target.
 const AREA_TAPS: u32 = 64u;
 
-// Whether two neighbouring texels can need a tap each, which area's never do, as it weighs none
-// negatively.
+// Whether two neighbouring texels can need a tap each.
+// Area weighs none negatively, so two of its texels always share one.
 // DirectX's compiler takes long over code that never runs, unless a constant rules it out.
 override HAS_SECOND_TAPS: bool = SCALING != 1u;
 

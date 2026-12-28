@@ -75,6 +75,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
         .init();
     let mut paths = paths.iter();
     let path = paths.next().ok_or(USAGE)?;
@@ -119,7 +120,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         backend.unwrap_or("nothing")
     );
 
-    let mut renderer = VideoRenderer::new(&gpu.device, FORMAT, Scaling::Bilinear);
+    let mut renderer = VideoRenderer::new(&gpu.device, FORMAT);
     renderer.upload(&gpu.device, &gpu.queue, frame)?;
 
     if gpu

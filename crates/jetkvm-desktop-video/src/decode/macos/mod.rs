@@ -1247,7 +1247,7 @@ mod tests {
         frame: DecodedFrame,
     ) -> googletest::Result<(Target, wgpu::CommandEncoder)> {
         let FrameSize { width, height } = frame.size();
-        let mut renderer = VideoRenderer::complete(&gpu.device, Rgba8Unorm);
+        let mut renderer = VideoRenderer::new(&gpu.device, Rgba8Unorm);
         renderer.upload(&gpu.device, &gpu.queue, frame)?;
         assert_that!(renderer.draws_decoder_images(), eq(false));
         let target = Target::new(gpu, width, height, Rgba8Unorm);

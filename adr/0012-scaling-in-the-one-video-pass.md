@@ -26,8 +26,7 @@ chooses.
 - **A pipeline per layout and algorithm.**
   `video.wgsl` takes the algorithm as the override constant `SCALING`, so each pipeline holds only
   its own code.
-  A thread builds all eight when the window opens, and nothing waits for one that it does not need
-  ([ADR 36](0036-a-thread-compiles-the-shaders.md)).
+  A thread creates all eight while the app connects ([ADR 36](0036-a-thread-compiles-the-shaders.md)).
 - **The footprint comes from the draw itself:** the shader derives how many texels a window pixel
   covers from the screen-space derivatives of its texture coordinate, so it always matches the
   viewport being drawn, with no parameters to keep in step.

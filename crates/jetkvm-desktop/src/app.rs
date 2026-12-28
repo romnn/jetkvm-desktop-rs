@@ -1198,10 +1198,11 @@ pub fn present_mode(capabilities: &wgpu::SurfaceCapabilities) -> wgpu::PresentMo
     }
 }
 
-/// The window and the graphics device it is drawn with.
+/// The window, its surface, and the graphics device it is drawn with.
 struct Canvas {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
     adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -1238,27 +1239,6 @@ impl Canvas {
             tracing::error!(%message, "the graphics device is lost, which ends the app");
             crate::end(true);
         });
-        let canvas = Self {
-            window,
-            surface,
-            adapter,
-            device,
-            queue,
-        };
-        Ok((canvas, video_context))
-    }
-}
-
-impl View {
-    /// Creates what draws into the window, for pictures scaled with `scaling` first.
-    fn new(canvas: Canvas, scaling: Scaling) -> color_eyre::eyre::Result<Self> {
-        let Canvas {
-            window,
-            surface,
-            adapter,
-            device,
-            queue,
-        } = canvas;
         let capabilities = surface.get_capabilities(&adapter);
         // Decoded video is gamma-encoded already, so the surface must not encode it again.
         let format = capabilities
@@ -1290,9 +1270,31 @@ impl View {
             view_formats: Vec::new(),
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
-        surface.configure(&device, &config);
+        let canvas = Self {
+            window,
+            surface,
+            config,
+            adapter,
+            device,
+            queue,
+        };
+        Ok((canvas, video_context))
+    }
+}
 
-        let video = VideoRenderer::new(&device, format, scaling);
+impl View {
+    /// Creates what draws into the window.
+    fn new(canvas: Canvas) -> Self {
+        let Canvas {
+            window,
+            surface,
+            config,
+            adapter,
+            device,
+            queue,
+        } = canvas;
+        surface.configure(&device, &config);
+        let video = VideoRenderer::new(&device, config.format);
         let egui = egui::Context::default();
         egui.set_fonts(crate::side::theme::fonts());
         #[expect(
@@ -1308,9 +1310,12 @@ impl View {
             None,
             Some(device.limits().max_texture_dimension_2d as usize),
         );
-        let egui_renderer =
-            egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
-        Ok(Self {
+        let egui_renderer = egui_wgpu::Renderer::new(
+            &device,
+            config.format,
+            egui_wgpu::RendererOptions::default(),
+        );
+        Self {
             needs_frame_callbacks: graphics::needs_frame_callbacks(&adapter, &window),
             window,
             adapter,
@@ -1324,7 +1329,7 @@ impl View {
             egui,
             egui_input,
             egui_renderer,
-        })
+        }
     }
 
     /// Returns the next surface texture, or `None` when this redraw has to be skipped.
@@ -1613,7 +1618,7 @@ impl App {
             &self.instance,
             self.playback.acceleration,
         )?;
-        // The connection needs the device alone, so it does not wait for the shaders of the view.
+        // The connection needs no more than the device, so it does not wait for what draws.
         if let Some(broker) = self.broker.take() {
             let options = connection::Options {
                 address: self.address.clone(),
@@ -1628,7 +1633,8 @@ impl App {
             self.runtime
                 .spawn(connection::run(options, video_context, window));
         }
-        let view = View::new(canvas, self.scaling)?;
+        let view = View::new(canvas);
+        view.video.create_ahead(self.scaling);
         view.window.request_redraw();
         #[cfg(target_os = "linux")]
         crate::wayland_drops::watch(

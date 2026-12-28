@@ -430,7 +430,7 @@ impl Viewer {
         };
         let runtime = Runtime::new()?;
         let gpu = Gpu::new(wgpu::Features::empty())?;
-        let renderer = VideoRenderer::new(&gpu.device, FORMAT, Scaling::Bilinear);
+        let renderer = VideoRenderer::new(&gpu.device, FORMAT);
         let deadline = Instant::now() + LIMIT;
         let (session, mut events, video) = loop {
             let (sender, video) = std::sync::mpsc::sync_channel(QUEUE);

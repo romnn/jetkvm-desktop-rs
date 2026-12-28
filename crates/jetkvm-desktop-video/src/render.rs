@@ -175,8 +175,11 @@ pub struct VideoRenderer {
     packed: Vec<u8>,
 }
 
-/// The pipelines that draw pictures of one [`Layout`], one per [`Scaling`], each created once by
-/// the first that needs it, and what they are created from.
+/// The pipelines that draw pictures of one [`Layout`], one per [`Scaling`], and what they are created
+/// from.
+///
+/// A draw and the thread of [`VideoRenderer::create_ahead`] can both need one that is not there yet:
+/// one of them creates it, and the other waits.
 struct Pipelines {
     bilinear: OnceLock<wgpu::RenderPipeline>,
     area: OnceLock<wgpu::RenderPipeline>,
@@ -271,22 +274,16 @@ impl Drawn {
 }
 
 impl VideoRenderer {
-    /// Creates the renderer for a render target of `target_format`, and lets a thread create the
-    /// pipelines, those for `scaling` first.
+    /// Creates the renderer for a render target of `target_format`.
     ///
-    /// A driver can take seconds to compile them all, and a draw waits for its own alone.
+    /// Each pipeline is created when something first needs it, or before by [`Self::create_ahead`].
     ///
     /// The target should not be an sRGB format: decoded video is already gamma-encoded.
     #[must_use]
-    pub fn new(
-        device: &wgpu::Device,
-        target_format: wgpu::TextureFormat,
-        scaling: Scaling,
-    ) -> Self {
+    pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::include_wgsl!("video.wgsl"));
         let [nv12, planar] = [Layout::Nv12, Layout::Planar]
             .map(|layout| Arc::new(Pipelines::new(device, &shader, target_format, layout)));
-        create_ahead([Arc::clone(&nv12), Arc::clone(&planar)], scaling);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("video"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -312,6 +309,26 @@ impl VideoRenderer {
             color_space: initial_color_space,
             drawn: None,
             packed: Vec::new(),
+        }
+    }
+
+    /// Lets a thread create every pipeline, as a driver can take seconds to compile them: those for
+    /// `first`, then those for area, which the blur needs, then the others.
+    ///
+    /// A process that returns from `main` meanwhile can crash in the driver's exit handlers.
+    pub fn create_ahead(&self, first: Scaling) {
+        let layouts = [Arc::clone(&self.nv12), Arc::clone(&self.planar)];
+        let started = std::thread::Builder::new()
+            .name("shaders".into())
+            .spawn(move || {
+                for scaling in [first, Scaling::Area].iter().chain(Scaling::all()) {
+                    for pipelines in &layouts {
+                        pipelines.scaled(*scaling);
+                    }
+                }
+            });
+        if let Err(err) = started {
+            tracing::warn!(%err, "the video pipelines are created only as they are needed");
         }
     }
 
@@ -345,6 +362,8 @@ impl VideoRenderer {
     /// A picture in host memory is uploaded at once, from the decoder's planes as they are
     /// when their rows lie back to back, and packed first otherwise; a picture on the GPU
     /// is sampled where it is, so `device` has to be the decoder's.
+    /// The first picture of a layout also waits for the pipeline that blurs it, as a banner fades in
+    /// right after.
     /// When [`Self::draws_decoder_images`], the GPU should have finished every draw submitted
     /// so far.
     ///
@@ -364,6 +383,7 @@ impl VideoRenderer {
             return Err(TooLarge { size, most });
         }
         let color_space = frame.color_space();
+        self.pipelines(frame.layout()).scaled(Scaling::Area);
         match frame.picture {
             Picture::Host(picture) => self.install_host(device, queue, size, &picture.planes()),
             Picture::Gpu(picture) => {
@@ -649,24 +669,6 @@ impl Pipelines {
     }
 }
 
-/// Lets a thread create all of `pipelines`, first those for `scaling`, then those for area, which
-/// the blur shrinks the picture with, so that nothing waits for a compiler in the middle of a
-/// session.
-fn create_ahead(pipelines: [Arc<Pipelines>; 2], scaling: Scaling) {
-    let started = std::thread::Builder::new()
-        .name("shaders".into())
-        .spawn(move || {
-            for scaling in [scaling, Scaling::Area].iter().chain(Scaling::all()) {
-                for pipelines in &pipelines {
-                    pipelines.scaled(*scaling);
-                }
-            }
-        });
-    if let Err(err) = started {
-        tracing::warn!(%err, "the video pipelines are created only as they are needed");
-    }
-}
-
 /// Creates one texture per plane of `layout` for host pictures of `size`.
 fn plane_textures(device: &wgpu::Device, size: FrameSize, layout: Layout) -> Planes<wgpu::Texture> {
     let texture = |format, FrameSize { width, height }| {
@@ -800,20 +802,6 @@ fn conversion_for(color_space: ColorSpace) -> Conversion {
             0.0,
             luma_offset + blue_from_cb * chroma_offset,
         ],
-    }
-}
-
-#[cfg(test)]
-impl VideoRenderer {
-    /// Creates a renderer that has all of its pipelines, for a test: a driver can crash if the process
-    /// ends while a thread still compiles, which the app avoids by how it ends.
-    pub(crate) fn complete(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
-        let renderer = Self::new(device, target_format, Scaling::Bilinear);
-        for &scaling in Scaling::all() {
-            renderer.nv12.scaled(scaling);
-            renderer.planar.scaled(scaling);
-        }
-        renderer
     }
 }
 
@@ -1044,7 +1032,7 @@ mod tests {
     #[ignore = "draws on a GPU adapter"]
     fn flat_fields_keep_their_level() {
         let gpu = gpu();
-        let mut renderer = VideoRenderer::complete(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+        let mut renderer = VideoRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
         // An odd size, whose chroma planes round up.
         let size = FrameSize {
             width: 37,
@@ -1155,7 +1143,7 @@ mod tests {
     #[ignore = "draws on a GPU adapter"]
     fn edges_match_the_kernels() {
         let gpu = gpu();
-        let mut renderer = VideoRenderer::complete(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+        let mut renderer = VideoRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
         let color_space = ColorSpace {
             matrix: ColorMatrix::Bt709,
             full_range: true,
@@ -1254,7 +1242,7 @@ mod tests {
     #[ignore = "draws on a GPU adapter"]
     fn area_spreads_its_taps_past_the_budget() {
         let gpu = gpu();
-        let mut renderer = VideoRenderer::complete(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+        let mut renderer = VideoRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
         let color_space = ColorSpace {
             matrix: ColorMatrix::Bt709,
             full_range: true,
@@ -1294,7 +1282,7 @@ mod tests {
     #[ignore = "draws on a GPU adapter"]
     fn chroma_edges_follow_the_siting() {
         let gpu = gpu();
-        let mut renderer = VideoRenderer::complete(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+        let mut renderer = VideoRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
         let size = FrameSize {
             width: 17,
             height: 15,
@@ -1396,7 +1384,7 @@ mod tests {
     fn the_blur_is_a_gaussian() {
         const WIDTH: u16 = 1920;
         let gpu = gpu();
-        let mut renderer = VideoRenderer::complete(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+        let mut renderer = VideoRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
         let level = |x: u32| match x {
             0..200 => 24,
             300 => 226,
@@ -1437,7 +1425,7 @@ mod tests {
     #[ignore = "draws on a GPU adapter"]
     fn moving_stripes_blur_to_one_level() {
         let gpu = gpu();
-        let mut renderer = VideoRenderer::complete(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+        let mut renderer = VideoRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
         for (width, period, [target, height], strength) in [
             (1920, 3_u8, [960, 270], 1.0),
             (3840, 3, [960, 270], 1.0),
@@ -1481,7 +1469,7 @@ mod tests {
     fn the_blur_begins_at_the_sharp_picture() {
         const STEPS: u8 = 100;
         let gpu = gpu();
-        let mut renderer = VideoRenderer::complete(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+        let mut renderer = VideoRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
         let size = FrameSize {
             width: 1920,
             height: 1080,
@@ -1511,7 +1499,7 @@ mod tests {
     #[ignore = "draws on a GPU adapter"]
     fn letterboxed_pictures_keep_their_pixels() {
         let gpu = gpu();
-        let mut renderer = VideoRenderer::complete(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+        let mut renderer = VideoRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
         let size = FrameSize {
             width: 33,
             height: 19,
