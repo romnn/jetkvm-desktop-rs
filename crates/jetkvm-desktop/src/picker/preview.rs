@@ -9,7 +9,7 @@ use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Theme, Ui, pos
 use jetkvm_desktop_offscreen::Gpu;
 
 use super::list::{Access, Computer, Computers, View};
-use super::question::{Origin, Pairing, Question, Refusal};
+use super::question::{Origin, Pairing, Question, Reason};
 use crate::notices::Message;
 use crate::side::snapshot::Absence;
 use crate::side::{hero, preview, theme};
@@ -98,9 +98,9 @@ fn mixed() -> Computers {
 
 /// The states of the questions about a computer, with the text typed in each.
 fn questions() -> Vec<(&'static str, Question, &'static str)> {
-    let refused = |refusal| {
+    let again = |reason| {
         let mut pairing = Pairing::new();
-        pairing.refuse(refusal);
+        pairing.ask_again(reason);
         Question::Pair(pairing)
     };
     let settings = || Origin::Settings {
@@ -111,8 +111,9 @@ fn questions() -> Vec<(&'static str, Question, &'static str)> {
         ("code", pair(), ""),
         ("code-typing", pair(), "48215"),
         ("code-connecting", pair(), "4821 5093"),
-        ("code-wrong", refused(Refusal::Wrong), ""),
-        ("code-none", refused(Refusal::NoneShown), ""),
+        ("code-forgotten", again(Reason::Forgotten), ""),
+        ("code-wrong", again(Reason::Wrong), ""),
+        ("code-none", again(Reason::NoneShown), ""),
         (
             "take-over",
             Question::TakeOver {

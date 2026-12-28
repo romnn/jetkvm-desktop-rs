@@ -75,15 +75,18 @@ pub struct Pairing {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
-    /// The user has to enter the code, after one that was refused if there is a reason.
-    Asking(Option<Refusal>),
+    /// The user has to enter the code, once more if there is a reason.
+    Asking(Option<Reason>),
     /// The computer checks it, and connects if it is right.
     Checking,
 }
 
-/// Why a code was not taken.
+/// Why a code is asked for once more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Refusal {
+pub enum Reason {
+    /// The computer was paired, and does not know this viewer any more.
+    Forgotten,
+    /// The code was wrong.
     Wrong,
     /// The computer shows none now: there was none, or its time or its tries are over.
     NoneShown,
@@ -208,10 +211,10 @@ impl Pairing {
         }
     }
 
-    /// Asks again, as the code that was typed is not taken.
-    pub fn refuse(&mut self, refusal: Refusal) {
+    /// Asks once more, for this `reason`.
+    pub fn ask_again(&mut self, reason: Reason) {
         self.typed.clear();
-        self.state = State::Asking(Some(refusal));
+        self.state = State::Asking(Some(reason));
     }
 
     /// Asks for the code; returns it with its last digit, and shows from then on that it is checked.
@@ -285,7 +288,7 @@ impl Pairing {
         Some(self.typed.clone())
     }
 
-    /// Writes what became of the last code, or how to get one.
+    /// Writes why a code is asked for once more, or how to get one.
     ///
     /// It names no command, as that differs with the way in which OS Services was installed.
     /// What answers could name one, but nobody should run what a stranger in the network says.
@@ -293,8 +296,12 @@ impl Pairing {
         let (text, ink) = match self.state {
             State::Checking => ("Connecting…".to_owned(), palette.quiet),
             State::Asking(None) => (format!("No code? Show one on {name}."), palette.quiet),
-            State::Asking(Some(Refusal::Wrong)) => ("Wrong code".to_owned(), palette.trouble_ink),
-            State::Asking(Some(Refusal::NoneShown)) => {
+            State::Asking(Some(Reason::Forgotten)) => {
+                let text = format!("{name} does not know this computer any more.");
+                (text, palette.quiet)
+            }
+            State::Asking(Some(Reason::Wrong)) => ("Wrong code".to_owned(), palette.trouble_ink),
+            State::Asking(Some(Reason::NoneShown)) => {
                 let text = format!("No code is valid now. Show one on {name}.");
                 (text, palette.trouble_ink)
             }
@@ -430,7 +437,7 @@ mod tests {
         expect_that!(window.type_in("7"), none());
 
         if let Question::Pair(pairing) = &mut window.question {
-            pairing.refuse(Refusal::Wrong);
+            pairing.ask_again(Reason::Wrong);
         }
         window.show(vec![]);
         expect_that!(window.type_in("1111"), none());
