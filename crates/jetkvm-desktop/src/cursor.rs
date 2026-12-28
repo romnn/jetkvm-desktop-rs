@@ -17,9 +17,9 @@ use crate::graphics;
 /// The longest side of an image that is taken from the target.
 const MOST_PIXELS: u32 = 512;
 
-/// What both sides of a cursor are a multiple of.
+/// What both sides of a cursor are a multiple of under Wayland.
 ///
-/// A Wayland compositor can end the whole program over one that the scale of a display does not divide, or
+/// A compositor there can end the whole program over one that the scale of a display does not divide, or
 /// that is smaller than a point.
 /// Which scale counts there only winit knows, and this fits all of 1 to 4.
 const SIDE_STEP: u32 = 12;
@@ -127,10 +127,14 @@ impl Cursor {
         if self.fitted.as_ref().is_none_or(|(at, _)| *at != size) {
             let mut image = image.resized(size);
             // winit passes the pixels on as they are: X11 and macOS want them premultiplied, these not.
-            if cfg!(windows) || graphics::is_on_wayland(window) {
+            let is_on_wayland = graphics::is_on_wayland(window);
+            if cfg!(windows) || is_on_wayland {
                 image.divide_by_alpha();
             }
-            self.fitted = Some((size, image.padded().into_cursor(event_loop)));
+            if is_on_wayland {
+                image = image.padded();
+            }
+            self.fitted = Some((size, image.into_cursor(event_loop)));
         }
         self.fitted.as_ref()?.1.clone()
     }

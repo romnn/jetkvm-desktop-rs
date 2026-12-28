@@ -189,6 +189,11 @@ impl Call {
         self.answer("result", result);
     }
 
+    /// Answers that the device knows the method and could not do it.
+    pub fn fail(mut self, message: &str) {
+        self.answer("error", &json!({"code": -32603, "message": message}));
+    }
+
     fn answer(&mut self, outcome: &str, value: &Value) {
         if let Some(id) = self.id.take() {
             let answer = json!({"jsonrpc": "2.0", "id": id, outcome: value});

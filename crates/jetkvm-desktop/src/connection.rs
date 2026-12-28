@@ -903,7 +903,12 @@ async fn draw_pointer(shared: &Shared, session: &Session) {
         match pointer::draw(session, drawn).await {
             Ok(true) => {}
             Ok(false) => return tracing::debug!("the target's pointer stays in the picture"),
-            Err(err) => tracing::warn!(%err, drawn, "the target's pointer stays as it is"),
+            Err(CallError::SessionClosed) => return,
+            Err(err) => {
+                tracing::warn!(%err, drawn, "the target did not say that its pointer changed");
+                tokio::time::sleep(FIRST_RETRY).await;
+                continue;
+            }
         }
         // Other news of the TVs changes nothing.
         if watched.wait_for(|now| *now != is_watched).await.is_err() {
@@ -2677,7 +2682,7 @@ mod tests {
     async fn only_a_tv_has_the_pointer_in_the_picture() -> googletest::Result<()> {
         let (_jetkvm, mut app, _direct, mut viewer) = beside_a_jetkvm().await?;
         viewer.notify("videoInputState", &report(true, true));
-        for watched in [false, true, false] {
+        for (watched, works) in [(false, true), (true, false), (true, true), (false, true)] {
             app.outlet.watched.send_replace(watched);
             let call = loop {
                 match within(viewer.next()).await?.or_fail()? {
@@ -2686,7 +2691,12 @@ mod tests {
                 }
             };
             assert_that!(*call.params(), eq(&json!({"drawn": !watched})));
-            call.succeed(&json!(null));
+            // One that fails is made again.
+            if works {
+                call.succeed(&json!(null));
+            } else {
+                call.fail("not now");
+            }
             // Other news of the TV, which asks for nothing.
             app.outlet.watched.send_replace(watched);
         }
