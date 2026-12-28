@@ -100,10 +100,10 @@ impl Registration {
 
 impl ServiceState {
     /// Checks KE3, which only a viewer that knows the code can make.
-    pub(crate) fn finish(&self, ke3: &[u8; KE3], context: &[u8]) -> Result<(), ProtocolError> {
+    pub(crate) fn finish(self, ke3: &[u8; KE3], context: &[u8]) -> Result<(), ProtocolError> {
         let Self(login) = self;
         let message = CredentialFinalization::deserialize(ke3)?;
-        login.clone().finish(message, in_context(context))?;
+        login.finish(message, in_context(context))?;
         Ok(())
     }
 }
@@ -123,11 +123,11 @@ impl ViewerState {
 
     /// Checks KE2, which only a service that knows the code can make, and returns KE3.
     pub(crate) fn finish(
-        &self,
+        self,
         ke2: &[u8; KE2],
         context: &[u8],
     ) -> Result<[u8; KE3], ProtocolError> {
-        let finished = self.login.clone().finish(
+        let finished = self.login.finish(
             &mut OsRng,
             self.code.as_str().as_bytes(),
             CredentialResponse::deserialize(ke2)?,

@@ -288,33 +288,38 @@ fn the_pairing_is_that_of_the_examples() -> eyre::Result<()> {
     let context = BASE64.encode(message::joined(message::PAIR, &parts));
     expect_that!(context, eq(&example.context));
 
-    // The viewer finishes with the last message of the example.
+    // The viewer finishes with the last message of the example, and the service takes that.
     let pairing = || example.viewer(&example.introduction);
-    let proof = next(pairing()?.read(&example.ke2)?)?;
-    expect_that!(proof.message, eq(&example.ke3));
+    let offered = || -> eyre::Result<(viewer::Offer, service::Offer)> {
+        let proof = next(pairing()?.read(&example.ke2)?)?;
+        expect_that!(proof.message, eq(&example.ke3));
+        let mut open = example.open()?;
+        let exchange = example.exchange(&connection, &open)?;
+        let proven = next(exchange.read(&mut open, &example.ke3)?)?;
+        let sent = proof.computer.offer(&examples.viewer()?, "sdp", None);
+        let received = next(proven.read(sent.message())?)?;
+        Ok((sent, received))
+    };
 
-    // The service takes it, and knows who that was.
+    // The service knows who that was.
+    let (sent, received) = offered()?;
     let viewer = Paired {
         key: examples.viewer()?.public(),
         name: example.name.clone(),
     };
-    let mut open = example.open()?;
-    let exchange = example.exchange(&connection, &open)?;
-    let proven = next(exchange.read(&mut open, &example.ke3)?)?;
-    let sent = proof.computer.offer(&examples.viewer()?, "sdp", None);
-    let offer = next(proven.read(sent.message())?)?;
-    expect_that!(offer.paired(), some(eq(&viewer)));
+    expect_that!(received.paired(), some(eq(&viewer)));
 
     // The signed answer ends the pairing, also when the place is taken.
+    let computer = Paired {
+        key: examples.service()?.public(),
+        name: examples.name.clone(),
+    };
+    let answer = next(sent.read(&received.answer("sdp"))?)?;
+    expect_that!(answer.paired, some(eq(&computer)));
+    let (sent, received) = offered()?;
     let message::Occupied { name, key } = &examples.other;
-    for answer in [offer.answer("sdp"), offer.occupied(name.clone(), *key)] {
-        let computer = Paired {
-            key: examples.service()?.public(),
-            name: examples.name.clone(),
-        };
-        let answer = next(sent.clone().read(&answer)?)?;
-        expect_that!(answer.paired, some(eq(&computer)));
-    }
+    let answer = next(sent.read(&received.occupied(name.clone(), *key))?)?;
+    expect_that!(answer.paired, some(eq(&computer)));
 
     // What the service answers with random numbers of its own suits the viewer as well.
     let mut open = example.open()?;
@@ -479,10 +484,9 @@ fn a_changed_message_does_not_count() -> eyre::Result<()> {
     }
 
     // Both kinds of answer.
-    let sent = examples.sent()?;
     let accepted = examples.received()?.answer("sdp");
     for message in changed(&accepted).chain(changed(&example.answer)) {
-        let answer = sent.clone().read(&message);
+        let answer = examples.sent()?.read(&message);
         expect_that!(counts(&answer), eq(false), "{message}");
     }
     Ok(())
@@ -743,7 +747,6 @@ fn what_is_no_message_ends_the_connection() -> eyre::Result<()> {
     let examples = Examples::read()?;
     let example = &examples.occupied;
     let connection = examples.connection(&example.challenge)?;
-    let sent = examples.sent()?;
 
     // The first two messages have less room than the others.
     let long = |length| format!(r#"{{"type":"news","data":"{}"}}"#, "x".repeat(length));
@@ -751,7 +754,7 @@ fn what_is_no_message_ends_the_connection() -> eyre::Result<()> {
     expect_that!(connection.clone().read(&long(60_000)), ok(anything()));
     for too_long in [
         connection.clone().read(&long(70_000)).err(),
-        sent.clone().read(&long(70_000)).err(),
+        examples.sent()?.read(&long(70_000)).err(),
         connection
             .clone()
             .read(&padded(&examples.pairing.ke1))
@@ -778,7 +781,7 @@ fn what_is_no_message_ends_the_connection() -> eyre::Result<()> {
         expect_that!(connection.clone().read(text), err(anything()), "{text}");
     }
     for text in cut(&example.answer) {
-        expect_that!(sent.clone().read(&text), err(anything()), "{text}");
+        expect_that!(examples.sent()?.read(&text), err(anything()), "{text}");
     }
     for text in cut(&example.introduction) {
         expect_that!(introduced(&text), err(anything()), "{text}");
@@ -797,15 +800,18 @@ fn what_is_no_message_ends_the_connection() -> eyre::Result<()> {
 #[gtest]
 fn an_answer_says_one_thing() -> eyre::Result<()> {
     let examples = Examples::read()?;
-    let (sent, received) = (examples.sent()?, examples.received()?);
+    let message::Occupied { name, key } = &examples.other;
     let nothing = message::Answered::default();
     let both = message::Answered {
         sdp: Some("v=0".into()),
-        occupied: Some(examples.other),
+        occupied: Some(message::Occupied {
+            name: name.clone(),
+            key: *key,
+        }),
     };
     for answered in [nothing, both] {
         expect_that!(
-            sent.clone().read(&received.sign(&answered)),
+            examples.sent()?.read(&examples.received()?.sign(&answered)),
             err(matches_pattern!(MessageError::Unclear))
         );
     }
@@ -818,7 +824,6 @@ fn noise_is_never_taken_for_a_message() -> eyre::Result<()> {
     let examples = Examples::read()?;
     let example = &examples.occupied;
     let connection = examples.connection(&example.challenge)?;
-    let sent = examples.sent()?;
     let code = Code::random();
     let pairing = &examples.pairing;
     let messages = [
@@ -865,7 +870,7 @@ fn noise_is_never_taken_for_a_message() -> eyre::Result<()> {
             }
             Ok(Read::Unknown(_)) | Err(_) => {}
         }
-        if let Ok(Read::Next(answer)) = sent.clone().read(&text) {
+        if let Ok(Read::Next(answer)) = examples.sent()?.read(&text) {
             expect_that!(answer.place, matches_pattern!(Place::Occupied(anything())));
         }
         if let Ok(Read::Next(proof)) = pairing.viewer(&pairing.introduction)?.read(&text) {

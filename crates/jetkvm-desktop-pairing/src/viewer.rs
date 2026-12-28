@@ -16,7 +16,7 @@ use crate::opaque::{Step, ViewerState};
 use crate::{Code, KeyPair, Name, Paired, PublicKey, Read};
 
 /// The first message of a computer, which proves nothing yet.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Introduction {
     text: String,
     version: Version,
@@ -57,7 +57,7 @@ pub struct AnotherKey {
 /// A computer that introduced itself with a key that the viewer knows, or that knows the code.
 ///
 /// That it has this key shows in its answer, which [`Offer::read`] checks.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Computer {
     introduction: Introduction,
     /// Whether the viewer knows it by the code of this connection.
@@ -74,7 +74,7 @@ pub struct Pairing {
 /// A computer that knows the code, and the viewer's proof that it does as well.
 ///
 /// The two are paired once the computer has answered the offer that follows.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Proof {
     /// The message to send, right before the offer.
     pub message: String,
@@ -94,7 +94,7 @@ pub enum PairError {
 }
 
 /// An offer on its way.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Offer {
     computer: Computer,
     viewer: PublicKey,

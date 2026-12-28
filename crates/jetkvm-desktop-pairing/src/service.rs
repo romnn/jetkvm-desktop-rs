@@ -29,7 +29,8 @@ const TRIES: u8 = 3;
 pub struct Connection(Introduction);
 
 /// The first message to a newcomer, and whose it is.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 struct Introduction {
     service: Arc<KeyPair>,
     text: String,
@@ -47,7 +48,8 @@ pub enum Message {
 /// A viewer that wants to be known.
 pub struct PairRequest {
     introduction: Introduction,
-    viewer: Paired,
+    viewer: PublicKey,
+    name: Name,
     /// Boxed, as it is larger than all else that a message can be.
     ke1: Box<opaque::Request>,
     context: Vec<u8>,
@@ -71,7 +73,8 @@ pub struct UsedUp;
 /// One try of a code, which waits for the viewer's proof.
 pub struct Exchange {
     introduction: Introduction,
-    viewer: Paired,
+    viewer: PublicKey,
+    name: Name,
     state: ServiceState,
     context: Vec<u8>,
     message: String,
@@ -94,7 +97,8 @@ pub enum PairError {
 #[derive(Debug)]
 pub struct Proven {
     introduction: Introduction,
-    viewer: Paired,
+    viewer: PublicKey,
+    name: Name,
 }
 
 /// An offer that anybody can have sent.
@@ -203,7 +207,8 @@ impl Introduction {
         Ok(PairRequest {
             context: message::joined(message::PAIR, &parts),
             introduction: self,
-            viewer: Paired { key, name },
+            viewer: key,
+            name,
             ke1: Box::new(opaque::Request::read(&ke1).map_err(|_| MessageError::KeyExchange)?),
         })
     }
@@ -262,6 +267,7 @@ impl OpenCode {
         let PairRequest {
             introduction,
             viewer,
+            name,
             ke1,
             context,
         } = request;
@@ -276,6 +282,7 @@ impl OpenCode {
         Ok(Exchange {
             introduction,
             viewer,
+            name,
             state,
             context,
             message: message::encode(Kind::Pair, message::Exchanged { message }),
@@ -291,6 +298,7 @@ impl Exchange {
         Self {
             introduction: request.introduction,
             viewer: request.viewer,
+            name: request.name,
             state,
             context: request.context,
             message: String::new(),
@@ -334,6 +342,7 @@ impl Exchange {
         Ok(Read::Next(Proven {
             introduction: self.introduction,
             viewer: self.viewer,
+            name: self.name,
         }))
     }
 }
@@ -359,12 +368,13 @@ impl Proven {
         }
         let Self {
             introduction,
-            viewer,
+            viewer: key,
+            name,
         } = self;
         let offer = introduction.offer(&incoming)?;
-        let offer = offer.check(|key| *key == viewer.key)?;
+        let offer = offer.check(|made_by| *made_by == key)?;
         Ok(Read::Next(Offer {
-            paired: Some(viewer),
+            paired: Some(Paired { key, name }),
             ..offer
         }))
     }
@@ -434,7 +444,7 @@ impl Offer {
 
     /// The message that accepts the viewer, with the session description of the service.
     #[must_use]
-    pub fn answer(&self, sdp: &str) -> String {
+    pub fn answer(self, sdp: &str) -> String {
         self.sign(&message::Answered {
             sdp: Some(sdp.to_owned()),
             ..message::Answered::default()
@@ -443,7 +453,7 @@ impl Offer {
 
     /// The message that says which other viewer has the place.
     #[must_use]
-    pub fn occupied(&self, name: Name, key: PublicKey) -> String {
+    pub fn occupied(self, name: Name, key: PublicKey) -> String {
         self.sign(&message::Answered {
             occupied: Some(message::Occupied { name, key }),
             ..message::Answered::default()
@@ -476,6 +486,7 @@ impl fmt::Debug for PairRequest {
         formatter
             .debug_struct("PairRequest")
             .field("viewer", &self.viewer)
+            .field("name", &self.name)
             .finish_non_exhaustive()
     }
 }
@@ -496,6 +507,7 @@ impl fmt::Debug for Exchange {
         formatter
             .debug_struct("Exchange")
             .field("viewer", &self.viewer)
+            .field("name", &self.name)
             .finish_non_exhaustive()
     }
 }

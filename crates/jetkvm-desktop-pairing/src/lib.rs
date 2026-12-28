@@ -53,13 +53,13 @@
 //! let offer = next(proven.read(sent.message())?)?;
 //!
 //! // The service saves the viewer, and then answers.
-//! assert_eq!(offer.paired().map(|viewer| viewer.key), Some(laptop.public()));
+//! assert_eq!(offer.paired().map(|viewer| viewer.key()), Some(laptop.public()));
 //! assert_eq!(offer.sdp(), "the viewer's SDP");
 //! let answer = offer.answer("the service's SDP");
 //!
 //! // The viewer saves the computer, whoever has the place.
 //! let viewer::Answer { paired, place } = next(sent.read(&answer)?)?;
-//! assert_eq!(paired.map(|computer| computer.name), Some(Name::new("office")?));
+//! assert_eq!(paired.map(|computer| computer.name().clone()), Some(Name::new("office")?));
 //! assert_eq!(place, viewer::Place::Given { sdp: "the service's SDP".into() });
 //! # Ok(())
 //! # }
@@ -116,10 +116,24 @@ pub enum Read<Next, Same> {
 }
 
 /// The other side, once a code has paired the two: what is to be saved.
+///
+/// Only a complete pairing makes one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paired {
+    key: PublicKey,
+    name: Name,
+}
+
+impl Paired {
     /// Its key.
-    pub key: PublicKey,
+    #[must_use]
+    pub fn key(&self) -> PublicKey {
+        self.key
+    }
+
     /// What it calls itself, which others can do as well.
-    pub name: Name,
+    #[must_use]
+    pub fn name(&self) -> &Name {
+        &self.name
+    }
 }
