@@ -54,6 +54,8 @@ It has to be that of the computer itself, such as `office`.
 ### The password is refused
 
 - **"Wrong password"** is about the one of the JetKVM's web page, not that of the other computer.
+- **"The password file did not work"** means that the JetKVM refused what [the file]({{< ref "/docs/jetkvm/connect.md#without-typing-it" >}}) says.
+  The viewer reads it again when you start it anew.
 - **"Too many failed attempts"** means that the JetKVM takes no password for a while.
   The viewer says for how many seconds, if the JetKVM does.
 

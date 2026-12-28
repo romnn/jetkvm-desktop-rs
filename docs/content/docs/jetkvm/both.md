@@ -66,7 +66,9 @@ Choose **JetKVM** under **Preferred** for that.
 
 ## A JetKVM with a password
 
-It is **Locked** under **Connection** at first.
+With [its password in a file]({{< ref "/docs/jetkvm/connect.md#without-typing-it" >}}), the JetKVM can take over from the start.
+
+Otherwise, it is **Locked** under **Connection** at first.
 Until you enter the password, there is no power control, and the viewer asks for it when the JetKVM takes over.
 
 To enter it before that:

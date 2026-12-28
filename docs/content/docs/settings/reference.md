@@ -28,6 +28,7 @@ A connection, `[connections.NAME]`, also has:
 |---|---|
 | `address` | the address of a JetKVM, or of a computer that runs OS Services; every connection needs it |
 | `direct` | the address of OS Services on the computer behind that JetKVM, to [use both ways]({{< ref "/docs/jetkvm/both.md" >}}) |
+| `password-file` | [a file with the password]({{< ref "/docs/jetkvm/connect.md#without-typing-it" >}}) of the JetKVM |
 
 The viewer does not start with a key that it does not know, and names the line.
 

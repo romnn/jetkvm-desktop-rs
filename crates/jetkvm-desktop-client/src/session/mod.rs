@@ -305,7 +305,7 @@ pub enum CloseReason {
     #[error("{0}")]
     Failed(String),
     /// The device ended the login; reconnecting needs a new login.
-    #[error("the login expired")]
+    #[error("the login expired, or somebody else logged in")]
     SessionExpired,
 }
 

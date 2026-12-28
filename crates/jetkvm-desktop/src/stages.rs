@@ -86,10 +86,12 @@ impl Start<'_> {
         let Target {
             address,
             direct,
+            password_file,
             settings,
             place,
         } = target;
-        let preferences = self.options.preferences(settings, self.config)?;
+        let options = self.options;
+        let preferences = options.preferences(settings, password_file, self.config)?;
         let (changes, to_save) = mpsc::unbounded_channel();
         Ok(Viewer {
             app: App::new(

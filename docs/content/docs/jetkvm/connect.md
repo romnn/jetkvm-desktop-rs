@@ -47,10 +47,35 @@ The viewer does not use JetKVM Cloud.
 ## The password
 
 The window asks for it, and logs in once.
-The viewer keeps the login until you close it, and asks again when the JetKVM ends the login or somebody logs in with a browser.
+The viewer keeps the login until you close it.
+When the JetKVM ends the login, or somebody logs in with a browser, the picture stops, and <kbd>Reconnect</kbd> asks for it again.
 
 The password travels unencrypted, as it does from a browser over HTTP.
+Where others may listen to the network, put [the JetKVM into your Tailscale network](#from-another-network), which encrypts it.
 The picture, the sound and your input are encrypted.
+
+### Without typing it
+
+Write the password into a file of its own, and name that file in [the settings file]({{< ref "/docs/settings/file.md" >}}):
+
+```toml {title="~/.config/jetkvm-desktop/config.toml"}
+[connections.office]
+address = "jetkvm"
+password-file = "jetkvm-password"
+```
+
+The viewer then logs in by itself, also after <kbd>Reconnect</kbd>, and so do the [`machine` commands]({{< ref "/docs/jetkvm/power.md#from-a-terminal-or-a-script" >}}).
+
+- **The file** has the password and nothing else.
+  Without a full path, it is in the folder of the settings file.
+- **On Linux and a Mac, only you may read it:**
+
+  ```sh
+  chmod 600 ~/.config/jetkvm-desktop/jetkvm-password
+  ```
+
+- **A wrong password** is tried once, as a JetKVM takes none for a while after a few.
+  The window then asks you.
 
 ## When somebody else connects
 

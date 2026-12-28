@@ -22,6 +22,7 @@ use tokio::task::block_in_place;
 use toml_edit::de::{Error, from_document};
 use toml_edit::{Document, DocumentMut, Item, Table, TableLike};
 
+use crate::password_file::PasswordFile;
 use crate::{UserEvent, WindowProxy};
 
 /// The file in the working directory.
@@ -95,6 +96,8 @@ struct Connection {
     address: DeviceAddress,
     /// The address of OS Services on the target, beside its JetKVM's.
     direct: Option<DeviceAddress>,
+    /// The file with the JetKVM's password, as it is named here.
+    password_file: Option<PathBuf>,
     /// What differs from the settings for every JetKVM.
     settings: Settings,
 }
@@ -146,14 +149,17 @@ impl Contents {
 }
 
 impl Connection {
-    /// Reads the addresses apart from the rest, so that [`Settings`] can refuse unknown keys.
+    /// Reads what only a connection has apart from the rest, so that [`Settings`] can refuse unknown
+    /// keys.
     fn from_table(mut table: Table) -> Result<Self, Error> {
         #[derive(Deserialize)]
+        #[serde(rename_all = "kebab-case")]
         struct Addressed {
             #[serde(deserialize_with = "address")]
             address: DeviceAddress,
             #[serde(default, deserialize_with = "optional_address")]
             direct: Option<DeviceAddress>,
+            password_file: Option<PathBuf>,
         }
 
         fn address<'de, D: Deserializer<'de>>(deserializer: D) -> Result<DeviceAddress, D::Error> {
@@ -168,12 +174,18 @@ impl Connection {
             address(deserializer).map(Some)
         }
 
-        let Addressed { address, direct } = from_document(DocumentMut::from(table.clone()))?;
-        table.remove("address");
-        table.remove("direct");
+        let Addressed {
+            address,
+            direct,
+            password_file,
+        } = from_document(DocumentMut::from(table.clone()))?;
+        for key in ["address", "direct", "password-file"] {
+            table.remove(key);
+        }
         Ok(Self {
             address,
             direct,
+            password_file,
             settings: from_document(DocumentMut::from(table))?,
         })
     }
@@ -199,6 +211,8 @@ pub struct Target {
     pub address: DeviceAddress,
     /// The address of OS Services on the target, beside its JetKVM's.
     pub direct: Option<DeviceAddress>,
+    /// The file with the JetKVM's password.
+    pub password_file: Option<PasswordFile>,
     pub settings: Settings,
     pub place: Place,
 }
@@ -319,9 +333,21 @@ impl Config {
     fn target(&self, address: DeviceAddress, found: Option<(&String, &Connection)>) -> Target {
         let every = self.contents.settings.clone();
         let own = found.map(|(_, connection)| connection.settings.clone());
+        let password_file = found.and_then(|(_, connection)| connection.password_file.as_ref());
+        let password_file = match password_file {
+            // Whoever wrote these settings could have any file of the user sent anywhere.
+            Some(_) if self.found_locally => {
+                tracing::warn!(
+                    "password-file counts only in your own settings file or one named with -c"
+                );
+                None
+            }
+            named => named.map(|named| PasswordFile::named(named, &self.path)),
+        };
         let target = Target {
             address,
             direct: None,
+            password_file,
             settings: own.unwrap_or_default().or(every),
             place: Place {
                 path: self.path.clone(),
@@ -511,6 +537,30 @@ mod tests {
                 "{target}"
             );
             expect_that!(found.settings, eq(&settings), "{target}");
+        }
+        Ok(())
+    }
+
+    /// A file with a password belongs to one connection, and only the user can name it.
+    #[gtest]
+    fn a_password_file_is_the_users_own() -> eyre::Result<()> {
+        let mut config = config(indoc! {r#"
+            [connections.office]
+            address = "jetkvm"
+            password-file = "secrets/jetkvm"
+        "#});
+        config.path = "settings/config.toml".into();
+        for (target, found_locally, named) in [
+            ("office", false, Some("settings/secrets/jetkvm")),
+            ("jetkvm", false, Some("settings/secrets/jetkvm")),
+            ("another", false, None),
+            ("office", true, None),
+        ] {
+            config.found_locally = found_locally;
+            let named =
+                named.map(|named| PasswordFile::named(named.as_ref(), Path::new("config.toml")));
+            let found = config.find(target)?;
+            expect_that!(found.password_file, eq(&named), "{target} {found_locally}");
         }
         Ok(())
     }

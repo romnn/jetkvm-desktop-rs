@@ -49,5 +49,5 @@ The commands are `power-button`, `force-off`, `reset`, `dc-on`, `dc-off` and `wa
 Each takes an address, or the name of a connection in [the settings file]({{< ref "/docs/settings/file.md" >}}).
 
 - **Without a terminal,** they need `--yes`, and `wake` then needs `--device` too.
-- **If the JetKVM has a password,** they ask for it in the terminal, so a script cannot use them.
+- **If the JetKVM has a password,** they take it from [a file]({{< ref "/docs/jetkvm/connect.md#without-typing-it" >}}), which a script needs, or ask for it in the terminal.
 - **They take the place of a window** that shows the same JetKVM, even if you then cancel.

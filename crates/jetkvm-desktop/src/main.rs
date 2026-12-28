@@ -18,6 +18,7 @@ mod keymap;
 mod machine;
 mod measure;
 mod notices;
+mod password_file;
 mod picker;
 mod pipeline;
 mod prompts;
@@ -51,6 +52,7 @@ use crate::connection::Status;
 use crate::guest::{Problem, TransferUpdate};
 use crate::machine::MenuPick;
 use crate::machine::command::MachineOptions;
+use crate::password_file::PasswordFile;
 use crate::pipeline::DecoderOutput;
 use crate::ways::Way;
 
@@ -292,7 +294,12 @@ fn run(mut options: Options) -> eyre::Result<()> {
 
 impl Options {
     /// What the viewer is started with: the command line, or else these `settings` from the file.
-    fn preferences(&self, settings: Settings, config: &Config) -> eyre::Result<Preferences> {
+    fn preferences(
+        &self,
+        settings: Settings,
+        password_file: Option<PasswordFile>,
+        config: &Config,
+    ) -> eyre::Result<Preferences> {
         // A file that was only found may be someone else's, who must not get at the user's secrets.
         let trusted = !config.found_locally;
         let login_allowed = self.mqtt_broker.is_some() || trusted;
@@ -335,6 +342,7 @@ impl Options {
             muted: !audio.unwrap_or(true),
             scaling: scaling.unwrap_or_default(),
             cipher: cipher.unwrap_or_default(),
+            password_file,
             always_on_top: always_on_top.unwrap_or(false),
             side_window: side_window.unwrap_or(true),
             tv: tv.unwrap_or(false),
@@ -426,6 +434,8 @@ pub struct Preferences {
     pub scaling: Scaling,
     /// The SRTP cipher to ask the device for first.
     pub cipher: Cipher,
+    /// The file with the JetKVM's password.
+    pub password_file: Option<PasswordFile>,
     /// Whether the side window stays above other windows, until the user changes it.
     pub always_on_top: bool,
     /// Whether the side window opens with the viewer.
@@ -482,7 +492,7 @@ mod tests {
             config.found_locally = found_locally;
             let settings = config.find("192.168.1.50")?.settings;
             let options = Options::try_parse_from(["jetkvm-desktop"])?;
-            let preferences = options.preferences(settings, &config)?;
+            let preferences = options.preferences(settings, None, &config)?;
             expect_that!(
                 preferences.share_clipboard_passwords,
                 eq(shares),
