@@ -18,7 +18,6 @@
 //! `WGPU_ADAPTER_NAME` picks the adapter by name, such as `llvmpipe` for lavapipe on the CPU.
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use jetkvm_desktop_offscreen::{Gpu, Target};
 use jetkvm_desktop_video::{
@@ -74,6 +73,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => paths.push(argument),
         }
     }
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .init();
     let mut paths = paths.iter();
     let path = paths.next().ok_or(USAGE)?;
     let directory = paths.next();
@@ -117,12 +120,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         backend.unwrap_or("nothing")
     );
 
-    let started = Instant::now();
     let mut renderer = VideoRenderer::new(&gpu.device, FORMAT);
-    println!(
-        "pipelines built in {:.1} ms",
-        started.elapsed().as_secs_f64() * 1000.0
-    );
     renderer.upload(&gpu.device, &gpu.queue, frame)?;
 
     if gpu

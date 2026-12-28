@@ -132,6 +132,8 @@ To measure the GPU time of each scaling algorithm, and of the picture blurred, r
 writes what each draws at 800x450 to `dir`; `--nv12` draws a hardware decoder's NV12 picture, read
 back to host memory, instead of a software one's planar picture, and the example prints the
 backend and layout it got.
+With `RUST_LOG=jetkvm_desktop_video=debug`, it also logs how long each pipeline that scales the picture took to
+create, as the app does.
 It shares no Vulkan device with a decoder, so it never draws pictures kept on the GPU.
 `WGPU_ADAPTER_NAME=llvmpipe` measures on lavapipe, on the CPU, where `--draws 20` keeps it short.
 The renderer's checks that draw on a GPU are ignored by default:

@@ -3,6 +3,9 @@
 //! The renderer knows nothing about windows: the app creates the device and the surface,
 //! hands it each new frame, and records the draw into its own render pass.
 
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
 use strum::VariantArray as _;
 use wgpu::util::DeviceExt as _;
 
@@ -159,8 +162,8 @@ pub struct TooLarge {
 
 /// Draws decoded frames.
 pub struct VideoRenderer {
-    nv12: Pipelines,
-    planar: Pipelines,
+    nv12: Arc<Pipelines>,
+    planar: Arc<Pipelines>,
     sampler: wgpu::Sampler,
     conversion: wgpu::Buffer,
     color_space: ColorSpace,
@@ -172,14 +175,22 @@ pub struct VideoRenderer {
     packed: Vec<u8>,
 }
 
-/// The pipelines that draw pictures of one [`Layout`], one per [`Scaling`], and the layout
-/// of the bind group they share.
+/// The pipelines that draw pictures of one [`Layout`], one per [`Scaling`], and what they are created
+/// from.
+///
+/// A draw and the thread of [`VideoRenderer::create_ahead`] can both need one that is not there yet:
+/// one of them creates it, and the other waits.
 struct Pipelines {
-    bilinear: wgpu::RenderPipeline,
-    area: wgpu::RenderPipeline,
-    bicubic: wgpu::RenderPipeline,
-    lanczos: wgpu::RenderPipeline,
+    bilinear: OnceLock<wgpu::RenderPipeline>,
+    area: OnceLock<wgpu::RenderPipeline>,
+    bicubic: OnceLock<wgpu::RenderPipeline>,
+    lanczos: OnceLock<wgpu::RenderPipeline>,
     bind_group_layout: wgpu::BindGroupLayout,
+    pipeline_layout: wgpu::PipelineLayout,
+    layout: Layout,
+    target_format: wgpu::TextureFormat,
+    shader: wgpu::ShaderModule,
+    device: wgpu::Device,
 }
 
 /// The picture drawn, with the bind group that samples its planes.
@@ -263,14 +274,16 @@ impl Drawn {
 }
 
 impl VideoRenderer {
-    /// Creates the pipelines for a render target of `target_format`, for every layout and
-    /// every [`Scaling`], so that switching costs nothing.
+    /// Creates the renderer for a render target of `target_format`.
+    ///
+    /// Each pipeline is created when something first needs it, or before by [`Self::create_ahead`].
     ///
     /// The target should not be an sRGB format: decoded video is already gamma-encoded.
     #[must_use]
     pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::include_wgsl!("video.wgsl"));
-        let pipeline = |layout| Pipelines::new(device, &shader, target_format, layout);
+        let [nv12, planar] = [Layout::Nv12, Layout::Planar]
+            .map(|layout| Arc::new(Pipelines::new(device, &shader, target_format, layout)));
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("video"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -288,14 +301,34 @@ impl VideoRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         Self {
-            nv12: pipeline(Layout::Nv12),
-            planar: pipeline(Layout::Planar),
+            nv12,
+            planar,
             blur: Blur::new(device, target_format, sampler.clone()),
             sampler,
             conversion,
             color_space: initial_color_space,
             drawn: None,
             packed: Vec::new(),
+        }
+    }
+
+    /// Lets a thread create every pipeline, as a driver can take seconds to compile them: those for
+    /// `first`, then those for area, which the blur needs, then the others.
+    ///
+    /// A process that returns from `main` meanwhile can crash in the driver's exit handlers.
+    pub fn create_ahead(&self, first: Scaling) {
+        let layouts = [Arc::clone(&self.nv12), Arc::clone(&self.planar)];
+        let started = std::thread::Builder::new()
+            .name("shaders".into())
+            .spawn(move || {
+                for scaling in [first, Scaling::Area].iter().chain(Scaling::all()) {
+                    for pipelines in &layouts {
+                        pipelines.scaled(*scaling);
+                    }
+                }
+            });
+        if let Err(err) = started {
+            tracing::warn!(%err, "the video pipelines are created only as they are needed");
         }
     }
 
@@ -329,6 +362,8 @@ impl VideoRenderer {
     /// A picture in host memory is uploaded at once, from the decoder's planes as they are
     /// when their rows lie back to back, and packed first otherwise; a picture on the GPU
     /// is sampled where it is, so `device` has to be the decoder's.
+    /// The first picture of a layout also waits for the pipeline that blurs it, as a banner fades in
+    /// right after.
     /// When [`Self::draws_decoder_images`], the GPU should have finished every draw submitted
     /// so far.
     ///
@@ -348,6 +383,7 @@ impl VideoRenderer {
             return Err(TooLarge { size, most });
         }
         let color_space = frame.color_space();
+        self.pipelines(frame.layout()).scaled(Scaling::Area);
         match frame.picture {
             Picture::Host(picture) => self.install_host(device, queue, size, &picture.planes()),
             Picture::Gpu(picture) => {
@@ -431,7 +467,7 @@ impl VideoRenderer {
             let mut pass = self
                 .blur
                 .shrink(device, encoder, drawn.size, viewport.width);
-            pass.set_pipeline(&pipelines.area);
+            pass.set_pipeline(pipelines.scaled(Scaling::Area));
             pass.set_bind_group(0, &drawn.bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -522,7 +558,7 @@ impl VideoRenderer {
 }
 
 impl Pipelines {
-    /// Creates the pipelines that draw pictures of `layout` with `shader`.
+    /// Creates what the pipelines that draw pictures of `layout` with `shader` share.
     fn new(
         device: &wgpu::Device,
         shader: &wgpu::ShaderModule,
@@ -570,50 +606,66 @@ impl Pipelines {
             bind_group_layouts: &[Some(&bind_group_layout)],
             immediate_size: 0,
         });
-        let pipeline = |scaling: Scaling| {
-            let constants = [("SCALING", scaling.constant())];
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        Self {
+            bilinear: OnceLock::new(),
+            area: OnceLock::new(),
+            bicubic: OnceLock::new(),
+            lanczos: OnceLock::new(),
+            bind_group_layout,
+            pipeline_layout,
+            layout,
+            target_format,
+            shader: shader.clone(),
+            device: device.clone(),
+        }
+    }
+
+    /// Returns the pipeline that scales with `scaling`, and creates it if nothing has yet.
+    fn scaled(&self, scaling: Scaling) -> &wgpu::RenderPipeline {
+        let pipeline = match scaling {
+            Scaling::Bilinear => &self.bilinear,
+            Scaling::Area => &self.area,
+            Scaling::Bicubic => &self.bicubic,
+            Scaling::Lanczos => &self.lanczos,
+        };
+        pipeline.get_or_init(|| self.create(scaling))
+    }
+
+    fn create(&self, scaling: Scaling) -> wgpu::RenderPipeline {
+        let started = Instant::now();
+        let pipeline = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("video"),
-                layout: Some(&pipeline_layout),
+                layout: Some(&self.pipeline_layout),
                 vertex: wgpu::VertexState {
-                    module: shader,
+                    module: &self.shader,
                     entry_point: Some("vertex_main"),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                     buffers: &[],
                 },
                 fragment: Some(wgpu::FragmentState {
-                    module: shader,
-                    entry_point: Some(layout.fragment_entry_point()),
+                    module: &self.shader,
+                    entry_point: Some(self.layout.fragment_entry_point()),
                     compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &constants,
+                        constants: &[("SCALING", scaling.constant())],
                         ..wgpu::PipelineCompilationOptions::default()
                     },
-                    targets: &[Some(target_format.into())],
+                    targets: &[Some(self.target_format.into())],
                 }),
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
                 cache: None,
-            })
-        };
-        Self {
-            bilinear: pipeline(Scaling::Bilinear),
-            area: pipeline(Scaling::Area),
-            bicubic: pipeline(Scaling::Bicubic),
-            lanczos: pipeline(Scaling::Lanczos),
-            bind_group_layout,
-        }
-    }
-
-    /// Returns the pipeline that scales with `scaling`.
-    fn scaled(&self, scaling: Scaling) -> &wgpu::RenderPipeline {
-        match scaling {
-            Scaling::Bilinear => &self.bilinear,
-            Scaling::Area => &self.area,
-            Scaling::Bicubic => &self.bicubic,
-            Scaling::Lanczos => &self.lanczos,
-        }
+            });
+        tracing::debug!(
+            layout = ?self.layout,
+            %scaling,
+            took = ?started.elapsed(),
+            "created a video pipeline"
+        );
+        pipeline
     }
 }
 

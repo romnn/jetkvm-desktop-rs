@@ -1198,10 +1198,20 @@ pub fn present_mode(capabilities: &wgpu::SurfaceCapabilities) -> wgpu::PresentMo
     }
 }
 
-impl View {
-    /// Opens the window and its graphics device, shared with the hardware decoder only when
-    /// `acceleration` allows hardware.
-    fn create(
+/// The window, its surface, and the graphics device it is drawn with.
+struct Canvas {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+}
+
+impl Canvas {
+    /// Opens them, with the device shared with the hardware decoder only when `acceleration` allows
+    /// hardware.
+    fn open(
         event_loop: &ActiveEventLoop,
         runtime: &tokio::runtime::Handle,
         instance: &wgpu::Instance,
@@ -1260,9 +1270,31 @@ impl View {
             view_formats: Vec::new(),
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
-        surface.configure(&device, &config);
+        let canvas = Self {
+            window,
+            surface,
+            config,
+            adapter,
+            device,
+            queue,
+        };
+        Ok((canvas, video_context))
+    }
+}
 
-        let video = VideoRenderer::new(&device, format);
+impl View {
+    /// Creates what draws into the window.
+    fn new(canvas: Canvas) -> Self {
+        let Canvas {
+            window,
+            surface,
+            config,
+            adapter,
+            device,
+            queue,
+        } = canvas;
+        surface.configure(&device, &config);
+        let video = VideoRenderer::new(&device, config.format);
         let egui = egui::Context::default();
         egui.set_fonts(crate::side::theme::fonts());
         #[expect(
@@ -1278,26 +1310,26 @@ impl View {
             None,
             Some(device.limits().max_texture_dimension_2d as usize),
         );
-        let egui_renderer =
-            egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
-        Ok((
-            Self {
-                needs_frame_callbacks: graphics::needs_frame_callbacks(&adapter, &window),
-                window,
-                adapter,
-                surface,
-                device,
-                queue,
-                config,
-                repair: None,
-                reconfigures: 0,
-                video,
-                egui,
-                egui_input,
-                egui_renderer,
-            },
-            video_context,
-        ))
+        let egui_renderer = egui_wgpu::Renderer::new(
+            &device,
+            config.format,
+            egui_wgpu::RendererOptions::default(),
+        );
+        Self {
+            needs_frame_callbacks: graphics::needs_frame_callbacks(&adapter, &window),
+            window,
+            adapter,
+            surface,
+            device,
+            queue,
+            config,
+            repair: None,
+            reconfigures: 0,
+            video,
+            egui,
+            egui_input,
+            egui_renderer,
+        }
     }
 
     /// Returns the next surface texture, or `None` when this redraw has to be skipped.
@@ -1580,12 +1612,29 @@ impl App {
         if self.view.is_some() {
             return Ok(());
         }
-        let (view, video_context) = View::create(
+        let (canvas, video_context) = Canvas::open(
             event_loop,
             &self.runtime,
             &self.instance,
             self.playback.acceleration,
         )?;
+        // The connection needs no more than the device, so it does not wait for what draws.
+        if let Some(broker) = self.broker.take() {
+            let options = connection::Options {
+                address: self.address.clone(),
+                direct: self.direct.clone(),
+                preference: self.preference.subscribe(),
+                cipher: self.cipher,
+                broker,
+                audio: self.playback.audio.then(|| Arc::clone(&self.muted)),
+                tv: self.tv.link(),
+            };
+            let window = self.proxy.clone().into();
+            self.runtime
+                .spawn(connection::run(options, video_context, window));
+        }
+        let view = View::new(canvas);
+        view.video.create_ahead(self.scaling);
         view.window.request_redraw();
         #[cfg(target_os = "linux")]
         crate::wayland_drops::watch(
@@ -1595,21 +1644,6 @@ impl App {
             self.proxy.clone().into(),
         );
         self.view = Some(view);
-        let Some(broker) = self.broker.take() else {
-            return Ok(());
-        };
-        let options = connection::Options {
-            address: self.address.clone(),
-            direct: self.direct.clone(),
-            preference: self.preference.subscribe(),
-            cipher: self.cipher,
-            broker,
-            audio: self.playback.audio.then(|| Arc::clone(&self.muted)),
-            tv: self.tv.link(),
-        };
-        let window = self.proxy.clone().into();
-        self.runtime
-            .spawn(connection::run(options, video_context, window));
         if self.side_at_start {
             self.show_side(event_loop, false);
         }

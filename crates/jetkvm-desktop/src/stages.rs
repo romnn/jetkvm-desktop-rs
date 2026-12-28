@@ -139,9 +139,11 @@ impl Stages<'_> {
             Ok(mut viewer) => {
                 // The loop has started already, so the viewer hears of it here.
                 viewer.app.new_events(event_loop, StartCause::Init);
-                let opened = viewer.app.open(event_loop);
+                // The picker goes before the viewer opens: with OpenGL, both draw through one
+                // context, which wgpu locks for each apart, and it panics when the picker's surface
+                // goes while the viewer's shaders compile on their thread.
                 self.stage = Stage::View(Box::new(viewer));
-                self.end_after_failure(event_loop, opened);
+                self.resumed(event_loop);
             }
             Err(err) => self.end_after_failure(event_loop, Err(err)),
         }
