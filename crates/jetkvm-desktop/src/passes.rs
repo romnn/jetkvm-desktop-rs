@@ -17,7 +17,7 @@ const PACE: Duration = Duration::from_millis(8);
 /// the display has shown that.
 ///
 /// While a draw is awaited, no pass runs but the one of that draw.
-/// So egui is never more than a pass ahead of what the user sees, and clicks.
+/// So egui is never more than a pass ahead of what the user sees.
 #[derive(Default)]
 pub struct Passes {
     due: Option<Instant>,
