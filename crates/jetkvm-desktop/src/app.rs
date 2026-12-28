@@ -1304,7 +1304,7 @@ impl View {
         surface.configure(&device, &config);
         let video = VideoRenderer::new(&device, config.format);
         let egui = egui::Context::default();
-        egui.set_fonts(crate::side::theme::fonts());
+        crate::side::theme::dress(&egui);
         #[expect(
             clippy::cast_possible_truncation,
             reason = "display scale factors are small numbers"

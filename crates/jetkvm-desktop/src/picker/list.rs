@@ -1,0 +1,304 @@
+//! The list of the computers there are to connect to, and the field for the address of another.
+
+use egui::{Align2, CornerRadius, Id, Key, Rect, Sense, Stroke, Ui, pos2, vec2};
+
+use crate::side::theme::{Face, Palette, mix};
+use crate::side::view::{INSET, PADDING, TEXT, list, write, write_short};
+
+/// The height of the part with the field for an address, below the computers.
+const FOOTER_HEIGHT: f32 = 68.0;
+
+/// The size of the button that forgets a computer, and of the cross in it.
+const FORGET: f32 = 24.0;
+const CROSS: f32 = 7.0;
+
+/// The computers to choose from.
+#[derive(Debug, Clone, Default)]
+pub struct Computers {
+    /// Those that the user or a code made known to this viewer.
+    pub saved: Vec<Computer>,
+    /// What was found besides.
+    pub found: Vec<Computer>,
+    /// Whether the first search is under way.
+    pub searching: bool,
+}
+
+/// A computer to choose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Computer {
+    pub name: String,
+    /// The name or address to connect to.
+    pub target: String,
+    pub access: Access,
+    /// Whether it answers, as far as is known.
+    pub reachable: bool,
+}
+
+/// What a click on a computer leads to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// A connection.
+    Open,
+    /// A JetKVM.
+    JetKvm,
+    /// A connection, as this viewer knows the key of the computer until the user has that forgotten.
+    Known,
+    /// The question for the code of the computer.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no computer asks for a code yet")
+    )]
+    Unknown,
+}
+
+/// What the user did in the list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pick {
+    /// Chose the computer with this name or address.
+    Connect(String),
+    /// Wants the computer with this name or address forgotten.
+    Forget(String),
+}
+
+/// What the list remembers between frames.
+#[derive(Debug, Clone, Default)]
+pub struct View {
+    /// The address the user typed.
+    pub typed: String,
+    /// What is wrong with the last one.
+    pub problem: Option<String>,
+    /// Whether the field was given the keyboard as the window opened.
+    opened: bool,
+}
+
+impl View {
+    /// Draws the list in the whole window, and returns what the user did in it.
+    pub fn show(&mut self, ui: &mut Ui, computers: &Computers) -> Option<Pick> {
+        let palette = Palette::of(ui.ctx().theme());
+        let window = ui.max_rect();
+        ui.painter()
+            .rect_filled(window, CornerRadius::ZERO, palette.surface);
+        let (above, footer) = window.split_top_bottom_at_y(window.bottom() - FOOTER_HEIGHT);
+        let mut picked = None;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(above), |ui| {
+            ui.set_clip_rect(above);
+            egui::ScrollArea::vertical()
+                .auto_shrink(false)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| picked = choose(ui, computers, &palette));
+        });
+        let address = self.address(ui, footer, &palette);
+        picked.or_else(|| address.map(Pick::Connect))
+    }
+
+    /// Draws the field for an address in `footer`; returns the address once the user entered it.
+    fn address(&mut self, ui: &mut Ui, footer: Rect, palette: &Palette) -> Option<String> {
+        let rect = Rect::from_min_size(
+            footer.min + vec2(INSET, 8.0),
+            vec2(footer.width() - 2.0 * INSET, 34.0),
+        );
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(10), palette.raised);
+        let mut inside = rect.shrink2(vec2(PADDING, 0.0));
+        if self.typed.is_empty() {
+            let (at, ink) = (inside.left_center(), ui.visuals().weak_text_color());
+            write_short(ui, at, "Name or address", inside.width(), ink);
+            // The caret stands before these words, where one on their edge would touch them.
+            inside.min.x -= 3.0;
+        }
+        let field = egui::TextEdit::singleline(&mut self.typed)
+            .id(Id::unique("address"))
+            .frame(egui::Frame::NONE)
+            .font(egui::FontId::proportional(TEXT))
+            .text_color(palette.ink)
+            .align(Align2::LEFT_CENTER);
+        let response = ui
+            .new_child(egui::UiBuilder::new().max_rect(inside))
+            .add_sized(inside.size(), field);
+        if response.changed() {
+            self.problem = None;
+        }
+        if let Some(problem) = &self.problem {
+            let below = pos2(rect.left() + PADDING, rect.bottom() + 12.0);
+            write_short(
+                ui,
+                below,
+                problem,
+                rect.width() - PADDING,
+                palette.trouble_ink,
+            );
+        }
+        let entered = response.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
+        // It keeps the keyboard after an address, to correct one that is wrong.
+        if entered || !std::mem::replace(&mut self.opened, true) {
+            response.request_focus();
+        }
+        (entered && !self.typed.trim().is_empty()).then(|| self.typed.trim().to_owned())
+    }
+}
+
+/// Draws the computers, and returns what the user did with one.
+fn choose(ui: &mut Ui, computers: &Computers, palette: &Palette) -> Option<Pick> {
+    let Computers {
+        saved,
+        found,
+        searching,
+    } = computers;
+    if saved.is_empty() && found.is_empty() {
+        nothing(ui, *searching, palette);
+        return None;
+    }
+    let mut picked = None;
+    for (title, computers) in [("Saved", saved), ("Found", found)] {
+        if computers.is_empty() {
+            continue;
+        }
+        let frames = list(ui, title, computers.len(), palette);
+        for (computer, frame) in computers.iter().zip(frames) {
+            picked = computer.show(ui, frame, palette).or(picked);
+        }
+    }
+    if *searching {
+        let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+        centered(ui, line.center(), "Looking for more…", palette);
+    }
+    picked
+}
+
+/// Says in the middle that there is no computer, and what helps once all were asked.
+fn nothing(ui: &mut Ui, searching: bool, palette: &Palette) {
+    let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+    let middle = rect.center();
+    if searching {
+        centered(ui, middle, "Looking for computers…", palette);
+        return;
+    }
+    let (at, anchor) = (middle - vec2(0.0, 14.0), Align2::CENTER_BOTTOM);
+    let title = "No computer found";
+    write(ui, at, anchor, title, Face::Medium, 15.0, palette.ink);
+    let mut help = egui::text::LayoutJob::single_section(
+        "Turn the other computer on and join its network, or enter its name below.".to_owned(),
+        Face::Regular.format(TEXT, palette.quiet),
+    );
+    help.halign = egui::Align::Center;
+    help.wrap.max_width = rect.width().min(300.0) - 2.0 * INSET;
+    let help = ui.painter().layout_job(help);
+    ui.painter()
+        .galley(middle - vec2(0.0, 6.0), help, palette.quiet);
+}
+
+fn centered(ui: &Ui, at: egui::Pos2, text: &str, palette: &Palette) {
+    let anchor = Align2::CENTER_CENTER;
+    write(ui, at, anchor, text, Face::Regular, 12.0, palette.quiet);
+}
+
+impl Computer {
+    /// Draws the computer in `frame`; returns what the user did with it.
+    fn show(&self, ui: &Ui, frame: Rect, palette: &Palette) -> Option<Pick> {
+        let id = Id::unique(("computer", &self.target));
+        let whole = frame.expand2(vec2(PADDING, 0.0));
+        let response = ui.interact(whole, id, Sense::click());
+        if response.gained_focus() {
+            response.scroll_to_me(None);
+        }
+        let forget = (self.access == Access::Known).then(|| {
+            let at = frame.right_center() + vec2(0.5 * (FORGET - CROSS), 0.0);
+            let at = Align2::RIGHT_CENTER.anchor_size(at, vec2(FORGET, FORGET));
+            ui.interact(at, id.with("forget"), Sense::click())
+        });
+        let forget_chosen = forget
+            .as_ref()
+            .is_some_and(|forget| forget.hovered() || forget.has_focus());
+        let chosen = response.hovered() || response.has_focus() || forget_chosen;
+        let shade = ui.ctx().animate_bool_with_time(id, chosen, 0.12);
+        let highlight = whole.shrink2(vec2(4.0, 3.0));
+        let fill = mix(palette.raised, palette.hovered, shade);
+        ui.painter()
+            .rect_filled(highlight, CornerRadius::same(7), fill);
+
+        let ink = if self.reachable {
+            palette.ink
+        } else {
+            palette.quiet
+        };
+        write_short(
+            ui,
+            frame.left_center(),
+            &self.name,
+            frame.width() * 0.68,
+            ink,
+        );
+        match forget {
+            Some(forget) if chosen => {
+                cross(ui, forget.rect, forget_chosen, palette);
+                if forget.clicked() {
+                    return Some(Pick::Forget(self.target.clone()));
+                }
+            }
+            _ => self.state(ui, frame, palette),
+        }
+        response
+            .clicked()
+            .then(|| Pick::Connect(self.target.clone()))
+    }
+
+    /// Writes what is worth knowing before a click, which is nothing where that connects.
+    fn state(&self, ui: &Ui, frame: Rect, palette: &Palette) {
+        let (state, ink) = match self.access {
+            _ if !self.reachable => ("Not reachable", palette.quiet),
+            Access::Unknown => ("Pair", palette.accent),
+            Access::JetKvm => ("JetKVM", palette.quiet),
+            Access::Open | Access::Known => return,
+        };
+        let (at, anchor) = (frame.right_center(), Align2::RIGHT_CENTER);
+        write(ui, at, anchor, state, Face::Regular, TEXT, ink);
+    }
+}
+
+/// Draws the button that forgets a computer.
+fn cross(ui: &Ui, rect: Rect, chosen: bool, palette: &Palette) {
+    let ink = if chosen { palette.ink } else { palette.quiet };
+    let arms = Rect::from_center_size(rect.center(), vec2(CROSS, CROSS));
+    let stroke = Stroke::new(1.25, ink);
+    for ends in [
+        [arms.left_top(), arms.right_bottom()],
+        [arms.right_top(), arms.left_bottom()],
+    ] {
+        ui.painter().line_segment(ends, stroke);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use googletest::prelude::*;
+
+    use super::*;
+    use crate::picker::preview::Pages;
+
+    /// A click on the right edge forgets a computer that this viewer knows, and is one on the computer
+    /// everywhere else.
+    #[gtest]
+    fn only_a_known_computer_has_the_cross() {
+        let office = || "office".to_owned();
+        for (access, x, picked) in [
+            (Access::Known, 306.0, Pick::Forget(office())),
+            (Access::Known, 150.0, Pick::Connect(office())),
+            (Access::Open, 306.0, Pick::Connect(office())),
+            (Access::JetKvm, 306.0, Pick::Connect(office())),
+            (Access::Unknown, 306.0, Pick::Connect(office())),
+        ] {
+            let computers = Computers {
+                saved: vec![Computer {
+                    name: office(),
+                    target: office(),
+                    access,
+                    reachable: true,
+                }],
+                ..Computers::default()
+            };
+            let mut view = View::default();
+            let pick = Pages::new().click(pos2(x, 53.0), |ui| view.show(ui, &computers));
+            expect_that!(pick, some(eq(&picked)), "{access:?} at {x}");
+        }
+    }
+}

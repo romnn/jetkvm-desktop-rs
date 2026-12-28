@@ -622,7 +622,7 @@ mod tests {
 
     fn context() -> egui::Context {
         let context = egui::Context::default();
-        context.set_fonts(theme::fonts());
+        theme::dress(&context);
         context
     }
 

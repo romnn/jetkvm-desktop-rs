@@ -187,8 +187,10 @@ pub fn draw(
     mut show: impl FnMut(&mut Ui, Duration),
 ) -> eyre::Result<()> {
     let context = egui::Context::default();
-    context.set_fonts(theme::fonts());
+    theme::dress(&context);
     context.set_theme(theme);
+    // The caret would be gone in the last frame.
+    context.all_styles_mut(|style| style.visuals.text_cursor.blink = false);
     let mut renderer =
         egui_wgpu::Renderer::new(&gpu.device, FORMAT, egui_wgpu::RendererOptions::default());
     let [width, height] = size.map(|points| u32::from(points) * u32::from(SCALE));

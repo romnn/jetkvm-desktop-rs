@@ -40,5 +40,5 @@ across a tailnet, which carries no multicast.
 
 ## References
 
-- `crates/jetkvm-desktop-client/src/discovery.rs`, `crates/jetkvm-desktop/src/picker.rs`,
+- `crates/jetkvm-desktop-client/src/discovery.rs`, `crates/jetkvm-desktop/src/picker/`,
   `crates/jetkvm-desktop/src/stages.rs`

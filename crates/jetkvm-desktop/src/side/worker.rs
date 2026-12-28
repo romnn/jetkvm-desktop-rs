@@ -277,7 +277,7 @@ impl Worker {
         };
         let mut canvas = Canvas::create(surface, &adapter, size, &runtime)?;
         let context = egui::Context::default();
-        context.set_fonts(theme::fonts());
+        theme::dress(&context);
         let started = Instant::now();
         let mut view = View::new();
         let mut patience = Duration::ZERO;
@@ -459,7 +459,7 @@ mod tests {
     impl Drawn {
         fn new() -> Self {
             let context = egui::Context::default();
-            context.set_fonts(theme::fonts());
+            theme::dress(&context);
             Self {
                 inbox: inbox(),
                 context,

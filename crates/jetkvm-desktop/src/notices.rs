@@ -175,6 +175,12 @@ impl Message {
         quiet: Some("Settings says why"),
     };
 
+    /// Said over the first picture after a code was right.
+    pub const PAIRED: Self = Self {
+        line: "Paired",
+        quiet: Some("Next time, one click connects"),
+    };
+
     fn connected(way: Way) -> Self {
         let line = match way {
             Way::Direct => "Connected directly",
