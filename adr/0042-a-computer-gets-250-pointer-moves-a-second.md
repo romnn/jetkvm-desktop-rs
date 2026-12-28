@@ -8,20 +8,20 @@ Supersedes, for a direct connection, that pointer moves go out at most 60 a seco
 ## Context
 
 That limit is there for a JetKVM, whose firmware writes each report to USB in order.
-OS Services enters a move into the desktop as it arrives, without such a queue behind it.
-At 60 a second, the position that a picture shows is 8 ms old on average before its way there begins, which
-is a sixth of the time from the hand to the picture.
+OS Services enters a move into the desktop as it arrives, and since the version after 1.0.0 only the newest
+of those that wait for a slow desktop
+([os-services#137](https://github.com/romnn/os-services/pull/137)).
+At 60 a second, a position waits here for up to 16.7 ms while the mouse moves.
 
 ## Decision
 
 - **To a computer, a move goes out no sooner than 4 ms after the last pointer report.**
-  The position is then 2 ms old on average.
 - **To a JetKVM, the limit stays,** also with OS Services behind it, as the moves go through its USB.
 - **There is a limit at all,** as a mouse can report 1000 times a second, and each report is a packet and an
   event on the desktop there.
 
 ## Consequences
 
-- What follows the mouse on the other computer, such as a window that is dragged, is some 6 ms closer to the
-  hand.
-- A desktop that took longer than 4 ms to take a move would fall behind while the mouse moves.
+- What follows the mouse on the other computer, such as a window that is dragged, is closer to the hand.
+- OS Services 1.0.0 enters every move, so behind it a desktop that takes longer than 4 ms for one falls behind
+  while the mouse moves.

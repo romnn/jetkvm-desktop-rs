@@ -21,8 +21,8 @@ pub(super) const QUEUE_LIMIT: usize = 256;
 /// 60 a second matches the stream's frame rate, so no position the picture could show is lost.
 const JETKVM_MOTION_INTERVAL: Duration = Duration::from_micros(16_667);
 
-/// The same to a computer, which enters every report at once, so that the position is fresh when its screen
-/// is captured.
+/// The same to a computer, where nothing slows them down, so that the position is fresh when its screen is
+/// captured.
 ///
 /// A mouse can report 1000 times a second, of which no display shows more than a part.
 const COMPUTER_MOTION_INTERVAL: Duration = Duration::from_millis(4);

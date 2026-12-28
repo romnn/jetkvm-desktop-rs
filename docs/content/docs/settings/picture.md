@@ -29,8 +29,8 @@ jetkvm-desktop --scaling area office
 
 ## A tear in fast motion
 
-The viewer shows each picture at once, also while the display draws the one before.
-So a picture comes earlier, by half a refresh on average, which is 8 ms at 60 Hz.
+Where the system allows it, the viewer shows each picture at once, also while the display draws the one before.
+So a picture can come up to a refresh earlier, which is 17 ms at 60 Hz.
 Fast motion can show a tear then: for a moment, the upper part of the window has the old picture and the lower one the new.
 Most desktops hide that, except in full screen.
 

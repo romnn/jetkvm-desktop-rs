@@ -1387,10 +1387,8 @@ struct Look {
     blur: f32,
 }
 
-/// How a window presents: without waiting for the display where it can, as with `Fifo` a covered
-/// window on Wayland waits for a refresh that never comes.
-///
-/// With `tearing`, a picture shows at once, also in the middle of a refresh.
+/// How a window presents: with `tearing` in the middle of a refresh where the surface can, else with the
+/// newest picture at the next one, and else each picture at a refresh of its own.
 pub fn present_mode(capabilities: &wgpu::SurfaceCapabilities, tearing: bool) -> wgpu::PresentMode {
     let modes = &capabilities.present_modes;
     if tearing && modes.contains(&wgpu::PresentMode::Immediate) {
