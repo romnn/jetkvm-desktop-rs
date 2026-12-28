@@ -58,7 +58,7 @@ fails.
         />
         <img
             width="90%"
-            alt="Another computer's desktop in the viewer, and beside it the side window with the latency, the JetKVM, the network and this computer"
+            alt="Another computer's desktop in the viewer, and beside it the side window with the latency, the target, the JetKVM and the network"
             src="https://raw.githubusercontent.com/romnn/jetkvm-desktop-rs/main/docs/screenshots/hero.png"
         />
     </picture>

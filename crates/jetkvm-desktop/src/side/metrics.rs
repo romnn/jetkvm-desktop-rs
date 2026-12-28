@@ -1,18 +1,21 @@
-//! The Metrics tab: the latency and where it comes from, then the JetKVM, the network and
-//! this client.
+//! The Metrics tab: the latency and where it comes from, then the target, the JetKVM, the network
+//! and this client.
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Ui, pos2, vec2};
+use egui::{
+    Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
+};
 
 use super::counter::Counter;
 use super::graph;
-use super::history::{History, Metric, Values};
-use super::snapshot::{Snapshot, Stream};
+use super::history::{CALM, History, LAG, Metric, SPAN, Values};
+use super::snapshot::{Picture, Snapshot, Stream};
 use super::theme::{Face, Palette, ink_on, mix};
 use super::view::{MARGIN, SMALL, TEXT, write, write_dotted, write_number};
 use crate::audio::microphone::Light;
+use crate::measure::Latency;
 
 /// The points a curve gets between two measurements, which are about 10 points apart.
 const CURVE_STEPS: u32 = 8;
@@ -42,38 +45,50 @@ const SECTION: f32 = 82.0;
 const PART_MIN_WIDTH: f32 = 44.0;
 const PART_GAP: f32 = 2.0;
 
+/// What the Target section says while the pictures do not say how long they took there.
+///
+/// That is so with OS Services 1.0.0 and with a later one that cannot tell, which look the same
+/// from here.
+const ENCODE_UNKNOWN: &str =
+    "OS Services does not say how long it takes. Version 1.0.0 never does.";
+
 /// A part of the latency.
 struct Part {
     name: &'static str,
     metric: Metric,
+    /// Its share of a latency, if that is known.
+    of: fn(Latency) -> Option<f64>,
     /// What it usually takes, in ms.
     usual: f64,
     trouble: &'static str,
 }
 
-impl Part {
-    /// Its value in `values`, unless another part is missing there: only the whole latency is
-    /// stacked and split.
-    fn stacked(&self, values: &Values) -> Option<f64> {
-        PARTS
-            .iter()
-            .all(|part| values.get(part.metric).is_some())
-            .then(|| values.get(self.metric))
-            .flatten()
-    }
+/// A part of the latency, with its color now.
+struct Layer {
+    part: &'static Part,
+    color: Color32,
 }
 
 /// In the order a frame goes through them; they add up to the latency.
-const PARTS: [Part; 2] = [
+static PARTS: [Part; 3] = [
+    Part {
+        name: "Encode",
+        metric: Metric::Encode,
+        of: |latency| latency.encode,
+        usual: 14.0,
+        trouble: "High encode latency",
+    },
     Part {
         name: "Network",
         metric: Metric::Network,
+        of: |latency| Some(latency.network),
         usual: 4.0,
         trouble: "High network latency",
     },
     Part {
         name: "Decode",
         metric: Metric::Decode,
+        of: |latency| Some(latency.decode),
         usual: 10.0,
         trouble: "High decode latency",
     },
@@ -88,13 +103,19 @@ struct Section {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Owner {
+    Target,
     Device,
     Network,
     Client,
 }
 
-/// The sections of the tab, the first of them only for a target that has a JetKVM.
-const SECTIONS: [Section; 3] = [
+/// The sections of the tab, those of the target and the JetKVM only where these have numbers.
+const SECTIONS: [Section; 4] = [
+    Section {
+        name: "Target",
+        metrics: &[Metric::Encode],
+        owner: Owner::Target,
+    },
     Section {
         name: "JetKVM",
         metrics: &[Metric::Load, Metric::Temperature, Metric::Memory],
@@ -138,6 +159,7 @@ fn scale(metric: Metric) -> Scale {
         floor: 0.0,
     };
     match metric {
+        Metric::Encode => scale("Encode", " ms", 25.0),
         Metric::Network => scale("Network", " ms", f64::INFINITY),
         Metric::Decode => scale("Decode", " ms", 20.0),
         Metric::Bitrate => Scale {
@@ -166,7 +188,10 @@ fn worries(metric: Metric, value: Option<f64>) -> bool {
 /// A number the tab shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Number {
-    Latency,
+    /// The latency, which is another number with the time to encode in it than without.
+    Latency {
+        counts_encode: bool,
+    },
     /// A part's average over the time the graphs show.
     Average(Metric),
     Live(Metric),
@@ -186,6 +211,10 @@ struct Frame<'a> {
     palette: &'a Palette,
     history: &'a History,
     now: Instant,
+    /// The latency of the last seconds, which is the large number.
+    live: Option<Latency>,
+    /// The latency of the time the graphs show, which the bar splits.
+    shown: Option<Latency>,
 }
 
 impl Metrics {
@@ -203,13 +232,16 @@ impl Metrics {
             palette,
             history: &snapshot.history,
             now,
+            live: snapshot.history.latency(now, Duration::ZERO..=CALM),
+            shown: snapshot.history.latency(now, LAG..=LAG + SPAN),
         };
-        let [_, without_jetkvm @ ..] = &SECTIONS;
-        let (sections, count) = if snapshot.has_jetkvm {
-            (SECTIONS.as_slice(), 3.0)
-        } else {
-            (without_jetkvm.as_slice(), 2.0)
+        let has = |section: &&Section| match section.owner {
+            Owner::Target => snapshot.target_encodes,
+            Owner::Device => snapshot.has_jetkvm,
+            Owner::Network | Owner::Client => true,
         };
+        let sections: Vec<_> = SECTIONS.iter().filter(has).collect();
+        let count: f32 = sections.iter().map(|_| 1.0).sum();
         let least = HERO
             + BAR
             + LATENCY_MIN_HEIGHT
@@ -228,24 +260,26 @@ impl Metrics {
             rect
         };
 
-        let trouble = self.measure(&frame, sections);
+        let trouble = self.measure(&frame, &sections);
         self.hero(&frame, row(HERO), snapshot, trouble.as_ref());
-        let parts = part_colors(&frame, trouble.as_ref());
+        let parts = layers(&frame, trouble.as_ref());
         self.bar(&frame, row(BAR), &parts);
         row(LATENCY_MARGIN);
         latency_graph(&frame, row(LATENCY_MIN_HEIGHT + 5.0 * share), &parts);
         row(LATENCY_MARGIN);
         let from_hdmi = matches!(&snapshot.stream, Stream::Picture(picture) if picture.from_hdmi);
+        let encode_unknown = frame.live.is_some_and(|latency| latency.encode.is_none());
         for section in sections {
             let rect = row(SECTION + GRAPH_MIN_HEIGHT + share);
             let color = match section.owner {
                 // The JetKVM has a color of its own only while it works on the picture.
                 Owner::Device if !from_hdmi => palette.quiet,
-                Owner::Device => palette.device,
+                Owner::Target | Owner::Device => palette.encode,
                 Owner::Network => palette.network,
                 Owner::Client => palette.client,
             };
             let problem = match section.owner {
+                Owner::Target => encode_unknown.then_some(ENCODE_UNKNOWN),
                 Owner::Device => snapshot.device_problem.as_deref(),
                 Owner::Network => snapshot.network_hint,
                 Owner::Client => None,
@@ -256,7 +290,7 @@ impl Metrics {
 
     /// Gives every number its newest goal and moves it a step, and asks for the frame of the next
     /// one; returns what is in trouble.
-    fn measure(&mut self, frame: &Frame<'_>, sections: &[Section]) -> Option<Trouble> {
+    fn measure(&mut self, frame: &Frame<'_>, sections: &[&Section]) -> Option<Trouble> {
         let Frame { history, now, .. } = *frame;
         let step = |counter: &mut Counter| {
             if let Some(wait) = counter.step(now) {
@@ -264,6 +298,11 @@ impl Metrics {
             }
         };
         let recent = |metric| history.recent(now, |values| values.get(metric));
+        let counts_encode = frame.live.is_some_and(|latency| latency.encode.is_some());
+        // Neither counts on from the other, which would show the one under the other's name.
+        self.numbers.remove(&Number::Latency {
+            counts_encode: !counts_encode,
+        });
         let mut live = |number, value| {
             let counter = self.numbers.entry(number).or_default();
             counter.aim(value, now);
@@ -277,14 +316,14 @@ impl Metrics {
         for metric in [Metric::Shown, Metric::Sent] {
             live(Number::Live(metric), recent(metric));
         }
-        let whole = |values: &Values| PARTS.iter().map(|part| values.get(part.metric)).sum();
-        live(Number::Latency, history.recent(now, whole));
+        let latency = frame.live.map(|latency| latency.sum());
+        live(Number::Latency { counts_encode }, latency);
         for part in &PARTS {
             let counter = self
                 .numbers
                 .entry(Number::Average(part.metric))
                 .or_default();
-            counter.follow(history.average(now, |values| part.stacked(values)), now);
+            counter.follow(frame.shown.and_then(part.of), now);
             step(counter);
         }
 
@@ -323,7 +362,11 @@ impl Metrics {
                 color,
             );
         };
-        line(rect.top() + 8.0, "Latency", palette.quiet);
+        let name = match frame.live {
+            Some(latency) if latency.encode.is_some() => "End-to-end latency",
+            Some(_) | None => "Latency",
+        };
+        line(rect.top() + 8.0, name, palette.quiet);
         let verdict = rect.top() + 92.0;
         match &snapshot.stream {
             Stream::Picture(picture) => {
@@ -336,25 +379,7 @@ impl Metrics {
                     TEXT,
                     palette.quiet,
                 );
-                let (latency, unit) = self.text(Number::Latency, "ms");
-                let digits = write(
-                    ui,
-                    pos2(left - 3.0, rect.top() + 59.0),
-                    Align2::LEFT_CENTER,
-                    &latency,
-                    Face::Headline,
-                    60.0,
-                    palette.ink,
-                );
-                write(
-                    ui,
-                    pos2(digits.right() + 3.0, rect.top() + 85.0),
-                    Align2::LEFT_BOTTOM,
-                    unit,
-                    Face::Regular,
-                    22.0,
-                    palette.quiet,
-                );
+                self.latency(frame, pos2(left, rect.top()), picture);
                 match trouble {
                     Some(trouble) => line(verdict, trouble.text, palette.trouble_ink),
                     None => line(verdict, "Normal", palette.ink),
@@ -398,6 +423,43 @@ impl Metrics {
         );
     }
 
+    /// The latency in large with its unit, and which part of the way is not in it, below `top_left`.
+    fn latency(&self, frame: &Frame<'_>, top_left: Pos2, picture: &Picture) {
+        let Frame { ui, palette, .. } = frame;
+        let counts_encode = frame.live.map(|latency| latency.encode.is_some());
+        let number = Number::Latency {
+            counts_encode: counts_encode == Some(true),
+        };
+        let (latency, unit) = self.text(number, "ms");
+        let digits = write(
+            ui,
+            top_left + vec2(-3.0, 59.0),
+            Align2::LEFT_CENTER,
+            &latency,
+            Face::Headline,
+            60.0,
+            palette.ink,
+        );
+        let unit = write(
+            ui,
+            pos2(digits.right() + 3.0, top_left.y + 85.0),
+            Align2::LEFT_BOTTOM,
+            unit,
+            Face::Regular,
+            22.0,
+            palette.quiet,
+        );
+        write(
+            ui,
+            pos2(unit.right() + 6.0, top_left.y + 82.0),
+            Align2::LEFT_BOTTOM,
+            left_out(counts_encode, picture),
+            Face::Regular,
+            TEXT,
+            palette.quiet,
+        );
+    }
+
     /// The frames shown, of those the target's picture has where that is known, right-aligned at
     /// `position`.
     fn frames(&self, ui: &Ui, position: egui::Pos2, palette: &Palette) {
@@ -418,66 +480,93 @@ impl Metrics {
     }
 
     /// The latency split into its parts, by their averages, and their names.
-    fn bar(&self, frame: &Frame<'_>, rect: Rect, parts: &[Color32]) {
+    fn bar(&self, frame: &Frame<'_>, rect: Rect, parts: &[Layer]) {
         let Frame {
-            ui,
-            palette,
-            history,
-            now,
+            ui, palette, shown, ..
         } = frame;
+        let Some(shown) = *shown else {
+            return;
+        };
         let bar = Rect::from_min_size(
             pos2(rect.left() + MARGIN - 6.0, rect.top() + 18.0),
             vec2(rect.width() - 2.0 * (MARGIN - 6.0), 22.0),
         );
-        let averages = PARTS.map(|part| history.average(*now, |values| part.stacked(values)));
-        let Some(whole) = averages.iter().copied().sum::<Option<f64>>() else {
-            return;
+        // Without it, the parts would pass for the whole.
+        let unknown = shown.encode.is_none();
+        let split: Vec<_> = parts
+            .iter()
+            .filter_map(|layer| Some((layer, (layer.part.of)(shown)?)))
+            .collect();
+        let corners = |first, last| {
+            let corner = |outer| if outer { 7 } else { 2 };
+            CornerRadius {
+                nw: corner(first),
+                sw: corner(first),
+                ne: corner(last),
+                se: corner(last),
+            }
         };
-        // What the least widths leave is shared by length.
-        let free = bar.width() - PART_GAP - 2.0 * PART_MIN_WIDTH;
+        let segment = |left: f32, width: f32| {
+            Rect::from_min_size(pos2(left, bar.top()), vec2(width, bar.height()))
+        };
         let mut left = bar.left();
-        let mut legend = rect.left() + MARGIN;
-        for (index, (part, average)) in PARTS.iter().zip(averages).enumerate() {
-            let color = parts.get(index).copied().unwrap_or(palette.quiet);
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "a share from 0 to 1 needs no more than f32's precision"
-            )]
-            let share = (average.unwrap_or_default() / whole.max(f64::EPSILON)) as f32;
-            let width = PART_MIN_WIDTH + free * share;
-            let segment = Rect::from_min_size(pos2(left, bar.top()), vec2(width, bar.height()));
-            left += width + PART_GAP;
-            let (first, last) = (index == 0, index + 1 == PARTS.len());
-            let corner = |outer: bool| if outer { 7 } else { 2 };
-            ui.painter().rect_filled(
+        if unknown {
+            let segment = segment(left, PART_MIN_WIDTH);
+            left += PART_MIN_WIDTH + PART_GAP;
+            ui.painter().rect_stroke(
                 segment,
-                CornerRadius {
-                    nw: corner(first),
-                    sw: corner(first),
-                    ne: corner(last),
-                    se: corner(last),
-                },
-                color,
+                corners(true, false),
+                Stroke::new(1.0, palette.quiet),
+                StrokeKind::Inside,
             );
+            let number = ("?".to_owned(), "");
+            let center = Align2::CENTER_CENTER;
+            write_number(ui, segment.center(), center, number, SMALL, palette.quiet);
+        }
+        let gaps: f32 = split.iter().skip(1).map(|_| PART_GAP).sum();
+        let averages: Vec<_> = split.iter().map(|(_, average)| *average).collect();
+        let widths = widths(&averages, bar.right() - left - gaps);
+        for (index, ((Layer { part, color }, _), width)) in split.iter().zip(widths).enumerate() {
+            let segment = segment(left, width);
+            left += width + PART_GAP;
+            let corners = corners(index == 0 && !unknown, index + 1 == split.len());
+            ui.painter().rect_filled(segment, corners, *color);
             write_number(
                 ui,
                 segment.center(),
                 Align2::CENTER_CENTER,
                 self.text(Number::Average(part.metric), " ms"),
                 SMALL,
-                ink_on(color),
+                ink_on(*color),
             );
+        }
 
+        let unknown = unknown.then_some(("Encode unknown", palette.quiet));
+        let known = split
+            .iter()
+            .map(|(layer, _)| (layer.part.name, layer.color));
+        let mut legend = rect.left() + MARGIN;
+        for (name, color) in unknown.into_iter().chain(known) {
             let name = write_dotted(
                 ui,
                 pos2(legend + 12.0, bar.bottom() + 16.5),
                 Align2::LEFT_CENTER,
-                part.name,
+                name,
                 SMALL,
                 [color, palette.quiet],
             );
             legend = name.right() + 14.0;
         }
+        // The large number is live, and can be another one than the sum of these.
+        write(
+            ui,
+            pos2(rect.right() - MARGIN, bar.bottom() + 16.5),
+            Align2::RIGHT_CENTER,
+            "avg",
+            Face::Regular,
+            SMALL,
+            palette.quiet,
+        );
     }
 
     /// One section: its name, its numbers, and the graph of one of them or its `problem`.
@@ -589,6 +678,16 @@ struct Trouble {
     part: Option<Metric>,
 }
 
+/// What the latency leaves out, while there is one.
+fn left_out(counts_encode: Option<bool>, picture: &Picture) -> &'static str {
+    match (counts_encode, picture.passed_on) {
+        (Some(true), true) => "+ JetKVM",
+        (Some(false), true) => "+ encode + JetKVM",
+        (Some(false), false) => "+ encode",
+        (Some(true), false) | (None, _) => "",
+    }
+}
+
 /// The part furthest over its usual share of the latency, once that is enough to notice.
 fn culprit(recent: &impl Fn(Metric) -> Option<f64>) -> Option<&'static Part> {
     PARTS
@@ -599,47 +698,76 @@ fn culprit(recent: &impl Fn(Metric) -> Option<f64>) -> Option<&'static Part> {
         .map(|(_, part)| part)
 }
 
-/// The color of each part now, on its way to the color of trouble or back.
-fn part_colors(frame: &Frame<'_>, trouble: Option<&Trouble>) -> [Color32; 2] {
+/// How wide each part of the bar is in `room`: its share by its average, but no less than its number
+/// needs.
+fn widths(averages: &[f64], room: f32) -> Vec<f32> {
+    let least = f64::from(PART_MIN_WIDTH);
+    let mut scale = f64::from(room) / averages.iter().sum::<f64>();
+    // A part that is widened takes from the others, after which another one can be too narrow.
+    for _ in averages {
+        let (mut left, mut shared) = (f64::from(room), 0.0);
+        for average in averages {
+            if average * scale < least {
+                left -= least;
+            } else {
+                shared += average;
+            }
+        }
+        scale = left / shared;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a width on the screen needs no more than f32's precision"
+    )]
+    let width = |average: &f64| (average * scale).max(least) as f32;
+    averages.iter().map(width).collect()
+}
+
+/// The parts of the latency, each in its color now, on its way to the color of trouble or back.
+fn layers(frame: &Frame<'_>, trouble: Option<&Trouble>) -> Vec<Layer> {
     let Frame { ui, palette, .. } = frame;
     let culprit = trouble.and_then(|trouble| trouble.part);
-    PARTS.map(|part| {
-        let own = match part.metric {
-            Metric::Network => palette.network,
-            _ => palette.client,
-        };
-        let alarm = ui.ctx().animate_bool_with_time(
-            Id::unique(("part", part.name)),
-            culprit == Some(part.metric),
-            FADE,
-        );
-        mix(palette.surface, mix(own, palette.trouble, alarm), FILL)
-    })
+    PARTS
+        .iter()
+        .map(|part| {
+            let own = match part.metric {
+                Metric::Encode => palette.encode,
+                Metric::Network => palette.network,
+                _ => palette.client,
+            };
+            let alarm = ui.ctx().animate_bool_with_time(
+                Id::unique(("part", part.name)),
+                culprit == Some(part.metric),
+                FADE,
+            );
+            let color = mix(palette.surface, mix(own, palette.trouble, alarm), FILL);
+            Layer { part, color }
+        })
+        .collect()
 }
 
 /// The latency over time, its parts stacked in the order a frame goes through them, the
 /// first on top.
-fn latency_graph(frame: &Frame<'_>, rect: Rect, parts: &[Color32]) {
+fn latency_graph(frame: &Frame<'_>, rect: Rect, parts: &[Layer]) {
     let Frame {
         ui, history, now, ..
     } = frame;
     let sum = |values: &Values, from: usize| {
-        PARTS
-            .iter()
-            .skip(from)
-            .map(|part| part.stacked(values))
-            .sum::<Option<f64>>()
+        let parts = parts.iter().skip(from);
+        let parts = parts.map(|layer| values.latency.and_then(layer.part.of));
+        parts.sum::<Option<f64>>()
     };
-    let highest = PARTS
+    let highest = parts
         .iter()
-        .filter_map(|part| history.highest(part.metric))
+        .filter_map(|layer| history.highest(layer.part.metric))
         .sum::<f64>();
     let top = eased_top(ui, "latency", highest.max(LATENCY_TOP));
     // Each layer reaches down to the bottom and the next one is drawn over it.
-    for (index, color) in parts.iter().enumerate() {
+    // That of the encoding has a gap wherever its time was unknown.
+    for (index, layer) in parts.iter().enumerate() {
         for curve in history.curves(*now, CURVE_STEPS, |values| sum(values, index)) {
             let line = graph::place(&curve, rect, 0.0, top);
-            graph::area(ui.painter(), &line, rect, |_| *color);
+            graph::area(ui.painter(), &line, rect, |_| layer.color);
         }
     }
 }
@@ -657,6 +785,7 @@ fn metric_graph(
         palette,
         history,
         now,
+        ..
     } = frame;
     let Scale { top, floor, .. } = scale(metric);
     let highest = history.highest(metric).unwrap_or(top).max(top);
@@ -681,4 +810,27 @@ fn eased_top(ui: &Ui, graph: impl std::hash::Hash + std::fmt::Debug, highest: f6
         ui.ctx()
             .animate_value_with_time(Id::unique(("top", graph)), highest, 0.6),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+
+    /// The bar is split by length, and a part too short for its number takes what that needs from the
+    /// others, also where that makes a second one too short.
+    #[gtest]
+    fn the_bar_shows_each_share() {
+        for (averages, [encode, network, decode]) in [
+            ([10.0, 5.0, 10.0], [120.0, 60.0, 120.0]),
+            ([20.0, 1.0, 20.0], [128.0, 44.0, 128.0]),
+            ([30.0, 1.0, 6.0], [212.0, 44.0, 44.0]),
+        ] {
+            let widths = widths(&averages, 300.0);
+            expect_that!(
+                widths,
+                elements_are![near(encode, 0.01), near(network, 0.01), near(decode, 0.01)]
+            );
+        }
+    }
 }

@@ -18,6 +18,7 @@ mod input;
 mod keymap;
 mod machine;
 mod measure;
+mod message;
 mod notices;
 mod pairing;
 mod passes;

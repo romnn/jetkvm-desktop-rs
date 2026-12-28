@@ -15,7 +15,7 @@ What lasts is in the side window.
 
 ## The side window
 
-- **Metrics** shows [the latency]({{< ref "/docs/use/metrics.md" >}}) of the last 30 seconds, then the JetKVM, the network and your computer.
+- **Metrics** shows [the latency]({{< ref "/docs/use/metrics.md" >}}) of the last 30 seconds, then the other computer, the JetKVM, the network and your computer.
   Bad values turn red.
   **Microphone on** stands there for as long as the other computer can hear you.
 - **Power** switches the other computer on and off, [through a JetKVM]({{< ref "/docs/jetkvm/power.md" >}}).

@@ -11,20 +11,42 @@ The graphs show the last 30 seconds, and a number turns red when it is in troubl
 
 ## The latency
 
-The large number is the time that a picture takes to reach your window.
-It is the sum of two parts, which the bar and the graph below show in two colors:
+The large number is the **end-to-end latency:** the time that a picture takes from the screen of the other computer to your window.
+It is the sum of three parts, which the bar and the graph below show in three colors:
 
-- **Network:** from the other side to a whole picture on your computer.
+- **Encode:** from the screen of the other computer to the network, with waiting, converting and encoding.
+- **Network:** from there to a whole picture on your computer.
   It is half of the round trip, and the time from the first packet of a picture to the last.
 - **Decode:** from there to your window, with waiting, decoding and drawing.
 
-It leaves out the time that the other side took to capture and encode the picture, and the time that your monitor takes to show it.
+The large number is that of the last few seconds.
+The bar has the average (**avg**) of each part over the last 30 seconds, so its numbers can add up to another one.
+The longer a part of the bar, the larger its share.
+The time that your monitor takes to show the picture is in none of them.
+
+Both are of the pictures that you see now.
+When the picture begins to come from elsewhere, as from HDMI instead of OS Services or over the other connection, and when it comes back after the screen was off, they start anew and the graph has a gap.
+They show nothing until a new picture has arrived.
+
+Through a JetKVM, the time that it takes to pass a picture on is in none of them either, and **+ JetKVM** stands beside the number.
+
+### When the encode time is unknown
+
+The large number is then only called **Latency**, with **+ encode** beside it, and is the sum of the other two parts.
+The bar has a **?** in the place of the missing one.
+That is so in two cases:
+
+- **OS Services does not say the time,** and **Target** says so.
+  Version 1.0.0 never does, so [update it]({{< ref "/docs/run/update.md" >}}).
+  A later one leaves the time out when it does not know it.
+- **The JetKVM captures the picture from HDMI,** and encodes it by itself without saying how long that takes.
 
 Below it, one line says whether all is well:
 
 | It says | When | Go on with |
 |---|---|---|
 | **Normal** | nothing is wrong | |
+| **High encode latency** | the encode part is over 23 ms | [the other computer](#when-the-other-computer-is-slow) |
 | **High network latency** | the network part is over 13 ms | [the network](#when-the-network-is-slow) |
 | **High decode latency** | the decode part is over 19 ms | [your computer](#when-your-computer-is-slow) |
 | **High JetKVM temperature** | the JetKVM is over 78 °C | [the JetKVM](#when-the-jetkvm-is-busy) |
@@ -37,6 +59,12 @@ On the right are two more:
 ## Each number
 
 Click a number to see its graph.
+
+**Target,** which is the other computer, while OS Services captures the picture there:
+
+| Number | What it is | Red over |
+|---|---|---|
+| Encode | the encode part of the latency | 25 ms |
 
 **Network:**
 
@@ -62,6 +90,15 @@ Click a number to see its graph.
 | Load | how busy its processor was in the last minute | 100% |
 | Temperature | of the JetKVM itself | 78 °C |
 | Memory | the share that is in use | 90% |
+
+## When the other computer is slow
+
+- **Look at which encoder it uses.**
+  [The log]({{< ref "/docs/run/logs.md" >}}) of OS Services there names it in the line that starts with `direct: capturing`.
+  With `openh264`, the processor encodes, which takes long on a large screen.
+  [Encoders]({{< ref "/docs/getting-started/encoders.md" >}}) says which graphics cards can do it.
+- **Choose a lower resolution there.**
+  Every picture then has fewer pixels to convert and encode.
 
 ## When the network is slow
 

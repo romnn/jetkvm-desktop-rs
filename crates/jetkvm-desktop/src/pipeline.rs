@@ -16,6 +16,7 @@ use jetkvm_desktop_video::{AccessUnit, Codec, DecodedFrame, Decoder, FrameSize, 
 use parking_lot::{Condvar, Mutex};
 use tokio::sync::Notify;
 
+use crate::message::Message;
 use crate::reach::Reach;
 use crate::{UserEvent, WindowProxy};
 
@@ -105,7 +106,8 @@ pub struct Unit {
     /// When the session queued it for the decoder, complete.
     pub handed_over: Instant,
     codec: VideoCodec,
-    reach: Reach,
+    /// What OS Services says about its picture.
+    pub message: Message,
     /// How it fared so far, while the latency log is on.
     times: Option<FrameTimes>,
 }
@@ -536,7 +538,7 @@ fn decode(attempt: DecoderAttempt, video_context: &VideoContext, window: &Window
                 received: encoded.received,
                 handed_over: encoded.handed_over,
                 codec: encoded.codec,
-                reach: Reach::of(&encoded.data),
+                message: Message::of(encoded.codec, &encoded.data),
                 times: dequeued.map(|(intake, dequeued)| FrameTimes {
                     intake,
                     keyframe: encoded.keyframe,
@@ -634,7 +636,7 @@ fn hand_out(
                     codec: unit.as_ref().map(|unit| unit.codec),
                     backend: decoder.backend(),
                     size: frame.size(),
-                    reach: unit.as_ref().map_or(Reach::ALL, |unit| unit.reach),
+                    reach: unit.as_ref().map_or(Reach::ALL, |unit| unit.message.reach),
                 },
                 unit,
                 frame,
@@ -787,7 +789,7 @@ mod tests {
             received: start + std::time::Duration::from_millis(millis),
             handed_over: start + std::time::Duration::from_millis(millis),
             codec: VideoCodec::H265,
-            reach: Reach::ALL,
+            message: Message::of(VideoCodec::H265, &[]),
             times: None,
         };
         let output = DecoderOutput::default();

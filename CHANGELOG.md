@@ -14,6 +14,10 @@
   Fast motion can show a tear, mostly in full screen; `tearing = false` in the settings file waits as before.
 - **What you drag follows the mouse more closely** over a direct connection, which now takes 250 positions a
   second instead of 60.
+- **The end-to-end latency:** the side window shows how long the other computer takes to capture and encode
+  a picture, as a part of the latency and with a graph of its own, directly and through a JetKVM.
+  It takes an OS Services there that is newer than 1.0.0.
+  Where the time is unknown, as for a picture from HDMI, the side window now says so.
 
 ## v1.0.0
 

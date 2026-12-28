@@ -1,7 +1,10 @@
 //! The last [`SPAN`] of every metric, and the averages and curves the side window shows of it.
 
 use std::collections::VecDeque;
+use std::ops::RangeInclusive;
 use std::time::{Duration, Instant};
+
+use crate::measure::Latency;
 
 /// The time every graph and the bar cover.
 pub const SPAN: Duration = Duration::from_secs(30);
@@ -18,6 +21,8 @@ pub const CALM: Duration = Duration::from_secs(4);
 /// Something the side window measures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Metric {
+    /// From the target's screen showing a picture to that leaving the target, in ms.
+    Encode,
     /// From the target's packets leaving the JetKVM to a whole frame being here, in ms.
     Network,
     /// From a whole frame being here to its submission for display, in ms.
@@ -49,8 +54,11 @@ pub enum Metric {
 /// One measurement of every metric, `None` where there was nothing to measure.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Values {
-    pub network: Option<f64>,
-    pub decode: Option<f64>,
+    /// The parts of the latency, which are known together.
+    ///
+    /// It has none where the pictures begin to come from another source, so a gap parts those of
+    /// one source from those of the next.
+    pub latency: Option<Latency>,
     pub bitrate: Option<f64>,
     pub round_trip: Option<f64>,
     pub jitter: Option<f64>,
@@ -67,8 +75,9 @@ pub struct Values {
 impl Values {
     pub fn get(&self, metric: Metric) -> Option<f64> {
         match metric {
-            Metric::Network => self.network,
-            Metric::Decode => self.decode,
+            Metric::Encode => self.latency?.encode,
+            Metric::Network => Some(self.latency?.network),
+            Metric::Decode => Some(self.latency?.decode),
             Metric::Bitrate => self.bitrate,
             Metric::RoundTrip => self.round_trip,
             Metric::Jitter => self.jitter,
@@ -117,17 +126,26 @@ impl History {
         }
     }
 
-    /// The average of `value` over the time the graphs show, or `None` without one in it.
-    pub fn average(&self, now: Instant, value: impl Fn(&Values) -> Option<f64>) -> Option<f64> {
-        mean(
-            self.samples
-                .iter()
-                .filter(|sample| {
-                    let age = now.saturating_duration_since(sample.taken);
-                    (LAG..=LAG + SPAN).contains(&age)
-                })
-                .filter_map(|sample| value(&sample.values)),
-        )
+    /// The latency of the pictures from the source now, over the measurements of them that are of
+    /// these `ages` as of `now`, or `None` without one.
+    ///
+    /// Its parts are averages over the same measurements, which are those since the latency's last
+    /// gap, and it has the time to encode only if each of them has it.
+    pub fn latency(&self, now: Instant, ages: RangeInclusive<Duration>) -> Option<Latency> {
+        let latencies: Vec<Latency> = self
+            .samples
+            .iter()
+            .rev()
+            .take_while(|sample| sample.values.latency.is_some())
+            .filter(|sample| ages.contains(&now.saturating_duration_since(sample.taken)))
+            .filter_map(|sample| sample.values.latency)
+            .collect();
+        let encode: Option<Vec<f64>> = latencies.iter().map(|latency| latency.encode).collect();
+        Some(Latency {
+            encode: encode.and_then(|encode| mean(encode.into_iter())),
+            network: mean(latencies.iter().map(|latency| latency.network))?,
+            decode: mean(latencies.iter().map(|latency| latency.decode))?,
+        })
     }
 
     /// What `value` is now: a short average since its last gap, or `None` once the newest
@@ -273,6 +291,55 @@ mod tests {
         expect_that!(measured.recent(now, |values| values.loss), none());
     }
 
+    fn latency(encode: Option<f64>, network: f64) -> Values {
+        Values {
+            latency: Some(Latency {
+                encode,
+                network,
+                decode: 9.0,
+            }),
+            ..Values::default()
+        }
+    }
+
+    /// The number and the bar are of the pictures from the source now: nothing from before a gap
+    /// counts, the parts are averages over the same measurements, and the time to encode is unknown
+    /// as soon as one of them has none.
+    #[gtest]
+    fn the_latency_is_of_the_source_now() {
+        let live = Duration::ZERO..=CALM;
+        let shown = LAG..=LAG + SPAN;
+        let mut measured = History::default();
+        let mut taken = Instant::now();
+        expect_that!(measured.latency(taken, live.clone()), none());
+        for (values, sum) in [
+            (latency(Some(50.0), 40.0), Some(99.0)),
+            // The pictures come from another source from here on.
+            (Values::default(), None),
+            (latency(Some(7.0), 4.0), Some(20.0)),
+            (latency(Some(9.0), 6.0), Some(22.0)),
+            (latency(None, 8.0), Some(15.0)),
+        ] {
+            taken += Duration::from_secs(1);
+            measured.push(taken, values);
+            let latency = measured.latency(taken, live.clone());
+            expect_that!(latency.map(|latency| latency.sum()), eq(sum));
+        }
+        // By now, the graphs show all of them.
+        let bar = Latency {
+            encode: None,
+            network: 6.0,
+            decode: 9.0,
+        };
+        expect_that!(measured.latency(taken + LAG, shown.clone()), some(eq(bar)));
+
+        // What is known is gone as soon as the source changes, while the graphs still show it.
+        measured.push(taken + LAG, Values::default());
+        expect_that!(measured.latency(taken + LAG, live), none());
+        expect_that!(measured.latency(taken + LAG, shown), none());
+        expect_that!(measured.highest(Metric::Network), some(eq(40.0)));
+    }
+
     /// After a gap, a live number starts afresh instead of averaging across it.
     #[gtest]
     fn a_live_number_does_not_reach_across_a_gap() {
@@ -280,17 +347,22 @@ mod tests {
         expect_that!(measured.recent(now, |values| values.jitter), some(eq(10.0)));
     }
 
-    /// The average covers what the graphs show, not the newest measurements still on their way
-    /// into them, and the graphs stand still once nothing is left in them.
+    /// The bar covers what the graphs show, not the newest measurements still on their way into
+    /// them, and the graphs stand still once nothing is left in them.
     #[gtest]
-    fn the_average_covers_what_the_graphs_show() {
-        let (measured, now) = history(&[Some(10.0), Some(10.0), Some(90.0), Some(90.0)]);
-        expect_that!(measured.average(now, |values| values.jitter), none());
-        let shown = now + Duration::from_millis(1300);
-        expect_that!(
-            measured.average(shown, |values| values.jitter),
-            some(eq(10.0))
-        );
+    fn the_bar_covers_what_the_graphs_show() {
+        let mut measured = History::default();
+        let mut now = Instant::now();
+        for network in [10.0, 10.0, 90.0, 90.0] {
+            now += Duration::from_millis(500);
+            measured.push(now, latency(None, network));
+        }
+        let network = |now| {
+            let shown = measured.latency(now, LAG..=LAG + SPAN);
+            shown.map(|latency| latency.network)
+        };
+        expect_that!(network(now), none());
+        expect_that!(network(now + Duration::from_millis(1300)), some(eq(10.0)));
         expect_true!(measured.moves(now + SPAN));
         expect_false!(measured.moves(now + SPAN + LAG + Duration::from_millis(1)));
     }

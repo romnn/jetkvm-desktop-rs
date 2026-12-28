@@ -1,0 +1,140 @@
+//! What OS Services says about a picture in its access unit, in an SEI message that decoders skip.
+//!
+//! It comes with the video, so a JetKVM passes it on without knowing it.
+//! `PROTOCOL.md` of OS Services describes it.
+
+use std::time::Duration;
+
+use jetkvm_desktop_client::session::VideoCodec;
+use memchr::memmem;
+
+use crate::reach::Reach;
+
+/// The UUID of the message.
+const MESSAGE: [u8; 16] = [
+    0x6b, 0x1e, 0x0f, 0x5d, 0x52, 0xa7, 0x4c, 0x39, 0x9d, 0x84, 0x2f, 0xc6, 0x71, 0xe8, 0x3a, 0x95,
+];
+
+/// What is known about a picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Message {
+    /// The positions of the mouse that reach the display it shows, which are all without a message, as
+    /// for the HDMI input.
+    pub reach: Reach,
+    /// How long the target took from its screen showing the picture to sending it, or `None` where
+    /// nothing says so, as with OS Services up to version 1.0.0.
+    pub encode: Option<Duration>,
+}
+
+impl Message {
+    /// Returns what `access_unit` says about the picture it holds.
+    pub fn of(codec: VideoCodec, access_unit: &[u8]) -> Self {
+        let fields = fields(codec, access_unit).unwrap_or_default();
+        let (positions, rest) = fields.split_first_chunk().unzip();
+        Self {
+            reach: positions
+                .copied()
+                .and_then(Reach::named)
+                .unwrap_or(Reach::ALL),
+            encode: rest
+                .and_then(<[u8]>::first_chunk)
+                // The highest bit is only set to keep zero bytes out of the video stream.
+                .map(|tenths| u16::from_be_bytes(*tenths) & 0x7fff)
+                .map(|tenths| Duration::from_micros(100) * u32::from(tenths)),
+        }
+    }
+}
+
+/// Returns the message's fields behind its UUID, of which a later OS Services can have more.
+fn fields(codec: VideoCodec, access_unit: &[u8]) -> Option<&[u8]> {
+    const START_CODE: [u8; 3] = [0, 0, 1];
+    // The headers of an SEI unit, then the type of the message.
+    let sei: &[u8] = match codec {
+        VideoCodec::H264 => &[0x06, 5],
+        VideoCodec::H265 => &[0x4e, 0x01, 5],
+    };
+    let mut rest = access_unit;
+    loop {
+        let start = memmem::find(rest, &START_CODE)?;
+        rest = rest.get(start + START_CODE.len()..)?;
+        let header = *rest.first()?;
+        let is_slice = match codec {
+            VideoCodec::H264 => (1..=5).contains(&(header & 0x1f)),
+            VideoCodec::H265 => (header >> 1) & 0x3f < 32,
+        };
+        // The message comes before the picture, which is too large to search.
+        if is_slice {
+            return None;
+        }
+        let Some(message) = rest.strip_prefix(sei) else {
+            continue;
+        };
+        let end = memmem::find(message, &START_CODE).unwrap_or(message.len());
+        let (size, message) = message.get(..end)?.split_first()?;
+        if let Some((payload, [0x80, ..])) = message.split_at_checked(usize::from(*size))
+            && let Some(fields) = payload.strip_prefix(&MESSAGE)
+        {
+            return Some(fields);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+
+    /// The positions of the left one of two equal displays, as OS Services names them.
+    const LEFT: [u8; 8] = [0x80, 0x00, 0xbf, 0xff, 0x80, 0x00, 0xff, 0xff];
+
+    /// An H.265 access unit whose message has `fields`, before its first slice.
+    fn unit(fields: &[u8]) -> googletest::Result<Vec<u8>> {
+        let size = u8::try_from(MESSAGE.len() + fields.len())?;
+        let slice = [0, 0, 0, 1, 0x26, 0x01, 0xaf];
+        let header = [0, 0, 0, 1, 0x4e, 0x01, 5, size];
+        Ok([&header[..], &MESSAGE, fields, &[0x80], &slice].concat())
+    }
+
+    /// The message of version 1.0.0 has no time, which must not read as none at all, and a later one can
+    /// have more fields.
+    #[gtest]
+    fn each_version_of_the_message_is_understood() -> googletest::Result<()> {
+        let left = Reach::named(LEFT);
+        let encode = [0x80, 74];
+        for (fields, expected) in [
+            (LEFT.to_vec(), None),
+            ([&LEFT[..], &encode].concat(), Some(7400)),
+            ([&LEFT[..], &encode, &[0x81, 2]].concat(), Some(7400)),
+        ] {
+            let Message { reach, encode } = Message::of(VideoCodec::H265, &unit(&fields)?);
+            expect_that!(Some(reach), eq(left));
+            expect_that!(encode, eq(expected.map(Duration::from_micros)));
+        }
+        Ok(())
+    }
+
+    /// Without a message, and with one that makes no sense, the picture is the whole desktop.
+    #[gtest]
+    fn a_picture_without_a_message_is_the_whole_desktop() -> googletest::Result<()> {
+        let nothing = Message {
+            reach: Reach::ALL,
+            encode: None,
+        };
+        let slice = [0, 0, 0, 1, 0x26, 0x01, 0xaf];
+        let whole = unit(&[&LEFT[..], &[0x80, 74]].concat())?;
+        // The size of the message reaches into the slice, whose bytes are no part of it.
+        let message = whole.strip_suffix(&slice).unwrap_or_default();
+        let (cut_off, _) = message.split_at(message.len() - 3);
+        for unit in [
+            slice.to_vec(),
+            MESSAGE.to_vec(),
+            [cut_off, &slice, &[0x80; 8]].concat(),
+            // The picture itself can have any bytes.
+            [&slice[..], &whole].concat(),
+            unit(&[0xff, 0xff, 0x80, 0x00, 0x80, 0x00, 0xff, 0xff])?,
+        ] {
+            expect_that!(Message::of(VideoCodec::H265, &unit), eq(nothing));
+        }
+        Ok(())
+    }
+}

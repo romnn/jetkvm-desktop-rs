@@ -39,7 +39,7 @@ use crate::hud::Hud;
 use crate::input::ScrollAccumulator;
 use crate::keymap;
 use crate::machine::{Machine, Picked};
-use crate::measure::{Counts, Latency, Meter, Shown, Timing, milliseconds};
+use crate::measure::{self, Counts, Meter, Timing, milliseconds};
 use crate::notices::{Message, Notices};
 use crate::passes::Passes;
 use crate::pipeline::{DecoderOutput, Fate, PictureReport, ReadyFrame};
@@ -113,8 +113,6 @@ pub struct App {
     /// window says for another reason why it shows none.
     picture: Option<Result<PictureReport, TooLarge>>,
     meter: Meter,
-    /// The latency measured last, which stands while a still picture brings no new frame.
-    latency: Option<Latency>,
     /// What the side window's graphs show, across its closing and opening again.
     history: History,
     side: Side,
@@ -222,7 +220,7 @@ struct Pointer {
 /// The current session's frames shown, and the frame rate of each second, which is logged.
 #[derive(Default)]
 struct Stats {
-    shown: Shown,
+    shown: u64,
     /// When the current second started, and how many frames were shown by then.
     window_start: Option<Instant>,
     shown_before_window: u64,
@@ -232,7 +230,7 @@ impl Stats {
     /// Counts a frame presented at `presented`, with its timing when the decoder said which
     /// access unit its picture came from.
     fn record(&mut self, timing: Option<Timing>, presented: Instant) {
-        self.shown.record(timing);
+        self.shown += 1;
         let start = *self.window_start.get_or_insert(presented);
         let elapsed = presented.duration_since(start);
         if elapsed >= Duration::from_secs(1) {
@@ -240,10 +238,10 @@ impl Stats {
                 clippy::cast_precision_loss,
                 reason = "frames per second are far below f64's exact integer range"
             )]
-            let frames = (self.shown.frames - self.shown_before_window) as f64;
+            let frames = (self.shown - self.shown_before_window) as f64;
             let frames_per_second = frames / elapsed.as_secs_f64();
             self.window_start = Some(presented);
-            self.shown_before_window = self.shown.frames;
+            self.shown_before_window = self.shown;
             tracing::debug!(
                 fps = format_args!("{frames_per_second:.1}"),
                 // A field without a timing sample is left out rather than printed as `None`.
@@ -316,8 +314,7 @@ impl App {
             video_rate: None,
             stats: Stats::default(),
             picture: None,
-            meter: Meter::default(),
-            latency: None,
+            meter: Meter::begin(Instant::now()),
             history: History::default(),
             side: Side::Closed,
             side_at_start: side_window,
@@ -358,12 +355,8 @@ impl App {
         self.statistics = None;
         self.video_state = VideoState::default();
         self.video_rate = None;
-        self.stats = Stats::default();
         self.picture = None;
-        self.meter = Meter::default();
-        self.latency = None;
-        // The graphs break here instead of joining this session to the next.
-        self.history.push(Instant::now(), Values::default());
+        self.measure_anew();
         // The ended session's decoder and pictures are its connection's to retire; the window
         // draws from them no more.
         self.output = Arc::default();
@@ -372,6 +365,17 @@ impl App {
         if let Some(hud) = &mut self.hud {
             hud.reset();
         }
+    }
+
+    /// Forgets what was measured of the pictures, as they ended: the next ones are from another source,
+    /// another session, or the same source after a pause.
+    fn measure_anew(&mut self) {
+        let now = Instant::now();
+        self.stats = Stats::default();
+        self.meter = Meter::begin(now);
+        // The graphs break here instead of joining the one source to the next, and the numbers show
+        // nothing until the new one is measured.
+        self.history.push(now, Values::default());
     }
 
     /// Turns the microphone off with the side window, whose switch is the way to do that.
@@ -415,6 +419,9 @@ impl App {
             } else if Absence::of(&self.video_state).is_some() {
                 // The new picture may have come before this report, and a still screen sends no other.
                 self.request_keyframe();
+            }
+            if measure::ends(&self.video_state, &video) {
+                self.measure_anew();
             }
             self.video_state = video;
             self.video_rate = video_rate;
@@ -465,8 +472,6 @@ impl App {
             );
         }
 
-        self.latency = measurement.latency.or(self.latency);
-        let latency = self.latency.filter(|_| self.video_state.ready);
         let report = statistics.video.and_then(|video| video.receiver_report);
         let round_trip = statistics.ice_round_trip.map(milliseconds);
         let rates = &measurement.rates;
@@ -476,12 +481,7 @@ impl App {
         self.history.push(
             measurement.taken,
             Values {
-                // Packets take about half a round trip; no clock both sides share says how long
-                // exactly.
-                network: latency
-                    .zip(round_trip)
-                    .map(|(latency, round_trip)| round_trip / 2.0 + milliseconds(latency.arrival)),
-                decode: latency.map(|latency| milliseconds(latency.display)),
+                latency: measurement.latency.filter(|_| self.video_state.ready),
                 bitrate: rates.bits.map(|bits| bits / 1e6),
                 round_trip,
                 jitter: report.map(|report| milliseconds(report.jitter)),
@@ -572,6 +572,7 @@ impl App {
             decoder: self.shown().and_then(|picture| picture.backend),
             address: self.route.address(),
             has_jetkvm: self.has_jetkvm,
+            target_encodes: self.video_state.source == "guest",
             ways: self.ways(),
             device_problem: self
                 .hardware
@@ -1053,11 +1054,16 @@ impl App {
             if let Some((unit, handed_out, taken)) = timing {
                 let presented = Instant::now();
                 let timing = unit.as_ref().map(|unit| Timing {
+                    received: unit.received,
+                    encode: unit.message.encode,
                     complete: unit.handed_over.saturating_duration_since(unit.received),
                     handed_out: handed_out.saturating_duration_since(unit.received),
                     submitted: presented.saturating_duration_since(unit.received),
                 });
                 self.stats.record(timing, presented);
+                if let Some(timing) = timing {
+                    self.meter.record(timing);
+                }
                 if let Some(unit) = unit {
                     unit.log(Fate::Presented {
                         handed_out,

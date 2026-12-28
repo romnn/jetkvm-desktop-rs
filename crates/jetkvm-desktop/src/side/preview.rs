@@ -20,6 +20,7 @@ use crate::audio::microphone::{Light, MicrophoneId, MicrophoneView, Switch};
 use crate::audio::{AudioStatus, Output};
 use crate::guest::{Services, TOO_LONG_THERE, Transfer, input_problem};
 use crate::machine::{Controls, Question, QuestionId};
+use crate::measure::Latency;
 use crate::tv;
 use crate::ways::Preference;
 
@@ -34,19 +35,37 @@ const SCALE: u8 = 2;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 /// How long the measurements shown go back.
-const HISTORY: Duration = Duration::from_secs(36);
+pub const HISTORY: Duration = Duration::from_secs(36);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
+    /// Directly connected, beside a JetKVM.
     Normal,
+    SlowTarget,
+    /// OS Services sends the picture through the JetKVM.
+    ThroughJetkvm,
+    /// The same with an OS Services that does not say how long it encodes.
+    OlderService,
     SlowNetwork,
     /// The pictures come more than a second late.
     Late,
+    /// The JetKVM captures the picture from HDMI, and is too hot.
     Overheating,
     SlowClient,
     Disconnected,
     WithoutJetkvm,
 }
+
+/// The states besides the normal one that the first tab is drawn in.
+const TROUBLES: [(&str, State); 7] = [
+    ("slow-target", State::SlowTarget),
+    ("through-jetkvm", State::ThroughJetkvm),
+    ("older-service", State::OlderService),
+    ("slow-network", State::SlowNetwork),
+    ("overheating", State::Overheating),
+    ("slow-client", State::SlowClient),
+    ("disconnected", State::Disconnected),
+];
 
 fn tv(name: &str) -> Tv {
     Tv {
@@ -64,15 +83,24 @@ fn history(state: State, start: Instant) -> History {
         let busy = ((f64::from(age) * 0.53).sin() * (f64::from(age) * 0.19).cos()).max(0.0);
         // What each end has to do besides.
         let working = (f64::from(age) * 0.47 + 2.0 * (f64::from(age) * 0.29).sin()).sin();
+        let through_jetkvm = matches!(
+            state,
+            State::ThroughJetkvm | State::OlderService | State::Overheating
+        );
+        let known = !matches!(state, State::OlderService | State::Overheating);
         let state = if age < 16 { state } else { State::Normal };
+        let slow_target = f64::from(u8::from(state == State::SlowTarget));
         let slow_network = f64::from(u8::from(state == State::SlowNetwork));
         let late = f64::from(u8::from(state == State::Late));
         let slow_client = f64::from(u8::from(state == State::SlowClient));
         let hot = f64::from(u8::from(state == State::Overheating));
         let round_trip = 1.8 + busy + slow_network * (30.0 + 22.0 * busy);
         let values = Values {
-            network: Some(round_trip / 2.0 + 2.5 + busy + slow_network * 18.0 + late * 1220.0),
-            decode: Some(9.0 + 0.6 * working + slow_client * 26.0),
+            latency: Some(Latency {
+                encode: known.then_some(7.0 + 2.0 * busy + slow_target * (26.0 + 9.0 * busy)),
+                network: round_trip / 2.0 + 2.5 + busy + slow_network * 18.0 + late * 1220.0,
+                decode: 9.0 + 0.6 * working + slow_client * 26.0,
+            }),
             bitrate: Some((18.0 + 26.0 * busy) * (1.0 - 0.5 * slow_network)),
             round_trip: Some(round_trip),
             jitter: Some(0.6 + 0.5 * busy + slow_network * (9.0 + 9.0 * busy)),
@@ -82,8 +110,9 @@ fn history(state: State, start: Instant) -> History {
             memory: Some(56.0),
             cpu: Some(5.0 + 3.0 * busy + slow_client * 60.0),
             dropped: Some(slow_client * 24.0),
-            shown: Some(60.0 - 14.0 * slow_network - 26.0 * slow_client),
-            sent: (state != State::WithoutJetkvm).then_some(60.0),
+            shown: Some(60.0 - 14.0 * slow_network - 26.0 * slow_client - 32.0 * slow_target),
+            // Only a JetKVM tells the rate.
+            sent: through_jetkvm.then_some(60.0),
         };
         let values = if state == State::Disconnected {
             Values::default()
@@ -111,11 +140,13 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         stream: if connected {
             Stream::Picture(Picture {
                 from_hdmi: state == State::Overheating,
-                name: if state == State::Overheating {
-                    "1080p via HDMI".into()
-                } else {
-                    "4K via OS Services".into()
-                },
+                passed_on: matches!(state, State::ThroughJetkvm | State::OlderService),
+                name: match state {
+                    State::Overheating => "1080p via HDMI",
+                    State::ThroughJetkvm | State::OlderService => "4K via OS Services",
+                    _ => "4K direct",
+                }
+                .into(),
                 format: if state == State::WithoutJetkvm {
                     "3840 × 2160, H.265".into()
                 } else {
@@ -155,6 +186,7 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         decoder: Some("vulkan"),
         address: "192.168.1.50".into(),
         has_jetkvm: state != State::WithoutJetkvm,
+        target_encodes: !matches!(state, State::Overheating | State::Disconnected),
         ways: None,
         device_problem: None,
         network_hint: None,
@@ -395,10 +427,10 @@ fn draw_the_side_window() -> eyre::Result<()> {
             write_at(SIZE, what, clicks, snapshot)
         };
         write("normal", &[], &normal)?;
-        write("slow-network", &[], &snapshot(State::SlowNetwork, start))?;
-        write("overheating", &[], &snapshot(State::Overheating, start))?;
-        write("slow-client", &[], &snapshot(State::SlowClient, start))?;
-        write("disconnected", &[], &snapshot(State::Disconnected, start))?;
+        write_at(LEAST_SIZE, "smallest", &[], &normal)?;
+        for (what, state) in TROUBLES {
+            write(what, &[], &snapshot(state, start))?;
+        }
         write("power", &[power], &normal)?;
         write("settings", &[settings], &normal)?;
         let taken = without_direct(&normal, "Another client took over the device.");

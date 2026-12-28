@@ -2,15 +2,10 @@
 //!
 //! The target spreads the mouse over its whole desktop, while the picture may show one of
 //! several displays.
-//! OS Services then names the positions that reach the shown display in each access unit, in
-//! an SEI message that decoders skip.
+//! OS Services then names the positions that reach the shown display in each access unit, as
+//! [`Message`](crate::message::Message) reads them.
 
 use jetkvm_desktop_client::hid::{ABSOLUTE_MAX, AbsoluteCoordinate, MouseButtons};
-
-/// The UUID of the message, which `src/video/pointer.rs` of the OS Services fork sends.
-const MESSAGE: [u8; 16] = [
-    0x6b, 0x1e, 0x0f, 0x5d, 0x52, 0xa7, 0x4c, 0x39, 0x9d, 0x84, 0x2f, 0xc6, 0x71, 0xe8, 0x3a, 0x95,
-];
 
 /// The positions of the mouse that reach the display a picture shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,16 +28,9 @@ impl Reach {
         vertical: Span::ALL,
     };
 
-    /// Returns what `access_unit` says about the picture it holds, which is [`Self::ALL`]
-    /// without a message, as for the HDMI input.
-    pub fn of(access_unit: &[u8]) -> Self {
-        Self::named(access_unit).unwrap_or(Self::ALL)
-    }
-
-    fn named(access_unit: &[u8]) -> Option<Self> {
-        let start = memchr::memmem::find(access_unit, &MESSAGE)? + MESSAGE.len();
-        let positions = access_unit.get(start..)?.first_chunk::<8>()?;
-        let [x0, x1, x2, x3, y0, y1, y2, y3] = *positions;
+    /// Reads the first and the last position on each axis, or returns `None` when they are out of order.
+    pub fn named(positions: [u8; 8]) -> Option<Self> {
+        let [x0, x1, x2, x3, y0, y1, y2, y3] = positions;
         Some(Self {
             horizontal: Span::new([x0, x1], [x2, x3])?,
             vertical: Span::new([y0, y1], [y2, y3])?,
@@ -104,17 +92,6 @@ mod tests {
     const LEFT: [u8; 8] = [0x80, 0x00, 0xbf, 0xff, 0x80, 0x00, 0xff, 0xff];
     const RIGHT: [u8; 8] = [0xc0, 0x00, 0xff, 0xff, 0x80, 0x00, 0xff, 0xff];
 
-    /// An H.265 access unit whose message names `positions`, before its first slice.
-    fn unit(positions: [u8; 8]) -> Vec<u8> {
-        [
-            &[0, 0, 0, 1, 0x4e, 0x01, 5, 24][..],
-            &MESSAGE,
-            &positions,
-            &[0x80, 0, 0, 0, 1, 0x26, 0x01, 0xaf],
-        ]
-        .concat()
-    }
-
     fn sent(reach: Reach, x: f64, y: f64) -> (u16, u16) {
         let (x, y) = reach.position(x, y);
         (x.value(), y.value())
@@ -123,13 +100,16 @@ mod tests {
     /// With the left display on screen, the middle of the picture is a quarter of the desktop,
     /// and its right edge, also from beyond it, stays on that display.
     #[gtest]
-    fn the_pointer_stays_on_the_shown_display() {
-        let left = Reach::of(&unit(LEFT));
+    fn the_pointer_stays_on_the_shown_display() -> googletest::Result<()> {
+        let left = Reach::named(LEFT).or_fail()?;
         expect_that!(sent(left, 0.0, 0.0), eq((0, 0)));
         expect_that!(sent(left, 0.5, 1.0), eq((8192, 32767)));
         expect_that!(sent(left, 1.0, 1.0), eq((16383, 32767)));
         expect_that!(sent(left, 1.7, -0.2), eq((16383, 0)));
-        expect_that!(sent(Reach::of(&unit(RIGHT)), 0.0, 0.5), eq((16384, 16384)));
+        let right = Reach::named(RIGHT).or_fail()?;
+        expect_that!(sent(right, 0.0, 0.5), eq((16384, 16384)));
+        expect_that!(sent(Reach::ALL, 0.5, 1.0), eq((16384, 32767)));
+        Ok(())
     }
 
     /// In a picture shown at its own size, the pointer reaches the very pixel it is on, from the first
@@ -179,21 +159,12 @@ mod tests {
         Ok(())
     }
 
-    /// Without a message, and with one that makes no sense, the picture is the whole desktop.
-    #[gtest]
-    fn a_picture_without_a_message_is_the_whole_desktop() {
-        expect_that!(Reach::of(&[0, 0, 0, 1, 0x26, 0x01, 0xaf]), eq(Reach::ALL));
-        expect_that!(Reach::of(&MESSAGE), eq(Reach::ALL));
-        let backwards = unit([0xff, 0xff, 0x80, 0x00, 0x80, 0x00, 0xff, 0xff]);
-        expect_that!(Reach::of(&backwards), eq(Reach::ALL));
-        expect_that!(sent(Reach::ALL, 0.5, 1.0), eq((16384, 32767)));
-    }
-
     /// The picture changes from the left to the right display while a button is held: moves and
     /// the release stay on the left one, and only then the pointer goes over to the right one.
     #[gtest]
-    fn a_drag_ends_on_the_display_it_began_on() {
-        let [left, right] = [LEFT, RIGHT].map(|positions| Reach::of(&unit(positions)));
+    fn a_drag_ends_on_the_display_it_began_on() -> googletest::Result<()> {
+        let left = Reach::named(LEFT).or_fail()?;
+        let right = Reach::named(RIGHT).or_fail()?;
         let (held, none) = (MouseButtons::PRIMARY, MouseButtons::default());
         let mut drag = Drag::default();
         expect_that!(drag.reach(none, left), eq(left));
@@ -201,5 +172,6 @@ mod tests {
         expect_that!(drag.reach(held, right), eq(left));
         expect_that!(drag.reach(none, right), eq(left));
         expect_that!(drag.reach(none, right), eq(right));
+        Ok(())
     }
 }

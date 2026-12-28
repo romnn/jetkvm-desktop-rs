@@ -456,19 +456,7 @@ mod tests {
         let texts = |state, light, tab| {
             let mut snapshot = preview::snapshot(state, start);
             snapshot.microphone.light = light;
-            let context = egui::Context::default();
-            crate::side::theme::dress(&context);
-            let mut view = View { tab, ..View::new() };
-            let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(312.0, 790.0))),
-                ..RawInput::default()
-            };
-            let mut output = context.run_ui(input, |ui| {
-                view.show(ui, &snapshot, start);
-            });
-            output.textures_delta.clear();
-            let texts = output.shapes.iter().filter_map(text_in_sight);
-            texts.collect::<Vec<_>>()
+            texts_of(&snapshot, tab, start)
         };
         for state in [State::Normal, State::Disconnected] {
             for (light, words) in [
@@ -486,6 +474,76 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The sum has the name of the whole latency only with the time to encode in it, and where that is
+    /// unknown, the tab says so, also for a target that does not say it.
+    #[gtest]
+    fn the_latency_is_end_to_end_only_with_all_its_parts() {
+        let start = Instant::now();
+        for (state, known, target_encodes, left_out) in [
+            (State::Normal, true, true, ""),
+            (State::WithoutJetkvm, true, true, ""),
+            (State::ThroughJetkvm, true, true, "+ JetKVM"),
+            (State::OlderService, false, true, "+ encode + JetKVM"),
+            (State::Overheating, false, false, "+ encode"),
+        ] {
+            let snapshot = preview::snapshot(state, start);
+            let texts = texts_of(&snapshot, Tab::Metrics, start + preview::HISTORY);
+            let said: String = texts
+                .iter()
+                .map(String::as_str)
+                .filter(|text| text.starts_with('+'))
+                .collect();
+            expect_that!(said, eq(left_out), "{state:?}");
+            for (text, expected) in [
+                ("End-to-end latency", known),
+                ("Latency", !known),
+                ("Encode unknown", !known),
+                ("Target", target_encodes),
+                (
+                    "OS Services does not say how long it takes. Version 1.0.0 never does.",
+                    target_encodes && !known,
+                ),
+            ] {
+                let said = texts.iter().any(|said| said == text);
+                expect_that!(said, eq(expected), "{text} in {state:?}");
+            }
+        }
+    }
+
+    /// Once the time to encode is not known any more, the number without it stands there at once, and does
+    /// not count down from the one with it.
+    #[gtest]
+    fn the_number_never_has_the_name_of_the_other() {
+        let start = Instant::now();
+        let now = start + preview::HISTORY;
+        let known = preview::snapshot(State::Normal, start);
+        let unknown = preview::snapshot(State::OlderService, start);
+        let expected = texts_of(&unknown, Tab::Metrics, now);
+        let mut view = View::new();
+        expect_that!(texts_in(&mut view, &known, now), not(eq(&expected)));
+        let said = texts_in(&mut view, &unknown, now);
+        expect_that!(said.get(..6), eq(expected.get(..6)));
+    }
+
+    /// What the tab says as of `now`.
+    fn texts_of(snapshot: &Snapshot, tab: Tab, now: Instant) -> Vec<String> {
+        texts_in(&mut View { tab, ..View::new() }, snapshot, now)
+    }
+
+    fn texts_in(view: &mut View, snapshot: &Snapshot, now: Instant) -> Vec<String> {
+        let context = egui::Context::default();
+        crate::side::theme::dress(&context);
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(312.0, 790.0))),
+            ..RawInput::default()
+        };
+        let mut output = context.run_ui(input, |ui| {
+            view.show(ui, snapshot, now);
+        });
+        output.textures_delta.clear();
+        output.shapes.iter().filter_map(text_in_sight).collect()
     }
 
     fn text_in_sight(shape: &ClippedShape) -> Option<String> {

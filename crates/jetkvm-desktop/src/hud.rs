@@ -144,10 +144,9 @@ fn render(
     let Measurement {
         statistics,
         rates,
-        counts,
+        newest: timing,
         ..
     } = measurement;
-    let timing = counts.shown.newest;
     let stream_size = picture.map_or_else(dash, |picture| {
         format!("{}×{}", picture.size.width, picture.size.height)
     });
@@ -179,6 +178,10 @@ fn render(
     let dropped = cell(rates.dropped, "dropped/s");
     let shown = cell(rates.shown, "fps");
     let replaced = cell(rates.replaced, "replaced/s");
+    let encode = cell(
+        timing.and_then(|timing| timing.encode).map(milliseconds),
+        "ms",
+    );
     let handed_out = cell(
         timing.map(|timing| milliseconds(timing.handed_out)),
         "ms hand-out",
@@ -204,6 +207,7 @@ fn render(
         format!("received   {received}{bitrate}"),
         format!("decoded    {decoded}{dropped}"),
         format!("shown      {shown}{replaced}"),
+        format!("encode     {encode}"),
         format!("1st pkt→   {handed_out}{submitted}"),
         format!("network    {round_trip}{jitter}"),
         format!("RR loss    {loss}"),
@@ -293,7 +297,7 @@ mod tests {
     #[test]
     fn the_first_measurement_shows_only_what_is_known() {
         let mut hud = Hud::new(false);
-        let measurement = Meter::default().measure(
+        let measurement = Meter::begin(Instant::now()).measure(
             Statistics {
                 ice_round_trip: Some(Duration::from_micros(1500)),
                 network_hint: None,
