@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -251,12 +251,12 @@ struct Candidate {
     by_name: Vec<DeviceAddress>,
 }
 
-/// Returns the other addresses of the private networks this computer is in.
-fn neighbours() -> BTreeSet<Ipv4Addr> {
+/// Returns the other addresses of the private networks this computer is in, in the order to ask them.
+fn neighbours() -> Vec<Ipv4Addr> {
     let interfaces = if_addrs::get_if_addrs()
         .inspect_err(|err| tracing::warn!(%err, "the network interfaces could not be listed"))
         .unwrap_or_default();
-    let mut addresses = BTreeSet::new();
+    let mut networks = Vec::new();
     let mut own = BTreeSet::new();
     for interface in interfaces {
         let (up, tunnel) = (interface.is_oper_up(), interface.is_p2p());
@@ -265,10 +265,43 @@ fn neighbours() -> BTreeSet<Ipv4Addr> {
         };
         own.insert(network.ip);
         if up && !tunnel && network.ip.is_private() {
-            addresses.extend(around(network.ip, network.prefixlen));
+            networks.push((network.ip, network.prefixlen));
         }
     }
-    addresses.difference(&own).copied().collect()
+    let mut addresses = in_order(networks, own_address_to_the_internet());
+    addresses.retain(|address| !own.contains(address));
+    addresses
+}
+
+/// Returns the address that this computer has towards the internet, if it has one.
+///
+/// The system chooses it for a socket without sending anything.
+fn own_address_to_the_internet() -> Option<Ipv4Addr> {
+    // Nobody has this address, which is for documentation.
+    const ANYWHERE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((ANYWHERE, 9)).ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V4(address) => Some(address),
+        IpAddr::V6(_) => None,
+    }
+}
+
+/// Returns the addresses of these networks, each given by an address in it and the length of its prefix.
+///
+/// The network that leads `to_internet` comes first, which is that of the home or the office.
+/// Those of containers and virtual machines take turns after it, as nothing answers at most of their
+/// addresses, which takes longest.
+fn in_order(networks: Vec<(Ipv4Addr, u8)>, to_internet: Option<Ipv4Addr>) -> Vec<Ipv4Addr> {
+    // A network with two interfaces here is in it once.
+    let mut order = BTreeSet::new();
+    for (address, prefix) in networks {
+        let waits = !around(address, prefix).any(|address| Some(address) == to_internet);
+        let places = around(address, prefix).enumerate();
+        order.extend(places.map(|(place, address)| (waits, place, address)));
+    }
+    order.into_iter().map(|(_, _, address)| address).collect()
 }
 
 /// Returns the addresses of the network that `address` is in, or the 254 around it where the
@@ -455,6 +488,37 @@ mod tests {
         for prefix in [31, 32] {
             expect_that!(search([192, 168, 7, 70], prefix), eq((0, None)));
         }
+    }
+
+    /// Containers and virtual machines do not hold up the network with the other computers, which is
+    /// searched once with cable and Wi-Fi.
+    #[gtest]
+    fn the_network_to_the_internet_is_searched_first() {
+        let [containers, guests, cable, wifi] = [
+            [172, 17, 0, 1],
+            [192, 168, 122, 1],
+            [192, 168, 7, 70],
+            [192, 168, 7, 71],
+        ]
+        .map(Ipv4Addr::from);
+        let networks = vec![(containers, 16), (guests, 24), (wifi, 24), (cable, 24)];
+        let first = |addresses: &[Ipv4Addr]| -> Vec<_> {
+            let addresses = addresses.iter().take(3);
+            addresses.map(Ipv4Addr::octets).collect()
+        };
+
+        let addresses = in_order(networks.clone(), Some(cable));
+        expect_that!(addresses, len(eq(3 * 254)));
+        let (home, others) = addresses.split_at(254);
+        let expected = [[192, 168, 7, 1], [192, 168, 7, 2], [192, 168, 7, 3]];
+        expect_that!(first(home), container_eq(expected));
+        let expected = [[172, 17, 0, 1], [192, 168, 122, 1], [172, 17, 0, 2]];
+        expect_that!(first(others), container_eq(expected));
+
+        // With a VPN for everything, or without a router
+        let addresses = in_order(networks, None);
+        let expected = [[172, 17, 0, 1], [192, 168, 7, 1], [192, 168, 122, 1]];
+        expect_that!(first(&addresses), container_eq(expected));
     }
 
     /// Any web server can answer, and only what a device says makes it one.
