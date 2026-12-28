@@ -223,13 +223,13 @@ mod tests {
             ..DeviceOptions::default()
         })
         .await?;
-        let attempt = Attempt {
+        let mut attempt = Attempt {
             destination: Destination::any(device.address().to_string().parse()?),
             cipher: Cipher::default(),
             login: None,
             replaces: None,
         };
-        let (session, _events) = command::connect(attempt, &keyring).await?;
+        let (session, _events) = command::connect(&mut attempt, &keyring).await?;
         let viewer = device.accept().await.or_fail()?;
         viewer.notify("videoInputState", &json!({"source": "guest"}));
         let asked = Instant::now();

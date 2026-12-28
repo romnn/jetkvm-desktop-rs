@@ -36,7 +36,7 @@ async fn main() -> eyre::Result<()> {
 
     let (video_sender, video) = std::sync::mpsc::sync_channel(8);
     let (audio_sender, audio) = std::sync::mpsc::sync_channel(8);
-    let options = SessionOptions {
+    let mut options = SessionOptions {
         cipher: Cipher::default(),
         destination: Destination::any(address),
         acquaintance: common::acquaintance()?,
@@ -50,7 +50,8 @@ async fn main() -> eyre::Result<()> {
         tap: None,
     };
     let started = Instant::now();
-    let (session, mut events) = Session::connect(options, video_sender, Some(audio_sender)).await?;
+    let (session, mut events) =
+        Session::connect(&mut options, video_sender, Some(audio_sender)).await?;
     println!("answer applied after {:?}", started.elapsed());
 
     // Record video on a plain thread, as a decoder would.

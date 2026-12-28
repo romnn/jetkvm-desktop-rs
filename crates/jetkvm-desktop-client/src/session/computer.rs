@@ -58,14 +58,6 @@ pub enum Expected {
 }
 
 impl Expected {
-    /// Returns the key of the one computer that is expected.
-    pub(super) fn computer(self) -> Option<PublicKey> {
-        match self {
-            Self::Computer(key) => key,
-            Self::Any | Self::JetKvm => None,
-        }
-    }
-
     /// Why something that is no computer is not what this viewer expects.
     pub(super) fn missed(self) -> ConnectError {
         match self {

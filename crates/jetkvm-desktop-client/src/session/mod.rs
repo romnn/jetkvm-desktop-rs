@@ -474,28 +474,6 @@ pub enum ConnectError {
     Ice(#[from] str0m::error::IceError),
 }
 
-/// Why there is no session, and with whom.
-#[derive(Debug)]
-pub struct NoSession {
-    /// What went wrong.
-    pub reason: Box<ConnectError>,
-    /// The key of the computer that it was about, also when the attempt found out only on the way which one
-    /// that is.
-    pub computer: Option<PublicKey>,
-}
-
-impl std::fmt::Display for NoSession {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.reason.fmt(f)
-    }
-}
-
-impl std::error::Error for NoSession {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.reason.source()
-    }
-}
-
 /// A request that did not produce a result.
 #[derive(Debug, thiserror::Error)]
 pub enum CallError {
@@ -645,22 +623,26 @@ impl Session {
     /// The same line of the offer takes the user's voice to the device.
     /// Without `audio`, the offer has neither.
     ///
+    /// What the attempt learns and uses up stays in the `options`, also after a failure: where any known
+    /// computer would do, they expect the one that it was about from then on, and the consent to replace
+    /// somebody is gone.
+    ///
     /// # Errors
     ///
-    /// Returns [`NoSession`] when the device is unreachable, needs a password, or does not complete the
+    /// Returns [`ConnectError`] when the device is unreachable, needs a password, or does not complete the
     /// offer and answer exchange in time.
     pub async fn connect(
-        mut options: SessionOptions,
+        options: &mut SessionOptions,
         video: SyncSender<EncodedFrame>,
         audio: Option<SyncSender<EncodedAudio>>,
-    ) -> Result<(Self, mpsc::UnboundedReceiver<SessionEvent>), NoSession> {
+    ) -> Result<(Self, mpsc::UnboundedReceiver<SessionEvent>), ConnectError> {
         let consent = options.acquaintance.take_over.take();
-        let mut candidates = Candidates::new(&options.destination, options.login.as_ref());
-        let joined = candidates.join(&options, consent, audio.as_ref()).await;
-        let joined = joined.map_err(|reason| NoSession {
-            reason: Box::new(reason),
-            computer: candidates.expected.computer(),
-        })?;
+        let (joined, expected, passed_over) = {
+            let mut candidates = Candidates::new(&options.destination, options.login.as_ref());
+            let joined = candidates.join(options, consent, audio.as_ref()).await;
+            (joined, candidates.expected, candidates.passed_over)
+        };
+        options.destination.expected = expected;
         let Joined {
             address,
             socket,
@@ -673,7 +655,7 @@ impl Session {
             video_mid,
             audio,
             channels,
-        } = joined;
+        } = joined?;
 
         let voice_codec = voice_codec(&rtc, audio.as_ref());
         let (commands, command_receiver) = mpsc::unbounded_channel();
@@ -707,7 +689,7 @@ impl Session {
             statistics: options.statistics.then(|| Collector::new(published)),
             device_state: device_state.clone(),
             events,
-            tap: options.tap,
+            tap: options.tap.clone(),
             // Without video, as for a shell alone, OS Services has nothing to report on.
             silence_limit: (kind == Kind::Computer && options.video_from_computer)
                 .then_some(SILENCE_LIMIT),
@@ -721,7 +703,7 @@ impl Session {
                 kind,
                 computer,
                 address,
-                passed_over: candidates.passed_over,
+                passed_over,
                 commands,
                 keyframe,
                 voice_codec,
@@ -2335,8 +2317,7 @@ mod tests {
         let address = DeviceAddress::for_test(Ipv4Addr::LOCALHOST, [other_port, port]);
         let connect = async |address: DeviceAddress, login: Option<Login>| {
             let (video, _) = std::sync::mpsc::sync_channel(1);
-            let connected = Session::connect(options(address, login), video, None).await;
-            connected.map_err(|err| *err.reason)
+            Session::connect(&mut options(address, login), video, None).await
         };
 
         // Nothing is there yet
@@ -2380,7 +2361,8 @@ mod tests {
         let ports = [silent.local_addr()?.port(), device.address().port()];
         let address = DeviceAddress::for_test(Ipv4Addr::LOCALHOST, ports);
         let (video, _) = std::sync::mpsc::sync_channel(1);
-        let connected = Session::connect(options(address, None), video, None);
+        let mut options = options(address, None);
+        let connected = Session::connect(&mut options, video, None);
         let _connected = tokio::time::timeout(SETUP_STEP_TIMEOUT / 2, connected).await??;
         expect_that!(device.accept().await, some(anything()));
         Ok(())
@@ -2436,14 +2418,14 @@ mod tests {
                 client: client.ip(),
             })
         };
-        let options = SessionOptions {
+        let mut options = SessionOptions {
             acquaintance,
             video_from_computer,
             ..options(address.parse()?, None)
         };
         let (video, _frames) = std::sync::mpsc::sync_channel(1);
         let (session, offered): (_, googletest::Result<_>) =
-            tokio::join!(Session::connect(options, video, None), device);
+            tokio::join!(Session::connect(&mut options, video, None), device);
         // The stand-in hangs up on the offer, which is all it is there for.
         assert_that!(session.err(), some(anything()));
         offered

@@ -36,7 +36,7 @@ async fn main() -> eyre::Result<()> {
     // OS Services takes the pointer only while it shows its screen, so ask for the video too.
     // A closed receiver makes the session discard it.
     let (video, _) = std::sync::mpsc::sync_channel(1);
-    let options = SessionOptions {
+    let mut options = SessionOptions {
         cipher: Cipher::default(),
         destination: Destination::any(address),
         acquaintance: common::acquaintance()?,
@@ -49,7 +49,7 @@ async fn main() -> eyre::Result<()> {
         statistics: false,
         tap: None,
     };
-    let (session, mut events) = Session::connect(options, video, None).await?;
+    let (session, mut events) = Session::connect(&mut options, video, None).await?;
     while let Some(event) = events.recv().await {
         if matches!(event, SessionEvent::InputReady) {
             break;

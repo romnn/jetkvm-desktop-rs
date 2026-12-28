@@ -19,7 +19,7 @@ use jetkvm_desktop_client::pairing::viewer::Occupied;
 use jetkvm_desktop_client::pairing::{Name, PublicKey};
 use jetkvm_desktop_client::power::{Power, Reading};
 use jetkvm_desktop_client::session::{
-    Acquaintance, CallError, Cipher, CloseReason, ConnectError, EncodedFrame, NoSession, Session,
+    Acquaintance, CallError, Cipher, CloseReason, ConnectError, EncodedFrame, Expected, Session,
     SessionEvent, SessionOptions, VideoCodecs,
 };
 use jetkvm_desktop_client::state::DeviceState;
@@ -473,9 +473,7 @@ impl Link<'_> {
     /// If it is gone by then, so is the attempt, and the next one finds out anew who answers.
     async fn attempt(&mut self, login: &mut Option<Login>, consent: Option<Occupied>) -> Ended {
         let mut session = self.session(self.goal.clone(), consent, login).await;
-        if let Err(Failure::NoSession(err)) = &session
-            && let ConnectError::PasswordRequired { device } = &*err.reason
-        {
+        if let Err(Failure::NoSession(ConnectError::PasswordRequired { device })) = &session {
             self.failure = None;
             match self.log_in(device).await {
                 Ok(new) => *login = new,
@@ -508,10 +506,10 @@ impl Link<'_> {
     /// Decides from why there is no session whether to try again, to stop or to ask the user.
     fn next_after_failure(&self, failure: Failure) -> Result<Next, Finding> {
         let text = error_chain(&failure);
-        let Failure::NoSession(NoSession { reason, .. }) = failure else {
+        let Failure::NoSession(err) = failure else {
             return Ok(Next::Stop(Why::Failed(text)));
         };
-        match *reason {
+        match err {
             // It ends for the same reasons as a session does.
             ConnectError::Ended(reason) => next_after(&reason, None),
             ConnectError::NotPaired => Err(Finding::NotPaired { forgotten: false }),
@@ -626,7 +624,7 @@ impl Link<'_> {
         let (audio_sender, packets) = self.shared.audio.then(crate::audio::packets).unzip();
         let only_h264 = *self.needs_h264.borrow_and_update();
         let tap = Arc::new(SessionTap::new(Arc::clone(&self.shared.outlet)));
-        let options = SessionOptions {
+        let mut options = SessionOptions {
             destination,
             acquaintance: Acquaintance {
                 take_over: consent,
@@ -643,22 +641,21 @@ impl Link<'_> {
             tap: Some(Arc::<SessionTap>::clone(&tap)),
         };
         let keyring = &self.shared.keyring;
-        let connected = keyring.connect(options, video_sender, audio_sender).await;
+        let connected = keyring
+            .connect(&mut options, video_sender, audio_sender)
+            .await;
+        if let Expected::Computer(Some(key)) = options.destination.expected {
+            self.expect(key);
+        }
         let (session, events) = connected.inspect_err(|failure| {
-            if let Failure::NoSession(NoSession { reason, computer }) = failure {
-                if let Some(key) = computer {
-                    self.expect(*key);
-                }
-                if matches!(**reason, ConnectError::PasswordRequired { .. }) {
-                    *login = None;
-                }
+            if let Failure::NoSession(ConnectError::PasswordRequired { .. }) = failure {
+                *login = None;
             }
         })?;
         // The user has what they started, and a session that ends later asks nobody.
         self.cause = Cause::Itself;
         match session.computer() {
             Some(key) => {
-                self.expect(key);
                 let keyring = &self.shared.keyring;
                 keyring.remember(key, session.address().clone());
                 // Those belong to something else now, whose answer says nothing when this computer is gone
@@ -1105,6 +1102,13 @@ async fn finished<F: Future>(future: &mut Option<Pin<Box<F>>>) -> F::Output {
     let output = running.as_mut().await;
     *future = None;
     output
+}
+
+/// Returns what went wrong and why, without the lines of a file that a parser shows below that.
+pub fn brief(err: &eyre::Report) -> String {
+    let causes = err.chain().map(ToString::to_string);
+    let first_lines = causes.map(|text| text.lines().next().unwrap_or_default().to_owned());
+    first_lines.collect::<Vec<_>>().join(": ")
 }
 
 pub fn error_chain(err: &dyn std::error::Error) -> String {
@@ -1792,7 +1796,7 @@ mod tests {
         replaces: Option<Occupied>,
     ) -> Result<Session, ConnectError> {
         let (video, _) = std::sync::mpsc::sync_channel(1);
-        let options = SessionOptions {
+        let mut options = SessionOptions {
             destination: Destination::any(Endpoint::from(device.address()).into()),
             acquaintance: Acquaintance {
                 own: Some(Arc::clone(own)),
@@ -1809,8 +1813,7 @@ mod tests {
             statistics: false,
             tap: None,
         };
-        let connected = Session::connect(options, video, None).await;
-        let (session, _) = connected.map_err(|err| *err.reason)?;
+        let (session, _) = Session::connect(&mut options, video, None).await?;
         Ok(session)
     }
 

@@ -444,8 +444,7 @@ impl Viewer {
         let deadline = Instant::now() + LIMIT;
         let (session, mut events, video) = loop {
             let (sender, video) = std::sync::mpsc::sync_channel(QUEUE);
-            let connected = runtime.block_on(Session::connect(options.clone(), sender, None));
-            match connected.map_err(|err| *err.reason) {
+            match runtime.block_on(Session::connect(&mut options.clone(), sender, None)) {
                 Ok((session, events)) => break (session, events, video),
                 // OS Services starts with the desktop and may not listen yet.
                 Err(ConnectError::Connect(_)) if Instant::now() < deadline => {

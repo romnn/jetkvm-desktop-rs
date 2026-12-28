@@ -25,6 +25,7 @@ use tokio::task::block_in_place;
 use toml_edit::de::{Error, from_document};
 use toml_edit::{Document, DocumentMut, Item, Table, TableLike};
 
+use crate::connection::brief;
 use crate::pairing::{Folder, Keyring, KnownKey, PairedComputer};
 use crate::password_file::PasswordFile;
 use crate::route::{Goal, Route, Whom};
@@ -714,7 +715,8 @@ impl Config {
 /// Returns whom a connection means that needs the list of the paired computers, which is `broken`.
 fn unreadable(broken: &eyre::Report) -> Whom {
     Whom::Unclear(format!(
-        "{broken}, so nobody can tell which computer it is. Repair the file, and start the viewer anew"
+        "{}. Nobody can tell which computer it is without that file, which the viewer reads as it starts",
+        brief(broken)
     ))
 }
 
@@ -1148,7 +1150,12 @@ mod tests {
             eq(&Whom::Computer(Some(declared(own))))
         );
         // A computer that may be in the list is no other one that this viewer knows.
-        let unclear = || matches_pattern!(Whom::Unclear(contains_substring("paired.toml")));
+        let unclear = || {
+            matches_pattern!(Whom::Unclear(all![
+                contains_substring("paired.toml failed: TOML parse error at line 1"),
+                not(contains_substring("\n"))
+            ]))
+        };
         let attic = config.find("attic")?.route;
         expect_that!(attic.to_computer().whom, unclear());
         let beside = config.beside(config.find("office")?, "laptop".parse()?);

@@ -53,7 +53,7 @@ impl Client {
         address: &DeviceAddress,
         login: Option<Login>,
     ) -> std::result::Result<Self, ConnectError> {
-        let options = SessionOptions {
+        let mut options = SessionOptions {
             destination: Destination::any(address.clone()),
             acquaintance,
             codecs: VideoCodecs {
@@ -69,8 +69,7 @@ impl Client {
         let (frames, video) = std::sync::mpsc::sync_channel(8);
         // The stand-in sends no sound, but takes the user's voice on the same line.
         let (sound, _) = std::sync::mpsc::sync_channel(1);
-        let connected = Session::connect(options, frames, Some(sound)).await;
-        let (session, events) = connected.map_err(|err| *err.reason)?;
+        let (session, events) = Session::connect(&mut options, frames, Some(sound)).await?;
         Ok(Self {
             session,
             events,

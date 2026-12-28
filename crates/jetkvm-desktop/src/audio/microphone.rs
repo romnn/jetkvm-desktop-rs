@@ -690,7 +690,7 @@ mod tests {
             })
             .await?;
             let (answer, answers) = watch::channel(json!({"enabled": true}));
-            let options = SessionOptions {
+            let mut options = SessionOptions {
                 destination: Destination::any(device.address().to_string().parse()?),
                 acquaintance,
                 codecs: VideoCodecs {
@@ -705,7 +705,7 @@ mod tests {
             };
             let (frames, _) = std::sync::mpsc::sync_channel(1);
             let (sound, _) = std::sync::mpsc::sync_channel(1);
-            let (session, _) = Session::connect(options, frames, Some(sound)).await?;
+            let (session, _) = Session::connect(&mut options, frames, Some(sound)).await?;
             let mut viewer = device.accept().await.ok_or_eyre("nobody came")?;
 
             let (steps, reached) = mpsc::unbounded_channel();

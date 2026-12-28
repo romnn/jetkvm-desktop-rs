@@ -9,8 +9,7 @@ use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::audio::EncodedAudio;
 use jetkvm_desktop_client::pairing::{KeyPair, Name, PublicKey};
 use jetkvm_desktop_client::session::{
-    self, ConnectError, EncodedFrame, Expected, NoSession, PairedAt, Session, SessionEvent,
-    SessionOptions,
+    self, ConnectError, EncodedFrame, Expected, PairedAt, Session, SessionEvent, SessionOptions,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -18,16 +17,16 @@ use tokio::task::JoinHandle;
 use super::{
     Before, Folder, Forgotten, KnownBy, KnownKey, PairFailure, PairOptions, PairedComputer, Partner,
 };
-use crate::connection::error_chain;
+use crate::connection::{brief, error_chain};
 
 /// Why there is no session.
 #[derive(Debug, thiserror::Error)]
 pub enum Failure {
     /// A file of this viewer does not work, without which nobody knows who answers.
-    #[error("{0:#}")]
+    #[error("{}", brief(.0))]
     Files(eyre::Report),
     #[error(transparent)]
-    NoSession(NoSession),
+    NoSession(ConnectError),
 }
 
 /// The keys that this viewer has and knows.
@@ -72,7 +71,7 @@ impl Keyring {
     /// Fails when there is no session, or a file does not work without which nobody knows who answers.
     pub async fn connect(
         &self,
-        mut options: SessionOptions,
+        options: &mut SessionOptions,
         video: SyncSender<EncodedFrame>,
         audio: Option<SyncSender<EncodedAudio>>,
     ) -> Result<(Session, mpsc::UnboundedReceiver<SessionEvent>), Failure> {
@@ -90,9 +89,7 @@ impl Keyring {
         // Its future is large and runs once, so it lives on the heap instead of in every caller's future.
         let connected = Box::pin(Session::connect(options, video, audio)).await;
         connected.map_err(|err| match broken {
-            Some(broken) if matches!(*err.reason, ConnectError::NotPaired) => {
-                Failure::Files(broken)
-            }
+            Some(broken) if matches!(err, ConnectError::NotPaired) => Failure::Files(broken),
             _ => Failure::NoSession(err),
         })
     }

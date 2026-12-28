@@ -10,8 +10,8 @@ use jetkvm_desktop_client::pairing::Code;
 use jetkvm_desktop_client::pairing::viewer::Occupied;
 use jetkvm_desktop_client::power::{Action, Offer, Power};
 use jetkvm_desktop_client::session::{
-    Acquaintance, Cipher, CloseReason, ConnectError, Destination, Expected, NoSession, Session,
-    SessionEvent, SessionOptions, VideoCodecs,
+    Acquaintance, Cipher, CloseReason, ConnectError, Destination, Expected, Session, SessionEvent,
+    SessionOptions, VideoCodecs,
 };
 use tokio::sync::mpsc;
 
@@ -198,60 +198,42 @@ pub(super) fn open(
     take_over: bool,
     runtime: &tokio::runtime::Runtime,
 ) -> eyre::Result<Session> {
-    let attempt = Attempt {
+    let mut attempt = Attempt {
         destination: target.route.main.destination()?,
         cipher: target.settings.cipher.unwrap_or_default(),
         login: None,
         replaces: None,
     };
     let keyring = &target.route.keyring;
-    let connected = match runtime.block_on(connect(attempt.clone(), keyring)) {
-        Err(Failure::NoSession(NoSession { reason, computer })) => match *reason {
-            ConnectError::PasswordRequired { device } => {
-                let file = target.route.password_file.as_ref();
-                let login = log_in(&device, file, interactive, runtime)?;
-                let destination = Destination {
-                    addresses: vec![device.into()],
-                    // Only a JetKVM asks for a password.
-                    expected: Expected::JetKvm,
-                };
-                let attempt = Attempt {
-                    destination,
-                    login,
-                    ..attempt
-                };
-                runtime.block_on(connect(attempt, keyring))
-            }
-            ConnectError::Occupied(by) if take_over => {
-                let attempt = Attempt {
-                    destination: Destination {
-                        expected: Expected::Computer(computer),
-                        ..attempt.destination
-                    },
-                    replaces: Some(by),
-                    ..attempt
-                };
-                runtime.block_on(connect(attempt, keyring))
-            }
-            reason => Err(Failure::NoSession(NoSession {
-                reason: Box::new(reason),
-                computer,
-            })),
-        },
+    let connected = match runtime.block_on(connect(&mut attempt, keyring)) {
+        Err(Failure::NoSession(ConnectError::PasswordRequired { device })) => {
+            let file = target.route.password_file.as_ref();
+            attempt.login = log_in(&device, file, interactive, runtime)?;
+            attempt.destination = Destination {
+                addresses: vec![device.into()],
+                // Only a JetKVM asks for a password.
+                expected: Expected::JetKvm,
+            };
+            runtime.block_on(connect(&mut attempt, keyring))
+        }
+        Err(Failure::NoSession(ConnectError::Occupied(by))) if take_over => {
+            attempt.replaces = Some(by);
+            runtime.block_on(connect(&mut attempt, keyring))
+        }
         connected => connected,
     };
     let (session, mut events) = connected.map_err(|failure| match failure {
         Failure::Files(err) => err,
-        Failure::NoSession(NoSession { reason, .. }) => match *reason {
-            ConnectError::NotPaired => not_paired("this viewer does not know the computer"),
-            ConnectError::Ended(CloseReason::NotKnown) => {
-                not_paired("the computer does not know this viewer")
-            }
-            reason @ ConnectError::Occupied(_) => {
-                eyre::eyre!("{reason}, and --take-over connects in their place")
-            }
-            reason => reason.into(),
-        },
+        Failure::NoSession(ConnectError::NotPaired) => {
+            not_paired("this viewer does not know the computer")
+        }
+        Failure::NoSession(ConnectError::Ended(CloseReason::NotKnown)) => {
+            not_paired("the computer does not know this viewer")
+        }
+        Failure::NoSession(err @ ConnectError::Occupied(_)) => {
+            eyre::eyre!("{err}, and --take-over connects in their place")
+        }
+        Failure::NoSession(err) => err.into(),
     })?;
     runtime.block_on(async {
         loop {
@@ -274,8 +256,8 @@ fn not_paired(what: &str) -> eyre::Report {
     )
 }
 
-/// One attempt to connect for a machine command.
-#[derive(Debug, Clone)]
+/// An attempt to connect for a machine command.
+#[derive(Debug)]
 pub(super) struct Attempt {
     pub destination: Destination,
     pub cipher: Cipher,
@@ -284,35 +266,32 @@ pub(super) struct Attempt {
     pub replaces: Option<Occupied>,
 }
 
+/// Connects, after which the `attempt` expects the computer that it was about.
 pub(super) async fn connect(
-    attempt: Attempt,
+    attempt: &mut Attempt,
     keyring: &Keyring,
 ) -> Result<(Session, mpsc::UnboundedReceiver<SessionEvent>), Failure> {
-    let Attempt {
-        destination,
-        cipher,
-        login,
-        replaces,
-    } = attempt;
     // A closed receiver makes the session discard the video.
     let (video, _) = std::sync::mpsc::sync_channel(1);
-    let options = SessionOptions {
-        cipher,
+    let mut options = SessionOptions {
+        cipher: attempt.cipher,
         acquaintance: Acquaintance {
-            take_over: replaces,
+            take_over: attempt.replaces.take(),
             ..Acquaintance::default()
         },
-        destination,
+        destination: attempt.destination.clone(),
         codecs: VideoCodecs {
             h265: true,
             h264: true,
         },
         video_from_computer: false,
-        login,
+        login: attempt.login.clone(),
         statistics: false,
         tap: None,
     };
-    keyring.connect(options, video, None).await
+    let connected = keyring.connect(&mut options, video, None).await;
+    attempt.destination = options.destination;
+    connected
 }
 
 /// Pairs with the computer at `address` by the `code` that it shows.

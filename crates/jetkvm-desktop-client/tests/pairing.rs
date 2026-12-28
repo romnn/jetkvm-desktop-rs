@@ -45,10 +45,11 @@ fn options(destination: Destination, acquaintance: &Acquaintance) -> SessionOpti
     }
 }
 
-async fn connect(options: SessionOptions) -> std::result::Result<(Session, Events), ConnectError> {
+async fn connect(
+    mut options: SessionOptions,
+) -> std::result::Result<(Session, Events), ConnectError> {
     let (video, _) = std::sync::mpsc::sync_channel(1);
-    let connected = Session::connect(options, video, None).await;
-    connected.map_err(|err| *err.reason)
+    Session::connect(&mut options, video, None).await
 }
 
 /// Starts OS Services on a computer.
@@ -409,11 +410,12 @@ async fn the_first_known_computer_is_the_one() -> googletest::Result<()> {
             expected,
         };
         let (video, _) = std::sync::mpsc::sync_channel(1);
-        let refused = Session::connect(options(destination, &viewer), video, None).await;
-        let refused = refused.err().or_fail()?;
-        expect_that!(refused.computer, eq(forgetful.key()));
+        let mut options = options(destination, &viewer);
+        let refused = Session::connect(&mut options, video, None).await;
+        let expected = Expected::Computer(forgetful.key());
+        expect_that!(options.destination.expected, eq(expected));
         expect_that!(
-            *refused.reason,
+            refused.err().or_fail()?,
             matches_pattern!(ConnectError::Ended(eq(&CloseReason::NotKnown)))
         );
     }
