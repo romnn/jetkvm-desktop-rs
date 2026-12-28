@@ -15,6 +15,7 @@ use jetkvm_desktop_client::audio;
 use jetkvm_desktop_client::auth::{self, Login, LoginError, Refusal};
 use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::guest;
+use jetkvm_desktop_client::pairing::Name;
 use jetkvm_desktop_client::power::{Power, Reading};
 use jetkvm_desktop_client::session::{
     CallError, Cipher, CloseReason, ConnectError, EncodedFrame, Session, SessionEvent,
@@ -26,6 +27,7 @@ use jetkvm_desktop_video::VideoContext;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::audio::{AudioWorker, DeviceSettings, Sound};
+use crate::pairing::{KnownBy, Reason};
 use crate::password_file::PasswordFile;
 use crate::pipeline::{DecoderAttempt, DecoderOutput, DecoderWorker, VIDEO_QUEUE};
 use crate::tv::{Outlet, SessionTap};
@@ -72,6 +74,34 @@ pub enum Status {
     PasswordRequired {
         reason: Option<String>,
         password: Answer<String>,
+    },
+    /// The computer does not know this viewer, or the viewer does not know the computer.
+    ///
+    /// The connection goes on with `reconnect`, once a code has paired the two.
+    NotPaired {
+        /// [`Reason::Forgotten`] when only the computer does not know the viewer.
+        reason: Option<Reason>,
+        reconnect: Answer<()>,
+    },
+    /// What answers does not have the key that the viewer knows.
+    AnotherKey {
+        known_by: KnownBy,
+        reconnect: Answer<()>,
+    },
+    /// The viewer named `by` has the one place at the computer.
+    Occupied {
+        by: Name,
+        /// Whether somebody is there who started this and is to be asked, unlike when the viewer
+        /// connected by itself.
+        started_by_user: bool,
+        take_over: Answer<()>,
+    },
+    /// Another client took over from this viewer.
+    TakenOver {
+        /// Its name, as far as the device said it.
+        by: Option<Name>,
+        /// Takes the place back, unless somebody else has it by then.
+        take_back: Answer<()>,
     },
 }
 

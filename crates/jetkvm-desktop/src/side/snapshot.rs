@@ -3,6 +3,7 @@
 
 use jetkvm_desktop_cast::{PinRequest, Tv};
 use jetkvm_desktop_client::guest::VideoRate;
+use jetkvm_desktop_client::pairing::Name;
 use jetkvm_desktop_client::power::Offer;
 use jetkvm_desktop_client::session::VideoCodec;
 use jetkvm_desktop_client::state::VideoState;
@@ -79,6 +80,8 @@ pub struct WayState {
     pub problem: Option<String>,
     /// Whether it tries again only when the user asks it to.
     pub gave_up: bool,
+    /// Who has the place at the computer, in the place of this viewer.
+    pub occupied_by: Option<Name>,
 }
 
 /// What the viewer shows.
@@ -176,9 +179,14 @@ impl WayState {
             name,
             problem: None,
             gave_up: false,
+            occupied_by: None,
         };
         let with_problem = |name, reason: &str| Self {
             problem: Some(sentence(reason)),
+            ..state(name)
+        };
+        let gave_up = |name| Self {
+            gave_up: true,
             ..state(name)
         };
         if way == Way::Direct && preference == Preference::JetKvm {
@@ -209,6 +217,17 @@ impl WayState {
                 "Locked",
                 "choose JetKVM under Preferred to enter its password",
             ),
+            Status::NotPaired { .. } => gave_up("Not paired"),
+            Status::AnotherKey { .. } => gave_up("Another key"),
+            // The side window has room for the name beside the button.
+            Status::Occupied { by, .. } => Self {
+                occupied_by: Some(by.clone()),
+                ..gave_up("Disconnected")
+            },
+            Status::TakenOver { by, .. } => Self {
+                occupied_by: by.clone(),
+                ..gave_up("Disconnected")
+            },
         }
     }
 }
@@ -237,6 +256,20 @@ impl Stream {
             } => after_failure(reason),
             Status::Stopped { reason, .. } => absent("Disconnected", &sentence(reason)),
             Status::PasswordRequired { .. } => absent("Locked", "The JetKVM requires a password."),
+            Status::NotPaired { .. } => {
+                absent("Not paired", "The computer does not know this viewer.")
+            }
+            Status::AnotherKey { .. } => absent(
+                "Disconnected",
+                "Somebody else may answer in its place, or OS Services was installed anew there.",
+            ),
+            Status::Occupied { by, .. } => absent("Disconnected", &format!("{by} is connected.")),
+            Status::TakenOver { by: Some(by), .. } => {
+                absent("Disconnected", &format!("{by} took over."))
+            }
+            Status::TakenOver { by: None, .. } => {
+                absent("Disconnected", "Another client took over.")
+            }
             Status::Connected { failure } => match (Absence::of(source), picture, failure) {
                 (Some(absence), _, _) => Self::Absent(absence),
                 (None, Some(Ok(picture)), _) => Self::Picture(Picture::of(way, picture, source)),
@@ -421,6 +454,7 @@ mod tests {
                 name,
                 problem: problem.map(Into::into),
                 gave_up: false,
+                occupied_by: None,
             };
             expect_that!(
                 WayState::of(way, status, in_use, preference),

@@ -22,6 +22,7 @@ use tokio::task::block_in_place;
 use toml_edit::de::{Error, from_document};
 use toml_edit::{Document, DocumentMut, Item, Table, TableLike};
 
+use crate::pairing::KnownKey;
 use crate::password_file::PasswordFile;
 use crate::{UserEvent, WindowProxy};
 
@@ -243,6 +244,8 @@ pub struct Place {
 pub struct Known {
     pub name: String,
     pub addresses: Vec<DeviceAddress>,
+    /// The key of its computer, once that is known.
+    pub key: Option<KnownKey>,
 }
 
 impl Config {
@@ -294,6 +297,7 @@ impl Config {
                     addresses: std::iter::once(target.address)
                         .chain(target.direct)
                         .collect(),
+                    key: None,
                 }
             })
             .collect()
@@ -569,7 +573,10 @@ mod tests {
     #[gtest]
     fn a_connection_is_looked_for_where_it_goes() -> eyre::Result<()> {
         let config = config(FILE);
-        for Known { name, addresses } in config.connections() {
+        for Known {
+            name, addresses, ..
+        } in config.connections()
+        {
             let found = config.find(&name)?;
             let goes_to: Vec<_> = std::iter::once(found.address).chain(found.direct).collect();
             expect_that!(addresses, eq(&goes_to), "{name}");

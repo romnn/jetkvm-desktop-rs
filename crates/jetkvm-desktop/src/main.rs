@@ -18,6 +18,7 @@ mod keymap;
 mod machine;
 mod measure;
 mod notices;
+mod pairing;
 mod password_file;
 mod picker;
 mod pipeline;

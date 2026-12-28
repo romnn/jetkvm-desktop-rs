@@ -20,3 +20,5 @@ pub mod session;
 pub mod signaling;
 pub mod state;
 pub mod system_state;
+
+pub use jetkvm_desktop_pairing as pairing;

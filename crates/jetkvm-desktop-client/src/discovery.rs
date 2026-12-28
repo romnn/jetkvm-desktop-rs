@@ -19,6 +19,7 @@ use hyper::body::Bytes;
 use hyper::header::HOST;
 use hyper::{Request, StatusCode};
 use if_addrs::IfAddr;
+use jetkvm_desktop_pairing::{Name, PublicKey};
 use serde::Deserialize;
 use tokio::process::Command;
 
@@ -82,6 +83,12 @@ pub struct Machine {
     pub by_name: Vec<DeviceAddress>,
     /// What it is.
     pub kind: Kind,
+    /// What a computer calls itself.
+    ///
+    /// Anybody can say so, as with the key, which proves nothing before a connection.
+    pub own_name: Option<Name>,
+    /// The key that a computer says it has.
+    pub key: Option<PublicKey>,
 }
 
 /// Asks the machine at `address` what it is; `None` when it does not answer in time, or is
@@ -139,12 +146,20 @@ async fn ask_all(
     found: &impl Fn(Machine),
 ) {
     let ask = async |candidate: Candidate| {
-        if let Ok(Some(Found { endpoint, kind })) = ask(candidate.endpoint, patience).await {
+        if let Ok(Some(answer)) = ask(candidate.endpoint, patience).await {
+            let Found {
+                endpoint,
+                kind,
+                own_name,
+                key,
+            } = answer;
             found(Machine {
                 name: candidate.name,
                 address: endpoint.into(),
                 by_name: candidate.by_name,
                 kind,
+                own_name,
+                key,
             });
         }
     };
@@ -157,6 +172,8 @@ async fn ask_all(
 struct Found {
     endpoint: Endpoint,
     kind: Kind,
+    own_name: Option<Name>,
+    key: Option<PublicKey>,
 }
 
 /// Asks at once wherever the device at `address` can be, and takes the first one that answers.
@@ -206,6 +223,8 @@ async fn ask(
         )]
         is_setup: bool,
         source: Option<String>,
+        name: Option<String>,
+        key: Option<String>,
     }
 
     let request = Request::get("/device/status")
@@ -219,6 +238,8 @@ async fn ask(
     Ok(status.map(|status| Found {
         endpoint,
         kind: Kind::from_source(status.source.as_deref()),
+        own_name: status.name.and_then(|name| Name::new(&name).ok()),
+        key: status.key.and_then(|key| key.parse().ok()),
     }))
 }
 

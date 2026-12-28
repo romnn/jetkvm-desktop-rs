@@ -306,11 +306,13 @@ fn without_direct(normal: &Snapshot, reason: &str) -> Snapshot {
             name: "Disconnected",
             problem: Some(reason.into()),
             gave_up: true,
+            occupied_by: None,
         },
         jetkvm: WayState {
             name: "In use",
             problem: None,
             gave_up: false,
+            occupied_by: None,
         },
     });
     snapshot

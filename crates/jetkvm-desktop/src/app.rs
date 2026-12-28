@@ -1025,8 +1025,21 @@ impl App {
 
     /// Has the connection on `way` try again after it gave up.
     fn reconnect(&mut self, way: Way) {
-        if let Status::Stopped { reconnect, .. } = self.statuses.of_mut(way) {
-            answer(reconnect, ());
+        match self.statuses.of_mut(way) {
+            Status::Stopped { reconnect, .. }
+            | Status::NotPaired { reconnect, .. }
+            | Status::AnotherKey { reconnect, .. }
+            | Status::Occupied {
+                take_over: reconnect,
+                ..
+            }
+            | Status::TakenOver {
+                take_back: reconnect,
+                ..
+            } => answer(reconnect, ()),
+            Status::Connecting { .. }
+            | Status::Connected { .. }
+            | Status::PasswordRequired { .. } => {}
         }
     }
 

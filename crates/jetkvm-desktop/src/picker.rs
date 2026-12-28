@@ -538,6 +538,8 @@ mod tests {
             } else {
                 Kind::JetKvm
             },
+            own_name: None,
+            key: None,
         })
     }
 
@@ -548,6 +550,7 @@ mod tests {
             Ok(Known {
                 name: name.into(),
                 addresses: addresses.collect::<std::result::Result<_, _>>()?,
+                key: None,
             })
         };
         let office = known("office", &["192.0.2.50", "office:8080"])?;
