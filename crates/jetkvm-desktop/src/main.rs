@@ -33,7 +33,6 @@ mod tv;
 mod wayland_drops;
 mod ways;
 
-use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::{ExitCode, Termination as _};
 use std::sync::Arc;
@@ -120,7 +119,7 @@ struct Options {
     #[arg(long)]
     no_audio: bool,
     /// Lists the machines although there is an address, for [`start_with_list`].
-    #[arg(long, hide = true)]
+    #[arg(long, hide = true, overrides_with = "list")]
     list: bool,
 }
 
@@ -378,23 +377,22 @@ pub fn end(failed: bool) -> ! {
 /// Starts the app once more, as this one was started but with the list of machines, once a viewer has
 /// closed.
 ///
-/// The list never comes back in the same process, as much of a viewer ends only with that: threads,
-/// watchers of the keyboard, and the menu on a Mac.
+/// The list never comes back in the same process, as some of a viewer lasts as long as that:
+///
+/// - With OpenGL, all windows draw through one context, and wgpu panics when a surface goes while a
+///   thread compiles shaders, as one of the viewer's may.
+/// - GNOME tells only one receiver in a process about dropped files, and the viewer's has no end.
+/// - On a Mac, neither the menu nor the watcher for Caps Lock has one.
 ///
 /// # Errors
 ///
 /// Fails when the program is not where it was, such as after an update.
 pub fn start_with_list() -> std::io::Result<()> {
     std::process::Command::new(std::env::current_exe()?)
-        .args(with_list(std::env::args_os().skip(1)))
+        .arg("--list")
+        .args(std::env::args_os().skip(1))
         .spawn()?;
     Ok(())
-}
-
-/// Returns these `arguments` of the app with the one for the list, which counts only once.
-fn with_list(arguments: impl Iterator<Item = OsString>) -> impl Iterator<Item = OsString> {
-    let list = OsString::from("--list");
-    std::iter::once(list.clone()).chain(arguments.filter(move |argument| *argument != list))
 }
 
 /// Where the device's own state comes from.
@@ -510,7 +508,7 @@ mod tests {
         Ok(())
     }
 
-    /// The way back to the list keeps what the viewer was started with, however often it is taken.
+    /// The way back to the list keeps what the viewer was started with, also when it is taken again.
     #[gtest]
     fn the_list_opens_with_the_same_arguments() -> eyre::Result<()> {
         let started = [
@@ -521,11 +519,8 @@ mod tests {
             "--",
             "jetkvm.local",
         ];
-        let once: Vec<_> = with_list(started.map(OsString::from).into_iter()).collect();
-        let twice: Vec<_> = with_list(once.clone().into_iter()).collect();
-        for arguments in [once, twice] {
-            let program = std::iter::once(OsString::from("jetkvm-desktop"));
-            let options = Options::try_parse_from(program.chain(arguments))?;
+        for list in [["--list"].as_slice(), &["--list", "--list"]] {
+            let options = Options::try_parse_from([&["jetkvm-desktop"], list, &started].concat())?;
             expect_that!(options.list, eq(true));
             expect_that!(options.config, some(eq("file.toml")));
             expect_that!(options.address, some(eq("jetkvm.local")));

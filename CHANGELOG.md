@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-- **From a connection that does not come about back to the list:** below the reason, such as a mistyped name,
-  the viewer offers **Choose Another Computer**.
+- **From a connection that fails back to the list:** below the reason, such as a mistyped name, the viewer
+  offers **Choose Another Computer**.
 
 ## v1.0.0
 

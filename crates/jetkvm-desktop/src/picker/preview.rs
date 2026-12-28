@@ -383,20 +383,15 @@ fn draw_absences(album: &Album, theme: Theme) -> eyre::Result<()> {
             "viewer-taken-over",
             "Disconnected",
             "laptop took over.",
-            vec!["Take Back", another],
+            &["Take Back", another][..],
         ),
         (
             "viewer-cancelled",
             "Disconnected",
             "laptop is connected.",
-            vec!["Reconnect", another],
+            &["Reconnect", another],
         ),
-        (
-            "viewer-unknown-name",
-            "Reconnecting",
-            unknown,
-            vec![another],
-        ),
+        ("viewer-unknown-name", "Reconnecting", unknown, &[another]),
     ] {
         let absence = Absence {
             headline,
