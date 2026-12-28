@@ -658,7 +658,7 @@ impl Session {
         let (commands, command_receiver) = mpsc::unbounded_channel();
         let (events, event_receiver) = mpsc::unbounded_channel();
         let keyframe = Arc::new(Notify::new());
-        let hid = Arc::new(HidQueue::default());
+        let hid = Arc::new(HidQueue::new(kind));
         let (published, statistics_cell) = watch::channel(None);
         let device_state = watch::Sender::new(DeviceState::default());
         let peer = Peer {
@@ -890,7 +890,7 @@ impl Session {
             keyframe: Arc::default(),
             voice_codec: None,
             requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
-            hid: Arc::default(),
+            hid: Arc::new(HidQueue::new(Kind::JetKvm)),
             statistics,
             device_state: watch::Sender::default(),
         }

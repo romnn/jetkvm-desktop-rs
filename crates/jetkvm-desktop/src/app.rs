@@ -17,7 +17,7 @@ use jetkvm_desktop_client::session::{Cipher, Session, Statistics};
 use jetkvm_desktop_client::state::{DeviceState, GuestInput, VideoState};
 use jetkvm_desktop_client::system_state::{self, Broker, Feed, SystemState};
 use jetkvm_desktop_video::{
-    Acceleration, GraphicsDevice, Scaling, TooLarge, VideoContext, VideoRenderer, Viewport,
+    GraphicsDevice, Scaling, TooLarge, VideoContext, VideoRenderer, Viewport,
 };
 use tokio::sync::{mpsc, watch};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -1389,11 +1389,13 @@ struct Look {
 
 /// How a window presents: without waiting for the display where it can, as with `Fifo` a covered
 /// window on Wayland waits for a refresh that never comes.
-pub fn present_mode(capabilities: &wgpu::SurfaceCapabilities) -> wgpu::PresentMode {
-    if capabilities
-        .present_modes
-        .contains(&wgpu::PresentMode::Mailbox)
-    {
+///
+/// With `tearing`, a picture shows at once, also in the middle of a refresh.
+pub fn present_mode(capabilities: &wgpu::SurfaceCapabilities, tearing: bool) -> wgpu::PresentMode {
+    let modes = &capabilities.present_modes;
+    if tearing && modes.contains(&wgpu::PresentMode::Immediate) {
+        wgpu::PresentMode::Immediate
+    } else if modes.contains(&wgpu::PresentMode::Mailbox) {
         wgpu::PresentMode::Mailbox
     } else {
         wgpu::PresentMode::Fifo
@@ -1411,13 +1413,13 @@ struct Canvas {
 }
 
 impl Canvas {
-    /// Opens them, with the device shared with the hardware decoder only when `acceleration` allows
+    /// Opens them, with the device shared with the hardware decoder only when `playback` allows
     /// hardware.
     fn open(
         event_loop: &ActiveEventLoop,
         runtime: &tokio::runtime::Handle,
         instance: &wgpu::Instance,
-        acceleration: Acceleration,
+        playback: Playback,
     ) -> color_eyre::eyre::Result<(Self, VideoContext)> {
         let window = Arc::new(
             event_loop.create_window(Window::default_attributes().with_title(crate::NAME))?,
@@ -1433,7 +1435,10 @@ impl Canvas {
             device,
             queue,
             video: video_context,
-        } = runtime.block_on(jetkvm_desktop_video::request_device(&adapter, acceleration))?;
+        } = runtime.block_on(jetkvm_desktop_video::request_device(
+            &adapter,
+            playback.acceleration,
+        ))?;
         // A lost device draws nothing more, and wgpu panics once it is polled, for which an event
         // that closes the app would come too late.
         // The JetKVM releases what the target holds once it misses the session.
@@ -1450,7 +1455,7 @@ impl Canvas {
             .find(|format| !format.is_srgb())
             .or_else(|| capabilities.formats.first().copied())
             .ok_or_else(|| color_eyre::eyre::eyre!("the surface supports no format"))?;
-        let present_mode = present_mode(&capabilities);
+        let present_mode = present_mode(&capabilities, playback.tearing);
         let info = adapter.get_info();
         tracing::info!(
             ?format,
@@ -1844,12 +1849,8 @@ impl App {
         if self.view.is_some() {
             return Ok(());
         }
-        let (canvas, video_context) = Canvas::open(
-            event_loop,
-            &self.runtime,
-            &self.instance,
-            self.playback.acceleration,
-        )?;
+        let (canvas, video_context) =
+            Canvas::open(event_loop, &self.runtime, &self.instance, self.playback)?;
         // The connection needs no more than the device, so it does not wait for what draws.
         if let Some(broker) = self.broker.take() {
             let options = connection::Options {

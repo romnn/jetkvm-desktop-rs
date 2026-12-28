@@ -7,18 +7,25 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
+use crate::discovery::Kind;
 use crate::hid::{AbsoluteCoordinate, ClientMessage, KeyUsage, Modifiers, MouseButtons};
 
 /// Reports the queue holds at most; more means the device has stopped taking input.
 pub(super) const QUEUE_LIMIT: usize = 256;
 
-/// The shortest time between a pointer report and a pointer move after it, 60 moves a second.
+/// The shortest time between a pointer report and a pointer move after it to a JetKVM, 60 moves a second.
 ///
 /// Firmware 0.5.12 writes every pointer report to USB in order, through a queue that never
 /// merges them, and it took about 43 a second while busy with its own Tailscale and 4K video,
 /// against the 110 moves a second of a fast sweep; the moves left over replayed late.
 /// 60 a second matches the stream's frame rate, so no position the picture could show is lost.
-pub(super) const MOTION_INTERVAL: Duration = Duration::from_micros(16_667);
+const JETKVM_MOTION_INTERVAL: Duration = Duration::from_micros(16_667);
+
+/// The same to a computer, which enters every report at once, so that the position is fresh when its screen
+/// is captured.
+///
+/// A mouse can report 1000 times a second, of which no display shows more than a part.
+const COMPUTER_MOTION_INTERVAL: Duration = Duration::from_millis(4);
 
 /// How long after its press a key that is still held here is pressed again, once the device no
 /// longer holds it.
@@ -42,8 +49,10 @@ const HOLD_LIMIT: Duration = Duration::from_millis(200);
 ///
 /// The session's handles admit reports from the app's thread and its task hands them to
 /// SCTP, so a report waits in no other queue on its way.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct HidQueue {
+    /// The shortest time between a pointer report and a pointer move after it.
+    motion_interval: Duration,
     waiting: Mutex<Waiting>,
     /// Wakes the session's task when a report was admitted or refused.
     admitted: Notify,
@@ -66,7 +75,7 @@ struct Waiting {
     reported: Vec<KeyUsage>,
     /// When SCTP took the last pointer report.
     pointer_sent: Option<Instant>,
-    /// When the move the last flush held back for [`MOTION_INTERVAL`] may go out.
+    /// When the move the last flush held back may go out.
     held_until: Option<Instant>,
 }
 
@@ -123,15 +132,15 @@ impl Waiting {
         }
     }
 
-    /// When the waiting move may go out, if a move waits alone for [`MOTION_INTERVAL`] to pass
-    /// since the last pointer report.
+    /// When the waiting move may go out, if a move waits alone for `interval` to pass since the last
+    /// pointer report.
     ///
     /// A move with a report behind it goes at once, so a press or a key is never held back.
-    fn motion_due(&self) -> Option<Instant> {
+    fn motion_due(&self, interval: Duration) -> Option<Instant> {
         let lone_motion = self.reports.len() == 1 && self.reports.front().is_some_and(|q| q.motion);
         self.pointer_sent
             .filter(|_| lone_motion)
-            .map(|sent| sent + MOTION_INTERVAL)
+            .map(|sent| sent + interval)
     }
 }
 
@@ -155,6 +164,17 @@ pub(super) struct InputState {
 const MODIFIER_USAGES: std::ops::RangeInclusive<u8> = 0xE0..=0xE7;
 
 impl HidQueue {
+    pub(super) fn new(kind: Kind) -> Self {
+        Self {
+            motion_interval: match kind {
+                Kind::JetKvm => JETKVM_MOTION_INTERVAL,
+                Kind::Computer => COMPUTER_MOTION_INTERVAL,
+            },
+            waiting: Mutex::default(),
+            admitted: Notify::new(),
+        }
+    }
+
     /// Queues `message` after the reports already waiting, once the HID handshake opened
     /// the queue; earlier reports are dropped, as the device would ignore them.
     ///
@@ -258,8 +278,8 @@ impl HidQueue {
         self.waiting.lock().open = false;
     }
 
-    /// Hands waiting reports to `write` in order until it refuses one or a move must wait
-    /// for [`MOTION_INTERVAL`] to pass at `now`, and returns whether any was taken.
+    /// Hands waiting reports to `write` in order until it refuses one or a move must still wait at `now`,
+    /// and returns whether any was taken.
     ///
     /// `delivered` advances with each report `write` takes.
     ///
@@ -277,7 +297,10 @@ impl HidQueue {
         // Only a move held for its interval wakes the session; one SCTP refused waits for SCTP.
         waiting.held_until = None;
         while let Some(front) = waiting.reports.front() {
-            if let Some(due) = waiting.motion_due().filter(|&due| now < due) {
+            if let Some(due) = waiting
+                .motion_due(self.motion_interval)
+                .filter(|&due| now < due)
+            {
                 waiting.held_until = Some(due);
                 break;
             }
@@ -407,8 +430,8 @@ mod tests {
     }
 
     /// Returns a queue the HID handshake opened, with the handshake already taken by SCTP.
-    fn open_queue(delivered: &mut InputState) -> HidQueue {
-        let queue = HidQueue::default();
+    fn open_queue(kind: Kind, delivered: &mut InputState) -> HidQueue {
+        let queue = HidQueue::new(kind);
         queue.push_front(ClientMessage::Handshake);
         queue.open();
         let result: Result<bool, std::convert::Infallible> =
@@ -435,7 +458,7 @@ mod tests {
         let up = MouseButtons::default();
         let down = up.with(MouseButtons::PRIMARY, true);
         let mut delivered = InputState::default();
-        let queue = open_queue(&mut delivered);
+        let queue = open_queue(Kind::JetKvm, &mut delivered);
 
         // Down at A, then moves to B and C with the button held
         queue.admit(pointer(0.1, 0.1, down));
@@ -459,11 +482,11 @@ mod tests {
         );
         // The hover waits one interval behind the release, and then nothing is left to send.
         assert_that!(
-            take_all(&queue, &mut delivered, now + MOTION_INTERVAL),
+            take_all(&queue, &mut delivered, now + JETKVM_MOTION_INTERVAL),
             eq(&vec![pointer(0.5, 0.5, up).encode()])
         );
         assert_that!(
-            take_all(&queue, &mut delivered, now + MOTION_INTERVAL),
+            take_all(&queue, &mut delivered, now + JETKVM_MOTION_INTERVAL),
             is_empty()
         );
     }
@@ -472,55 +495,60 @@ mod tests {
     /// change sends the waiting move and itself at once, so a click lands where it was made.
     #[test]
     fn moves_are_paced_and_clicks_are_not() {
-        let up = MouseButtons::default();
-        let down = up.with(MouseButtons::PRIMARY, true);
-        let mut delivered = InputState::default();
-        let queue = open_queue(&mut delivered);
-        let start = Instant::now();
+        for (kind, interval) in [
+            (Kind::JetKvm, JETKVM_MOTION_INTERVAL),
+            (Kind::Computer, COMPUTER_MOTION_INTERVAL),
+        ] {
+            let up = MouseButtons::default();
+            let down = up.with(MouseButtons::PRIMARY, true);
+            let mut delivered = InputState::default();
+            let queue = open_queue(kind, &mut delivered);
+            let start = Instant::now();
 
-        // The first move goes at once.
-        queue.admit(pointer(0.1, 0.1, up));
-        assert_that!(
-            take_all(&queue, &mut delivered, start),
-            eq(&vec![pointer(0.1, 0.1, up).encode()])
-        );
+            // The first move goes at once.
+            queue.admit(pointer(0.1, 0.1, up));
+            assert_that!(
+                take_all(&queue, &mut delivered, start),
+                eq(&vec![pointer(0.1, 0.1, up).encode()])
+            );
 
-        // Moves inside the interval merge and wait for its end.
-        queue.admit(pointer(0.2, 0.2, up));
-        queue.admit(pointer(0.3, 0.3, up));
-        let soon = start + Duration::from_millis(5);
-        assert_that!(take_all(&queue, &mut delivered, soon), is_empty());
-        assert_that!(queue.held_until(), some(eq(start + MOTION_INTERVAL)));
+            // Moves inside the interval merge and wait for its end.
+            queue.admit(pointer(0.2, 0.2, up));
+            queue.admit(pointer(0.3, 0.3, up));
+            let soon = start + interval / 2;
+            assert_that!(take_all(&queue, &mut delivered, soon), is_empty());
+            assert_that!(queue.held_until(), some(eq(start + interval)));
 
-        // Refused by SCTP when it is due, the held move waits for SCTP, without a wake-up of its
-        // own that would spin the session; once SCTP takes it, it goes out.
-        let next = start + MOTION_INTERVAL;
-        let result: Result<bool, std::convert::Infallible> =
-            queue.flush(&mut delivered, next, |_| Ok(false));
-        assert_that!(result, ok(eq(false)));
-        assert_that!(queue.held_until(), none());
-        assert_that!(
-            take_all(&queue, &mut delivered, next),
-            eq(&vec![pointer(0.3, 0.3, up).encode()])
-        );
+            // Refused by SCTP when it is due, the held move waits for SCTP, without a wake-up of its
+            // own that would spin the session; once SCTP takes it, it goes out.
+            let next = start + interval;
+            let result: Result<bool, std::convert::Infallible> =
+                queue.flush(&mut delivered, next, |_| Ok(false));
+            assert_that!(result, ok(eq(false)));
+            assert_that!(queue.held_until(), none());
+            assert_that!(
+                take_all(&queue, &mut delivered, next),
+                eq(&vec![pointer(0.3, 0.3, up).encode()])
+            );
 
-        // A press right after a move sends both at once, in order.
-        queue.admit(pointer(0.4, 0.4, up));
-        queue.admit(pointer(0.4, 0.4, down));
-        assert_that!(
-            take_all(&queue, &mut delivered, next + Duration::from_millis(1)),
-            eq(&vec![
-                pointer(0.4, 0.4, up).encode(),
-                pointer(0.4, 0.4, down).encode(),
-            ])
-        );
-        assert_that!(queue.held_until(), none());
+            // A press right after a move sends both at once, in order.
+            queue.admit(pointer(0.4, 0.4, up));
+            queue.admit(pointer(0.4, 0.4, down));
+            assert_that!(
+                take_all(&queue, &mut delivered, next + Duration::from_millis(1)),
+                eq(&vec![
+                    pointer(0.4, 0.4, up).encode(),
+                    pointer(0.4, 0.4, down).encode(),
+                ])
+            );
+            assert_that!(queue.held_until(), none());
+        }
     }
 
     /// Reports from before the HID handshake are dropped, as the device would ignore them.
     #[test]
     fn reports_before_the_handshake_are_dropped() {
-        let queue = HidQueue::default();
+        let queue = HidQueue::new(Kind::JetKvm);
         queue.admit(ClientMessage::KeypressKeepAlive);
         assert_that!(
             take_all(&queue, &mut InputState::default(), Instant::now()),
@@ -535,7 +563,7 @@ mod tests {
         let up = MouseButtons::default();
         let down = up.with(MouseButtons::PRIMARY, true);
         let mut delivered = InputState::default();
-        let queue = open_queue(&mut delivered);
+        let queue = open_queue(Kind::JetKvm, &mut delivered);
         queue.admit(pointer(0.25, 0.75, down));
         queue.admit(ClientMessage::Keypress {
             key: KeyUsage(0xE1),
@@ -567,7 +595,7 @@ mod tests {
     #[test]
     fn refused_reports_stay_queued() {
         let mut delivered = InputState::default();
-        let queue = open_queue(&mut delivered);
+        let queue = open_queue(Kind::JetKvm, &mut delivered);
         queue.admit(ClientMessage::Keypress {
             key: KeyUsage(0x04),
             pressed: true,
@@ -588,7 +616,7 @@ mod tests {
     #[test]
     fn a_full_queue_ends_the_session() {
         let mut delivered = InputState::default();
-        let queue = open_queue(&mut delivered);
+        let queue = open_queue(Kind::JetKvm, &mut delivered);
         for _ in 0..QUEUE_LIMIT {
             queue.admit(ClientMessage::KeypressKeepAlive);
         }
@@ -626,7 +654,7 @@ mod tests {
         let [lost, held] = [0x04, 0x05].map(KeyUsage);
         let keep_alive = ClientMessage::KeypressKeepAlive.encode();
         let mut delivered = InputState::default();
-        let queue = open_queue(&mut delivered);
+        let queue = open_queue(Kind::JetKvm, &mut delivered);
         queue.admit(keypress(lost, true));
         queue.admit(keypress(held, true));
         let start = Instant::now();
@@ -659,7 +687,7 @@ mod tests {
         let millis = Duration::from_millis;
         for still_held in [true, false] {
             let mut delivered = InputState::default();
-            let queue = open_queue(&mut delivered);
+            let queue = open_queue(Kind::JetKvm, &mut delivered);
             queue.admit(keypress(shift, true));
             queue.admit(keypress(key, true));
             let start = Instant::now();
@@ -724,7 +752,7 @@ mod tests {
             (keypress(shift, false), Vec::new()),
         ] {
             let mut delivered = InputState::default();
-            let queue = open_queue(&mut delivered);
+            let queue = open_queue(Kind::JetKvm, &mut delivered);
             let start = Instant::now();
             let admit = |message, after| {
                 queue.waiting.lock().admit(message, start + millis(after));
