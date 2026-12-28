@@ -171,7 +171,9 @@ impl<'a> Picker<'a> {
     /// Goes to the list with the connections there are now, and looks for them.
     fn look_again(&mut self) {
         self.dialog = None;
-        let Listed { targets, problem } = self.config.connections();
+        let Listed {
+            targets, problem, ..
+        } = self.config.connections();
         self.machines.problem = problem.map(|err| {
             // What a parser found is several lines, which belong in the log.
             tracing::error!("the paired computers are missing: {err:#}");

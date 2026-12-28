@@ -327,6 +327,8 @@ pub struct Place {
 #[derive(Debug)]
 pub struct Listed {
     pub targets: Vec<Target>,
+    /// The keys that a code made known, also those that the settings have too.
+    pub paired: Vec<PublicKey>,
     /// Why those that only a code paired are missing.
     pub problem: Option<eyre::Report>,
 }
@@ -422,7 +424,11 @@ impl Config {
             }
             targets.push(target);
         }
-        Listed { targets, problem }
+        Listed {
+            targets,
+            paired: paired.iter().map(|computer| computer.key).collect(),
+            problem,
+        }
     }
 
     /// Finds the connection called `text`, or else the paired computer, or else the one to the
@@ -1017,6 +1023,9 @@ mod tests {
         ];
         let expected = expected.map(|(name, key)| (name.to_owned(), Some(key)));
         expect_that!(listed(&config), container_eq(expected));
+        // One of them can be forgotten, and stays known by the settings.
+        let paired_keys = config.connections().paired;
+        expect_that!(paired_keys, container_eq([own, paired, another]));
 
         let office = computer(
             &["office.example.ts.net", "office.lan:9000"],
