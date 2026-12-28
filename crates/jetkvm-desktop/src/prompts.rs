@@ -11,12 +11,17 @@ use crate::side::theme::{Face, Palette};
 const CALL: f32 = 2.0;
 const LET_GO: f32 = 48.0;
 
-/// Says why there is no picture, with the button that helps, if `remedy` names one; returns whether
-/// it was clicked.
-pub fn absence(context: &egui::Context, absence: &Absence, remedy: Option<&str>) -> bool {
+/// Says why there is no picture, with a button for each of the `offers`, which `label` names; returns
+/// the one that was clicked.
+pub fn absence<T>(
+    context: &egui::Context,
+    absence: &Absence,
+    offers: impl IntoIterator<Item = T>,
+    label: impl Fn(&T) -> &'static str,
+) -> Option<T> {
     let palette = Palette::of(egui::Theme::Dark);
     let screen = context.content_rect();
-    let mut clicked = false;
+    let mut clicked = None;
     egui::Area::new(Id::unique("absence"))
         .order(Order::Middle)
         .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
@@ -25,13 +30,15 @@ pub fn absence(context: &egui::Context, absence: &Absence, remedy: Option<&str>)
             ui.vertical_centered(|ui| {
                 line(ui, absence.headline, Face::Medium, 20.0, palette.ink);
                 line(ui, &absence.text, Face::Regular, 13.0, palette.quiet);
-                if let Some(remedy) = remedy {
+                for offer in offers {
                     ui.add_space(10.0);
                     let text = egui::text::LayoutJob::single_section(
-                        remedy.to_owned(),
+                        label(&offer).to_owned(),
                         Face::Regular.format(13.0, palette.accent),
                     );
-                    clicked = ui.add(egui::Button::new(text).frame(false)).clicked();
+                    if ui.add(egui::Button::new(text).frame(false)).clicked() {
+                        clicked = Some(offer);
+                    }
                 }
             });
         });

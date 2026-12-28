@@ -53,6 +53,7 @@ jetkvm-desktop office
 
 The viewer finds out by itself whether OS Services answers there, at port 8080, or a JetKVM, at port 80.
 It asks each time it connects, so the computer may still be off when you start the viewer.
+When a connection fails, **Choose Another Computer** below the reason leads to the list.
 
 **A JetKVM that is not in your Tailscale network** goes by the address of its web page:
 

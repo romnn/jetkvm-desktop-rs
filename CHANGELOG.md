@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **From a connection that fails back to the list:** below the reason, such as a mistyped name, the viewer
+  offers **Choose Another Computer**.
+
 ## v1.0.0
 
 - **A native window that shows another computer's screen,** directly or through a JetKVM, and sends

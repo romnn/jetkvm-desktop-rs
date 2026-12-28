@@ -118,6 +118,9 @@ struct Options {
     /// neither, and looks at no sound device.
     #[arg(long)]
     no_audio: bool,
+    /// Lists the machines although there is an address, for [`start_with_list`].
+    #[arg(long, hide = true, overrides_with = "list")]
+    list: bool,
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -295,7 +298,7 @@ fn run(mut options: Options) -> eyre::Result<()> {
         Some(Command::Machine(options)) => machine::command::run(&options, &config, &runtime),
         // Looked up only here, so a `JETKVM_ADDRESS` set for the window cannot fail a subcommand.
         None => {
-            let address = options.address.take();
+            let address = options.address.take().filter(|_| !options.list);
             let mut target = address.map(|address| config.find(&address)).transpose()?;
             if let Some(direct) = options.direct.take() {
                 target = target.map(|target| config.beside(target, direct));
@@ -369,6 +372,27 @@ pub fn end(failed: bool) -> ! {
     unsafe {
         libc::_exit(i32::from(failed))
     }
+}
+
+/// Starts the app once more, as this one was started but with the list of machines, once a viewer has
+/// closed.
+///
+/// The list never comes back in the same process, as some of a viewer lasts as long as that:
+///
+/// - With OpenGL, the list and the viewer draw through one context, and wgpu panics when a surface goes
+///   while a thread compiles shaders, as one of the viewer's may.
+/// - GNOME tells only one receiver on winit's connection about dropped files, and the viewer's has no end.
+/// - On a Mac, neither the menu nor the watcher for Caps Lock has one.
+///
+/// # Errors
+///
+/// Fails when the program does not start, such as when an update has moved it.
+pub fn start_with_list() -> std::io::Result<()> {
+    std::process::Command::new(std::env::current_exe()?)
+        .arg("--list")
+        .args(std::env::args_os().skip(1))
+        .spawn()?;
+    Ok(())
 }
 
 /// Where the device's own state comes from.
@@ -480,6 +504,26 @@ mod tests {
         ] {
             let options = Options::try_parse_from([&["jetkvm-desktop"], arguments].concat())?;
             expect_that!(options.config, some(eq("file.toml")), "{arguments:?}");
+        }
+        Ok(())
+    }
+
+    /// The way back to the list keeps what the viewer was started with, also when it is taken again.
+    #[gtest]
+    fn the_list_opens_with_the_same_arguments() -> eyre::Result<()> {
+        let started = [
+            "-c",
+            "file.toml",
+            "--direct",
+            "office",
+            "--",
+            "jetkvm.local",
+        ];
+        for list in [["--list"].as_slice(), &["--list", "--list"]] {
+            let options = Options::try_parse_from([&["jetkvm-desktop"], list, &started].concat())?;
+            expect_that!(options.list, eq(true));
+            expect_that!(options.config, some(eq("file.toml")));
+            expect_that!(options.address, some(eq("jetkvm.local")));
         }
         Ok(())
     }

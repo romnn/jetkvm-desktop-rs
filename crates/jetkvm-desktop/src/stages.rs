@@ -1,7 +1,7 @@
 //! The app in its one event loop: the window that asks for the machine, unless one is named, and then
 //! the viewer.
 
-use color_eyre::eyre;
+use color_eyre::eyre::{self, WrapErr as _};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use winit::application::ApplicationHandler;
@@ -46,10 +46,18 @@ pub fn run(
         failure: None,
     };
     event_loop.run_app(&mut stages)?;
+    let mut leads_to_list = false;
     if let Stage::View(viewer) = stages.stage {
+        leads_to_list = viewer.app.leads_to_list();
         viewer.close(runtime);
     }
-    stages.failure.map_or(Ok(()), Err)
+    if let Some(failure) = stages.failure {
+        return Err(failure);
+    }
+    if leads_to_list {
+        crate::start_with_list().wrap_err("the list of computers did not open")?;
+    }
+    Ok(())
 }
 
 struct Stages<'a> {
