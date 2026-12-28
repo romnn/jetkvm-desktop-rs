@@ -38,6 +38,8 @@ pub enum Reason {
     Wrong,
     /// The computer shows none now: there was none, or its time or its tries are over.
     NoneShown,
+    /// The computer did not answer, so the code may still be valid.
+    NoAnswer,
 }
 
 /// What came of forgetting a computer.
@@ -68,6 +70,9 @@ pub enum PairFailure {
     /// The computer shows no code now.
     #[error("the computer shows no code now")]
     NoneShown,
+    /// Nothing answers at any of its addresses, for this reason.
+    #[error("{0}")]
+    NoAnswer(String),
     /// Anything else, in words for the user.
     #[error("{0}")]
     Other(String),

@@ -92,7 +92,12 @@ Write the address of the computer as `direct` instead.
 
 This viewer and `office` do not know each other yet.
 Show a code there, and type it here.
-After **Cancel**, the viewer says **Not paired**, and <kbd>Reconnect</kbd> asks again.
+After **Cancel**, the viewer says **Not paired**, and <kbd>Pair</kbd> asks again.
+
+### "office does not answer"
+
+Look whether `office` is awake and in the same network, then enter the code again.
+If it is no longer valid, the viewer says so, and you show another one there.
 
 ### "Not paired with office"
 

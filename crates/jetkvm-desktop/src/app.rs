@@ -1010,7 +1010,7 @@ impl App {
     /// Carries out what the user chose in the viewer.
     fn act(&mut self, event_loop: &ActiveEventLoop, choice: Choice) {
         match choice {
-            Choice::Reconnect | Choice::TakeBack => self.reconnect(self.shown_way()),
+            Choice::Reconnect | Choice::Pair | Choice::TakeBack => self.reconnect(self.shown_way()),
             Choice::LogIn(entered) => {
                 if let Status::PasswordRequired { password, .. } = &mut self.statuses.jetkvm {
                     answer(password, entered);
@@ -1228,6 +1228,7 @@ impl App {
             let remedy = self.remedy();
             let text = remedy.as_ref().map(|remedy| match remedy {
                 Choice::Power(_) => "Press Power Button…",
+                Choice::Pair => "Pair",
                 Choice::TakeBack => "Take Back",
                 _ => "Reconnect",
             });
@@ -1264,15 +1265,15 @@ impl App {
             Status::Stopped {
                 reconnect: Some(_), ..
             }
-            | Status::NotPaired {
-                reconnect: Some(_), ..
-            }
             | Status::AnotherKey {
                 reconnect: Some(_), ..
             }
             | Status::Occupied {
                 take_over: Some(_), ..
             } => Some(Choice::Reconnect),
+            Status::NotPaired {
+                reconnect: Some(_), ..
+            } => Some(Choice::Pair),
             Status::TakenOver {
                 take_back: Some(_), ..
             } => Some(Choice::TakeBack),
@@ -1306,6 +1307,8 @@ fn fresh(feed: &Feed, now: Instant) -> Option<&SystemState> {
 /// What the user chose in the viewer.
 enum Choice {
     Reconnect,
+    /// Asks for the code of the computer.
+    Pair,
     /// Reconnects in the place of the one who took over.
     TakeBack,
     /// Answers the dialog.

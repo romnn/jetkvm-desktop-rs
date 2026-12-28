@@ -247,6 +247,10 @@ impl Pairing {
         let again = match failure {
             PairFailure::WrongCode => Again::Reason(Reason::Wrong),
             PairFailure::NoneShown => Again::Reason(Reason::NoneShown),
+            PairFailure::NoAnswer(reason) => {
+                tracing::warn!(%reason, "the computer to pair with does not answer");
+                Again::Reason(Reason::NoAnswer)
+            }
             PairFailure::Other(text) => Again::Failure(sentence(&text)),
         };
         self.typed.clear();
@@ -297,8 +301,11 @@ impl Pairing {
 
         // In the colors of the question, whatever the theme of the window that it is in
         ui.visuals_mut().text_cursor.stroke = Stroke::new(1.5, palette.accent);
+        // Without the keyboard, a caret would only say that digits arrive here.
+        let has_keyboard = ui.input(|input| input.focused);
+        let caret = shown.cursor_range.filter(|_| has_keyboard);
+        let caret = caret.map(|range| range.primary.index.0);
         // A dot stands for each digit that is still to come.
-        let caret = shown.cursor_range.map(|range| range.primary.index.0);
         let glyphs = whole.rows.iter().flat_map(|row| &row.glyphs);
         for (index, glyph) in glyphs.enumerate() {
             let slot = glyph.logical_rect().translate(place.min.to_vec2());
@@ -345,6 +352,9 @@ impl Pairing {
             Some(Again::Reason(Reason::NoneShown)) => {
                 let text = format!("No code is valid now. Show one on {name}.");
                 (text, palette.trouble_ink)
+            }
+            Some(Again::Reason(Reason::NoAnswer)) => {
+                (format!("{name} does not answer."), palette.trouble_ink)
             }
             Some(Again::Failure(text)) => (text.clone(), palette.trouble_ink),
         };

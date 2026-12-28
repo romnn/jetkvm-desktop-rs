@@ -116,6 +116,9 @@ impl Dialog {
             None => {}
             Some(Ok(key)) => {
                 self.exchange = None;
+                // This frame may stay for as long as the viewer takes to open, and no answer counts
+                // any more.
+                let _ = self.question.show(context, &self.about.name, palette);
                 return Some(Outcome::Paired(key));
             }
             Some(Err(failure)) => {

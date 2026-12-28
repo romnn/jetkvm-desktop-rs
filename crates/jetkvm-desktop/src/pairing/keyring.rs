@@ -7,7 +7,7 @@ use color_eyre::eyre;
 use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::pairing::viewer::Occupied;
 use jetkvm_desktop_client::pairing::{KeyPair, Name, Paired, PublicKey};
-use jetkvm_desktop_client::session::{self, Acquaintance, Expected};
+use jetkvm_desktop_client::session::{self, Acquaintance, ConnectError, Expected};
 use tokio::task::JoinHandle;
 
 use super::{Folder, Forgotten, KnownBy, KnownKey, PairFailure, PairOptions, PairedComputer};
@@ -172,6 +172,12 @@ impl Keyring {
         let paired = session::pair(options).await.map_err(|err| match err {
             session::PairError::WrongCode => PairFailure::WrongCode,
             session::PairError::NoCode => PairFailure::NoneShown,
+            session::PairError::Connect(
+                err @ (ConnectError::NotFound(_)
+                | ConnectError::Resolve { .. }
+                | ConnectError::Connect(_)
+                | ConnectError::Timeout),
+            ) => PairFailure::NoAnswer(error_chain(&err)),
             session::PairError::Connect(err) => PairFailure::Other(error_chain(&err)),
         })?;
         let computer = PairedComputer {
@@ -210,4 +216,30 @@ fn own_name() -> Name {
     let (name, _) = host.split_once('.').unwrap_or((&host, ""));
     #[expect(clippy::expect_used, reason = "the text is short and has only letters")]
     Name::new(name).unwrap_or_else(|_| Name::new("viewer").expect("a name"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+
+    /// Where nobody listens, the code is not to blame.
+    #[gtest]
+    #[tokio::test]
+    async fn a_computer_that_is_off_gives_no_answer() -> googletest::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = gone.local_addr()?.to_string();
+        drop(gone);
+        let options = PairOptions {
+            addresses: vec![address.parse()?],
+            code: "12345678".parse()?,
+            replaces: None,
+        };
+        let paired = Keyring::for_test(folder.path(), Vec::new())
+            .pair(options)
+            .await;
+        expect_that!(paired, err(matches_pattern!(PairFailure::NoAnswer(_))));
+        Ok(())
+    }
 }

@@ -108,7 +108,7 @@ fn settings() -> KnownBy {
 }
 
 /// What the start window asks, with the text typed there.
-fn asked_at_the_start() -> [(&'static str, Question, &'static str); 8] {
+fn asked_at_the_start() -> [(&'static str, Question, &'static str); 9] {
     let mut failed = Question::pair(None);
     if let Question::Pair(pairing) = &mut failed {
         let text = "the computer cannot save this viewer, as its disk is full";
@@ -120,6 +120,7 @@ fn asked_at_the_start() -> [(&'static str, Question, &'static str); 8] {
         ("code-connecting", Question::pair(None), "4821 5093"),
         ("code-wrong", Question::pair(Some(Reason::Wrong)), ""),
         ("code-none", Question::pair(Some(Reason::NoneShown)), ""),
+        ("code-no-answer", Question::pair(Some(Reason::NoAnswer)), ""),
         ("code-failed", failed, ""),
         ("forget", Question::Forget(KnownBy::Code), ""),
         ("forget-declared", Question::Forget(settings()), ""),
