@@ -88,8 +88,8 @@ laptop = "pair_u7Xc…"
   The viewer resolves what the user typed or chose once, to a JetKVM or a computer with its key, and every
   later attempt and question is about that one.
 - **An address in the viewer's `paired.toml` belongs to one computer, the last that proved its key there.**
-  Only such addresses are saved, by a pairing and by each session, and what was typed or found beside them is
-  not.
+  Only such addresses are saved, each as one host and port, and what was typed or found beside them is not.
+  Any signed answer counts, in a pairing, for a session, and also when somebody else has the place.
   Where a computer proves its key at an address that another entry has, the address moves.
   The other entry stays, also without any, and the search finds that computer by its key.
   Each keeps its four latest.
@@ -321,7 +321,7 @@ The viewer:
    Only a signed answer ends this: where something else answers, or somebody who cannot prove the key, the
    next address has its turn, in a pairing too.
    Where any known computer would do, the first that names its key is the expected one from then on, for the
-   other addresses and for the next attempts.
+   other addresses and for the next attempts, and what a stranger answered before is over.
    The viewer says "This may not be office" only when the computer is at none.
    A router can give the address of a computer to another one.
    So once the computer has proved its key, the viewer does not look for it any more where something else
