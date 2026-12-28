@@ -366,7 +366,7 @@ mod tests {
 
     /// Every question names the device or the machine, and a destructive one says what is lost.
     #[test]
-    fn questions_name_the_device_and_the_risk() -> googletest::Result<()> {
+    fn questions_name_the_device_and_the_risk() {
         let address = "192.168.1.50";
         let questions: Vec<String> = power(Some(Extension::Atx), &["nas"])
             .offers()
@@ -397,6 +397,5 @@ mod tests {
                 ],
             ]
         );
-        Ok(())
     }
 }

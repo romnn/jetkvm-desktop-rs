@@ -1287,7 +1287,7 @@ mod tests {
                 password_file,
                 ..Self::route(address, direct, &data)?
             };
-            Self::follow(route, data)
+            Ok(Self::follow(route, data))
         }
 
         /// Connects as the viewer whose own files are in `data`.
@@ -1296,7 +1296,8 @@ mod tests {
             direct: Option<SocketAddr>,
             data: TempDir,
         ) -> googletest::Result<Self> {
-            Self::follow(Self::route(address.into(), direct, &data)?, data)
+            let route = Self::route(address.into(), direct, &data)?;
+            Ok(Self::follow(route, data))
         }
 
         /// Returns the way of a viewer that knows every computer here.
@@ -1320,7 +1321,7 @@ mod tests {
         }
 
         /// Connects by this route, for which `data` has the viewer's own files.
-        fn follow(route: Route, data: TempDir) -> googletest::Result<Self> {
+        fn follow(route: Route, data: TempDir) -> Self {
             let (sender, events) = unbounded_channel();
             let preference = watch::Sender::default();
             let needs_h264 = watch::Sender::new(false);
@@ -1348,7 +1349,7 @@ mod tests {
             });
             let mut connections = JoinSet::new();
             connections.spawn(run(options, VideoContext::software(), window));
-            Ok(Self {
+            Self {
                 events,
                 hardware: None,
                 offers: Vec::new(),
@@ -1359,7 +1360,7 @@ mod tests {
                 decoder_panics,
                 connections,
                 data,
-            })
+            }
         }
 
         /// Waits for an event, and keeps one that says something of the JetKVM.
@@ -1869,7 +1870,7 @@ mod tests {
             key: None,
             keyring: keyring.clone(),
         };
-        let mut app = App::follow(route, data)?;
+        let mut app = App::follow(route, data);
         let not_paired = |event| match event {
             UserEvent::Status(_, Status::NotPaired { reason, reconnect }) => {
                 Some((reason, reconnect))
@@ -1936,7 +1937,7 @@ mod tests {
             key: Some(keyring.known(old)),
             keyring: keyring.clone(),
         };
-        let mut app = App::follow(route, data)?;
+        let mut app = App::follow(route, data);
         let (known, reconnect) = app
             .next(|event| match event {
                 UserEvent::Status(_, Status::AnotherKey { known, reconnect }) => {
