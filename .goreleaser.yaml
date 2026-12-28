@@ -25,7 +25,6 @@ builds:
           - x86_64-pc-windows-gnu
           - aarch64-pc-windows-gnullvm
       env:
-          # Read on Linux only; FFmpeg is a Linux dependency.
           - JETKVM_DESKTOP_FFMPEG_CACHE={{ .Env.PWD }}/target/ffmpeg/release
           # The oldest macOS the binaries start on, the first one for Apple silicon.
           # Without it, zig picks a newer one of its own.
@@ -56,7 +55,8 @@ changelog:
 homebrew_casks:
     - name: *bin
       ids: [*bin]
-      description: "Shows and controls another computer, with or without a JetKVM."
+      description: "Shows and controls another computer, with or without a JetKVM"
+      homepage: https://github.com/romnn/jetkvm-desktop-rs
       custom_block: |
           os macos: "darwin", linux: "linux"
 
@@ -84,5 +84,5 @@ homebrew_casks:
 release:
     draft: false
     extra_files:
-        # The FFmpeg source the Linux binaries were built from, as its licence asks.
+        # The FFmpeg source the Linux and Windows binaries were built from, as its licence asks.
         - glob: target/ffmpeg/release/x86_64-unknown-linux-gnu/*/ffmpeg-*.tar.xz

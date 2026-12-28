@@ -8,6 +8,8 @@ mod audio;
 mod clipboard;
 mod config;
 mod connection;
+#[cfg(windows)]
+mod error_window;
 mod graphics;
 mod guest;
 mod hud;
@@ -245,13 +247,27 @@ fn main() -> eyre::Result<()> {
         .display_location_section(false)
         .display_env_section(false)
         .install()?;
+    let options = Options::parse();
+    // A command of a script has nobody to close a window.
+    #[cfg(windows)]
+    let shows_errors = options.command.is_none();
+    let result = run(options);
+    #[cfg(windows)]
+    if let Err(report) = &result
+        && shows_errors
+    {
+        error_window::show(report);
+    }
+    end(result.report() != ExitCode::SUCCESS)
+}
+
+fn run(mut options: Options) -> eyre::Result<()> {
     // tungstenite logs the signaling upgrade request at trace level, and with it the login
     // cookie, so its handshake never logs.
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "info".into())
         .add_directive("tungstenite::handshake::client=off".parse()?);
     tracing_subscriber::fmt().with_env_filter(filter).init();
-    let mut options = Options::parse();
     let config = Config::read(options.config.take())?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -268,7 +284,7 @@ fn main() -> eyre::Result<()> {
         }
     };
     runtime.shutdown_timeout(QUIT_PATIENCE);
-    end(result.report() != ExitCode::SUCCESS)
+    result
 }
 
 impl Options {

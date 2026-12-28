@@ -29,6 +29,11 @@ const PATIENCE: Duration = Duration::from_secs(3);
 /// How long Tailscale has to list the computers of the tailnet.
 const LIST_PATIENCE: Duration = Duration::from_secs(5);
 
+/// Keeps Windows from opening a console window for a program, as the viewer has no console to
+/// share after a double click.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// How many machines of a network are asked at the same time.
 /// macOS lets a program have no more than 256 connections and files open.
 const AT_ONCE: usize = 64;
@@ -222,6 +227,8 @@ impl Tailnet {
             let mut command = Command::new(program);
             command.args(["status", "--json"]);
             command.stdin(Stdio::null()).kill_on_drop(true);
+            #[cfg(windows)]
+            command.creation_flags(CREATE_NO_WINDOW);
             match tokio::time::timeout(LIST_PATIENCE, command.output()).await {
                 Ok(Ok(output)) if output.status.success() => {
                     return serde_json::from_slice(&output.stdout)

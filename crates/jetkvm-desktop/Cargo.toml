@@ -56,6 +56,9 @@ winit = "0.30.13"
 [lints]
 workspace = true
 
+[build-dependencies]
+embed-manifest = "1.5.1"
+
 [dev-dependencies]
 googletest = "0.14.4"
 indoc = "2.0.8"
@@ -118,4 +121,5 @@ windows = { version = "0.62.2", features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
     "Win32_System_Console",
+    "Win32_UI_WindowsAndMessaging",
 ] }
