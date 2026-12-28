@@ -301,14 +301,17 @@ fn own_address_to_the_internet() -> Option<Ipv4Addr> {
 /// Those of containers and virtual machines take turns after it, as nothing answers at most of their
 /// addresses, which takes longest.
 fn in_order(networks: Vec<(Ipv4Addr, u8)>, to_internet: Option<Ipv4Addr>) -> Vec<Ipv4Addr> {
-    // A network with two interfaces here is in it once.
-    let mut order = BTreeSet::new();
+    let mut order = Vec::new();
     for (address, prefix) in networks {
         let waits = !around(address, prefix).any(|address| Some(address) == to_internet);
         let places = around(address, prefix).enumerate();
         order.extend(places.map(|(place, address)| (waits, place, address)));
     }
-    order.into_iter().map(|(_, _, address)| address).collect()
+    order.sort_unstable();
+    // Networks can overlap, as with two interfaces here in one.
+    let mut asked = BTreeSet::new();
+    let order = order.into_iter().map(|(_, _, address)| address);
+    order.filter(|address| asked.insert(*address)).collect()
 }
 
 /// Returns the addresses of the network that `address` is in, or the 254 around it where the
@@ -521,6 +524,13 @@ mod tests {
         expect_that!(first(home), container_eq(expected));
         let expected = [[172, 17, 0, 1], [192, 168, 122, 1], [172, 17, 0, 2]];
         expect_that!(first(others), container_eq(expected));
+
+        // One network can be a part of another, where they count their addresses differently.
+        let part = in_order(
+            vec![(Ipv4Addr::new(192, 168, 7, 200), 25), (cable, 24)],
+            None,
+        );
+        expect_that!(part, len(eq(254)));
 
         // With a VPN for everything, or without a router
         let addresses = in_order(networks, None);

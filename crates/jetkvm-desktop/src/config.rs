@@ -4,11 +4,9 @@
 //! The app saves there what the user changes in the side window, and leaves the rest of the file
 //! as it is.
 
-use std::cell::LazyCell;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{ErrorKind, Write as _};
-use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
 use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
@@ -353,7 +351,13 @@ impl Config {
         let connections = contents.connections.values();
         let declared = connections.filter_map(|connection| connection.computer()?.key);
         // A file that was only found may be someone else's, who must not name whom to trust.
-        let declared: Vec<_> = declared.filter(|_| !found_locally).collect();
+        let mut declared: Vec<_> = declared.collect();
+        if found_locally && !declared.is_empty() {
+            tracing::warn!(
+                "the keys of computers count only in your own settings file or one named with -c"
+            );
+            declared.clear();
+        }
         Self {
             keyring: Keyring::new(folder.clone(), declared, &path),
             path,
@@ -403,7 +407,7 @@ impl Config {
         let read = self.folder.paired();
         let connections = self.contents.connections.iter();
         let mut targets: Vec<_> = connections
-            .map(|(name, connection)| self.connection(name, connection, &&read))
+            .map(|(name, connection)| self.connection(name, connection, &read))
             .collect();
         let (paired, problem) = match read {
             Ok(paired) => (paired, None),
@@ -454,11 +458,17 @@ impl Config {
 
     fn look_up(&self, text: &str) -> eyre::Result<Target> {
         let connections = &self.contents.connections;
-        // Read only where it takes the list, as nothing else has to wait for the disk or for a broken one.
-        let read = LazyCell::new(|| self.folder.paired());
         if let Some((name, connection)) = connections.get_key_value(text) {
+            // Nothing else has to wait for the disk, or for a list that is broken.
+            let needs_list = connection.computer().is_some() && self.declared(connection).is_none();
+            let read = if needs_list {
+                self.folder.paired()
+            } else {
+                Ok(Vec::new())
+            };
             return Ok(self.connection(name, connection, &read));
         }
+        let read = self.folder.paired();
         let paired = read.as_deref().unwrap_or_default();
         let mut called = paired
             .iter()
@@ -469,7 +479,7 @@ impl Config {
             }
             return Ok(self.computer(computer));
         }
-        let address = match (text.parse::<DeviceAddress>(), &*read) {
+        let address = match (text.parse::<DeviceAddress>(), &read) {
             (Ok(address), _) => address,
             // It may be the name of a computer in the list, which cannot be read.
             (Err(_), Err(broken)) => eyre::bail!("{broken:#}"),
@@ -492,7 +502,8 @@ impl Config {
         if let Some((name, connection)) = found {
             return Ok(self.connection(name, connection, &read));
         }
-        let whom = self.whom_at(&address, &read);
+        let whom = self.declared_at(&address);
+        let whom = whom.unwrap_or_else(|| self.paired_at(&address, &read));
         let address = match &whom {
             Whom::Computer(_) | Whom::Unclear(_) => address.of_os_services(),
             Whom::Anybody | Whom::JetKvm => address,
@@ -508,15 +519,16 @@ impl Config {
     pub fn beside(&self, target: Target, direct: DeviceAddress) -> Target {
         let own = target.route.direct.as_ref();
         let own = own.filter(|goal| goal.addresses.iter().any(|own| direct.leads_to(own)));
-        let read = LazyCell::new(|| self.folder.paired());
-        let whom = match own {
-            Some(goal) => goal.whom.clone(),
-            None => match (self.whom_at(&direct, &read), &*read) {
-                (Whom::Anybody | Whom::JetKvm, Ok(_)) => Whom::Computer(None),
-                (Whom::Anybody | Whom::JetKvm, Err(broken)) => unreadable(broken),
+        let own = own.map(|goal| goal.whom.clone());
+        let whom = own.or_else(|| self.declared_at(&direct));
+        let whom = whom.unwrap_or_else(|| {
+            let read = self.folder.paired();
+            match (self.paired_at(&direct, &read), read) {
+                (Whom::Anybody, Ok(_)) => Whom::Computer(None),
+                (Whom::Anybody, Err(broken)) => unreadable(&broken),
                 (whom, _) => whom,
-            },
-        };
+            }
+        });
         let addresses = target.route.main.addresses.into_iter();
         let route = Route {
             // Its name so far may be the address of the JetKVM, which is not what is paired.
@@ -552,7 +564,7 @@ impl Config {
             known.is_some_and(|known| known.key == computer.key)
         });
         match declared {
-            Some((name, connection)) => self.connection(name, connection, &&Ok(Vec::new())),
+            Some((name, connection)) => self.connection(name, connection, &Ok(Vec::new())),
             None => self.computer(computer),
         }
     }
@@ -565,25 +577,29 @@ impl Config {
     }
 
     /// Returns whom the connection called `name` means by its `computer`: the one with the key that the
-    /// settings have, or else the one that is `paired` at an address of it.
+    /// settings have, or else the one that is paired at an address of it.
     fn meant(
         &self,
         name: &str,
         computer: &Computer,
         declared: Option<KnownKey>,
-        read: &impl Deref<Target = Read>,
+        read: &Read,
     ) -> Whom {
         if declared.is_some() {
             return Whom::Computer(declared);
         }
-        let paired = match &**read {
-            Ok(paired) => paired,
-            Err(broken) => return unreadable(broken),
-        };
-        let mut there = paired.iter().filter(|paired| {
-            let mut addresses = computer.addresses.iter();
-            addresses.any(|address| paired.is_at(address))
-        });
+        match read {
+            Ok(paired) => self.one_of(paired, name, &computer.addresses),
+            Err(broken) => unreadable(broken),
+        }
+    }
+
+    /// Returns the one of the `paired` computers that is at the `addresses` of what is called `name`, and
+    /// chooses none where several are.
+    fn one_of(&self, paired: &[PairedComputer], name: &str, addresses: &[DeviceAddress]) -> Whom {
+        let is_there =
+            |computer: &&PairedComputer| addresses.iter().any(|address| computer.is_at(address));
+        let mut there = paired.iter().filter(is_there);
         match (there.next(), there.next()) {
             (Some(one), Some(other)) => Whom::Unclear(format!(
                 "{name} has addresses of {} and of {}, and `key` in the settings decides which of the two \
@@ -594,45 +610,52 @@ impl Config {
         }
     }
 
-    /// Returns whom the settings and the paired computers have at this address.
-    fn whom_at(&self, address: &DeviceAddress, read: &impl Deref<Target = Read>) -> Whom {
-        let connections = self.contents.connections.iter();
-        let named = connections.filter(|(_, connection)| {
-            let computer = connection.computer();
-            computer.is_some_and(|computer| computer.is_at(address))
-        });
-        let named: Vec<_> = named.collect();
-        let mut declared = named
-            .iter()
+    /// Returns the computer that the settings declare at this address, if they do.
+    fn declared_at(&self, address: &DeviceAddress) -> Option<Whom> {
+        let mut declared = self
+            .computers_at(address)
             .filter_map(|(name, connection)| Some((name, self.declared(connection)?)));
-        if let Some((name, known)) = declared.next() {
-            return match declared.find(|(_, other)| *other != known) {
-                Some((other, _)) => Whom::Unclear(format!(
-                    "the connections {name:?} and {other:?} have different keys for {address}, start one of \
-                     them by its name"
-                )),
-                None => Whom::Computer(Some(known)),
-            };
-        }
-        match &**read {
-            Ok(paired) => match paired.iter().find(|computer| computer.is_at(address)) {
-                Some(computer) => Whom::Computer(Some(self.keyring.known(computer.key))),
-                None if named.is_empty() => Whom::Anybody,
-                None => Whom::Computer(None),
-            },
-            // It may be a JetKVM, and a computer that answers there is refused.
-            Err(_) if named.is_empty() => Whom::Anybody,
+        let (name, known) = declared.next()?;
+        Some(match declared.find(|(_, other)| *other != known) {
+            Some((other, _)) => Whom::Unclear(format!(
+                "the connections {name:?} and {other:?} have different keys for {address}, start one of \
+                 them by its name"
+            )),
+            None => Whom::Computer(Some(known)),
+        })
+    }
+
+    /// Returns whom an address leads to for which the settings have no key.
+    fn paired_at(&self, address: &DeviceAddress, read: &Read) -> Whom {
+        // It may be a JetKVM where nothing names it, and a computer that answers there is refused as long
+        // as the list cannot be read.
+        let is_computer = self.computers_at(address).next().is_some();
+        match read {
+            Ok(paired) => {
+                let name = address.to_string();
+                match self.one_of(paired, &name, std::slice::from_ref(address)) {
+                    Whom::Computer(None) if !is_computer => Whom::Anybody,
+                    whom => whom,
+                }
+            }
+            Err(_) if !is_computer => Whom::Anybody,
             Err(broken) => unreadable(broken),
         }
     }
 
-    /// Returns the target of a connection in the file.
-    fn connection(
+    /// Returns the connections whose computer is at this address.
+    fn computers_at(
         &self,
-        name: &str,
-        connection: &Connection,
-        read: &impl Deref<Target = Read>,
-    ) -> Target {
+        address: &DeviceAddress,
+    ) -> impl Iterator<Item = (&String, &Connection)> {
+        self.contents.connections.iter().filter(|(_, connection)| {
+            let computer = connection.computer();
+            computer.is_some_and(|computer| computer.is_at(address))
+        })
+    }
+
+    /// Returns the target of a connection in the file.
+    fn connection(&self, name: &str, connection: &Connection, read: &Read) -> Target {
         let to_computer = |computer: &Computer| Goal {
             addresses: computer.addresses.clone(),
             whom: self.meant(name, computer, self.declared(connection), read),
@@ -1125,9 +1148,7 @@ mod tests {
             direct = "attic"
         "#};
         let config = Config::for_test(&text, data.path())?;
-        // It comes from this program, so that only its content is wrong.
-        config.folder.forget(&own)?;
-        std::fs::write(data.path().join("paired.toml"), "computers = 7")?;
+        config.folder.break_list()?;
 
         let known = config.connections();
         expect_that!(known.targets, len(eq(3)));

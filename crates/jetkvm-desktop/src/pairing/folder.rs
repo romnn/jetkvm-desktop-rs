@@ -44,13 +44,12 @@ pub struct PairedComputer {
 }
 
 impl PairedComputer {
-    /// Whether it was the last one that proved its key at this address.
+    /// Whether it was the last one that proved its key where this address leads.
     pub fn is_at(&self, address: &DeviceAddress) -> bool {
-        let mut addresses = self.addresses.iter();
-        addresses.any(|own| address.leads_to(own) || own.leads_to(address))
+        self.addresses().iter().any(|own| address.leads_to(own))
     }
 
-    /// Returns where OS Services on it was.
+    /// Returns where it proved its key, each of which is one port of a host.
     pub fn addresses(&self) -> Vec<DeviceAddress> {
         let addresses = self.addresses.iter().cloned();
         addresses.map(DeviceAddress::of_os_services).collect()
@@ -134,6 +133,19 @@ impl Folder {
         Ok(std::fs::write(self.path(KEY), pair.to_text().as_bytes())?)
     }
 
+    /// Puts something that is no list in the place of the paired computers.
+    #[cfg(test)]
+    pub fn break_list(&self) -> eyre::Result<()> {
+        // The file that this makes has the right permissions.
+        let computer = PairedComputer {
+            name: Name::new("office")?,
+            key: KeyPair::generate().public(),
+            addresses: Vec::new(),
+        };
+        self.save(computer, None)?;
+        Ok(std::fs::write(self.path(PAIRED), "computers = 7")?)
+    }
+
     /// Returns the computers that a code paired.
     ///
     /// # Errors
@@ -168,6 +180,7 @@ impl Folder {
         self.change(|computers| {
             computers.retain_mut(|old| {
                 if old.key == computer.key {
+                    old.addresses.retain(|address| !computer.is_at(address));
                     computer.addresses.append(&mut old.addresses);
                     return false;
                 }
@@ -187,16 +200,7 @@ impl Folder {
     ///
     /// Fails when the file is broken, which this does not change, or cannot be written.
     pub fn remember(&self, key: &PublicKey, address: &DeviceAddress) -> eyre::Result<()> {
-        let computers = self.paired()?;
-        let has_it = computers.iter().find(|computer| computer.is_at(address));
-        let is_news = match has_it {
-            Some(computer) => computer.key != *key,
-            None => computers.iter().any(|computer| computer.key == *key),
-        };
-        if is_news {
-            self.change(|computers| proved(computers, key, address))?;
-        }
-        Ok(())
+        self.change(|computers| proved(computers, key, address))
     }
 
     /// Forgets the computer with this key, and returns whether it was there.
@@ -212,7 +216,7 @@ impl Folder {
         })
     }
 
-    /// Changes the list in one step for every process.
+    /// Changes the list in one step for every process, and leaves the file alone where nothing changes.
     fn change<T>(&self, change: impl FnOnce(&mut Vec<PairedComputer>) -> T) -> eyre::Result<T> {
         let path = self.path(PAIRED);
         let write = || -> eyre::Result<T> {
@@ -220,7 +224,11 @@ impl Folder {
             let lock = private::create_file(&self.path(LOCK))?;
             lock.lock()?;
             let mut computers = self.paired()?;
+            let before = computers.clone();
             let output = change(&mut computers);
+            if computers == before {
+                return Ok(output);
+            }
             let text = toml_edit::ser::to_string_pretty(&Contents { computers })?;
             let mut file = NamedTempFile::new_in(folder)?;
             file.write_all(HEADING.as_bytes())?;
@@ -263,17 +271,16 @@ impl Folder {
 
 /// Gives `address` to the computer with this key, and takes it from any other.
 fn proved(computers: &mut [PairedComputer], key: &PublicKey, address: &DeviceAddress) {
-    for PairedComputer {
-        key: own,
-        addresses,
-        ..
-    } in computers
-    {
-        addresses.retain(|other| !address.leads_to(other) && !other.leads_to(address));
-        if own == key {
-            addresses.insert(0, address.clone());
-            addresses.truncate(ADDRESSES);
+    for computer in computers {
+        if computer.key != *key {
+            computer.addresses.retain(|own| {
+                let own = own.clone().of_os_services();
+                !address.leads_to(&own)
+            });
+        } else if !computer.is_at(address) {
+            computer.addresses.insert(0, address.clone());
         }
+        computer.addresses.truncate(ADDRESSES);
     }
 }
 
@@ -463,6 +470,12 @@ mod tests {
         for address in ["office:8080", "a", "b", "c", "d", "c:8080"] {
             folder.remember(&office.key, &address.parse()?)?;
         }
+        // Another port of the same computer is another place.
+        let ports = [computer("web", "nas:80")?, computer("other", "nas:8080")?];
+        for computer in &ports {
+            folder.save(computer.clone(), None)?;
+        }
+        expect_that!(folder.paired()?.get(2..), some(container_eq(ports)));
         // One that no code paired stays unknown.
         folder.remember(&KeyPair::generate().public(), &"laptop".parse()?)?;
         // Another computer has the address now, and later one that only the settings know.
@@ -476,7 +489,7 @@ mod tests {
         });
         expect_that!(
             kept.collect::<Vec<_>>(),
-            elements_are![eq("d c a"), eq("b")]
+            elements_are![eq("d c a"), eq("b"), eq("nas:80"), eq("nas:8080")]
         );
         Ok(())
     }
@@ -514,7 +527,15 @@ mod tests {
                 scope.spawn(|| folder.save(computer.clone(), None));
             }
         });
-        expect_that!(folder.paired()?, len(eq(8)));
+        let paired = folder.paired()?;
+        expect_that!(paired, len(eq(8)));
+        // All of them were at one address, which the last one has.
+        let last = paired.last().map(|computer| computer.key);
+        let there = paired
+            .iter()
+            .filter(|computer| !computer.addresses.is_empty());
+        let there: Vec<_> = there.map(|computer| Some(computer.key)).collect();
+        expect_that!(there, elements_are![eq(&last)]);
         Ok(())
     }
 

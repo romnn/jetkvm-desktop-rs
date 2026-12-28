@@ -76,6 +76,9 @@ pub struct Acquaintance {
     pub known: Vec<PublicKey>,
     /// Whom to replace at the computer, who said there that they are connected.
     pub take_over: Option<Occupied>,
+    /// The one place where the computer has proved its key, which an attempt to connect fills in, also when
+    /// somebody else is connected there.
+    pub proved_at: Option<DeviceAddress>,
 }
 
 /// Whom to pair with.
@@ -100,7 +103,7 @@ pub enum PairError {
     /// The code is wrong, or somebody sits in between.
     #[error("the code is wrong")]
     WrongCode {
-        /// Where the code did not fit.
+        /// The address of [`PairOptions`] where the code did not fit.
         at: DeviceAddress,
     },
     /// The computer has no code that is valid.
@@ -116,7 +119,7 @@ pub enum PairError {
 pub struct PairedAt {
     /// Its key and what it calls itself.
     pub computer: Paired,
-    /// The address of [`PairOptions`] where it proved that it knows the code.
+    /// The one place where it proved that it knows the code.
     pub address: DeviceAddress,
 }
 
@@ -137,9 +140,14 @@ pub async fn pair(options: PairOptions<'_>) -> Result<PairedAt, PairError> {
     let mut candidates = Candidates::new(&destination, None);
     loop {
         let opened = candidates.next().await?;
-        let address = opened.address.clone();
+        let (address, device) = (opened.address.clone(), opened.device.clone());
         match pair_with(opened, &options).await {
-            Ok(computer) => return Ok(PairedAt { computer, address }),
+            Ok(computer) => {
+                return Ok(PairedAt {
+                    computer,
+                    address: device.into(),
+                });
+            }
             Err(Refused::WrongCode) => return Err(PairError::WrongCode { at: address }),
             Err(Refused::Connect(err)) => candidates.pass_over(address, err),
         }

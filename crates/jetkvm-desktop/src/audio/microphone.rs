@@ -682,7 +682,7 @@ mod tests {
                     .iter()
                     .map(|computer| computer.key.public())
                     .collect(),
-                take_over: None,
+                ..Acquaintance::default()
             };
             let mut device = Device::start(DeviceOptions {
                 computer,

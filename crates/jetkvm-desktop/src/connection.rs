@@ -424,8 +424,8 @@ impl Link<'_> {
         let request = match &finding {
             Finding::NotPaired { forgotten } => Request::Code {
                 partner: partner(match self.goal.whom.key() {
-                    Some(known) if *forgotten => Before::Same(known.key),
-                    _ => Before::Nothing,
+                    Some(known) => Before::Same(known.key),
+                    None => Before::Nothing,
                 }),
                 forgotten: *forgotten,
             },
@@ -654,17 +654,13 @@ impl Link<'_> {
         })?;
         // The user has what they started, and a session that ends later asks nobody.
         self.cause = Cause::Itself;
-        match session.computer() {
-            Some(key) => {
-                let keyring = &self.shared.keyring;
-                keyring.remember(key, session.address().clone());
-                // Those belong to something else now, whose answer says nothing when this computer is gone
-                // for a while.
-                let addresses = &mut self.goal.addresses;
-                addresses.retain(|address| !session.passed_over().contains(address));
-            }
-            None => self.goal.whom = Whom::JetKvm,
+        if session.kind() == Kind::JetKvm {
+            self.goal.whom = Whom::JetKvm;
         }
+        // At these, somebody else answered before this computer proved its key.
+        // Their answers would say nothing about it when it is gone for a while.
+        let addresses = &mut self.goal.addresses;
+        addresses.retain(|address| !session.passed_over().contains(address));
         let (audio_settings, settings) = oneshot::channel();
         let output = Arc::new(DecoderOutput::default());
         let media = Media {
@@ -1802,6 +1798,7 @@ mod tests {
                 own: Some(Arc::clone(own)),
                 known: vec![KEY.public()],
                 take_over: replaces,
+                ..Acquaintance::default()
             },
             codecs: VideoCodecs {
                 h265: true,
@@ -1906,6 +1903,38 @@ mod tests {
         Ok(())
     }
 
+    /// An address belongs to the computer that proves its key there, also while somebody else has its place.
+    #[gtest]
+    #[tokio::test]
+    async fn an_occupied_computer_has_its_address() -> googletest::Result<()> {
+        let (mut device, [laptop, tablet]) = strict(["laptop", "tablet"], None).await?;
+        let _laptop = another_viewer(&device, &laptop, None).await?;
+        within(device.accept()).await?;
+        let data = files_with(&tablet)?;
+        let folder = Folder::for_test(data.path());
+        let address = DeviceAddress::from(Endpoint::from(device.address()));
+        let before = PairedComputer {
+            name: Name::new("attic")?,
+            key: KeyPair::generate().public(),
+            addresses: vec![address],
+        };
+        folder.save(before, None).or_fail()?;
+
+        let _app = App::with(Endpoint::from(device.address()), None, data);
+        within(async {
+            while folder
+                .paired()
+                .or_fail()?
+                .iter()
+                .any(|it| !it.addresses.is_empty())
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok(())
+        })
+        .await?
+    }
+
     /// Who chooses the JetKVM just as they agree to replace somebody replaces nobody, and is asked again.
     #[gtest]
     #[tokio::test]
@@ -1953,10 +1982,7 @@ mod tests {
         let address = DeviceAddress::from(Endpoint::from(device.address()));
         let broken = || -> googletest::Result<TempDir> {
             let data = files_with(&KeyPair::generate())?;
-            Folder::for_test(data.path())
-                .forget(&KEY.public())
-                .or_fail()?;
-            std::fs::write(data.path().join("paired.toml"), "computers = 7")?;
+            Folder::for_test(data.path()).break_list().or_fail()?;
             Ok(data)
         };
         let failed = |event| match event {

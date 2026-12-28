@@ -422,6 +422,35 @@ async fn the_first_known_computer_is_the_one() -> googletest::Result<()> {
     Ok(())
 }
 
+/// What a stranger says before a known computer answers is over with that: a failure is then the known
+/// one's.
+#[gtest]
+#[tokio::test]
+async fn a_stranger_does_not_speak_for_a_known_computer() -> googletest::Result<()> {
+    let stranger = start(Computer::default()).await?;
+    let forgetful = start(Computer {
+        viewers: Some(HashMap::new()),
+        ..Computer::default()
+    })
+    .await?;
+    let mut viewer = viewer();
+    viewer.known.extend(forgetful.key());
+    let destination = Destination {
+        addresses: vec![address_of(&stranger)?, address_of(&forgetful)?],
+        expected: Expected::Computer(None),
+    };
+    let mut options = options(destination, &viewer);
+    let (video, _) = std::sync::mpsc::sync_channel(1);
+    let refused = Session::connect(&mut options, video, None).await;
+    expect_that!(
+        refused.err().or_fail()?,
+        matches_pattern!(ConnectError::Ended(eq(&CloseReason::NotKnown)))
+    );
+    let expected = Expected::Computer(forgetful.key());
+    expect_that!(options.destination.expected, eq(expected));
+    Ok(())
+}
+
 /// Who only says that they have the key gets neither the viewer nor the last word.
 #[gtest]
 #[tokio::test]
@@ -445,8 +474,11 @@ async fn who_cannot_prove_a_key_is_passed_over() -> googletest::Result<()> {
         addresses: addresses.to_vec(),
         expected: Expected::Computer(office.key()),
     };
-    let (session, _events) = connect(options(destination, &viewer)).await?;
-    expect_that!(session.address(), eq(at_office));
+    let mut options = options(destination, &viewer);
+    let (video, _) = std::sync::mpsc::sync_channel(1);
+    let (session, _events) = Session::connect(&mut options, video, None).await?;
+    expect_that!(session.computer(), eq(office.key()));
+    expect_that!(options.acquaintance.proved_at, some(eq(at_office)));
     Ok(())
 }
 

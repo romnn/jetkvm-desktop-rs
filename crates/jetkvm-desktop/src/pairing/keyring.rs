@@ -64,7 +64,8 @@ impl Keyring {
         self.folder.key()
     }
 
-    /// Connects as this viewer, with the keys that it takes where these `options` lead.
+    /// Connects as this viewer, with the keys that it takes where these `options` lead, and remembers where a
+    /// computer proved its key.
     ///
     /// # Errors
     ///
@@ -88,6 +89,11 @@ impl Keyring {
         }
         // Its future is large and runs once, so it lives on the heap instead of in every caller's future.
         let connected = Box::pin(Session::connect(options, video, audio)).await;
+        if let Expected::Computer(Some(key)) = options.destination.expected
+            && let Some(address) = options.acquaintance.proved_at.take()
+        {
+            self.remember(key, address);
+        }
         connected.map_err(|err| match broken {
             Some(broken) if matches!(err, ConnectError::NotPaired) => Failure::Files(broken),
             _ => Failure::NoSession(err),
@@ -116,7 +122,7 @@ impl Keyring {
     }
 
     /// Remembers that the computer with this key proved it at `address`.
-    pub fn remember(&self, key: PublicKey, address: DeviceAddress) {
+    fn remember(&self, key: PublicKey, address: DeviceAddress) {
         self.on_disk(move |keyring| {
             let remembered = keyring.folder.remember(&key, &address);
             if let Err(err) = &remembered {

@@ -543,7 +543,6 @@ pub struct Session {
     kind: Kind,
     /// The key of a computer.
     computer: Option<PublicKey>,
-    address: DeviceAddress,
     passed_over: Vec<DeviceAddress>,
     commands: mpsc::UnboundedSender<Command>,
     /// Asks for a keyframe, once however often it is asked before the task sends the request.
@@ -624,8 +623,8 @@ impl Session {
     /// Without `audio`, the offer has neither.
     ///
     /// What the attempt learns and uses up stays in the `options`, also after a failure: where any known
-    /// computer would do, they expect the one that it was about from then on, and the consent to replace
-    /// somebody is gone.
+    /// computer would do, they expect the one that it was about from then on, they say where that has proved
+    /// its key, and the consent to replace somebody is gone.
     ///
     /// # Errors
     ///
@@ -637,14 +636,20 @@ impl Session {
         audio: Option<SyncSender<EncodedAudio>>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<SessionEvent>), ConnectError> {
         let consent = options.acquaintance.take_over.take();
-        let (joined, expected, passed_over) = {
+        let (joined, expected, proved_at, passed_over) = {
             let mut candidates = Candidates::new(&options.destination, options.login.as_ref());
             let joined = candidates.join(options, consent, audio.as_ref()).await;
-            (joined, candidates.expected, candidates.passed_over)
+            let Candidates {
+                expected,
+                proved_at,
+                passed_over,
+                ..
+            } = candidates;
+            (joined, expected, proved_at, passed_over)
         };
         options.destination.expected = expected;
+        options.acquaintance.proved_at = proved_at;
         let Joined {
-            address,
             socket,
             setup,
             kind,
@@ -702,7 +707,6 @@ impl Session {
             Self {
                 kind,
                 computer,
-                address,
                 passed_over,
                 commands,
                 keyframe,
@@ -726,12 +730,6 @@ impl Session {
     #[must_use]
     pub fn computer(&self) -> Option<PublicKey> {
         self.computer
-    }
-
-    /// Returns the address of the [`Destination`] where this device answered.
-    #[must_use]
-    pub fn address(&self) -> &DeviceAddress {
-        &self.address
     }
 
     /// Returns the addresses of the [`Destination`] where something else answered before this device did.
@@ -885,7 +883,6 @@ impl Session {
         Self {
             kind: Kind::JetKvm,
             computer: None,
-            address: Endpoint::from(SocketAddr::from(([127, 0, 0, 1], 80))).into(),
             passed_over: Vec::new(),
             commands,
             keyframe: Arc::default(),
@@ -1913,7 +1910,10 @@ fn own_version() -> Version {
 
 /// A device that has introduced itself.
 struct Opened {
+    /// The one of the [`Destination`] that leads there.
     address: DeviceAddress,
+    /// Where it answered.
+    device: Endpoint,
     socket: WebSocket,
     /// Its first message.
     first: String,
@@ -1930,6 +1930,8 @@ struct Opened {
 struct Candidates<'a> {
     attempts: FuturesUnordered<BoxFuture<'a, (DeviceAddress, Result<Opened, ConnectError>)>>,
     expected: Expected,
+    /// Where the computer signed an answer.
+    proved_at: Option<DeviceAddress>,
     /// Where something else answered than what is expected.
     passed_over: Vec<DeviceAddress>,
     /// What went wrong with the first one that said it is the expected one.
@@ -1958,6 +1960,7 @@ impl<'a> Candidates<'a> {
         Self {
             attempts: attempts.collect(),
             expected: *expected,
+            proved_at: None,
             passed_over: Vec::new(),
             failure: None,
             unreachable: None,
@@ -2010,7 +2013,7 @@ impl<'a> Candidates<'a> {
     ) -> Result<Joined, ConnectError> {
         loop {
             let opened = self.next().await?;
-            let address = opened.address.clone();
+            let (address, device) = (opened.address.clone(), opened.device.clone());
             let known = match opened.kind {
                 Kind::JetKvm => Ok(None),
                 Kind::Computer => {
@@ -2021,19 +2024,24 @@ impl<'a> Candidates<'a> {
             };
             let joined = match known {
                 Ok(known) => {
-                    if let Some(known) = &known {
+                    if let Some(known) = &known
+                        && !matches!(self.expected, Expected::Computer(Some(_)))
+                    {
                         self.expected = Expected::Computer(Some(known.key));
+                        // It was about somebody else.
+                        self.failure = None;
                     }
                     join(opened, known, options, &mut consent, audio.cloned()).await
                 }
                 Err(err) => Err(err),
             };
             match joined {
-                // Only the right computer signs an answer, so nothing else ends the search for it.
-                Err(err) if !matches!(err, ConnectError::Occupied(_)) => {
-                    self.pass_over(address, err);
+                // Only the right computer signs an answer, and nothing else ends the search for it.
+                Ok(_) | Err(ConnectError::Occupied(_)) => {
+                    self.proved_at = Some(device.into());
+                    return joined;
                 }
-                joined => return joined,
+                Err(err) => self.pass_over(address, err),
             }
         }
     }
@@ -2051,7 +2059,6 @@ impl<'a> Candidates<'a> {
 
 /// A device that has answered the offer, and proved its key if it is a computer.
 struct Joined {
-    address: DeviceAddress,
     socket: WebSocket,
     setup: Setup,
     kind: Kind,
@@ -2074,7 +2081,6 @@ async fn join(
     audio: Option<SyncSender<EncodedAudio>>,
 ) -> Result<Joined, ConnectError> {
     let Opened {
-        address,
         mut socket,
         kind,
         mut setup,
@@ -2112,7 +2118,6 @@ async fn join(
             .await?;
     }
     Ok(Joined {
-        address,
         socket,
         setup,
         kind,
@@ -2150,6 +2155,7 @@ async fn open_at(address: &DeviceAddress, login: Option<&Login>) -> Result<Opene
     let (first, kind) = setup.step(introduction(&mut socket)).await?;
     Ok(Opened {
         address: address.clone(),
+        device,
         socket,
         first,
         kind,
@@ -2384,7 +2390,7 @@ mod tests {
         let acquaintance = Acquaintance {
             own: Some(Arc::new(KeyPair::generate())),
             known: vec![key.public()],
-            take_over: None,
+            ..Acquaintance::default()
         };
         let computer = Connection::new(key, Name::new("office")?, env!("CARGO_PKG_VERSION"));
         let listener = TcpListener::bind("127.0.0.1:0").await?;

@@ -116,7 +116,7 @@ async fn session(device: &mut Device) -> googletest::Result<(Client, Viewer)> {
     let acquaintance = Acquaintance {
         own: Some(Arc::new(KeyPair::generate())),
         known: device.key().into_iter().collect(),
-        take_over: None,
+        ..Acquaintance::default()
     };
     let mut client = Client::connect_as(acquaintance, &address, None).await?;
     let mut viewer = within(device.accept()).await?.or_fail()?;
