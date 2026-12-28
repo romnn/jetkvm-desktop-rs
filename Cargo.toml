@@ -78,6 +78,10 @@ str0m-proto = { git = "https://github.com/romnn/str0m", rev = "235f7b07094c16ef3
 [profile.dev.package.rubato]
 opt-level = 3
 
+# The tests of the pairing try a change of each character of its messages.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
 [profile.dev.package.fec-rs]
 opt-level = 3
 
