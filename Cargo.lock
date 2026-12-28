@@ -2320,6 +2320,7 @@ dependencies = [
  "embed_plist",
  "etcetera",
  "futures-util",
+ "gethostname",
  "googletest",
  "indoc",
  "jetkvm-desktop-cast",

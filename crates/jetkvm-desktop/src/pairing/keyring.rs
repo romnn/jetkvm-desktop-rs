@@ -1,0 +1,213 @@
+//! The key of this viewer and those it knows, from the settings and from its own folder together.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use color_eyre::eyre;
+use jetkvm_desktop_client::address::DeviceAddress;
+use jetkvm_desktop_client::pairing::viewer::Occupied;
+use jetkvm_desktop_client::pairing::{KeyPair, Name, Paired, PublicKey};
+use jetkvm_desktop_client::session::{self, Acquaintance, Expected};
+use tokio::task::JoinHandle;
+
+use super::{Folder, Forgotten, KnownBy, KnownKey, PairFailure, PairOptions, PairedComputer};
+use crate::connection::error_chain;
+
+/// The keys that this viewer has and knows.
+///
+/// It reads its folder anew each time, as another viewer may have paired meanwhile.
+#[derive(Debug, Clone)]
+pub struct Keyring {
+    folder: Folder,
+    /// The keys of computers in the settings.
+    declared: Vec<PublicKey>,
+    settings: PathBuf,
+}
+
+impl Keyring {
+    pub fn new(folder: Folder, declared: Vec<PublicKey>, settings: PathBuf) -> Self {
+        Self {
+            folder,
+            declared,
+            settings,
+        }
+    }
+
+    /// Returns one with its own folder at `path` that knows the computers with these keys.
+    #[cfg(test)]
+    pub fn for_test(path: &std::path::Path, declared: Vec<PublicKey>) -> Self {
+        Self::new(Folder::for_test(path), declared, "config.toml".into())
+    }
+
+    /// Returns the key pair of this viewer, which it makes when there is none yet.
+    ///
+    /// # Errors
+    ///
+    /// Fails when its file does not work.
+    pub fn own(&self) -> eyre::Result<Arc<KeyPair>> {
+        self.folder.key()
+    }
+
+    /// Returns the computers that a code paired.
+    ///
+    /// # Errors
+    ///
+    /// Fails when their file is broken or cannot be read.
+    pub fn paired(&self) -> eyre::Result<Vec<PairedComputer>> {
+        self.folder.paired()
+    }
+
+    /// Returns what a connection needs to be known where this is `expected`, and to replace whom the
+    /// user agreed to.
+    ///
+    /// What is broken is left out, as it may not matter there; [`Self::check`] says what it is.
+    pub async fn acquaintance(
+        &self,
+        expected: Expected,
+        take_over: Option<Occupied>,
+    ) -> Acquaintance {
+        if expected == Expected::JetKvm {
+            return Acquaintance::default();
+        }
+        let read = self.on_disk(|keyring| Ok((keyring.own(), keyring.paired())));
+        let (own, paired) = match read.await {
+            Ok(Ok((own, paired))) => (own.ok(), paired.unwrap_or_default()),
+            Ok(Err(_)) | Err(_) => (None, Vec::new()),
+        };
+        let paired = paired.into_iter();
+        let paired = paired.map(|computer| computer.key);
+        Acquaintance {
+            own,
+            known: self.declared.iter().copied().chain(paired).collect(),
+            take_over,
+        }
+    }
+
+    /// Finds out whether the files of this viewer work.
+    ///
+    /// # Errors
+    ///
+    /// Fails with what does not.
+    pub async fn check(&self) -> eyre::Result<()> {
+        let read = self.on_disk(|keyring| {
+            keyring.own()?;
+            keyring.paired()?;
+            Ok(())
+        });
+        read.await?
+    }
+
+    /// Returns the key that a code paired at one of these addresses.
+    pub async fn paired_at(&self, addresses: &[DeviceAddress]) -> Option<KnownKey> {
+        let addresses = addresses.to_vec();
+        let find = self.on_disk(move |keyring| Ok(keyring.at(&keyring.paired()?, &addresses)));
+        find.await.ok()?.ok()?
+    }
+
+    /// Returns the key of the first of these `computers` that was paired at one of the addresses.
+    pub fn at(
+        &self,
+        computers: &[PairedComputer],
+        addresses: &[DeviceAddress],
+    ) -> Option<KnownKey> {
+        let is_there = |computer: &&PairedComputer| {
+            let paired = computer.addresses();
+            let leads_there = |paired| addresses.iter().any(|address| address.leads_to(paired));
+            paired.iter().any(leads_there)
+        };
+        let PairedComputer { key, .. } = computers.iter().find(is_there)?;
+        Some(self.known(*key))
+    }
+
+    /// Returns `key` with what made it known, of which the settings count first.
+    pub fn known(&self, key: PublicKey) -> KnownKey {
+        let by = if self.declared.contains(&key) {
+            KnownBy::Settings {
+                file: self.settings.clone(),
+            }
+        } else {
+            KnownBy::Code
+        };
+        KnownKey { key, by }
+    }
+
+    /// Runs `work` where a slow disk keeps no session from the network.
+    ///
+    /// It is under way as soon as this returns, whether or not anybody waits for it.
+    fn on_disk<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Self) -> eyre::Result<T> + Send + 'static,
+    ) -> JoinHandle<eyre::Result<T>> {
+        let keyring = self.clone();
+        tokio::task::spawn_blocking(move || work(&keyring))
+    }
+
+    /// Makes this viewer and a computer known to each other, saves its key, and disconnects.
+    ///
+    /// It needs no window, asks for no video, and leaves whoever is connected there alone.
+    /// The key of a computer that has answered is saved also when nobody waits for this any more.
+    ///
+    /// # Errors
+    ///
+    /// Fails when there is no computer that knows the code, or its key cannot be saved.
+    pub async fn pair(&self, options: PairOptions) -> Result<Paired, PairFailure> {
+        let PairOptions {
+            addresses,
+            code,
+            replaces,
+        } = options;
+        // A list that is broken could not take the key, so it ends this before the computer knows us.
+        let own = self.on_disk(|keyring| {
+            keyring.paired()?;
+            keyring.own()
+        });
+        let own = own.await.map_err(eyre::Report::from).flatten();
+        let own = own.map_err(|err| failure(&err))?;
+        let options = session::PairOptions {
+            addresses: &addresses,
+            code: &code,
+            own: &own,
+            name: &own_name(),
+        };
+        let paired = session::pair(options).await.map_err(|err| match err {
+            session::PairError::WrongCode => PairFailure::WrongCode,
+            session::PairError::NoCode => PairFailure::NoneShown,
+            session::PairError::Connect(err) => PairFailure::Other(error_chain(&err)),
+        })?;
+        let computer = PairedComputer {
+            name: paired.name().clone(),
+            key: paired.key(),
+            addresses,
+        };
+        let saved = self.on_disk(move |keyring| keyring.folder.save(computer, replaces));
+        let saved = saved.await.map_err(eyre::Report::from).flatten();
+        saved.map_err(|err| failure(&err))?;
+        Ok(paired)
+    }
+
+    /// Forgets the key that a code made known.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the list of the paired computers cannot be read or saved.
+    pub fn forget(&self, key: &PublicKey) -> eyre::Result<Forgotten> {
+        self.folder.forget(key)?;
+        Ok(match self.known(*key).by {
+            KnownBy::Code => Forgotten::Removed,
+            KnownBy::Settings { file } => Forgotten::Settings { file },
+        })
+    }
+}
+
+fn failure(err: &eyre::Report) -> PairFailure {
+    PairFailure::Other(format!("{err:#}"))
+}
+
+/// What this viewer calls itself: the name of its computer, without the domain.
+fn own_name() -> Name {
+    let host = gethostname::gethostname();
+    let host = host.to_string_lossy();
+    let (name, _) = host.split_once('.').unwrap_or((&host, ""));
+    #[expect(clippy::expect_used, reason = "the text is short and has only letters")]
+    Name::new(name).unwrap_or_else(|_| Name::new("viewer").expect("a name"))
+}

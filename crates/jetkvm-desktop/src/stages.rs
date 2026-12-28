@@ -84,22 +84,18 @@ struct Viewer {
 impl Start<'_> {
     fn viewer(&self, target: Target) -> eyre::Result<Viewer> {
         let Target {
-            address,
-            direct,
-            password_file,
+            route,
             settings,
             place,
         } = target;
-        let options = self.options;
-        let preferences = options.preferences(settings, password_file, self.config)?;
+        let preferences = self.options.preferences(settings, self.config)?;
         let (changes, to_save) = mpsc::unbounded_channel();
         Ok(Viewer {
             app: App::new(
                 self.runtime.clone(),
                 self.instance.clone(),
                 self.proxy.clone(),
-                address,
-                direct,
+                route,
                 preferences,
                 changes,
             ),

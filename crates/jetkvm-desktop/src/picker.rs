@@ -96,7 +96,10 @@ impl<'a> Picker<'a> {
         instance: wgpu::Instance,
         proxy: EventLoopProxy<UserEvent>,
     ) -> Self {
-        let connections = config.connections();
+        let connections = config.connections().unwrap_or_else(|err| {
+            tracing::error!("the list leaves out what a code paired: {err:#}");
+            Vec::new()
+        });
         Self {
             config,
             machines: Machines::new(&connections),
@@ -309,7 +312,7 @@ impl Machines {
         let mut connected = self
             .connections
             .iter()
-            .flat_map(|connection| &connection.known.addresses);
+            .flat_map(|connection| connection.known.addresses());
         let is_known = connected.any(|address| {
             let mut found = std::iter::once(&machine.address).chain(&machine.by_name);
             found.any(|found| address.leads_to(found))
@@ -339,7 +342,7 @@ async fn search(connections: Vec<Known>, proxy: EventLoopProxy<UserEvent>) {
         }
     };
     let ask = async |(index, known): (usize, &Known)| {
-        let answers = known.addresses.iter().map(discovery::identify);
+        let answers = known.addresses().map(discovery::identify);
         let reachable = join_all(answers).await.iter().any(Option::is_some);
         tell(Finding::Connection { index, reachable });
     };
@@ -549,7 +552,8 @@ mod tests {
             let addresses = addresses.iter().map(|address| address.parse());
             Ok(Known {
                 name: name.into(),
-                addresses: addresses.collect::<std::result::Result<_, _>>()?,
+                jetkvm: None,
+                computer: addresses.collect::<std::result::Result<_, _>>()?,
                 key: None,
             })
         };

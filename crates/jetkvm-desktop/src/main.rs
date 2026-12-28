@@ -48,12 +48,12 @@ use tokio::sync::watch;
 use winit::event_loop::{DeviceEvents, EventLoop, EventLoopProxy};
 
 use crate::audio::SessionAudio;
-use crate::config::{Config, Settings};
+use crate::config::{Config, Settings, Target};
 use crate::connection::Status;
 use crate::guest::{Problem, TransferUpdate};
 use crate::machine::MenuPick;
 use crate::machine::command::MachineOptions;
-use crate::password_file::PasswordFile;
+use crate::pairing::Folder;
 use crate::pipeline::DecoderOutput;
 use crate::ways::Way;
 
@@ -79,6 +79,9 @@ struct Options {
     /// Without an address, a window lists the machines that it finds.
     #[arg(env = "JETKVM_ADDRESS")]
     address: Option<String>,
+    /// Prints the public key of this viewer and ends, for the settings of a computer that is to know it.
+    #[arg(long)]
+    print_key: bool,
     /// The address of OS Services on the computer behind the JetKVM, such as `office`, for a direct
     /// connection that the JetKVM stands in for whenever it fails; its port is 8080 unless the
     /// address names another.
@@ -271,7 +274,11 @@ fn run(mut options: Options) -> eyre::Result<()> {
         .unwrap_or_else(|_| "info".into())
         .add_directive("tungstenite::handshake::client=off".parse()?);
     tracing_subscriber::fmt().with_env_filter(filter).init();
-    let config = Config::read(options.config.take())?;
+    if options.print_key {
+        println!("{}", Folder::of_user()?.key()?.public());
+        return Ok(());
+    }
+    let config = Config::read(options.config.take(), Folder::of_user()?)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .thread_name("network")
@@ -284,7 +291,10 @@ fn run(mut options: Options) -> eyre::Result<()> {
             let address = options.address.take();
             let mut target = address.map(|address| config.find(&address)).transpose()?;
             if let Some(direct) = options.direct.take() {
-                target = target.map(|target| target.beside(direct));
+                target = target.map(|target| Target {
+                    route: target.route.beside(direct),
+                    ..target
+                });
             }
             stages::run(event_loop()?, target, &options, &config, &runtime)
         }
@@ -295,12 +305,7 @@ fn run(mut options: Options) -> eyre::Result<()> {
 
 impl Options {
     /// What the viewer is started with: the command line, or else these `settings` from the file.
-    fn preferences(
-        &self,
-        settings: Settings,
-        password_file: Option<PasswordFile>,
-        config: &Config,
-    ) -> eyre::Result<Preferences> {
+    fn preferences(&self, settings: Settings, config: &Config) -> eyre::Result<Preferences> {
         // A file that was only found may be someone else's, who must not get at the user's secrets.
         let trusted = !config.found_locally;
         let login_allowed = self.mqtt_broker.is_some() || trusted;
@@ -343,7 +348,6 @@ impl Options {
             muted: !audio.unwrap_or(true),
             scaling: scaling.unwrap_or_default(),
             cipher: cipher.unwrap_or_default(),
-            password_file,
             always_on_top: always_on_top.unwrap_or(false),
             side_window: side_window.unwrap_or(true),
             tv: tv.unwrap_or(false),
@@ -435,8 +439,6 @@ pub struct Preferences {
     pub scaling: Scaling,
     /// The SRTP cipher to ask the device for first.
     pub cipher: Cipher,
-    /// The file with the JetKVM's password.
-    pub password_file: Option<PasswordFile>,
     /// Whether the side window stays above other windows, until the user changes it.
     pub always_on_top: bool,
     /// Whether the side window opens with the viewer.
@@ -489,11 +491,11 @@ mod tests {
             ("share-clipboard-passwords = true", true, false),
         ] {
             std::fs::write(&path, text)?;
-            let mut config = Config::read(Some(path.clone()))?;
+            let mut config = Config::read(Some(path.clone()), Folder::for_test(folder.path()))?;
             config.found_locally = found_locally;
             let settings = config.find("192.168.1.50")?.settings;
             let options = Options::try_parse_from(["jetkvm-desktop"])?;
-            let preferences = options.preferences(settings, None, &config)?;
+            let preferences = options.preferences(settings, &config)?;
             expect_that!(
                 preferences.share_clipboard_passwords,
                 eq(shares),

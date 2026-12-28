@@ -599,8 +599,11 @@ impl Packets {
 mod tests {
     use color_eyre::eyre::OptionExt as _;
     use googletest::prelude::*;
-    use jetkvm_desktop_client::session::{Cipher, SessionOptions, VideoCodecs};
-    use jetkvm_desktop_device::{Device, DeviceOptions, Event};
+    use jetkvm_desktop_client::pairing::KeyPair;
+    use jetkvm_desktop_client::session::{
+        Acquaintance, Cipher, Destination, SessionOptions, VideoCodecs,
+    };
+    use jetkvm_desktop_device::{Computer, Device, DeviceOptions, Event};
     use serde_json::json;
     use tokio::sync::{mpsc, oneshot, watch};
 
@@ -672,6 +675,15 @@ mod tests {
     impl Trial {
         /// Starts a session with a computer, or with a JetKVM.
         async fn new(computer: bool) -> eyre::Result<Self> {
+            let computer = computer.then(Computer::default);
+            let acquaintance = Acquaintance {
+                own: Some(Arc::new(KeyPair::generate())),
+                known: computer
+                    .iter()
+                    .map(|computer| computer.key.public())
+                    .collect(),
+                take_over: None,
+            };
             let mut device = Device::start(DeviceOptions {
                 computer,
                 ..DeviceOptions::default()
@@ -679,7 +691,8 @@ mod tests {
             .await?;
             let (answer, answers) = watch::channel(json!({"enabled": true}));
             let options = SessionOptions {
-                address: device.address().to_string().parse()?,
+                destination: Destination::any(device.address().to_string().parse()?),
+                acquaintance,
                 codecs: VideoCodecs {
                     h265: true,
                     h264: true,

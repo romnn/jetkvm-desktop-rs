@@ -10,7 +10,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_client::hid::{ClientMessage, Modifiers, MouseButtons};
@@ -32,6 +31,7 @@ use winit::window::{Window, WindowId};
 
 use crate::audio::SessionAudio;
 use crate::audio::microphone::{Light, Microphone};
+use crate::config::Route;
 use crate::config::Settings;
 use crate::connection::{self, Answer, Status};
 use crate::guest::{self, ClipboardSync, Problem, Services, Transfer};
@@ -41,7 +41,6 @@ use crate::keymap;
 use crate::machine::{Machine, Picked};
 use crate::measure::{Counts, Latency, Meter, Shown, Timing, milliseconds};
 use crate::notices::{Message, Notices};
-use crate::password_file::PasswordFile;
 use crate::pipeline::{DecoderOutput, Fate, PictureReport, ReadyFrame};
 use crate::reach::{Drag, Reach};
 use crate::side::history::{History, Values};
@@ -70,10 +69,7 @@ pub struct App {
     /// Creates the windows' surfaces, also again when one is lost.
     instance: wgpu::Instance,
     proxy: EventLoopProxy<UserEvent>,
-    /// The address of the JetKVM, or of OS Services on a target without one.
-    address: DeviceAddress,
-    /// The address of OS Services on a target that has a JetKVM too.
-    direct: Option<DeviceAddress>,
+    route: Route,
     /// Which of the two the user wants.
     preference: watch::Sender<Preference>,
     /// How the connection on each way is doing.
@@ -152,8 +148,6 @@ pub struct App {
     scaling: Scaling,
     /// The SRTP cipher every session asks the device for first.
     cipher: Cipher,
-    /// The file with the JetKVM's password.
-    password_file: Option<PasswordFile>,
     /// What the current session's audio player reports.
     audio: Arc<SessionAudio>,
     /// The user's microphone, which is on only for the current session and while the side window is
@@ -244,8 +238,7 @@ impl App {
         runtime: tokio::runtime::Handle,
         instance: wgpu::Instance,
         proxy: EventLoopProxy<UserEvent>,
-        address: DeviceAddress,
-        direct: Option<DeviceAddress>,
+        route: Route,
         preferences: Preferences,
         changes: mpsc::UnboundedSender<Settings>,
     ) -> Self {
@@ -256,7 +249,6 @@ impl App {
             muted,
             scaling,
             cipher,
-            password_file,
             always_on_top,
             side_window,
             tv,
@@ -267,7 +259,7 @@ impl App {
             streaming.switch(true);
         }
         Self {
-            machine: Machine::new(address.clone(), &proxy),
+            machine: Machine::new(route.address(), &proxy),
             focused: false,
             clipboard: ClipboardSync::new(&runtime, proxy.clone(), share_clipboard_passwords),
             clipboard_problem: None,
@@ -277,9 +269,8 @@ impl App {
             runtime,
             instance,
             proxy,
-            address,
-            has_jetkvm: direct.is_some(),
-            direct,
+            has_jetkvm: route.direct.is_some(),
+            route,
             preference: watch::Sender::default(),
             statuses: ByWay {
                 direct: Status::Connecting { failure: None },
@@ -320,7 +311,6 @@ impl App {
             muted: Arc::new(AtomicBool::new(muted)),
             scaling,
             cipher,
-            password_file,
             audio: Arc::default(),
         }
     }
@@ -502,7 +492,7 @@ impl App {
 
     /// Returns how the two ways to the target are doing, where there are two.
     fn ways(&self) -> Option<Ways> {
-        self.direct.as_ref()?;
+        self.route.direct.as_ref()?;
         let preference = *self.preference.borrow();
         let state = |way| {
             WayState::of(
@@ -541,7 +531,7 @@ impl App {
             microphone: self.microphone.view(),
             scaling: self.scaling,
             decoder: self.shown().and_then(|picture| picture.backend),
-            address: self.address.to_string(),
+            address: self.route.address(),
             has_jetkvm: self.has_jetkvm,
             ways: self.ways(),
             device_problem: self
@@ -1639,11 +1629,9 @@ impl App {
         // The connection needs no more than the device, so it does not wait for what draws.
         if let Some(broker) = self.broker.take() {
             let options = connection::Options {
-                address: self.address.clone(),
-                direct: self.direct.clone(),
+                route: self.route.clone(),
                 preference: self.preference.subscribe(),
                 cipher: self.cipher,
-                password_file: self.password_file.take(),
                 broker,
                 audio: self.playback.audio.then(|| Arc::clone(&self.muted)),
                 tv: self.tv.link(),

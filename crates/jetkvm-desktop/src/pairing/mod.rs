@@ -3,14 +3,15 @@
 //! See [ADR 38](../../../../adr/0038-each-side-knows-the-other-by-its-key.md).
 
 mod folder;
+mod keyring;
 
 use std::path::PathBuf;
 
-use color_eyre::eyre;
 use jetkvm_desktop_client::address::DeviceAddress;
-use jetkvm_desktop_client::pairing::{Code, Paired, PublicKey};
+use jetkvm_desktop_client::pairing::{Code, PublicKey};
 
 pub use self::folder::{Folder, PairedComputer};
+pub use self::keyring::Keyring;
 
 /// What made the key of a computer known to this viewer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,28 +71,4 @@ pub enum PairFailure {
     /// Anything else, in words for the user.
     #[error("{0}")]
     Other(String),
-}
-
-/// Makes this viewer and a computer known to each other, saves its key, and disconnects.
-///
-/// It needs no window, asks for no video, and leaves whoever is connected there alone.
-///
-/// # Errors
-///
-/// Fails when there is no computer that knows the code, or its key cannot be saved.
-#[expect(clippy::unused_async, reason = "the exchange follows")]
-pub async fn pair(options: PairOptions) -> Result<Paired, PairFailure> {
-    let PairOptions { addresses, .. } = options;
-    Err(PairFailure::Other(format!(
-        "pairing with {addresses:?} is not built yet"
-    )))
-}
-
-/// Forgets the key that a code made known.
-///
-/// # Errors
-///
-/// Fails when the list of the paired computers cannot be read or saved.
-pub fn forget(key: &PublicKey) -> eyre::Result<Forgotten> {
-    Err(eyre::eyre!("forgetting {key} is not built yet"))
 }

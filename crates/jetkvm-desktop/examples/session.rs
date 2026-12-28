@@ -4,6 +4,8 @@
 //! It connects to OS Services with the viewer's client, decoder and renderer, and judges by what the
 //! window of `e2e/scene.py` reports.
 //! Its argument names the monitor that OS Services has to show.
+//! `VIEWER_KEY` names the file with the key pair of a viewer that OS Services knows, and
+//! `COMPUTER_KEY` is the public key of OS Services.
 //! Its exit code is the verdict: 0 for passed, 2 for failed and 3 for inconclusive.
 //! What it prints on standard output is why.
 
@@ -21,8 +23,8 @@ use jetkvm_desktop_client::guest::{
 };
 use jetkvm_desktop_client::hid::{AbsoluteCoordinate, ClientMessage, KeyUsage, MouseButtons};
 use jetkvm_desktop_client::session::{
-    CallError, Cipher, ConnectError, EncodedFrame, KEYFRAME_RETRY, Session, SessionEvent,
-    SessionOptions, VideoCodec, VideoCodecs,
+    Acquaintance, CallError, Cipher, ConnectError, Destination, EncodedFrame, Expected,
+    KEYFRAME_RETRY, Session, SessionEvent, SessionOptions, VideoCodec, VideoCodecs,
 };
 use jetkvm_desktop_offscreen::{Gpu, Target};
 use jetkvm_desktop_video::{
@@ -416,8 +418,16 @@ struct Viewer {
 
 impl Viewer {
     fn connect(monitor: FrameSize) -> Result<Self, Verdict> {
+        let viewer = std::fs::read_to_string(std::env::var("VIEWER_KEY")?)?;
         let options = SessionOptions {
-            address: OS_SERVICES.parse()?,
+            destination: Destination {
+                addresses: vec![OS_SERVICES.parse()?],
+                expected: Expected::Computer(Some(std::env::var("COMPUTER_KEY")?.parse()?)),
+            },
+            acquaintance: Acquaintance {
+                own: Some(Arc::new(viewer.parse()?)),
+                ..Acquaintance::default()
+            },
             codecs: VideoCodecs {
                 h265: true,
                 h264: true,

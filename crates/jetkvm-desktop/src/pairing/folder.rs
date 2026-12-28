@@ -40,6 +40,14 @@ pub struct PairedComputer {
     pub addresses: Vec<DeviceAddress>,
 }
 
+impl PairedComputer {
+    /// Returns where OS Services on it was.
+    pub fn addresses(&self) -> Vec<DeviceAddress> {
+        let addresses = self.addresses.iter().cloned();
+        addresses.map(DeviceAddress::of_os_services).collect()
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Contents {
@@ -94,6 +102,14 @@ impl Folder {
         read_or_make_key(&path)
             .map(Arc::new)
             .wrap_err_with(|| format!("the key of this viewer in {} does not work", path.display()))
+    }
+
+    /// Makes `pair` the key pair of this viewer.
+    #[cfg(test)]
+    pub fn set_key(&self, pair: &KeyPair) -> eyre::Result<()> {
+        // The file that this makes has the right permissions.
+        self.key()?;
+        Ok(std::fs::write(self.path(KEY), pair.to_text().as_bytes())?)
     }
 
     /// Returns the computers that a code paired.
