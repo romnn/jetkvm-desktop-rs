@@ -55,16 +55,34 @@ A JetKVM in the same connection works meanwhile.
 You gave an address that two connections in your settings have, also if the viewer says that they "have different keys" for it.
 Start one of them by its name.
 
+### "Nothing called … was found"
+
+Your computer does not find [the name]({{< ref "/docs/use/choose.md#names" >}}):
+
+- **Check the name,** which may be mistyped.
+- **Check whether it is on.** In many home networks, a name is only found while the computer is on.
+- **Check your own network,** without which your computer finds no name at all.
+  For a name in your tailnet, Tailscale has to be connected on your computer.
+
+The viewer goes on trying, and connects once it finds the name.
+
 ### "Neither a JetKVM nor OS Services answers"
 
 Nothing at that address is a computer that the viewer can show.
-With a port in the address, or with both addresses, it says "Failed to reach the device" or "Failed to resolve" instead.
+With a port in the address, or with both addresses, it says "Failed to reach the device" instead.
 
-- **With "failed to lookup address information",** or "No such host is known" on Windows, the system does not know [the name]({{< ref "/docs/use/choose.md#names" >}}).
 - **Directly,** check that the other computer is on, and that someone has signed in there.
   Then go on with [The viewer does not get through]({{< ref "/docs/help/direct-messages.md#the-viewer-does-not-get-through" >}}).
 - **Through a JetKVM,** check that its web page opens in a browser on your computer.
 - **With "No route to host" on a Mac,** the viewer lacks [the Local Network permission]({{< ref "/docs/jetkvm/connect.md#local-network-on-macos" >}}).
+
+### "The connection setup stalled for 10s"
+
+Mostly, a firewall is in the way, also with "Failed to reach the device: … deadline has elapsed":
+
+- **On Windows,** look at the other computer whether its firewall asks about the program, and choose **Allow**.
+  If it does not ask, [look at its rules]({{< ref "/docs/help/direct-messages.md#the-firewall-of-windows" >}}).
+- **On another system,** go on with [The viewer does not get through]({{< ref "/docs/help/direct-messages.md#the-viewer-does-not-get-through" >}}).
 
 ### "laptop is connected to office"
 

@@ -80,18 +80,20 @@ From outside your home, you need [Tailscale]({{< ref "/docs/direct" >}}).
    {{< /tab >}}
    {{< tab name="windows" label="Windows" >}}
 
-   In another **PowerShell**, this time as an administrator:
+   In another **PowerShell** of the same user, this time as an administrator:
 
    ```powershell
-   New-NetFirewallRule -DisplayName "IP-KVM OS Services" `
+   $program = "$env:LOCALAPPDATA\IP-KVM OS Services\ipkvm-os-services.exe"
+   New-NetFirewallRule -DisplayName "IP-KVM OS Services" -Program $program `
      -Direction Inbound -Action Allow -Protocol TCP -LocalPort 8080 `
      -RemoteAddress LocalSubnet -Profile Private
-   New-NetFirewallRule -DisplayName "IP-KVM OS Services" `
+   New-NetFirewallRule -DisplayName "IP-KVM OS Services" -Program $program `
      -Direction Inbound -Action Allow -Protocol UDP -LocalPort 8080 `
      -RemoteAddress LocalSubnet -Profile Private
    ```
 
-   These rules count only in networks that Windows has as private.
+   As they name the program, Windows does not ask about it when the service starts.
+   They count only in networks that Windows has as private.
    To make your home network one, open it under **Settings → Network & internet**, as **Ethernet** or in **Wi-Fi**, and choose **Private network**.
 
    {{< /tab >}}
@@ -126,8 +128,8 @@ From outside your home, you need [Tailscale]({{< ref "/docs/direct" >}}).
      --install-service --serve
    ```
 
-   If Windows asks whether the program may communicate, allow it in private networks.
-   A no there counts for more than the rules of step 4.
+   If Windows asks whether the program may communicate, choose **Allow**.
+   [Until then]({{< ref "/docs/help/direct-messages.md#the-firewall-of-windows" >}}), no viewer gets in, whatever step 4 allowed.
 
    {{< /tab >}}
    {{< tab name="mac" label="Mac" >}}
@@ -184,7 +186,8 @@ None can see or control it before you have [paired]({{< ref "/docs/direct/who-ca
 
 **The setting goes with a laptop** into every network that it joins.
 In a hotel or a café, the devices there can find it too, and still not connect.
-On Windows, the rules of the firewall keep them out, as long as you do not make such a network private.
+On Windows, the rules of step 4 do not let them find it there, as long as you do not make such a network private.
+But if Windows asked about the program and you chose **Allow**, that counts in public networks too.
 
 ## If the other computer is not in the list
 

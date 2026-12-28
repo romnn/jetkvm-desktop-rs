@@ -28,6 +28,9 @@ const LONGEST_HEAD: usize = 16 * 1024;
 /// A request that got no answer.
 #[derive(Debug, thiserror::Error)]
 pub enum ExchangeError {
+    /// The device's name leads nowhere.
+    #[error(transparent)]
+    Resolve(#[from] ResolveError),
     /// The device could not be reached.
     #[error("failed to reach the device")]
     Connect(#[source] Box<dyn Error + Send + Sync>),
@@ -39,9 +42,36 @@ pub enum ExchangeError {
     Body(#[source] Box<dyn Error + Send + Sync>),
 }
 
+/// The name of a device leads nowhere.
+#[derive(Debug, thiserror::Error)]
+pub enum ResolveError {
+    /// The system finds nothing by this name.
+    ///
+    /// Many a home network knows a name only while the computer is on, and most systems say the same where
+    /// they have no network.
+    #[error("nothing called {name} was found. Check the name, whether it is on, and your network")]
+    Unknown {
+        /// The name.
+        name: String,
+        /// What the system says, for the log.
+        reason: std::io::Error,
+    },
+    /// A session can use none of its addresses.
+    #[error("{name} has no address that a session can use")]
+    Unusable {
+        /// The name.
+        name: String,
+    },
+}
+
 /// Looks up the addresses a session with the device can use.
-pub(crate) async fn resolve(device: &Endpoint) -> std::io::Result<Vec<SocketAddr>> {
-    let resolved = tokio::net::lookup_host(device.host_and_port()).await?;
+pub(crate) async fn resolve(device: &Endpoint) -> Result<Vec<SocketAddr>, ResolveError> {
+    let name = || device.host().to_owned();
+    let resolved = tokio::net::lookup_host(device.host_and_port());
+    let resolved = resolved.await.map_err(|reason| ResolveError::Unknown {
+        name: name(),
+        reason,
+    })?;
     // The device serves signaling at a link-local IPv6 address, but offers none for media.
     let usable: Vec<_> = resolved
         .filter(|address| {
@@ -49,8 +79,7 @@ pub(crate) async fn resolve(device: &Endpoint) -> std::io::Result<Vec<SocketAddr
         })
         .collect();
     if usable.is_empty() {
-        let kind = std::io::ErrorKind::NotFound;
-        return Err(std::io::Error::new(kind, "no usable addresses"));
+        return Err(ResolveError::Unusable { name: name() });
     }
     Ok(usable)
 }
@@ -96,9 +125,7 @@ pub(crate) async fn exchange(
     limit: Duration,
 ) -> Result<Response<Bytes>, ExchangeError> {
     let started = Instant::now();
-    let addresses = resolve(device)
-        .await
-        .map_err(|err| ExchangeError::Connect(err.into()))?;
+    let addresses = resolve(device).await?;
     let stream = connect(addresses, limit.saturating_sub(started.elapsed()))
         .await
         .map_err(ExchangeError::Connect)?;

@@ -51,6 +51,7 @@ use crate::discovery::{Kind, NotFound, locate};
 use crate::guest::VideoRate;
 use crate::hid::{ClientMessage, DeviceMessage};
 use crate::http;
+pub use crate::http::ResolveError;
 use crate::microphone::{Carried, Voice, VoiceCodec, VoiceEncoder, VoicePacket, VoiceTime};
 use crate::rpc::{Incoming, RpcError};
 use crate::signaling::{self, DeviceSignal};
@@ -380,15 +381,9 @@ pub enum ConnectError {
     /// There is no address to connect to.
     #[error("nobody knows where it is now, and the list of computers finds it once it answers")]
     NoAddress,
-    /// The device's address did not resolve.
-    #[error("failed to resolve {address}")]
-    Resolve {
-        /// The address.
-        address: DeviceAddress,
-        /// The cause.
-        #[source]
-        source: std::io::Error,
-    },
+    /// The device's name leads nowhere.
+    #[error(transparent)]
+    Resolve(#[from] ResolveError),
     /// The device requires a password, as there is no login to it or that one has timed out.
     ///
     /// Where another login has replaced it, [`ConnectError::Ended`] says so.
@@ -1981,10 +1976,18 @@ impl<'a> Candidates<'a> {
             match opened {
                 Err(
                     err @ (ConnectError::NotFound(_)
-                    | ConnectError::Resolve { .. }
+                    | ConnectError::Resolve(_)
                     | ConnectError::Connect(_)
                     | ConnectError::Timeout),
                 ) => {
+                    if let ConnectError::Resolve(ResolveError::Unknown { reason, .. })
+                    | ConnectError::NotFound(NotFound::Name(ResolveError::Unknown {
+                        reason,
+                        ..
+                    })) = &err
+                    {
+                        tracing::warn!(%address, %reason, "looking up the name failed");
+                    }
                     tracing::debug!(%address, %err, "the device cannot be reached there");
                     self.unreachable.get_or_insert(err);
                 }
@@ -2144,13 +2147,7 @@ async fn open_at(address: &DeviceAddress, login: Option<&Login>) -> Result<Opene
     let login = login.filter(|login| login.device == device);
 
     let mut setup = Setup::start();
-    let resolved = async {
-        let resolved = http::resolve(&device).await;
-        resolved.map_err(|source| ConnectError::Resolve {
-            address: address.clone(),
-            source,
-        })
-    };
+    let resolved = async { Ok(http::resolve(&device).await?) };
     let addresses = setup.step(resolved).await?;
 
     // Signaling: the device speaks first.
@@ -2483,6 +2480,22 @@ mod tests {
             let has = |profile| sdp.contains(&format!("profile-level-id={profile}"));
             expect_that!(has(high), eq(true), "{sdp}");
             expect_that!(has("42e01f"), eq(others), "{sdp}");
+        }
+        Ok(())
+    }
+
+    /// A name that leads nowhere says so in words that help, with a port or without one.
+    #[tokio::test]
+    async fn an_unknown_name_says_so() -> googletest::Result<()> {
+        for address in ["attic.invalid", "attic.invalid:8080"] {
+            let missing = open_at(&address.parse()?, None).await.err();
+            let missing = missing.map(|err| err.to_string());
+            assert_that!(
+                missing,
+                some(eq(
+                    "nothing called attic.invalid was found. Check the name, whether it is on, and your network"
+                ))
+            );
         }
         Ok(())
     }
