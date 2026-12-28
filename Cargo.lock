@@ -2322,6 +2322,7 @@ dependencies = [
  "futures-util",
  "gethostname",
  "googletest",
+ "image",
  "indoc",
  "jetkvm-desktop-cast",
  "jetkvm-desktop-client",

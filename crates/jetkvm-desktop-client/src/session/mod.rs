@@ -53,6 +53,7 @@ use crate::hid::{ClientMessage, DeviceMessage};
 use crate::http;
 pub use crate::http::ResolveError;
 use crate::microphone::{Carried, Voice, VoiceCodec, VoiceEncoder, VoicePacket, VoiceTime};
+use crate::pointer;
 use crate::rpc::{Incoming, RpcError};
 use crate::signaling::{self, DeviceSignal};
 use crate::state::DeviceState;
@@ -547,6 +548,7 @@ pub struct Session {
     /// The newest statistics, while the session collects them.
     statistics: watch::Receiver<Option<Statistics>>,
     device_state: watch::Sender<DeviceState>,
+    pointer: watch::Sender<pointer::Look>,
 }
 
 /// Two handles are equal when they are of the same session.
@@ -661,6 +663,7 @@ impl Session {
         let hid = Arc::new(HidQueue::default());
         let (published, statistics_cell) = watch::channel(None);
         let device_state = watch::Sender::new(DeviceState::default());
+        let pointer = watch::Sender::default();
         let peer = Peer {
             commands: commands.downgrade(),
             keyframe: Arc::clone(&keyframe),
@@ -685,6 +688,7 @@ impl Session {
             voice_encoder: None,
             statistics: options.statistics.then(|| Collector::new(published)),
             device_state: device_state.clone(),
+            pointer: pointer.clone(),
             events,
             tap: options.tap.clone(),
             // Without video, as for a shell alone, OS Services has nothing to report on.
@@ -707,6 +711,7 @@ impl Session {
                 hid,
                 statistics: statistics_cell,
                 device_state,
+                pointer,
             },
             event_receiver,
         ))
@@ -835,6 +840,18 @@ impl Session {
         state
     }
 
+    /// Returns the cell of what the target's pointer looks like, once
+    /// [`pointer::draw`](crate::pointer::draw) has asked for that.
+    #[must_use]
+    pub fn pointer(&self) -> watch::Receiver<pointer::Look> {
+        self.pointer.subscribe()
+    }
+
+    /// Forgets how the target's pointer looked, as it is in the picture again.
+    pub(crate) fn forget_pointer(&self) {
+        self.pointer.send_replace(pointer::Look::Unknown);
+    }
+
     /// Takes the rate of the target's video as the session starts, unless the device reported a
     /// newer one first.
     pub(crate) fn set_first_video_rate(&self, rate: VideoRate) {
@@ -893,6 +910,7 @@ impl Session {
             hid: Arc::default(),
             statistics,
             device_state: watch::Sender::default(),
+            pointer: watch::Sender::default(),
         }
     }
 }
@@ -1037,6 +1055,7 @@ struct Peer {
     statistics: Option<Collector>,
     /// What the device last reported.
     device_state: watch::Sender<DeviceState>,
+    pointer: watch::Sender<pointer::Look>,
     events: mpsc::UnboundedSender<SessionEvent>,
     tap: Option<Arc<dyn Tap>>,
     /// Whether the tap has taken an access unit of this session.
@@ -1618,6 +1637,13 @@ impl Peer {
 
     /// Publishes the device's state if the notification `method` changes it.
     fn on_notification(&self, method: &str, params: Value) {
+        if method == "guestPointer" {
+            match pointer::Look::parse(params) {
+                Ok(look) => drop(self.pointer.send_replace(look)),
+                Err(err) => tracing::warn!(%err, "the target's pointer was not understood"),
+            }
+            return;
+        }
         let mut applied = Ok(false);
         self.device_state.send_if_modified(|state| {
             applied = state.apply(method, params);

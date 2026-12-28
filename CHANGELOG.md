@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **The pointer no longer lags behind the mouse** in a direct connection to a Mac: only your own one is left,
+  in the shape that it has on the Mac.
+  It takes a newer OS Services than 1.0.0 there; an older one works as before.
 - The picture no longer stutters while the mouse moves, which on X11 with an NVIDIA card showed only every fourth one.
 - **From a connection that fails back to the list:** below the reason, such as a mistyped name, the viewer
   offers **Choose Another Computer**.

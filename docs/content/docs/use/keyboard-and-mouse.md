@@ -47,6 +47,15 @@ Over a direct connection, the other computer may need one more step for them:
 | Windows | nothing, but [not everything takes them]({{< ref "/docs/direct/windows.md#what-does-not-work" >}}) |
 | Mac | [a permission]({{< ref "/docs/direct/mac.md" >}}) |
 
+### The pointer
+
+Directly to a Mac, the pointer over the picture is your own, so it does not lag behind your hand.
+It has the shape that it has on the Mac, such as the one for text, and disappears while you type there until you move the mouse.
+A click always lands where you see it.
+
+From other computers, and while a TV shows the picture, the picture has the other computer's pointer in it, a moment behind yours.
+Then too, a click lands at your own one.
+
 ### From a Mac
 
 <kbd>Command</kbd> is the other computer's <kbd>Ctrl</kbd>, and <kbd>Control</kbd> is its Windows or Super key.

@@ -8,6 +8,7 @@ mod audio;
 mod clipboard;
 mod config;
 mod connection;
+mod cursor;
 #[cfg(windows)]
 mod error_window;
 mod graphics;
@@ -214,6 +215,8 @@ pub enum UserEvent {
     /// A device reported something new, which its session holds; clearing the flag before reading
     /// it asks for the next wake-up.
     DeviceState(Arc<AtomicBool>),
+    /// The pointer looks different on the target of the current session, which holds that.
+    Pointer,
     /// The state of this way's connection changed, whether or not it is in use.
     Status(Way, Status),
     /// Files are dropped on the viewer under Wayland.

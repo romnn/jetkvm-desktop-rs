@@ -32,6 +32,7 @@ egui-winit = { version = "0.38.0", default-features = false, features = [
 etcetera = "0.11.0"
 futures-util = "0.3.34"
 gethostname = "1.1.0"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 indoc = "2.0.8"
 jetkvm-desktop-client.workspace = true
 jetkvm-desktop-cast.workspace = true

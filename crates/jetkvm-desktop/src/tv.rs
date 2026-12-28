@@ -151,9 +151,7 @@ impl Tv {
                 State::On(status) => status.playing.as_ref(),
                 State::Off | State::Waiting(_) | State::Failed(_) => None,
             };
-            self.outlet
-                .watched
-                .store(playing.is_some(), Ordering::Relaxed);
+            self.outlet.watched.send_replace(playing.is_some());
             let needed = playing.is_some_and(|playing| playing.needs_h264);
             self.needs_h264.send_replace(needed);
             self.state = state;
@@ -207,13 +205,13 @@ fn failed(err: &eyre::Report) -> State {
 
 /// Where the sessions' media goes on its way to the TVs, once there is a [`Cast`].
 ///
-/// The sessions call it on the task that reads the network, so it has no lock another thread
-/// could hold.
+/// The sessions call it on the task that reads the network, so handing media over takes no lock that
+/// another thread could hold.
 #[derive(Debug, Default)]
 pub struct Outlet {
     feed: OnceLock<Feed<EncodedAudio>>,
     /// Whether a TV plays the stream, or is about to.
-    pub watched: AtomicBool,
+    pub watched: watch::Sender<bool>,
 }
 
 impl Outlet {
@@ -269,7 +267,7 @@ impl SessionTap {
 
     /// Whether a TV plays the stream, or is about to.
     pub fn is_watched(&self) -> bool {
-        self.outlet.watched.load(Ordering::Relaxed)
+        *self.outlet.watched.borrow()
     }
 }
 

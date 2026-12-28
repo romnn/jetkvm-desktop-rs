@@ -17,6 +17,7 @@ use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::guest;
 use jetkvm_desktop_client::pairing::viewer::Occupied;
 use jetkvm_desktop_client::pairing::{Name, PublicKey};
+use jetkvm_desktop_client::pointer;
 use jetkvm_desktop_client::power::{Power, Reading};
 use jetkvm_desktop_client::session::{
     Acquaintance, CallError, Cipher, CloseReason, ConnectError, EncodedFrame, Expected, Session,
@@ -879,8 +880,46 @@ struct Ended {
 async fn announce_news(shared: &Shared, session: &Session) {
     tokio::join!(
         announce_device_state(shared, session),
-        announce_statistics(&shared.window, session)
+        announce_statistics(&shared.window, session),
+        draw_pointer(shared, session),
+        announce_pointer(&shared.window, session)
     );
+}
+
+/// Has a computer leave its pointer out of the picture, so that the one of the user's own desktop is
+/// the only one, except while a TV shows the picture, which has no other.
+async fn draw_pointer(shared: &Shared, session: &Session) {
+    if session.kind() != Kind::Computer {
+        return;
+    }
+    let mut state = session.device_state();
+    if state.wait_for(|state| state.video.ready).await.is_err() {
+        return;
+    }
+    let mut watched = shared.outlet.watched.subscribe();
+    loop {
+        let is_watched = *watched.borrow();
+        let drawn = !is_watched;
+        match pointer::draw(session, drawn).await {
+            Ok(true) => {}
+            Ok(false) => return tracing::debug!("the target's pointer stays in the picture"),
+            Err(err) => tracing::warn!(%err, drawn, "the target's pointer stays as it is"),
+        }
+        // Other news of the TVs changes nothing.
+        if watched.wait_for(|now| *now != is_watched).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Wakes the window for each new look of the target's pointer.
+async fn announce_pointer(window: &WindowProxy, session: &Session) {
+    let mut pointer = session.pointer();
+    while pointer.changed().await.is_ok() {
+        if window.send_event(UserEvent::Pointer).is_err() {
+            return;
+        }
+    }
 }
 
 /// Wakes the window whenever the device reports something new, unless a wake-up it has not
@@ -2606,7 +2645,7 @@ mod tests {
     async fn an_early_picture_waits_for_the_input() -> googletest::Result<()> {
         for watched in [false, true] {
             let (_jetkvm, mut app, _direct, mut viewer) = beside_a_jetkvm().await?;
-            app.outlet.watched.store(watched, Ordering::Relaxed);
+            app.outlet.watched.send_replace(watched);
             app.session(Way::JetKvm).await?;
             answering(&mut viewer, &mut 0, app.decoded()).await?;
             viewer.notify("videoInputState", &report(true, true));
@@ -2629,6 +2668,31 @@ mod tests {
             .await??;
         }
         Ok(())
+    }
+
+    /// The computer leaves its pointer out of the picture once it has one, and draws it again while a TV
+    /// shows that; the window hears how it looks.
+    #[gtest]
+    #[tokio::test]
+    async fn only_a_tv_has_the_pointer_in_the_picture() -> googletest::Result<()> {
+        let (_jetkvm, mut app, _direct, mut viewer) = beside_a_jetkvm().await?;
+        viewer.notify("videoInputState", &report(true, true));
+        for watched in [false, true, false] {
+            app.outlet.watched.send_replace(watched);
+            let call = loop {
+                match within(viewer.next()).await?.or_fail()? {
+                    Event::Call(call) if call.method() == "guestPointerSet" => break call,
+                    _ => {}
+                }
+            };
+            assert_that!(*call.params(), eq(&json!({"drawn": !watched})));
+            call.succeed(&json!(null));
+            // Other news of the TV, which asks for nothing.
+            app.outlet.watched.send_replace(watched);
+        }
+        viewer.notify("guestPointer", &json!({"hidden": true}));
+        app.next(|event| matches!(event, UserEvent::Pointer).then_some(()))
+            .await
     }
 
     /// Once OS Services had no picture, however shortly, one that was decoded before does not put the
