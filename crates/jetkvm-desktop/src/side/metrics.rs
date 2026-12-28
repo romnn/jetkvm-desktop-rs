@@ -186,7 +186,10 @@ fn worries(metric: Metric, value: Option<f64>) -> bool {
 /// A number the tab shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Number {
-    Latency,
+    /// The latency, which is another number with the time to encode in it than without.
+    Latency {
+        counts_encode: bool,
+    },
     /// A part's average over the time the graphs show.
     Average(Metric),
     Live(Metric),
@@ -293,6 +296,11 @@ impl Metrics {
             }
         };
         let recent = |metric| history.recent(now, |values| values.get(metric));
+        let counts_encode = frame.live.is_some_and(|latency| latency.encode.is_some());
+        // Neither counts on from the other, which would show the one under the other's name.
+        self.numbers.remove(&Number::Latency {
+            counts_encode: !counts_encode,
+        });
         let mut live = |number, value| {
             let counter = self.numbers.entry(number).or_default();
             counter.aim(value, now);
@@ -306,7 +314,8 @@ impl Metrics {
         for metric in [Metric::Shown, Metric::Sent] {
             live(Number::Live(metric), recent(metric));
         }
-        live(Number::Latency, frame.live.map(|latency| latency.sum()));
+        let latency = frame.live.map(|latency| latency.sum());
+        live(Number::Latency { counts_encode }, latency);
         for part in &PARTS {
             let counter = self
                 .numbers
@@ -369,7 +378,10 @@ impl Metrics {
                     TEXT,
                     palette.quiet,
                 );
-                let (latency, unit) = self.text(Number::Latency, "ms");
+                let number = Number::Latency {
+                    counts_encode: counts_encode == Some(true),
+                };
+                let (latency, unit) = self.text(number, "ms");
                 let digits = write(
                     ui,
                     pos2(left - 3.0, rect.top() + 59.0),

@@ -512,11 +512,29 @@ mod tests {
         }
     }
 
+    /// Once the time to encode is not known any more, the number without it stands there at once, and does
+    /// not count down from the one with it.
+    #[gtest]
+    fn the_number_never_has_the_name_of_the_other() {
+        let start = Instant::now();
+        let now = start + preview::HISTORY;
+        let known = preview::snapshot(State::Normal, start);
+        let unknown = preview::snapshot(State::OlderService, start);
+        let expected = texts_of(&unknown, Tab::Metrics, now);
+        let mut view = View::new();
+        expect_that!(texts_in(&mut view, &known, now), not(eq(&expected)));
+        let said = texts_in(&mut view, &unknown, now);
+        expect_that!(said.get(..6), eq(expected.get(..6)));
+    }
+
     /// What the tab says as of `now`.
     fn texts_of(snapshot: &Snapshot, tab: Tab, now: Instant) -> Vec<String> {
+        texts_in(&mut View { tab, ..View::new() }, snapshot, now)
+    }
+
+    fn texts_in(view: &mut View, snapshot: &Snapshot, now: Instant) -> Vec<String> {
         let context = egui::Context::default();
         crate::side::theme::dress(&context);
-        let mut view = View { tab, ..View::new() };
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(312.0, 790.0))),
             ..RawInput::default()
