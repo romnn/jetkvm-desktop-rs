@@ -23,6 +23,8 @@ struct Login {
     /// How many logins there were, which tells their cookies apart.
     count: u32,
     cookie: Option<String>,
+    /// The cookie of the last one, if that has timed out.
+    timed_out: Option<String>,
 }
 
 impl Lock {
@@ -42,9 +44,20 @@ impl Lock {
             })
     }
 
-    /// Ends the login.
+    /// Ends the login for the time that passed.
     pub(crate) fn expire(&self) {
-        self.login.lock().cookie = None;
+        let mut login = self.login.lock();
+        login.timed_out = login.cookie.take();
+    }
+
+    /// Returns what a request with this `Cookie` header that does not get in is told.
+    pub(crate) fn refusal(&self, cookie: Option<&[u8]>) -> Value {
+        let login = self.login.lock();
+        if cookie.is_some() && login.timed_out.as_ref().map(String::as_bytes) == cookie {
+            json!({"error": "Session expired", "code": "session_expired"})
+        } else {
+            json!({"error": "Unauthorized"})
+        }
     }
 
     /// Answers a login, which replaces the one before it.

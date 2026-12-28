@@ -189,15 +189,15 @@ async fn close(
 
 /// Answers the upgrade to the signaling WebSocket.
 fn admit(lock: &Lock, request: &Request, response: Response) -> Result<Response, ErrorResponse> {
-    let cookie = request.headers().get(COOKIE);
-    let status = if request.uri().path() != "/webrtc/signaling/client" {
-        StatusCode::NOT_FOUND
-    } else if !lock.admits(cookie.map(HeaderValue::as_bytes)) {
-        StatusCode::UNAUTHORIZED
+    let cookie = request.headers().get(COOKIE).map(HeaderValue::as_bytes);
+    let (status, body) = if request.uri().path() != "/webrtc/signaling/client" {
+        (StatusCode::NOT_FOUND, None)
+    } else if !lock.admits(cookie) {
+        (StatusCode::UNAUTHORIZED, Some(lock.refusal(cookie)))
     } else {
         return Ok(response);
     };
-    let mut refusal = ErrorResponse::new(None);
+    let mut refusal = ErrorResponse::new(body.map(|body| body.to_string()));
     *refusal.status_mut() = status;
     Err(refusal)
 }

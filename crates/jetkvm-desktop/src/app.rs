@@ -1630,7 +1630,7 @@ impl App {
                 direct: self.direct.clone(),
                 preference: self.preference.subscribe(),
                 cipher: self.cipher,
-                password_file: self.password_file.clone(),
+                password_file: self.password_file.take(),
                 broker,
                 audio: self.playback.audio.then(|| Arc::clone(&self.muted)),
                 tv: self.tv.link(),

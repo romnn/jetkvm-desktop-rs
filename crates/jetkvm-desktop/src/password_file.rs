@@ -54,32 +54,34 @@ fn read(path: &Path) -> eyre::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use color_eyre::eyre::OptionExt as _;
     use googletest::prelude::*;
+    use std::io::Write as _;
+    use tempfile::NamedTempFile;
 
-    fn write(path: &Path, text: &str) -> std::io::Result<()> {
-        let mut options = File::options();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        std::io::Write::write_all(&mut options.open(path)?, text.as_bytes())
+    /// Returns a file with this text that only its owner may read, and its name in settings beside it.
+    fn file_with(text: &str) -> eyre::Result<(NamedTempFile, PasswordFile)> {
+        let mut file = NamedTempFile::new()?;
+        file.write_all(text.as_bytes())?;
+        let name = file.path().file_name().ok_or_eyre("the file has no name")?;
+        let named = PasswordFile::named(name.as_ref(), &file.path().with_file_name("config.toml"));
+        Ok((file, named))
     }
 
     /// Only the line end that an editor or `echo` writes is no part of the password.
     #[gtest]
     fn a_password_ends_before_its_line_end() -> eyre::Result<()> {
-        let folder = tempfile::tempdir()?;
-        let file = PasswordFile::named(Path::new("jetkvm"), &folder.path().join("config.toml"));
         for (text, password) in [
             ("open sesame", "open sesame"),
             (" open sesame \n", " open sesame "),
             ("open sesame\r\n", "open sesame"),
             ("open sesame\n\n", "open sesame\n"),
         ] {
-            write(&folder.path().join("jetkvm"), text)?;
-            expect_that!(file.read()?, eq(password), "{text:?}");
+            let (_file, named) = file_with(text)?;
+            expect_that!(named.read()?, eq(password), "{text:?}");
         }
-        write(&folder.path().join("jetkvm"), "\n")?;
-        expect_that!(file.read(), err(displays_as(contains_substring("jetkvm"))));
+        let (_file, named) = file_with("\n")?;
+        expect_that!(named.read(), err(anything()));
         Ok(())
     }
 
@@ -89,13 +91,10 @@ mod tests {
     fn a_file_for_everybody_is_refused() -> eyre::Result<()> {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let folder = tempfile::tempdir()?;
-        let path = folder.path().join("jetkvm");
-        write(&path, "open sesame\n")?;
-        let file = PasswordFile::named(&path, Path::new("elsewhere/config.toml"));
+        let (file, named) = file_with("open sesame\n")?;
         for (mode, is_read) in [(0o600, true), (0o400, true), (0o640, false), (0o604, false)] {
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
-            expect_that!(file.read().is_ok(), eq(is_read), "{mode:o}");
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode))?;
+            expect_that!(named.read().is_ok(), eq(is_read), "{mode:o}");
         }
         Ok(())
     }

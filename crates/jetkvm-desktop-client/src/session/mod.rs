@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use semver::Version;
+use serde::Deserialize;
 use serde_json::Value;
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 use str0m::channel::{ChannelConfig, ChannelData, ChannelId, Reliability};
@@ -304,8 +305,9 @@ pub enum CloseReason {
     /// The client could not go on with it for this reason; a new session may succeed.
     #[error("{0}")]
     Failed(String),
-    /// The device ended the login; reconnecting needs a new login.
-    #[error("the login expired, or somebody else logged in")]
+    /// The device ended the login, for the time that passed or for another one.
+    /// It says which of the two to the next connection with that login.
+    #[error("the device ended the login")]
     SessionExpired,
 }
 
@@ -358,7 +360,9 @@ pub enum ConnectError {
         #[source]
         source: std::io::Error,
     },
-    /// The device requires a password: there is no login to it, or it no longer accepts that one.
+    /// The device requires a password, as there is no login to it or that one has timed out.
+    ///
+    /// Where another login has replaced it, [`ConnectError::Ended`] says so.
     #[error("the device requires a password")]
     PasswordRequired {
         /// The device that asked, for which [`login`](crate::auth::login) is.
@@ -581,7 +585,7 @@ impl Session {
         let mut socket = setup
             .step(Box::pin(open_signaling(addresses, &device, login)))
             .await?;
-        let (device_version, kind) = setup.step(introduction(&mut socket, &device)).await?;
+        let (device_version, kind) = setup.step(introduction(&mut socket)).await?;
         tracing::info!(%device_version, "signaling connected");
         // The version of a JetKVM is that of its firmware, which says nothing about this.
         if kind == Kind::Computer {
@@ -611,7 +615,7 @@ impl Session {
         setup.step(async { Ok(socket.send(offer).await?) }).await?;
 
         setup
-            .step(accept_answer(&mut socket, &device, &mut rtc, pending))
+            .step(accept_answer(&mut socket, &mut rtc, pending))
             .await?;
 
         let voice_codec = voice_codec(&rtc, audio.as_ref());
@@ -1817,12 +1821,30 @@ async fn open_signaling(
     match tokio_tungstenite::client_async(request, stream).await {
         Ok((socket, _)) => Ok(socket),
         Err(tungstenite::Error::Http(response)) if response.status() == 401 => {
-            Err(ConnectError::PasswordRequired {
-                device: device.clone(),
+            // What came together with the head, which is all of an answer this short.
+            let answer = response.body().as_deref().unwrap_or_default();
+            Err(if login.is_none() || has_timed_out(answer) {
+                ConnectError::PasswordRequired {
+                    device: device.clone(),
+                }
+            } else {
+                ConnectError::Ended(CloseReason::TakenOver)
             })
         }
         Err(err) => Err(err.into()),
     }
+}
+
+/// Returns whether a device that refuses a login says that it has timed out.
+///
+/// Otherwise another login has replaced it.
+fn has_timed_out(answer: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Refusal {
+        code: String,
+    }
+
+    serde_json::from_slice(answer).is_ok_and(|Refusal { code }| code == "session_expired")
 }
 
 /// Refuses OS Services of version `service` if this `viewer` has another major one, which stands for
@@ -1846,25 +1868,19 @@ fn check_protocol(service: &str, viewer: &str) -> Result<(), ConnectError> {
 }
 
 /// Waits until the device has told its version and what it is.
-async fn introduction(
-    socket: &mut WebSocket,
-    device: &Endpoint,
-) -> Result<(String, Kind), ConnectError> {
+async fn introduction(socket: &mut WebSocket) -> Result<(String, Kind), ConnectError> {
     loop {
         if let DeviceSignal::Metadata {
             device_version,
             kind,
-        } = next_signal(socket, device).await?
+        } = next_signal(socket).await?
         {
             return Ok((device_version, kind));
         }
     }
 }
 
-async fn next_signal(
-    socket: &mut WebSocket,
-    device: &Endpoint,
-) -> Result<DeviceSignal, ConnectError> {
+async fn next_signal(socket: &mut WebSocket) -> Result<DeviceSignal, ConnectError> {
     let ended = loop {
         match socket.next().await {
             Some(Ok(Message::Text(text))) => return Ok(DeviceSignal::decode(&text)?),
@@ -1874,12 +1890,7 @@ async fn next_signal(
             None => break CloseReason::of_signaling(None),
         }
     };
-    Err(match ended {
-        CloseReason::SessionExpired => ConnectError::PasswordRequired {
-            device: device.clone(),
-        },
-        reason => ConnectError::Ended(reason),
-    })
+    Err(ConnectError::Ended(ended))
 }
 
 fn add_remote_candidate(rtc: &mut Rtc, line: &str) {
@@ -1895,13 +1906,12 @@ fn add_remote_candidate(rtc: &mut Rtc, line: &str) {
 /// Waits for the device's answer and applies it, then the candidates that came before it.
 async fn accept_answer(
     socket: &mut WebSocket,
-    device: &Endpoint,
     rtc: &mut Rtc,
     pending: SdpPendingOffer,
 ) -> Result<(), ConnectError> {
     let mut early_candidates = Vec::new();
     let answer = loop {
-        match next_signal(socket, device).await? {
+        match next_signal(socket).await? {
             DeviceSignal::Answer { sdp } => break SdpAnswer::from_sdp_string(&sdp)?,
             DeviceSignal::Candidate(candidate) => early_candidates.push(candidate),
             DeviceSignal::Metadata { .. } | DeviceSignal::Ignored => {}
@@ -2204,48 +2214,56 @@ mod tests {
         };
         let resolved = http::resolve(&device).await?;
         let signal = match open_signaling(resolved, &device, Some(&login)).await {
-            Ok(mut socket) => next_signal(&mut socket, &device).await,
+            Ok(mut socket) => next_signal(&mut socket).await,
             Err(err) => Err(err),
         };
         Ok((signal, stand_in.await??))
     }
 
-    /// The upgrade carries the login's cookie, and a device that ends the login while the
-    /// session is set up gets the password asked for again.
+    /// The upgrade carries the login's cookie, and a device can end the login while the session is set
+    /// up.
     #[tokio::test]
-    async fn an_ended_login_during_setup_asks_for_the_password() -> googletest::Result<()> {
+    async fn a_login_can_end_during_setup() -> googletest::Result<()> {
         let (signal, cookie) = signal_through_stand_in(Ok, LOGIN_EXPIRED).await?;
         assert_that!(
             cookie,
             some(eq(&HeaderValue::from_static("authToken=7d2e")))
         );
-        assert_that!(
-            signal,
-            err(matches_pattern!(ConnectError::PasswordRequired { .. }))
-        );
+        let ended = err(matches_pattern!(ConnectError::Ended(eq(
+            &CloseReason::SessionExpired
+        ))));
+        assert_that!(signal, ended);
         Ok(())
     }
 
-    /// A device that refuses the upgrade for its login asks for the password; any other
-    /// close does not.
+    /// A device that refuses a login asks for the password only where it says that the login timed out;
+    /// otherwise another one has replaced it.
     #[tokio::test]
-    async fn a_refused_upgrade_asks_for_the_password() -> googletest::Result<()> {
-        let (signal, _) = signal_through_stand_in(
-            |_| {
-                let mut refusal = ErrorResponse::new(None);
-                *refusal.status_mut() = StatusCode::UNAUTHORIZED;
-                Err(refusal)
-            },
-            LOGIN_EXPIRED,
-        )
-        .await?;
+    async fn a_refused_login_has_timed_out_or_was_replaced() -> googletest::Result<()> {
+        fn refuse(body: &str) -> Result<Response, ErrorResponse> {
+            let mut refusal = ErrorResponse::new(Some(body.into()));
+            *refusal.status_mut() = StatusCode::UNAUTHORIZED;
+            Err(refusal)
+        }
+
+        let timed_out = |_| refuse(r#"{"error": "Session expired", "code": "session_expired"}"#);
+        let (signal, _) = signal_through_stand_in(timed_out, LOGIN_EXPIRED).await?;
         assert_that!(
             signal,
             err(matches_pattern!(ConnectError::PasswordRequired { .. }))
         );
 
-        let (signal, _) = signal_through_stand_in(Ok, 1000).await?;
-        assert_that!(signal, err(matches_pattern!(ConnectError::Ended(_))));
+        for replaced in [
+            |_| refuse(r#"{"error": "Unauthorized"}"#),
+            |_| refuse(r#"{"error": "Unauthorized", "code": "other"}"#),
+            |_| refuse(""),
+        ] {
+            let (signal, _) = signal_through_stand_in(replaced, LOGIN_EXPIRED).await?;
+            let taken_over = err(matches_pattern!(ConnectError::Ended(eq(
+                &CloseReason::TakenOver
+            ))));
+            assert_that!(signal, taken_over);
+        }
         Ok(())
     }
 }

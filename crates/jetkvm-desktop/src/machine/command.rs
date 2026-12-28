@@ -231,14 +231,22 @@ fn log_in(
         Ok(login) => Ok(Some(login)),
         // A device whose password was removed meanwhile needs no login.
         Err(LoginError::NoPassword) => Ok(None),
-        Err(err) => Err(err).wrap_err("logging in failed"),
+        Err(err) => Err(err),
     };
     if let Some(file) = file {
-        let outcome = file.read().and_then(log_in);
-        match outcome.wrap_err("the password file did not work") {
-            Err(err) if interactive => eprintln!("{err:#}"),
-            outcome => return outcome,
+        let problem = match file.read() {
+            Ok(password) => match log_in(password) {
+                Err(LoginError::Refused(refusal)) => {
+                    eyre::eyre!("the password file did not work: {refusal}")
+                }
+                outcome => return outcome.wrap_err("logging in failed"),
+            },
+            Err(err) => err,
+        };
+        if !interactive {
+            return Err(problem);
         }
+        eprintln!("{problem:#}");
     }
     if !interactive {
         eyre::bail!(
@@ -248,7 +256,7 @@ fn log_in(
     }
     let password = rpassword::prompt_password(format!("Password for {device}: "))
         .wrap_err("reading the password failed")?;
-    log_in(password)
+    log_in(password).wrap_err("logging in failed")
 }
 
 fn confirm_and_send(
