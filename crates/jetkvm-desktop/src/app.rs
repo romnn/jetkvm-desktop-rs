@@ -118,6 +118,8 @@ pub struct App {
     side_on_top: bool,
     /// Whether the viewer offers to open the side window again.
     side_offered: bool,
+    /// Whether the list of computers opens once the app has quit.
+    leads_to_list: bool,
     tv: Tv,
     pointer: Pointer,
     scroll: ScrollAccumulator,
@@ -305,6 +307,7 @@ impl App {
             side_at_start: side_window,
             side_on_top: always_on_top,
             side_offered: false,
+            leads_to_list: false,
             tv: streaming,
             pointer: Pointer::default(),
             scroll: ScrollAccumulator::default(),
@@ -681,6 +684,11 @@ impl App {
     fn ask(&mut self, event_loop: &ActiveEventLoop, offer: Offer) {
         self.machine.ask(offer);
         self.show_side(event_loop, true);
+    }
+
+    /// Whether the user quits to choose another computer.
+    pub fn leads_to_list(&self) -> bool {
+        self.leads_to_list
     }
 
     /// Takes the sessions to close them as the app exits.
@@ -1064,6 +1072,10 @@ impl App {
             Choice::Decide(outcome) => self.decide(outcome),
             Choice::Power(offer) => self.ask(event_loop, offer),
             Choice::ShowSide => self.show_side(event_loop, true),
+            Choice::AnotherComputer => {
+                self.leads_to_list = true;
+                self.quit(event_loop);
+            }
         }
         self.update_side();
     }
@@ -1234,16 +1246,14 @@ impl App {
                 .show(context, &gate, &palette)
                 .map(Choice::LogIn);
         } else if let Stream::Absent(absence) = self.stream() {
-            let remedy = self.remedy();
-            let text = remedy.as_ref().map(|remedy| match remedy {
+            let offers = self.remedy().into_iter().chain(self.another_computer());
+            choice = prompts::absence(context, &absence, offers, |offer| match offer {
                 Choice::Power(_) => "Press Power Button…",
                 Choice::Pair => "Pair",
                 Choice::TakeBack => "Take Back",
+                Choice::AnotherComputer => "Choose Another Computer",
                 _ => "Reconnect",
             });
-            if prompts::absence(context, &absence, text) {
-                choice = remedy;
-            }
         } else {
             middle_is_free = true;
         }
@@ -1291,6 +1301,15 @@ impl App {
             _ => None,
         }
     }
+
+    /// Leads to the list while no connection comes about, as the user may have meant another computer.
+    fn another_computer(&self) -> Option<Choice> {
+        let failed = matches!(
+            self.statuses.of(self.shown_way()),
+            Status::Connecting { failure: Some(_) } | Status::Stopped { .. }
+        );
+        failed.then_some(Choice::AnotherComputer)
+    }
 }
 
 /// The device's state in `feed`, unless the newest report is older than three periods, after
@@ -1318,6 +1337,8 @@ enum Choice {
     LogIn(String),
     Power(Offer),
     ShowSide,
+    /// Leaves this computer for the list.
+    AnotherComputer,
 }
 
 /// How the picture is drawn.

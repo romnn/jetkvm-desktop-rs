@@ -65,6 +65,7 @@ Your computer does not find [the name]({{< ref "/docs/use/choose.md#names" >}}):
   For a name in your tailnet, Tailscale has to be connected on your computer.
 
 The viewer goes on trying, and connects once it finds the name.
+**Choose Another Computer** below the message opens [the list]({{< ref "/docs/use/choose.md#the-list" >}}) instead.
 
 ### "Neither a JetKVM nor OS Services answers"
 

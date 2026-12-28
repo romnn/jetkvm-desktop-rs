@@ -373,6 +373,44 @@ fn draw_the_search() -> eyre::Result<()> {
     Ok(())
 }
 
+/// Draws what the viewer says and offers while no connection comes about.
+fn draw_absences(album: &Album, theme: Theme) -> eyre::Result<()> {
+    let another = "Choose Another Computer";
+    let unknown =
+        "Nothing called attic was found. Check the name, whether it is on, and your network.";
+    for (name, headline, text, offers) in [
+        (
+            "viewer-taken-over",
+            "Disconnected",
+            "laptop took over.",
+            vec!["Take Back", another],
+        ),
+        (
+            "viewer-cancelled",
+            "Disconnected",
+            "laptop is connected.",
+            vec!["Reconnect", another],
+        ),
+        (
+            "viewer-unknown-name",
+            "Reconnecting",
+            unknown,
+            vec![another],
+        ),
+    ] {
+        let absence = Absence {
+            headline,
+            text: text.into(),
+        };
+        album.draw(name, theme, FIRST_VIEWER, &[], |ui| {
+            ui.painter()
+                .rect_filled(ui.max_rect(), 0, egui::Color32::BLACK);
+            prompts::absence(ui.ctx(), &absence, offers.iter().copied(), |offer| offer);
+        })?;
+    }
+    Ok(())
+}
+
 /// Writes what the viewer shows as the first picture after a pairing comes, once another one has taken
 /// its place, and where it asks something itself, to `target/picker`.
 #[test]
@@ -401,20 +439,7 @@ fn draw_the_picker_in_the_viewer() -> eyre::Result<()> {
                 notices.paint(ui.ctx(), now, true);
             })?;
         }
-        for (name, text, remedy) in [
-            ("viewer-taken-over", "laptop took over.", "Take Back"),
-            ("viewer-cancelled", "laptop is connected.", "Reconnect"),
-        ] {
-            let absence = Absence {
-                headline: "Disconnected",
-                text: text.into(),
-            };
-            album.draw(name, theme, FIRST_VIEWER, &[], |ui| {
-                ui.painter()
-                    .rect_filled(ui.max_rect(), 0, egui::Color32::BLACK);
-                prompts::absence(ui.ctx(), &absence, Some(remedy));
-            })?;
-        }
+        draw_absences(&album, theme)?;
         let too_many = "too many failed attempts. Try again in 40 s.";
         let refused = "the password file did not work: wrong password.";
         let unread = "reading the password in /home/you/.config/jetkvm-desktop/jetkvm-password failed: \

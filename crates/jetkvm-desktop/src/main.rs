@@ -33,6 +33,7 @@ mod tv;
 mod wayland_drops;
 mod ways;
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::{ExitCode, Termination as _};
 use std::sync::Arc;
@@ -118,6 +119,9 @@ struct Options {
     /// neither, and looks at no sound device.
     #[arg(long)]
     no_audio: bool,
+    /// Lists the machines although there is an address, for [`start_with_list`].
+    #[arg(long, hide = true)]
+    list: bool,
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -295,7 +299,7 @@ fn run(mut options: Options) -> eyre::Result<()> {
         Some(Command::Machine(options)) => machine::command::run(&options, &config, &runtime),
         // Looked up only here, so a `JETKVM_ADDRESS` set for the window cannot fail a subcommand.
         None => {
-            let address = options.address.take();
+            let address = options.address.take().filter(|_| !options.list);
             let mut target = address.map(|address| config.find(&address)).transpose()?;
             if let Some(direct) = options.direct.take() {
                 target = target.map(|target| config.beside(target, direct));
@@ -369,6 +373,28 @@ pub fn end(failed: bool) -> ! {
     unsafe {
         libc::_exit(i32::from(failed))
     }
+}
+
+/// Starts the app once more, as this one was started but with the list of machines, once a viewer has
+/// closed.
+///
+/// The list never comes back in the same process, as much of a viewer ends only with that: threads,
+/// watchers of the keyboard, and the menu on a Mac.
+///
+/// # Errors
+///
+/// Fails when the program is not where it was, such as after an update.
+pub fn start_with_list() -> std::io::Result<()> {
+    std::process::Command::new(std::env::current_exe()?)
+        .args(with_list(std::env::args_os().skip(1)))
+        .spawn()?;
+    Ok(())
+}
+
+/// Returns these `arguments` of the app with the one for the list, which counts only once.
+fn with_list(arguments: impl Iterator<Item = OsString>) -> impl Iterator<Item = OsString> {
+    let list = OsString::from("--list");
+    std::iter::once(list.clone()).chain(arguments.filter(move |argument| *argument != list))
 }
 
 /// Where the device's own state comes from.
@@ -480,6 +506,29 @@ mod tests {
         ] {
             let options = Options::try_parse_from([&["jetkvm-desktop"], arguments].concat())?;
             expect_that!(options.config, some(eq("file.toml")), "{arguments:?}");
+        }
+        Ok(())
+    }
+
+    /// The way back to the list keeps what the viewer was started with, however often it is taken.
+    #[gtest]
+    fn the_list_opens_with_the_same_arguments() -> eyre::Result<()> {
+        let started = [
+            "-c",
+            "file.toml",
+            "--direct",
+            "office",
+            "--",
+            "jetkvm.local",
+        ];
+        let once: Vec<_> = with_list(started.map(OsString::from).into_iter()).collect();
+        let twice: Vec<_> = with_list(once.clone().into_iter()).collect();
+        for arguments in [once, twice] {
+            let program = std::iter::once(OsString::from("jetkvm-desktop"));
+            let options = Options::try_parse_from(program.chain(arguments))?;
+            expect_that!(options.list, eq(true));
+            expect_that!(options.config, some(eq("file.toml")));
+            expect_that!(options.address, some(eq("jetkvm.local")));
         }
         Ok(())
     }
