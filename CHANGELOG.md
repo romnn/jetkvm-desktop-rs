@@ -7,6 +7,10 @@
   offers **Choose Another Computer**.
 - `jetkvm-desktop machine terminal` through a JetKVM says which two settings to look at when there is no
   shell: the JetKVM's, and `allow-terminal` of OS Services, which versions after 1.0.0 need there too.
+- **Pictures no longer wait for the display,** so they can come up to a refresh earlier.
+  Fast motion can show a tear, mostly in full screen; `tearing = false` in the settings file waits as before.
+- **What you drag follows the mouse more closely** over a direct connection, which now takes 250 positions a
+  second instead of 60.
 
 ## v1.0.0
 

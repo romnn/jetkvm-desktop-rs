@@ -328,6 +328,7 @@ impl Options {
             scaling,
             audio,
             software_decoding,
+            tearing,
             cipher,
             mqtt_broker,
             always_on_top,
@@ -352,6 +353,7 @@ impl Options {
                     Acceleration::Hardware
                 },
                 audio: !self.no_audio,
+                tearing: tearing.unwrap_or(true),
             },
             muted: !audio.unwrap_or(true),
             scaling: scaling.unwrap_or_default(),
@@ -452,6 +454,8 @@ pub struct Playback {
     pub acceleration: Acceleration,
     /// Whether to ask the device for the target's audio.
     pub audio: bool,
+    /// Whether a picture shows at once, also in the middle of the display's refresh.
+    pub tearing: bool,
 }
 
 /// What the user chose for the windows, on the command line or in the settings file.

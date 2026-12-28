@@ -1,7 +1,7 @@
 ---
 title: Picture quality
 weight: 3
-description: "How the picture is scaled to the window, what decodes it on each system, the way around a broken decoder, and its size and rate."
+description: "How the picture is scaled to the window, how to get rid of a tear in fast motion, what decodes it on each system, the way around a broken decoder, and its size and rate."
 ---
 
 # Picture quality
@@ -26,6 +26,22 @@ Choose one under **Scaling** in the settings of the side window, which saves it,
 ```sh
 jetkvm-desktop --scaling area office
 ```
+
+## A tear in fast motion
+
+Where the system allows it, the viewer shows each picture at once, also while the display draws the one before.
+So a picture can come up to a refresh earlier, which is 17 ms at 60 Hz.
+Fast motion can show a tear then: for a moment, the upper part of the window has the old picture and the lower one the new.
+Most desktops hide that, except in full screen.
+
+If you see it and do not like it, let the viewer wait for the display:
+
+```toml {title="~/.config/jetkvm-desktop/config.toml"}
+tearing = false
+```
+
+It counts from the next start on.
+Where the system does not allow a tear at all, the setting changes nothing.
 
 ## Decoders
 

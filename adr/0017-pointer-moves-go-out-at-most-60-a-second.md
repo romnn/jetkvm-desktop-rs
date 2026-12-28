@@ -1,6 +1,6 @@
 # 17. Pointer moves go out at most 60 a second
 
-**Status:** proposed · **Date:** 2026-12-20
+**Status:** proposed, partly superseded by [ADR 42](0042-a-computer-gets-250-pointer-moves-a-second.md) · **Date:** 2026-12-20
 
 Extends the input decisions of [ADR 10](0010-recovery-and-input-have-one-owner-each.md).
 

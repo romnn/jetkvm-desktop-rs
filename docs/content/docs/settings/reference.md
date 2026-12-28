@@ -22,6 +22,7 @@ OS Services on the other computer has [a few of its own]({{< ref "/docs/settings
 | `tv` | `false` | lets [a TV]({{< ref "/docs/use/tv.md" >}}) play the stream |
 | `share-clipboard-passwords` | `false` | also sends [what is marked as secret]({{< ref "/docs/use/clipboard-and-files.md#what-is-not-shared" >}}) on your clipboard |
 | `software-decoding` | `false` | [decodes the video on the CPU]({{< ref "/docs/settings/picture.md#a-broken-decoder" >}}) |
+| `tearing` | `true` | `false` waits for the display, [without a tear in fast motion]({{< ref "/docs/settings/picture.md#a-tear-in-fast-motion" >}}) |
 | `cipher` | `"aes128-cm"` | the cipher to prefer for the stream |
 | `mqtt-broker` | the JetKVM's | [`host[:port]` of the broker]({{< ref "/docs/use/metrics.md#numbers-of-the-jetkvm" >}}) |
 

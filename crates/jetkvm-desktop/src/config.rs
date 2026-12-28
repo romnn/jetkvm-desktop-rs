@@ -45,6 +45,8 @@ pub struct Settings {
     pub audio: Option<bool>,
     /// Whether video is decoded only in software.
     pub software_decoding: Option<bool>,
+    /// Whether a picture shows at once, also in the middle of the display's refresh.
+    pub tearing: Option<bool>,
     /// The SRTP cipher to ask the device for first.
     pub cipher: Option<Cipher>,
     /// The MQTT broker to read the device's own state from, as `host[:port]`.
@@ -67,6 +69,7 @@ impl Settings {
             scaling: self.scaling.or(other.scaling),
             audio: self.audio.or(other.audio),
             software_decoding: self.software_decoding.or(other.software_decoding),
+            tearing: self.tearing.or(other.tearing),
             cipher: self.cipher.or(other.cipher),
             mqtt_broker: self.mqtt_broker.or(other.mqtt_broker),
             always_on_top: self.always_on_top.or(other.always_on_top),

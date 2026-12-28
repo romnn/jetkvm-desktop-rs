@@ -55,7 +55,7 @@ impl Canvas {
             format,
             width: size.width,
             height: size.height,
-            present_mode: crate::app::present_mode(&capabilities),
+            present_mode: crate::app::present_mode(&capabilities, false),
             desired_maximum_frame_latency: 1,
             alpha_mode: wgpu::CompositeAlphaMode::Auto,
             view_formats: Vec::new(),
