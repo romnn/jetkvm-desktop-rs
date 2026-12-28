@@ -86,8 +86,8 @@ The viewer then logs in by itself, also after the time without use, and so do th
 ## When somebody else connects
 
 A JetKVM serves one viewer or browser at a time, and the last one to connect wins.
-The picture then stops, and <kbd>Reconnect</kbd> takes the computer back.
-With [both ways]({{< ref "/docs/jetkvm/both.md" >}}), the viewer uses the direct one meanwhile.
+The picture then stops, and **Take Back** takes the computer back.
+With [both ways]({{< ref "/docs/jetkvm/both.md" >}}), the viewer uses the direct one meanwhile, where a new viewer asks before it takes over.
 
 ## Local Network on macOS
 

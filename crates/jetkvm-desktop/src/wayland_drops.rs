@@ -46,6 +46,15 @@ const LIST_PATIENCE: Duration = Duration::from_secs(5);
 /// How large that list may be, which is enough for ten thousand files.
 const LIST_LIMIT: u64 = 1 << 20;
 
+/// News of a drop on the viewer.
+#[derive(Debug)]
+pub enum News {
+    /// The user has dropped something that offers files.
+    Began,
+    /// These are the files, once the app that they come from has told.
+    Files(Vec<PathBuf>),
+}
+
 /// Tells `proxy` of each file that is dropped on `window` from now on, if that is on Wayland.
 ///
 /// A thread waits for them, as winit's loop does not wake for the events of others.
@@ -139,6 +148,8 @@ impl Drops {
 
     /// Takes the files of a drag that was dropped.
     fn take(&self, drag: &Drag, connection: &Connection) -> eyre::Result<()> {
+        // What the viewer does as they are dropped counts, and the list may take a while.
+        self.proxy.tell(UserEvent::Drop(News::Began));
         let list = self.runtime.block_on(read_list(&drag.offer, connection))?;
         // The other window may have answered during the read.
         drag.accept();
@@ -146,7 +157,7 @@ impl Drops {
         let files: Vec<_> = files(&list).collect();
         // A link from a browser names no file here, so nothing was dropped.
         if !files.is_empty() {
-            self.proxy.tell(UserEvent::DroppedFiles(files));
+            self.proxy.tell(UserEvent::Drop(News::Files(files)));
         }
         Ok(())
     }

@@ -7,8 +7,14 @@
   On a Mac, <kbd>Command</kbd>+<kbd>C</kbd> copies on the target, since <kbd>Command</kbd> acts as
   Control, and <kbd>Control</kbd> becomes the target's Super key.
   The address may be the URL of the device's web page over plain HTTP, such as `http://jetkvm.local/`.
-- **Starts without an address:** a window lists your connections, the JetKVMs on the local network,
-  and the JetKVMs and computers on your tailnet, to pick one or type an address.
+- **Starts without an address:** a window lists your connections, and the JetKVMs and computers on the
+  local network and on your tailnet, to pick one or type an address.
+- **A direct connection is only for those who know each other:** the first time, the viewer asks for the 8
+  digits that the computer shows, and afterwards a click connects.
+  Without a person, `jetkvm-desktop machine pair` takes the code, or each side has the other's public key,
+  from `jetkvm-desktop --print-key`, in its settings file.
+- **Nobody is thrown out unasked:** when somebody else is connected directly, the viewer says who and asks
+  before it takes over, and whoever was replaced can take the computer back.
 - **The name of a computer is enough:** `jetkvm-desktop office` finds out whether a JetKVM or OS Services
   answers there, and at which port, also when the computer starts later.
 - **A JetKVM's password from a file:** with `password-file` for a connection in the settings file, the viewer

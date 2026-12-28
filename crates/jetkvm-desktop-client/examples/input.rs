@@ -11,9 +11,13 @@
 //! Leaving drops what is not sent yet, so a script keeps the input open until its last line has
 //! had its effect.
 
+mod common;
+
 use color_eyre::eyre::{self, OptionExt as _};
 use jetkvm_desktop_client::hid::{AbsoluteCoordinate, ClientMessage, KeyUsage, MouseButtons};
-use jetkvm_desktop_client::session::{Cipher, Session, SessionEvent, SessionOptions, VideoCodecs};
+use jetkvm_desktop_client::session::{
+    Cipher, Destination, Session, SessionEvent, SessionOptions, VideoCodecs,
+};
 use tokio::sync::mpsc;
 
 #[tokio::main]
@@ -32,9 +36,10 @@ async fn main() -> eyre::Result<()> {
     // OS Services takes the pointer only while it shows its screen, so ask for the video too.
     // A closed receiver makes the session discard it.
     let (video, _) = std::sync::mpsc::sync_channel(1);
-    let options = SessionOptions {
+    let mut options = SessionOptions {
         cipher: Cipher::default(),
-        address,
+        destination: Destination::any(address),
+        acquaintance: common::acquaintance()?,
         codecs: VideoCodecs {
             h265: true,
             h264: true,
@@ -44,7 +49,7 @@ async fn main() -> eyre::Result<()> {
         statistics: false,
         tap: None,
     };
-    let (session, mut events) = Session::connect(options, video, None).await?;
+    let (session, mut events) = Session::connect(&mut options, video, None).await?;
     while let Some(event) = events.recv().await {
         if matches!(event, SessionEvent::InputReady) {
             break;

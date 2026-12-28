@@ -3,13 +3,17 @@
 //!
 //! Usage: `cargo run --example probe -- <address> [seconds] [output.h265]`
 
+mod common;
+
 use std::io::Write as _;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre::{self, OptionExt as _};
 use jetkvm_desktop_client::audio::EncodedAudio;
-use jetkvm_desktop_client::session::{Cipher, Session, SessionEvent, SessionOptions, VideoCodecs};
+use jetkvm_desktop_client::session::{
+    Cipher, Destination, Session, SessionEvent, SessionOptions, VideoCodecs,
+};
 use serde_json::json;
 
 #[tokio::main]
@@ -32,9 +36,10 @@ async fn main() -> eyre::Result<()> {
 
     let (video_sender, video) = std::sync::mpsc::sync_channel(8);
     let (audio_sender, audio) = std::sync::mpsc::sync_channel(8);
-    let options = SessionOptions {
+    let mut options = SessionOptions {
         cipher: Cipher::default(),
-        address,
+        destination: Destination::any(address),
+        acquaintance: common::acquaintance()?,
         codecs: VideoCodecs {
             h265: true,
             h264: true,
@@ -45,7 +50,8 @@ async fn main() -> eyre::Result<()> {
         tap: None,
     };
     let started = Instant::now();
-    let (session, mut events) = Session::connect(options, video_sender, Some(audio_sender)).await?;
+    let (session, mut events) =
+        Session::connect(&mut options, video_sender, Some(audio_sender)).await?;
     println!("answer applied after {:?}", started.elapsed());
 
     // Record video on a plain thread, as a decoder would.

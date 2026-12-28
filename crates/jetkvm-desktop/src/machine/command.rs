@@ -4,17 +4,22 @@
 use std::io::{IsTerminal as _, Write as _};
 
 use color_eyre::eyre::{self, WrapErr as _};
-use jetkvm_desktop_client::address::{DeviceAddress, Endpoint};
+use jetkvm_desktop_client::address::Endpoint;
 use jetkvm_desktop_client::auth::{self, Login, LoginError};
+use jetkvm_desktop_client::pairing::Code;
+use jetkvm_desktop_client::pairing::viewer::Occupied;
 use jetkvm_desktop_client::power::{Action, Offer, Power};
 use jetkvm_desktop_client::session::{
-    Cipher, ConnectError, Session, SessionEvent, SessionOptions, VideoCodecs,
+    Acquaintance, Cipher, CloseReason, ConnectError, Destination, Expected, Session, SessionEvent,
+    SessionOptions, VideoCodecs,
 };
 use tokio::sync::mpsc;
 
 use super::{question, terminal};
 use crate::config::{Config, Target};
+use crate::pairing::{Before, Failure, Keyring, KnownBy, KnownKey, PairOptions, Partner};
 use crate::password_file::PasswordFile;
+use crate::route::{Goal, Whom};
 
 /// Powers the machine behind a JetKVM, or opens the shell of a target.
 ///
@@ -53,6 +58,18 @@ enum MachineCommand {
         /// The name of a connection in the settings file, or the address of a JetKVM or of a target
         /// that runs OS Services itself, such as `jetkvm.local` or `office`.
         address: String,
+        /// Connects to a computer in the place of whoever is connected there.
+        /// Without it, the command then fails and says who that is.
+        #[arg(long)]
+        take_over: bool,
+    },
+    /// Pairs this viewer with a computer that runs OS Services, by the code that the computer shows.
+    /// Whoever is connected there stays.
+    Pair {
+        /// The computer's address, such as `office`, or the name of its connection in the settings file.
+        address: String,
+        /// The 8 digits that the computer shows.
+        code: Code,
     },
 }
 
@@ -122,8 +139,11 @@ pub fn run(
         MachineCommand::Wake { options, device } => {
             (MachineAction::Wake, options, device.as_deref())
         }
-        MachineCommand::Terminal { address } => {
-            return terminal::run(&config.find(address)?, runtime);
+        MachineCommand::Terminal { address, take_over } => {
+            return terminal::run(&config.find(address)?, *take_over, runtime);
+        }
+        MachineCommand::Pair { address, code } => {
+            return pair(config, address, code.clone(), runtime);
         }
     };
     let ActionOptions { address, yes } = options;
@@ -153,9 +173,16 @@ fn act(
     if yes && action == MachineAction::Wake && device.is_none() {
         eyre::bail!("wake with --yes needs --device to name the machine");
     }
-    let session = open(target, interactive, runtime)
-        .wrap_err_with(|| format!("connecting to {} failed", target.address))?;
-    let result = confirm_and_send(action, &target.address, yes, device, &session, runtime);
+    let session = open(target, interactive, false, runtime)
+        .wrap_err_with(|| format!("connecting to {} failed", target.route.name))?;
+    let result = confirm_and_send(
+        action,
+        &target.route.address(),
+        yes,
+        device,
+        &session,
+        runtime,
+    );
     session.close();
     runtime.block_on(session.closed());
     result
@@ -163,25 +190,51 @@ fn act(
 
 /// Opens a session for a machine command, logging in to a device with a password, and waits until it
 /// takes calls.
+///
+/// Whoever is connected to a computer stays, unless this is to `take_over`.
 pub(super) fn open(
     target: &Target,
     interactive: bool,
+    take_over: bool,
     runtime: &tokio::runtime::Runtime,
 ) -> eyre::Result<Session> {
-    let Target {
-        address,
-        password_file,
-        settings,
-        ..
-    } = target;
-    let cipher = settings.cipher.unwrap_or_default();
-    let (session, mut events) = match runtime.block_on(connect(address, cipher, None)) {
-        Err(ConnectError::PasswordRequired { device }) => {
-            let login = log_in(&device, password_file.as_ref(), interactive, runtime)?;
-            runtime.block_on(connect(&device.into(), cipher, login))?
-        }
-        connected => connected?,
+    let mut attempt = Attempt {
+        destination: target.route.main.destination()?,
+        cipher: target.settings.cipher.unwrap_or_default(),
+        login: None,
+        replaces: None,
     };
+    let keyring = &target.route.keyring;
+    let connected = match runtime.block_on(connect(&mut attempt, keyring)) {
+        Err(Failure::NoSession(ConnectError::PasswordRequired { device })) => {
+            let file = target.route.password_file.as_ref();
+            attempt.login = log_in(&device, file, interactive, runtime)?;
+            attempt.destination = Destination {
+                addresses: vec![device.into()],
+                // Only a JetKVM asks for a password.
+                expected: Expected::JetKvm,
+            };
+            runtime.block_on(connect(&mut attempt, keyring))
+        }
+        Err(Failure::NoSession(ConnectError::Occupied(by))) if take_over => {
+            attempt.replaces = Some(by);
+            runtime.block_on(connect(&mut attempt, keyring))
+        }
+        connected => connected,
+    };
+    let (session, mut events) = connected.map_err(|failure| match failure {
+        Failure::Files(err) => err,
+        Failure::NoSession(ConnectError::NotPaired) => {
+            not_paired("this viewer does not know the computer")
+        }
+        Failure::NoSession(ConnectError::Ended(CloseReason::NotKnown)) => {
+            not_paired("the computer does not know this viewer")
+        }
+        Failure::NoSession(err @ ConnectError::Occupied(_)) => {
+            eyre::eyre!("{err}, and --take-over connects in their place")
+        }
+        Failure::NoSession(err) => err.into(),
+    })?;
     runtime.block_on(async {
         loop {
             match events.recv().await {
@@ -197,26 +250,77 @@ pub(super) fn open(
     Ok(session)
 }
 
+fn not_paired(what: &str) -> eyre::Report {
+    eyre::eyre!(
+        "{what}. Have it show a code, and pair with `jetkvm-desktop machine pair <address> <code>`"
+    )
+}
+
+/// An attempt to connect for a machine command.
+#[derive(Debug)]
+pub(super) struct Attempt {
+    pub destination: Destination,
+    pub cipher: Cipher,
+    pub login: Option<Login>,
+    /// Who has to leave for it.
+    pub replaces: Option<Occupied>,
+}
+
+/// Connects, after which the `attempt` expects the computer that it was about.
 pub(super) async fn connect(
-    address: &DeviceAddress,
-    cipher: Cipher,
-    login: Option<Login>,
-) -> Result<(Session, mpsc::UnboundedReceiver<SessionEvent>), ConnectError> {
+    attempt: &mut Attempt,
+    keyring: &Keyring,
+) -> Result<(Session, mpsc::UnboundedReceiver<SessionEvent>), Failure> {
     // A closed receiver makes the session discard the video.
     let (video, _) = std::sync::mpsc::sync_channel(1);
-    let options = SessionOptions {
-        cipher,
-        address: address.clone(),
+    let mut options = SessionOptions {
+        cipher: attempt.cipher,
+        acquaintance: Acquaintance {
+            take_over: attempt.replaces.take(),
+            ..Acquaintance::default()
+        },
+        destination: attempt.destination.clone(),
         codecs: VideoCodecs {
             h265: true,
             h264: true,
         },
         video_from_computer: false,
-        login,
+        login: attempt.login.clone(),
         statistics: false,
         tap: None,
     };
-    Session::connect(options, video, None).await
+    let connected = keyring.connect(&mut options, video, None).await;
+    attempt.destination = options.destination;
+    connected
+}
+
+/// Pairs with the computer at `address` by the `code` that it shows.
+fn pair(
+    config: &Config,
+    address: &str,
+    code: Code,
+    runtime: &tokio::runtime::Runtime,
+) -> eyre::Result<()> {
+    let route = config.find(address)?.route;
+    let Goal { addresses, whom } = route.to_computer().clone();
+    let before = match whom {
+        Whom::Unclear(reason) => eyre::bail!("{reason}"),
+        Whom::Anybody | Whom::JetKvm | Whom::Computer(None) => Before::Nothing,
+        Whom::Computer(Some(KnownKey { key, by })) => match by {
+            KnownBy::Code => Before::Replaced(key),
+            // That this viewer knows the computer does not mean that the computer knows this viewer.
+            KnownBy::Settings { .. } => Before::Same(key),
+        },
+    };
+    let options = PairOptions {
+        partner: Partner { addresses, before },
+        code,
+    };
+    let paired = runtime
+        .block_on(route.keyring.pair(options))
+        .wrap_err_with(|| format!("pairing with {address} failed"))?;
+    println!("paired with {}", paired.name);
+    Ok(())
 }
 
 /// Logs in to the device with the password from its file, or else asks for it on the terminal, without
@@ -261,7 +365,7 @@ fn log_in(
 
 fn confirm_and_send(
     action: MachineAction,
-    address: &DeviceAddress,
+    address: &str,
     yes: bool,
     device: Option<&str>,
     session: &Session,
@@ -354,7 +458,13 @@ fn confirmed(question: &str) -> eyre::Result<bool> {
 mod tests {
     use super::*;
     use googletest::prelude::*;
+    use indoc::formatdoc;
+    use jetkvm_desktop_client::pairing::KeyPair;
     use jetkvm_desktop_client::power::{Extension, WakeOnLanDevice};
+    use jetkvm_desktop_device::{Computer, Device, DeviceOptions};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use tempfile::TempDir;
 
     fn offers(extension: Option<Extension>, names: &[&str]) -> Vec<Offer> {
         Power {
@@ -369,6 +479,43 @@ mod tests {
                 .collect(),
         }
         .offers()
+    }
+
+    /// A computer whose key is in the settings may still have to get to know this viewer, and a code pairs with
+    /// no other one there.
+    #[test]
+    fn a_declared_computer_pairs_as_itself() -> googletest::Result<()> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let (key, code) = (Arc::new(KeyPair::generate()), Code::random());
+        let options = DeviceOptions {
+            computer: Some(Computer {
+                key: Arc::clone(&key),
+                viewers: Some(HashMap::new()),
+                code: Some(code.clone()),
+                ..Computer::default()
+            }),
+            ..DeviceOptions::default()
+        };
+        let device = runtime.block_on(Device::start(options))?;
+        let config = |key: &KeyPair, data: &TempDir| {
+            let text = formatdoc! {r#"
+                [connections.office]
+                direct = "{}"
+                key = "{}"
+            "#, device.address(), key.public()};
+            Config::for_test(&text, data.path()).or_fail()
+        };
+
+        let data = tempfile::tempdir()?;
+        let another = config(&KeyPair::generate(), &data)?;
+        let refused = pair(&another, "office", code.clone(), &runtime);
+        assert_that!(refused, err(anything()));
+        assert_that!(another.connections().paired, is_empty());
+
+        let own = config(&key, &data)?;
+        pair(&own, "office", code, &runtime).or_fail()?;
+        assert_that!(own.connections().paired, elements_are![eq(&key.public())]);
+        Ok(())
     }
 
     /// An action the hardware does not have is refused with what it has.

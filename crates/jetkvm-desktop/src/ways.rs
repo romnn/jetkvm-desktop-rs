@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use jetkvm_desktop_client::session::Session;
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 
 use crate::audio::{AudioWorker, SessionAudio, Sound};
 use crate::pipeline::{DecoderAttempt, DecoderOutput, DecoderWorker};
@@ -79,6 +80,10 @@ pub enum News {
     InputReady(Way),
     /// An attempt at a session on this way ended, whether or not there was one.
     Ended(Way),
+    /// There is no session on this way until the user has answered a question.
+    Asking(Way),
+    /// They have, and the connection goes on.
+    Answered(Way),
 }
 
 /// A session that can be put in use, and what goes with it.
@@ -147,17 +152,32 @@ impl Switch {
         let patience = tokio::time::sleep(PATIENCE);
         tokio::pin!(patience);
         let mut patient = both;
+        // Without a way in use, the JetKVM's waits as long as a question is there, or else two people would
+        // control the target at once.
+        let mut asking = false;
         loop {
-            self.settle(*preference.borrow_and_update(), patient);
+            self.settle(*preference.borrow_and_update(), patient || asking);
             // The first way in use, whichever it is, ends the wait for the direct one.
             patient &= self.active.is_none();
             tokio::select! {
                 news = news.recv() => match news {
-                    Some(News::Ready(way, standby)) => *self.standby.of_mut(way) = Some(*standby),
+                    Some(News::Ready(way, standby)) => {
+                        *self.standby.of_mut(way) = Some(*standby);
+                    }
+                    Some(News::Asking(way)) => {
+                        asking = way == Way::Direct && self.active.is_none();
+                    }
+                    Some(News::Answered(way)) => {
+                        asking &= way != Way::Direct;
+                        // The direct one has as long as at the start.
+                        patient = both && self.active.is_none();
+                        patience.as_mut().reset(Instant::now() + PATIENCE);
+                    }
                     Some(News::InputReady(way)) => self.input_ready(way),
                     Some(News::Ended(way)) => {
                         // A direct way that failed is not worth waiting for.
                         patient &= way != Way::Direct;
+                        asking &= way != Way::Direct;
                         self.ended(way);
                     }
                     None => return,
@@ -199,7 +219,8 @@ impl Switch {
     }
 
     fn put_in_use(&mut self, way: Way, standby: Standby) {
-        tracing::info!(?way, "the way to the target is in use");
+        // Without a JetKVM, the computer has that way.
+        tracing::info!(to = ?standby.session.kind(), "the way to the target is in use");
         let Standby {
             session,
             output,

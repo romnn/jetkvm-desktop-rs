@@ -16,6 +16,7 @@ The Mac also has to be awake, and needs a display.
 ## Before you start
 
 1. Install [Tailscale](https://tailscale.com/download) on both computers, and sign in to the same network.
+   Without Tailscale, two computers [in the same home network]({{< ref "/docs/direct/local-network.md" >}}) reach each other too.
 2. On your computer, install the viewer with [Homebrew](https://brew.sh), or [without it]({{< ref "/docs/getting-started/install.md" >}}):
 
    ```sh
@@ -24,13 +25,9 @@ The Mac also has to be awake, and needs a display.
 
 3. If the Mac already has **IP-KVM OS Services** from JetKVM, [remove it]({{< ref "/docs/run/remove.md#on-a-mac" >}}) first, because Homebrew does not replace it.
 
-> [!WARNING]
-> Once the service runs, every computer in your Tailscale network can see and control the Mac, without a password.
-> To allow only your own devices, change [who can connect]({{< ref "/docs/direct/who-can-connect.md#allow-only-your-own-devices" >}}) before you go on.
-
 ## Set it up
 
-Do steps 1 to 5 on the Mac.
+Do steps 1 to 4 on the Mac.
 
 1. Install the service with [Homebrew](https://brew.sh):
 
@@ -48,6 +45,7 @@ Do steps 1 to 5 on the Mac.
    ```
 
    macOS may say that the app added items that run in the background.
+   You need the code that the command shows only after step 4.
 
 3. macOS asks for two permissions.
    Turn on **IP-KVM OS Services** for both in **System Settings → Privacy & Security**:
@@ -60,24 +58,43 @@ Do steps 1 to 5 on the Mac.
 4. Run the command of step 2 again.
    The permissions count from then on.
 
-5. If a permission is still missing, the log says which one:
+   It shows a code of eight digits, which is valid for two minutes, and the command for another one:
 
-   ```sh
-   tail ~/Library/Logs/IP-KVM\ OS\ Services/direct.log
+   ```text
+   The code is 4821 5093
    ```
 
-6. On your computer, start the viewer with the name of the other computer in Tailscale:
+5. On your computer, start the viewer:
 
    ```sh
-   jetkvm-desktop office
+   jetkvm-desktop
    ```
 
+   After some seconds, the Mac appears under **Found**, with **Pair** beside it.
+   Click it, and type the code.
+
+   {{< window "pairing-code" "The viewer asks for the code from office, with a field for eight digits" >}}
+
+   If the Mac is not in the list, enter its name in Tailscale at the bottom of the window.
    Tailscale's app shows the name, and `tailscale status` lists it.
-   Without a name, the viewer lists what it finds in your networks: choose the other computer under **Found**.
 
 You now see the desktop, and can type and click there.
 If not, [Troubleshooting]({{< ref "/docs/help/troubleshooting.md" >}}) goes on from what you see.
-To give the Mac a name, write it into [the settings file]({{< ref "/docs/settings/file.md" >}}).
+If the viewer shows no picture or takes no input, a permission may still be missing, and the log on the Mac says which one:
+
+```sh
+tail ~/Library/Logs/IP-KVM\ OS\ Services/direct.log
+```
+
+**Next time,** the Mac stands under **Saved**, and one click connects without a code.
+
+**If the code was too old,** or for another viewer, this shows a new one on the Mac:
+
+```sh
+ipkvm-os-services --pair
+```
+
+[Who can connect]({{< ref "/docs/direct/who-can-connect.md" >}}) says how to see and remove viewers.
 
 ### The second permission on macOS 27
 

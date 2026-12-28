@@ -38,12 +38,16 @@ const INPUT_QUEUE: usize = 16;
 ///
 /// Fails without a terminal on stdin and stdout, when the device cannot be reached, when the target
 /// offers no shell, or when the session ends before the shell does.
-pub fn run(target: &Target, runtime: &tokio::runtime::Runtime) -> eyre::Result<()> {
+pub fn run(
+    target: &Target,
+    take_over: bool,
+    runtime: &tokio::runtime::Runtime,
+) -> eyre::Result<()> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         eyre::bail!("the target's shell needs a terminal on stdin and stdout");
     }
-    let session = command::open(target, true, runtime)
-        .wrap_err_with(|| format!("connecting to {} failed", target.address))?;
+    let session = command::open(target, true, take_over, runtime)
+        .wrap_err_with(|| format!("connecting to {} failed", target.route.name))?;
     let result = runtime.block_on(attach(&session));
     session.close();
     runtime.block_on(session.closed());
@@ -100,8 +104,8 @@ async fn wait_for_offer(session: &Session) -> eyre::Result<()> {
     eyre::bail!(problem.unwrap_or_else(|| {
         // Without a JetKVM in between, nothing reports the state of OS Services.
         if video.os_services.is_none() {
-            "OS Services on the target offers no terminal: it has to be started with --terminal, \
-             which older versions lack"
+            "OS Services on the target offers no terminal: its settings have to say \
+             allow-terminal = true"
                 .into()
         } else {
             "the target's OS Services offers no terminal".into()
@@ -200,27 +204,38 @@ mod tests {
     use std::time::Instant;
 
     use googletest::prelude::*;
-    use jetkvm_desktop_client::session::Cipher;
-    use jetkvm_desktop_device::{Device, DeviceOptions};
+    use jetkvm_desktop_client::session::{Cipher, Destination};
+    use jetkvm_desktop_device::{Computer, Device, DeviceOptions};
     use serde_json::json;
+
+    use super::command::Attempt;
+    use crate::pairing::Keyring;
 
     /// A computer that offers no terminal is not waited for, as it would have said so by then.
     #[gtest]
     #[tokio::test]
     async fn a_computer_refuses_at_once() -> googletest::Result<()> {
+        let computer = Computer::default();
+        let data = tempfile::tempdir()?;
+        let keyring = Keyring::for_test(data.path(), vec![computer.key.public()]);
         let mut device = Device::start(DeviceOptions {
-            computer: true,
+            computer: Some(computer),
             ..DeviceOptions::default()
         })
         .await?;
-        let address = device.address().to_string().parse()?;
-        let (session, _events) = command::connect(&address, Cipher::default(), None).await?;
+        let mut attempt = Attempt {
+            destination: Destination::any(device.address().to_string().parse()?),
+            cipher: Cipher::default(),
+            login: None,
+            replaces: None,
+        };
+        let (session, _events) = command::connect(&mut attempt, &keyring).await?;
         let viewer = device.accept().await.or_fail()?;
         viewer.notify("videoInputState", &json!({"source": "guest"}));
         let asked = Instant::now();
         expect_that!(
             wait_for_offer(&session).await,
-            err(displays_as(contains_substring("--terminal")))
+            err(displays_as(contains_substring("allow-terminal")))
         );
         expect_that!(asked.elapsed(), lt(OFFER_TIMEOUT / 2));
         Ok(())

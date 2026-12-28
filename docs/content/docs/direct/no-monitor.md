@@ -1,7 +1,7 @@
 ---
 title: A virtual machine, or no monitor
 description: "What a virtual machine or a computer without a monitor needs, so that a viewer has a picture to show and someone is signed in."
-weight: 6
+weight: 8
 ---
 
 # A virtual machine, or no monitor

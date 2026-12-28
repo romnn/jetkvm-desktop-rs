@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use egui::epaint::text::VariationCoords;
-use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId, TextFormat, Theme};
+use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextFormat, Theme};
 
 const ICONS: &str = "icons";
 
@@ -131,9 +131,19 @@ impl Face {
     }
 }
 
+/// Gives `context` the fonts, and carets in the accent's color.
+pub fn dress(context: &egui::Context) {
+    context.set_fonts(fonts());
+    for theme in [Theme::Light, Theme::Dark] {
+        context.style_mut_of(theme, |style| {
+            style.visuals.text_cursor.stroke = Stroke::new(1.5, Palette::of(theme).accent);
+        });
+    }
+}
+
 /// Geist for text, Geist Mono for numbers, and the icons, each subset to what the window
 /// writes; every other character comes from egui's own fonts.
-pub fn fonts() -> FontDefinitions {
+fn fonts() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     let embedded: [(&str, &'static [u8]); 3] = [
         ("Geist", include_bytes!("../../assets/fonts/Geist.ttf")),

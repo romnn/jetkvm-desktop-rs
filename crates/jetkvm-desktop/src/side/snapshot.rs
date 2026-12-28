@@ -12,7 +12,7 @@ use jetkvm_desktop_video::{FrameSize, Scaling, TooLarge};
 use super::history::History;
 use crate::audio::AudioStatus;
 use crate::audio::microphone::{MicrophoneId, MicrophoneView};
-use crate::connection::Status;
+use crate::connection::{Status, Why};
 use crate::guest::{Services, Transfer};
 use crate::machine::{Controls, QuestionId};
 use crate::pipeline::PictureReport;
@@ -77,8 +77,8 @@ pub struct WayState {
     pub name: &'static str,
     /// What keeps it from being ready, if anything does.
     pub problem: Option<String>,
-    /// Whether it tries again only when the user asks it to.
-    pub gave_up: bool,
+    /// What the button says with which the user has it go on, where it does not by itself.
+    pub remedy: Option<&'static str>,
 }
 
 /// What the viewer shows.
@@ -171,15 +171,26 @@ pub enum Action {
 impl WayState {
     /// Tells how the connection on `way` is doing from its `status`, whether it is in use, and
     /// what the user prefers.
-    pub fn of(way: Way, status: &Status, in_use: bool, preference: Preference) -> Self {
+    pub fn of(
+        way: Way,
+        status: &Status,
+        in_use: bool,
+        preference: Preference,
+        asks_password: bool,
+    ) -> Self {
         let state = |name| Self {
             name,
             problem: None,
-            gave_up: false,
+            remedy: None,
         };
         let with_problem = |name, reason: &str| Self {
             problem: Some(sentence(reason)),
             ..state(name)
+        };
+        // After its own name, so a name in it stays as it is.
+        let gave_up = |reason: String| Self {
+            problem: Some(format!("{reason}.")),
+            ..state("Disconnected")
         };
         if way == Way::Direct && preference == Preference::JetKvm {
             return state("Off");
@@ -197,14 +208,32 @@ impl WayState {
             Status::Connected {
                 failure: Some(reason),
             } => with_problem("Waiting for a picture", reason),
-            Status::Stopped { reason, .. } => Self {
-                gave_up: true,
-                ..with_problem("Disconnected", reason)
-            },
+            Status::Asking(_) => state("Waiting for you"),
+            Status::Stopped { why, reconnect } => {
+                let stopped = match why {
+                    Why::Failed(reason) => with_problem("Disconnected", reason),
+                    Why::NotPaired => gave_up("not paired yet".to_owned()),
+                    Why::AnotherKey => gave_up("something else may answer there".to_owned()),
+                    // It may be gone by now, as the viewer does not ask again by itself.
+                    Why::Occupied { by } => gave_up(format!("{by} was connected")),
+                    Why::TakenOver { by: Some(by) } => gave_up(format!("{by} took over")),
+                    Why::TakenOver { by: None } => gave_up("another client took over".to_owned()),
+                };
+                let label = match why {
+                    Why::NotPaired => "Pair",
+                    _ => "Reconnect",
+                };
+                Self {
+                    // Some connections cannot go on, as they do not know which computer they mean.
+                    remedy: reconnect.as_ref().map(|_| label),
+                    ..stopped
+                }
+            }
             Status::PasswordRequired {
                 reason: Some(reason),
                 password: None,
             } => with_problem("Locked", reason),
+            Status::PasswordRequired { .. } if asks_password => state("Locked"),
             Status::PasswordRequired { .. } => with_problem(
                 "Locked",
                 "choose JetKVM under Preferred to enter its password",
@@ -235,7 +264,20 @@ impl Stream {
             Status::Connecting {
                 failure: Some(reason),
             } => after_failure(reason),
-            Status::Stopped { reason, .. } => absent("Disconnected", &sentence(reason)),
+            Status::Asking(_) => absent("Connecting", "Waiting for your answer."),
+            Status::Stopped { why, .. } => match why {
+                Why::Failed(reason) => absent("Disconnected", &sentence(reason)),
+                Why::NotPaired => absent(
+                    "Not paired",
+                    "To connect, it takes a code from the computer.",
+                ),
+                Why::AnotherKey => absent("Disconnected", "Something else may answer there."),
+                Why::Occupied { by } => absent("Disconnected", &format!("{by} is connected.")),
+                Why::TakenOver { by: Some(by) } => {
+                    absent("Disconnected", &format!("{by} took over."))
+                }
+                Why::TakenOver { by: None } => absent("Disconnected", "Another client took over."),
+            },
             Status::PasswordRequired { .. } => absent("Locked", "The JetKVM requires a password."),
             Status::Connected { failure } => match (Absence::of(source), picture, failure) {
                 (Some(absence), _, _) => Self::Absent(absence),
@@ -291,15 +333,21 @@ pub fn device_problem(feed: &Feed) -> Option<String> {
 
 /// A lowercase reason as a sentence.
 pub fn sentence(reason: &str) -> String {
-    let mut characters = reason.chars();
-    let Some(first) = characters.next() else {
-        return String::new();
-    };
-    let mut sentence: String = first.to_uppercase().chain(characters).collect();
-    if !sentence.ends_with('.') {
+    let mut sentence = capitalized(reason);
+    if !sentence.is_empty() && !sentence.ends_with('.') {
         sentence.push('.');
     }
     sentence
+}
+
+/// A text with a capital at its start.
+pub fn capitalized(text: &str) -> String {
+    let mut characters = text.chars();
+    let first = characters.next().into_iter();
+    first
+        .flat_map(char::to_uppercase)
+        .chain(characters)
+        .collect()
 }
 
 #[cfg(test)]
@@ -420,14 +468,31 @@ mod tests {
             let expected = WayState {
                 name,
                 problem: problem.map(Into::into),
-                gave_up: false,
+                remedy: None,
             };
             expect_that!(
-                WayState::of(way, status, in_use, preference),
+                WayState::of(way, status, in_use, preference, false),
                 eq(&expected),
                 "{way:?} {status:?}"
             );
         }
+        // While the viewer shows the question, nothing has to be chosen for it.
+        let asked = WayState::of(Way::JetKvm, &locked, false, Automatic, true);
+        expect_that!(asked.problem, none());
+    }
+
+    /// A way has a button only where that leads somewhere.
+    #[gtest]
+    fn a_way_that_cannot_go_on_has_no_button() {
+        let remedy = |why, reconnect| {
+            let stopped = Status::Stopped { why, reconnect };
+            WayState::of(Way::Direct, &stopped, false, Preference::Automatic, false).remedy
+        };
+        let answer = || Some(tokio::sync::oneshot::channel().0);
+        let failed = || Why::Failed("nobody can tell which computer it is".into());
+        expect_that!(remedy(failed(), answer()), some(eq("Reconnect")));
+        expect_that!(remedy(Why::NotPaired, answer()), some(eq("Pair")));
+        expect_that!(remedy(failed(), None), none());
     }
 
     /// Only a JetKVM without a signal and a computer whose screen is off say that a mouse move may
@@ -490,7 +555,7 @@ mod tests {
             )
         );
         let taken = Status::Stopped {
-            reason: "another client took over the device".into(),
+            why: Why::Failed("another client took over the device".into()),
             reconnect: None,
         };
         expect_that!(

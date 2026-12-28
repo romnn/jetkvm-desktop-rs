@@ -35,6 +35,16 @@ Then choose **office** in the window, or start it by its name:
 jetkvm-desktop office
 ```
 
+If you did not pair the viewer with `office` before, the picture comes through the JetKVM, and the viewer says **Not paired with office** for a moment.
+To pair them:
+
+1. In the side window, open **Settings**, and press <kbd>Pair</kbd> beside **Direct**.
+2. Type [the code]({{< ref "/docs/direct/who-can-connect.md#pair-a-viewer" >}}) that `office` shows.
+
+The viewer then changes to the direct way.
+
+If somebody else is connected directly when you start the viewer, it asks whether to take over, and the JetKVM stays out of it until you answer.
+
 ## When the JetKVM takes over
 
 One of the two is in use at a time, and has the picture, the sound, your input, the clipboard and files.
@@ -46,7 +56,7 @@ The JetKVM takes over:
 - as long as OS Services does not run there, as in the BIOS and before you sign in
 - while Windows is locked or asks whether an app may make changes, or another user has the screen
 - when OS Services has not taken your keyboard and mouse for two seconds
-- when another viewer connects directly
+- when another viewer takes over the direct connection
 
 In the last two cases, the direct connection waits until you press <kbd>Reconnect</kbd> in the settings.
 Otherwise it comes back by itself, such as one to two seconds after somebody unlocks Windows.
@@ -60,6 +70,7 @@ Each change cancels file transfers and turns the microphone off, and the viewer 
 - **Preferred** chooses the JetKVM by hand.
   This lasts until you change it back or close the viewer.
 - **Direct** and **JetKVM** say how each connection is doing, and what is wrong with it.
+  If somebody else had the direct one when the viewer last tried, it says who, such as **Direct: laptop was connected**, and <kbd>Reconnect</kbd> asks whether to take over.
 
 The JetKVM does not take over for a Windows program that runs as an administrator, which you see but cannot use directly.
 Choose **JetKVM** under **Preferred** for that.

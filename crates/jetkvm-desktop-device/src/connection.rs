@@ -9,6 +9,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use color_eyre::eyre::{self, OptionExt as _};
 use futures_util::{SinkExt as _, StreamExt as _};
+use jetkvm_desktop_pairing::PublicKey;
+use jetkvm_desktop_pairing::service::Offer;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use str0m::change::SdpOffer;
@@ -28,6 +30,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{self, Message};
 
 use crate::DeviceOptions;
+use crate::computer::{Gate, Refusal};
 use crate::hid::{HANDSHAKE, HidInput};
 use crate::login::Lock;
 use crate::viewer::{Call, Command, Event, FILE_CHANNEL, VideoFrame, Viewer, VoicePacket};
@@ -52,11 +55,10 @@ fn voice_rate(codec: Codec) -> Frequency {
 /// The place of the one viewer a device has.
 #[derive(Debug)]
 pub(crate) struct Seat {
-    taken: Mutex<Option<mpsc::UnboundedSender<Command>>>,
+    taken: Mutex<Option<Taken>>,
     entered: mpsc::UnboundedSender<Viewer>,
-    /// What the device names as the source of its picture before a session, which only a computer
-    /// does.
-    pub(crate) source: Option<&'static str>,
+    /// What a computer checks before a session.
+    pub(crate) gate: Option<Gate>,
     version: String,
     overtakes: bool,
 }
@@ -66,22 +68,34 @@ impl Seat {
         Self {
             taken: Mutex::default(),
             entered,
-            source: options.computer.then_some("guest"),
+            gate: options.computer.clone().map(Gate::new),
             version: options.version.clone(),
             overtakes: options.overtakes,
         }
     }
 
-    /// Gives the seat to a new viewer and sends the one before it away.
-    fn take(&self) -> Link {
+    /// Returns whoever has the seat of a computer, unless this `offer` gets it.
+    fn occupant(&self, offer: &Offer) -> Option<PublicKey> {
+        let taken = self.taken.lock();
+        let Taken { commands, viewer } = taken.as_ref()?;
+        let viewer = (*viewer)?;
+        (!commands.is_closed() && !offer.may_replace(&viewer)).then_some(viewer)
+    }
+
+    /// Gives the seat to a new viewer, whose key a computer knows, and sends the one before it away.
+    fn take(&self, viewer: Option<PublicKey>) -> Link {
         let (events_out, events) = mpsc::unbounded_channel();
         let (commands, commands_in) = mpsc::unbounded_channel();
         // Held to the end, so that viewers are handed out in the order they took over.
         let mut taken = self.taken.lock();
-        let before = taken.replace(commands.clone());
+        let before = taken.replace(Taken {
+            commands: commands.clone(),
+            viewer,
+        });
         // One that has already left, or whose device was dropped, needs no word.
-        if let Some(before) = before
-            && before.send(Command::TakeOver).is_err()
+        let by = viewer.and_then(|viewer| Some(self.gate.as_ref()?.name_of(&viewer)));
+        if let Some(Taken { commands, .. }) = before
+            && commands.send(Command::TakeOver(by)).is_err()
         {
             tracing::debug!("the viewer before has already left");
         }
@@ -98,6 +112,14 @@ impl Seat {
             answers: commands,
         }
     }
+}
+
+/// Who has the seat.
+#[derive(Debug)]
+struct Taken {
+    commands: mpsc::UnboundedSender<Command>,
+    /// Its key, which only a computer knows.
+    viewer: Option<PublicKey>,
 }
 
 /// The session's ends of the channels to its [`Viewer`].
@@ -121,23 +143,43 @@ pub(crate) async fn serve(stream: TcpStream, lock: Arc<Lock>, seat: &Seat) -> ey
         Err(tungstenite::Error::Http(_)) => return Ok(()),
         Err(err) => return Err(err.into()),
     };
-    let metadata = json!({"deviceVersion": seat.version, "source": seat.source});
-    let metadata = json!({"type": "device-metadata", "data": metadata});
-    signaling.send(Message::text(metadata.to_string())).await?;
-
-    let offer = loop {
-        match signaling.next().await {
-            Some(Ok(Message::Text(signal))) => match Signal::decode(&signal)? {
-                Signal::Offer(offer) => break offer,
-                Signal::Candidate(_) | Signal::Other => {}
-            },
-            Some(Ok(_)) => {}
-            Some(Err(_)) | None => return Ok(()),
+    let (offer, checked) = if let Some(gate) = &seat.gate {
+        match gate.admit(&mut signaling, &seat.version).await? {
+            Some(Ok(offer)) => (SdpOffer::from_sdp_string(offer.sdp())?, Some(offer)),
+            Some(Err(Refusal { code, reason })) => return close(signaling, code, reason).await,
+            None => return Ok(()),
         }
+    } else {
+        let metadata = json!({"deviceVersion": seat.version});
+        let metadata = json!({"type": "device-metadata", "data": metadata});
+        signaling.send(Message::text(metadata.to_string())).await?;
+        let offer = loop {
+            match signaling.next().await {
+                Some(Ok(Message::Text(signal))) => match Signal::decode(&signal)? {
+                    Signal::Offer(offer) => break offer,
+                    Signal::Candidate(_) | Signal::Other => {}
+                },
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => return Ok(()),
+            }
+        };
+        (offer, None)
     };
     if seat.overtakes {
         return close(signaling, TAKEN_OVER.into(), String::new()).await;
     }
+    let viewer = checked.as_ref().map(Offer::viewer);
+    let checked = match (checked, &seat.gate) {
+        (Some(offer), Some(gate)) => match seat.occupant(&offer) {
+            Some(occupant) => {
+                let answer = offer.occupied(gate.name_of(&occupant), occupant);
+                signaling.send(Message::text(answer)).await?;
+                return close(signaling, CloseCode::Normal, String::new()).await;
+            }
+            None => Some(offer),
+        },
+        _ => None,
+    };
     let mut rtc = Box::new(
         Rtc::builder()
             // A viewer hears of it this often even while it sends no video, as from OS Services.
@@ -145,15 +187,19 @@ pub(crate) async fn serve(stream: TcpStream, lock: Arc<Lock>, seat: &Seat) -> ey
             .clear_codecs()
             .enable_h264(true)
             .enable_h265(true)
-            .enable_g722(seat.source.is_none(), false)
-            .enable_opus(seat.source.is_some(), true)
+            .enable_g722(seat.gate.is_none(), false)
+            .enable_opus(seat.gate.is_some(), true)
             .build(Instant::now()),
     );
     rtc.add_local_candidate(Candidate::host(udp.local_addr()?, "udp")?);
     let answer = rtc.sdp_api().accept_offer(offer)?.to_sdp_string();
-    let answer = json!({"type": "answer", "sdp": answer}).to_string();
-    let answer = json!({"type": "answer", "data": BASE64.encode(answer)});
-    signaling.send(Message::text(answer.to_string())).await?;
+    let answer = if let Some(offer) = checked {
+        offer.answer(&answer)
+    } else {
+        let answer = json!({"type": "answer", "sdp": answer}).to_string();
+        json!({"type": "answer", "data": BASE64.encode(answer)}).to_string()
+    };
+    signaling.send(Message::text(answer)).await?;
 
     let session = Session {
         local: udp.local_addr()?,
@@ -161,7 +207,7 @@ pub(crate) async fn serve(stream: TcpStream, lock: Arc<Lock>, seat: &Seat) -> ey
         rtc,
         signaling,
         lock,
-        link: seat.take(),
+        link: seat.take(viewer),
         video: None,
         pictures: VecDeque::new(),
         connected: false,
@@ -291,9 +337,13 @@ impl Session {
                     Command::Terminal(output) => self.terminal.waiting.push_back(output),
                     Command::File(text) => self.file.waiting.push_back(text.into_bytes()),
                     Command::Video(picture) => self.pictures.push_back(picture),
-                    Command::TakeOver => {
-                        let notification =
-                            json!({"jsonrpc": "2.0", "method": "otherSessionConnected"});
+                    Command::TakeOver(by) => {
+                        let by = by.map(|by| json!({"by": by.as_str()}));
+                        let notification = json!({
+                            "jsonrpc": "2.0",
+                            "method": "otherSessionConnected",
+                            "params": by,
+                        });
                         self.rpc.waiting.push_back(notification.to_string().into_bytes());
                         self.leave_by = Some(Instant::now() + LEAVE_TIMEOUT);
                     }

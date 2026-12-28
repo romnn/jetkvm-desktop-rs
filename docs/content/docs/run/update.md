@@ -62,8 +62,7 @@ So install each new [release](https://github.com/romnn/os-services/releases/late
 
 ### For a direct connection
 
-If you use [the terminal]({{< ref "/docs/use/terminal.md" >}}), add `--terminal` to the last command.
-As before, that command lets [every computer that can connect]({{< ref "/docs/direct/who-can-connect.md" >}}) control this one.
+Your viewers stay paired, and your settings stay as they are.
 
 **With Homebrew,** on Linux and a Mac:
 
@@ -80,7 +79,7 @@ chmod +x os-services_*.AppImage
 ```
 
 **On Windows,** run the new setup.
-It starts the service again, with `--terminal` if it had that.
+It starts the service again.
 
 On Linux, the log can then say that the installed capture helper is older than the service.
 Run the command that it names, and connect again.

@@ -24,6 +24,8 @@ Both need OS Services on the other computer:
 - **A text that your password manager marks as secret** stays on your computer, and the settings say so.
   To send it too, turn on [`share-clipboard-passwords`]({{< ref "/docs/settings/reference.md#in-the-settings-file" >}}).
 - **What a password manager marks as secret on the other computer** never leaves that one over a direct connection.
+- **A text that you copied for the viewer itself,** such as a code or the password of a JetKVM, stays on your computer.
+  What you copy after you have answered the viewer is shared again.
 - **Pictures and files on the clipboard** stay where they are, as only text is shared.
 - **A text longer than about 64 KB** stays where it is, and the settings say so.
 
@@ -42,7 +44,7 @@ Drop files on the viewer, and they are saved in the other computer's Downloads f
 The viewer says briefly when they are on their way, and when they arrived or did not.
 
 **Settings** in the side window lists them under **Files**, with how far each one is, where it was saved, or why it was not sent.
-Folders are refused.
+Folders are refused, and so is every file while the viewer asks you something.
 
 Over a direct connection:
 

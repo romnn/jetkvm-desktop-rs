@@ -15,8 +15,7 @@ Neither ends with the other.
 
 Each starts now, and again each time you sign in.
 
-> [!WARNING]
-> With `--serve`, every computer in your Tailscale network can see and control this computer, without a password, unless you change [who can connect]({{< ref "/docs/direct/who-can-connect.md" >}}).
+With `--serve`, only [viewers that you paired]({{< ref "/docs/direct/who-can-connect.md" >}}) can connect.
 
 ## Where the program is
 
@@ -47,7 +46,7 @@ systemctl --user restart ipkvm-os-services
 **On Windows and a Mac,** and for a JetKVM on Linux without systemd, start it again:
 
 ```sh
-# For a direct connection, with --terminal if you use that
+# For a direct connection
 ipkvm-os-services --install-service --serve
 
 # For a JetKVM
@@ -107,9 +106,10 @@ Only one copy can have the port, so do not start it by hand while the service ru
 ## Address and port
 
 The service for a direct connection listens at port 8080 of the computer's Tailscale address.
-It waits for Tailscale, and listens again when that starts again or gives the computer another address.
+With [`reachable-from-local-network`]({{< ref "/docs/direct/local-network.md" >}}), it listens at its address in each local network too, by cable and by Wi-Fi.
+It waits for these networks, and listens again when one comes back or gives the computer another address.
 
-You can choose the address only when you run it by hand:
+You can choose the address only when you run it by hand, and it then listens nowhere else, whatever the settings say:
 
 - **At another port,** together with the Tailscale address of the computer.
   This takes an address and no name, and Tailscale's app shows it where there is no command `tailscale`:
@@ -121,8 +121,8 @@ You can choose the address only when you run it by hand:
   The viewer then needs the port too, as in `jetkvm-desktop office:8081`.
 
 - **On one computer, to try it.**
-  Every user of that computer can then connect.
-  The viewer hears itself too, so mute it.
+  The viewer asks for a code there too.
+  It also hears itself, so mute it.
 
   ```sh
   ipkvm-os-services --serve 127.0.0.1:8080

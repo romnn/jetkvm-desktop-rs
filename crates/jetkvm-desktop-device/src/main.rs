@@ -1,12 +1,14 @@
 //! Plays a JetKVM with a video file, to try the app without a device.
 //!
 //! ```text
-//! cargo run -p jetkvm-desktop-device -- <clip.h265> [pictures per second] [address]
+//! cargo run -p jetkvm-desktop-device -- <clip.h265> [pictures per second] [address] [computer]
 //! ```
 //!
 //! It listens at `127.0.0.1:8080` unless told otherwise, prints the input it gets and refuses
 //! every call.
-//! A second one at another address plays the direct way to the same target, for `--direct`.
+//! With `computer`, it plays OS Services on a computer named `office`, with a new key each time, that
+//! knows no viewer and prints the code to pair with.
+//! A second one at another address plays the direct way to the same target that way, for `--direct`.
 //! The file is Annex B with an access unit delimiter before every picture and a keyframe only at
 //! its start, as from this command:
 //!
@@ -15,12 +17,14 @@
 //!     -x265-params aud=1:bframes=0:keyint=-1:repeat-headers=1 clip.h265
 //! ```
 
+use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
 use color_eyre::eyre::{self, OptionExt as _};
-use jetkvm_desktop_device::{Device, DeviceOptions, Event, HidInput, VideoFrame, Viewer};
+use jetkvm_desktop_device::{Computer, Device, DeviceOptions, Event, HidInput, VideoFrame, Viewer};
+use jetkvm_desktop_pairing::Code;
 use serde_json::json;
 use tokio::time::MissedTickBehavior;
 
@@ -40,6 +44,11 @@ async fn main() -> eyre::Result<()> {
     let clip = arguments.next().ok_or_eyre("name an H.265 file to send")?;
     let rate = arguments.next().map_or(Ok(RATE), |rate| rate.parse())?;
     let address = arguments.next().unwrap_or_else(|| "127.0.0.1:8080".into());
+    let code = match arguments.next().as_deref() {
+        None => None,
+        Some("computer") => Some(Code::random()),
+        Some(other) => eyre::bail!("it plays a `computer` or a JetKVM, and no {other:?}"),
+    };
     let pictures = pictures(&std::fs::read(clip)?);
     eyre::ensure!(
         !pictures.is_empty(),
@@ -47,6 +56,11 @@ async fn main() -> eyre::Result<()> {
     );
     let options = DeviceOptions {
         address: address.parse()?,
+        computer: code.clone().map(|code| Computer {
+            viewers: Some(HashMap::new()),
+            code: Some(code),
+            ..Computer::default()
+        }),
         ..DeviceOptions::default()
     };
     let mut device = Device::start(options).await?;
@@ -54,6 +68,10 @@ async fn main() -> eyre::Result<()> {
         "sending {} pictures at {rate} fps, at {address}",
         pictures.len()
     );
+
+    if let Some(code) = code {
+        println!("the code to pair with is {}", code.as_str());
+    }
 
     let mut viewer: Option<Viewer> = None;
     let mut playing = false;

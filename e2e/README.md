@@ -12,8 +12,17 @@ It needs KVM, QEMU (`qemu-system-x86` and `qemu-utils`) and 3 GB of memory, on a
 is not newer than that of Ubuntu 24.04.
 It opens no window and touches nothing of the desktop it is started from.
 `run.py` starts it all, and the check itself is `crates/jetkvm-desktop/examples/session.rs`.
+The two sides know each other by their keys from the start, as if a script had written those into their
+settings.
 
 `DESKTOP=xorg` or `DESKTOP=gnome` runs it under another desktop than sway.
+
+`CHECK=pairing` lets viewers in as people do instead.
+The setup installs OS Services and shows a code, and `pairing.py` types it with `jetkvm-desktop machine`.
+It checks that a wrong code lets nobody in, that a second viewer takes over only when it says so, and that
+one that was forgotten goes and stays out, also after OS Services started anew.
+Then it allows the local network, from which nobody gets in before that, and has a connection find its computer
+although another one has the first of its addresses.
 `task --exit-code e2e` ends with 2 for failed and 3 for inconclusive.
 To look for a rare failure, let it run until it does not pass: `while task e2e; do :; done`.
 
@@ -26,8 +35,8 @@ After `kill -9` a folder `tmp…` stays in it, or beside the image, which can go
 | --- | --- |
 | `screen-1.png`, `screen-2.png` | the two outputs of the graphics card at the end, as QEMU has them; one without a monitor is black |
 | `viewer.png` | the last picture that the viewer decoded in the last session, if it got one |
-| `viewer.log` | the viewer's log of all sessions, with all that the scene reported |
-| `service.log`, `scene.log` | what the two programs in the desktop said |
+| `viewer.log` | the viewer's log of all sessions, with all that the scene reported, or each command of `pairing.py` with what it said |
+| `service.log`, `scene.log` | what the two programs in the desktop said; an installed OS Services writes to the journal |
 | `journal.log`, `console.log`, `qemu.log` | the system, its start, and QEMU itself |
 
 ## The image

@@ -84,22 +84,18 @@ struct Viewer {
 impl Start<'_> {
     fn viewer(&self, target: Target) -> eyre::Result<Viewer> {
         let Target {
-            address,
-            direct,
-            password_file,
+            route,
             settings,
             place,
         } = target;
-        let options = self.options;
-        let preferences = options.preferences(settings, password_file, self.config)?;
+        let preferences = self.options.preferences(settings, self.config)?;
         let (changes, to_save) = mpsc::unbounded_channel();
         Ok(Viewer {
             app: App::new(
                 self.runtime.clone(),
                 self.instance.clone(),
                 self.proxy.clone(),
-                address,
-                direct,
+                route,
                 preferences,
                 changes,
             ),
@@ -134,7 +130,11 @@ impl Stages<'_> {
         let viewer = match next {
             Ok(Next::Ask) => return,
             Ok(Next::Quit) => return event_loop.exit(),
-            Ok(Next::Connect(target)) => self.start.viewer(target),
+            Ok(Next::Connect(target)) => self.start.viewer(*target),
+            Ok(Next::Paired(target)) => self.start.viewer(*target).map(|mut viewer| {
+                viewer.app.say_paired();
+                viewer
+            }),
             Err(err) => Err(err),
         };
         match viewer {
@@ -189,6 +189,8 @@ impl ApplicationHandler<UserEvent> for Stages<'_> {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match (&mut self.stage, event) {
             (Stage::Pick(picker), UserEvent::Search(finding)) => picker.on_finding(finding),
+            (Stage::Pick(picker), UserEvent::PairingEnded) => picker.redraw(),
+            (Stage::Pick(picker), UserEvent::Forgotten) => picker.on_forgotten(),
             (Stage::View(viewer), event) => viewer.app.user_event(event_loop, event),
             (Stage::Pick(_), event) => tracing::debug!(?event, "an event before the viewer"),
         }

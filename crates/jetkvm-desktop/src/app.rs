@@ -5,12 +5,10 @@
 //! Every key release reaches the target regardless, so a key pressed before the focus
 //! moved is never left held there.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_client::hid::{ClientMessage, Modifiers, MouseButtons};
@@ -33,21 +31,23 @@ use winit::window::{Window, WindowId};
 use crate::audio::SessionAudio;
 use crate::audio::microphone::{Light, Microphone};
 use crate::config::Settings;
-use crate::connection::{self, Answer, Status};
-use crate::guest::{self, ClipboardSync, Problem, Services, Transfer};
+use crate::connection::{self, Answer, Decision, Pending, Status, Why};
+use crate::guest::{self, ClipboardSync, FileDrop, Problem, Refusal, Services, Transfer};
 use crate::hud::Hud;
 use crate::input::ScrollAccumulator;
 use crate::keymap;
 use crate::machine::{Machine, Picked};
 use crate::measure::{Counts, Latency, Meter, Shown, Timing, milliseconds};
 use crate::notices::{Message, Notices};
-use crate::password_file::PasswordFile;
 use crate::pipeline::{DecoderOutput, Fate, PictureReport, ReadyFrame};
+use crate::question::{Dialog, Gate, Outcome, Password, Question, Work};
 use crate::reach::{Drag, Reach};
+use crate::route::Route;
 use crate::side::history::{History, Values};
 use crate::side::snapshot::{
     Absence, Action, Snapshot, Stream, WayState, Ways, device_problem, may_wake,
 };
+use crate::side::theme::Palette;
 use crate::side::{Graphics, Next, Side, SideWindow};
 use crate::tv::Tv;
 use crate::ways::{ByWay, Preference, Way};
@@ -70,10 +70,7 @@ pub struct App {
     /// Creates the windows' surfaces, also again when one is lost.
     instance: wgpu::Instance,
     proxy: EventLoopProxy<UserEvent>,
-    /// The address of the JetKVM, or of OS Services on a target without one.
-    address: DeviceAddress,
-    /// The address of OS Services on a target that has a JetKVM too.
-    direct: Option<DeviceAddress>,
+    route: Route,
     /// Which of the two the user wants.
     preference: watch::Sender<Preference>,
     /// How the connection on each way is doing.
@@ -90,8 +87,9 @@ pub struct App {
     /// The JetKVM, while it is connected and says how it powers the target.
     hardware: Option<Hardware>,
     view: Option<View>,
-    /// What the password prompt holds until the user submits it.
-    password: String,
+    /// What the connection on this way asks the user.
+    dialog: Option<(Way, Dialog)>,
+    password: Password,
     /// What the current session's device reports, until its session ends.
     device_state: Option<watch::Receiver<DeviceState>>,
     /// The current session's statistics.
@@ -128,8 +126,8 @@ pub struct App {
     changes: mpsc::UnboundedSender<Settings>,
     /// The settings file that does not have them all, and why, if that is so.
     settings_unsaved: Option<String>,
-    /// The files of the drop that the window is being told about, one after the other.
-    dropped: Vec<PathBuf>,
+    /// The drop that the window is being told about, one file after the other.
+    dropped: Option<FileDrop<Session>>,
     /// The files that were dropped last, and those before that were still on their way.
     transfers: Vec<Transfer>,
     next_transfer: u64,
@@ -152,8 +150,6 @@ pub struct App {
     scaling: Scaling,
     /// The SRTP cipher every session asks the device for first.
     cipher: Cipher,
-    /// The file with the JetKVM's password.
-    password_file: Option<PasswordFile>,
     /// What the current session's audio player reports.
     audio: Arc<SessionAudio>,
     /// The user's microphone, which is on only for the current session and while the side window is
@@ -244,8 +240,7 @@ impl App {
         runtime: tokio::runtime::Handle,
         instance: wgpu::Instance,
         proxy: EventLoopProxy<UserEvent>,
-        address: DeviceAddress,
-        direct: Option<DeviceAddress>,
+        route: Route,
         preferences: Preferences,
         changes: mpsc::UnboundedSender<Settings>,
     ) -> Self {
@@ -256,7 +251,6 @@ impl App {
             muted,
             scaling,
             cipher,
-            password_file,
             always_on_top,
             side_window,
             tv,
@@ -267,7 +261,7 @@ impl App {
             streaming.switch(true);
         }
         Self {
-            machine: Machine::new(address.clone(), &proxy),
+            machine: Machine::new(route.address(), &proxy),
             focused: false,
             clipboard: ClipboardSync::new(&runtime, proxy.clone(), share_clipboard_passwords),
             clipboard_problem: None,
@@ -277,9 +271,8 @@ impl App {
             runtime,
             instance,
             proxy,
-            address,
-            has_jetkvm: direct.is_some(),
-            direct,
+            has_jetkvm: route.direct.is_some(),
+            route,
             preference: watch::Sender::default(),
             statuses: ByWay {
                 direct: Status::Connecting { failure: None },
@@ -291,7 +284,8 @@ impl App {
             output: Arc::default(),
             hardware: None,
             view: None,
-            password: String::new(),
+            dialog: None,
+            password: Password::default(),
             device_state: None,
             statistics: None,
             video_state: VideoState::default(),
@@ -308,7 +302,7 @@ impl App {
             tv: streaming,
             pointer: Pointer::default(),
             scroll: ScrollAccumulator::default(),
-            dropped: Vec::new(),
+            dropped: None,
             transfers: Vec::new(),
             next_transfer: 0,
             transfer_turns: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -320,7 +314,6 @@ impl App {
             muted: Arc::new(AtomicBool::new(muted)),
             scaling,
             cipher,
-            password_file,
             audio: Arc::default(),
         }
     }
@@ -494,15 +487,20 @@ impl App {
         )
     }
 
-    /// Returns the way whose state the viewer shows and whose questions it asks: the one in use,
-    /// or else the JetKVM's, which always leads to the target.
+    /// Returns the way whose state the viewer shows and whose questions it asks: the one in use, or else
+    /// the JetKVM's, which always leads to the target.
+    ///
+    /// While somebody else is connected directly, the JetKVM's leads nowhere before the user has decided.
     fn shown_way(&self) -> Way {
-        self.way.unwrap_or(Way::JetKvm)
+        self.way.unwrap_or(match self.statuses.direct {
+            Status::Asking(_) => Way::Direct,
+            _ => Way::JetKvm,
+        })
     }
 
     /// Returns how the two ways to the target are doing, where there are two.
     fn ways(&self) -> Option<Ways> {
-        self.direct.as_ref()?;
+        self.route.direct.as_ref()?;
         let preference = *self.preference.borrow();
         let state = |way| {
             WayState::of(
@@ -510,6 +508,7 @@ impl App {
                 self.statuses.of(way),
                 self.way == Some(way),
                 preference,
+                self.asks_password().is_some(),
             )
         };
         Some(Ways {
@@ -529,7 +528,10 @@ impl App {
                 .session
                 .as_ref()
                 .map(|_| Services::of(&self.video_state)),
-            clipboard_problem: self.clipboard_problem.map(|problem| problem.reason),
+            clipboard_problem: self
+                .clipboard_problem
+                .as_ref()
+                .map(|problem| problem.reason),
             input_problem: self
                 .guest_input()
                 .and_then(guest::input_problem)
@@ -541,7 +543,7 @@ impl App {
             microphone: self.microphone.view(),
             scaling: self.scaling,
             decoder: self.shown().and_then(|picture| picture.backend),
-            address: self.address.to_string(),
+            address: self.route.address(),
             has_jetkvm: self.has_jetkvm,
             ways: self.ways(),
             device_problem: self
@@ -687,11 +689,36 @@ impl App {
     /// Where the direct way comes up meanwhile, the prompt stays until that is done, and the target
     /// gets no input, which would be the rest of the password.
     fn types_password(&self) -> bool {
-        !self.password.is_empty() && matches!(self.statuses.jetkvm, Status::PasswordRequired { .. })
+        self.password.is_typed() && matches!(self.statuses.jetkvm, Status::PasswordRequired { .. })
+    }
+
+    /// Returns what the JetKVM says to a password, where the viewer asks for that.
+    fn asks_password(&self) -> Option<Gate> {
+        let is_shown = self.shown_way() == Way::JetKvm;
+        match &self.statuses.jetkvm {
+            Status::PasswordRequired { reason, password } if is_shown || self.types_password() => {
+                let reason = reason.clone();
+                Some(match password {
+                    Some(_) => Gate::Open { reason },
+                    None => Gate::Shut {
+                        reason: reason.unwrap_or_default(),
+                    },
+                })
+            }
+            Status::Connecting { failure: None } if is_shown && self.password.is_checking() => {
+                Some(Gate::Checking)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the viewer asks the user something, which has the whole window and all that they enter.
+    fn is_asking(&self) -> bool {
+        self.dialog.is_some() || self.asks_password().is_some()
     }
 
     fn takes_input(&self) -> bool {
-        self.input_ready && !self.types_password()
+        self.input_ready && !self.is_asking()
     }
 
     fn send(&self, message: ClientMessage) {
@@ -766,33 +793,49 @@ impl App {
     /// Shares the clipboard as the viewer's focus, the session or what the target allows changed.
     fn share_clipboard(&self) {
         let allows = self.video_state.guest_clipboard;
-        self.clipboard
-            .update(self.focused, self.session.as_ref(), allows);
+        self.clipboard.update(
+            self.focused,
+            self.session.as_ref(),
+            allows,
+            self.is_asking(),
+        );
     }
 
     /// Takes why a text was not shared, if that is so.
     fn on_clipboard(&mut self, problem: Option<Problem>) {
+        if let Some(Problem { message, .. }) = &problem {
+            self.notices.say(message.clone(), Instant::now());
+        }
         self.clipboard_problem = problem;
-        if let Some(Problem { message, .. }) = problem {
-            self.notices.say(message, Instant::now());
+    }
+
+    /// Begins a drop, for which it counts what the viewer does now.
+    fn begin_drop(&self) -> FileDrop<Session> {
+        FileDrop::new(self.session.as_ref(), &self.video_state, self.is_asking())
+    }
+
+    /// Takes what Wayland tells of a drop.
+    #[cfg(target_os = "linux")]
+    fn on_drop(&mut self, news: crate::wayland_drops::News) {
+        match news {
+            crate::wayland_drops::News::Began => self.dropped = Some(self.begin_drop()),
+            crate::wayland_drops::News::Files(paths) => {
+                if let Some(FileDrop { to, .. }) = self.dropped.take() {
+                    self.on_dropped_files(FileDrop { to, paths });
+                }
+            }
         }
     }
 
     /// Sends the files of one drop to the target, and lists what becomes of each until the next drop.
-    fn on_dropped_files(&mut self, paths: Vec<PathBuf>) {
-        let takes = match &self.session {
-            Some(session) => guest::takes_files(&self.video_state)
-                .map(|()| session)
-                .map_err(|reason| (reason, Message::FILE_NOT_SENT)),
-            None => Err(("there is no connection".into(), Message::FILE_FAILED)),
-        };
+    fn on_dropped_files(&mut self, FileDrop { to, paths }: FileDrop<Session>) {
         if self.transfers.iter().all(|file| file.outcome.is_some()) {
             self.transfers.clear();
         }
         for path in paths {
             let id = self.next_transfer;
             self.next_transfer += 1;
-            self.transfers.push(match &takes {
+            self.transfers.push(match &to {
                 Ok(session) => guest::start_transfer(
                     id,
                     path,
@@ -801,10 +844,10 @@ impl App {
                     &self.runtime,
                     &self.proxy,
                 ),
-                Err((reason, _)) => Transfer::refused(id, &path, reason.clone()),
+                Err(Refusal { reason, .. }) => Transfer::refused(id, &path, reason.clone()),
             });
         }
-        let message = takes.map_or_else(|(_, message)| message, |_| Message::SENDING);
+        let message = to.map_or_else(|refusal| refusal.message, |_| Message::SENDING);
         self.notices.say(message, Instant::now());
     }
 
@@ -964,7 +1007,8 @@ impl App {
         let output = egui.run_pass(raw_input, |context| {
             action = self.panels(context, now);
         });
-        let shows_picture = matches!(self.stream(), Stream::Picture(_));
+        // What the viewer asks has the window for itself, also where there is a picture on the other way.
+        let shows_picture = matches!(self.stream(), Stream::Picture(_)) && !self.is_asking();
         if let Some(view) = self.view.as_mut() {
             // After a full draw the timer serves the notices and egui, which may want the next redraw
             // at once, after a delay, as for a blinking cursor, or never.
@@ -999,17 +1043,19 @@ impl App {
         if let Some(action) = action {
             self.act(event_loop, action);
         }
+        self.share_clipboard();
     }
 
     /// Carries out what the user chose in the viewer.
     fn act(&mut self, event_loop: &ActiveEventLoop, choice: Choice) {
         match choice {
-            Choice::Reconnect => self.reconnect(self.shown_way()),
+            Choice::Reconnect | Choice::Pair | Choice::TakeBack => self.reconnect(self.shown_way()),
             Choice::LogIn(entered) => {
                 if let Status::PasswordRequired { password, .. } = &mut self.statuses.jetkvm {
                     answer(password, entered);
                 }
             }
+            Choice::Decide(outcome) => self.decide(outcome),
             Choice::Power(offer) => self.ask(event_loop, offer),
             Choice::ShowSide => self.show_side(event_loop, true),
         }
@@ -1023,7 +1069,67 @@ impl App {
         }
     }
 
-    /// Has the connection on `way` try again after it gave up.
+    /// Says `message` over the first picture that there is.
+    fn say(&mut self, message: Message) {
+        self.notices.say(message, Instant::now());
+    }
+
+    /// Takes the `status` of the connection on `way`, and asks what that asks.
+    fn on_status(&mut self, way: Way, status: Status) {
+        if way == Way::JetKvm && !matches!(status, Status::Connecting { failure: None }) {
+            self.password.checked();
+        }
+        self.dialog.take_if(|(asked, _)| *asked == way);
+        if let Status::Asking(Pending { request, .. }) = &status {
+            // The dialog has the keyboard and the mouse from now on.
+            self.release_all();
+            let dialog = Dialog::new(self.route.name.clone(), Question::of(request));
+            self.dialog = Some((way, dialog));
+        }
+        *self.statuses.of_mut(way) = status;
+        self.say_not_paired();
+    }
+
+    /// Says that the direct way takes a code, where nothing else would tell, as the picture comes
+    /// through the JetKVM.
+    fn say_not_paired(&mut self) {
+        let is_missing = matches!(
+            self.statuses.direct,
+            Status::Stopped {
+                why: Why::NotPaired,
+                ..
+            }
+        );
+        if is_missing && self.way == Some(Way::JetKvm) {
+            self.notices.not_paired(&self.route.name, Instant::now());
+        }
+    }
+
+    /// Says that the computer was paired for this viewer, by a code that the user may have copied.
+    pub fn say_paired(&mut self) {
+        self.clipboard.withhold();
+        self.say(Message::PAIRED);
+    }
+
+    /// Hands the connection that asked what came of the dialog.
+    fn decide(&mut self, outcome: Outcome) {
+        let Some((way, _)) = self.dialog.take() else {
+            return;
+        };
+        let decision = match outcome {
+            Outcome::Closed => Decision::Cancelled,
+            Outcome::Paired(computer) => {
+                self.say(Message::PAIRED);
+                Decision::Paired(computer.key)
+            }
+            Outcome::TakeOver => Decision::TakeOver,
+        };
+        if let Status::Asking(Pending { answer: to, .. }) = self.statuses.of_mut(way) {
+            answer(to, decision);
+        }
+    }
+
+    /// Has the connection on `way` try again after it stopped.
     fn reconnect(&mut self, way: Way) {
         if let Status::Stopped { reconnect, .. } = self.statuses.of_mut(way) {
             answer(reconnect, ());
@@ -1056,7 +1162,7 @@ impl App {
                 self.microphone.turn_on(id);
                 if self.microphone.light() == Light::On {
                     self.notices
-                        .withdraw(Message::MICROPHONE_STOPPED, Instant::now());
+                        .withdraw(&Message::MICROPHONE_STOPPED, Instant::now());
                 }
             }
             Action::TurnMicrophoneOff => self.end_microphone(),
@@ -1084,7 +1190,13 @@ impl App {
             Action::Prefer(preference) => {
                 self.preference.send_replace(preference);
             }
-            Action::Reconnect(way) => self.reconnect(way),
+            Action::Reconnect(way) => {
+                self.reconnect(way);
+                // The viewer asks what there is to ask, and its keyboard is to answer.
+                if let (Some(_), Some(view)) = (&self.dialog, &self.view) {
+                    view.window.focus_window();
+                }
+            }
             Action::Ask(offer) => self.ask(event_loop, offer),
             Action::Answer { question, send } => {
                 if let Some(offer) = self.machine.answer(question, send)
@@ -1102,16 +1214,25 @@ impl App {
     fn panels(&mut self, context: &egui::Context, now: Instant) -> Option<Choice> {
         let mut choice = None;
         let mut middle_is_free = false;
-        if let Status::PasswordRequired { reason, password } = &self.statuses.jetkvm
-            && (self.shown_way() == Way::JetKvm || self.types_password())
-        {
-            let (reason, enabled) = (reason.as_deref(), password.is_some());
-            choice =
-                prompts::password(context, reason, enabled, &mut self.password).map(Choice::LogIn);
+        if let Some((_, dialog)) = &mut self.dialog {
+            let begin = |task| {
+                let keyring = self.route.keyring.clone();
+                Work::begin(task, keyring, &self.runtime, self.proxy.clone().into())
+            };
+            let palette = Palette::of(egui::Theme::Dark);
+            choice = dialog.show(context, &palette, begin).map(Choice::Decide);
+        } else if let Some(gate) = self.asks_password() {
+            let palette = Palette::of(egui::Theme::Dark);
+            choice = self
+                .password
+                .show(context, &gate, &palette)
+                .map(Choice::LogIn);
         } else if let Stream::Absent(absence) = self.stream() {
             let remedy = self.remedy();
             let text = remedy.as_ref().map(|remedy| match remedy {
                 Choice::Power(_) => "Press Power Button…",
+                Choice::Pair => "Pair",
+                Choice::TakeBack => "Take Back",
                 _ => "Reconnect",
             });
             if prompts::absence(context, &absence, text) {
@@ -1145,8 +1266,13 @@ impl App {
     fn remedy(&self) -> Option<Choice> {
         match self.statuses.of(self.shown_way()) {
             Status::Stopped {
-                reconnect: Some(_), ..
-            } => Some(Choice::Reconnect),
+                why,
+                reconnect: Some(_),
+            } => Some(match why {
+                Why::NotPaired => Choice::Pair,
+                Why::TakenOver { .. } => Choice::TakeBack,
+                Why::Failed(_) | Why::AnotherKey | Why::Occupied { .. } => Choice::Reconnect,
+            }),
             Status::Connected { .. } if self.video_state.error.as_deref() == Some("no_signal") => {
                 self.machine
                     .controls()
@@ -1177,6 +1303,12 @@ fn fresh(feed: &Feed, now: Instant) -> Option<&SystemState> {
 /// What the user chose in the viewer.
 enum Choice {
     Reconnect,
+    /// Asks for the code of the computer.
+    Pair,
+    /// Reconnects in the place of the one who took over.
+    TakeBack,
+    /// Answers the dialog.
+    Decide(Outcome),
     LogIn(String),
     Power(Offer),
     ShowSide,
@@ -1301,7 +1433,7 @@ impl View {
         surface.configure(&device, &config);
         let video = VideoRenderer::new(&device, config.format);
         let egui = egui::Context::default();
-        egui.set_fonts(crate::side::theme::fonts());
+        crate::side::theme::dress(&egui);
         #[expect(
             clippy::cast_possible_truncation,
             reason = "display scale factors are small numbers"
@@ -1593,8 +1725,7 @@ impl App {
 
     pub fn about_to_wait(&mut self) {
         // By now, winit has told about every file of a drop.
-        let dropped = std::mem::take(&mut self.dropped);
-        if !dropped.is_empty() {
+        if let Some(dropped) = self.dropped.take_if(|dropped| !dropped.paths.is_empty()) {
             self.on_dropped_files(dropped);
             self.update_side();
             if let Some(view) = &self.view {
@@ -1626,11 +1757,9 @@ impl App {
         // The connection needs no more than the device, so it does not wait for what draws.
         if let Some(broker) = self.broker.take() {
             let options = connection::Options {
-                address: self.address.clone(),
-                direct: self.direct.clone(),
+                route: self.route.clone(),
                 preference: self.preference.subscribe(),
                 cipher: self.cipher,
-                password_file: self.password_file.take(),
                 broker,
                 audio: self.playback.audio.then(|| Arc::clone(&self.muted)),
                 tv: self.tv.link(),
@@ -1670,7 +1799,7 @@ impl App {
             // Only the HUD and the side window show it, neither of which redraws the viewer.
             UserEvent::Statistics => return self.take_statistics(),
             // The window that asked for the machine is gone.
-            UserEvent::Search(_) => return,
+            UserEvent::Search(_) | UserEvent::Forgotten => return,
             UserEvent::Session {
                 way,
                 session,
@@ -1680,6 +1809,7 @@ impl App {
             } => {
                 self.way = Some(way);
                 self.notices.use_way(way, Instant::now());
+                self.say_not_paired();
                 self.has_jetkvm = way == Way::Direct || session.kind() == Kind::JetKvm;
                 self.device_state = Some(session.device_state());
                 self.statistics = Some(session.statistics());
@@ -1703,10 +1833,12 @@ impl App {
                     return;
                 }
             }
-            UserEvent::Status(way, status) => *self.statuses.of_mut(way) = status,
+            UserEvent::Status(way, status) => self.on_status(way, status),
+            // The dialog takes it as it is drawn.
+            UserEvent::PairingEnded => {}
             UserEvent::Audio => {}
             #[cfg(target_os = "linux")]
-            UserEvent::DroppedFiles(paths) => self.on_dropped_files(paths),
+            UserEvent::Drop(news) => self.on_drop(news),
             UserEvent::Clipboard(problem) => self.on_clipboard(problem),
             UserEvent::Microphone(news) => {
                 if self.microphone.hear(news) {
@@ -1826,7 +1958,10 @@ impl App {
                 }
                 self.share_clipboard();
             }
-            WindowEvent::DroppedFile(path) => self.dropped.push(path),
+            WindowEvent::DroppedFile(path) => {
+                let drop = self.dropped.take().unwrap_or_else(|| self.begin_drop());
+                self.dropped.insert(drop).paths.push(path);
+            }
             // Synthetic events stand for keys held while the focus moved, which the target
             // must not see as presses; `release_all` covers the focus leaving.
             WindowEvent::KeyboardInput {

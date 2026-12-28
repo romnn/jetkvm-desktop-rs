@@ -184,18 +184,33 @@ pub fn draw(
     size: [u16; 2],
     theme: egui::Theme,
     clicks: &[Pos2],
+    show: impl FnMut(&mut Ui, Duration),
+) -> eyre::Result<()> {
+    draw_frame(gpu, file, size, theme, clicks, 120, show)
+}
+
+/// As [`draw`], with the picture of frame `last` at 60 a second.
+pub fn draw_frame(
+    gpu: &Gpu,
+    file: &Path,
+    size: [u16; 2],
+    theme: egui::Theme,
+    clicks: &[Pos2],
+    last: u32,
     mut show: impl FnMut(&mut Ui, Duration),
 ) -> eyre::Result<()> {
     let context = egui::Context::default();
-    context.set_fonts(theme::fonts());
+    theme::dress(&context);
     context.set_theme(theme);
+    // The caret would be gone in the last frame.
+    context.all_styles_mut(|style| style.visuals.text_cursor.blink = false);
     let mut renderer =
         egui_wgpu::Renderer::new(&gpu.device, FORMAT, egui_wgpu::RendererOptions::default());
     let [width, height] = size.map(|points| u32::from(points) * u32::from(SCALE));
     let target = Target::new(gpu, width, height, FORMAT);
     let mut clicks = clicks.iter();
-    for frame in 0..120_u32 {
-        let elapsed = frame * Duration::from_micros(16_667);
+    for frame in 1..=last {
+        let elapsed = (frame - 1) * Duration::from_micros(16_667);
         let mut input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size.map(f32::from).into())),
             time: Some(elapsed.as_secs_f64()),
@@ -205,7 +220,7 @@ pub fn draw(
         if let Some(viewport) = input.viewports.get_mut(&egui::ViewportId::ROOT) {
             viewport.native_pixels_per_point = Some(SCALE.into());
         }
-        if frame % 10 == 5
+        if frame % 10 == 6
             && let Some(&position) = clicks.next()
         {
             input.events.push(Event::PointerMoved(position));
@@ -228,7 +243,7 @@ pub fn draw(
             }
         }
         textures_delta.clear();
-        if frame < 119 {
+        if frame < last {
             continue;
         }
         let jobs = context.tessellate(output.shapes, output.pixels_per_point);
@@ -305,12 +320,12 @@ fn without_direct(normal: &Snapshot, reason: &str) -> Snapshot {
         direct: WayState {
             name: "Disconnected",
             problem: Some(reason.into()),
-            gave_up: true,
+            remedy: Some("Reconnect"),
         },
         jetkvm: WayState {
             name: "In use",
             problem: None,
-            gave_up: false,
+            remedy: None,
         },
     });
     snapshot
@@ -388,6 +403,13 @@ fn draw_the_side_window() -> eyre::Result<()> {
         write("settings", &[settings], &normal)?;
         let taken = without_direct(&normal, "Another client took over the device.");
         write("settings-ways", &[settings], &taken)?;
+        let occupied = without_direct(&normal, "laptop was connected.");
+        write("settings-ways-occupied", &[settings], &occupied)?;
+        let mut unpaired = without_direct(&normal, "not paired yet.");
+        if let Some(ways) = &mut unpaired.ways {
+            ways.direct.remedy = Some("Pair");
+        }
+        write("settings-ways-unpaired", &[settings], &unpaired)?;
         if let Some(problem) = input_problem(GuestInput::default()) {
             let refused = without_direct(&normal, problem.reason);
             write("settings-ways-no-input", &[settings], &refused)?;

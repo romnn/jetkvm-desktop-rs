@@ -28,10 +28,11 @@ KERNEL=="event*", ATTRS{name}=="IP-KVM OS Services", ENV{LIBINPUT_IGNORE_DEVICE}
 RULES
 udevadm control --reload && udevadm trigger --settle --subsystem-match=input"""
 
+# Its argument is for `programs.sh`.
 SIGN_IN = (
     ". /opt/e2e/desktop.sh && systemd-run --quiet --unit=desktop -p User=test -p PAMName=login"
     " -p TTYPath=/dev/tty1 -p StandardInput=tty -p StandardOutput=journal"
-    " -E XDG_SESSION_TYPE=$type sh -c '. /opt/e2e/desktop.sh && desktop'"
+    " -E XDG_SESSION_TYPE=$type -E OS_SERVICES={!r} sh -c '. /opt/e2e/desktop.sh && desktop'"
 )
 
 
@@ -155,9 +156,11 @@ class Guest:
             self.expect_running()
             raise Inconclusive(f"the guest did not finish within {limit} s: {name}") from None
 
-    def sign_in(self):
-        """Starts the desktop of `test`, and waits until the scene is on the screen."""
-        self.ssh(SIGN_IN)
+    def sign_in(self, os_services):
+        """Starts the desktop of `test` with OS Services, whose arguments these are, and waits until the
+        scene is on the screen.
+        """
+        self.ssh(SIGN_IN.format(os_services))
         self.wait_until(lambda: self.shows(START, "Virtual-1"), "the scene was not on the screen")
 
     def shows(self, number, monitor):

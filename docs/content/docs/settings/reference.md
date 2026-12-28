@@ -6,6 +6,9 @@ description: "Every key of the settings file with its default, every option of t
 
 # All settings and options
 
+These are the ones of the viewer, on your computer.
+OS Services on the other computer has [a few of its own]({{< ref "/docs/settings/os-services.md" >}}).
+
 ## In the settings file
 
 [The settings file]({{< ref "/docs/settings/file.md" >}}) takes these for every connection, and for one alone:
@@ -26,9 +29,21 @@ A connection, `[connections.NAME]`, also has:
 
 | Key | What it is |
 |---|---|
-| `address` | the address of a JetKVM, or of a computer that runs OS Services; every connection needs it |
-| `direct` | the address of OS Services on the computer behind that JetKVM, to [use both ways]({{< ref "/docs/jetkvm/both.md" >}}) |
+| `address` | the address of a JetKVM |
+| `direct` | the address of a computer that runs OS Services, or several in a list, of which the first that can be reached counts |
+| `key` | the public key of that computer, with which it [needs no code]({{< ref "/docs/direct/without-codes.md" >}}); `ipkvm-os-services --print-key` prints it there |
 | `password-file` | [a file with the password]({{< ref "/docs/jetkvm/connect.md#without-typing-it" >}}) of the JetKVM |
+
+A connection needs `address` or `direct`, and with a JetKVM at the same computer it has [both]({{< ref "/docs/jetkvm/both.md" >}}):
+
+```toml {title="~/.config/jetkvm-desktop/config.toml"}
+[connections.office]
+address = "jetkvm"
+direct = ["office", "office.lan"]
+key = "pair_QHk2…"
+```
+
+If the addresses in `direct` belong to two computers that you paired, `key` decides which one it is.
 
 The viewer does not start with a key that it does not know, and names the line.
 
@@ -57,7 +72,8 @@ These print more:
 
 - `jetkvm-desktop --help` has all options.
 - `jetkvm-desktop --version` prints the version.
-- `jetkvm-desktop machine --help` has the commands for [power]({{< ref "/docs/jetkvm/power.md#from-a-terminal-or-a-script" >}}) and [a shell]({{< ref "/docs/use/terminal.md" >}}).
+- `jetkvm-desktop --print-key` prints [the public key]({{< ref "/docs/direct/who-can-connect.md#keys-and-files" >}}) of the viewer.
+- `jetkvm-desktop machine --help` has the commands for [pairing]({{< ref "/docs/direct/who-can-connect.md#pair-a-viewer" >}}), [power]({{< ref "/docs/jetkvm/power.md#from-a-terminal-or-a-script" >}}) and [a shell]({{< ref "/docs/use/terminal.md" >}}).
 
 ## Environment variables
 

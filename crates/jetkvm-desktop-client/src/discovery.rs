@@ -1,15 +1,15 @@
 //! Finds the machines there are to connect to, on the local network and on the user's tailnet, and the
 //! port of one whose address names none.
 //!
-//! A JetKVM does not announce itself, so each address of the local network is asked, as is each
-//! computer that Tailscale lists.
+//! Neither a JetKVM nor OS Services announces itself, so each address of the local network is asked, as
+//! is each computer that Tailscale lists.
 //! The question is one that a device answers without a login, and it leaves whoever is connected to
 //! it alone.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -19,6 +19,7 @@ use hyper::body::Bytes;
 use hyper::header::HOST;
 use hyper::{Request, StatusCode};
 use if_addrs::IfAddr;
+use jetkvm_desktop_pairing::{Name, PublicKey};
 use serde::Deserialize;
 use tokio::process::Command;
 
@@ -74,21 +75,27 @@ impl Kind {
 /// A machine that was found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Machine {
-    /// Its name on the tailnet, or its IP address.
+    /// Its name on the tailnet, or its address.
     pub name: String,
     /// The address to connect to, with the port where it answered.
     pub address: DeviceAddress,
-    /// The same with its names on the tailnet, by which the user may know it.
+    /// The same with its names, by which the user may know it.
     pub by_name: Vec<DeviceAddress>,
     /// What it is.
     pub kind: Kind,
+    /// What a computer calls itself.
+    ///
+    /// Anybody can say so, as with the key, which proves nothing before a connection.
+    pub own_name: Option<Name>,
+    /// The key that a computer says it has.
+    pub key: Option<PublicKey>,
 }
 
 /// Asks the machine at `address` what it is; `None` when it does not answer in time, or is
 /// something else.
-pub async fn identify(address: &DeviceAddress) -> Option<Kind> {
+pub async fn identify(address: &DeviceAddress) -> Option<Machine> {
     let found = find(address, PATIENCE).await.ok()?;
-    Some(found.kind)
+    Some(found.called(address.to_string(), vec![address.clone()]))
 }
 
 /// Neither a JetKVM nor OS Services answers at an address that names no port.
@@ -117,11 +124,12 @@ pub(crate) async fn locate(
 /// Looks everywhere once, and hands over each machine as soon as it answers.
 pub async fn look_around(found: impl Fn(Machine)) {
     let local = async {
-        let addresses = neighbours();
-        let candidates = addresses.into_iter().map(|address| Candidate {
-            name: address.to_string(),
-            endpoint: SocketAddr::from((address, JETKVM_PORT)).into(),
-            by_name: Vec::new(),
+        let candidates = neighbours().into_iter().flat_map(|address| {
+            [JETKVM_PORT, OS_SERVICES_PORT].map(|port| Candidate {
+                name: address.to_string(),
+                endpoint: SocketAddr::from((address, port)).into(),
+                by_name: Vec::new(),
+            })
         });
         ask_all(candidates, LOCAL_PATIENCE, &found).await;
     };
@@ -139,13 +147,8 @@ async fn ask_all(
     found: &impl Fn(Machine),
 ) {
     let ask = async |candidate: Candidate| {
-        if let Ok(Some(Found { endpoint, kind })) = ask(candidate.endpoint, patience).await {
-            found(Machine {
-                name: candidate.name,
-                address: endpoint.into(),
-                by_name: candidate.by_name,
-                kind,
-            });
+        if let Ok(Some(answer)) = ask(candidate.endpoint, patience).await {
+            found(answer.called(candidate.name, candidate.by_name));
         }
     };
     stream::iter(candidates)
@@ -157,6 +160,28 @@ async fn ask_all(
 struct Found {
     endpoint: Endpoint,
     kind: Kind,
+    own_name: Option<Name>,
+    key: Option<PublicKey>,
+}
+
+impl Found {
+    /// Returns the machine that has this `name`, and these addresses besides the one that answered.
+    fn called(self, name: String, by_name: Vec<DeviceAddress>) -> Machine {
+        let Self {
+            endpoint,
+            kind,
+            own_name,
+            key,
+        } = self;
+        Machine {
+            name,
+            address: endpoint.into(),
+            by_name,
+            kind,
+            own_name,
+            key,
+        }
+    }
 }
 
 /// Asks at once wherever the device at `address` can be, and takes the first one that answers.
@@ -206,6 +231,8 @@ async fn ask(
         )]
         is_setup: bool,
         source: Option<String>,
+        name: Option<String>,
+        key: Option<String>,
     }
 
     let request = Request::get("/device/status")
@@ -219,6 +246,8 @@ async fn ask(
     Ok(status.map(|status| Found {
         endpoint,
         kind: Kind::from_source(status.source.as_deref()),
+        own_name: status.name.and_then(|name| Name::new(&name).ok()),
+        key: status.key.and_then(|key| key.parse().ok()),
     }))
 }
 
@@ -229,12 +258,12 @@ struct Candidate {
     by_name: Vec<DeviceAddress>,
 }
 
-/// Returns the other addresses of the private networks this computer is in.
-fn neighbours() -> BTreeSet<Ipv4Addr> {
+/// Returns the other addresses of the private networks this computer is in, in the order to ask them.
+fn neighbours() -> Vec<Ipv4Addr> {
     let interfaces = if_addrs::get_if_addrs()
         .inspect_err(|err| tracing::warn!(%err, "the network interfaces could not be listed"))
         .unwrap_or_default();
-    let mut addresses = BTreeSet::new();
+    let mut networks = Vec::new();
     let mut own = BTreeSet::new();
     for interface in interfaces {
         let (up, tunnel) = (interface.is_oper_up(), interface.is_p2p());
@@ -243,10 +272,46 @@ fn neighbours() -> BTreeSet<Ipv4Addr> {
         };
         own.insert(network.ip);
         if up && !tunnel && network.ip.is_private() {
-            addresses.extend(around(network.ip, network.prefixlen));
+            networks.push((network.ip, network.prefixlen));
         }
     }
-    addresses.difference(&own).copied().collect()
+    let mut addresses = in_order(networks, own_address_to_the_internet());
+    addresses.retain(|address| !own.contains(address));
+    addresses
+}
+
+/// Returns the address that this computer has towards the internet, if it has one.
+///
+/// The system chooses it for a socket without sending anything.
+fn own_address_to_the_internet() -> Option<Ipv4Addr> {
+    // Nobody has this address, which is for documentation.
+    const ANYWHERE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((ANYWHERE, 9)).ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V4(address) => Some(address),
+        IpAddr::V6(_) => None,
+    }
+}
+
+/// Returns the addresses of these networks, each given by an address in it and the length of its prefix.
+///
+/// The network that leads `to_internet` comes first, which is that of the home or the office.
+/// Those of containers and virtual machines take turns after it, as nothing answers at most of their
+/// addresses, which takes longest.
+fn in_order(networks: Vec<(Ipv4Addr, u8)>, to_internet: Option<Ipv4Addr>) -> Vec<Ipv4Addr> {
+    let mut order = Vec::new();
+    for (address, prefix) in networks {
+        let waits = !around(address, prefix).any(|address| Some(address) == to_internet);
+        let places = around(address, prefix).enumerate();
+        order.extend(places.map(|(place, address)| (waits, place, address)));
+    }
+    order.sort_unstable();
+    // Networks can overlap, as with two interfaces here in one.
+    let mut asked = BTreeSet::new();
+    let order = order.into_iter().map(|(_, _, address)| address);
+    order.filter(|address| asked.insert(*address)).collect()
 }
 
 /// Returns the addresses of the network that `address` is in, or the 254 around it where the
@@ -435,6 +500,44 @@ mod tests {
         }
     }
 
+    /// Containers and virtual machines do not hold up the network with the other computers, which is
+    /// searched once with cable and Wi-Fi.
+    #[gtest]
+    fn the_network_to_the_internet_is_searched_first() {
+        let [containers, guests, cable, wifi] = [
+            [172, 17, 0, 1],
+            [192, 168, 122, 1],
+            [192, 168, 7, 70],
+            [192, 168, 7, 71],
+        ]
+        .map(Ipv4Addr::from);
+        let networks = vec![(containers, 16), (guests, 24), (wifi, 24), (cable, 24)];
+        let first = |addresses: &[Ipv4Addr]| -> Vec<_> {
+            let addresses = addresses.iter().take(3);
+            addresses.map(Ipv4Addr::octets).collect()
+        };
+
+        let addresses = in_order(networks.clone(), Some(cable));
+        expect_that!(addresses, len(eq(3 * 254)));
+        let (home, others) = addresses.split_at(254);
+        let expected = [[192, 168, 7, 1], [192, 168, 7, 2], [192, 168, 7, 3]];
+        expect_that!(first(home), container_eq(expected));
+        let expected = [[172, 17, 0, 1], [192, 168, 122, 1], [172, 17, 0, 2]];
+        expect_that!(first(others), container_eq(expected));
+
+        // One network can be a part of another, where they count their addresses differently.
+        let part = in_order(
+            vec![(Ipv4Addr::new(192, 168, 7, 200), 25), (cable, 24)],
+            None,
+        );
+        expect_that!(part, len(eq(254)));
+
+        // With a VPN for everything, or without a router
+        let addresses = in_order(networks, None);
+        let expected = [[172, 17, 0, 1], [192, 168, 7, 1], [192, 168, 122, 1]];
+        expect_that!(first(&addresses), container_eq(expected));
+    }
+
     /// Any web server can answer, and only what a device says makes it one.
     #[gtest]
     #[tokio::test]
@@ -469,7 +572,8 @@ mod tests {
                 stream.write_all(answer.as_bytes()).await.ok();
                 std::io::Result::Ok(request.starts_with(b"GET /device/status ") && read > 0)
             };
-            let (kind, asked) = tokio::join!(identify(&address), answer);
+            let (machine, asked) = tokio::join!(identify(&address), answer);
+            let kind = machine.map(|machine| machine.kind);
             expect_that!(kind, eq(expected), "{status} {body:.40}");
             expect_that!(asked, ok(eq(&true)));
         }

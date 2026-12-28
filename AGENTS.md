@@ -77,13 +77,17 @@ does and fails on a link to a page that does not exist.
 - `cargo run --example input -p jetkvm-desktop-client -- <address>` moves the pointer, clicks and
   presses keys as the lines of its standard input say, such as `move 0.5 0.5` and `click`.
 
-They take over the device from any other client while they run.
+They take over a JetKVM from any other client while they run.
+A computer that runs OS Services lets only a viewer in that it knows: `VIEWER_KEY` names the file with that
+viewer's key pair, and `COMPUTER_KEY` is the public key of the computer.
 
 Without a device, `cargo run -p jetkvm-desktop-device -- <clip.h265>` stands in for one that sends a
 video file in a loop, for the app to connect to at `127.0.0.1:8080`.
 It prints the input it gets and refuses every call, and its own documentation has the command that
 makes a clip.
-A second one at another address stands in for OS Services on the target, named with `--direct`.
+With `60 127.0.0.1:8081 computer` after the file, it stands in for OS Services on a computer instead, and
+prints the code to pair with, also beside the first one, named with `--direct`.
+Its own data folder, as with `XDG_DATA_HOME`, keeps such a pairing apart from the user's.
 Tests of whole sessions use the same crate as a library, as in
 `crates/jetkvm-desktop-client/tests/device.rs`; the answers to calls are the test's.
 
@@ -126,6 +130,8 @@ and states, light and dark, to `target/side-window`.
 both windows again, to `docs/screenshots`; run it after a change to how the side window looks.
 `cargo nextest run -p jetkvm-desktop --run-ignored only draw_the_picker` draws the window that asks
 for the machine, to `target/picker`.
+`cargo nextest run -p jetkvm-desktop --run-ignored only draw_the_guides` draws the pictures of pairing
+in the documentation again, to `docs/screenshots`; run it after a change to how these questions look.
 `cargo nextest run -p jetkvm-desktop --run-ignored only draw_the_notices` draws what the viewer says
 over the picture, to `target/notices`, without the blur and the fades.
 

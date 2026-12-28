@@ -6,8 +6,11 @@ description: "Where the settings file is, how to name your connections in it, wh
 
 # The settings file
 
-The viewer works without one.
-You need it to give a connection a name, or to keep a setting that the side window does not save.
+This is the file of the viewer, on your computer.
+OS Services on the other computer has [one of its own]({{< ref "/docs/settings/os-services.md" >}}).
+
+The viewer works without one, and keeps the computers that you paired by itself.
+You need the file to use a JetKVM beside a direct connection, or for a setting that the side window does not save.
 
 | Your system | The file |
 |---|---|
@@ -36,10 +39,15 @@ scaling = "bilinear"
 
 # A computer without a JetKVM
 [connections.laptop]
-address = "laptop"
+direct = "laptop"
 ```
 
 So `office` is scaled with `bilinear`, and `laptop` and every other address with `bicubic`.
+
+- **`address`** is that of a JetKVM.
+- **`direct`** is that of a computer with OS Services.
+- **`key`** is the public key of that computer, and [saves you the code]({{< ref "/docs/direct/without-codes.md" >}}).
+
 [All settings and options]({{< ref "/docs/settings/reference.md" >}}) lists every key.
 
 ## Names for your connections
@@ -79,7 +87,11 @@ The viewer reads only one file, the first of these:
 3. Your own file, as above
 
 A `jetkvm-desktop.toml` in a folder may be someone else's.
-Unless you name it with `-c`, a broker in it does not get your MQTT login, and it cannot turn on `share-clipboard-passwords` or name a `password-file`.
+Unless you name it with `-c`:
+
+- a `key` in it does not count
+- a broker in it does not get your MQTT login
+- it cannot turn on `share-clipboard-passwords` or name a `password-file`
 
 > [!WARNING]
 > Do not put a password in the file.

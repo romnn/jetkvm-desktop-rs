@@ -16,21 +16,24 @@ It takes the name of a connection in [the settings file]({{< ref "/docs/settings
 
 ## Allow it for a direct connection
 
-OS Services offers a shell only if you start it with `--terminal` on the other computer.
+OS Services offers a shell only if [its settings]({{< ref "/docs/settings/os-services.md" >}}) on the other computer allow it.
 Without that, the command ends with **OS Services on the target offers no terminal**.
 
 > [!WARNING]
-> Every computer that [can connect]({{< ref "/docs/direct/who-can-connect.md" >}}) can then open a shell as you, without a password and also while the screen is locked.
-> By default, that is every computer in your Tailscale network.
+> Every viewer that you [paired]({{< ref "/docs/direct/who-can-connect.md" >}}) with the computer can then open a shell as you, also while the screen is locked.
 
-On the other computer:
+1. On the other computer, write this line into the file, above `[viewers]` if that is there:
 
-```sh
-ipkvm-os-services --install-service --serve --terminal
-```
+   ```toml {title="~/.config/ipkvm-os-services/config.toml"}
+   allow-terminal = true
+   ```
 
-To take that away, run the same command without `--terminal`.
-On Windows and with the AppImage, write [the full path of the program]({{< ref "/docs/run/start.md#where-the-program-is" >}}).
+   On Windows, the file is `%APPDATA%\ipkvm-os-services\config.toml`.
+
+2. [Start the service again]({{< ref "/docs/run/start.md#restart" >}}).
+   Its log then says `direct: viewers can open a shell`.
+
+To take that away, delete the line, and start the service again.
 
 It needs no picture, so it works where the other computer cannot show its screen yet, and also while the screen is locked.
 
@@ -42,8 +45,14 @@ This needs [OS Services behind the JetKVM]({{< ref "/docs/behind-jetkvm" >}}).
 
 - **With both addresses in the settings file,** the shell goes through the JetKVM, and a window with a direct connection stays open.
   To open it directly, name the computer itself, such as `office.example.ts.net`.
-- **It takes the place of a window** at the same address, and the other way round.
+- **It takes the place of a window** of the same computer of yours, and the other way round.
   That window offers to reconnect.
+- **If somebody else is connected directly,** the command names them, and ends.
+  To take over, add `--take-over`:
+
+  ```sh
+  jetkvm-desktop machine terminal --take-over office
+  ```
 
 ## When it ends
 

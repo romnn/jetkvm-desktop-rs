@@ -16,6 +16,8 @@ across a tailnet, which carries no multicast.
 - **On the local network, the candidates are the addresses of each private network this computer is
   in**, or the 254 around its own where the network is larger.
   To search such a network as a whole takes minutes and looks like an attack.
+  The one that leads to the internet comes first, as each network of containers or virtual machines takes
+  seconds and rarely has a machine to find.
 - **On a tailnet, they are the computers that `tailscale status --json` lists as online**, at port 80
   and at 8080, where the instructions of OS Services put it.
   The command needs no key and no rights, unlike Tailscale's web API.
@@ -40,5 +42,5 @@ across a tailnet, which carries no multicast.
 
 ## References
 
-- `crates/jetkvm-desktop-client/src/discovery.rs`, `crates/jetkvm-desktop/src/picker.rs`,
+- `crates/jetkvm-desktop-client/src/discovery.rs`, `crates/jetkvm-desktop/src/picker/`,
   `crates/jetkvm-desktop/src/stages.rs`

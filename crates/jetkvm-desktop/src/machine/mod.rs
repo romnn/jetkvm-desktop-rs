@@ -22,7 +22,6 @@ cfg_select! {
     }
 }
 
-use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::power::{Action, AtxState, DcState, Offer, Power, Reading};
 use jetkvm_desktop_client::session::Session;
 use winit::event_loop::EventLoopProxy;
@@ -46,7 +45,7 @@ pub enum Picked {
 /// The power controls of the current session, and what the user asked of them.
 pub struct Machine {
     /// The device's address, which names the machine in the confirmation.
-    address: DeviceAddress,
+    address: String,
     /// What the device offers, once it has been read in the current session.
     offers: Option<Vec<Offer>>,
     /// The extension's latest report.
@@ -104,7 +103,7 @@ struct Sent {
 }
 
 impl Machine {
-    pub fn new(address: DeviceAddress, proxy: &EventLoopProxy<UserEvent>) -> Self {
+    pub fn new(address: String, proxy: &EventLoopProxy<UserEvent>) -> Self {
         Self {
             address,
             offers: None,
@@ -292,7 +291,7 @@ fn label(offer: &Offer) -> String {
 }
 
 /// The confirmation question for `offer`, and what the user should know before answering it.
-fn question(offer: &Offer, address: &DeviceAddress) -> (String, String) {
+fn question(offer: &Offer, address: &str) -> (String, String) {
     match offer.action() {
         Action::PowerButton => (
             format!("Press the power button of the machine at {address}?"),
@@ -367,13 +366,13 @@ mod tests {
 
     /// Every question names the device or the machine, and a destructive one says what is lost.
     #[test]
-    fn questions_name_the_device_and_the_risk() -> googletest::Result<()> {
-        let address = "http://192.168.1.50/".parse()?;
+    fn questions_name_the_device_and_the_risk() {
+        let address = "192.168.1.50";
         let questions: Vec<String> = power(Some(Extension::Atx), &["nas"])
             .offers()
             .iter()
             .map(|offer| {
-                let (title, text) = question(offer, &address);
+                let (title, text) = question(offer, address);
                 format!("{title} {text}")
             })
             .collect();
@@ -398,6 +397,5 @@ mod tests {
                 ],
             ]
         );
-        Ok(())
     }
 }

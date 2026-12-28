@@ -232,7 +232,7 @@ pub fn list(ui: &mut Ui, title: &str, count: usize, palette: &Palette) -> Vec<Re
     let (heading, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
     write(
         ui,
-        pos2(heading.left() + INSET + 14.0, heading.bottom() - 7.0),
+        pos2(heading.left() + INSET + PADDING, heading.bottom() - 7.0),
         Align2::LEFT_BOTTOM,
         title,
         Face::Regular,
@@ -407,7 +407,7 @@ mod tests {
         let mut snapshot = preview::snapshot(State::Normal, start);
         snapshot.settings_unsaved = Some("config.toml: the file has a mistake".into());
         let context = egui::Context::default();
-        context.set_fonts(crate::side::theme::fonts());
+        crate::side::theme::dress(&context);
         let mut view = View {
             tab: Tab::Settings,
             ..View::new()
@@ -457,7 +457,7 @@ mod tests {
             let mut snapshot = preview::snapshot(state, start);
             snapshot.microphone.light = light;
             let context = egui::Context::default();
-            context.set_fonts(crate::side::theme::fonts());
+            crate::side::theme::dress(&context);
             let mut view = View { tab, ..View::new() };
             let input = RawInput {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(312.0, 790.0))),

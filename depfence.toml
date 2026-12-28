@@ -18,8 +18,8 @@ reason = "the cast crate streams to TVs and knows no window, renderer, decoder, 
 
 [[tool.cargo.forbid]]
 root = "jetkvm-desktop-device"
-crates = ["jetkvm-desktop-*"]
-reason = "the device's stand-in writes the protocol out itself, so that a mistake of the client's does not agree with itself"
+crates = ["jetkvm-desktop-client", "jetkvm-desktop-video", "jetkvm-desktop-cast", "jetkvm-desktop-ffmpeg-sys", "jetkvm-desktop-offscreen"]
+reason = "the device's stand-in writes the protocol out itself, so that a mistake of the client's does not agree with itself; only the pairing has examples that another program made"
 
 [[tool.cargo.forbid]]
 root = "jetkvm-desktop-pairing"

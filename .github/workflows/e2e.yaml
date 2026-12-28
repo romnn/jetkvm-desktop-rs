@@ -32,6 +32,11 @@ jobs:
             fail-fast: false
             matrix:
                 desktop: [sway, xorg, gnome]
+                check: [session]
+                include:
+                    # Which viewers get in does not depend on the desktop.
+                    - desktop: sway
+                      check: pairing
         steps:
             # Up to QEMU, the setup is that of the test workflow, which says why it is as it is.
             - uses: actions/checkout@v7
@@ -61,25 +66,36 @@ jobs:
                   # Where there is no such device, the run itself says so.
                   sudo chmod o+rw /dev/kvm || true
             # Until OS Services has a release to name here.
+            # A build there has this file as soon as the tests passed on Linux, also while it still waits for
+            # its other systems, or when one of them failed.
             - name: Get the newest build of OS Services
               env:
                   GH_TOKEN: ${{ github.token }}
               run: |
-                  run=$(gh run list --repo romnn/os-services --workflow Build --branch main \
-                      --status success --limit 1 --json databaseId --jq '.[0].databaseId')
-                  gh run download "$run" --repo romnn/os-services --name linux-x86_64 --dir os-services
-                  echo "SERVICE=$(realpath os-services/*.AppImage)" >> "$GITHUB_ENV"
+                  builds=$(gh run list --repo romnn/os-services --workflow Build --branch main \
+                      --limit 20 --json databaseId --jq '.[].databaseId')
+                  for build in $builds; do
+                      if gh run download "$build" --repo romnn/os-services --name linux-x86_64 --dir os-services
+                      then
+                          echo "from https://github.com/romnn/os-services/actions/runs/$build"
+                          echo "SERVICE=$(realpath os-services/*.AppImage)" >> "$GITHUB_ENV"
+                          exit
+                      fi
+                  done
+                  echo "::error::none of the newest builds of OS Services has a program for Linux"
+                  exit 1
             # Saved only when the desktop's sessions passed, so that no image stays on which none can.
             - uses: actions/cache@v6
               with:
                   path: ~/.cache/jetkvm-desktop-e2e
                   key: e2e-image-${{ matrix.desktop }}-${{ hashFiles('e2e/image.sh', format('e2e/desktops/{0}.packages', matrix.desktop)) }}
-            - name: Run the sessions
+            - name: Run the check
               run: task e2e
               env:
                   DESKTOP: ${{ matrix.desktop }}
+                  CHECK: ${{ matrix.check }}
             - uses: actions/upload-artifact@v7
               if: always()
               with:
-                  name: e2e-${{ matrix.desktop }}
+                  name: e2e-${{ matrix.desktop }}-${{ matrix.check }}
                   path: target/e2e

@@ -23,15 +23,12 @@ The other computer needs:
 ## Before you start
 
 1. Install [Tailscale](https://tailscale.com/download) on both computers, and sign in to the same network.
+   Without Tailscale, two computers [in the same home network]({{< ref "/docs/direct/local-network.md" >}}) reach each other too.
 2. On your computer, install the viewer with [Homebrew](https://brew.sh), or [without it]({{< ref "/docs/getting-started/install.md" >}}):
 
    ```sh
    brew install romnn/tap/jetkvm-desktop
    ```
-
-> [!WARNING]
-> Once the service runs, every computer in your Tailscale network can see and control the other computer, without a password.
-> To allow only your own devices, change [who can connect]({{< ref "/docs/direct/who-can-connect.md#allow-only-your-own-devices" >}}) before you go on.
 
 ## Set it up
 
@@ -54,18 +51,40 @@ Do steps 1 and 2 on the other computer.
    Windows asks for no permission.
    If its firewall asks about the program, allow it.
 
-3. On your computer, start the viewer with the name of the other computer in Tailscale:
+   The command shows a code of eight digits, which is valid for two minutes, and the command for another one:
 
-   ```sh
-   jetkvm-desktop office
+   ```text
+   The code is 4821 5093
    ```
 
+   PowerShell may show its next prompt before that.
+
+3. On your computer, start the viewer:
+
+   ```sh
+   jetkvm-desktop
+   ```
+
+   After some seconds, the other computer appears under **Found**, with **Pair** beside it.
+   Click it, and type the code.
+
+   {{< window "pairing-code" "The viewer asks for the code from office, with a field for eight digits" >}}
+
+   If the other computer is not in the list, enter its name in Tailscale at the bottom of the window.
    Tailscale's app shows the name, and `tailscale status` lists it.
-   Without a name, the viewer lists what it finds in your networks: choose the other computer under **Found**.
 
 You now see the desktop, and can type and click there.
 If not, [Troubleshooting]({{< ref "/docs/help/troubleshooting.md" >}}) goes on from what you see.
-To give the computer a name, write it into [the settings file]({{< ref "/docs/settings/file.md" >}}).
+
+**Next time,** the other computer stands under **Saved**, and one click connects without a code.
+
+**If the code was too old,** or for another viewer, this shows a new one on the other computer:
+
+```powershell
+& "$env:LOCALAPPDATA\IP-KVM OS Services\ipkvm-os-services.exe" --pair
+```
+
+[Who can connect]({{< ref "/docs/direct/who-can-connect.md" >}}) says how to see and remove viewers.
 
 ## What does not work
 
@@ -112,7 +131,7 @@ The service tells the viewer that neither the keyboard nor the mouse works while
 - shows the desktop of another user
 
 A viewer that also reaches a JetKVM can switch to it.
-If the viewer keeps the direct connection, clipboard, files and, with [`--terminal`]({{< ref "/docs/use/terminal.md" >}}), shells go on.
+If the viewer keeps the direct connection, clipboard, files and, with [`allow-terminal`]({{< ref "/docs/use/terminal.md" >}}), shells go on.
 The sound stops only while another user has the screen.
 
 ## What nobody has tried yet
