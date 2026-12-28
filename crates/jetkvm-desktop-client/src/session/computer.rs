@@ -26,8 +26,8 @@ use crate::address::DeviceAddress;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Destination {
     /// Where the device may be.
-    /// The next one counts only when the one before cannot be reached, or when something else than what is
-    /// expected answers there.
+    /// The first that answers counts, and each has a short head start on the next.
+    /// One where something else than what is expected answers does not count.
     pub addresses: Vec<DeviceAddress>,
     /// What it has to be.
     pub expected: Expected,
@@ -90,7 +90,7 @@ pub struct Acquaintance {
 #[derive(Debug)]
 pub struct PairOptions<'a> {
     /// Where the computer may be.
-    /// The next one counts only when no computer answers at the one before.
+    /// They count as those of a [`Destination`] do.
     pub addresses: &'a [DeviceAddress],
     /// The code that it shows.
     pub code: &'a Code,

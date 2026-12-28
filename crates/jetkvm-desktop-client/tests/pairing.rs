@@ -13,6 +13,7 @@ use jetkvm_desktop_client::session::{
     Session, SessionEvent, SessionOptions, VideoCodecs, pair,
 };
 use jetkvm_desktop_device::{Computer, Device, DeviceOptions};
+use tokio::net::TcpListener;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 type Events = UnboundedReceiver<SessionEvent>;
@@ -334,6 +335,14 @@ async fn addresses_are_tried_in_order() -> googletest::Result<()> {
         expect_that!(session.computer(), eq(second.key()));
         expect_that!(session.passed_over(), elements_are![eq(other)]);
     }
+
+    // Something that never answers, as an address of another network, holds up nothing.
+    let silent = TcpListener::bind("127.0.0.1:0").await?;
+    let silent: DeviceAddress = silent.local_addr()?.to_string().parse()?;
+    let to_silent = to([&silent, &silent, &at_second], expected);
+    let connected = connect(options(to_silent, &viewer));
+    let (session, _events) = tokio::time::timeout(Duration::from_secs(5), connected).await??;
+    expect_that!(session.computer(), eq(second.key()));
 
     // It is nowhere, and that somebody else answers says more than that nobody does.
     let refused = connect(options(

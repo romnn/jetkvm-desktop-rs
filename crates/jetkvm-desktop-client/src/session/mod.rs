@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 
+use futures_util::stream::FuturesUnordered;
 use futures_util::{SinkExt as _, StreamExt as _};
 use jetkvm_desktop_pairing::viewer::Occupied;
 use jetkvm_desktop_pairing::{MessageError, Name, PublicKey};
@@ -81,6 +82,9 @@ type WebSocket = tokio_tungstenite::WebSocketStream<TcpStream>;
 ///
 /// [`Session::connect`] states this value in its documentation.
 const SETUP_STEP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How much later each address of a device is tried than the one before, as RFC 8305 recommends.
+const HEAD_START: Duration = Duration::from_millis(250);
 
 /// How long a decoder waits for the keyframe it asked for before it asks again.
 ///
@@ -648,9 +652,8 @@ impl Session {
         // Media goes the way signaling works, whichever address the name lists first.
         let signaling_address = socket.get_ref().local_addr();
         let local_ip = signaling_address.map_err(ConnectError::Socket)?.ip();
-        let (udp, local_address) = bind_media_socket(local_ip)
-            .await
-            .map_err(ConnectError::Socket)?;
+        let bound = bind_media_socket(local_ip).await;
+        let (udp, local_address) = bound.map_err(ConnectError::Socket)?;
         let mut rtc = peer_connection(&options, kind, audio.is_some(), local_address)?;
         let takes_video = kind == Kind::JetKvm || options.video_from_computer;
         let Some(Offer {
@@ -745,7 +748,7 @@ impl Session {
         self.computer
     }
 
-    /// Returns the addresses of the [`Destination`] where something else answered than this device.
+    /// Returns the addresses of the [`Destination`] where something else answered before this device did.
     #[must_use]
     pub fn passed_over(&self) -> &[DeviceAddress] {
         &self.passed_over
@@ -896,6 +899,7 @@ impl Session {
         Self {
             kind: Kind::JetKvm,
             computer: None,
+            passed_over: Vec::new(),
             commands,
             keyframe: Arc::default(),
             voice_codec: None,
@@ -1926,14 +1930,15 @@ struct Opened {
     /// Its first message.
     first: String,
     kind: Kind,
-    /// The addresses before its own where something else answered.
+    /// The addresses where something else answered before it.
     passed_over: Vec<DeviceAddress>,
     /// The step after that is underway.
     setup: Setup,
 }
 
-/// Opens signaling at the first of the addresses where that can be reached.
+/// Opens signaling at whichever of the addresses answers first, of which each has a head start on the next.
 ///
+/// So one where nothing answers, such as that of the home network elsewhere, holds up none of the others.
 /// Where a computer has to be, nothing gets the `login`, and an address where something else answers is
 /// passed over: an address can belong to another computer later, and only the key tells which one it is.
 async fn open(destination: &Destination, login: Option<&Login>) -> Result<Opened, ConnectError> {
@@ -1945,8 +1950,13 @@ async fn open(destination: &Destination, login: Option<&Login>) -> Result<Opened
     let login = login.filter(|_| !is_computer);
     let mut unreachable = None;
     let mut passed_over = Vec::new();
-    for address in addresses {
-        match open_at(address, login).await {
+    let attempts = addresses.iter().zip(0..).map(|(address, turn)| async move {
+        tokio::time::sleep(HEAD_START * turn).await;
+        (address, open_at(address, login).await)
+    });
+    let mut attempts: FuturesUnordered<_> = attempts.collect();
+    while let Some((address, opened)) = attempts.next().await {
+        match opened {
             Err(
                 err @ (ConnectError::NotFound(_)
                 | ConnectError::Resolve { .. }

@@ -295,13 +295,14 @@ The viewer:
    When it expects none, as at an address that was typed, a key that it knows is that computer, and the one it
    expects until the user connects to something else.
    With any other it asks for a code.
-   Of several addresses, it tries the next one when it cannot reach one or when something else answers there,
-   and says so only when the computer is at none of them.
+   It tries the addresses of a computer 250 ms apart and takes the first where that answers, so that the
+   address at home holds up nothing in another network.
+   Where something else answers, the viewer passes over it, and says so only when the computer is at none.
    A router can give the address of a computer to another one, so only the key tells which one it is.
    Once the computer has proved its key, it is not looked for any more where something else answered, so that
    it is only unreachable when its network goes.
-   One that the search found comes after the saved ones, as anybody there can claim a key, and would
-   otherwise keep the viewer from a computer that it knows.
+   Those that the search found come after the saved ones, as anybody there can claim a key.
+   Whoever does and answers first can keep the viewer away, as the signature is wrong, but gets nothing.
 4. **In pairing, KE2.**
    If it does not fit, the viewer sends nothing more and says that the code is wrong.
    Somebody in between would look the same.
