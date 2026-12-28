@@ -11,7 +11,6 @@ use winit::window::WindowId;
 
 use crate::app::App;
 use crate::config::{Config, Target};
-use crate::notices::Message;
 use crate::picker::{Next, Picker};
 use crate::{Options, QUIT_PATIENCE, UserEvent, graphics};
 
@@ -133,7 +132,7 @@ impl Stages<'_> {
             Ok(Next::Quit) => return event_loop.exit(),
             Ok(Next::Connect(target)) => self.start.viewer(*target),
             Ok(Next::Paired(target)) => self.start.viewer(*target).map(|mut viewer| {
-                viewer.app.say(Message::PAIRED);
+                viewer.app.say_paired();
                 viewer
             }),
             Err(err) => Err(err),

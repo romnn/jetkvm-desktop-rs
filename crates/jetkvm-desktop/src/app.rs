@@ -28,21 +28,21 @@ use winit::event::{
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::KeyCode;
 use winit::window::{Window, WindowId};
+use zeroize::Zeroizing;
 
 use crate::audio::SessionAudio;
 use crate::audio::microphone::{Light, Microphone};
 use crate::config::Settings;
-use crate::connection::{self, Answer, Decision, Pending, Request, Status, Why};
-use crate::guest::{self, ClipboardSync, Problem, Services, Transfer};
+use crate::connection::{self, Answer, Decision, Pending, Status, Why};
+use crate::guest::{self, ClipboardSync, Problem, Secret, Services, Transfer};
 use crate::hud::Hud;
 use crate::input::ScrollAccumulator;
 use crate::keymap;
 use crate::machine::{Machine, Picked};
 use crate::measure::{Counts, Latency, Meter, Shown, Timing, milliseconds};
 use crate::notices::{Message, Notices};
-use crate::pairing::{Before, Partner};
 use crate::pipeline::{DecoderOutput, Fate, PictureReport, ReadyFrame};
-use crate::question::{About, Dialog, Exchange, Gate, Outcome, Password, Question};
+use crate::question::{Dialog, Exchange, Gate, Outcome, Password, Question};
 use crate::reach::{Drag, Reach};
 use crate::route::Route;
 use crate::side::history::{History, Values};
@@ -714,8 +714,13 @@ impl App {
         }
     }
 
+    /// Whether the viewer asks the user something, which has the whole window and all that they enter.
+    fn is_asking(&self) -> bool {
+        self.dialog.is_some() || self.asks_password().is_some()
+    }
+
     fn takes_input(&self) -> bool {
-        self.input_ready && !self.types_password() && self.dialog.is_none()
+        self.input_ready && !self.is_asking()
     }
 
     fn send(&self, message: ClientMessage) {
@@ -790,8 +795,12 @@ impl App {
     /// Shares the clipboard as the viewer's focus, the session or what the target allows changed.
     fn share_clipboard(&self) {
         let allows = self.video_state.guest_clipboard;
-        self.clipboard
-            .update(self.focused, self.session.as_ref(), allows);
+        self.clipboard.update(
+            self.focused,
+            self.session.as_ref(),
+            allows,
+            self.is_asking(),
+        );
     }
 
     /// Takes why a text was not shared, if that is so.
@@ -805,6 +814,10 @@ impl App {
     /// Sends the files of one drop to the target, and lists what becomes of each until the next drop.
     fn on_dropped_files(&mut self, paths: Vec<PathBuf>) {
         let takes = match &self.session {
+            _ if self.is_asking() => Err((
+                "the viewer was waiting for your answer".into(),
+                Message::FILE_FAILED,
+            )),
             Some(session) => guest::takes_files(&self.video_state)
                 .map(|()| session)
                 .map_err(|reason| (reason, Message::FILE_NOT_SENT)),
@@ -988,7 +1001,8 @@ impl App {
         let output = egui.run_pass(raw_input, |context| {
             action = self.panels(context, now);
         });
-        let shows_picture = matches!(self.stream(), Stream::Picture(_));
+        // What the viewer asks has the window for itself, also where there is a picture on the other way.
+        let shows_picture = matches!(self.stream(), Stream::Picture(_)) && !self.is_asking();
         if let Some(view) = self.view.as_mut() {
             // After a full draw the timer serves the notices and egui, which may want the next redraw
             // at once, after a delay, as for a blinking cursor, or never.
@@ -1023,6 +1037,7 @@ impl App {
         if let Some(action) = action {
             self.act(event_loop, action);
         }
+        self.share_clipboard();
     }
 
     /// Carries out what the user chose in the viewer.
@@ -1030,6 +1045,8 @@ impl App {
         match choice {
             Choice::Reconnect | Choice::Pair | Choice::TakeBack => self.reconnect(self.shown_way()),
             Choice::LogIn(entered) => {
+                let secret = Secret::Password(Zeroizing::new(entered.clone()));
+                self.clipboard.withhold(secret);
                 if let Status::PasswordRequired { password, .. } = &mut self.statuses.jetkvm {
                     answer(password, entered);
                 }
@@ -1049,7 +1066,7 @@ impl App {
     }
 
     /// Says `message` over the first picture that there is.
-    pub fn say(&mut self, message: Message) {
+    fn say(&mut self, message: Message) {
         self.notices.say(message, Instant::now());
     }
 
@@ -1058,24 +1075,14 @@ impl App {
         if way == Way::JetKvm && !matches!(status, Status::Connecting { failure: None }) {
             self.password.checked();
         }
-        self.dialog.take_if(|(asked, _)| *asked == way);
+        if self.dialog.as_ref().is_some_and(|(asked, _)| *asked == way) {
+            self.close_dialog();
+        }
         if let Status::Asking(Pending { request, .. }) = &status {
             // The dialog has the keyboard and the mouse from now on.
             self.release_all();
-            let partner = match request {
-                Request::Code { partner, .. } | Request::AnotherKey { partner, .. } => {
-                    partner.clone()
-                }
-                Request::Place { .. } => Partner {
-                    addresses: Vec::new(),
-                    before: Before::Nothing,
-                },
-            };
-            let about = About {
-                name: self.route.name.clone(),
-                partner,
-            };
-            self.dialog = Some((way, Dialog::new(about, Question::of(request))));
+            let dialog = Dialog::new(self.route.name.clone(), Question::of(request));
+            self.dialog = Some((way, dialog));
         }
         *self.statuses.of_mut(way) = status;
         self.say_not_paired();
@@ -1096,9 +1103,24 @@ impl App {
         }
     }
 
+    /// Takes the dialog away, and returns the way that it was about.
+    fn close_dialog(&mut self) -> Option<Way> {
+        let (way, dialog) = self.dialog.take()?;
+        if dialog.asks_for_code() {
+            self.clipboard.withhold(Secret::Code);
+        }
+        Some(way)
+    }
+
+    /// Says that the computer was paired for this viewer, by a code that the user may have copied.
+    pub fn say_paired(&mut self) {
+        self.clipboard.withhold(Secret::Code);
+        self.say(Message::PAIRED);
+    }
+
     /// Hands the connection that asked what came of the dialog.
     fn decide(&mut self, outcome: Outcome) {
-        let Some((way, _)) = self.dialog.take() else {
+        let Some(way) = self.close_dialog() else {
             return;
         };
         let decision = match outcome {
@@ -1204,10 +1226,6 @@ impl App {
         let mut choice = None;
         let mut middle_is_free = false;
         if let Some((_, dialog)) = &mut self.dialog {
-            // A picture may be there on the other way.
-            context
-                .layer_painter(egui::LayerId::background())
-                .rect_filled(context.content_rect(), 0, egui::Color32::BLACK);
             let begin = |options| {
                 let keyring = self.route.keyring.clone();
                 Exchange::begin(options, keyring, &self.runtime, self.proxy.clone().into())

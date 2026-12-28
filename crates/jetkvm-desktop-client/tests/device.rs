@@ -819,7 +819,8 @@ async fn a_device_is_recognized() -> googletest::Result<()> {
     })
     .await?;
     let address = device.address().to_string().parse()?;
-    expect_that!(identify(&address).await, some(eq(Kind::JetKvm)));
+    let kind = identify(&address).await.map(|machine| machine.kind);
+    expect_that!(kind, some(eq(Kind::JetKvm)));
     drop(device);
     expect_that!(identify(&address).await, none());
     Ok(())

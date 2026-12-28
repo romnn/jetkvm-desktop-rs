@@ -17,6 +17,7 @@ use jetkvm_desktop_client::state::{GuestClipboard, GuestInput, VideoState};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::block_in_place;
 use winit::event_loop::EventLoopProxy;
+use zeroize::Zeroizing;
 
 use crate::UserEvent;
 use crate::clipboard::{Held, Reader};
@@ -150,6 +151,30 @@ struct Usage<T> {
     /// change between them goes unseen.
     uses: u64,
     target: Option<T>,
+    /// While the viewer asks something, neither side gets anything.
+    paused: bool,
+    /// What the viewer asked for so far, for which the user may have copied it.
+    secrets: Vec<Secret>,
+}
+
+/// What the user enters in the viewer, and no target is to get.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Secret {
+    /// The code of a computer, which may have been copied and not entered.
+    Code,
+    /// This password of a JetKVM.
+    Password(Zeroizing<String>),
+}
+
+impl Secret {
+    /// Whether `text` holds it.
+    fn is_in(&self, text: &str) -> bool {
+        match self {
+            // A code has eight, and may stand in a message.
+            Self::Code => text.chars().filter(char::is_ascii_digit).count() == 8,
+            Self::Password(password) => text.trim_end() == password.as_str(),
+        }
+    }
 }
 
 impl<T: PartialEq> Usage<T> {
@@ -158,19 +183,20 @@ impl<T: PartialEq> Usage<T> {
             focused: false,
             uses: 0,
             target: None,
+            paused: false,
+            secrets: Vec::new(),
         })
     }
 
     /// Tells `usage` how things stand, if it differs from the last time.
-    fn update(usage: &watch::Sender<Self>, focused: bool, target: Option<T>) {
+    fn update(usage: &watch::Sender<Self>, focused: bool, target: Option<T>, paused: bool) {
         usage.send_if_modified(|usage| {
-            let now = Self {
-                focused,
-                uses: usage.uses + u64::from(focused && !usage.focused),
-                target,
-            };
-            let changed = *usage != now;
-            *usage = now;
+            let now = (focused, &target, paused);
+            let changed = (usage.focused, &usage.target, usage.paused) != now;
+            usage.uses += u64::from(focused && !usage.focused);
+            usage.focused = focused;
+            usage.target = target;
+            usage.paused = paused;
             changed
         });
     }
@@ -198,15 +224,27 @@ impl ClipboardSync {
         Self { usage }
     }
 
-    /// Takes how things stand, which exchanges the clipboards when it differs from the last time.
-    pub fn update(&self, focused: bool, session: Option<&Session>, allows: Option<GuestClipboard>) {
+    /// Keeps `secret` from every target, if that is what the user has copied by now.
+    pub fn withhold(&self, secret: Secret) {
+        self.usage.send_modify(|usage| usage.secrets.push(secret));
+    }
+
+    /// Takes how things stand, which exchanges the clipboards when it differs from the last time, unless
+    /// that is `paused`.
+    pub fn update(
+        &self,
+        focused: bool,
+        session: Option<&Session>,
+        allows: Option<GuestClipboard>,
+        paused: bool,
+    ) {
         let target = session
             .zip(allows)
             .map(|(session, allows)| TargetClipboard {
                 session: session.clone(),
                 allows,
             });
-        Usage::update(&self.usage, focused, target);
+        Usage::update(&self.usage, focused, target, paused);
     }
 }
 
@@ -219,16 +257,22 @@ async fn share_clipboard<T: Clipboard + Clone + PartialEq>(
 ) {
     let mut exchange = Exchange::new();
     let mut was_focused = false;
+    // How many secrets the exchange knows
+    let mut asked = 0;
     while usage.changed().await.is_ok() {
         let Usage {
             focused,
             uses,
             target,
+            paused,
+            secrets,
         } = usage.borrow_and_update().clone();
+        let before = std::mem::replace(&mut asked, secrets.len());
+        exchange.secrets.extend(secrets.into_iter().skip(before));
         // A target that comes back only later must not replace what was copied here since.
         let left = was_focused && !focused;
         was_focused = focused;
-        let Some(mut target) = target else {
+        let Some(mut target) = target.filter(|_| !paused) else {
             continue;
         };
         let told = exchange.problem.clone();
@@ -368,6 +412,10 @@ struct Exchange<T> {
     last: Option<T>,
     /// Why the last text that was copied is not on both, if it is not.
     problem: Option<Problem>,
+    /// What the viewer asked for since the local clipboard was read last.
+    secrets: Vec<Secret>,
+    /// The text with one of them, for as long as it is on the local clipboard.
+    withheld: Option<String>,
 }
 
 impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
@@ -378,6 +426,8 @@ impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
             looked: 0,
             last: None,
             problem: None,
+            secrets: Vec::new(),
+            withheld: None,
         }
     }
 
@@ -395,6 +445,12 @@ impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
         moot: impl Fn() -> bool,
     ) {
         let held = local.read().await;
+        if let Some(Held::Text(text)) = &held {
+            let mut secrets = std::mem::take(&mut self.secrets).into_iter();
+            let is_secret =
+                secrets.any(|secret| secret.is_in(text)) || self.withheld.as_ref() == Some(text);
+            self.withheld = is_secret.then(|| text.clone());
+        }
         if moot() {
             return;
         }
@@ -404,6 +460,7 @@ impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
         let stays = match held {
             None | Some(Held::Nothing) => false,
             Some(Held::Text(text)) if text.is_empty() => false,
+            Some(Held::Text(_)) if self.withheld.is_some() => true,
             Some(Held::Text(text)) if text == self.shared => {
                 may_be_lost = new_session;
                 false
@@ -771,8 +828,13 @@ mod tests {
 
         /// Gives the viewer the focus or takes it, with a session or without one.
         async fn set(&self, focused: bool, connected: bool) {
+            self.ask(focused, connected, false).await;
+        }
+
+        /// The same, while the viewer asks something if `paused`.
+        async fn ask(&self, focused: bool, connected: bool, paused: bool) {
             let target = connected.then(|| self.target.clone());
-            Usage::update(&self.usage, focused, target);
+            Usage::update(&self.usage, focused, target, paused);
             // The exchange runs to its end meanwhile, as nothing in it waits.
             tokio::task::yield_now().await;
         }
@@ -956,6 +1018,52 @@ mod tests {
         shared.set(true, true).await;
         shared.assert("here", "here");
         assert_that!(*shared.problem.lock(), none());
+    }
+
+    /// What was copied for a question goes nowhere, neither while it stands nor afterwards, and the next
+    /// text that is copied does.
+    #[tokio::test]
+    async fn what_was_copied_for_a_question_stays_here() {
+        let password = || Secret::Password(Zeroizing::new("open sesame".into()));
+        for (copied, secret) in [
+            ("4821 5093", Secret::Code),
+            ("The code is 48215093.", Secret::Code),
+            ("open sesame", password()),
+        ] {
+            let shared = Shared::new("here", "old");
+            shared.set(true, true).await;
+            shared.assert("here", "here");
+            shared.ask(true, true, true).await;
+            shared.ask(false, true, true).await;
+            shared.local.copy(copied);
+            shared.ask(true, true, true).await;
+            shared.assert(copied, "here");
+
+            shared.usage.send_modify(|usage| usage.secrets.push(secret));
+            shared.set(true, true).await;
+            shared.set(false, true).await;
+            shared.set(true, true).await;
+            shared.assert(copied, "here");
+            assert_that!(*shared.problem.lock(), none());
+
+            shared.set(false, true).await;
+            shared.local.copy("next");
+            shared.set(true, true).await;
+            shared.assert("next", "next");
+        }
+    }
+
+    /// A question changes nothing for a text that has nothing to do with it.
+    #[tokio::test]
+    async fn another_text_is_shared_after_a_question() {
+        let shared = Shared::new("here", "old");
+        shared.ask(true, true, true).await;
+        shared.assert("here", "old");
+        shared
+            .usage
+            .send_modify(|usage| usage.secrets.push(Secret::Code));
+        shared.set(true, true).await;
+        shared.assert("here", "here");
     }
 
     /// What was copied here since does not give way to an older text of the target that could not be

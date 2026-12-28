@@ -1,10 +1,10 @@
-//! What the user is asked about one computer, and for the password of its JetKVM: in place of the list, or in the viewer where there is no
-//! picture yet.
+//! What the user is asked about one computer, and for the password of its JetKVM: in place of the list,
+//! or in the viewer.
 
 mod dialog;
 mod password;
 
-pub use dialog::{About, Dialog, Exchange, Outcome};
+pub use dialog::{Dialog, Exchange, Outcome};
 pub use password::{Gate, Password};
 
 use std::path::Path;
@@ -20,7 +20,7 @@ use egui::{
 use jetkvm_desktop_client::pairing::Code;
 
 use crate::connection::Request;
-use crate::pairing::{KnownBy, PairFailure, Reason};
+use crate::pairing::{KnownBy, PairFailure, PairOptions, Partner, Reason};
 use crate::side::snapshot::sentence;
 use crate::side::theme::{Face, Palette, mix};
 use crate::side::view::{INSET, TEXT, button, fade, write};
@@ -50,8 +50,8 @@ pub enum Question {
     Pair(Pairing),
     /// The viewer named `by` is connected to the computer.
     TakeOver { by: String },
-    /// What answers does not prove that it is the computer that this viewer knows.
-    AnotherKey(KnownBy),
+    /// What answers does not prove that it is the computer that this viewer knows by its key.
+    AnotherKey { by: KnownBy, partner: Partner },
     /// The user wants the computer forgotten.
     Forget(KnownBy),
 }
@@ -61,16 +61,18 @@ pub enum Question {
 pub enum Answer {
     /// Goes back to where the user was before the question.
     Cancel,
-    Pair(Code),
+    Pair(PairOptions),
     TakeOver,
     /// Asks for the code of what answers now, which only the user's own computer shows.
-    PairAgain,
+    PairAgain(Partner),
     Forget,
 }
 
 /// The exchange that makes the computer and this viewer known to each other.
 #[derive(Debug, Clone)]
 pub struct Pairing {
+    /// Who has to know the code.
+    partner: Partner,
     /// The digits of the code so far.
     typed: String,
     state: State,
@@ -93,16 +95,25 @@ enum Again {
 }
 
 impl Question {
-    /// Asks for the code, once more if there is a `reason`.
-    pub fn pair(reason: Option<Reason>) -> Self {
-        Self::Pair(Pairing::new(reason))
+    /// Asks for the code of `partner`, once more if there is a `reason`.
+    pub fn pair(partner: Partner, reason: Option<Reason>) -> Self {
+        Self::Pair(Pairing {
+            partner,
+            typed: String::new(),
+            state: State::Asking(reason.map(Again::Reason)),
+        })
     }
 
     /// Returns what a connection asks with this `request`.
     pub fn of(request: &Request) -> Self {
         match request {
-            Request::Code { forgotten, .. } => Self::pair(forgotten.then_some(Reason::Forgotten)),
-            Request::AnotherKey { known, .. } => Self::AnotherKey(known.by.clone()),
+            Request::Code { partner, forgotten } => {
+                Self::pair(partner.clone(), forgotten.then_some(Reason::Forgotten))
+            }
+            Request::AnotherKey { known, partner } => Self::AnotherKey {
+                by: known.by.clone(),
+                partner: partner.clone(),
+            },
             Request::Place { by } => Self::TakeOver { by: by.to_string() },
         }
     }
@@ -130,13 +141,16 @@ impl Question {
                 looks: [accented, palette],
             }
             .show(ui, id, &palette),
-            Self::AnotherKey(KnownBy::Code) => Decision {
+            Self::AnotherKey {
+                by: KnownBy::Code,
+                partner,
+            } => Decision {
                 text: &format!(
                     "If {name} was set up again, pair anew. Otherwise, something else \
                              answers there."
                 ),
                 verb: "Pair Again",
-                answer: Answer::PairAgain,
+                answer: Answer::PairAgain(partner.clone()),
                 looks: [palette, accented],
             }
             .show(ui, id, &palette),
@@ -147,7 +161,10 @@ impl Question {
                 looks: [palette, accented],
             }
             .show(ui, id, &palette),
-            Self::AnotherKey(KnownBy::Settings { file }) => {
+            Self::AnotherKey {
+                by: KnownBy::Settings { file },
+                ..
+            } => {
                 let text = format!("If {name} was set up again, change its key in");
                 point_to(ui, id, &text, file, &palette)
             }
@@ -161,7 +178,7 @@ impl Question {
         match self {
             Self::Pair(_) => format!("Enter the code from {name}"),
             Self::TakeOver { by } => format!("{by} is connected to {name}"),
-            Self::AnotherKey(_) => format!("This may not be {name}"),
+            Self::AnotherKey { .. } => format!("This may not be {name}"),
             Self::Forget(KnownBy::Code) => format!("Forget {name}?"),
             Self::Forget(KnownBy::Settings { .. }) => format!("{name} is in your settings"),
         }
@@ -244,17 +261,13 @@ impl Decision<'_> {
 }
 
 impl Pairing {
-    fn new(reason: Option<Reason>) -> Self {
-        Self {
-            typed: String::new(),
-            state: State::Asking(reason.map(Again::Reason)),
-        }
-    }
-
     /// Asks once more after this `failure`.
     pub fn fail(&mut self, failure: PairFailure) {
         let again = match failure {
-            PairFailure::WrongCode { .. } => Again::Reason(Reason::Wrong),
+            PairFailure::WrongCode { at } => {
+                self.partner.leave_for_last(at);
+                Again::Reason(Reason::Wrong)
+            }
             PairFailure::NoneShown => Again::Reason(Reason::NoneShown),
             PairFailure::NoAnswer(reason) => {
                 tracing::warn!(%reason, "the computer to pair with does not answer");
@@ -278,7 +291,13 @@ impl Pairing {
         ui.new_child(egui::UiBuilder::new().max_rect(note))
             .scope(|ui| self.note(ui, name, palette));
 
-        back(ui, id, "Cancel", palette).or(code.map(Answer::Pair))
+        let pair = code.map(|code| {
+            Answer::Pair(PairOptions {
+                partner: self.partner.clone(),
+                code,
+            })
+        });
+        back(ui, id, "Cancel", palette).or(pair)
     }
 
     /// Draws the field for the digits in `rect`, which has the keyboard while a code is asked for;
@@ -453,7 +472,7 @@ mod tests {
     use googletest::prelude::*;
 
     use super::*;
-    use crate::picker::preview::Pages;
+    use crate::picker::preview::{Pages, partner};
 
     /// The window with one question in it.
     struct Window {
@@ -497,7 +516,7 @@ mod tests {
     /// Returns the code that the answer pairs with, if it does.
     fn code(answer: Option<Answer>) -> Option<String> {
         match answer {
-            Some(Answer::Pair(code)) => Some(code.as_str().to_owned()),
+            Some(Answer::Pair(options)) => Some(options.code.as_str().to_owned()),
             _ => None,
         }
     }
@@ -505,7 +524,7 @@ mod tests {
     /// A code is sent once, with its last digit, and the one after a refusal starts anew.
     #[gtest]
     fn a_code_is_done_at_its_eighth_digit() -> googletest::Result<()> {
-        let mut window = Window::new(Question::pair(None));
+        let mut window = Window::new(Question::pair(partner(), None));
         expect_that!(window.type_in("4821").is_none(), eq(true));
         expect_that!(window.type_in("x509").is_none(), eq(true));
         expect_that!(code(window.type_in("3")), some(eq("48215093")));
@@ -528,7 +547,7 @@ mod tests {
     #[gtest]
     fn a_code_can_be_pasted() {
         for pasted in ["48215093", "4821 5093", " 4821-5093\n"] {
-            let mut window = Window::new(Question::pair(None));
+            let mut window = Window::new(Question::pair(partner(), None));
             let answer = window.show(vec![Event::Paste(pasted.to_owned())]);
             expect_that!(code(answer), some(eq("48215093")), "{pasted:?}");
         }
@@ -541,11 +560,20 @@ mod tests {
         let by = "laptop".to_owned();
         for (question, answer) in [
             (Question::TakeOver { by }, "TakeOver"),
-            (Question::AnotherKey(KnownBy::Code), "PairAgain"),
+            (
+                Question::AnotherKey {
+                    by: KnownBy::Code,
+                    partner: partner(),
+                },
+                "PairAgain",
+            ),
             (Question::Forget(KnownBy::Code), "Forget"),
         ] {
             let mut window = Window::new(question);
-            let name = |answer: Option<Answer>| answer.map(|answer| format!("{answer:?}"));
+            let name = |answer: Option<Answer>| {
+                let answer = format!("{:?}", answer?);
+                answer.split('(').next().map(str::to_owned)
+            };
             expect_that!(name(window.press(Key::Enter)), none());
             expect_that!(name(window.press(Key::Escape)), some(eq("Cancel")));
             let Window { pages, question } = &mut window;

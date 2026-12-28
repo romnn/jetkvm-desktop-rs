@@ -75,11 +75,11 @@ impl Kind {
 /// A machine that was found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Machine {
-    /// Its name on the tailnet, or its IP address.
+    /// Its name on the tailnet, or its address.
     pub name: String,
     /// The address to connect to, with the port where it answered.
     pub address: DeviceAddress,
-    /// The same with its names on the tailnet, by which the user may know it.
+    /// The same with its names, by which the user may know it.
     pub by_name: Vec<DeviceAddress>,
     /// What it is.
     pub kind: Kind,
@@ -93,9 +93,9 @@ pub struct Machine {
 
 /// Asks the machine at `address` what it is; `None` when it does not answer in time, or is
 /// something else.
-pub async fn identify(address: &DeviceAddress) -> Option<Kind> {
+pub async fn identify(address: &DeviceAddress) -> Option<Machine> {
     let found = find(address, PATIENCE).await.ok()?;
-    Some(found.kind)
+    Some(found.called(address.to_string(), vec![address.clone()]))
 }
 
 /// Neither a JetKVM nor OS Services answers at an address that names no port.
@@ -148,20 +148,7 @@ async fn ask_all(
 ) {
     let ask = async |candidate: Candidate| {
         if let Ok(Some(answer)) = ask(candidate.endpoint, patience).await {
-            let Found {
-                endpoint,
-                kind,
-                own_name,
-                key,
-            } = answer;
-            found(Machine {
-                name: candidate.name,
-                address: endpoint.into(),
-                by_name: candidate.by_name,
-                kind,
-                own_name,
-                key,
-            });
+            found(answer.called(candidate.name, candidate.by_name));
         }
     };
     stream::iter(candidates)
@@ -175,6 +162,26 @@ struct Found {
     kind: Kind,
     own_name: Option<Name>,
     key: Option<PublicKey>,
+}
+
+impl Found {
+    /// Returns the machine that has this `name`, and these addresses besides the one that answered.
+    fn called(self, name: String, by_name: Vec<DeviceAddress>) -> Machine {
+        let Self {
+            endpoint,
+            kind,
+            own_name,
+            key,
+        } = self;
+        Machine {
+            name,
+            address: endpoint.into(),
+            by_name,
+            kind,
+            own_name,
+            key,
+        }
+    }
 }
 
 /// Asks at once wherever the device at `address` can be, and takes the first one that answers.
@@ -555,7 +562,8 @@ mod tests {
                 stream.write_all(answer.as_bytes()).await.ok();
                 std::io::Result::Ok(request.starts_with(b"GET /device/status ") && read > 0)
             };
-            let (kind, asked) = tokio::join!(identify(&address), answer);
+            let (machine, asked) = tokio::join!(identify(&address), answer);
+            let kind = machine.map(|machine| machine.kind);
             expect_that!(kind, eq(expected), "{status} {body:.40}");
             expect_that!(asked, ok(eq(&true)));
         }

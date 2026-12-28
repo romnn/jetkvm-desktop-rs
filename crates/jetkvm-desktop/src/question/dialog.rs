@@ -5,23 +5,15 @@ use tokio::sync::oneshot::error::TryRecvError;
 use tokio::task::AbortHandle;
 
 use super::{Answer, Question};
-use crate::pairing::{Keyring, PairFailure, PairOptions, PairedComputer, Partner};
+use crate::pairing::{Keyring, PairFailure, PairOptions, PairedComputer};
 use crate::side::theme::Palette;
 use crate::{UserEvent, WindowProxy};
-
-/// The computer that a question is about.
-#[derive(Debug, Clone)]
-pub struct About {
-    /// What it is called there.
-    pub name: String,
-    /// How to pair with it.
-    pub partner: Partner,
-}
 
 /// A question about one computer, until the user or the computer has decided it.
 #[derive(Debug)]
 pub struct Dialog {
-    about: About,
+    /// What the user calls the computer.
+    name: String,
     question: Question,
     exchange: Option<Exchange>,
 }
@@ -87,17 +79,22 @@ impl Exchange {
 }
 
 impl Dialog {
-    pub fn new(about: About, question: Question) -> Self {
+    pub fn new(name: String, question: Question) -> Self {
         Self {
-            about,
+            name,
             question,
             exchange: None,
         }
     }
 
-    /// Returns the computer that it is about.
-    pub fn about(&self) -> &About {
-        &self.about
+    /// Returns what the user calls the computer that it is about.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether it asks for a code, which the user may have copied for that.
+    pub fn asks_for_code(&self) -> bool {
+        matches!(self.question, Question::Pair(_))
     }
 
     /// Draws it in the colors of `palette`, and has `begin` pair with the code that the user enters;
@@ -114,30 +111,22 @@ impl Dialog {
                 self.exchange = None;
                 // This frame may stay for as long as the viewer takes to open, and no answer counts
                 // any more.
-                let _ = self.question.show(context, &self.about.name, palette);
+                let _ = self.question.show(context, &self.name, palette);
                 return Some(Outcome::Paired(computer));
             }
             Some(Err(failure)) => {
                 self.exchange = None;
-                if let PairFailure::WrongCode { at } = &failure {
-                    self.about.partner.leave_for_last(at.clone());
-                }
                 if let Question::Pair(pairing) = &mut self.question {
                     pairing.fail(failure);
                 }
             }
         }
-        match self.question.show(context, &self.about.name, palette)? {
+        match self.question.show(context, &self.name, palette)? {
             Answer::Cancel => return Some(Outcome::Cancelled),
             Answer::TakeOver => return Some(Outcome::TakeOver),
             Answer::Forget => return Some(Outcome::Forget),
-            Answer::PairAgain => self.question = Question::pair(None),
-            Answer::Pair(code) => {
-                self.exchange = Some(begin(PairOptions {
-                    partner: self.about.partner.clone(),
-                    code,
-                }));
-            }
+            Answer::PairAgain(partner) => self.question = Question::pair(partner, None),
+            Answer::Pair(options) => self.exchange = Some(begin(options)),
         }
         // What stands there now is to be drawn.
         context.request_repaint();
@@ -152,7 +141,7 @@ mod tests {
     use jetkvm_desktop_client::pairing::{KeyPair, Name};
 
     use super::*;
-    use crate::pairing::{Before, Reason};
+    use crate::pairing::{Before, Partner, Reason};
     use crate::picker::preview::Pages;
 
     type End = oneshot::Sender<std::result::Result<PairedComputer, PairFailure>>;
@@ -165,23 +154,16 @@ mod tests {
     }
 
     impl Window {
-        fn new(question: Question) -> googletest::Result<Self> {
-            let about = About {
-                name: "office".into(),
-                partner: Partner {
-                    addresses: vec!["192.0.2.50:8080".parse()?, "office".parse()?],
-                    before: Before::Nothing,
-                },
-            };
+        fn new(question: Question) -> Self {
             let mut window = Self {
                 pages: Pages::new(),
-                dialog: Dialog::new(about, question),
+                dialog: Dialog::new("office".into(), question),
                 begun: Vec::new(),
             };
             for _ in 0..3 {
                 window.show(vec![]);
             }
-            Ok(window)
+            window
         }
 
         fn show(&mut self, events: Vec<Event>) -> Option<Outcome> {
@@ -220,7 +202,11 @@ mod tests {
     #[gtest]
     #[tokio::test]
     async fn a_dialog_pairs_until_a_code_is_right() -> googletest::Result<()> {
-        let mut window = Window::new(Question::pair(Some(Reason::Forgotten)))?;
+        let partner = Partner {
+            addresses: vec!["192.0.2.50:8080".parse()?, "office".parse()?],
+            before: Before::Nothing,
+        };
+        let mut window = Window::new(Question::pair(partner, Some(Reason::Forgotten)));
         expect_that!(window.enter("11112222"), none());
         expect_that!(window.show(vec![]), none());
         expect_that!(window.begun, len(eq(1)));

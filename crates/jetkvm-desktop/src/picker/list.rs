@@ -41,13 +41,17 @@ pub struct Computers {
 /// A computer to choose.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Computer {
+    /// What the user reads, which says nothing of where a click leads.
     pub name: String,
-    /// The name or address to connect to.
-    pub target: String,
+    pub row: RowId,
     pub access: Access,
     /// Whether it answers, as far as is known.
     pub reachable: bool,
 }
+
+/// Tells a row of the list from every other one that there was, whatever their names are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RowId(pub u32);
 
 /// What a click on a computer leads to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,12 +69,14 @@ pub enum Access {
 /// What the user did in the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pick {
-    /// Chose the computer with this name or address.
-    Connect(String),
-    /// Chose the computer with this name or address, which has to be paired first.
-    Pair(String),
-    /// Wants the computer with this name or address forgotten.
-    Forget(String),
+    /// Chose the computer of this row.
+    Connect(RowId),
+    /// Chose the computer of this row, which has to be paired first.
+    Pair(RowId),
+    /// Wants the computer of this row forgotten.
+    Forget(RowId),
+    /// Entered this name or address.
+    Typed(String),
 }
 
 /// What the list remembers between frames.
@@ -101,7 +107,7 @@ impl View {
                 .show(ui, |ui| picked = choose(ui, computers, &palette));
         });
         let address = self.address(ui, footer, &palette);
-        picked.or_else(|| address.map(Pick::Connect))
+        picked.or_else(|| address.map(Pick::Typed))
     }
 
     /// Draws the field for an address in `footer`; returns the address once the user entered it.
@@ -247,7 +253,7 @@ fn looking(ui: &Ui, at: egui::Pos2, text: &str, palette: &Palette) {
 impl Computer {
     /// Draws the computer in `frame`; returns what the user did with it.
     fn show(&self, ui: &Ui, frame: Rect, palette: &Palette) -> Option<Pick> {
-        let id = Id::unique(("computer", &self.target));
+        let id = Id::unique(("computer", self.row));
         let whole = frame.expand2(vec2(PADDING, 0.0));
         let response = ui.interact(whole, id, Sense::click());
         if response.gained_focus() {
@@ -284,12 +290,12 @@ impl Computer {
             Some(forget) if chosen => {
                 cross(ui, forget.rect, forget_chosen, palette);
                 if forget.clicked() {
-                    return Some(Pick::Forget(self.target.clone()));
+                    return Some(Pick::Forget(self.row));
                 }
             }
             _ => self.state(ui, frame, palette),
         }
-        let target = || self.target.clone();
+        let target = || self.row;
         response.clicked().then(|| match self.access {
             Access::Unknown => Pick::Pair(target()),
             Access::Open | Access::JetKvm | Access::Known => Pick::Connect(target()),
@@ -333,18 +339,18 @@ mod tests {
     /// everywhere else.
     #[gtest]
     fn only_a_known_computer_has_the_cross() {
-        let office = || "office".to_owned();
+        const ROW: RowId = RowId(7);
         for (access, x, picked) in [
-            (Access::Known, 306.0, Pick::Forget(office())),
-            (Access::Known, 150.0, Pick::Connect(office())),
-            (Access::Open, 306.0, Pick::Connect(office())),
-            (Access::JetKvm, 306.0, Pick::Connect(office())),
-            (Access::Unknown, 306.0, Pick::Pair(office())),
+            (Access::Known, 306.0, Pick::Forget(ROW)),
+            (Access::Known, 150.0, Pick::Connect(ROW)),
+            (Access::Open, 306.0, Pick::Connect(ROW)),
+            (Access::JetKvm, 306.0, Pick::Connect(ROW)),
+            (Access::Unknown, 306.0, Pick::Pair(ROW)),
         ] {
             let computers = Computers {
                 saved: vec![Computer {
-                    name: office(),
-                    target: office(),
+                    name: "office".into(),
+                    row: ROW,
                     access,
                     reachable: true,
                 }],

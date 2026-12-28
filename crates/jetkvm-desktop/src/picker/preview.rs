@@ -8,9 +8,9 @@ use color_eyre::eyre;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Theme, Ui, pos2, vec2};
 use jetkvm_desktop_offscreen::Gpu;
 
-use super::list::{Access, Computer, Computers, View};
+use super::list::{Access, Computer, Computers, RowId, View};
 use crate::notices::{Message, Notices};
-use crate::pairing::{KnownBy, PairFailure, Reason};
+use crate::pairing::{Before, KnownBy, PairFailure, Partner, Reason};
 use crate::prompts;
 use crate::question::{Gate, Password, Question};
 use crate::side::snapshot::Absence;
@@ -88,7 +88,7 @@ pub fn press(key: Key) -> Event {
 fn computer(name: &str, access: Access, reachable: bool) -> Computer {
     Computer {
         name: name.into(),
-        target: name.into(),
+        row: RowId(name.bytes().map(u32::from).sum()),
         access,
         reachable,
     }
@@ -118,20 +118,51 @@ fn settings() -> KnownBy {
     }
 }
 
+/// Whom a question in a test is about.
+pub fn partner() -> Partner {
+    Partner {
+        addresses: Vec::new(),
+        before: Before::Nothing,
+    }
+}
+
+fn another_key(by: KnownBy) -> Question {
+    Question::AnotherKey {
+        by,
+        partner: partner(),
+    }
+}
+
 /// What the start window asks, with the text typed there.
 fn asked_at_the_start() -> [(&'static str, Question, &'static str); 9] {
-    let mut failed = Question::pair(None);
+    let mut failed = Question::pair(partner(), None);
     if let Question::Pair(pairing) = &mut failed {
         let text = "the computer cannot save this viewer, as its disk is full";
         pairing.fail(PairFailure::Other(text.into()));
     }
     [
-        ("code", Question::pair(None), ""),
-        ("code-typing", Question::pair(None), "48215"),
-        ("code-connecting", Question::pair(None), "4821 5093"),
-        ("code-wrong", Question::pair(Some(Reason::Wrong)), ""),
-        ("code-none", Question::pair(Some(Reason::NoneShown)), ""),
-        ("code-no-answer", Question::pair(Some(Reason::NoAnswer)), ""),
+        ("code", Question::pair(partner(), None), ""),
+        ("code-typing", Question::pair(partner(), None), "48215"),
+        (
+            "code-connecting",
+            Question::pair(partner(), None),
+            "4821 5093",
+        ),
+        (
+            "code-wrong",
+            Question::pair(partner(), Some(Reason::Wrong)),
+            "",
+        ),
+        (
+            "code-none",
+            Question::pair(partner(), Some(Reason::NoneShown)),
+            "",
+        ),
+        (
+            "code-no-answer",
+            Question::pair(partner(), Some(Reason::NoAnswer)),
+            "",
+        ),
         ("code-failed", failed, ""),
         ("forget", Question::Forget(KnownBy::Code), ""),
         ("forget-declared", Question::Forget(settings()), ""),
@@ -142,11 +173,14 @@ fn asked_at_the_start() -> [(&'static str, Question, &'static str); 9] {
 fn asked_in_the_viewer() -> [(&'static str, Question); 5] {
     let by = "laptop".to_owned();
     [
-        ("code", Question::pair(None)),
-        ("code-forgotten", Question::pair(Some(Reason::Forgotten))),
+        ("code", Question::pair(partner(), None)),
+        (
+            "code-forgotten",
+            Question::pair(partner(), Some(Reason::Forgotten)),
+        ),
         ("take-over", Question::TakeOver { by }),
-        ("another-key", Question::AnotherKey(KnownBy::Code)),
-        ("another-key-declared", Question::AnotherKey(settings())),
+        ("another-key", another_key(KnownBy::Code)),
+        ("another-key-declared", another_key(settings())),
     ]
 }
 
@@ -188,7 +222,7 @@ fn draw_the_guides() -> eyre::Result<()> {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/screenshots");
     // The site and the README take the plain name for dark.
     for (theme, suffix) in [(Theme::Light, "-light"), (Theme::Dark, "")] {
-        let mut code = Question::pair(None);
+        let mut code = Question::pair(partner(), None);
         let file = directory.join(format!("pairing-code{suffix}.png"));
         let [(size, _), _] = SIZES;
         preview::draw(&gpu, &file, size, theme, &[], |ui, _| {
