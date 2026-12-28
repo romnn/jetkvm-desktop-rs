@@ -9,6 +9,7 @@ Its exit code is the verdict: 0 for passed, 2 for failed and 3 for inconclusive.
 What it prints on standard output is why, and what the programs said goes to standard error.
 """
 
+import json
 import os
 import pty
 import re
@@ -24,12 +25,16 @@ from pathlib import Path
 
 PASSED, FAILED, INCONCLUSIVE = 0, 2, 3
 
-# Where OS Services listens: at the address of the interface that it takes for Tailscale's.
-COMPUTER = "100.64.0.1"
+# Where OS Services listens: at the address of the interface that it takes for Tailscale's, and at the one in
+# the local network once that is allowed.
+COMPUTER, AT_HOME = "100.64.0.1", "192.168.50.1"
+# The address of another computer in the local network.
+NEIGHBOUR = "192.168.50.7"
 PORT = 8080
 # What the setup said, as `programs.sh` started it.
 SETUP = Path("/opt/e2e/evidence/service.log")
 SERVICE = "ipkvm-os-services-direct.service"
+SETTINGS = Path("/home/test/.config/ipkvm-os-services/config.toml")
 
 # How long each wait lasts at most, which is longer than any limit of the two programs.
 LIMIT = 60
@@ -38,9 +43,10 @@ PAUSED = 1
 # How long a code counts.
 CODE_LASTS = 120
 
-# OS Services takes nobody at its address in a tailnet who comes from that same address.
+# OS Services takes nobody who comes from an address of its own computer.
 # So the viewers have a network of their own, `elsewhere`, that reaches this computer through an interface
-# with the name of Tailscale's.
+# with the name of Tailscale's, and through one that leads to a router, as in a local network.
+# The other computer there has a cable of its own to the viewers.
 NETWORK = f"""
 ip netns add elsewhere
 ip link add tailscale0 type veth peer name tailscale0 netns elsewhere
@@ -48,6 +54,21 @@ ip address add {COMPUTER}/24 dev tailscale0
 ip -n elsewhere address add 100.64.0.2/24 dev tailscale0
 ip link set tailscale0 up
 ip -n elsewhere link set tailscale0 up
+
+ip link add lan0 type veth peer name lan0 netns elsewhere
+ip address add {AT_HOME}/24 dev lan0
+ip -n elsewhere address add 192.168.50.100/24 dev lan0
+ip link set lan0 up
+ip -n elsewhere link set lan0 up
+ip route add default via 192.168.50.254 dev lan0 metric 9999
+
+ip netns add neighbour
+ip -n neighbour link add lan0 type veth peer name lan1 netns elsewhere
+ip -n neighbour address add {NEIGHBOUR}/24 dev lan0
+ip -n neighbour link set lan0 up
+ip -n neighbour route add default via 192.168.50.254
+ip -n elsewhere link set lan1 up
+ip -n elsewhere route add {NEIGHBOUR} dev lan1 src 192.168.50.100
 """
 
 
@@ -76,34 +97,44 @@ class Clock(threading.Thread):
             self.paused = max(self.paused, time.monotonic() - before - self.TICK)
 
 
-class Viewer:
-    def __init__(self, name):
-        self.name, self.home = name, f"/opt/e2e/{name}"
-        run("install", "--directory", "--owner=test", self.home)
-        self.key = self.run("--print-key").stdout.strip()
+class Elsewhere:
+    """A computer in another network of this machine, with a host name and a home folder of its own."""
 
-    def command(self, *arguments):
+    def __init__(self, name, network):
+        self.name, self.network, self.home = name, network, f"/opt/e2e/{name}"
+        run("install", "--directory", "--owner=test", self.home)
+
+    def command(self, *command):
         return [
-            *("ip", "netns", "exec", "elsewhere", "unshare", "--uts"),
+            *("ip", "netns", "exec", self.network, "unshare", "--uts"),
             *("sh", "-c", 'hostname "$0" && exec "$@"', self.name),
             *("runuser", "-u", "test", "--", "env", "--ignore-environment", "--chdir", self.home),
-            *(f"HOME={self.home}", "PATH=/usr/bin:/bin", "TERM=xterm", "NO_COLOR=1"),
-            *("/opt/e2e/jetkvm-desktop", *arguments),
+            *(f"HOME={self.home}", "PATH=/usr/bin:/bin", "TERM=xterm", "NO_COLOR=1", *command),
         ]
 
+    def write_settings(self, program, text):
+        file = f"{self.home}/.config/{program}/config.toml"
+        run(*self.command("sh", "-c", 'mkdir -p "$(dirname "$0")" && printf %s "$1" > "$0"', file, text))
+
+
+class Viewer(Elsewhere):
+    def __init__(self, name):
+        super().__init__(name, "elsewhere")
+        self.key = self.run("--print-key").stdout.strip()
+
     def run(self, *arguments):
-        return run(*self.command(*arguments), check=False)
+        return run(*self.command("/opt/e2e/jetkvm-desktop", *arguments), check=False)
 
 
 class Shell:
     """A shell on the computer, in a terminal of the viewer."""
 
-    def __init__(self, viewer, *options):
+    def __init__(self, viewer, *options, at=COMPUTER):
         self.viewer, self.said, self.asked = viewer, "", 0
         self.terminal, theirs = pty.openpty()
         termios.tcsetwinsize(theirs, (24, 80))
-        command = viewer.command("machine", "terminal", *options, COMPUTER)
-        log(f"{viewer.name} opens a shell {options}")
+        command = viewer.command("/opt/e2e/jetkvm-desktop", "machine", "terminal", *options, at)
+        log(f"{viewer.name} opens a shell at {at} {options}")
         self.program = subprocess.Popen(
             command, stdin=theirs, stdout=theirs, stderr=theirs, start_new_session=True
         )
@@ -194,14 +225,7 @@ class Computer:
         )
         self.program = command[1]
         self.code, self.shown = code_in(SETUP.read_text()), SETUP.stat().st_mtime
-        self.wait_until_it_listens()
-
-    def wait_until_it_listens(self):
-        socket = f"src = {COMPUTER} and sport = :{PORT}"
-        wait_until(
-            lambda: run("ss", "--no-header", "--tcp", "--listening", "--numeric", socket).stdout,
-            "OS Services does not listen",
-        )
+        wait_until_it_listens(COMPUTER)
 
     def ask(self, command):
         """Runs the program with this in a shell of the user, as the setup says it."""
@@ -236,9 +260,32 @@ class Computer:
             names = " and ".join(viewer.name for viewer in viewers) or "nobody"
             raise Failed(f"OS Services does not know {names} alone: {said}")
 
+    def allow_the_local_network(self):
+        with SETTINGS.open("a") as settings:
+            settings.write("reachable-from-local-network = true\n")
+
     def restart(self):
         run("systemctl", "--user", "--machine=test@.host", "restart", SERVICE)
-        self.wait_until_it_listens()
+        wait_until_it_listens(COMPUTER)
+
+
+def listens(address, *network):
+    socket = f"src = {address} and sport = :{PORT}"
+    return run(*network, "ss", "--no-header", "--tcp", "--listening", "--numeric", socket).stdout
+
+
+def wait_until_it_listens(address, *network):
+    wait_until(lambda: listens(address, *network), f"OS Services does not listen at {address}")
+
+
+def start_neighbour():
+    """Starts OS Services on another computer, which has another key."""
+    neighbour = Elsewhere("neighbour", "neighbour")
+    neighbour.write_settings("ipkvm-os-services", "reachable-from-local-network = true\n")
+    with open("/opt/e2e/evidence/neighbour.log", "w") as log:
+        command = neighbour.command("/opt/e2e/squashfs-root/AppRun", "--serve")
+        subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+    wait_until_it_listens(NEIGHBOUR, "ip", "netns", "exec", "neighbour")
 
 
 def code_in(said):
@@ -278,12 +325,28 @@ def check():
     Shell(tablet, "--take-over").ends("does not know this viewer")
 
     # Both stays so when OS Services starts anew.
+    if listens(AT_HOME):
+        raise Failed("OS Services listens in the local network, which nobody allowed")
+    computer.allow_the_local_network()
     computer.restart()
     computer.expect_viewers(laptop)
     third = Shell(laptop)
     third.works()
     Shell(tablet, "--take-over").ends("does not know this viewer")
     third.works()
+
+    # The same viewer gets in from the local network too, now that it is allowed.
+    wait_until_it_listens(AT_HOME)
+    Shell(laptop, at=AT_HOME).works()
+
+    # A router can give the address of a computer to another one, whose key tells the two apart.
+    start_neighbour()
+    addresses = [f"{address}:{PORT}" for address in (NEIGHBOUR, AT_HOME)]
+    key = computer.ask("--print-key").strip()
+    laptop.write_settings(
+        "jetkvm-desktop", f'[connections.desk]\ndirect = {json.dumps(addresses)}\nkey = "{key}"\n'
+    )
+    Shell(laptop, at="desk").works()
 
 
 def main():

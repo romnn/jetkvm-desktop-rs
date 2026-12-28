@@ -26,8 +26,8 @@ that fails for no reason is worse than none: people learn to run it again.
   each side knows from the start ([ADR 38](0038-each-side-knows-the-other-by-its-key.md)).
   `pairing` goes the way of people, from the code of the setup to a viewer that is forgotten.
   None of that depends on the desktop, so it runs on one.
-  Its viewers connect from a network of their own in the same machine, as OS Services takes nobody at its
-  address in a tailnet who comes from that address.
+  Its viewers connect from a network of their own in the same machine, as OS Services takes nobody who comes
+  from an address of its own computer.
 - **A run ends in one of three outcomes**, which the exit code of the check names.
   Any other code is inconclusive.
   - *Passed*: the behaviour was seen.

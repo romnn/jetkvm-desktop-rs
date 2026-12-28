@@ -21,6 +21,8 @@ settings.
 The setup installs OS Services and shows a code, and `pairing.py` types it with `jetkvm-desktop machine`.
 It checks that a wrong code lets nobody in, that a second viewer takes over only when it says so, and that
 one that was forgotten goes and stays out, also after OS Services started anew.
+Then it allows the local network, from which nobody gets in before that, and has a connection find its computer
+although another one has the first of its addresses.
 `task --exit-code e2e` ends with 2 for failed and 3 for inconclusive.
 To look for a rare failure, let it run until it does not pass: `while task e2e; do :; done`.
 
