@@ -213,7 +213,7 @@ mod tests {
             ..DeviceOptions::default()
         })
         .await?;
-        let address = device.address().into();
+        let address = device.address().to_string().parse()?;
         let (session, _events) = command::connect(&address, Cipher::default(), None).await?;
         let viewer = device.accept().await.or_fail()?;
         viewer.notify("videoInputState", &json!({"source": "guest"}));

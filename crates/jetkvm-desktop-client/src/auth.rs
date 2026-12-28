@@ -14,7 +14,7 @@ use hyper::{Request, StatusCode};
 use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 
-use crate::address::DeviceAddress;
+use crate::address::Endpoint;
 use crate::http;
 pub use crate::http::ExchangeError;
 
@@ -26,12 +26,15 @@ const COOKIE_NAME: &str = "authToken";
 
 /// A login to a device.
 ///
+/// It is for the device that gave it, and no other one gets it.
 /// It stays valid until the device's login expires from inactivity or another login
 /// replaces it; the device then refuses it with [`ConnectError::PasswordRequired`].
 ///
 /// [`ConnectError::PasswordRequired`]: crate::session::ConnectError::PasswordRequired
 #[derive(Clone)]
 pub struct Login {
+    /// The device that gave it.
+    pub(crate) device: Endpoint,
     /// The `Cookie` header that authenticates a request to the device.
     pub(crate) cookie: HeaderValue,
 }
@@ -43,9 +46,9 @@ impl fmt::Debug for Login {
     }
 }
 
-/// A login the device refused or that did not complete.
+/// Why a device lets nobody in with a password, after which another try may help.
 #[derive(Debug, thiserror::Error)]
-pub enum LoginError {
+pub enum Refusal {
     /// The password is wrong.
     #[error("wrong password")]
     WrongPassword,
@@ -55,6 +58,14 @@ pub enum LoginError {
         /// How long the device refuses logins, when it says.
         retry_after: Option<Duration>,
     },
+}
+
+/// A login the device refused or that did not complete.
+#[derive(Debug, thiserror::Error)]
+pub enum LoginError {
+    /// The device refused the password.
+    #[error(transparent)]
+    Refused(#[from] Refusal),
     /// The device has no password, so it needs no login.
     #[error("the device has no password")]
     NoPassword,
@@ -78,43 +89,48 @@ pub enum LoginError {
     Exchange(#[from] ExchangeError),
 }
 
-/// Logs in to the device at `address` with `password`.
+/// Logs in with `password` to `device`, as [`ConnectError::PasswordRequired`] names it.
 ///
 /// # Errors
 ///
-/// Returns [`LoginError::WrongPassword`] for a wrong password, [`LoginError::LockedOut`]
-/// while the device refuses logins after failed attempts, and [`LoginError::NoPassword`]
-/// when the device has no password to log in with.
-pub async fn login(address: &DeviceAddress, password: &str) -> Result<Login, LoginError> {
-    tokio::time::timeout(LOGIN_TIMEOUT, log_in(address, password))
+/// Returns [`LoginError::Refused`] for a wrong password, and while the device refuses logins after
+/// failed attempts, and [`LoginError::NoPassword`] when the device has no password to log in with.
+///
+/// [`ConnectError::PasswordRequired`]: crate::session::ConnectError::PasswordRequired
+pub async fn login(device: &Endpoint, password: &str) -> Result<Login, LoginError> {
+    tokio::time::timeout(LOGIN_TIMEOUT, log_in(device, password))
         .await
         .map_err(|_| LoginError::Timeout)?
 }
 
-async fn log_in(address: &DeviceAddress, password: &str) -> Result<Login, LoginError> {
+async fn log_in(device: &Endpoint, password: &str) -> Result<Login, LoginError> {
     let body = serde_json::json!({ "password": password }).to_string();
     let request = Request::post("/auth/login-local")
-        .header(HOST, address.to_string())
+        .header(HOST, device.to_string())
         .header(CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from(body)))
         .map_err(LoginError::Address)?;
-    let response = http::exchange(address, request, LOGIN_TIMEOUT).await?;
+    let response = http::exchange(device, request, LOGIN_TIMEOUT).await?;
     match response.status() {
         StatusCode::OK => response
             .headers()
             .get_all(SET_COOKIE)
             .iter()
             .find_map(login_cookie)
-            .map(|cookie| Login { cookie })
+            .map(|cookie| Login {
+                device: device.clone(),
+                cookie,
+            })
             .ok_or(LoginError::NoCookie),
-        StatusCode::UNAUTHORIZED => Err(LoginError::WrongPassword),
-        StatusCode::TOO_MANY_REQUESTS => Err(LoginError::LockedOut {
+        StatusCode::UNAUTHORIZED => Err(Refusal::WrongPassword.into()),
+        StatusCode::TOO_MANY_REQUESTS => Err(Refusal::LockedOut {
             retry_after: response
                 .headers()
                 .get(RETRY_AFTER)
                 .and_then(|value| value.to_str().ok()?.trim().parse().ok())
                 .map(Duration::from_secs),
-        }),
+        }
+        .into()),
         // The device answers a well-formed login with 400 only when it has no password.
         StatusCode::BAD_REQUEST => Err(LoginError::NoPassword),
         status => Err(LoginError::Unexpected {
@@ -146,9 +162,9 @@ mod tests {
 
     /// Starts a device stand-in that answers one request with the response made of `lines`
     /// and returns its address and the request it received.
-    async fn device(lines: &[&str]) -> googletest::Result<(DeviceAddress, JoinHandle<String>)> {
+    async fn device(lines: &[&str]) -> googletest::Result<(Endpoint, JoinHandle<String>)> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let address = listener.local_addr()?.to_string().parse()?;
+        let address = listener.local_addr()?.into();
         let response = format!("{}\r\n\r\n", lines.join("\r\n"));
         let received = tokio::spawn(async move {
             let Ok((mut stream, _)) = listener.accept().await else {
@@ -198,7 +214,9 @@ mod tests {
         let (address, _) = device(&["HTTP/1.1 401 Unauthorized", "Content-Length: 0"]).await?;
         assert_that!(
             login(&address, "wrong").await,
-            err(matches_pattern!(LoginError::WrongPassword))
+            err(matches_pattern!(LoginError::Refused(matches_pattern!(
+                Refusal::WrongPassword
+            ))))
         );
 
         let (address, _) = device(&[
@@ -209,9 +227,11 @@ mod tests {
         .await?;
         assert_that!(
             login(&address, "wrong").await,
-            err(matches_pattern!(LoginError::LockedOut {
-                retry_after: some(eq(&Duration::from_secs(30))),
-            }))
+            err(matches_pattern!(LoginError::Refused(matches_pattern!(
+                Refusal::LockedOut {
+                    retry_after: some(eq(&Duration::from_secs(30))),
+                }
+            ))))
         );
 
         let (address, _) = device(&["HTTP/1.1 400 Bad Request", "Content-Length: 0"]).await?;

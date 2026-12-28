@@ -9,6 +9,8 @@
   The address may be the URL of the device's web page over plain HTTP, such as `http://jetkvm.local/`.
 - **Starts without an address:** a window lists your connections, the JetKVMs on the local network,
   and the JetKVMs and computers on your tailnet, to pick one or type an address.
+- **The name of a computer is enough:** `jetkvm-desktop office` finds out whether a JetKVM or OS Services
+  answers there, and at which port, also when the computer starts later.
 - **Quick to start:** the app starts connecting before it has prepared all of its video shaders, which can
   take seconds on Windows and at the first start.
 - **A side window with live metrics, power control and settings.** It shows the latency and which

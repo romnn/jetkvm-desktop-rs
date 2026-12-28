@@ -66,10 +66,10 @@ Do steps 1 to 5 on the Mac.
    tail ~/Library/Logs/IP-KVM\ OS\ Services/direct.log
    ```
 
-6. On your computer, start the viewer with the name of the other computer in Tailscale, and port 8080:
+6. On your computer, start the viewer with the name of the other computer in Tailscale:
 
    ```sh
-   jetkvm-desktop office:8080
+   jetkvm-desktop office
    ```
 
    Tailscale's app shows the name, and `tailscale status` lists it.

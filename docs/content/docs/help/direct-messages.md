@@ -34,7 +34,8 @@ The service for a JetKVM takes no direct connections.
 
 ## The viewer does not get through
 
-- **The name:** use that of the other computer in Tailscale, with the port in the first line, such as `office:8080`, and not its name or address in the local network.
+- **The name:** use that of the other computer in Tailscale, such as `office`, and not its name or address in the local network.
+  If the first line names another port than 8080, it belongs to the name, as in `office:8081`.
   [Where names do not work]({{< ref "/docs/use/choose.md#names" >}}), use the address in that line.
 - **The access controls of Tailscale** have to allow the port 8080, for TCP and for UDP.
   A computer that shows up under **Found** in the viewer proves only TCP.

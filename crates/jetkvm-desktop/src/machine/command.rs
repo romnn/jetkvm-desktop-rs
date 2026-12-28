@@ -4,7 +4,7 @@
 use std::io::{IsTerminal as _, Write as _};
 
 use color_eyre::eyre::{self, WrapErr as _};
-use jetkvm_desktop_client::address::DeviceAddress;
+use jetkvm_desktop_client::address::{DeviceAddress, Endpoint};
 use jetkvm_desktop_client::auth::{self, Login, LoginError};
 use jetkvm_desktop_client::power::{Action, Offer, Power};
 use jetkvm_desktop_client::session::{
@@ -49,10 +49,8 @@ enum MachineCommand {
     },
     /// Opens the target's shell in this terminal, which needs OS Services on the target.
     Terminal {
-        /// The name of a connection in the settings file, or the device's address, such as
-        /// `192.168.1.50`, `jetkvm.local:8080` or the URL of its web page,
-        /// `http://jetkvm.local/`; or that of a target that runs OS Services without a JetKVM,
-        /// such as `office.example.ts.net:8080`.
+        /// The name of a connection in the settings file, or the address of a JetKVM or of a target
+        /// that runs OS Services itself, such as `jetkvm.local` or `office`.
         address: String,
     },
 }
@@ -60,7 +58,7 @@ enum MachineCommand {
 #[derive(Debug, clap::Args)]
 struct ActionOptions {
     /// The name of a connection in the settings file, or the device's address, such as
-    /// `192.168.1.50`, `jetkvm.local:8080` or the URL of its web page, `http://jetkvm.local/`.
+    /// `jetkvm.local` or the URL of its web page, `http://jetkvm.local/`.
     address: String,
     /// Sends without asking, which is required without a terminal.
     #[arg(long)]
@@ -174,9 +172,9 @@ pub(super) fn open(
     } = target;
     let cipher = settings.cipher.unwrap_or_default();
     let (session, mut events) = match runtime.block_on(connect(address, cipher, None)) {
-        Err(ConnectError::PasswordRequired) => {
-            let login = log_in(address, interactive, runtime)?;
-            runtime.block_on(connect(address, cipher, login))?
+        Err(ConnectError::PasswordRequired { device }) => {
+            let login = log_in(&device, interactive, runtime)?;
+            runtime.block_on(connect(&device.into(), cipher, login))?
         }
         connected => connected?,
     };
@@ -219,7 +217,7 @@ pub(super) async fn connect(
 
 /// Asks for the device's password on the terminal, without echo, and logs in with it.
 fn log_in(
-    address: &DeviceAddress,
+    device: &Endpoint,
     interactive: bool,
     runtime: &tokio::runtime::Runtime,
 ) -> eyre::Result<Option<Login>> {
@@ -228,9 +226,9 @@ fn log_in(
             "the device requires a password, which this command asks for only on a terminal"
         );
     }
-    let password = rpassword::prompt_password(format!("Password for {address}: "))
+    let password = rpassword::prompt_password(format!("Password for {device}: "))
         .wrap_err("reading the password failed")?;
-    match runtime.block_on(auth::login(address, &password)) {
+    match runtime.block_on(auth::login(device, &password)) {
         Ok(login) => Ok(Some(login)),
         // A device whose password was removed meanwhile needs no login.
         Err(LoginError::NoPassword) => Ok(None),

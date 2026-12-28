@@ -118,6 +118,8 @@ You can choose the address only when you run it by hand:
   ipkvm-os-services --serve "$(tailscale ip -4):8081"
   ```
 
+  The viewer then needs the port too, as in `jetkvm-desktop office:8081`.
+
 - **On one computer, to try it.**
   Every user of that computer can then connect.
   The viewer hears itself too, so mute it.

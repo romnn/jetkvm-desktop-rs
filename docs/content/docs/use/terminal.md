@@ -41,7 +41,7 @@ This needs [OS Services behind the JetKVM]({{< ref "/docs/behind-jetkvm" >}}).
 ## Which connection it uses
 
 - **With both addresses in the settings file,** the shell goes through the JetKVM, and a window with a direct connection stays open.
-  To open it directly, name the computer itself, such as `office:8080`.
+  To open it directly, name the computer itself, such as `office.example.ts.net`.
 - **It takes the place of a window** at the same address, and the other way round.
   That window offers to reconnect.
 

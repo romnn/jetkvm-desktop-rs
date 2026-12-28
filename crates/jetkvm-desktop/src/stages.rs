@@ -97,7 +97,7 @@ impl Start<'_> {
                 self.instance.clone(),
                 self.proxy.clone(),
                 address,
-                self.options.direct.clone().or(direct),
+                direct,
                 preferences,
                 changes,
             ),

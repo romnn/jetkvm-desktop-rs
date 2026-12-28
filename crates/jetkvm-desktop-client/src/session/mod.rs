@@ -40,10 +40,10 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{self, Message};
 
-use crate::address::DeviceAddress;
+use crate::address::{DeviceAddress, Endpoint};
 use crate::audio::{AudioCodec, EncodedAudio};
 use crate::auth::Login;
-use crate::discovery::Kind;
+use crate::discovery::{Kind, NotFound, locate};
 use crate::guest::VideoRate;
 use crate::hid::{ClientMessage, DeviceMessage};
 use crate::http;
@@ -71,8 +71,8 @@ pub use self::statistics::{ReceiverReport, Statistics, VideoStatistics};
 
 type WebSocket = tokio_tungstenite::WebSocketStream<TcpStream>;
 
-/// How long each step of setting a session up may take: resolving the address, opening
-/// signaling, each signaling exchange, ICE and DTLS, opening the HID channel and its
+/// How long each step of setting a session up may take: finding the device, resolving its address,
+/// opening signaling, each signaling exchange, ICE and DTLS, opening the HID channel and its
 /// handshake.
 ///
 /// [`Session::connect`] states this value in its documentation.
@@ -346,6 +346,9 @@ fn one_line(text: &str) -> String {
 /// A session that could not be established.
 #[derive(Debug, thiserror::Error)]
 pub enum ConnectError {
+    /// The address names no port, and no device answers there.
+    #[error(transparent)]
+    NotFound(#[from] NotFound),
     /// The device's address did not resolve.
     #[error("failed to resolve {address}")]
     Resolve {
@@ -355,10 +358,12 @@ pub enum ConnectError {
         #[source]
         source: std::io::Error,
     },
-    /// The device requires a password: there is no login, or the device no longer accepts
-    /// it.
+    /// The device requires a password: there is no login to it, or it no longer accepts that one.
     #[error("the device requires a password")]
-    PasswordRequired,
+    PasswordRequired {
+        /// The device that asked, for which [`login`](crate::auth::login) is.
+        device: Endpoint,
+    },
     /// Nothing answers at the device's address.
     #[error("failed to reach the device")]
     Connect(#[source] Box<dyn std::error::Error + Send + Sync>),
@@ -533,7 +538,7 @@ impl Setup {
 impl Session {
     /// Connects to a device and starts the session's task on the current tokio runtime.
     ///
-    /// Each step of the setup, from resolving the address to the HID handshake, must
+    /// Each step of the setup, from finding the device to the HID handshake, must
     /// finish within 10 seconds of the previous one.
     /// The steps after the answer run in the session's task, which ends with
     /// [`CloseReason::Disconnected`] when one stalls.
@@ -555,20 +560,28 @@ impl Session {
         video: SyncSender<EncodedFrame>,
         audio: Option<SyncSender<EncodedAudio>>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<SessionEvent>), ConnectError> {
+        let device = locate(&options.address, SETUP_STEP_TIMEOUT).await?;
+        // A login is only for the device that gave it, and another one may answer now.
+        let login = options.login.as_ref();
+        let login = login.filter(|login| login.device == device);
+
         let mut setup = Setup::start();
-        let addresses = setup.step(resolve(&options.address)).await?;
+        let resolved = async {
+            let resolved = http::resolve(&device).await;
+            resolved.map_err(|source| ConnectError::Resolve {
+                address: options.address.clone(),
+                source,
+            })
+        };
+        let addresses = setup.step(resolved).await?;
 
         // Signaling: the device speaks first.
         // The WebSocket handshake's future is large and runs once, so it lives on the heap
         // instead of in every caller's future.
         let mut socket = setup
-            .step(Box::pin(open_signaling(
-                addresses,
-                &options.address,
-                options.login.as_ref(),
-            )))
+            .step(Box::pin(open_signaling(addresses, &device, login)))
             .await?;
-        let (device_version, kind) = setup.step(introduction(&mut socket)).await?;
+        let (device_version, kind) = setup.step(introduction(&mut socket, &device)).await?;
         tracing::info!(%device_version, "signaling connected");
         // The version of a JetKVM is that of its firmware, which says nothing about this.
         if kind == Kind::Computer {
@@ -598,7 +611,7 @@ impl Session {
         setup.step(async { Ok(socket.send(offer).await?) }).await?;
 
         setup
-            .step(accept_answer(&mut socket, &mut rtc, pending))
+            .step(accept_answer(&mut socket, &device, &mut rtc, pending))
             .await?;
 
         let voice_codec = voice_codec(&rtc, audio.as_ref());
@@ -1788,22 +1801,14 @@ fn peer_connection(
     Ok(rtc)
 }
 
-async fn resolve(address: &DeviceAddress) -> Result<Vec<SocketAddr>, ConnectError> {
-    let resolved = http::resolve(address).await;
-    resolved.map_err(|source| ConnectError::Resolve {
-        address: address.clone(),
-        source,
-    })
-}
-
 /// Opens the signaling WebSocket at whichever of the `resolved` addresses answers, with the login's
 /// cookie for a device with a password.
 async fn open_signaling(
     resolved: Vec<SocketAddr>,
-    address: &DeviceAddress,
+    device: &Endpoint,
     login: Option<&Login>,
 ) -> Result<WebSocket, ConnectError> {
-    let mut request = format!("ws://{address}/webrtc/signaling/client").into_client_request()?;
+    let mut request = format!("ws://{device}/webrtc/signaling/client").into_client_request()?;
     if let Some(login) = login {
         request.headers_mut().insert(COOKIE, login.cookie.clone());
     }
@@ -1812,7 +1817,9 @@ async fn open_signaling(
     match tokio_tungstenite::client_async(request, stream).await {
         Ok((socket, _)) => Ok(socket),
         Err(tungstenite::Error::Http(response)) if response.status() == 401 => {
-            Err(ConnectError::PasswordRequired)
+            Err(ConnectError::PasswordRequired {
+                device: device.clone(),
+            })
         }
         Err(err) => Err(err.into()),
     }
@@ -1839,19 +1846,25 @@ fn check_protocol(service: &str, viewer: &str) -> Result<(), ConnectError> {
 }
 
 /// Waits until the device has told its version and what it is.
-async fn introduction(socket: &mut WebSocket) -> Result<(String, Kind), ConnectError> {
+async fn introduction(
+    socket: &mut WebSocket,
+    device: &Endpoint,
+) -> Result<(String, Kind), ConnectError> {
     loop {
         if let DeviceSignal::Metadata {
             device_version,
             kind,
-        } = next_signal(socket).await?
+        } = next_signal(socket, device).await?
         {
             return Ok((device_version, kind));
         }
     }
 }
 
-async fn next_signal(socket: &mut WebSocket) -> Result<DeviceSignal, ConnectError> {
+async fn next_signal(
+    socket: &mut WebSocket,
+    device: &Endpoint,
+) -> Result<DeviceSignal, ConnectError> {
     let ended = loop {
         match socket.next().await {
             Some(Ok(Message::Text(text))) => return Ok(DeviceSignal::decode(&text)?),
@@ -1862,7 +1875,9 @@ async fn next_signal(socket: &mut WebSocket) -> Result<DeviceSignal, ConnectErro
         }
     };
     Err(match ended {
-        CloseReason::SessionExpired => ConnectError::PasswordRequired,
+        CloseReason::SessionExpired => ConnectError::PasswordRequired {
+            device: device.clone(),
+        },
         reason => ConnectError::Ended(reason),
     })
 }
@@ -1880,12 +1895,13 @@ fn add_remote_candidate(rtc: &mut Rtc, line: &str) {
 /// Waits for the device's answer and applies it, then the candidates that came before it.
 async fn accept_answer(
     socket: &mut WebSocket,
+    device: &Endpoint,
     rtc: &mut Rtc,
     pending: SdpPendingOffer,
 ) -> Result<(), ConnectError> {
     let mut early_candidates = Vec::new();
     let answer = loop {
-        match next_signal(socket).await? {
+        match next_signal(socket, device).await? {
             DeviceSignal::Answer { sdp } => break SdpAnswer::from_sdp_string(&sdp)?,
             DeviceSignal::Candidate(candidate) => early_candidates.push(candidate),
             DeviceSignal::Metadata { .. } | DeviceSignal::Ignored => {}
@@ -1919,10 +1935,13 @@ async fn bind_media_socket(local_ip: IpAddr) -> std::io::Result<(UdpSocket, Sock
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth;
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as BASE64;
     use googletest::prelude::*;
+    use jetkvm_desktop_device::{Device, DeviceOptions};
     use serde_json::json;
+    use std::net::Ipv4Addr;
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
     use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
@@ -1951,6 +1970,92 @@ mod tests {
         assert_that!(session == Session::closed_for_test(), eq(false));
     }
 
+    fn options(address: DeviceAddress, login: Option<Login>) -> SessionOptions {
+        SessionOptions {
+            address,
+            codecs: VideoCodecs {
+                h265: true,
+                h264: true,
+            },
+            video_from_computer: true,
+            cipher: Cipher::default(),
+            login,
+            statistics: false,
+            tap: None,
+        }
+    }
+
+    /// By its name alone, a device is found once it is there, and only the one that asks for a password
+    /// gets it, and later the login, whatever answers at the other port by then.
+    #[gtest]
+    #[tokio::test]
+    async fn a_password_goes_to_the_device_that_asks() -> googletest::Result<()> {
+        let start = async |port, password: &str| {
+            let options = DeviceOptions {
+                address: (Ipv4Addr::LOCALHOST, port).into(),
+                password: Some(password.into()),
+                ..DeviceOptions::default()
+            };
+            Device::start(options).await
+        };
+        // Two free ports take the place of those where every device is.
+        let (one, other) = (start(0, "").await?, start(0, "").await?);
+        let (port, other_port) = (one.address().port(), other.address().port());
+        one.stop().await;
+        other.stop().await;
+        let address = DeviceAddress::for_test(Ipv4Addr::LOCALHOST, [other_port, port]);
+        let connect = async |address: DeviceAddress, login: Option<Login>| {
+            let (video, _) = std::sync::mpsc::sync_channel(1);
+            Session::connect(options(address, login), video, None).await
+        };
+
+        // Nothing is there yet
+        let missing = connect(address.clone(), None).await.err();
+        expect_that!(missing, some(matches_pattern!(ConnectError::NotFound(_))));
+
+        // It starts, and asks for the password
+        let mut device = start(port, "open sesame").await?;
+        let asked = connect(address.clone(), None).await.err();
+        let Some(ConnectError::PasswordRequired { device: asking }) = asked else {
+            return fail!("expected to be asked for the password and got {asked:?}");
+        };
+
+        // Another one answers too before the user has typed it
+        let other = start(other_port, "another").await?;
+        let login = auth::login(&asking, "open sesame").await?;
+        let (_session, _events) = connect(asking.into(), Some(login.clone())).await?;
+        expect_that!(device.accept().await, some(anything()));
+
+        // Only the other one is left, whose own first login has the same cookie
+        device.stop().await;
+        let asking = Endpoint::from(other.address());
+        auth::login(&asking, "another").await?;
+        let asked = connect(address, Some(login)).await.err();
+        expect_that!(
+            asked,
+            some(matches_pattern!(ConnectError::PasswordRequired {
+                device: eq(&asking)
+            }))
+        );
+        Ok(())
+    }
+
+    /// A device is connected to as soon as it answers, although the other port, as behind a firewall,
+    /// says nothing.
+    #[gtest]
+    #[tokio::test]
+    async fn a_silent_port_holds_nobody_up() -> googletest::Result<()> {
+        let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let mut device = Device::start(DeviceOptions::default()).await?;
+        let ports = [silent.local_addr()?.port(), device.address().port()];
+        let address = DeviceAddress::for_test(Ipv4Addr::LOCALHOST, ports);
+        let (video, _) = std::sync::mpsc::sync_channel(1);
+        let connected = Session::connect(options(address, None), video, None);
+        let _connected = tokio::time::timeout(SETUP_STEP_TIMEOUT / 2, connected).await??;
+        expect_that!(device.accept().await, some(anything()));
+        Ok(())
+    }
+
     /// What a client offered a device.
     struct Offered {
         sdp: String,
@@ -1977,16 +2082,8 @@ mod tests {
             })
         };
         let options = SessionOptions {
-            address: address.parse()?,
-            codecs: VideoCodecs {
-                h265: true,
-                h264: true,
-            },
             video_from_computer,
-            cipher: Cipher::default(),
-            login: None,
-            statistics: false,
-            tap: None,
+            ..options(address.parse()?, None)
         };
         let (video, _frames) = std::sync::mpsc::sync_channel(1);
         let (session, offered): (_, googletest::Result<_>) =
@@ -2067,11 +2164,8 @@ mod tests {
     /// A link-local IPv6 address, at which the device takes no media, is not connected to.
     #[tokio::test]
     async fn a_link_local_address_is_left_out() -> googletest::Result<()> {
-        let resolved = resolve(&"fe80::1".parse()?).await;
-        assert_that!(
-            resolved,
-            err(matches_pattern!(ConnectError::Resolve { .. }))
-        );
+        let address = SocketAddr::from(("fe80::1".parse::<IpAddr>()?, 80));
+        assert_that!(http::resolve(&address.into()).await, err(anything()));
         Ok(())
     }
 
@@ -2083,11 +2177,8 @@ mod tests {
         close_code: u16,
     ) -> googletest::Result<(Result<DeviceSignal, ConnectError>, Option<HeaderValue>)> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let address = listener
-            .local_addr()?
-            .to_string()
-            .parse::<DeviceAddress>()?;
-        let device = tokio::spawn(async move {
+        let device = Endpoint::from(listener.local_addr()?);
+        let stand_in = tokio::spawn(async move {
             let (stream, _) = listener.accept().await?;
             let mut cookie = None;
             let upgraded = tokio_tungstenite::accept_hdr_async(
@@ -2108,14 +2199,15 @@ mod tests {
             Ok::<_, tungstenite::Error>(cookie)
         });
         let login = Login {
+            device: device.clone(),
             cookie: HeaderValue::from_static("authToken=7d2e"),
         };
-        let resolved = resolve(&address).await?;
-        let signal = match open_signaling(resolved, &address, Some(&login)).await {
-            Ok(mut socket) => next_signal(&mut socket).await,
+        let resolved = http::resolve(&device).await?;
+        let signal = match open_signaling(resolved, &device, Some(&login)).await {
+            Ok(mut socket) => next_signal(&mut socket, &device).await,
             Err(err) => Err(err),
         };
-        Ok((signal, device.await??))
+        Ok((signal, stand_in.await??))
     }
 
     /// The upgrade carries the login's cookie, and a device that ends the login while the
@@ -2129,7 +2221,7 @@ mod tests {
         );
         assert_that!(
             signal,
-            err(matches_pattern!(ConnectError::PasswordRequired))
+            err(matches_pattern!(ConnectError::PasswordRequired { .. }))
         );
         Ok(())
     }
@@ -2149,7 +2241,7 @@ mod tests {
         .await?;
         assert_that!(
             signal,
-            err(matches_pattern!(ConnectError::PasswordRequired))
+            err(matches_pattern!(ConnectError::PasswordRequired { .. }))
         );
 
         let (signal, _) = signal_through_stand_in(Ok, 1000).await?;

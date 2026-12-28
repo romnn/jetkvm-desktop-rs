@@ -29,14 +29,14 @@ always-on-top = true
 address = "jetkvm"
 
 # The computer that it is plugged into, for a direct connection
-direct = "office:8080"
+direct = "office"
 
 # Only here
 scaling = "bilinear"
 
 # A computer without a JetKVM
 [connections.laptop]
-address = "laptop:8080"
+address = "laptop"
 ```
 
 So `office` is scaled with `bilinear`, and `laptop` and every other address with `bicubic`.

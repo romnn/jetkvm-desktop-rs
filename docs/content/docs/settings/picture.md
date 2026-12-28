@@ -55,7 +55,7 @@ The viewer decodes the video with the first of these that works.
 If the picture is broken, or the viewer ends by itself, try the address that you used before without the graphics card's decoder:
 
 ```sh
-jetkvm-desktop --software-decoding office:8080
+jetkvm-desktop --software-decoding office
 ```
 
 The windows still need Vulkan or OpenGL then.

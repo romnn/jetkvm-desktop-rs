@@ -17,7 +17,7 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 use tower_service::Service;
 
-use crate::address::DeviceAddress;
+use crate::address::Endpoint;
 
 /// The longest answer that is read, far more than a device ever sends.
 const LONGEST_ANSWER: usize = 64 * 1024;
@@ -40,8 +40,8 @@ pub enum ExchangeError {
 }
 
 /// Looks up the addresses a session with the device can use.
-pub(crate) async fn resolve(address: &DeviceAddress) -> std::io::Result<Vec<SocketAddr>> {
-    let resolved = tokio::net::lookup_host(address.host_and_port()).await?;
+pub(crate) async fn resolve(device: &Endpoint) -> std::io::Result<Vec<SocketAddr>> {
+    let resolved = tokio::net::lookup_host(device.host_and_port()).await?;
     // The device serves signaling at a link-local IPv6 address, but offers none for media.
     let usable: Vec<_> = resolved
         .filter(|address| {
@@ -88,15 +88,15 @@ impl Service<Name> for Resolved {
     }
 }
 
-/// Sends `request` to the device at `address` over a connection of its own, which has to be there
-/// within `limit`, and returns the whole answer.
+/// Sends `request` to `device` over a connection of its own, which has to be there within `limit`, and
+/// returns the whole answer.
 pub(crate) async fn exchange(
-    address: &DeviceAddress,
+    device: &Endpoint,
     request: Request<Full<Bytes>>,
     limit: Duration,
 ) -> Result<Response<Bytes>, ExchangeError> {
     let started = Instant::now();
-    let addresses = resolve(address)
+    let addresses = resolve(device)
         .await
         .map_err(|err| ExchangeError::Connect(err.into()))?;
     let stream = connect(addresses, limit.saturating_sub(started.elapsed()))

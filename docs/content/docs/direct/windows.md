@@ -54,10 +54,10 @@ Do steps 1 and 2 on the other computer.
    Windows asks for no permission.
    If its firewall asks about the program, allow it.
 
-3. On your computer, start the viewer with the name of the other computer in Tailscale, and port 8080:
+3. On your computer, start the viewer with the name of the other computer in Tailscale:
 
    ```sh
-   jetkvm-desktop office:8080
+   jetkvm-desktop office
    ```
 
    Tailscale's app shows the name, and `tailscale status` lists it.

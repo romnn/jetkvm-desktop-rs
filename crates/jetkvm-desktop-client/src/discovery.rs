@@ -1,4 +1,5 @@
-//! Finds the machines there are to connect to, on the local network and on the user's tailnet.
+//! Finds the machines there are to connect to, on the local network and on the user's tailnet, and the
+//! port of one whose address names none.
 //!
 //! A JetKVM does not announce itself, so each address of the local network is asked, as is each
 //! computer that Tailscale lists.
@@ -6,11 +7,13 @@
 //! it alone.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::error::Error;
+use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::Stdio;
 use std::time::Duration;
 
-use futures_util::stream::{self, StreamExt as _};
+use futures_util::stream::{self, FuturesUnordered, StreamExt as _};
 use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper::header::HOST;
@@ -19,7 +22,7 @@ use if_addrs::IfAddr;
 use serde::Deserialize;
 use tokio::process::Command;
 
-use crate::address::DeviceAddress;
+use crate::address::{DeviceAddress, Endpoint, JETKVM_PORT, OS_SERVICES_PORT};
 use crate::http::exchange;
 
 /// How long a machine on the local network has to answer, and one that may be far away.
@@ -37,9 +40,6 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// How many machines of a network are asked at the same time.
 /// macOS lets a program have no more than 256 connections and files open.
 const AT_ONCE: usize = 64;
-
-/// Where a JetKVM listens, and where OS Services does in its own instructions.
-const PORTS: [u16; 2] = [80, 8080];
 
 /// Where Tailscale's command is.
 /// An app that is started from the desktop does not have the `PATH` of a shell.
@@ -76,10 +76,10 @@ impl Kind {
 pub struct Machine {
     /// Its name on the tailnet, or its IP address.
     pub name: String,
-    /// The address to connect to.
+    /// The address to connect to, with the port where it answered.
     pub address: DeviceAddress,
-    /// The same address with its full name on the tailnet, by which the user may know it.
-    pub by_name: Option<DeviceAddress>,
+    /// The same with its names on the tailnet, by which the user may know it.
+    pub by_name: Vec<DeviceAddress>,
     /// What it is.
     pub kind: Kind,
 }
@@ -87,7 +87,31 @@ pub struct Machine {
 /// Asks the machine at `address` what it is; `None` when it does not answer in time, or is
 /// something else.
 pub async fn identify(address: &DeviceAddress) -> Option<Kind> {
-    ask(address, PATIENCE).await
+    let found = find(address, PATIENCE).await.ok()?;
+    Some(found.kind)
+}
+
+/// Neither a JetKVM nor OS Services answers at an address that names no port.
+#[derive(Debug, thiserror::Error)]
+#[error("neither a JetKVM nor OS Services answers at {address}")]
+pub struct NotFound {
+    address: DeviceAddress,
+    /// What the system says of the connections, where that is the same for every port, such as that
+    /// it does not know the name.
+    #[source]
+    cause: Option<Box<dyn Error + Send + Sync>>,
+}
+
+/// Returns where to connect to the device at `address`: at the port that it names, or else where a
+/// device answers within `patience`.
+pub(crate) async fn locate(
+    address: &DeviceAddress,
+    patience: Duration,
+) -> Result<Endpoint, NotFound> {
+    match address.endpoint() {
+        Some(endpoint) => Ok(endpoint),
+        None => find(address, patience).await.map(|found| found.endpoint),
+    }
 }
 
 /// Looks everywhere once, and hands over each machine as soon as it answers.
@@ -96,8 +120,8 @@ pub async fn look_around(found: impl Fn(Machine)) {
         let addresses = neighbours();
         let candidates = addresses.into_iter().map(|address| Candidate {
             name: address.to_string(),
-            address: SocketAddr::from((address, PORTS[0])).into(),
-            by_name: None,
+            endpoint: SocketAddr::from((address, JETKVM_PORT)).into(),
+            by_name: Vec::new(),
         });
         ask_all(candidates, LOCAL_PATIENCE, &found).await;
     };
@@ -115,10 +139,10 @@ async fn ask_all(
     found: &impl Fn(Machine),
 ) {
     let ask = async |candidate: Candidate| {
-        if let Some(kind) = ask(&candidate.address, patience).await {
+        if let Ok(Some(Found { endpoint, kind })) = ask(candidate.endpoint, patience).await {
             found(Machine {
                 name: candidate.name,
-                address: candidate.address,
+                address: endpoint.into(),
                 by_name: candidate.by_name,
                 kind,
             });
@@ -129,25 +153,50 @@ async fn ask_all(
         .await;
 }
 
-async fn ask(address: &DeviceAddress, patience: Duration) -> Option<Kind> {
-    let status = tokio::time::timeout(patience, status(address, patience))
-        .await
-        .ok()?;
-    kind(&status?)
+/// A device that answered.
+struct Found {
+    endpoint: Endpoint,
+    kind: Kind,
 }
 
-/// Reads what the machine at `address` says about itself before a login.
-async fn status(address: &DeviceAddress, patience: Duration) -> Option<Bytes> {
-    let request = Request::get("/device/status")
-        .header(HOST, address.to_string())
-        .body(Full::new(Bytes::new()))
-        .ok()?;
-    let answer = exchange(address, request, patience).await.ok()?;
-    (answer.status() == StatusCode::OK).then(|| answer.into_body())
+/// Asks at once wherever the device at `address` can be, and takes the first one that answers.
+///
+/// It does not wait for the others, which may be ports that a firewall keeps silent.
+async fn find(address: &DeviceAddress, patience: Duration) -> Result<Found, NotFound> {
+    let asked = address.endpoints().map(|endpoint| ask(endpoint, patience));
+    let mut answers: FuturesUnordered<_> = asked.collect();
+    let mut causes = BTreeSet::new();
+    while let Some(answer) = answers.next().await {
+        match answer {
+            Ok(Some(found)) => return Ok(found),
+            Ok(None) => causes.insert(None),
+            Err(err) => causes.insert(system_error(&*err)),
+        };
+    }
+    Err(NotFound {
+        address: address.clone(),
+        cause: match causes.pop_first() {
+            Some(Some(cause)) if causes.is_empty() => Some(cause.into()),
+            _ => None,
+        },
+    })
 }
 
-/// Tells what a machine is from the status it answered with.
-fn kind(status: &[u8]) -> Option<Kind> {
+/// Returns what the system says of a connection that failed, or `None` where it only took too long.
+fn system_error(mut err: &(dyn Error + 'static)) -> Option<String> {
+    while let Some(source) = err.source() {
+        err = source;
+    }
+    let err = err.downcast_ref::<std::io::Error>()?;
+    (err.kind() != ErrorKind::TimedOut).then(|| err.to_string())
+}
+
+/// Asks the device at `endpoint` what it says about itself before a login; `None` when something else
+/// answers there.
+async fn ask(
+    endpoint: Endpoint,
+    patience: Duration,
+) -> Result<Option<Found>, Box<dyn Error + Send + Sync>> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Status {
@@ -159,15 +208,25 @@ fn kind(status: &[u8]) -> Option<Kind> {
         source: Option<String>,
     }
 
-    let status: Status = serde_json::from_slice(status).ok()?;
-    Some(Kind::from_source(status.source.as_deref()))
+    let request = Request::get("/device/status")
+        .header(HOST, endpoint.to_string())
+        .body(Full::new(Bytes::new()))?;
+    let answer = tokio::time::timeout(patience, exchange(&endpoint, request, patience)).await??;
+    if answer.status() != StatusCode::OK {
+        return Ok(None);
+    }
+    let status = serde_json::from_slice::<Status>(answer.body()).ok();
+    Ok(status.map(|status| Found {
+        endpoint,
+        kind: Kind::from_source(status.source.as_deref()),
+    }))
 }
 
 /// A machine that may be one to connect to.
 struct Candidate {
     name: String,
-    address: DeviceAddress,
-    by_name: Option<DeviceAddress>,
+    endpoint: Endpoint,
+    by_name: Vec<DeviceAddress>,
 }
 
 /// Returns the other addresses of the private networks this computer is in.
@@ -257,16 +316,21 @@ impl Peer {
     /// It is reached by the address that Tailscale vouches for.
     /// Its name could lead elsewhere where another DNS than the tailnet's answers.
     fn candidates(&self) -> impl Iterator<Item = Candidate> {
-        let host = self.dns_name.trim_end_matches('.');
+        let full = self.dns_name.trim_end_matches('.');
+        let (short, _) = full.split_once('.').unwrap_or((full, ""));
         let address = self.addresses.iter().flatten().next().copied();
         address.into_iter().flat_map(move |address| {
-            PORTS.map(|port| Candidate {
-                name: match host.split('.').next() {
-                    Some(name) if !name.is_empty() => name.to_owned(),
-                    _ => address.to_string(),
+            [JETKVM_PORT, OS_SERVICES_PORT].map(|port| Candidate {
+                name: if short.is_empty() {
+                    address.to_string()
+                } else {
+                    short.to_owned()
                 },
-                address: SocketAddr::from((address, port)).into(),
-                by_name: format!("{host}:{port}").parse().ok(),
+                endpoint: SocketAddr::from((address, port)).into(),
+                by_name: [full, short]
+                    .iter()
+                    .filter_map(|name| format!("{name}:{port}").parse().ok())
+                    .collect(),
             })
         })
     }
@@ -280,8 +344,8 @@ mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
 
-    /// Each computer that is online is asked where a JetKVM and OS Services listen, by its address
-    /// and under its name.
+    /// Each computer that is online is asked where a JetKVM and OS Services listen, by its address,
+    /// and is known by its names there.
     #[gtest]
     fn computers_that_are_online_are_asked() -> googletest::Result<()> {
         // What Tailscale lists, shortened
@@ -312,21 +376,33 @@ mod tests {
             .online()
             .flat_map(Peer::candidates)
             .map(|candidate| {
-                let by_name = candidate.by_name.map(|address| address.to_string());
-                (candidate.name, candidate.address.to_string(), by_name)
+                let by_name = candidate.by_name.iter().map(ToString::to_string);
+                let by_name: Vec<_> = by_name.collect();
+                (
+                    candidate.name,
+                    DeviceAddress::from(candidate.endpoint).to_string(),
+                    by_name,
+                )
             })
             .collect();
         let expected = [
-            ("office", "100.64.0.7", Some("office.example.ts.net")),
+            (
+                "office",
+                "100.64.0.7:80",
+                vec!["office.example.ts.net:80", "office:80"],
+            ),
             (
                 "office",
                 "100.64.0.7:8080",
-                Some("office.example.ts.net:8080"),
+                vec!["office.example.ts.net:8080", "office:8080"],
             ),
-            ("fd7a:115c:a1e0::9", "[fd7a:115c:a1e0::9]", None),
-            ("fd7a:115c:a1e0::9", "[fd7a:115c:a1e0::9]:8080", None),
+            ("fd7a:115c:a1e0::9", "[fd7a:115c:a1e0::9]:80", vec![]),
+            ("fd7a:115c:a1e0::9", "[fd7a:115c:a1e0::9]:8080", vec![]),
         ]
-        .map(|(name, address, by_name)| (name.into(), address.into(), by_name.map(Into::into)));
+        .map(|(name, address, by_name)| {
+            let by_name = by_name.into_iter().map(Into::into).collect();
+            (name.into(), address.into(), by_name)
+        });
         expect_that!(candidates, container_eq(expected));
 
         // Alone in a tailnet, or signed out
@@ -378,7 +454,7 @@ mod tests {
             ("404 Not Found", r#"{"isSetup": true}"#, None),
         ] {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-            let address = listener.local_addr()?.into();
+            let address = Endpoint::from(listener.local_addr()?).into();
             let answer = async {
                 let (mut stream, _) = listener.accept().await?;
                 let mut request = [0; 1024];

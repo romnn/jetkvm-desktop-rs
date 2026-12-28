@@ -203,6 +203,19 @@ pub struct Target {
     pub place: Place,
 }
 
+impl Target {
+    /// Returns the target with OS Services at `direct`.
+    ///
+    /// The other address is then that of its JetKVM, as nothing else can stand in.
+    pub fn beside(self, direct: DeviceAddress) -> Self {
+        Self {
+            address: self.address.of_jetkvm(),
+            direct: Some(direct.of_os_services()),
+            ..self
+        }
+    }
+}
+
 /// Where the settings of a [`Target`] are saved.
 #[derive(Debug)]
 pub struct Place {
@@ -260,12 +273,14 @@ impl Config {
     pub fn connections(&self) -> Vec<Known> {
         let connections = self.contents.connections.iter();
         connections
-            .map(|(name, connection)| Known {
-                name: name.clone(),
-                addresses: std::iter::once(&connection.address)
-                    .chain(&connection.direct)
-                    .cloned()
-                    .collect(),
+            .map(|(name, connection)| {
+                let target = self.target(connection.address.clone(), Some((name, connection)));
+                Known {
+                    name: name.clone(),
+                    addresses: std::iter::once(target.address)
+                        .chain(target.direct)
+                        .collect(),
+                }
             })
             .collect()
     }
@@ -278,10 +293,7 @@ impl Config {
     /// Fails when `target` is neither a connection's name nor an address, or several
     /// connections have that address.
     pub fn find(&self, target: &str) -> eyre::Result<Target> {
-        let Contents {
-            settings: every,
-            connections,
-        } = &self.contents;
+        let connections = &self.contents.connections;
         let (address, found) = if let Some((name, connection)) = connections.get_key_value(target) {
             (connection.address.clone(), Some((name, connection)))
         } else {
@@ -300,16 +312,27 @@ impl Config {
             }
             (address, found)
         };
+        Ok(self.target(address, found))
+    }
+
+    /// Returns the target at `address`, for which `found` is the connection in the file.
+    fn target(&self, address: DeviceAddress, found: Option<(&String, &Connection)>) -> Target {
+        let every = self.contents.settings.clone();
         let own = found.map(|(_, connection)| connection.settings.clone());
-        Ok(Target {
+        let target = Target {
             address,
-            direct: found.and_then(|(_, connection)| connection.direct.clone()),
-            settings: own.unwrap_or_default().or(every.clone()),
+            direct: None,
+            settings: own.unwrap_or_default().or(every),
             place: Place {
                 path: self.path.clone(),
                 connection: found.map(|(name, _)| name.clone()),
             },
-        })
+        };
+        let direct = found.and_then(|(_, connection)| connection.direct.clone());
+        match direct {
+            Some(direct) => target.beside(direct),
+            None => target,
+        }
     }
 }
 
@@ -422,7 +445,7 @@ mod tests {
 
         [connections.office]
         address = "192.168.1.50"
-        direct = "office.example.ts.net:8080"
+        direct = "office.example.ts.net"
         scaling = "area"
 
         [connections]
@@ -451,7 +474,7 @@ mod tests {
             (
                 "office",
                 "192.168.1.50",
-                Some("office.example.ts.net:8080"),
+                Some("office.example.ts.net"),
                 Some("office"),
                 Settings {
                     scaling: Some(Scaling::Area),
@@ -471,15 +494,35 @@ mod tests {
             ("192.168.1.51", "192.168.1.51", None, None, every),
         ] {
             let found = config.find(target)?;
-            expect_that!(found.address.to_string(), eq(address), "{target}");
-            let found_direct = found.direct.map(|direct| direct.to_string());
-            expect_that!(found_direct.as_deref(), eq(direct), "{target}");
+            // Beside a direct connection, each address is that of one of the two.
+            let address = address.parse::<DeviceAddress>()?;
+            let (address, direct) = match direct {
+                Some(direct) => {
+                    let direct = direct.parse::<DeviceAddress>()?;
+                    (address.of_jetkvm(), Some(direct.of_os_services()))
+                }
+                None => (address, None),
+            };
+            expect_that!(found.address, eq(&address), "{target}");
+            expect_that!(found.direct, eq(&direct), "{target}");
             expect_that!(
                 found.place.connection.as_deref(),
                 eq(connection),
                 "{target}"
             );
             expect_that!(found.settings, eq(&settings), "{target}");
+        }
+        Ok(())
+    }
+
+    /// The list asks for a connection where the viewer would connect to it.
+    #[gtest]
+    fn a_connection_is_looked_for_where_it_goes() -> eyre::Result<()> {
+        let config = config(FILE);
+        for Known { name, addresses } in config.connections() {
+            let found = config.find(&name)?;
+            let goes_to: Vec<_> = std::iter::once(found.address).chain(found.direct).collect();
+            expect_that!(addresses, eq(&goes_to), "{name}");
         }
         Ok(())
     }
@@ -545,7 +588,7 @@ mod tests {
                     address = "https://jetkvm.local"
                 "#},
                 2,
-                "over http, not https",
+                "leave out https://",
             ),
             (
                 indoc! {r#"
@@ -554,7 +597,7 @@ mod tests {
                     direct = "https://office.local"
                 "#},
                 3,
-                "over http, not https",
+                "leave out https://",
             ),
             (
                 indoc! {r#"
@@ -685,7 +728,7 @@ mod tests {
 
                 [connections.office]
                 address = "192.168.1.50"
-                direct = "office.example.ts.net:8080"
+                direct = "office.example.ts.net"
                 scaling = "area"
                 always-on-top = false
 
