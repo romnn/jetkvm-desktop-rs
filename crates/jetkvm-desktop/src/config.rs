@@ -132,7 +132,7 @@ impl Contents {
     fn parse(text: &str) -> Result<Self, Error> {
         Document::parse(text)
             .map_err(Error::from)
-            .and_then(|document| Self::from_table(document.into_table()))
+            .and_then(|document| Self::from_table(document.into_table(), text))
             .map_err(|mut err| {
                 // With the text, the error shows the line it is about.
                 err.set_input(Some(text));
@@ -140,7 +140,8 @@ impl Contents {
             })
     }
 
-    fn from_table(mut root: Table) -> Result<Self, Error> {
+    /// Reads the table of the whole `text`.
+    fn from_table(mut root: Table, text: &str) -> Result<Self, Error> {
         let mut connections = BTreeMap::new();
         if let Some(tables) = root.remove("connections") {
             for (name, connection) in table("connections", tables)? {
@@ -157,7 +158,14 @@ impl Contents {
                     .and_then(Connection::from_table)
                     .map_err(|mut err| {
                         err.add_key(format!("connections.{name}"));
-                        err
+                        if !err.message().starts_with("unknown field") {
+                            return err;
+                        }
+                        // The error itself names only the settings that count everywhere.
+                        err.set_input(Some(text));
+                        Error::custom(format!(
+                            "{err}a connection also takes `address`, `password-file`, `direct` and `key`"
+                        ))
                     })?;
                 connections.insert(name, connection);
             }
@@ -1115,6 +1123,20 @@ mod tests {
                 ]),
                 "{text}"
             );
+        }
+    }
+
+    /// An unknown key in a connection is refused with every key that one takes.
+    #[gtest]
+    fn an_unknown_key_of_a_connection_names_the_known_ones() {
+        let text = indoc! {r#"
+            [connections.office]
+            address = "jetkvm.local"
+            password = "jetkvm"
+        "#};
+        let refused = Contents::parse(text).map_err(|err| err.to_string());
+        for part in ["line 3", "`scaling`", "`password-file`"] {
+            expect_that!(refused, err(contains_substring(part)));
         }
     }
 
