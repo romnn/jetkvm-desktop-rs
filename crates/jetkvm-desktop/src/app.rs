@@ -22,7 +22,6 @@ use jetkvm_desktop_video::{
     Acceleration, GraphicsDevice, Scaling, TooLarge, VideoContext, VideoRenderer, Viewport,
 };
 use tokio::sync::{mpsc, watch};
-use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{
     ElementState, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent,
@@ -1534,8 +1533,9 @@ fn redraw_after(event_loop: &ActiveEventLoop, delay: Duration) {
     );
 }
 
-impl ApplicationHandler<UserEvent> for App {
-    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
+/// What the event loop calls while the viewer is open.
+impl App {
+    pub fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
         if matches!(cause, StartCause::Init) {
             self.machine.install_menu();
             let proxy = self.proxy.clone();
@@ -1554,7 +1554,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+    pub fn about_to_wait(&mut self) {
         // By now, winit has told about every file of a drop.
         let dropped = std::mem::take(&mut self.dropped);
         if !dropped.is_empty() {
@@ -1568,60 +1568,55 @@ impl ApplicationHandler<UserEvent> for App {
 
     /// Takes the windows down while the event loop still has its connection to the display,
     /// which they and their surfaces use to the end.
-    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+    pub fn exiting(&mut self) {
         self.microphone.withdraw();
         self.side = Side::Closed;
         self.view = None;
         self.tv.end();
     }
 
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+    /// Opens the window, unless it is open, and starts to connect.
+    pub fn open(&mut self, event_loop: &ActiveEventLoop) -> color_eyre::eyre::Result<()> {
         if self.view.is_some() {
-            return;
+            return Ok(());
         }
-        match View::create(
+        let (view, video_context) = View::create(
             event_loop,
             &self.runtime,
             &self.instance,
             self.playback.acceleration,
-        ) {
-            Ok((view, video_context)) => {
-                view.window.request_redraw();
-                #[cfg(target_os = "linux")]
-                crate::wayland_drops::watch(
-                    &view.window,
-                    event_loop,
-                    self.runtime.clone(),
-                    self.proxy.clone().into(),
-                );
-                self.view = Some(view);
-                let Some(broker) = self.broker.take() else {
-                    return;
-                };
-                let options = connection::Options {
-                    address: self.address.clone(),
-                    direct: self.direct.clone(),
-                    preference: self.preference.subscribe(),
-                    cipher: self.cipher,
-                    broker,
-                    audio: self.playback.audio.then(|| Arc::clone(&self.muted)),
-                    tv: self.tv.link(),
-                };
-                let window = self.proxy.clone().into();
-                self.runtime
-                    .spawn(connection::run(options, video_context, window));
-                if self.side_at_start {
-                    self.show_side(event_loop, false);
-                }
-            }
-            Err(err) => {
-                tracing::error!(%err, "failed to create the window");
-                event_loop.exit();
-            }
+        )?;
+        view.window.request_redraw();
+        #[cfg(target_os = "linux")]
+        crate::wayland_drops::watch(
+            &view.window,
+            event_loop,
+            self.runtime.clone(),
+            self.proxy.clone().into(),
+        );
+        self.view = Some(view);
+        let Some(broker) = self.broker.take() else {
+            return Ok(());
+        };
+        let options = connection::Options {
+            address: self.address.clone(),
+            direct: self.direct.clone(),
+            preference: self.preference.subscribe(),
+            cipher: self.cipher,
+            broker,
+            audio: self.playback.audio.then(|| Arc::clone(&self.muted)),
+            tv: self.tv.link(),
+        };
+        let window = self.proxy.clone().into();
+        self.runtime
+            .spawn(connection::run(options, video_context, window));
+        if self.side_at_start {
+            self.show_side(event_loop, false);
         }
+        Ok(())
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+    pub fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             // A redraw since the wake-up may have taken the picture already.
             UserEvent::FrameReady => {
@@ -1730,7 +1725,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+    pub fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         if self.view.as_ref().is_none_or(|view| view.window.id() != id) {
             // A window that is closing takes no more events.
             if let Side::Open(side) = &mut self.side

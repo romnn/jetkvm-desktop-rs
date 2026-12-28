@@ -139,13 +139,19 @@ impl Stages<'_> {
             Ok(mut viewer) => {
                 // The loop has started already, so the viewer hears of it here.
                 viewer.app.new_events(event_loop, StartCause::Init);
-                viewer.app.resumed(event_loop);
+                let opened = viewer.app.open(event_loop);
                 self.stage = Stage::View(Box::new(viewer));
+                self.end_after_failure(event_loop, opened);
             }
-            Err(err) => {
-                self.failure = Some(err);
-                event_loop.exit();
-            }
+            Err(err) => self.end_after_failure(event_loop, Err(err)),
+        }
+    }
+
+    /// Ends the app if what it `opened` failed, which `run` returns then.
+    fn end_after_failure(&mut self, event_loop: &ActiveEventLoop, opened: eyre::Result<()>) {
+        if let Err(err) = opened {
+            self.failure = Some(err);
+            event_loop.exit();
         }
     }
 }
@@ -169,7 +175,10 @@ impl ApplicationHandler<UserEvent> for Stages<'_> {
                 let opened = picker.open(event_loop).map(|()| Next::Ask);
                 self.go_on(event_loop, opened);
             }
-            Stage::View(viewer) => viewer.app.resumed(event_loop),
+            Stage::View(viewer) => {
+                let opened = viewer.app.open(event_loop);
+                self.end_after_failure(event_loop, opened);
+            }
         }
     }
 
@@ -191,11 +200,17 @@ impl ApplicationHandler<UserEvent> for Stages<'_> {
         }
     }
 
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Stage::View(viewer) = &mut self.stage {
+            viewer.app.about_to_wait();
+        }
+    }
+
     /// The windows go while the event loop still has its connection to the display.
-    fn exiting(&mut self, event_loop: &ActiveEventLoop) {
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         match &mut self.stage {
             Stage::Pick(picker) => picker.close(),
-            Stage::View(viewer) => viewer.app.exiting(event_loop),
+            Stage::View(viewer) => viewer.app.exiting(),
         }
     }
 }
