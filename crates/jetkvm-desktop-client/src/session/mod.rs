@@ -2794,8 +2794,10 @@ mod tests {
             ..options(address.parse()?, None)
         };
         let (video, _frames) = std::sync::mpsc::sync_channel(1);
-        let (session, offered): (_, googletest::Result<_>) =
-            tokio::join!(Session::connect(&mut options, video, audio), device);
+        let (session, offered): (_, googletest::Result<_>) = tokio::join!(
+            Box::pin(Session::connect(&mut options, video, audio)),
+            device
+        );
         // The stand-in hangs up on the offer, which is all it is there for.
         assert_that!(session.err(), some(anything()));
         offered
