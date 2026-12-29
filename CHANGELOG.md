@@ -47,6 +47,8 @@
   Only the latest choice counts, and settings stay with that connection even if another reaches the same computer.
   The next window reports failed or unconfirmed file transfers if you switch before the message is fully visible.
   If the graphics device is lost, **Controls** reopens even during a switch and the list avoids a restart loop.
+- **Settings** lets you choose software decoding, open Controls at launch and change a saved JetKVM's address or MQTT broker for the next launch.
+- **MQTT broker** accepts IPv6 addresses. Clearing the field keeps the comments in your settings file.
 - **Choose a display** in the side window's settings when connected directly to OS Services newer than 1.0.0. The viewer remembers your choice for each computer and ignores clicks until the new picture appears.
 - On Windows and macOS with OS Services newer than 1.0.0, the viewer warns you when a JetKVM shows a secondary display and blocks clicks that would land on the main display.
 - **Full screen** hides the desktop bars and dock. Use the side window or the viewer's top edge on Linux and Windows, or the green button or **View** menu on macOS. Ctrl+Escape leaves full screen. Switching in or out ends a drag in place.

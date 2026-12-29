@@ -355,6 +355,11 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         },
         scaling: Scaling::Bilinear,
         decoder: Some("vulkan"),
+        software_decoding: Some(false),
+        open_at_launch: true,
+        uses_password_file: false,
+        saved_address: (state != State::WithoutJetkvm).then(|| "192.0.2.50".into()),
+        mqtt_broker: (state != State::WithoutJetkvm).then(String::new),
         address: "192.168.1.50".into(),
         has_jetkvm: state != State::WithoutJetkvm,
         tells_load: tells_load(state),
@@ -564,6 +569,18 @@ fn without_direct(normal: &Snapshot, reason: &str) -> Snapshot {
     snapshot
 }
 
+fn next_launch(normal: &Snapshot) -> Snapshot {
+    Snapshot {
+        tv: tv::State::Off,
+        tv_on: false,
+        software_decoding: Some(true),
+        open_at_launch: false,
+        uses_password_file: true,
+        mqtt_broker: Some("broker.example:1883".into()),
+        ..normal.clone()
+    }
+}
+
 fn below_header(x: f32, y: f32) -> Pos2 {
     pos2(x, f32::from(HEADER) + y)
 }
@@ -638,7 +655,8 @@ fn draw_the_side_window() -> eyre::Result<()> {
         }
         write("computer-load", &[below_header(106.0, 474.0)], &normal)?;
         write("power", &[power], &normal)?;
-        write("settings", &[settings], &normal)?;
+        write_at([312, 1040 + HEADER], "settings", &[settings], &normal)?;
+        write("settings-launch", &[settings], &next_launch(&normal))?;
         let taken = without_direct(&normal, "Another client took over the device.");
         write("settings-ways", &[settings], &taken)?;
         let occupied = without_direct(&normal, "laptop was connected.");

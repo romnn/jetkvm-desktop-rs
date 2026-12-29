@@ -35,7 +35,7 @@ use crate::audio::controls::{self, Change};
 use crate::audio::microphone::{Light, Microphone};
 use crate::clipboard::{Asked, LocalClipboard};
 use crate::computers::{Computers, Go};
-use crate::config::{Config, Identity, Reader, Saving, Settings, Target, Writer};
+use crate::config::{Config, Edits, Identity, Reader, Saving, Target, Writer};
 use crate::connection::{self, Answer, Decision, Pending, Status, Why};
 use crate::cursor::Cursor;
 use crate::displays::Displays;
@@ -63,7 +63,8 @@ use crate::side::SideWindow;
 use crate::side::history::{History, Values};
 use crate::side::path::{Cable, Flow, Jetkvm, Link, Path, Standby};
 use crate::side::snapshot::{
-    self, Absence, Action, Picture, Snapshot, Stream, WayState, Ways, device_problem, may_wake,
+    self, Absence, Action, Picture, Setting, Snapshot, Stream, WayState, Ways, device_problem,
+    may_wake,
 };
 use crate::side::theme::Palette;
 use crate::tasks::Tasks;
@@ -147,8 +148,8 @@ pub struct App {
     /// What the side window's graphs show, across its closing and opening again.
     history: History,
     side: Option<Box<SideWindow>>,
-    /// Whether the side window opens with the viewer.
-    side_at_start: bool,
+    /// The next launch can use a new address while power controls still name this JetKVM.
+    next_address: Option<String>,
     /// Whether the side window stays above other windows.
     side_on_top: bool,
     /// Whether the buttons at the top edge show.
@@ -502,7 +503,6 @@ impl App {
             scaling,
             cipher,
             always_on_top,
-            side_window,
             tv,
             share_clipboard_passwords,
             send_all_keys,
@@ -571,7 +571,7 @@ impl App {
             meter: Meter::begin(Instant::now()),
             history: History::default(),
             side: None,
-            side_at_start: side_window,
+            next_address: None,
             side_on_top: always_on_top,
             offers_buttons: false,
             tv: streaming,
@@ -643,10 +643,9 @@ impl App {
         match change {
             Change::Mute(muted) => {
                 self.muted.store(muted, Ordering::Relaxed);
-                self.save(Settings {
-                    audio: Some(!muted),
-                    ..Settings::default()
-                });
+                let mut edits = Edits::default();
+                edits.settings.audio = Some(!muted);
+                self.save(edits);
             }
             Change::Record(_) => {
                 self.microphone.turn_on(&mut self.tasks);
@@ -914,6 +913,7 @@ impl App {
     fn snapshot(&self) -> Snapshot {
         let path = self.path();
         let address = self.target.route.address();
+        let command = self.config.command_line();
         Snapshot {
             computers: Arc::clone(&self.computers),
             history: self.history.clone(),
@@ -943,6 +943,19 @@ impl App {
             audio: self.audio_controls(),
             scaling: self.scaling,
             decoder: self.shown().and_then(|picture| picture.backend),
+            software_decoding: command
+                .software_decoding
+                .is_none()
+                .then_some(self.target.settings.software_decoding.unwrap_or(false)),
+            open_at_launch: self.target.settings.open_at_launch(),
+            mqtt_broker: (self.has_jetkvm && command.mqtt_broker.is_none())
+                .then(|| self.target.settings.mqtt_broker.clone().unwrap_or_default()),
+            saved_address: self.target.saved_address().map(|saved| {
+                self.next_address
+                    .clone()
+                    .unwrap_or_else(|| saved.to_string())
+            }),
+            uses_password_file: self.target.route.password_file.is_some(),
             address,
             has_jetkvm: self.has_jetkvm,
             ways: self.ways(),
@@ -1841,10 +1854,55 @@ impl App {
         None
     }
 
-    /// Has `change` written to the settings file.
-    fn save(&mut self, change: Settings) {
+    /// The decoder and connections keep running with the settings they started with.
+    fn change(&mut self, setting: Setting) {
+        let mut edits = Edits::default();
+        let settings = &mut edits.settings;
+        match setting {
+            Setting::Scaling(scaling) => {
+                self.scaling = scaling;
+                settings.scaling = Some(scaling);
+            }
+            Setting::SendAllKeys(on) => {
+                self.send_all_keys = on;
+                settings.send_all_keys = Some(on);
+            }
+            Setting::AlwaysOnTop(on) => {
+                self.side_on_top = on;
+                self.keep_side_on_top();
+                settings.always_on_top = Some(on);
+            }
+            Setting::Tv(on) => {
+                self.tv.switch(on);
+                settings.tv = Some(on);
+            }
+            Setting::OpenAtLaunch(open) => {
+                self.target.settings.side_window = Some(open);
+                settings.side_window = Some(open);
+            }
+            Setting::SoftwareDecoding(on) => {
+                self.target.settings.software_decoding = Some(on);
+                settings.software_decoding = Some(on);
+            }
+            Setting::Address(address) => {
+                self.next_address = Some(address.to_string());
+                edits.address = Some(address);
+            }
+            Setting::MqttBroker(broker) => {
+                self.target.settings.mqtt_broker = if broker.is_empty() {
+                    self.config.inherited_broker(&self.target)
+                } else {
+                    Some(broker.clone())
+                };
+                settings.mqtt_broker = Some(broker);
+            }
+        }
+        self.save(edits);
+    }
+
+    fn save(&mut self, edits: Edits) {
         self.saving
-            .queued(self.writer.save(&self.target.place, change, &self.proxy));
+            .queued(self.writer.save(&self.target.place, edits, &self.proxy));
     }
 
     /// Shows what was left unfinished even while this computer is still connecting.
@@ -1933,13 +1991,7 @@ impl App {
                 }
             }
             Action::StopPaste(id) => self.paste.stop(id),
-            Action::Scale(scaling) => {
-                self.scaling = scaling;
-                self.save(Settings {
-                    scaling: Some(scaling),
-                    ..Settings::default()
-                });
-            }
+            Action::Change(setting) => self.change(setting),
             Action::SetVideoRate(rate) => {
                 if let Some(session) = &self.session {
                     guest::set_video_rate(rate, session, &mut self.tasks);
@@ -1954,34 +2006,12 @@ impl App {
                 }
             }
             Action::Audio(change) => self.change_audio(change),
-            Action::KeepOnTop(on_top) => {
-                self.side_on_top = on_top;
-                self.keep_side_on_top();
-                self.save(Settings {
-                    always_on_top: Some(on_top),
-                    ..Settings::default()
-                });
-            }
             #[cfg(target_os = "linux")]
             Action::LockScreen => self.lock_screen(),
-            Action::SendAllKeys(on) => {
-                self.send_all_keys = on;
-                self.save(Settings {
-                    send_all_keys: Some(on),
-                    ..Settings::default()
-                });
-            }
             Action::FillScreen(fills) => {
                 if let Some(side) = &self.side {
                     self.fill_screen(fills, side.window());
                 }
-            }
-            Action::StreamToTvs(on) => {
-                self.tv.switch(on);
-                self.save(Settings {
-                    tv: Some(on),
-                    ..Settings::default()
-                });
             }
             Action::EnterPin { request, pin } => self.tv.enter_pin(request, pin),
             Action::PlayOnTv(tv) => self.tv.play(tv),
@@ -2609,7 +2639,7 @@ impl App {
                 self.side = Some(side);
                 self.keep_side_on_top();
             }
-            Side::Closed if !self.side_at_start => {}
+            Side::Closed if !self.target.settings.open_at_launch() => {}
             Side::Closed | Side::Reopen => self.open_side(event_loop),
         }
         Ok(())

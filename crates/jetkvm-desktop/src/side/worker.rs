@@ -422,9 +422,21 @@ mod tests {
             let (_, tab) = named(&settings, Role::Tab, name).or_fail()?;
             expect_that!(tab.is_selected(), some(eq(name == "Settings")));
         }
-        let (_, audio) = named(&settings, Role::Switch, "Audio").or_fail()?;
-        expect_that!(audio.toggled(), some(eq(Toggled::True)));
-        expect_that!(audio.supports_action(accesskit::Action::Click), eq(true));
+        for (name, on) in [
+            ("Audio", true),
+            ("Software decoding", false),
+            ("Open at launch", true),
+            ("Send all keys", false),
+            ("Always on top", false),
+        ] {
+            let (_, switch) = named(&settings, Role::Switch, name).or_fail()?;
+            expect_that!(switch.toggled(), some(eq(Toggled::from(on))));
+            expect_that!(switch.supports_action(accesskit::Action::Click), eq(true));
+        }
+        for name in ["Address", "MQTT broker"] {
+            let (_, field) = named(&settings, Role::TextInput, name).or_fail()?;
+            expect_that!(field.live(), none());
+        }
         let (_, mic) = named(&settings, Role::Switch, "Microphone").or_fail()?;
         expect_that!(mic.is_disabled(), eq(true));
         expect_that!(mic.toggled(), some(eq(Toggled::False)));

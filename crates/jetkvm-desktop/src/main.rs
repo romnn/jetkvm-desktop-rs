@@ -373,7 +373,7 @@ impl Options {
             cipher,
             mqtt_broker,
             always_on_top,
-            side_window,
+            side_window: _,
             tv,
             share_clipboard_passwords,
             send_all_keys,
@@ -403,7 +403,6 @@ impl Options {
             scaling: scaling.unwrap_or_default(),
             cipher: cipher.unwrap_or_default(),
             always_on_top: always_on_top.unwrap_or(false),
-            side_window: side_window.unwrap_or(true),
             tv: tv.unwrap_or(false),
             share_clipboard_passwords: share_clipboard_passwords && trusted,
             send_all_keys: send_all_keys.unwrap_or(false),
@@ -501,8 +500,6 @@ pub struct Preferences {
     pub cipher: Cipher,
     /// Whether the side window stays above other windows, until the user changes it.
     pub always_on_top: bool,
-    /// Whether the side window opens with the viewer.
-    pub side_window: bool,
     /// Whether TVs can play the stream, until the user changes it.
     pub tv: bool,
     /// Whether a paste shortcut can send a marked password to the target.
