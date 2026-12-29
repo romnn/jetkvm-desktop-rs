@@ -27,7 +27,10 @@ It has these crates, each named with the `jetkvm-desktop` prefix:
 against: the lowest latency, rock-solid reliability, and as many machines as possible.
 Read the records in [`adr/`](adr/) before changing an area they govern: the crate boundaries, the
 render loop, decoding, the WebRTC session, the frame pipeline and the release format.
-A change that alters a recorded decision comes with a new ADR that supersedes it.
+A record says what holds today and why, and nothing about how it came about.
+A change of a decision rewrites its record in the same pull request, or removes it, so that no two records say different things.
+A design or a rule of behaviour that is agreed on gets its record before the work on it starts.
+An issue, a review or an idea that goes against a record is no reason to build something else: ask first.
 `depfence.toml` enforces the crate boundaries; `task lint` runs it.
 
 Solve a problem that a widely used, maintained crate solves with that crate, such as resampling,

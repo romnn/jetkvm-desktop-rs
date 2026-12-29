@@ -93,7 +93,8 @@ a call on it.
   It is read as the session begins, for the switch, and again when the user turns the microphone on, so
   that nothing records for a target that does not have it.
   What the window says after that is only that this computer records and sends.
-- **On Linux, the sound server makes the microphone and records it from OS Services**, with
+- **On Linux with PipeWire, the microphone is the one of [ADR 50](0050-sound-and-microphone-belong-to-whoever-uses-the-computer.md).**
+- **With PulseAudio, the sound server makes the microphone and records it from OS Services**, with
   `module-tunnel-source`, which both servers have for the microphone of another computer.
   OS Services speaks the few requests of that protocol that being recorded takes.
   The microphone lives as long as this connection.
