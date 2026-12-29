@@ -925,24 +925,43 @@ mod tests {
         assert_that!(simulation.playout.target(), eq(MIN_TARGET));
     }
 
-    /// Output clocks 100 to 500 ppm fast or slow are followed by the ratio alone: the delay
+    /// An output clock that runs `drift` parts per million fast is followed by the ratio alone: the delay
     /// stays near the target, nothing is skipped and the output never runs dry.
-    #[test]
-    fn clock_drift_is_followed_without_gaps_or_skips() {
-        for drift in [-500.0, -100.0, 100.0, 500.0] {
-            let mut simulation = Simulation::new(drift);
-            // Five minutes, long enough for 500 ppm to add 150 ms without correction.
-            simulation.stream(15_000, 0, |_| Fate::Arrives(0.0));
+    fn follows_clock_drift(drift: f64) {
+        let mut simulation = Simulation::new(drift);
+        // Five minutes, long enough for 500 ppm to add 150 ms without correction.
+        simulation.stream(15_000, 0, |_| Fate::Arrives(0.0));
 
-            // The delay stays within one output period, plus the 5 ms off the target the
-            // ratio needs to follow 500 ppm.
-            let (below, above) = simulation.distance_from_target(60.0);
-            let counts = simulation.playout.counts();
-            assert_that!(below, ge(-20.0), "{drift} ppm");
-            assert_that!(above, le(20.0), "{drift} ppm");
-            assert_that!(counts.underruns, eq(0), "{drift} ppm");
-            assert_that!(counts.skipped, eq(0), "{drift} ppm");
-        }
+        // The delay stays within one output period, plus the 5 ms off the target the
+        // ratio needs to follow 500 ppm.
+        let (below, above) = simulation.distance_from_target(60.0);
+        let counts = simulation.playout.counts();
+        assert_that!(below, ge(-20.0));
+        assert_that!(above, le(20.0));
+        assert_that!(counts.underruns, eq(0));
+        assert_that!(counts.skipped, eq(0));
+    }
+
+    // One test for each drift, so that they run beside each other: each takes long.
+
+    #[test]
+    fn a_clock_500_ppm_slow_is_followed_without_gaps_or_skips() {
+        follows_clock_drift(-500.0);
+    }
+
+    #[test]
+    fn a_clock_100_ppm_slow_is_followed_without_gaps_or_skips() {
+        follows_clock_drift(-100.0);
+    }
+
+    #[test]
+    fn a_clock_100_ppm_fast_is_followed_without_gaps_or_skips() {
+        follows_clock_drift(100.0);
+    }
+
+    #[test]
+    fn a_clock_500_ppm_fast_is_followed_without_gaps_or_skips() {
+        follows_clock_drift(500.0);
     }
 
     /// Jitter of up to 30 ms plays without gaps at a bounded delay.
