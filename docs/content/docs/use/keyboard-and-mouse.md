@@ -59,6 +59,20 @@ A click always lands where you see it.
 From other computers, and while a TV shows the picture, the picture has the other computer's pointer in it, a moment behind yours.
 Then too, a click lands at your own one.
 
+### Scrolling
+
+Directly to a computer, a page there glides as it does on your own one, with a touchpad and with a wheel that turns in fine steps.
+When you let go of the touchpad and your system scrolls on for a moment, as macOS and Windows do, the other computer does the same, and stops when you touch it again.
+
+The viewer sends each scroll as soon as the connection can take it.
+If scrolls have to wait, the viewer adds them up and sends them before the next pointer move, click or key press.
+
+The viewer saves partial steps between scrolls when the other computer takes only whole wheel notches.
+This happens with a JetKVM, a Linux computer with X11 or OS Services 1.0.0 and earlier.
+
+If the other computer runs Linux, turning on natural scrolling for its mouse reverses the direction again.
+A few Windows programs ignore scrolls of less than one notch.
+
 ### From a Mac
 
 <kbd>Command</kbd> is the other computer's <kbd>Ctrl</kbd>, and <kbd>Control</kbd> is its Windows or Super key.

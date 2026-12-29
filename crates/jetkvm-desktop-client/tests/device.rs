@@ -664,7 +664,7 @@ async fn a_newer_service_is_understood() -> googletest::Result<()> {
         .clone();
     let keyboard_alone = GuestInput {
         keyboard: true,
-        mouse: false,
+        ..GuestInput::default()
     };
     expect_that!(video.guest_input, some(eq(keyboard_alone)));
     expect_that!(video.guest_clipboard, none());

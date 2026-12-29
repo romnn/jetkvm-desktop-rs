@@ -146,12 +146,15 @@ pub struct GuestFile {
 
 /// Which input OS Services takes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(default)]
+#[serde(rename_all = "camelCase", default)]
 pub struct GuestInput {
     /// Whether it types what the viewer does.
     pub keyboard: bool,
     /// Whether it moves the pointer.
     pub mouse: bool,
+    /// Whether it scrolls by less than a notch, as a
+    /// [`Scroll`](crate::hid::ClientMessage::Scroll) says.
+    pub fine_wheel: bool,
 }
 
 impl VideoState {

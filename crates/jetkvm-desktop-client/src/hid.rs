@@ -18,6 +18,8 @@ const TYPE_WHEEL_REPORT: u8 = 0x04;
 const TYPE_KEYPRESS_REPORT: u8 = 0x05;
 const TYPE_KEYPRESS_KEEP_ALIVE: u8 = 0x09;
 const TYPE_TYPE_TEXT: u8 = 0x0A;
+/// Only OS Services itself takes it, once it said so.
+const TYPE_SCROLL_REPORT: u8 = 0x80;
 const TYPE_KEYBOARD_LED_STATE: u8 = 0x32;
 const TYPE_KEYDOWN_STATE: u8 = 0x33;
 const TYPE_KEYBOARD_MACRO_STATE: u8 = 0x34;
@@ -157,6 +159,16 @@ pub enum ClientMessage {
         /// Horizontal notches; positive scrolls right.
         horizontal: i8,
     },
+    /// Scrolls by less than a notch, or by any distance.
+    ///
+    /// Only for a target whose [`GuestInput::fine_wheel`](crate::state::GuestInput::fine_wheel) says
+    /// that it takes this; a JetKVM has no such report.
+    Scroll {
+        /// The distance up, in parts of a notch, which has 120.
+        vertical: i16,
+        /// The distance to the right, in the same parts.
+        horizontal: i16,
+    },
     /// Types text on the target with the device's configured keyboard layout.
     TypeText {
         /// The text, at most 512 characters for a single message.
@@ -201,6 +213,14 @@ impl ClientMessage {
                 vertical.to_be_bytes()[0],
                 horizontal.to_be_bytes()[0],
             ],
+            Self::Scroll {
+                vertical,
+                horizontal,
+            } => {
+                let [v0, v1] = vertical.to_be_bytes();
+                let [h0, h1] = horizontal.to_be_bytes();
+                vec![TYPE_SCROLL_REPORT, v0, v1, h0, h1]
+            }
             Self::TypeText { text } => {
                 let mut bytes = Vec::with_capacity(5 + text.len());
                 bytes.push(TYPE_TYPE_TEXT);
@@ -379,6 +399,16 @@ mod tests {
             }
             .encode(),
             eq(&[0x04, 0xff, 0xff])
+        );
+
+        // An eighth of a notch up and two and a half to the left
+        assert_that!(
+            ClientMessage::Scroll {
+                vertical: 15,
+                horizontal: -300
+            }
+            .encode(),
+            eq(&[0x80, 0, 15, 0xfe, 0xd4])
         );
 
         // Text typed with the web UI's 20 ms delay

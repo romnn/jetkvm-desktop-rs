@@ -74,7 +74,7 @@ use self::computer::Known;
 pub use self::computer::{
     Acquaintance, Destination, Expected, PairError, PairOptions, PairedAt, pair,
 };
-use self::input::{HidQueue, InputState, KEEP_ALIVE_INTERVAL};
+use self::input::{HidQueue, KEEP_ALIVE_INTERVAL};
 use self::intake::Arrivals;
 pub use self::intake::{Intake, LATENCY_LOG};
 use self::statistics::Collector;
@@ -681,7 +681,6 @@ impl Session {
             channels,
             open_channels: HashSet::new(),
             hid: Arc::clone(&hid),
-            delivered: InputState::default(),
             latency_log: tracing::enabled!(target: LATENCY_LOG, tracing::Level::DEBUG),
             arrivals: Arrivals::default(),
             calls: Calls::default(),
@@ -1046,8 +1045,6 @@ struct Peer {
     open_channels: HashSet<ChannelId>,
     /// The HID reports the session's handles admitted, shared with them.
     hid: Arc<HidQueue>,
-    /// What the reports SCTP has taken leave held on the target.
-    delivered: InputState,
     /// Whether the [`LATENCY_LOG`] is on, for which the session times every access unit.
     latency_log: bool,
     /// When the packets of access units str0m has not handed over yet arrived, while the
@@ -1249,7 +1246,7 @@ impl Peer {
                     .check()
                     .map_err(|backlog| CloseReason::Disconnected(backlog.to_string())),
                 _ = keep_alive.tick(), if keys_held => {
-                    self.hid.keep_alive(&self.delivered, Instant::now());
+                    self.hid.keep_alive(Instant::now());
                     Ok(())
                 }
             };
@@ -1291,7 +1288,7 @@ impl Peer {
     /// releases, and closes the peer connection.
     async fn graceful_close(&mut self, udp: &UdpSocket, buffer: &mut [u8]) {
         if self.open_channels.contains(&self.channels.hid) {
-            self.hid.release_all(&self.delivered);
+            self.hid.release_all();
             let deadline = Instant::now() + CLOSE_DRAIN_TIMEOUT;
             while let Ok(poll_deadline) = self.drain(udp) {
                 let hid_buffered = self
@@ -1806,9 +1803,7 @@ impl Peer {
         {
             wrote |= self
                 .hid
-                .flush(&mut self.delivered, Instant::now(), |report| {
-                    channel.write(true, report)
-                })
+                .flush(Instant::now(), |report| channel.write(true, report))
                 .map_err(CloseReason::lost)?;
         }
         if self.open_channels.contains(&self.channels.rpc)
