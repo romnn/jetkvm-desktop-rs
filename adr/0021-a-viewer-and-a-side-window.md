@@ -1,6 +1,6 @@
 # 21. A viewer that shows only the picture, and a side window on a thread and device of its own
 
-**Status:** proposed, partly superseded by [ADR 29](0029-opengl-where-there-is-no-vulkan.md) and [ADR 39](0039-the-computer-says-how-long-it-encodes.md), extended by [ADR 31](0031-the-microphone-is-on-for-one-session.md) · **Date:** 2026-12-22
+**Status:** proposed, partly superseded by [ADR 29](0029-opengl-where-there-is-no-vulkan.md) and [ADR 39](0039-the-computer-says-how-long-it-encodes.md), extended by [ADR 31](0031-the-microphone-is-on-for-one-session.md), [ADR 58](0058-the-side-window-is-read-at-a-glance.md) and [ADR 59](0059-the-drawing-of-the-way.md) · **Date:** 2026-12-22
 
 Supersedes the part of [ADR 1](0001-the-app-owns-its-render-loop.md) that puts everything besides
 the picture in a small panel over it.
@@ -32,8 +32,8 @@ On the thread or the device of the picture, each of these waits would delay the 
   Another change while they show replaces them and takes its own time to read.
   What lasts is in the side window for as long as it does, with what helps.
   The button that opens the side window shows only while the pointer calls it.
-  The HUD stays a debugging aid behind `--hud`, and a shell on the target opens in the user's own
-  terminal, with `jetkvm-desktop machine terminal`.
+  The HUD stays a debugging aid for developers behind `--hud`, and no menu and no setting offers it.
+  A shell on the target opens in the user's own terminal, with `jetkvm-desktop machine terminal`.
 - **The side window has a drawing thread, a `wgpu` device and an egui context of its own.**
   No wait of it reaches the viewer.
   It draws at most 70 frames a second by its own clock and presents with `Mailbox` where the surface

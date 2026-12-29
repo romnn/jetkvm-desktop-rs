@@ -1,6 +1,6 @@
 # 9. Lowest latency, rock-solid reliability, on as many machines as possible
 
-**Status:** proposed · **Date:** 2026-12-19
+**Status:** proposed, extended by [ADR 55](0055-the-fastest-way-is-the-default.md) and [ADR 61](0061-releases-for-six-kinds-of-computer.md) · **Date:** 2026-12-19
 
 ## Context
 

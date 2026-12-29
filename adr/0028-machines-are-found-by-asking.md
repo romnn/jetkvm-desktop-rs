@@ -1,6 +1,6 @@
 # 28. Machines are found by asking them
 
-**Status:** proposed, partly superseded by [ADR 29](0029-opengl-where-there-is-no-vulkan.md) · **Date:** 2026-12-26
+**Status:** proposed, partly superseded by [ADR 29](0029-opengl-where-there-is-no-vulkan.md), extended by [ADR 38](0038-each-side-knows-the-other-by-its-key.md) · **Date:** 2026-12-26
 
 ## Context
 
@@ -33,9 +33,10 @@ across a tailnet, which carries no multicast.
 
 ## Consequences
 
-- A machine that is in both networks shows once for each, and one that a connection names by a host
-  name of the local network shows a second time under its IP address: before a login, a JetKVM says
-  nothing that tells which one it is.
+- A JetKVM that is in both networks shows once for each, and one that a connection names by a host
+  name of the local network shows a second time under its IP address: before a login, it says nothing
+  that tells which one it is.
+  A computer with OS Services says its key, and shows once.
 - A JetKVM in another subnet, or a computer at another port, needs its address typed in or a
   connection in the settings file.
 - macOS asks for the Local Network permission as soon as the search starts.
