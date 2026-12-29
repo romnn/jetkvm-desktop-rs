@@ -1,9 +1,9 @@
 //! The X11 selection owner lists the types it offers.
 //! The server tells us if the owner changed while this crate read the content.
 
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use wl_clipboard_rs::paste::ClipboardType;
 use x11rb::connection::Connection as _;
 use x11rb::errors::ReplyOrIdError;
@@ -66,7 +66,7 @@ pub fn read(kind: ClipboardType, secrets: bool) -> Result<Held, Error> {
                     None
                 };
                 owner.check_unchanged()?;
-                return Ok(classify_text(Some(plain), html).unwrap_or(Held::Other));
+                return Ok(classify_text(plain, html));
             }
             PlainRead::Text(_) => {}
         }
@@ -319,11 +319,34 @@ impl Owner {
         Ok(list.value32().ok_or(Error::Unmarked)?.collect())
     }
 
+    fn next_event(&self, deadline: Instant) -> Result<Event, Error> {
+        loop {
+            if let Some(event) = self.connection.poll_for_event().map_err(desktop)? {
+                return Ok(event);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Error::Silent);
+            }
+            let left = Timespec::try_from(left).map_err(desktop)?;
+            let ready = match poll(
+                &mut [PollFd::new(self.connection.stream(), PollFlags::IN)],
+                Some(&left),
+            ) {
+                Err(rustix::io::Errno::INTR) => continue,
+                ready => ready.map_err(desktop)?,
+            };
+            if ready == 0 {
+                return Err(Error::Silent);
+            }
+        }
+    }
+
     fn wait_for_targets(&self) -> Result<(), Error> {
         let deadline = Instant::now() + PATIENCE;
-        while Instant::now() < deadline {
-            match self.connection.poll_for_event().map_err(desktop)? {
-                Some(Event::SelectionNotify(answer))
+        loop {
+            match self.next_event(deadline)? {
+                Event::SelectionNotify(answer)
                     if answer.selection == self.selection
                         && answer.target == self.atoms.targets =>
                 {
@@ -332,12 +355,10 @@ impl Owner {
                     }
                     return Ok(());
                 }
-                Some(Event::XfixesSelectionNotify(_)) => return Err(Error::Changed),
-                Some(_) => {}
-                None => thread::sleep(Duration::from_millis(1)),
+                Event::XfixesSelectionNotify(_) => return Err(Error::Changed),
+                _ => {}
             }
         }
-        Err(Error::Silent)
     }
 
     fn read_plain(
@@ -385,12 +406,8 @@ impl Owner {
 
         let mut incr_property = None;
         let mut buffer = TransferBuffer::new(max_bytes);
-        while Instant::now() < deadline {
-            let Some(event) = connection.poll_for_event().map_err(desktop)? else {
-                thread::sleep(Duration::from_millis(1));
-                continue;
-            };
-            match event {
+        loop {
+            match self.next_event(deadline)? {
                 Event::XfixesSelectionNotify(_) => return Err(Error::Changed),
                 Event::SelectionNotify(answer)
                     if answer.selection == *selection && answer.target == target =>
@@ -414,13 +431,13 @@ impl Owner {
                         .reply()
                         .map_err(desktop)?;
                     if reply.type_ == atoms.incr {
-                        // Delete explicitly if bytes remained, and flush so the owner starts sending chunks.
+                        // Delete explicitly if bytes remained so the owner starts sending chunks.
                         if reply.bytes_after > 0 {
                             connection
                                 .delete_property(*window, answer.property)
                                 .map_err(desktop)?;
+                            connection.flush().map_err(desktop)?;
                         }
-                        connection.flush().map_err(desktop)?;
                         incr_property = Some(answer.property);
                         continue;
                     }
@@ -443,7 +460,6 @@ impl Owner {
                         .map_err(desktop)?
                         .reply()
                         .map_err(desktop)?;
-                    connection.flush().map_err(desktop)?;
                     if let IncrStep::Done(data) =
                         buffer.push_incr_chunk(reply.value_len, reply.bytes_after, &reply.value)
                     {
@@ -453,7 +469,6 @@ impl Owner {
                 _ => {}
             }
         }
-        Err(Error::Silent)
     }
 
     /// Checks that nobody else copied anything up to now.

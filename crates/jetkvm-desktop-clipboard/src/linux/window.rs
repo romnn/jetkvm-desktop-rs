@@ -16,7 +16,7 @@ use wayland_client::protocol::wl_data_source::WlDataSource;
 use wayland_client::protocol::wl_keyboard;
 use wayland_client::{Connection, Dispatch, Proxy as _, QueueHandle};
 
-use super::wayland::{PLAIN, Transfer, classify_types, offered};
+use super::wayland::{PLAIN, Transfer, classify_types, offered, offered_image};
 use super::{HTML, PATIENCE, PNG, desktop};
 use crate::{Content, Error, Held, Offered, Version, check_content_size};
 
@@ -61,13 +61,22 @@ type SendRequest = Box<dyn Fn(Request) -> Result<(), Error> + Send + Sync>;
 /// A clipboard call runs after the selection events that preceded it.
 pub struct Request(Action);
 
+struct Received {
+    version: Version,
+    transfer: Transfer<PipeReader>,
+}
+
 enum Action {
     Peek {
         reply: SyncSender<Result<Offered, Error>>,
     },
     Read {
         secrets: bool,
-        reply: SyncSender<Result<Option<Transfer<PipeReader>>, Error>>,
+        reply: SyncSender<Result<Option<Received>, Error>>,
+    },
+    ReadImage {
+        version: Version,
+        reply: SyncSender<Result<Option<PipeReader>, Error>>,
     },
     Copy {
         content: Arc<Content>,
@@ -176,7 +185,9 @@ impl Clipboard {
     /// Returns [`Error`] if focus left or the owner failed to supply its content.
     pub fn read(&self, secrets: bool) -> Result<Held, Error> {
         match self.call(|reply| Action::Read { secrets, reply })? {
-            Some(transfer) => transfer.finish(),
+            Some(Received { version, transfer }) => {
+                transfer.finish_or_image(|| self.call(|reply| Action::ReadImage { version, reply }))
+            }
             None => Ok(Held::Nothing),
         }
     }
@@ -282,6 +293,11 @@ impl Selection {
                 // The paste may already have expired.
                 drop(reply.send(result));
             }
+            Action::ReadImage { version, reply } => {
+                let result = self.receive_image(*version);
+                // The paste may already have expired.
+                drop(reply.send(result));
+            }
             Action::Copy {
                 content,
                 version,
@@ -329,19 +345,36 @@ impl Selection {
         Ok(classify_types(&self.types))
     }
 
-    fn receive(&self, secrets: bool) -> Result<Option<Transfer<PipeReader>>, Error> {
+    fn receive(&self, secrets: bool) -> Result<Option<Received>, Error> {
         if matches!(self.focus, Focus::Away | Focus::Offered) {
             return Err(Error::Changed);
         }
         let Some(offer) = &self.offer else {
             return Ok(None);
         };
-        offered(&self.types, secrets, |format| {
+        let version = self.clipboard.version();
+        let transfer = offered(&self.types, secrets, |format| {
             let (reader, writer) = std::io::pipe().map_err(desktop)?;
             offer.receive(format.to_owned(), writer.as_fd());
             Ok(reader)
-        })
-        .map(Some)
+        })?;
+        Ok(Some(Received { version, transfer }))
+    }
+
+    fn receive_image(&self, version: Version) -> Result<Option<PipeReader>, Error> {
+        if matches!(self.focus, Focus::Away | Focus::Offered) || self.clipboard.version() != version
+        {
+            return Err(Error::Changed);
+        }
+        let Some(offer) = &self.offer else {
+            return Ok(None);
+        };
+        let Some(format) = offered_image(&self.types) else {
+            return Ok(None);
+        };
+        let (reader, writer) = std::io::pipe().map_err(desktop)?;
+        offer.receive(format.to_owned(), writer.as_fd());
+        Ok(Some(reader))
     }
 }
 
@@ -450,7 +483,7 @@ mod tests {
             vec![super::super::MARK.into(), "text/plain".into()],
         );
         expect_that!(selection.peek()?, eq(Offered::Secret));
-        let held = selection.receive(false)?.unwrap().finish()?;
+        let held = selection.receive(false)?.unwrap().transfer.finish()?;
         expect_that!(held == Held::Secret(None), eq(true));
         expect_that!(clipboard.version().copies, eq(1));
         let leave = |serial| wl_keyboard::Event::Leave {
@@ -519,14 +552,30 @@ mod tests {
                 return fail!("expected the focus round trip");
             };
             selection.entered(&callback.clone());
-            let held = selection.receive(false)?.unwrap().finish()?;
+            let held = selection.receive(false)?.unwrap().transfer.finish()?;
             expect_that!(held == Held::Secret(None), eq(true));
             expect_that!(clipboard.version(), eq(returned));
         }
 
         // Rich offers report their formats through peek without reading.
         let offer = WlDataOffer::inert(connection.backend().downgrade());
+        selection.select(Some(offer), vec!["text/plain".into(), "image/png".into()]);
+        expect_that!(selection.peek()?, eq(Offered::Text { html: false }));
+        let received = selection.receive(false)?.unwrap();
+        expect_that!(
+            selection.receive_image(received.version)?.is_some(),
+            eq(true)
+        );
+
+        let offer = WlDataOffer::inert(connection.backend().downgrade());
         selection.select(Some(offer), vec!["image/png".into()]);
+        expect_that!(
+            matches!(
+                selection.receive_image(received.version),
+                Err(Error::Changed)
+            ),
+            eq(true)
+        );
         expect_that!(selection.peek()?, eq(Offered::Image));
         copy(
             &mut selection,
@@ -538,7 +587,7 @@ mod tests {
         // An explicit empty selection is a change even after a transition with no offer.
         selection.select(None, Vec::new());
         expect_that!(selection.receive(false)?.is_none(), eq(true));
-        expect_that!(clipboard.version().copies, eq(3));
+        expect_that!(clipboard.version().copies, eq(4));
         Ok(())
     }
 

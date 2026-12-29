@@ -5,7 +5,9 @@ use std::time::Duration;
 
 #[cfg(target_os = "linux")]
 use jetkvm_desktop_clipboard::window;
-use jetkvm_desktop_clipboard::{Changes, Clipboard, Content, Error, Held as Read, Version};
+use jetkvm_desktop_clipboard::{
+    Changes, Clipboard, Content, Error, Held as Read, Offered, Version,
+};
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex, oneshot, watch};
 use tokio::task::block_in_place;
@@ -353,7 +355,13 @@ impl Desktop {
     async fn read(&mut self, secrets: bool) -> Result<Held, Error> {
         let mut retries = 0..RETRIES;
         loop {
-            let held = match block_in_place(|| self.open()?.read(secrets)) {
+            let held = match block_in_place(|| {
+                let clipboard = self.open()?;
+                if let Some(held) = plain_from_offer(clipboard.peek()?, secrets) {
+                    return Ok(held);
+                }
+                clipboard.read(secrets).map(Held::from)
+            }) {
                 Err(err)
                     if !matches!(err, Error::Unavailable(_) | Error::Changed)
                         && retries.next().is_some() =>
@@ -363,8 +371,18 @@ impl Desktop {
                 }
                 held => held?,
             };
-            return Ok(held.into());
+            return Ok(held);
         }
+    }
+}
+
+/// Short-circuits offers that cannot yield plain text without reading their payload.
+fn plain_from_offer(offered: Offered, secrets: bool) -> Option<Held> {
+    match offered {
+        Offered::Nothing => Some(Held::Nothing),
+        Offered::Image | Offered::Other => Some(Held::Other),
+        Offered::Secret if !secrets => Some(Held::Withheld(None)),
+        Offered::Text { .. } | Offered::Secret => None,
     }
 }
 
@@ -387,7 +405,12 @@ impl System for Backend {
         match self {
             Self::Desktop(desktop) => desktop.read(secrets).await,
             #[cfg(target_os = "linux")]
-            Self::Window(window) => block_in_place(|| window.read(secrets)).map(Held::from),
+            Self::Window(window) => block_in_place(|| {
+                if let Some(held) = plain_from_offer(window.peek()?, secrets) {
+                    return Ok(held);
+                }
+                window.read(secrets).map(Held::from)
+            }),
         }
     }
 
@@ -483,7 +506,7 @@ mod fields {
 
     use super::LocalClipboard;
     use egui::{Event, Key, accesskit};
-    use jetkvm_desktop_clipboard::{Content, Held, window};
+    use jetkvm_desktop_clipboard::{Content, Held, Offered, window};
     use tokio::sync::oneshot;
 
     #[derive(Default)]
@@ -655,12 +678,13 @@ mod fields {
             let window = window.clone();
             let version = window.version();
             self.runtime.spawn_blocking(move || {
-                let held = window.read(true);
+                let text = matches!(window.peek(), Ok(Offered::Text { .. } | Offered::Secret));
+                let held = text.then(|| window.read(true));
                 {
                     let send = send;
-                    if let Ok(
+                    if let Some(Ok(
                         Held::Content(Content::Text { plain: text, .. }) | Held::Secret(Some(text)),
-                    ) = held
+                    )) = held
                         && version == window.version()
                     {
                         let _ = send.send(text.replace("\r\n", "\n"));
@@ -804,5 +828,45 @@ mod fields {
             expect_that!(text.as_str(), eq(""));
             expect_that!(opened, eq(false));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+
+    /// Offers without shareable plain text settle from `peek()` without triggering a full read.
+    #[gtest]
+    fn plain_from_offer_skips_non_text_and_unrequested_secrets() {
+        expect_that!(
+            plain_from_offer(Offered::Nothing, false) == Some(Held::Nothing),
+            eq(true)
+        );
+        expect_that!(
+            plain_from_offer(Offered::Image, false) == Some(Held::Other),
+            eq(true)
+        );
+        expect_that!(
+            plain_from_offer(Offered::Image, true) == Some(Held::Other),
+            eq(true)
+        );
+        expect_that!(
+            plain_from_offer(Offered::Other, false) == Some(Held::Other),
+            eq(true)
+        );
+        expect_that!(
+            plain_from_offer(Offered::Secret, false) == Some(Held::Withheld(None)),
+            eq(true)
+        );
+        expect_that!(plain_from_offer(Offered::Secret, true).is_none(), eq(true));
+        expect_that!(
+            plain_from_offer(Offered::Text { html: false }, false).is_none(),
+            eq(true)
+        );
+        expect_that!(
+            plain_from_offer(Offered::Text { html: true }, false).is_none(),
+            eq(true)
+        );
     }
 }

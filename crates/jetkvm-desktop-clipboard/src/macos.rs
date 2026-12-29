@@ -128,7 +128,7 @@ fn held(clipboard: &mut arboard::Clipboard, secrets: bool) -> Result<Held, Error
             } else {
                 None
             };
-            return Ok(classify_text(Some(plain), html).unwrap_or(Held::Other));
+            return Ok(classify_text(plain, html));
         }
     }
     if !has_files(&listed) {
@@ -141,47 +141,67 @@ fn held(clipboard: &mut arboard::Clipboard, secrets: bool) -> Result<Held, Error
                 if data.len() > MAX_BYTES {
                     return Ok(Held::TooLarge);
                 }
-                let bytes = data.to_vec();
-                if pasteboard.changeCount() != before {
-                    return Err(Error::Changed);
-                }
-                return png_held(Png::from_bytes(bytes));
+                return png_held(Png::from_bytes(data.to_vec()));
             }
         }
-        if listed.iter().any(|listed| listed == TIFF) {
-            let data = pasteboard.dataForType(&NSString::from_str(TIFF));
-            if pasteboard.changeCount() != before {
-                return Err(Error::Changed);
-            }
-            if let Some(data) = data {
-                // Check header dimensions before `arboard` decodes pixels.
-                let rep = NSBitmapImageRep::imageRepWithData(&data).ok_or(Error::Damaged)?;
-                let (width, height) = (rep.pixelsWide(), rep.pixelsHigh());
-                if width <= 0 || height <= 0 {
-                    return Err(Error::Damaged);
-                }
-                let Ok(width) = u32::try_from(width) else {
-                    return Ok(Held::TooLarge);
-                };
-                let Ok(height) = u32::try_from(height) else {
-                    return Ok(Held::TooLarge);
-                };
-                match picture::check_dimensions(width, height) {
-                    Ok(()) => {}
-                    Err(Error::TooLarge) => return Ok(Held::TooLarge),
-                    Err(err) => return Err(err),
-                }
-                let image = if_there(clipboard.get_image());
-                if pasteboard.changeCount() != before {
-                    return Err(Error::Changed);
-                }
-                if let Some(image) = image? {
-                    return png_held(picture::encode_png(&image));
-                }
-            }
+        if listed.iter().any(|listed| listed == TIFF)
+            && let Some(held) = read_tiff(&pasteboard, clipboard, || {
+                pasteboard.changeCount() == before
+            })?
+        {
+            return Ok(held);
         }
     }
     Ok(Held::Other)
+}
+
+enum Tiff {
+    Missing,
+    TooLarge,
+    Ready,
+}
+
+fn read_tiff(
+    pasteboard: &NSPasteboard,
+    clipboard: &mut arboard::Clipboard,
+    unchanged: impl Fn() -> bool,
+) -> Result<Option<Held>, Error> {
+    // Release the TIFF bytes and bitmap rep before `arboard` decodes pixels.
+    let tiff = autoreleasepool(|_| {
+        let data = pasteboard.dataForType(&NSString::from_str(TIFF));
+        if !unchanged() {
+            return Err(Error::Changed);
+        }
+        let Some(data) = data else {
+            return Ok(Tiff::Missing);
+        };
+        let rep = NSBitmapImageRep::imageRepWithData(&data).ok_or(Error::Damaged)?;
+        let (width, height) = (rep.pixelsWide(), rep.pixelsHigh());
+        if width <= 0 || height <= 0 {
+            return Err(Error::Damaged);
+        }
+        let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height)) else {
+            return Ok(Tiff::TooLarge);
+        };
+        match picture::check_dimensions(width, height) {
+            Ok(()) => Ok(Tiff::Ready),
+            Err(Error::TooLarge) => Ok(Tiff::TooLarge),
+            Err(err) => Err(err),
+        }
+    })?;
+    match tiff {
+        Tiff::Missing => Ok(None),
+        Tiff::TooLarge => Ok(Some(Held::TooLarge)),
+        Tiff::Ready => {
+            let image = if_there(clipboard.get_image());
+            if !unchanged() {
+                return Err(Error::Changed);
+            }
+            image?
+                .map(|image| png_held(picture::encode_png(&image)))
+                .transpose()
+        }
+    }
 }
 
 /// The count of the pasteboard, which tells nobody of a change.

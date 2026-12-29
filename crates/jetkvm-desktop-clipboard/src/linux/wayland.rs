@@ -75,20 +75,14 @@ pub fn read(selection: ClipboardType, secrets: bool) -> Result<Held, Error> {
                             .then(|| decode_html(&bytes))
                             .flatten()
                     });
-                return Ok(classify_text(Some(plain), html).unwrap_or(Held::Other));
+                return Ok(classify_text(plain, html));
             }
             BoundedText::Text(_) => {}
         }
     }
-    if find_mime(&mime_types, URI_LIST).is_none()
-        && let Some(format) = find_mime(&mime_types, PNG)
-    {
+    if let Some(format) = offered_image(&mime_types) {
         let mut pipe = offer.receive(format).map_err(desktop)?;
-        let bytes = read_from(&mut pipe, MAX_BYTES, deadline)?;
-        if bytes.len() > MAX_BYTES {
-            return Ok(Held::TooLarge);
-        }
-        return png_held(Png::from_bytes(bytes));
+        return read_png(&mut pipe, deadline);
     }
     Ok(Held::Other)
 }
@@ -103,10 +97,18 @@ pub(super) fn classify_types(types: &[String]) -> Offered {
             html: find_mime(types, HTML).is_some(),
         };
     }
-    if find_mime(types, PNG).is_some() && find_mime(types, URI_LIST).is_none() {
+    if offered_image(types).is_some() {
         return Offered::Image;
     }
     Offered::Other
+}
+
+/// Returns the offered PNG format unless the copy is marked secret or carries a file list.
+pub(super) fn offered_image(types: &[String]) -> Option<&str> {
+    if types.iter().any(|offered| offered == MARK) || find_mime(types, URI_LIST).is_some() {
+        return None;
+    }
+    find_mime(types, PNG)
 }
 
 /// Both Wayland protocols must check the mark before asking the same offer for any data.
@@ -126,11 +128,14 @@ pub(super) fn offered<P>(
     if let Some(plain_format) = find_plain(types) {
         let plain = receive(plain_format)?;
         let html = find_mime(types, HTML).map(&mut receive).transpose()?;
-        return Ok(Transfer::Text { plain, html });
+        let has_image = offered_image(types).is_some();
+        return Ok(Transfer::Text {
+            plain,
+            html,
+            has_image,
+        });
     }
-    if find_mime(types, URI_LIST).is_none()
-        && let Some(png_format) = find_mime(types, PNG)
-    {
+    if let Some(png_format) = offered_image(types) {
         return Ok(Transfer::Image(receive(png_format)?));
     }
     Ok(Transfer::Other)
@@ -139,13 +144,25 @@ pub(super) fn offered<P>(
 /// The owner can take seconds to write, so only the reader waits for the pipes.
 pub(super) enum Transfer<P> {
     Secret(Option<P>),
-    Text { plain: P, html: Option<P> },
+    Text {
+        plain: P,
+        html: Option<P>,
+        has_image: bool,
+    },
     Image(P),
     Other,
 }
 
 impl<P: Read + AsFd> Transfer<P> {
+    #[cfg(test)]
     pub(super) fn finish(self) -> Result<Held, Error> {
+        self.finish_or_image(|| Ok(None))
+    }
+
+    pub(super) fn finish_or_image(
+        self,
+        receive_image: impl FnOnce() -> Result<Option<P>, Error>,
+    ) -> Result<Held, Error> {
         let deadline = Instant::now() + PATIENCE;
         match self {
             Self::Secret(pipe) => {
@@ -154,9 +171,19 @@ impl<P: Read + AsFd> Transfer<P> {
                     .transpose()?;
                 Ok(classify_secret(plain.and_then(BoundedText::into_string)))
             }
-            Self::Text { mut plain, html } => match read_text(&mut plain, MAX_BYTES, deadline)? {
+            Self::Text {
+                mut plain,
+                html,
+                has_image,
+            } => match read_text(&mut plain, MAX_BYTES, deadline)? {
                 BoundedText::TooLarge => Ok(Held::TooLarge),
-                BoundedText::Text(plain) if plain.is_empty() => Ok(Held::Other),
+                BoundedText::Text(plain) if plain.is_empty() => {
+                    drop(html);
+                    if has_image && let Some(mut pipe) = receive_image()? {
+                        return read_png(&mut pipe, deadline);
+                    }
+                    Ok(Held::Other)
+                }
                 BoundedText::Text(plain) => {
                     let remaining = MAX_BYTES - plain.len();
                     let html = html.filter(|_| remaining > 0).and_then(|mut pipe| {
@@ -167,19 +194,21 @@ impl<P: Read + AsFd> Transfer<P> {
                             .then(|| decode_html(&bytes))
                             .flatten()
                     });
-                    Ok(classify_text(Some(plain), html).unwrap_or(Held::Other))
+                    Ok(classify_text(plain, html))
                 }
             },
-            Self::Image(mut pipe) => {
-                let bytes = read_from(&mut pipe, MAX_BYTES, deadline)?;
-                if bytes.len() > MAX_BYTES {
-                    return Ok(Held::TooLarge);
-                }
-                png_held(Png::from_bytes(bytes))
-            }
+            Self::Image(mut pipe) => read_png(&mut pipe, deadline),
             Self::Other => Ok(Held::Other),
         }
     }
+}
+
+fn read_png(pipe: &mut (impl Read + AsFd), deadline: Instant) -> Result<Held, Error> {
+    let bytes = read_from(pipe, MAX_BYTES, deadline)?;
+    if bytes.len() > MAX_BYTES {
+        return Ok(Held::TooLarge);
+    }
+    png_held(Png::from_bytes(bytes))
 }
 
 pub fn watch(tell: impl Fn() + Send + 'static) -> Result<Watch, Error> {
@@ -554,6 +583,35 @@ mod tests {
             copy
         };
         expect_that!(copy.finish()? == Held::TooLarge, eq(true));
+
+        // Empty plain text alongside image/png falls through to the picture.
+        let png = tiny_png();
+        let types = ["text/plain", "image/png"].map(str::to_owned);
+        let (plain_r, plain_w) = std::io::pipe()?;
+        drop(plain_w);
+        let mut plain_r = Some(plain_r);
+        let transfer = offered(&types, false, |format| {
+            expect_that!(format, eq("text/plain"));
+            plain_r.take().ok_or(Error::Unmarked)
+        })?;
+        let held = transfer.finish_or_image(|| {
+            let (png_r, mut png_w) = std::io::pipe().map_err(desktop)?;
+            png_w.write_all(&png).map_err(desktop)?;
+            Ok(Some(png_r))
+        })?;
+        expect_that!(
+            held == Held::Content(Content::Image(Png::from_bytes(png)?)),
+            eq(true)
+        );
+
+        // Empty plain text alongside text/uri-list and image/png does not fall through to the icon.
+        let types = ["text/plain", "text/uri-list", "image/png"].map(str::to_owned);
+        let (plain_r, plain_w) = std::io::pipe()?;
+        drop(plain_w);
+        let mut plain_r = Some(plain_r);
+        let transfer = offered(&types, false, |_| plain_r.take().ok_or(Error::Unmarked))?;
+        let held = transfer.finish_or_image(|| Err(Error::Unmarked))?;
+        expect_that!(held == Held::Other, eq(true));
         Ok(())
     }
 

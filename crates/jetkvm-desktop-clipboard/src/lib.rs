@@ -31,6 +31,10 @@ pub const MAX_PIXELS: u64 = 16 << 20;
 /// A secret copy is only ever handed out as short plain text, never over a bulk channel.
 const LARGEST_SECRET: usize = 64 << 10;
 
+/// Room above [`MAX_BYTES`] for the Windows `CF_HTML` header and wrapper around the fragment.
+#[cfg(any(windows, test))]
+const HTML_HEADER_SLACK: usize = 64 << 10;
+
 /// What the clipboard offers, seen from its formats without reading any data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Offered {
@@ -258,13 +262,15 @@ fn classify_secret(plain: Option<String>) -> Held {
 }
 
 /// Classifies unmarked text, dropping empty or oversized HTML while keeping plain text.
-fn classify_text(plain: Option<String>, html: Option<String>) -> Option<Held> {
-    let plain = plain.filter(|text| !text.is_empty())?;
+fn classify_text(plain: String, html: Option<String>) -> Held {
+    if plain.is_empty() {
+        return Held::Other;
+    }
     if plain.len() > MAX_BYTES {
-        return Some(Held::TooLarge);
+        return Held::TooLarge;
     }
     let html = html.filter(|html| !html.is_empty() && plain.len() + html.len() <= MAX_BYTES);
-    Some(Held::Content(Content::Text { plain, html }))
+    Held::Content(Content::Text { plain, html })
 }
 
 /// Turns a PNG validation or encoding result into a [`Held`] outcome.
@@ -279,7 +285,7 @@ fn png_held(png: Result<Png, Error>) -> Result<Held, Error> {
 /// Decodes `text/html` bytes from UTF-8 (with optional BOM) or UTF-16LE/BE with BOM.
 #[cfg(any(target_os = "linux", test))]
 fn decode_html(bytes: &[u8]) -> Option<String> {
-    let decoded = if let Some(rest) = bytes.strip_prefix(&[0xff, 0xfe]) {
+    let mut decoded = if let Some(rest) = bytes.strip_prefix(&[0xff, 0xfe]) {
         decode_utf16(rest, u16::from_le_bytes)?
     } else if let Some(rest) = bytes.strip_prefix(&[0xfe, 0xff]) {
         decode_utf16(rest, u16::from_be_bytes)?
@@ -287,8 +293,8 @@ fn decode_html(bytes: &[u8]) -> Option<String> {
         let rest = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
         std::str::from_utf8(rest).ok()?.to_owned()
     };
-    let trimmed = decoded.trim_end_matches('\0');
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    decoded.truncate(decoded.trim_end_matches('\0').len());
+    (!decoded.is_empty()).then_some(decoded)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -300,6 +306,60 @@ fn decode_utf16(bytes: &[u8], from_bytes: fn([u8; 2]) -> u16) -> Option<String> 
     char::decode_utf16(chunks.iter().copied().map(from_bytes))
         .collect::<Result<String, _>>()
         .ok()
+}
+
+/// Extracts the UTF-8 HTML fragment from a Windows `CF_HTML` clipboard payload.
+#[cfg(any(windows, test))]
+fn parse_cf_html(bytes: &[u8]) -> Option<&str> {
+    let mut start_fragment = None;
+    let mut end_fragment = None;
+    let mut offset = 0;
+
+    while offset < bytes.len() && offset < HTML_HEADER_SLACK {
+        if start_fragment.is_some_and(|start| offset >= start) {
+            break;
+        }
+        let rest = bytes.get(offset..)?;
+        let line_len = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+        let line = rest.get(..line_len)?;
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            break;
+        };
+        let key = line.get(..colon)?;
+        if key.is_empty()
+            || !key
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+        {
+            break;
+        }
+        let value = line.get(colon + 1..)?;
+        if key.eq_ignore_ascii_case(b"StartFragment") {
+            start_fragment = parse_cf_html_offset(value);
+        } else if key.eq_ignore_ascii_case(b"EndFragment") {
+            end_fragment = parse_cf_html_offset(value);
+        }
+        offset += line_len + usize::from(line_len < rest.len());
+    }
+
+    let start = start_fragment?;
+    let end = end_fragment?;
+    if start < offset || start >= end {
+        return None;
+    }
+    let fragment = bytes.get(start..end)?;
+    let html = std::str::from_utf8(fragment).ok()?.trim_end_matches('\0');
+    (!html.is_empty()).then_some(html)
+}
+
+#[cfg(any(windows, test))]
+fn parse_cf_html_offset(value: &[u8]) -> Option<usize> {
+    let text = std::str::from_utf8(value).ok()?.trim();
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
 }
 
 /// Returns `None` for what `arboard` finds in no form that it knows.
@@ -319,58 +379,59 @@ mod tests {
     #[gtest]
     fn text_and_secret_classification_enforces_limits() {
         // Unmarked plain text and longer text up to MAX_BYTES
-        let plain = || Some("text".to_owned());
+        let plain = || "text".to_owned();
         expect_that!(
-            classify_text(plain(), None) == Some(Held::Content(Content::plain("text"))),
+            classify_text(plain(), None) == Held::Content(Content::plain("text")),
             eq(true)
         );
         let long = "a".repeat(LARGEST_SECRET + 1024);
         expect_that!(
-            classify_text(Some(long.clone()), None) == Some(Held::Content(Content::plain(long))),
+            classify_text(long.clone(), None) == Held::Content(Content::plain(long)),
             eq(true)
         );
 
         // Formatted text carries both plain and HTML; oversized HTML drops HTML and keeps plain
         expect_that!(
             classify_text(plain(), Some("<b>text</b>".into()))
-                == Some(Held::Content(Content::Text {
+                == Held::Content(Content::Text {
                     plain: "text".into(),
                     html: Some("<b>text</b>".into()),
-                })),
+                }),
             eq(true)
         );
         let huge_html = "b".repeat(MAX_BYTES);
         expect_that!(
             classify_text(plain(), Some(huge_html))
-                == Some(Held::Content(Content::Text {
+                == Held::Content(Content::Text {
                     plain: "text".into(),
                     html: None,
-                })),
+                }),
             eq(true)
         );
         expect_that!(
             classify_text(plain(), Some(String::new()))
-                == Some(Held::Content(Content::Text {
+                == Held::Content(Content::Text {
                     plain: "text".into(),
                     html: None,
-                })),
+                }),
             eq(true)
         );
 
         // Plain text above MAX_BYTES is too large; empty plain falls through
         expect_that!(
-            classify_text(Some("a".repeat(MAX_BYTES + 1)), None) == Some(Held::TooLarge),
+            classify_text("a".repeat(MAX_BYTES + 1), None) == Held::TooLarge,
             eq(true)
         );
-        for empty in [None, Some(String::new())] {
-            expect_that!(
-                classify_text(empty, Some("<b>x</b>".into())).is_none(),
-                eq(true)
-            );
-        }
+        expect_that!(
+            classify_text(String::new(), Some("<b>x</b>".into())) == Held::Other,
+            eq(true)
+        );
 
         // Marked copies stay secrets and cap revealed plain text at 64 KiB
-        expect_that!(classify_secret(plain()) == Held::Secret(plain()), eq(true));
+        expect_that!(
+            classify_secret(Some(plain())) == Held::Secret(Some(plain())),
+            eq(true)
+        );
         expect_that!(
             classify_secret(Some(String::new())) == Held::Secret(None),
             eq(true)
@@ -406,5 +467,77 @@ mod tests {
         expect_that!(decode_html(&[0xff, 0xfe, b'a']), none());
         expect_that!(decode_html(b""), none());
         expect_that!(decode_html(b"\0"), none());
+    }
+
+    /// Windows `CF_HTML` extracts only the fragment slice and rejects malformed offsets.
+    #[gtest]
+    fn cf_html_extracts_fragment_without_reading_slack_or_leaking_headers() {
+        let build = |source_url: &str, prefix: &str, fragment: &str, suffix: &str| {
+            let dummy = format!(
+                "Version:0.9\r\n\
+                 StartHTML:{:010}\r\n\
+                 EndHTML:{:010}\r\n\
+                 StartFragment:{:010}\r\n\
+                 EndFragment:{:010}\r\n\
+                 {source_url}",
+                0, 0, 0, 0
+            );
+            let start_html = dummy.len();
+            let start_fragment = start_html + prefix.len();
+            let end_fragment = start_fragment + fragment.len();
+            let end_html = end_fragment + suffix.len();
+            format!(
+                "Version:0.9\r\n\
+                 StartHTML:{start_html:010}\r\n\
+                 EndHTML:{end_html:010}\r\n\
+                 StartFragment:{start_fragment:010}\r\n\
+                 EndFragment:{end_fragment:010}\r\n\
+                 {source_url}{prefix}{fragment}{suffix}"
+            )
+            .into_bytes()
+        };
+
+        // Standard CF_HTML with SourceURL and uninitialized non-UTF-8 slack past EndHTML
+        let mut standard = build(
+            "SourceURL:https://example.invalid/private\r\n",
+            "<html><body><!--StartFragment-->",
+            "<b>hello</b>",
+            "<!--EndFragment--></body></html>",
+        );
+        standard.extend_from_slice(&[0x00, 0xff, 0xfe, 0x80]);
+        expect_that!(parse_cf_html(&standard), some(eq("<b>hello</b>")));
+
+        // Whitespace after ':' and a fragment starting immediately after the header with ':'
+        let fragment = b"Note: ok!";
+        let start = "Version:0.9\r\nStartFragment: 0000000000\r\nEndFragment: 0000000000\r\n".len();
+        let mut immediate = format!(
+            "Version:0.9\r\nStartFragment: {start:010}\r\nEndFragment: {:010}\r\n",
+            start + fragment.len()
+        )
+        .into_bytes();
+        immediate.extend_from_slice(fragment);
+        expect_that!(parse_cf_html(&immediate), some(eq("Note: ok!")));
+
+        // EndFragment past the buffer is rejected safely
+        let past_end =
+            b"Version:0.9\r\nStartFragment:0000000065\r\nEndFragment:0000099999\r\n<b>x</b>";
+        expect_that!(parse_cf_html(past_end), none());
+
+        // Zero or header-overlapping StartFragment never leaks headers or SourceURL
+        let zero_start = b"Version:0.9\r\nEndFragment:0000000090\r\nStartFragment:0000000000\r\nSourceURL:https://secret.invalid\r\n<b>x</b>";
+        expect_that!(parse_cf_html(zero_start), none());
+        let in_header = b"Version:0.9\r\nStartFragment:0000000013\r\nEndFragment:0000000090\r\nSourceURL:https://secret.invalid\r\n<b>x</b>";
+        expect_that!(parse_cf_html(in_header), none());
+
+        // Missing offsets, inverted bounds, invalid UTF-8 in fragment, or NUL-only fragment
+        expect_that!(parse_cf_html(b"Version:0.9\r\n<b>x</b>"), none());
+        let inverted =
+            b"Version:0.9\r\nStartFragment:0000000070\r\nEndFragment:0000000065\r\n<b>hello</b>";
+        expect_that!(parse_cf_html(inverted), none());
+        let bad_utf8 =
+            b"Version:0.9\r\nStartFragment:0000000063\r\nEndFragment:0000000065\r\n\xff\xfe";
+        expect_that!(parse_cf_html(bad_utf8), none());
+        let nul_only = b"Version:0.9\r\nStartFragment:0000000063\r\nEndFragment:0000000065\r\n\0\0";
+        expect_that!(parse_cf_html(nul_only), none());
     }
 }

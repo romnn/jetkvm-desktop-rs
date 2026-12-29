@@ -88,7 +88,6 @@ pub(crate) fn check_dimensions(width: u32, height: u32) -> Result<(), Error> {
 
 /// Decodes `png` into 8-bit RGBA pixels for `arboard`, checking limits before allocating pixels.
 pub(crate) fn decode_png(png: &Png) -> Result<arboard::ImageData<'static>, Error> {
-    check_dimensions(png.width, png.height)?;
     let mut decoder = png::Decoder::new_with_limits(
         Cursor::new(&png.bytes),
         png::Limits {
@@ -99,11 +98,6 @@ pub(crate) fn decode_png(png: &Png) -> Result<arboard::ImageData<'static>, Error
     decoder.set_transformations(
         png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA,
     );
-    let info = decoder
-        .read_header_info()
-        .map_err(|err| decode_error(&err))?;
-    let (width, height) = (info.width, info.height);
-    check_dimensions(width, height)?;
     let mut reader = decoder.read_info().map_err(|err| decode_error(&err))?;
     let buffer_size = reader
         .output_buffer_size()
@@ -113,7 +107,10 @@ pub(crate) fn decode_png(png: &Png) -> Result<arboard::ImageData<'static>, Error
     let frame = reader
         .next_frame(&mut raw)
         .map_err(|err| decode_error(&err))?;
-    if frame.width != width || frame.height != height || frame.bit_depth != png::BitDepth::Eight {
+    if frame.width != png.width
+        || frame.height != png.height
+        || frame.bit_depth != png::BitDepth::Eight
+    {
         return Err(Error::Damaged);
     }
     let used = frame.buffer_size();
@@ -133,13 +130,13 @@ pub(crate) fn decode_png(png: &Png) -> Result<arboard::ImageData<'static>, Error
         }
         _ => return Err(Error::Damaged),
     };
-    let expected =
-        usize::try_from(u64::from(width) * u64::from(height) * 4).map_err(|_| Error::TooLarge)?;
+    let expected = usize::try_from(u64::from(png.width) * u64::from(png.height) * 4)
+        .map_err(|_| Error::TooLarge)?;
     if bytes.len() != expected {
         return Err(Error::Damaged);
     }
-    let width = usize::try_from(width).map_err(|_| Error::TooLarge)?;
-    let height = usize::try_from(height).map_err(|_| Error::TooLarge)?;
+    let width = usize::try_from(png.width).map_err(|_| Error::TooLarge)?;
+    let height = usize::try_from(png.height).map_err(|_| Error::TooLarge)?;
     Ok(arboard::ImageData {
         width,
         height,
@@ -150,6 +147,11 @@ pub(crate) fn decode_png(png: &Png) -> Result<arboard::ImageData<'static>, Error
 /// Encodes 8-bit RGBA pixels from `arboard` into a bounded [`Png`].
 #[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn encode_png(image: &arboard::ImageData<'_>) -> Result<Png, Error> {
+    encode_png_within(image, MAX_BYTES)
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn encode_png_within(image: &arboard::ImageData<'_>, limit: usize) -> Result<Png, Error> {
     let width = u32::try_from(image.width).map_err(|_| Error::TooLarge)?;
     let height = u32::try_from(image.height).map_err(|_| Error::TooLarge)?;
     check_dimensions(width, height)?;
@@ -160,7 +162,7 @@ pub(crate) fn encode_png(image: &arboard::ImageData<'_>) -> Result<Png, Error> {
     }
     let mut out = BoundedVec {
         bytes: Vec::new(),
-        limit: MAX_BYTES,
+        limit,
         exceeded: false,
     };
     let written = {
@@ -168,8 +170,10 @@ pub(crate) fn encode_png(image: &arboard::ImageData<'_>) -> Result<Png, Error> {
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         encoder.set_compression(png::Compression::Fast);
-        let mut writer = encoder.write_header().map_err(|_| Error::Damaged)?;
-        writer.write_image_data(image.bytes.as_ref())
+        encoder.write_header().and_then(|mut writer| {
+            writer.write_image_data(image.bytes.as_ref())?;
+            writer.finish()
+        })
     };
     if written.is_err() {
         return Err(if out.exceeded {
@@ -487,6 +491,20 @@ mod tests {
         };
         expect_that!(
             matches!(encode_png(&truncated), Err(Error::Damaged)),
+            eq(true)
+        );
+
+        // Overflowing the byte limit during the trailing IEND chunk returns TooLarge
+        let pixel = arboard::ImageData {
+            width: 1,
+            height: 1,
+            bytes: (&[10u8, 20, 30, 255][..]).into(),
+        };
+        let encoded = encode_png(&pixel).unwrap();
+        let exact = encoded.as_bytes().len();
+        expect_that!(encode_png_within(&pixel, exact).is_ok(), eq(true));
+        expect_that!(
+            matches!(encode_png_within(&pixel, exact - 1), Err(Error::TooLarge)),
             eq(true)
         );
     }

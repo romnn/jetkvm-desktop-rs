@@ -10,15 +10,12 @@ use clipboard_win::{
 };
 
 use crate::{
-    Error, Held, LARGEST_SECRET, MAX_BYTES, Offered, Png, classify_secret, classify_text, if_there,
-    picture, png_held,
+    Error, HTML_HEADER_SLACK, Held, LARGEST_SECRET, MAX_BYTES, Offered, Png, classify_secret,
+    classify_text, if_there, parse_cf_html, picture, png_held,
 };
 
 /// How often to try again, 5 ms apart, while another program has the clipboard open.
 const RETRIES: usize = 5;
-
-/// Room above [`MAX_BYTES`] for the `CF_HTML` header and wrapper around the fragment.
-const HTML_HEADER_SLACK: usize = 64 << 10;
 
 pub struct Reader {
     /// Windows and `KeePass` each have a format whose presence alone marks a secret.
@@ -100,7 +97,7 @@ impl Reader {
                         return Ok(Held::TooLarge);
                     }
                     let html = self.read_html(MAX_BYTES - plain.len());
-                    return Ok(classify_text(Some(plain), html).unwrap_or(Held::Other));
+                    return Ok(classify_text(plain, html));
                 }
             }
             if is_marked {
@@ -147,9 +144,9 @@ impl Reader {
             return None;
         }
         let mut bytes = Vec::new();
-        raw::get_html(self.html, &mut bytes).ok()?;
-        let html = String::from_utf8(bytes).ok()?;
-        (!html.is_empty() && html.len() <= remaining).then_some(html)
+        raw::get_vec(self.html, &mut bytes).ok()?;
+        let html = parse_cf_html(&bytes)?;
+        (html.len() <= remaining).then(|| html.to_owned())
     }
 
     fn is_marked(&self) -> bool {
