@@ -272,9 +272,6 @@ pub enum UserEvent {
     PowerSent(Result<(), String>),
     /// The user did something in this side window.
     Side(winit::window::WindowId, crate::side::snapshot::Action),
-    /// Wake the X11 window to request shortcuts once the lock listener is ready.
-    #[cfg(target_os = "linux")]
-    ShortcutsReady,
     /// The keyboard hook has input waiting for the viewer.
     #[cfg(windows)]
     Captured,

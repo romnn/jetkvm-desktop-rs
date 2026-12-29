@@ -2,7 +2,7 @@
 
 **Status:** proposed · **Date:** 2026-12-29
 
-Details Windows input delivery for [ADR 62](0062-the-desktop-keeps-control-of-locking.md).
+Details Windows input delivery for [ADR 62](0062-in-full-screen-the-keyboard-belongs-to-the-other-computer.md).
 Windows keeps the Windows key and its shortcuts, including Windows+L.
 
 ## Context

@@ -194,26 +194,7 @@ fn window(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut Vec
     if let Some(on) = snapshot.on_top {
         rows.push(toggle("Always on top", on, Setting::AlwaysOnTop));
     }
-    #[cfg(target_os = "linux")]
-    if snapshot.needs_lock {
-        rows.push(Row {
-            name: "Wayland",
-            value: Value::Button {
-                id: Id::unique("lock this computer"),
-                label: "Lock This Computer",
-                action: Action::LockScreen,
-            },
-        });
-    }
     group(ui, "Window", rows, palette, actions);
-    #[cfg(target_os = "linux")]
-    if snapshot.needs_lock {
-        note(
-            ui,
-            "To send desktop shortcuts, use Lock This Computer once, then unlock your screen.",
-            palette,
-        );
-    }
 }
 
 /// Says what does not work.

@@ -93,9 +93,6 @@ pub struct Resources {
     pub devices: Rc<Devices>,
     pub clipboard: LocalClipboard,
     pub writer: Writer,
-    /// All viewers in this app use the same local login session.
-    #[cfg(target_os = "linux")]
-    pub screen_lock: Rc<crate::guard::ScreenLock>,
 }
 
 /// The viewer of one computer, from the user's choice of it until they leave.
@@ -170,8 +167,6 @@ pub struct App {
     scroll: Scroll,
     keys: Keys,
     send_all_keys: bool,
-    #[cfg(target_os = "linux")]
-    screen_lock: Rc<crate::guard::ScreenLock>,
     keep_shortcuts: Vec<Shortcut>,
     /// This computer's clipboard, and what shares it with the target.
     local_clipboard: LocalClipboard,
@@ -574,8 +569,6 @@ impl App {
             streaming.switch(true);
         }
         Self {
-            #[cfg(target_os = "linux")]
-            screen_lock: resources.screen_lock,
             machine: Machine::default(),
             keys: Keys::default(),
             send_all_keys,
@@ -1123,11 +1116,6 @@ impl App {
                 .map(|_| self.side_on_top),
             is_full: self.is_full(),
             send_all_keys: self.send_all_keys,
-            #[cfg(target_os = "linux")]
-            needs_lock: self
-                .view
-                .as_ref()
-                .is_some_and(|view| self.screen_lock.needed(&view.guard)),
             tv_on: self.tv.is_switched_on(),
             tv: self.tv.state().clone(),
             tvs_unforgotten: self.tv.unforgotten().map(ToOwned::to_owned),
@@ -1689,20 +1677,6 @@ impl App {
         let Some(view) = &mut self.view else {
             return;
         };
-        #[cfg(target_os = "linux")]
-        if let Some(event) = event
-            && (is_input(event)
-                || matches!(
-                    event,
-                    WindowEvent::KeyboardInput {
-                        is_synthetic: false,
-                        ..
-                    }
-                )
-                || matches!(event, WindowEvent::CursorMoved { position, .. } if view.facts.pointer != Some(*position)))
-        {
-            view.guard.input();
-        }
         let changed_full_screen = view.facts.follow_viewer(is_full, event);
         if changed_full_screen {
             view.hint_until = None;
@@ -1750,10 +1724,6 @@ impl App {
             self.keys.inherit_event(event);
             return false;
         }
-        #[cfg(target_os = "linux")]
-        if event.state.is_pressed() && !event.repeat {
-            self.keys.cancel_super_tap();
-        }
         let panel = view.egui.egui_wants_keyboard_input();
         let Some(stroke) = Stroke::of(event, view.facts.modifiers) else {
             return panel;
@@ -1776,21 +1746,6 @@ impl App {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    fn lock_screen(&mut self) {
-        if let Some(view) = &mut self.view {
-            self.screen_lock.request(&mut view.guard);
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    pub fn lock_finished(&mut self, confirmed: bool) {
-        if !confirmed {
-            self.notices.report(Message::LOCK_UNCONFIRMED);
-        }
-        self.show_news();
-    }
-
     fn on_stroke(&mut self, stroke: Stroke, repeat: bool, panel: bool, is_full: bool) -> bool {
         let key = stroke.key;
         if !self.keys.take(key, stroke.state, repeat) {
@@ -1806,29 +1761,22 @@ impl App {
             }
             return false;
         }
-        #[cfg(target_os = "linux")]
-        if !repeat && self.keys.take_lock(stroke) {
-            self.lock_screen();
-            return false;
-        }
         if repeat && !self.keys.repeats(key) || panel && stroke.state.is_pressed() {
             return panel;
         }
-        #[cfg(target_os = "linux")]
-        if self.wants_shortcuts(is_full)
-            && self.keys.wait_for_super(stroke, || {
-                self.view
-                    .as_mut()
-                    .is_some_and(|view| view.guard.allows_super_tap())
-            })
-        {
-            return false;
-        }
         let takes_input = self.takes_input() && key.supported(self.media_key_system());
+        let captured = cfg_select! {
+            target_os = "linux" => self.view.as_mut().is_some_and(|view| view.guard.captures()),
+            _ => false,
+        };
         let defer_control = is_full && keymap::COMMAND_IS_CONTROL;
-        let reports = self
-            .keys
-            .route(stroke, &self.keep_shortcuts, takes_input, defer_control);
+        let reports = self.keys.route(
+            stroke,
+            &self.keep_shortcuts,
+            takes_input,
+            captured,
+            defer_control,
+        );
         if let Some(session) = self.session.as_ref().filter(|_| takes_input) {
             for report in reports {
                 if let Some((key, shortcut)) = self.keys.paste(stroke, &report)
@@ -2437,8 +2385,6 @@ impl App {
                 self.change_audio(event_loop, change);
                 return None;
             }
-            #[cfg(target_os = "linux")]
-            Action::LockScreen => self.lock_screen(),
             Action::FillScreen(fills) => {
                 if let Some(side) = &self.side {
                     self.fill_screen(fills, side.window());
@@ -3049,8 +2995,7 @@ impl App {
         let on = self.wants_shortcuts(is_full);
         if let Some(view) = &mut self.view {
             #[cfg(target_os = "linux")]
-            view.guard
-                .set(on, view.facts.is_pointed_at, &self.screen_lock);
+            view.guard.set(on, view.facts.is_pointed_at);
             #[cfg(target_os = "macos")]
             {
                 view.guard.set(on, is_full);
@@ -3101,8 +3046,6 @@ impl App {
             confirm_at,
             control_at,
             self.touches.due(),
-            #[cfg(target_os = "linux")]
-            self.view.as_ref().and_then(|view| view.guard.idle_at()),
             self.view.as_ref().and_then(|view| view.bars.wake_at()),
             self.view.as_ref().and_then(|view| view.hint_until),
         ];
@@ -3159,7 +3102,7 @@ impl App {
         #[cfg(any(windows, target_os = "macos"))]
         let guard = Guard::new(&window, &self.keep_shortcuts, &self.proxy);
         #[cfg(target_os = "linux")]
-        let guard = Guard::new(event_loop, &window, &mut self.tasks, &self.proxy);
+        let guard = Guard::new(event_loop, &window);
         let mut view = View::new(window, shape, facts, canvas, guard);
         #[cfg(windows)]
         view.guard.set_media_key_system(self.media_key_system());
@@ -3242,8 +3185,6 @@ impl App {
                 self.take_device_state();
                 self.displays = displays;
             }
-            #[cfg(target_os = "linux")]
-            UserEvent::ShortcutsReady => return,
             #[cfg(windows)]
             UserEvent::Captured => return self.deliver_captured(None),
             UserEvent::CapsLock => return self.on_caps_lock(),
