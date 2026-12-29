@@ -9,25 +9,12 @@ case "$*" in
     *) echo "name one of moonlight, airplay and tailnet, not '$*'" >&2 && exit 2 ;;
 esac
 
-verdict="failed"
-# Ctrl-C ends what runs, but not what comes here.
-finish() {
-    trap '' INT TERM
-    if [ "${started-}" ]; then
-        compose logs --no-color > "$evidence/others.log" || true
-        compose cp --all trial:/evidence/. "$evidence" || true
-        compose down --volumes --remove-orphans || verdict="failed: its containers are still there"
-        echo "the evidence is in $evidence"
-    fi
-    echo "$verdict"
-    [ "$verdict" = passed ] || exit 1
-}
-trap finish EXIT
-trap 'exit 1' INT TERM
-
 compose() {
     docker compose --file "e2e/stand-ins/$name.yaml" "$@"
 }
+
+# From the first container on, `finish` takes the place of this.
+trap 'echo failed' EXIT
 
 # UxPlay insists on FairPlay, which no release has (ADR 24).
 [ "$name" != airplay ] || fairplay=(--features jetkvm-desktop-cast/fairplay)
@@ -37,7 +24,25 @@ compose build
 
 mkdir -p target/stand-ins
 evidence=$(mktemp --directory "target/stand-ins/$name-$(date +%Y%m%d-%H%M%S)-XXX")
-started=yes
-# Longer than everything takes, also on a busy computer.
-timeout --foreground 900 docker compose --file "e2e/stand-ins/$name.yaml" run trial
+verdict=failed
+
+finish() {
+    trap '' INT TERM
+    compose logs --no-color > "$evidence/others.log" || echo "what the other computers said is not complete"
+    compose cp --all trial:/evidence/. "$evidence" || echo "the picture and the log of the program are missing"
+    # Docker takes Ctrl-C itself, which does not reach it in a session of its own.
+    setsid --wait docker compose --file "e2e/stand-ins/$name.yaml" down --volumes --remove-orphans ||
+        verdict="failed: its containers are still there"
+    echo "the evidence is in $evidence"
+    echo "$verdict"
+    [ "$verdict" = passed ] || exit 1
+}
+trap finish EXIT
+trap 'exit 1' INT TERM
+
+# The limit is longer than everything takes, also on a busy computer.
+# Ctrl-C ends the `wait`, while Bash would wait for a command in front to end by itself.
+timeout --kill-after=10 900 docker compose --file "e2e/stand-ins/$name.yaml" \
+    run --no-tty --interactive=false trial &
+wait $!
 verdict=passed

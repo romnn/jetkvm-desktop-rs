@@ -16,7 +16,7 @@ services:
             - |
                 dbus-daemon --system
                 avahi-daemon --daemonize
-                exec /screen.sh 1280:720:0:0 123 uxplay -n Stand-in -nh -vs ximagesink -as fakesink
+                exec /screen.sh 1280:720:0:0 uxplay -n Stand-in -nh -vs ximagesink -as fakesink
 
 # Reaches nothing else, and lets a TV announce itself, which a bridge without a way out does not.
 networks: { default: { driver: macvlan, internal: true } }

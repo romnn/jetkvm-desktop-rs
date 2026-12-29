@@ -56,7 +56,7 @@ services:
                 office=$$(tailscale ip -4 office)
                 tailscale ping --c 60 "$$office"
                 /viewer machine pair "$$office" "$$code"
-                exec /screen.sh 800:450:0:75 123 /viewer --no-audio --software-decoding "$$office"
+                exec /screen.sh 800:450:0:75 /viewer --no-audio --software-decoding "$$office"
 
 volumes: { shared: {} }
 

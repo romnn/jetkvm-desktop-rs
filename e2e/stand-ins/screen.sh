@@ -1,10 +1,10 @@
 #!/bin/sh
-# `screen.sh <area> <pictures> <program>…` runs a program on a screen of its own until that shows these pictures
-# of the clip one after the other, such as `123`, in the area, such as `800:450:0:75`.
+# `screen.sh <area> <program>…` runs a program on a screen of its own until that shows the three pictures of the
+# clip one after the other in the area, such as `800:450:0:75`.
 # `/evidence` then has the picture of the screen, and what the program said.
 set -eu
-area=$1 pictures=$2
-shift 2
+area=$1
+shift
 mkdir -p /evidence
 Xvfb :0 -screen 0 1280x720x24 -nolisten tcp 2> /evidence/screen.log &
 grab() { ffmpeg -nostdin -loglevel error -f x11grab -framerate 5 -video_size 1280x720 -i :0 "$@"; }
@@ -21,7 +21,7 @@ while grab -t 6 -vf "crop=$area,scale=8:2:flags=area,format=gray" -f rawvideo - 
     seen=$(od -An -v -tu1 -w16 /tmp/cells | awk '{ for (i = 1; i <= 16; i++) printf "%d", ($i > 127); print "" }' |
         sed 's/^0001101111100100$/1/; s/^0010110111010010$/2/; s/^0100111010110001$/3/; s/^..*..$/-/' |
         uniq | tr -d '\n')
-    case $seen in *"$pictures"*) exit ;; esac
+    case $seen in *123*) exit ;; esac
     kill -0 $! || break
 done
 tail -n 40 /evidence/program.log
