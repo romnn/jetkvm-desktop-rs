@@ -691,6 +691,8 @@ mod tests {
             queue.admit(keypress(shift, true));
             queue.admit(keypress(key, true));
             let start = Instant::now();
+            // A busy computer may have pressed them long before.
+            queue.confirm_keys(start);
             take_all(&queue, &mut delivered, start);
             queue.set_reported(vec![key]);
 
