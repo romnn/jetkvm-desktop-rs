@@ -34,13 +34,14 @@ pub enum Road {
     Relay,
 }
 
-/// Finds out which network leads to `address`.
+/// Finds out which network leads to `address`, or returns `None` where Tailscale would know and does not
+/// answer.
 ///
 /// Reading the list of a large tailnet takes a while, so all of it is done apart from the threads of the
 /// runtime, which may receive video.
 /// Dropping the future ends the program that it asks.
 pub async fn find(address: IpAddr) -> Option<Network> {
-    apart(network_to(address.to_canonical())).await
+    apart(network_to(address.to_canonical())).await?
 }
 
 /// Runs `work` on a thread of its own until it is done or this future is dropped.
@@ -58,28 +59,30 @@ async fn apart<T: Send + 'static>(work: impl Future<Output = T> + Send + 'static
     done.await.ok().flatten()
 }
 
-async fn network_to(address: IpAddr) -> Network {
+async fn network_to(address: IpAddr) -> Option<Network> {
     let is_near = is_near();
     if is_near(address) {
-        return Network::Local;
+        return Some(Network::Local);
     }
     if !is_of_tailscale(address) {
-        return Network::Other;
+        return Some(Network::Other);
     }
     let tailnet = tokio::time::timeout(PATIENCE, Tailnet::list()).await;
-    match tailnet.ok().flatten() {
-        Some(tailnet) => network_in(&tailnet, address, is_near),
-        None => Network::Tailscale(None),
-    }
+    network_in(tailnet.ok().flatten().as_ref(), address, is_near)
 }
 
-/// Returns the network to `address`, which `tailnet` may have.
+/// Returns the network to `address`, which is in a range of Tailscale's, once that has listed the `tailnet`.
 ///
-/// Others give out addresses of the same range too, such as another VPN.
-fn network_in(tailnet: &Tailnet, address: IpAddr, is_near: impl Fn(IpAddr) -> bool) -> Network {
-    tailnet.peer_at(address).map_or(Network::Other, |peer| {
+/// Others give out addresses of the same range, such as a provider or another VPN.
+fn network_in(
+    tailnet: Option<&Tailnet>,
+    address: IpAddr,
+    is_near: impl Fn(IpAddr) -> bool,
+) -> Option<Network> {
+    let peer = tailnet?.peer_at(address);
+    Some(peer.map_or(Network::Other, |peer| {
         Network::Tailscale(road_to(peer, is_near))
-    })
+    }))
 }
 
 fn road_to(peer: &Peer, is_near: impl Fn(IpAddr) -> bool) -> Option<Road> {
@@ -214,8 +217,8 @@ mod tests {
             (json!({ "Active": false }), None),
             (json!({ "Relay": "" }), None),
         ] {
-            let network = network_in(&tailnet(&more)?, "100.64.0.7".parse()?, is_near);
-            expect_that!(network, eq(Network::Tailscale(road)), "{more}");
+            let network = network_in(Some(&tailnet(&more)?), "100.64.0.7".parse()?, is_near);
+            expect_that!(network, eq(Some(Network::Tailscale(road))), "{more}");
         }
         Ok(())
     }
@@ -232,13 +235,16 @@ mod tests {
             ("100.64.0.8", false),
             ("192.0.2.5", false),
         ] {
-            let network = network_in(&tailnet, address.parse()?, |_| false);
+            let network = network_in(Some(&tailnet), address.parse()?, |_| false);
             let expected = if is_of_it {
                 Network::Tailscale(Some(Road::Relay))
             } else {
                 Network::Other
             };
-            expect_that!(network, eq(expected), "{address}");
+            expect_that!(network, some(eq(expected)), "{address}");
+            // Its range alone says nothing.
+            let unanswered = network_in(None, address.parse()?, |_| false);
+            expect_that!(unanswered, none(), "{address}");
         }
         Ok(())
     }

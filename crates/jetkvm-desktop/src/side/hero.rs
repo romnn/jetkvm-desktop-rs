@@ -248,7 +248,7 @@ fn draw_the_hero() -> eyre::Result<()> {
     let gpu = Gpu::new(wgpu::Features::empty())?;
     let start = Instant::now();
     let mut snapshot = snapshot(State::Normal, start);
-    snapshot.computer = "office".into();
+    snapshot.computer = Some("office".into());
     let viewer = Rect::from_min_size(pos2(16.0, 12.0), vec2(1040.0, 585.0 + TITLE_BAR));
     let side = Rect::from_min_size(pos2(856.0, 36.0), vec2(312.0, 786.0));
     for (theme, desktop, name) in [

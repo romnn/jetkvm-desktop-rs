@@ -311,7 +311,7 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         decoder: Some("vulkan"),
         address: "192.168.1.50".into(),
         has_jetkvm: state != State::WithoutJetkvm,
-        computer: "workbench".into(),
+        computer: Some("workbench".into()),
         path: path(state),
         ways: None,
         device_problem: None,
@@ -325,7 +325,6 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
             playing: Some(Playing {
                 tv: tv("Living Room"),
                 stage: Stage::Connecting,
-                from: None,
                 needs_h264: false,
             }),
             failure: None,
@@ -602,7 +601,9 @@ fn draw_the_paths() -> eyre::Result<()> {
     let gpu = Gpu::new(wgpu::Features::empty())?;
     let start = Instant::now();
     let mut long = snapshot(State::Normal, start);
-    long.computer = "build-server-frankfurt-02.example.internal".into();
+    long.computer = Some("build-server-frankfurt-02.example.internal".into());
+    let mut found = snapshot(State::Overheating, start);
+    found.computer = None;
     for (theme, name) in [(egui::Theme::Light, "light"), (egui::Theme::Dark, "dark")] {
         let write = |size, what: &str, snapshot: &Snapshot| {
             let file = directory.join(format!("{name}-path-{what}.png"));
@@ -615,6 +616,7 @@ fn draw_the_paths() -> eyre::Result<()> {
             write(SIZE, what, snapshot)?;
         }
         write(LEAST_SIZE, "long-name", &long)?;
+        write(SIZE, "found", &found)?;
     }
     Ok(())
 }

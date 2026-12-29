@@ -3,7 +3,6 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
 
 use tokio::sync::oneshot;
 
@@ -44,15 +43,6 @@ impl<'a> Report<'a> {
             state.reported = Some(status.clone());
             (self.events)(Event::On(status));
         }
-    }
-
-    /// Notes that the TV got a picture it can start at, which was `received` then.
-    pub(crate) fn started(&self, received: Instant) {
-        self.change(|status| {
-            if let Some(playing) = &mut status.playing {
-                playing.from = Some(received);
-            }
-        });
     }
 
     pub(crate) fn want_keyframe(&self) {

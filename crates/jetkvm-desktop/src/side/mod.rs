@@ -155,9 +155,11 @@ impl SideWindow {
         self.is_on_metrics = is_on_metrics;
     }
 
-    /// Whether the user can see the Metrics tab.
+    /// Whether the user can see the Metrics tab, as far as the system tells.
+    ///
+    /// Some do not tell of a window that is hidden, such as Wayland and Windows, and it counts as seen there.
     pub fn shows_metrics(&self) -> bool {
-        self.is_on_metrics && !self.is_occluded && self.window.is_minimized() != Some(true)
+        self.is_on_metrics && !self.is_occluded
     }
 
     pub fn show(&self, snapshot: Snapshot) {

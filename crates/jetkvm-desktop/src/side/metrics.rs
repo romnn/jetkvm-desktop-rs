@@ -270,7 +270,8 @@ impl Metrics {
         );
         let scene = Scene {
             path: snapshot.path,
-            computer: &snapshot.computer,
+            computer: snapshot.computer.as_deref(),
+            address: &snapshot.address,
             trouble: trouble.as_ref().and_then(|trouble| trouble.part),
             is_hot: trouble.as_ref().is_some_and(|trouble| trouble.is_hot),
             palette,
@@ -300,7 +301,7 @@ impl Metrics {
                 Owner::Viewer => None,
             };
             let name = match section.owner {
-                Owner::Computer => &snapshot.computer,
+                Owner::Computer => snapshot.computer.as_deref().unwrap_or(diagram::UNNAMED),
                 Owner::Device => "JetKVM",
                 Owner::Network => "Network",
                 Owner::Viewer => diagram::HERE,

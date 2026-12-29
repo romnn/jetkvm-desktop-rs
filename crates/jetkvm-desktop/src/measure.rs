@@ -170,23 +170,11 @@ impl Meter {
     /// Counts a frame that was shown, unless its first packet was read before these pictures began.
     ///
     /// Such a one is of the pictures before, and was still on its way to the screen.
-    /// Returns whether this is the first one that counts.
-    pub fn record(&mut self, timing: Timing) -> bool {
-        if !self.measures(timing.received) {
-            return false;
+    pub fn record(&mut self, timing: Timing) {
+        if timing.received >= self.began {
+            self.shown = Some(Sum::with(self.shown, &timing));
+            self.newest = Some(timing);
         }
-        self.shown = Some(Sum::with(self.shown, &timing));
-        self.newest.replace(timing).is_none()
-    }
-
-    /// Whether a picture that was `received` then is one of these.
-    pub fn measures(&self, received: Instant) -> bool {
-        received >= self.began
-    }
-
-    /// Whether one of these pictures was shown.
-    pub fn has_shown(&self) -> bool {
-        self.newest.is_some()
     }
 
     /// Measures as of the session's new `statistics` and the window's `counts`.
@@ -216,10 +204,8 @@ impl Meter {
 ///
 /// Their end counts and not the next ones' beginning, as the first of those can be here before the device
 /// tells of them, and a still screen sends no other.
-/// Another source ends also those that still came while the device changed to it.
 pub fn ends(video: &VideoState, next: &VideoState) -> bool {
-    let changes = !video.source.is_empty() && next.source != video.source;
-    changes || video.ready && !next.ready
+    video.ready && !(next.ready && next.source == video.source)
 }
 
 fn cpu_between(before: &Baseline, now: &Baseline) -> Option<f64> {
@@ -460,9 +446,6 @@ mod tests {
         };
         let (awake, asleep) = (video(true, "guest"), video(false, "guest"));
         expect_true!(ends(&awake, &video(true, "physical")));
-        expect_true!(ends(&asleep, &video(true, "physical")));
-        // The first report of a session
-        expect_false!(ends(&VideoState::default(), &awake));
 
         let start = Instant::now();
         let mut meter = Meter::begin(start);

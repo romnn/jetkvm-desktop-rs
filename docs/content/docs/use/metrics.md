@@ -54,7 +54,7 @@ Below it, one line says whether all is well:
 On the right are two more:
 
 - **Where the picture comes from,** with its size: `4K direct`, `4K via OS Services` for one that OS Services captures and the JetKVM passes on, or `4K via HDMI`.
-  Until it is clear which of the two it is, it says `4K via JetKVM`.
+  While the JetKVM changes from one to the other, it says `4K via JetKVM`.
 - **The pictures a second,** such as `60 of 60 fps`: those that your window showed, of those that the other computer's picture has.
 
 ## The way of the picture
@@ -63,7 +63,8 @@ Below the latency, a small drawing shows the way that the picture takes now, fro
 
 - **The thick line** is the way in use.
   Through a JetKVM, that stands in the middle, with **HDMI** or **USB** on the cable from the computer: HDMI when the JetKVM captures the picture, and USB when OS Services on the computer does.
-  While the JetKVM changes from one to the other, the cable has no name until the first new picture.
+  While the JetKVM changes from one to the other, the cable has no name.
+  Where you know only the address of the JetKVM, that is below it, and the computer is called **Computer**.
 - **A thin line** with **JetKVM standby** is the way that takes over when the direct one fails.
   **JetKVM offline** did not answer, and **JetKVM not ready** has another problem, which **Settings** names.
 - **The yellow device** encodes the picture, and the purple one decodes it, as in the bar below.
@@ -78,8 +79,9 @@ The name on the line says which network it is:
 | **Tailscale · local** | Tailscale, straight through the local network |
 | **Tailscale · internet** | Tailscale, straight through the internet |
 | **Tailscale · relay** | Tailscale through a relay, as it found no way straight there, which is [slower](#when-the-network-is-slow) |
-| **Tailscale** | Tailscale does not say which way it takes |
+| **Tailscale** | Tailscale, which does not say which way it takes |
 | **Network** | another one, such as a VPN |
+| none | not known yet, or Tailscale does not answer |
 
 A TV that plays the picture is at the right end.
 

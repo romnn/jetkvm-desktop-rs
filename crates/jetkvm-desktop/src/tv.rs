@@ -3,7 +3,6 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
 
 use color_eyre::eyre;
 use jetkvm_desktop_cast::{
@@ -39,13 +38,13 @@ pub enum State {
 }
 
 impl State {
-    /// Returns when the picture was received from which on a TV plays the stream, if one does.
-    pub fn plays_from(&self) -> Option<Instant> {
+    /// Whether a TV plays the stream.
+    pub fn plays(&self) -> bool {
         let Self::On(status) = self else {
-            return None;
+            return false;
         };
-        let playing = status.playing.as_ref()?;
-        playing.from.filter(|_| playing.stage == Stage::Streaming)
+        let stage = status.playing.as_ref().map(|playing| playing.stage);
+        stage == Some(Stage::Streaming)
     }
 }
 
@@ -369,6 +368,7 @@ mod tests {
     use super::*;
     use googletest::prelude::*;
     use jetkvm_desktop_client::audio::AudioCodec;
+    use std::time::Instant;
 
     /// G.722 predicts each packet from the one before, so a packet the TV gets after others
     /// were left out is decoded as the first of a stream is.

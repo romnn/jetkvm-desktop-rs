@@ -24,6 +24,9 @@ pub const HERE: &str = if cfg!(target_os = "macos") {
     "This computer"
 };
 
+/// What the other computer is called where the user knows only its JetKVM.
+pub const UNNAMED: &str = "Computer";
+
 pub const HEIGHT: f32 = 70.0;
 
 /// The width the layouts are for, which a wider window stretches.
@@ -154,8 +157,10 @@ fn color_of(role: Role, health: Health, palette: &Palette) -> Color32 {
 /// What the diagram shows.
 pub struct Scene<'a> {
     pub path: Path,
-    /// What the computer is called.
-    pub computer: &'a str,
+    /// What the user calls the computer, unless they know only its JetKVM.
+    pub computer: Option<&'a str>,
+    /// The address of the JetKVM, which stands there where the computer has no name.
+    pub address: &'a str,
     /// The part of the latency that is in trouble, if one is.
     pub trouble: Option<Metric>,
     /// Whether the JetKVM is too hot.
@@ -181,6 +186,9 @@ enum Device {
     Viewer,
     Tv,
 }
+
+/// The devices from the left to the right.
+const ROW: [Device; 4] = [Device::Computer, Device::Jetkvm, Device::Viewer, Device::Tv];
 
 /// Something with a name in the diagram.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,8 +320,8 @@ fn corner_of_viewer(middle: Pos2) -> Pos2 {
 }
 
 /// A device, as it is drawn.
+#[derive(Default)]
 struct Figure {
-    device: Device,
     x: Motion<1>,
     y: Motion<1>,
     shown: Motion<1>,
@@ -340,10 +348,11 @@ struct Word {
 }
 
 /// What the diagram remembers between frames.
+#[derive(Default)]
 pub struct Diagram {
     /// Whether the JetKVM was on the way in the last frame, or `None` before the first.
     was_through: Option<bool>,
-    /// The computer, its JetKVM, this one and the TV.
+    /// Those of the devices in the [`ROW`].
     figures: [Figure; 4],
     cable: Wire,
     network: Wire,
@@ -356,29 +365,12 @@ pub struct Diagram {
     words: Vec<Word>,
 }
 
-impl Default for Diagram {
-    fn default() -> Self {
-        let devices = [Device::Computer, Device::Jetkvm, Device::Viewer, Device::Tv];
-        Self {
-            was_through: None,
-            figures: devices.map(Figure::of),
-            cable: Wire::default(),
-            network: Wire::default(),
-            onward: Wire::default(),
-            aside: Motion::default(),
-            cable_end: Motion::default(),
-            network_start: Motion::default(),
-            words: Vec::new(),
-        }
-    }
-}
-
 impl Diagram {
     /// Draws the `scene` in `rect` as of `now`, and asks for another frame while anything moves.
     pub fn show(&mut self, ui: &Ui, rect: Rect, scene: &Scene<'_>, now: Instant) {
         let response = ui.interact(rect, Id::unique("path"), Sense::hover());
         response.widget_info(|| {
-            let told = scene.path.tell(scene.computer);
+            let told = scene.path.tell(scene.computer.unwrap_or("the computer"));
             egui::WidgetInfo::labeled(egui::Role::Image, true, told)
         });
         self.head_for(ui, rect.width(), scene, now);
@@ -403,8 +395,7 @@ impl Diagram {
         // The devices
         let (computer, viewer) = (Some(places.computer), Some(places.viewer));
         let stands = [computer, places.jetkvm, viewer, places.tv];
-        for (figure, place) in self.figures.iter_mut().zip(stands) {
-            let device = figure.device;
+        for ((device, figure), place) in ROW.into_iter().zip(&mut self.figures).zip(stands) {
             let Some(place) = place else {
                 figure.shown.aim([0.0], now, timing(LEAVE));
                 continue;
@@ -574,13 +565,11 @@ impl Diagram {
             wire.draw(painter, along, y, palette, now);
         }
 
-        for figure in &self.figures {
+        for (device, figure) in ROW.into_iter().zip(&self.figures) {
             let ([shown], [width]) = (figure.shown.at(now), figure.width.at(now));
             if shown > 0.0 {
                 let color = whole(figure.color.at(now)).gamma_multiply(shown);
-                figure
-                    .device
-                    .draw(painter, figure.middle(origin, now), width, color);
+                device.draw(painter, figure.middle(origin, now), width, color);
             }
         }
 
@@ -619,17 +608,6 @@ impl Diagram {
 }
 
 impl Figure {
-    fn of(device: Device) -> Self {
-        Self {
-            device,
-            x: Motion::default(),
-            y: Motion::default(),
-            shown: Motion::default(),
-            width: Motion::default(),
-            color: Motion::default(),
-        }
-    }
-
     fn is_there(&self, now: Instant) -> bool {
         let [shown] = self.shown.at(now);
         shown > 0.01
@@ -718,7 +696,8 @@ fn names(ui: &Ui, width: f32, scene: &Scene<'_>, places: &Places) -> Vec<Name> {
     } else {
         0.0
     };
-    let mut below = |device, middle: Pos2, text: &str, room: f32| {
+    // Writes a name below its device, and returns from where to where it goes.
+    let mut below = |device, middle: Pos2, text: &str, start: f32, room: f32| {
         let galley = cut(ui, text, room);
         let half = galley.size().x / 2.0;
         // All names of a row stand on one line, and that of a JetKVM below it is close to it.
@@ -732,19 +711,15 @@ fn names(ui: &Ui, width: f32, scene: &Scene<'_>, places: &Places) -> Vec<Name> {
             Some(tv) => tv.x - 16.0,
             None => width + over,
         };
-        let start = if device == Device::Viewer && places.jetkvm.is_some() && !is_through {
-            // The way that stands by comes in from the left, just above the name.
-            corner_of_viewer(middle).x - 6.0
-        } else {
-            -over
-        };
+        let middle_of_name = middle.x.max(start + half).min(end - half);
         names.push(Name {
             named: Named::Device(device),
             text: text.to_owned(),
             galley,
-            middle: middle.x.max(start + half).min(end - half),
+            middle: middle_of_name,
             baseline: middle.y + down + ASCENT,
         });
+        (middle_of_name - half, middle_of_name + half)
     };
 
     // A long name ends before the next one in its row, or before the way that stands by.
@@ -756,19 +731,33 @@ fn names(ui: &Ui, width: f32, scene: &Scene<'_>, places: &Places) -> Vec<Name> {
         }
         (None, _) => places.viewer.x - 40.0,
     };
-    below(Device::Computer, places.computer, scene.computer, room);
-    below(Device::Viewer, places.viewer, HERE, 80.0);
+    let computer = scene.computer.unwrap_or(UNNAMED);
+    let (_, computer_end) = below(Device::Computer, places.computer, computer, -over, room);
+    let start = if places.jetkvm.is_some() && !is_through {
+        // The way that stands by comes in from the left, just above the name.
+        corner_of_viewer(places.viewer).x - 6.0
+    } else {
+        -over
+    };
+    let (viewer_start, _) = below(Device::Viewer, places.viewer, HERE, start, 80.0);
     if let (Some(jetkvm), Some(place)) = (path.jetkvm, places.jetkvm) {
         let text = match jetkvm {
             Jetkvm::Beside(Standby::Ready) => "JetKVM standby",
             Jetkvm::Beside(Standby::NotReady) => "JetKVM not ready",
             Jetkvm::Beside(Standby::Offline) => "JetKVM offline",
+            Jetkvm::OnTheWay(_) if scene.computer.is_none() => scene.address,
             Jetkvm::OnTheWay(_) => "JetKVM",
         };
-        below(Device::Jetkvm, place, text, 120.0);
+        // In the row, it is between the names of the computers.
+        let (start, end) = if is_through {
+            (computer_end + 6.0, viewer_start - 6.0)
+        } else {
+            (0.0, width)
+        };
+        below(Device::Jetkvm, place, text, start, end - start);
     }
     if let Some(tv) = places.tv {
-        below(Device::Tv, tv, "TV", 30.0);
+        below(Device::Tv, tv, "TV", -over, 30.0);
     }
 
     let Link::Connected { network, .. } = path.link else {
@@ -985,7 +974,8 @@ mod tests {
             let path = Path { jetkvm, link };
             let scene = Scene {
                 path,
-                computer: "office",
+                computer: Some("office"),
+                address: "192.0.2.21",
                 trouble,
                 is_hot,
                 palette: &palette,

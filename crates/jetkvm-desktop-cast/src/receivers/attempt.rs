@@ -243,10 +243,7 @@ impl Sent<'_> {
         let written = self.stream.write_h264(data, unit);
         match written.map_err(|err| TvError::new(&err))? {
             Written::Dropped => self.refresh.lose(),
-            _ if keyframe.is_some() => {
-                self.refresh.start();
-                self.report.started(picture.received);
-            }
+            _ if keyframe.is_some() => self.refresh.start(),
             _ => {}
         }
         Ok(None)

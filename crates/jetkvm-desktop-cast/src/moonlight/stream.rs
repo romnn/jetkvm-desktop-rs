@@ -65,7 +65,6 @@ pub(crate) async fn play<P>(
                     name: launch.tv.to_string(),
                 },
                 stage: Stage::Streaming,
-                from: None,
                 needs_h264: false,
             };
             report.change(|status| {

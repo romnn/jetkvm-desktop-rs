@@ -3,7 +3,6 @@
 use jetkvm_desktop_client::network::{Network, Road};
 use jetkvm_desktop_client::state::VideoState;
 
-use super::snapshot::Absence;
 use crate::connection::Status;
 
 /// What is between the computer and this one, and what comes over it.
@@ -153,17 +152,13 @@ impl Path {
 }
 
 impl Cable {
-    /// Returns the cable that the picture of a JetKVM comes over, from what that reports of its `video` and
-    /// whether a picture `has_come` since it reports this source.
-    ///
-    /// Before, the one on the screen can be from another source.
-    pub fn of(video: &VideoState, has_come: bool) -> Option<Self> {
-        if !has_come && Absence::of(video).is_none() {
-            return None;
-        }
+    /// Returns the cable that a JetKVM has its picture from, as it reports of its `video`.
+    pub fn of(video: &VideoState) -> Option<Self> {
         match video.source.as_str() {
             "physical" => Some(Self::Hdmi),
             "guest" => Some(Self::Usb),
+            // One that knows only HDMI names no source, and neither does one before its first report.
+            "" if *video != VideoState::default() => Some(Self::Hdmi),
             _ => None,
         }
     }
@@ -189,9 +184,7 @@ impl Standby {
 mod tests {
     use super::*;
     use crate::connection::{Setback, Why};
-    use crate::measure::{self, Meter, Timing};
     use googletest::prelude::*;
-    use std::time::{Duration, Instant};
 
     const CONNECTED: Status = Status::Connected { failure: None };
     const CONNECTING: Status = Status::Connecting { failure: None };
@@ -222,61 +215,30 @@ mod tests {
         }
     }
 
-    /// The picture on the screen stays of the source before until one of the new source has come, and a
-    /// source that nobody knows is none.
+    /// The cable is what the JetKVM names now, and one that nobody knows has no name.
     #[gtest]
-    fn a_cable_is_known_by_its_first_picture() {
-        let video = |source: &str, error: Option<&str>| VideoState {
-            ready: error.is_none(),
+    fn a_jetkvm_names_its_cable() {
+        let video = |source: &str| VideoState {
+            ready: true,
             source: source.into(),
-            error: error.map(Into::into),
             ..VideoState::default()
         };
-        let picture = |received| Timing {
-            received,
-            encode: None,
-            complete: Duration::ZERO,
-            handed_out: Duration::ZERO,
-            submitted: Duration::ZERO,
+        let dark = VideoState {
+            error: Some("no_signal".into()),
+            ..VideoState::default()
         };
-        let start = Instant::now();
-        let after = |seconds| start + Duration::from_secs(seconds);
-        let mut meter = Meter::begin(start);
-        let mut shown = VideoState::default();
-        // As the window does with each report of the device
-        let mut report = |meter: &mut Meter, next: VideoState, at| {
-            if measure::ends(&shown, &next) {
-                *meter = Meter::begin(at);
-            }
-            shown = next;
-            Cable::of(&shown, meter.has_shown())
-        };
-        let hdmi = video("physical", None);
-        expect_that!(report(&mut meter, hdmi.clone(), start), none());
-        expect_that!(meter.record(picture(start)), eq(true));
-        let known = report(&mut meter, hdmi, after(1));
-        expect_that!(known, some(eq(Cable::Hdmi)));
-
-        // The last ones of HDMI come while it changes, and are drawn after it has.
-        let changing = video("switching_to_guest", Some("starting"));
-        report(&mut meter, changing, after(2));
-        meter.record(picture(after(2)));
-        let usb = video("guest", None);
-        expect_that!(report(&mut meter, usb.clone(), after(3)), none());
-        expect_that!(meter.record(picture(after(2))), eq(false));
-        expect_that!(report(&mut meter, usb.clone(), after(4)), none());
-        expect_that!(meter.record(picture(after(4))), eq(true));
-        expect_that!(report(&mut meter, usb, after(5)), some(eq(Cable::Usb)));
-
         for (state, cable) in [
-            (video("dvi", None), None),
-            (video("", None), None),
-            (video("physical", Some("no_signal")), Some(Cable::Hdmi)),
+            (video("physical"), Some(Cable::Hdmi)),
+            (video("guest"), Some(Cable::Usb)),
+            (video("switching_to_guest"), None),
+            (video("dvi"), None),
+            // Before the first report, and in one of a JetKVM that has only HDMI
+            (VideoState::default(), None),
+            (video(""), Some(Cable::Hdmi)),
+            (dark, Some(Cable::Hdmi)),
         ] {
-            expect_that!(Cable::of(&state, true), eq(cable), "{state:?}");
+            expect_that!(Cable::of(&state), eq(cable), "{state:?}");
         }
-        let dark = video("physical", Some("no_signal"));
-        expect_that!(Cable::of(&dark, false), some(eq(Cable::Hdmi)));
     }
 
     /// A JetKVM is offline only once it did not answer.

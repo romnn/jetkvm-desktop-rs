@@ -15,7 +15,7 @@ use crate::{UserEvent, WindowProxy};
 /// the graphs show.
 const STRAIGHT: Duration = Duration::from_secs(30);
 
-/// The same while Tailscale takes a relay or does not say: it usually finds the way straight there within
+/// The same while Tailscale takes a relay or does not answer: it usually finds the way straight there within
 /// seconds, and the side window shall not show the one before for longer.
 const NOT_STRAIGHT: Duration = Duration::from_secs(5);
 
@@ -65,11 +65,13 @@ impl Inquiry {
                     loop {
                         let network = find(address).await;
                         if found.send_replace(network) != network {
-                            window.tell(UserEvent::Network);
+                            window.tell(UserEvent::SideOutdated);
                         }
                         tokio::time::sleep(match network {
-                            Some(Network::Tailscale(None | Some(Road::Relay))) => NOT_STRAIGHT,
-                            _ => STRAIGHT,
+                            None | Some(Network::Tailscale(None | Some(Road::Relay))) => {
+                                NOT_STRAIGHT
+                            }
+                            Some(_) => STRAIGHT,
                         })
                         .await;
                     }
@@ -97,7 +99,7 @@ mod tests {
     use super::*;
     use googletest::prelude::*;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     use tokio::sync::mpsc;
     use tokio::time::sleep;
 
@@ -119,20 +121,20 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_answer_holds_as_long_as_it_is_likely_to() {
         let (mut inquiry, mut events) = inquiry();
-        let asked = Arc::new(AtomicU32::new(0));
+        let asked = Arc::new(AtomicUsize::new(0));
         let find = {
             let asked = Arc::clone(&asked);
             move |_| {
                 let before = asked.fetch_add(1, Ordering::Relaxed);
-                async move { if before < 2 { RELAY } else { INTERNET } }
+                async move { [None, RELAY].get(before).copied().unwrap_or(INTERNET) }
             }
         };
         let start = tokio::time::Instant::now();
         inquiry.follow_with(Some(HERE), find);
         for (until, count, answer, told) in [
-            (1, 1, RELAY, 1),
-            (4, 1, RELAY, 0),
-            (6, 2, RELAY, 0),
+            (1, 1, None, 0),
+            (4, 1, None, 0),
+            (6, 2, RELAY, 1),
             (11, 3, INTERNET, 1),
             (39, 3, INTERNET, 0),
             (41, 4, INTERNET, 0),

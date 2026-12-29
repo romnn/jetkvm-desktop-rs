@@ -51,13 +51,13 @@ use crate::route::{Route, Whom};
 use crate::side::history::{History, Values};
 use crate::side::path::{Cable, Flow, Jetkvm, Link, Path, Standby};
 use crate::side::snapshot::{
-    Absence, Action, Snapshot, Stream, WayState, Ways, device_problem, may_wake,
+    self, Absence, Action, Picture, Snapshot, Stream, WayState, Ways, device_problem, may_wake,
 };
 use crate::side::theme::Palette;
 use crate::side::{Graphics, Next, Side, SideWindow};
 use crate::tv::Tv;
 use crate::ways::{ByWay, Preference, Way};
-use crate::{Hardware, Playback, Preferences, UserEvent, graphics, prompts};
+use crate::{Hardware, Playback, Preferences, UserEvent, WindowProxy, graphics, prompts};
 
 /// How long a redraw that has to wait for the GPU lets pass before it looks again.
 const GPU_POLL_INTERVAL: Duration = Duration::from_millis(1);
@@ -428,10 +428,6 @@ impl App {
             }
             if measure::ends(&self.video_state, &video) {
                 self.measure_anew();
-                if video.ready && self.tv.state().plays_from().is_some() {
-                    // The one that the new pictures began with may have come before this report.
-                    self.request_keyframe();
-                }
             }
             self.video_state = video;
             self.video_rate = video_rate;
@@ -514,14 +510,10 @@ impl App {
         );
     }
 
-    /// Returns what the viewer shows, or why it shows nothing.
-    fn stream(&self) -> Stream {
-        Stream::of(
-            self.path(),
-            self.statuses.of(self.shown_way()),
-            &self.video_state,
-            self.picture.as_ref(),
-        )
+    /// Returns the picture that the viewer shows, or why it shows none.
+    fn presented(&self) -> Result<PictureReport, Absence> {
+        let status = self.statuses.of(self.shown_way());
+        snapshot::presented(status, &self.video_state, self.picture.as_ref())
     }
 
     /// Returns the way whose state the viewer shows and whose questions it asks: the one in use, or else
@@ -566,7 +558,7 @@ impl App {
         };
         let jetkvm = self.has_jetkvm.then(|| match way {
             Way::Direct => Jetkvm::Beside(Standby::of(&self.statuses.jetkvm)),
-            Way::JetKvm => Jetkvm::OnTheWay(Cable::of(&self.video_state, self.meter.has_shown())),
+            Way::JetKvm => Jetkvm::OnTheWay(Cable::of(&self.video_state)),
         });
         let link = Link::Connected {
             network: self
@@ -579,11 +571,7 @@ impl App {
             } else {
                 Flow::Waiting
             },
-            tv: self
-                .tv
-                .state()
-                .plays_from()
-                .is_some_and(|from| self.meter.measures(from)),
+            tv: self.tv.state().plays(),
         };
         Path { jetkvm, link }
     }
@@ -595,11 +583,16 @@ impl App {
 
     /// Returns everything the side window shows, as of now.
     fn snapshot(&self) -> Snapshot {
+        let path = self.path();
+        let names_computer = !self.has_jetkvm || self.route.names_computer();
         Snapshot {
             history: self.history.clone(),
-            path: self.path(),
-            stream: self.stream(),
-            computer: self.route.name.clone(),
+            path,
+            stream: match self.presented() {
+                Ok(report) => Stream::Picture(Picture::of(path, &report, &self.video_state)),
+                Err(absence) => Stream::Absent(absence),
+            },
+            computer: names_computer.then(|| self.route.name.clone()),
             machine: self.machine.controls(),
             services: self
                 .session
@@ -1080,7 +1073,8 @@ impl App {
                 if let Status::Connected { failure } = self.statuses.of_mut(self.shown_way()) {
                     *failure = None;
                 }
-                self.update_side();
+                // Building what that shows must not hold up this picture.
+                WindowProxy::from(self.proxy.clone()).tell(UserEvent::SideOutdated);
             }
         }
         let now = Instant::now();
@@ -1088,7 +1082,7 @@ impl App {
             return;
         };
         // What the viewer asks has the window for itself, also where there is a picture on the other way.
-        let shows_picture = matches!(self.stream(), Stream::Picture(_)) && !self.is_asking();
+        let shows_picture = self.presented().is_ok() && !self.is_asking();
         let icon = output.platform_output.cursor_icon;
         if let Some(view) = self.view.as_mut() {
             let look = shows_picture.then(|| Look {
@@ -1113,9 +1107,8 @@ impl App {
                     submitted: presented.saturating_duration_since(unit.received),
                 });
                 self.stats.record(timing, presented);
-                // The first one tells where the pictures come from.
-                if timing.is_some_and(|timing| self.meter.record(timing)) {
-                    self.update_side();
+                if let Some(timing) = timing {
+                    self.meter.record(timing);
                 }
                 if let Some(unit) = unit {
                     unit.log(Fate::Presented {
@@ -1399,7 +1392,7 @@ impl App {
                 .password
                 .show(context, &gate, &palette)
                 .map(Choice::LogIn);
-        } else if let Stream::Absent(absence) = self.stream() {
+        } else if let Err(absence) = self.presented() {
             let offers = self.remedy().into_iter().chain(self.another_computer());
             choice = prompts::absence(context, &absence, offers, |offer| match offer {
                 Choice::Power(_) => "Press Power Button…",
@@ -2004,7 +1997,7 @@ impl App {
             UserEvent::Statistics => return self.take_statistics(),
             // The window that asked for the machine is gone.
             UserEvent::Search(_) | UserEvent::Forgotten => return,
-            UserEvent::Network => return self.update_side(),
+            UserEvent::SideOutdated => return self.update_side(),
             UserEvent::Session {
                 way,
                 session,

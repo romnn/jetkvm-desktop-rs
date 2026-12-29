@@ -534,21 +534,18 @@ mod tests {
         expect_that!(said.get(..6), eq(expected.get(..6)));
     }
 
-    /// The name of the computer is whole where it fits, and otherwise ends before the next one, while the
-    /// section below has it whole.
+    /// The names in the diagram leave each other their room: a long one of the computer is cut, and is whole
+    /// in the section below, and the address of a JetKVM whose computer has no name is between the two others.
     #[gtest]
     fn a_long_name_leaves_the_others_their_room() {
         let start = Instant::now();
         let mut snapshot = preview::snapshot(State::ThroughJetkvm, start);
-        for (name, is_cut) in [
-            ("lab.east", false),
-            ("192.0.2.21", false),
-            ("build-server-frankfurt", true),
-        ] {
-            snapshot.computer = name.into();
+        let mut look = |computer: Option<&str>, address: &str, names: [&str; 3], are_cut| {
+            snapshot.computer = computer.map(Into::into);
+            snapshot.address = address.into();
             let shapes = shapes_in(&mut View::new(), &snapshot, start + preview::HISTORY);
-            // Where each text is that says this, from the top, and whether it is cut
-            let places = |said: &str| {
+            // Each text that says this, from the top, of which the diagram has the first
+            let texts = |said: &str| {
                 let texts = shapes.iter().filter_map(|shape| match &shape.shape {
                     Shape::Text(text) if text.galley.text() == said => {
                         Some((text.visual_bounding_rect(), text.galley.elided))
@@ -559,14 +556,36 @@ mod tests {
                 texts.sort_by(|(one, _), (other, _)| one.top().total_cmp(&other.top()));
                 texts
             };
-            let own = places(name);
-            let cuts: Vec<_> = own.iter().map(|(_, is_cut)| *is_cut).collect();
-            // In the diagram, and above the numbers
-            expect_that!(cuts, eq(&[is_cut, false]), "{name}");
-            if let (Some((own, _)), Some((next, _))) = (own.first(), places("JetKVM").first()) {
-                expect_that!(own.left(), ge(MARGIN - 1.0), "{name}");
-                expect_that!(own.right(), lt(next.left() - 3.0), "{name}");
+            let mut before = MARGIN - 4.0;
+            for (name, is_cut) in names.into_iter().zip(are_cut) {
+                let texts = texts(name);
+                expect_that!(texts.first(), some(anything()), "{name}");
+                if let Some((place, elided)) = texts.first() {
+                    expect_that!(place.left(), gt(before + 3.0), "{name}");
+                    expect_that!(*elided, eq(is_cut), "{name}");
+                    before = place.right();
+                }
             }
+            expect_that!(before, lt(312.0 - MARGIN + 1.0));
+            let computer = texts(names[0]);
+            expect_that!(computer.last(), some((anything(), eq(&false))));
+        };
+        let here = crate::side::diagram::HERE;
+        for (name, is_cut) in [
+            ("lab.east", false),
+            ("192.0.2.21", false),
+            ("build-server-frankfurt", true),
+        ] {
+            let names = [name, "JetKVM", here];
+            look(Some(name), "192.0.2.50", names, [is_cut, false, false]);
+        }
+        for (address, is_cut) in [
+            ("192.0.2.50", false),
+            ("192.0.2.150:8080", false),
+            ("jetkvm-in-the-basement.example.internal", true),
+        ] {
+            let names = ["Computer", address, here];
+            look(None, address, names, [false, is_cut, false]);
         }
     }
 
