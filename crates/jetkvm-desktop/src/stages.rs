@@ -69,11 +69,6 @@ pub fn run(
                 window_clipboard,
             ),
             writer: Writer::new(runtime.handle()),
-            #[cfg(target_os = "linux")]
-            screen_lock: Rc::new(crate::guard::ScreenLock::new(runtime.handle(), {
-                let tell = tell.clone();
-                move |confirmed| tell(Envelope::ScreenLock(confirmed))
-            })),
         },
         stages: Cell::new(0),
     };
@@ -105,9 +100,6 @@ pub struct StageId(u64);
 pub enum Envelope {
     /// This is for one stage alone.
     For(StageId, UserEvent),
-    /// The desktop answered a request to lock this computer.
-    #[cfg(target_os = "linux")]
-    ScreenLock(bool),
     /// The user picked an item of the menu bar.
     Menu(MenuPick),
     /// The thread that drew a window has let go of it.
@@ -416,8 +408,6 @@ impl Stages<'_> {
     fn finish(&mut self) {
         let Self { start, tvs, .. } = self;
         start.runtime.block_on(async {
-            #[cfg(target_os = "linux")]
-            start.resources.screen_lock.settle().await;
             start.resources.clipboard.close().await;
             while tvs.join_next().await.is_some() {}
         });
@@ -485,21 +475,6 @@ impl Stages<'_> {
                 viewer.app.change_audio(event_loop, change);
             }
             (Some(Picked::SideWindow), Stage::View(viewer)) => viewer.app.show_side(event_loop),
-            _ => {}
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn on_screen_lock(&mut self, confirmed: bool) {
-        use crate::notices::Message;
-
-        self.start.resources.screen_lock.finish(confirmed);
-        match &mut self.stage {
-            Stage::View(viewer) => viewer.app.lock_finished(confirmed),
-            Stage::List(list) if !confirmed => list.picker.warn(&Message::LOCK_UNCONFIRMED),
-            Stage::Leaving(leaving) if !confirmed => {
-                Message::LOCK_UNCONFIRMED.append_to(&mut leaving.unfinished.previous);
-            }
             _ => {}
         }
     }
@@ -635,8 +610,6 @@ impl ApplicationHandler<Envelope> for Stages<'_> {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, envelope: Envelope) {
         match envelope {
             Envelope::For(id, event) => self.on_event(event_loop, id, event),
-            #[cfg(target_os = "linux")]
-            Envelope::ScreenLock(confirmed) => self.on_screen_lock(confirmed),
             Envelope::Menu(pick) => self.on_menu(event_loop, pick),
             Envelope::WindowEnded(ended) => self.on_window_ended(event_loop, ended),
             Envelope::Access(event) => {

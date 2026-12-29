@@ -242,11 +242,14 @@ impl Serialize for Shortcut {
     }
 }
 
-pub fn locks(held: Modifiers, key: KeyCode) -> bool {
-    if cfg!(target_os = "macos") {
-        held == Modifiers::CONTROL | Modifiers::SUPER && key == KeyCode::KeyQ
-    } else {
-        held == Modifiers::SUPER && key == KeyCode::KeyL
+/// Whether the system locks this computer with it before any program sees it.
+fn locks(held: Modifiers, key: KeyCode) -> bool {
+    cfg_select! {
+        target_os = "macos" => {
+            held == Modifiers::CONTROL | Modifiers::SUPER && key == KeyCode::KeyQ
+        }
+        windows => held == Modifiers::SUPER && key == KeyCode::KeyL,
+        _ => { let _ = (held, key); false }
     }
 }
 

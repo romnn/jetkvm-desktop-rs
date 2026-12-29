@@ -3,7 +3,7 @@
 cfg_select! {
     target_os = "linux" => {
         mod linux;
-        pub use linux::{Guard, ScreenLock};
+        pub use linux::Guard;
     }
     target_os = "macos" => {
         #[expect(unsafe_code, reason = "AppKit hands events over as pointers")]

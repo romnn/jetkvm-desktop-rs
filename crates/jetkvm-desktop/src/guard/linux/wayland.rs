@@ -37,13 +37,6 @@ struct Answers {
     active: bool,
 }
 
-impl Answers {
-    // Without a request the compositor can still pass through an unbound Super key.
-    fn allows_super_tap(&self) -> bool {
-        self.inhibitor.is_none() || self.active
-    }
-}
-
 impl Guard {
     #[expect(
         unsafe_code,
@@ -73,12 +66,12 @@ impl Guard {
         })
     }
 
-    pub fn allows_super_tap(&mut self) -> bool {
+    pub fn captures(&mut self) -> bool {
         if let Err(err) = self.events.dispatch_pending(&mut self.answers) {
             tracing::warn!(%err, "could not read the desktop’s reply about shortcuts");
             return false;
         }
-        self.answers.allows_super_tap()
+        self.answers.active
     }
 
     pub fn set(&mut self, on: bool) {
@@ -141,29 +134,3 @@ impl Dispatch<Inhibitor, ()> for Answers {
 
 delegate_noop!(Answers: ignore WlSeat);
 delegate_noop!(Answers: Manager);
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::input::Keys;
-    use crate::input::tests::{deliver, stroke};
-    use googletest::prelude::*;
-    use jetkvm_desktop_client::hid::ClientMessage;
-    use winit::event::ElementState::{Pressed, Released};
-    use winit::keyboard::KeyCode::SuperLeft;
-
-    #[gtest]
-    fn a_delivered_super_tap_needs_no_inhibition_request() {
-        let answers = Answers::default();
-        let mut keys = Keys::default();
-        let press = stroke(SuperLeft, Pressed);
-        let key = crate::keymap::usage(SuperLeft).unwrap();
-        assert!(keys.take(key, Pressed, false));
-        assert!(keys.wait_for_super(press, || answers.allows_super_tap()));
-        let report = |pressed| ClientMessage::Keypress { key, pressed };
-        expect_that!(
-            deliver(&mut keys, stroke(SuperLeft, Released), &[]),
-            elements_are![eq(&report(true)), eq(&report(false))]
-        );
-    }
-}

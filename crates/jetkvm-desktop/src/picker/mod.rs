@@ -681,15 +681,6 @@ impl Picker {
         });
     }
 
-    /// A warning that arrives while the list is open must follow any unseen report.
-    #[cfg(target_os = "linux")]
-    pub fn warn(&mut self, message: &crate::notices::Message) {
-        let mut text = self.view.report.as_ref().map(|report| report.text.clone());
-        message.append_to(&mut text);
-        self.set_report(text);
-        self.redraw();
-    }
-
     /// Goes on with what came of the dialog.
     fn decide(&mut self, outcome: Outcome) -> Next {
         let asked = std::mem::replace(&mut self.intent, Intent::List(None));

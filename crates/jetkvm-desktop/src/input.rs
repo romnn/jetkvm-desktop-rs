@@ -132,7 +132,8 @@ enum Held {
     Elsewhere,
     /// The viewer itself.
     Here,
-    /// A possible Super tap, with a deadline only for Control mapped to Super on a Mac.
+    /// It goes over as a tap if no other key joins it.
+    /// Only Control mapped to Super on a Mac has a deadline, after which it goes down.
     Pending(KeyCode, Option<Instant>),
     /// The desktop may take the next key without telling the viewer.
     Waiting(KeyCode),
@@ -283,43 +284,6 @@ impl Keys {
         Some((key, shortcut))
     }
 
-    /// Even a key without a USB usage ends a possible Super tap.
-    #[cfg(target_os = "linux")]
-    pub fn cancel_super_tap(&mut self) {
-        if let [(_, owner)] = self.held.as_mut_slice()
-            && let Held::Pending(code, None) = *owner
-        {
-            *owner = Held::Waiting(code);
-        }
-    }
-
-    /// Only a lone Super press needs to check whether the desktop allows the tap.
-    #[cfg(target_os = "linux")]
-    pub fn wait_for_super(&mut self, stroke: Stroke, allowed: impl FnOnce() -> bool) -> bool {
-        if stroke.state.is_pressed()
-            && let Some(code @ (KeyCode::SuperLeft | KeyCode::SuperRight)) = stroke.code
-            && self.held.len() == 1
-            && allowed()
-        {
-            self.set(stroke.key, Held::Pending(code, None));
-            return true;
-        }
-        false
-    }
-
-    /// Keep the lock key through release, including a Super latched by Sticky Keys.
-    #[cfg(target_os = "linux")]
-    pub fn take_lock(&mut self, stroke: Stroke) -> bool {
-        if stroke.state.is_pressed()
-            && matches!(stroke.source, Source::Window(counting)
-                if stroke.meant.is_some_and(|key| shortcut::locks(counting, key)))
-        {
-            self.set(stroke.key, Held::Elsewhere);
-            return true;
-        }
-        false
-    }
-
     /// Takes Ctrl+Escape until release and releases any Control keys sent to the target.
     pub fn take_exit(
         &mut self,
@@ -400,6 +364,7 @@ impl Keys {
         stroke: Stroke,
         kept: &[Shortcut],
         takes_input: bool,
+        captured: bool,
         defer_control: bool,
     ) -> Vec<ClientMessage> {
         let Stroke {
@@ -430,6 +395,7 @@ impl Keys {
                 Source::Captured { exit } => exit,
             };
             if local {
+                self.join_waiting();
                 self.set(key, if pressed { Held::Elsewhere } else { Held::No });
                 return reports;
             }
@@ -456,7 +422,7 @@ impl Keys {
                 return reports;
             }
             if let Some((code, modifier)) = modifier
-                && (modifier.intersects(ModifiersState::SUPER | ModifiersState::ALT)
+                && (!captured && modifier.intersects(ModifiersState::SUPER | ModifiersState::ALT)
                     || kept
                         .iter()
                         .any(|shortcut| shortcut.modifiers.contains(modifier))
@@ -465,13 +431,17 @@ impl Keys {
                         .iter()
                         .any(|(_, owner)| matches!(owner, Held::Waiting(_) | Held::Pending(..))))
             {
-                // Once another modifier joins Control, the desktop can take the rest of the chord.
-                for (_, held) in &mut self.held {
-                    if let Held::Pending(control, _) = *held {
-                        *held = Held::Waiting(control);
-                    }
-                }
-                self.set(key, Held::Waiting(code));
+                self.join_waiting();
+                // Its own press is the only one, so nothing can have been lost.
+                let alone = captured && self.held.len() == 1;
+                self.set(
+                    key,
+                    if alone {
+                        Held::Pending(code, None)
+                    } else {
+                        Held::Waiting(code)
+                    },
+                );
                 return reports;
             }
         }
@@ -485,6 +455,15 @@ impl Keys {
                 .map(|&pressed| ClientMessage::Keypress { key, pressed }),
         );
         reports
+    }
+
+    /// Once another key joins a modifier that waits, it is no tap any more.
+    fn join_waiting(&mut self) {
+        for (_, held) in &mut self.held {
+            if let Held::Pending(modifier, _) = *held {
+                *held = Held::Waiting(modifier);
+            }
+        }
     }
 
     /// Returns the changes of a key in order, taking a new press only while the target takes input.
@@ -717,7 +696,16 @@ pub(crate) mod tests {
         if !keys.take(stroke.key, stroke.state, false) {
             return Vec::new();
         }
-        keys.route(stroke, kept, true, false)
+        keys.route(stroke, kept, true, false, false)
+    }
+
+    /// As [`deliver`], while the desktop leaves all keys to the viewer.
+    #[cfg(target_os = "linux")]
+    fn deliver_captured(keys: &mut Keys, stroke: Stroke, kept: &[Shortcut]) -> Vec<ClientMessage> {
+        if !keys.take(stroke.key, stroke.state, false) {
+            return Vec::new();
+        }
+        keys.route(stroke, kept, true, true, false)
     }
 
     #[gtest]
@@ -749,7 +737,7 @@ pub(crate) mod tests {
         );
         assert!(keys.take(key, Pressed, true) && keys.repeats(key));
         expect_that!(
-            keys.route(brighter, &[], true, false),
+            keys.route(brighter, &[], true, false, false),
             elements_are![eq(&tap)]
         );
         keys.end_session();
@@ -1022,9 +1010,11 @@ pub(crate) mod tests {
         }
     }
 
+    /// These two systems take it before any program does.
+    #[cfg(any(windows, target_os = "macos"))]
     #[gtest]
     fn the_lock_shortcut_stays_local_without_a_setting() {
-        let (modifiers, key) = if cfg!(any(windows, target_os = "linux")) {
+        let (modifiers, key) = if cfg!(windows) {
             (ModifiersState::SUPER, KeyCode::KeyL)
         } else {
             (
@@ -1050,140 +1040,69 @@ pub(crate) mod tests {
         );
     }
 
+    /// In full screen, Super, Alt+Tab and Super+L are keys like any other.
     #[cfg(target_os = "linux")]
     #[gtest]
-    fn only_a_lone_super_taps_the_remote_key() -> googletest::Result<()> {
+    fn a_captured_keyboard_sends_every_key_as_it_is_pressed() -> googletest::Result<()> {
         use ElementState::{Pressed, Released};
-        use KeyCode::{KeyD, KeyL, SuperLeft, SuperRight};
+        use KeyCode::{AltLeft, KeyL, SuperLeft, Tab};
 
-        let kept = ["Super+D".parse()?];
-        for code in [SuperLeft, SuperRight] {
-            let command = stroke(code, Pressed);
+        let report = |code, pressed| -> googletest::Result<_> {
             let key = keymap::usage(code).or_fail()?;
-            let press = || {
-                let mut keys = Keys::default();
-                assert!(keys.take(key, Pressed, false));
-                assert!(keys.wait_for_super(command, || true));
-                keys
-            };
-            let mut keys = press();
-            expect_that!(
-                deliver(&mut keys, stroke(code, Released), &kept),
-                elements_are![
-                    eq(&ClientMessage::Keypress { key, pressed: true }),
-                    eq(&ClientMessage::Keypress {
-                        key,
-                        pressed: false
-                    })
-                ]
-            );
-            for letter in [KeyD, KeyL] {
-                let mut keys = press();
-                keys.cancel_super_tap();
-                let next = Stroke {
-                    source: Source::Window(ModifiersState::SUPER),
-                    ..stroke(letter, Pressed)
-                };
-                assert!(keys.take(next.key, Pressed, false));
-                let locks = keys.take_lock(next);
-                expect_that!(locks, eq(letter == KeyL));
-                if !locks {
-                    expect_that!(keys.route(next, &kept, true, false), is_empty());
-                }
-                expect_that!(keys.take(next.key, Pressed, true), eq(false));
+            Ok(ClientMessage::Keypress { key, pressed })
+        };
+        let mut keys = Keys::default();
+        for (modifier, letter) in [(SuperLeft, KeyL), (AltLeft, Tab)] {
+            for (code, state) in [
+                (modifier, Pressed),
+                (letter, Pressed),
+                (letter, Released),
+                (modifier, Released),
+            ] {
                 expect_that!(
-                    deliver(&mut keys, stroke(letter, Released), &kept),
-                    is_empty()
-                );
-                expect_that!(
-                    deliver(&mut keys, stroke(code, Released), &kept),
-                    is_empty()
+                    deliver_captured(&mut keys, stroke(code, state), &[]),
+                    elements_are![eq(&report(code, state.is_pressed())?)]
                 );
             }
-            // A key with no report still cancels the tap.
-            let mut keys = press();
-            keys.cancel_super_tap();
-            expect_that!(
-                deliver(&mut keys, stroke(code, Released), &kept),
-                is_empty()
-            );
-
-            let mut keys = press();
-            keys.end_session();
-            expect_that!(
-                deliver(&mut keys, stroke(code, Released), &kept),
-                is_empty()
-            );
         }
         Ok(())
     }
 
+    /// A modifier of a kept shortcut waits, and the other computer sees no part of the shortcut.
     #[cfg(target_os = "linux")]
     #[gtest]
-    fn locking_uses_the_desktops_modifiers_even_when_alt_and_super_trade_places() {
+    fn a_captured_modifier_of_a_kept_shortcut_waits_for_the_next_key() -> googletest::Result<()> {
         use ElementState::{Pressed, Released};
-        use KeyCode::{AltLeft, KeyL, SuperLeft};
+        use KeyCode::{AltLeft, KeyD, Tab};
 
-        for physical in [Some(AltLeft), None] {
-            let mut keys = Keys::default();
-            if let Some(code) = physical {
-                expect_that!(deliver(&mut keys, stroke(code, Pressed), &[]), is_empty());
-            }
-            let letter = Stroke {
-                source: Source::Window(ModifiersState::SUPER),
-                ..stroke(KeyL, Pressed)
-            };
-            assert!(keys.take(letter.key, Pressed, false));
-            expect_that!(keys.take_lock(letter), eq(true));
-            expect_that!(keys.take(letter.key, Pressed, true), eq(false));
-            expect_that!(keys.take(letter.key, Released, false), eq(false));
-            if let Some(code) = physical {
-                expect_that!(deliver(&mut keys, stroke(code, Released), &[]), is_empty());
-            }
-        }
-
+        let kept = ["Alt+D".parse()?];
         let mut keys = Keys::default();
-        expect_that!(
-            deliver(&mut keys, stroke(SuperLeft, Pressed), &[]),
-            is_empty()
-        );
-        let letter = Stroke {
-            source: Source::Window(ModifiersState::ALT),
-            ..stroke(KeyL, Pressed)
+        let mut send = |code, state| deliver_captured(&mut keys, stroke(code, state), &kept);
+        let report = |code, pressed| -> googletest::Result<_> {
+            let key = keymap::usage(code).or_fail()?;
+            Ok(ClientMessage::Keypress { key, pressed })
         };
-        expect_that!(keys.take_lock(letter), eq(false));
-    }
 
-    #[cfg(target_os = "linux")]
-    #[gtest]
-    fn desktop_shortcuts_reach_the_target_in_press_order() {
-        use ElementState::{Pressed, Released};
-        use KeyCode::{AltLeft, KeyE, SuperLeft, Tab};
+        // Alone, it is a tap.
+        expect_that!(send(AltLeft, Pressed), is_empty());
+        let tap = [report(AltLeft, true)?, report(AltLeft, false)?];
+        expect_that!(send(AltLeft, Released), eq(&tap));
 
-        for (modifier, letter) in [(SuperLeft, KeyE), (AltLeft, Tab)] {
-            let mut keys = Keys::default();
-            let first = stroke(modifier, Pressed);
-            assert!(keys.take(first.key, Pressed, false));
-            if !keys.wait_for_super(first, || true) {
-                expect_that!(keys.route(first, &[], true, false), is_empty());
-            }
-            let mut sent = deliver(&mut keys, stroke(letter, Pressed), &[]);
-            sent.extend(deliver(&mut keys, stroke(letter, Released), &[]));
-            sent.extend(deliver(&mut keys, stroke(modifier, Released), &[]));
-            let report = |code, pressed| ClientMessage::Keypress {
-                key: keymap::usage(code).unwrap(),
-                pressed,
-            };
-            expect_that!(
-                sent,
-                elements_are![
-                    eq(&report(modifier, true)),
-                    eq(&report(letter, true)),
-                    eq(&report(letter, false)),
-                    eq(&report(modifier, false))
-                ]
-            );
+        // The kept shortcut
+        for (code, state) in [
+            (AltLeft, Pressed),
+            (KeyD, Pressed),
+            (KeyD, Released),
+            (AltLeft, Released),
+        ] {
+            expect_that!(send(code, state), is_empty());
         }
+
+        // Another one with the same modifier
+        expect_that!(send(AltLeft, Pressed), is_empty());
+        let both = [report(AltLeft, true)?, report(Tab, true)?];
+        expect_that!(send(Tab, Pressed), eq(&both));
+        Ok(())
     }
 
     #[gtest]
@@ -1210,7 +1129,7 @@ pub(crate) mod tests {
             let mut reports = Vec::new();
             let send = |keys: &mut Keys, reports: &mut Vec<_>, code, key, state| {
                 assert_that!(keys.take(key, state, false), eq(true));
-                reports.extend(keys.route(stroke(code, state), &[], true, true));
+                reports.extend(keys.route(stroke(code, state), &[], true, false, true));
             };
 
             // Ctrl+Escape leaves no Windows key tap behind.
@@ -1293,7 +1212,7 @@ pub(crate) mod tests {
             let start = Instant::now();
             assert_that!(keys.take(key, Pressed, false), eq(true));
             assert_that!(
-                keys.route(stroke(code, Pressed), &[], true, true),
+                keys.route(stroke(code, Pressed), &[], true, false, true),
                 is_empty()
             );
             let deadline = keys.control_at().or_fail()?;
@@ -1309,7 +1228,7 @@ pub(crate) mod tests {
                 pressed: false,
             };
             expect_that!(
-                keys.route(stroke(code, Released), &[], true, true),
+                keys.route(stroke(code, Released), &[], true, false, true),
                 elements_are![eq(&release)]
             );
         }
@@ -1465,7 +1384,7 @@ pub(crate) mod tests {
         let mut keys = Keys::default();
         let control = stroke(ControlLeft, Pressed);
         assert!(keys.take(control.key, Pressed, false));
-        expect_that!(keys.route(control, &[], true, true), is_empty());
+        expect_that!(keys.route(control, &[], true, false, true), is_empty());
         let v = typed(KeyV, &Key::Character("v".into()));
         let reports = deliver(&mut keys, v, &[]);
         let press = |key| ClientMessage::Keypress { key, pressed: true };

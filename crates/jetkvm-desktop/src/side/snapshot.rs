@@ -85,9 +85,6 @@ pub struct Snapshot {
     pub is_full: bool,
     /// Whether the viewer sends all keys outside full screen too.
     pub send_all_keys: bool,
-    /// Wayland shortcuts need a confirmed lock of this computer first.
-    #[cfg(target_os = "linux")]
-    pub needs_lock: bool,
     /// Whether the switch for streaming to TVs is on.
     pub tv_on: bool,
     pub tv: tv::State,
@@ -196,8 +193,6 @@ pub enum Action {
     SetVideoRate(VideoRate),
     ShowDisplay(ChosenDisplay),
     Audio(controls::Change),
-    #[cfg(target_os = "linux")]
-    LockScreen,
     /// Fills the screen with the viewer, or gives it back its window.
     FillScreen(bool),
     /// Changes which way to the target the user wants.

@@ -212,12 +212,6 @@ impl Message {
         quiet: Some("Settings says why"),
     };
 
-    #[cfg(target_os = "linux")]
-    pub const LOCK_UNCONFIRMED: Self = Self {
-        line: Cow::Borrowed("Screen lock unconfirmed"),
-        quiet: Some("Leave the viewer and lock this computer from the desktop"),
-    };
-
     /// Said as the picture begins to fill the screen.
     pub const FULL_SCREEN: Self = Self {
         line: Cow::Borrowed("Full screen"),
@@ -891,35 +885,6 @@ mod tests {
         notices.begin_draw(full + TURN, Some(WINDOW));
         notices.presented();
         expect_that!(notices.delivery.is_some(), eq(false));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[gtest]
-    fn an_unseen_lock_warning_keeps_the_recovery_instructions_across_a_switch() {
-        let mut notices = Notices::default();
-        notices.report(Message::left("Earlier report.".into()));
-        notices.report(Message::LOCK_UNCONFIRMED);
-        let text = "Earlier report. Screen lock unconfirmed. Leave the viewer and lock this computer from the desktop.";
-        expect_that!(notices.unseen(), some(eq(text)));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[gtest]
-    fn a_lock_warning_shows_without_video_alongside_unfinished_work() {
-        let now = Instant::now();
-        let mut notices = Notices::default();
-        notices.report(Message::left("Earlier report".into()));
-        notices.report(Message::LOCK_UNCONFIRMED);
-        notices.report(Message::LOCK_UNCONFIRMED);
-        notices.begin_draw(now, None);
-        notices.presented();
-        expect_that!(notices.reports.len(), eq(2));
-        expect_that!(
-            notices.reports.iter().all(|report| report.shown.is_some()),
-            eq(true)
-        );
-        notices.begin_draw(Instant::now() + Duration::from_secs(10), None);
-        expect_that!(notices.reports.len(), eq(0));
     }
 
     /// The notices of a window that is drawn at times after its start, in milliseconds.

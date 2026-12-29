@@ -155,8 +155,9 @@ Windows only accepts that shortcut from a keyboard.
 
 ### Send all keys
 
-Full screen asks for desktop shortcuts such as <kbd>Alt</kbd>+<kbd>Tab</kbd> or <kbd>Command</kbd>+<kbd>Tab</kbd>.
-To send them in a window too, turn on **Settings → Window → Send all keys** in the side window.
+In full screen, every key goes to the other computer, also <kbd>Super</kbd>, <kbd>Alt</kbd>+<kbd>Tab</kbd> and <kbd>Command</kbd>+<kbd>Tab</kbd>.
+Press <kbd>Ctrl</kbd>+<kbd>Escape</kbd> to leave full screen and have them on this computer again.
+To send all keys in a window too, turn on **Settings → Window → Send all keys** in the side window.
 The mouse stays free, so you can click another window to give it the keyboard.
 Your shortcuts work here again when the picture loses focus, the viewer asks a question or the connection breaks.
 
@@ -166,33 +167,13 @@ Your shortcuts work here again when the picture loses focus, the viewer asks a q
   If you press <kbd>Escape</kbd> to cancel a drag, the viewer sends it before the button release.
 - **macOS** keeps Lock Screen, Spotlight, Mission Control, screenshots and other shortcuts it takes first.
   If you [keep a Command shortcut here](#shortcuts-to-keep-here), macOS also keeps switching and hiding apps.
-- **Linux** sends <kbd>Alt</kbd>+<kbd>Tab</kbd> and a tap on <kbd>Super</kbd> to the other computer when the desktop gives the viewer its shortcuts.
-  The tap opens the overview there.
-  **<kbd>Super</kbd>+<kbd>L</kbd> always stays here** to lock this computer.
-  This follows your local keyboard layout even if you swapped Alt and Super.
-  If the viewer receives the shortcut, it asks logind to lock your session.
-  If the lock fails or takes more than three seconds, **Screen lock unconfirmed** appears even without video.
-  Leave the viewer and lock this computer from the desktop if you see that warning.
-  - **On Wayland**, a tap on <kbd>Super</kbd> works straight away if the desktop passes it through.
-    To send shortcuts the desktop normally takes, choose **Settings → Window → Lock This Computer** in the side window.
-    This locks the local screen if the desktop accepts the request.
-    Unlock it to continue.
-    Until the desktop confirms a lock, it keeps its shortcuts even in full screen.
-    You can switch computers while you wait and still see a warning if the lock fails.
-    The confirmation lasts until you quit.
-    If a later lock fails, the desktop keeps its shortcuts until you try again and the lock succeeds.
-    The desktop can still ask permission, refuse, reserve some shortcuts or take them back.
-    If it does not support handing over shortcuts, the button is absent.
-  - **On Sway**, configure a `lock` handler in `swayidle` and a locker that reports the lock to logind.
-    A binding such as `bindsym --inhibited Mod4+l exec swaylock` also keeps Super+L working while an app takes shortcuts.
-  - **X11** gives the viewer the keyboard while the pointer is over the window.
-    The viewer takes it only while it can hear lock and sleep requests from logind and delay sleep for the screen to lock.
-    It gives the keyboard back when you move the pointer out, after 50 seconds without input, or when the viewer closes.
+- **Linux** keeps nothing for itself, so <kbd>Super</kbd>+<kbd>L</kbd> locks the other computer too.
+  - **On Wayland**, the desktop decides whether a program gets all keys, and GNOME asks you the first time.
+    Choose **Allow** there.
+  - **On X11**, move the pointer to another monitor to use your keyboard there.
 
-**On X11, GNOME needs the keyboard to lock the screen.**
-You can lock this computer with <kbd>Super</kbd>+<kbd>L</kbd>, the desktop menu or `loginctl lock-session`.
-Before sleep the viewer gives GNOME time to lock.
-This computer can stay unlocked if the viewer hangs, if you set automatic locking to less than 50 seconds, or if a program asks GNOME to lock directly.
+**On X11, your own computer cannot lock while a full-screen viewer has the keyboard,** neither by itself after a while nor when it goes to sleep, as the lock screen of GNOME needs the keyboard too.
+Leave full screen before you walk away.
 
 ### Media and brightness keys
 
