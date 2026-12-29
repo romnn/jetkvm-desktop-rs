@@ -33,10 +33,11 @@ It plays about 12 dB quieter than there, so you may have to turn your computer u
 You hear the other computer in stereo, on any output.
 Its own microphone is never sent.
 
-On supported computers, OS Services silences the speakers when the viewer starts playing.
-They come back when you leave, the viewer loses its output or the other computer hears nothing from the viewer for four seconds.
-After a break in the connection, the speakers stay on until the viewer reports that it is playing again.
-If OS Services cannot capture the sound with the speakers off, it leaves them on for the rest of the connection.
+On supported computers, the viewer takes over sound as soon as the direct connection comes into use.
+The other computer keeps its audio devices while the direct connection stands by.
+It gets them back when you switch to the JetKVM, leave, or the viewer stops renewing its claim for four seconds.
+If OS Services reports that the speakers are still on, **Settings** says so.
+Versions of OS Services that use playback reports take over the speakers when the viewer starts playing and give them back if the viewer loses its output.
 
 - **On Linux,** silencing the speakers requires PipeWire and WirePlumber 0.5 or later.
 - **On a Mac,** it takes macOS 15 or later and [permission to record system audio]({{< ref "/docs/direct/mac.md#set-it-up" >}}).

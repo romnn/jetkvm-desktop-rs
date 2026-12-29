@@ -59,6 +59,8 @@ const PACKET_QUEUE: usize = 8;
 /// The computer can lose contact for four seconds while packets still reach us.
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 
+const CLAIM_INTERVAL: Duration = Duration::from_secs(2);
+
 /// What the connected device's settings say about its audio, as read once per session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceSettings {
@@ -144,10 +146,24 @@ pub struct Sound {
     pub shared: Arc<SessionAudio>,
 }
 
+/// The microphone switch can ask the target only after a claim has answered.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum MicrophoneClaim {
+    /// A JetKVM or a service that manages its microphone separately.
+    #[default]
+    Independent,
+    Pending,
+    Ready(u64),
+    Unavailable,
+    Ended,
+}
+
 /// What the player shares with the window for one session.
 #[derive(Debug, Default)]
 pub struct SessionAudio {
     status: watch::Sender<Option<AudioStatus>>,
+    microphone: watch::Sender<MicrophoneClaim>,
+    speakers_playing: AtomicBool,
     /// Whether the session is over, which ends its audio at the player's next step.
     ended: AtomicBool,
 }
@@ -158,11 +174,116 @@ impl SessionAudio {
         self.status.borrow().clone()
     }
 
-    /// Reports playback to the computer while the session is in use.
-    pub async fn tell(&self, session: &Session) {
-        if !session.supports_playback_reports() {
-            return;
+    pub fn speakers_playing(&self) -> bool {
+        self.speakers_playing.load(Ordering::Relaxed)
+    }
+
+    fn set_speakers(&self, playing: bool, window: &WindowProxy) {
+        if self.speakers_playing.swap(playing, Ordering::Relaxed) != playing {
+            window.tell(crate::UserEvent::Audio);
         }
+    }
+
+    pub fn awaits_claim(&self) {
+        self.microphone.send_replace(MicrophoneClaim::Pending);
+    }
+
+    /// Holds the computer's audio from selection until the session closes.
+    pub async fn own(&self, session: &Session, window: &WindowProxy) {
+        session.release_audio_on_close(audio::Release::Claim {
+            independent_microphone: false,
+        });
+        tokio::select! {
+            biased;
+            () = session.closed() => {},
+            () = self.renew(session, window) => {
+                let playback = session.supports_playback_reports();
+                session.release_audio_on_close(audio::Release::Legacy {
+                    playback,
+                    microphone: session.voice_codec().is_some(),
+                });
+                self.microphone.send_replace(MicrophoneClaim::Independent);
+                if playback {
+                    self.tell(session).await;
+                }
+                session.closed().await;
+            },
+        }
+        self.microphone.send_replace(MicrophoneClaim::Ended);
+        self.set_speakers(false, window);
+    }
+
+    /// Renews a claim until the computer says it has no such call.
+    async fn renew(&self, session: &Session, window: &WindowProxy) {
+        let mut report = session.audio_report();
+        let mut expirations = report.borrow().expirations;
+        let mut next = tokio::time::Instant::now();
+        loop {
+            let at = next;
+            let renew = async move {
+                tokio::time::sleep_until(at).await;
+                let refresh = tokio::time::Instant::now() + CLAIM_INTERVAL;
+                (
+                    refresh,
+                    tokio::time::timeout_at(refresh, audio::claim(session)).await,
+                )
+            };
+            tokio::pin!(renew);
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = report.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        let report = *report.borrow_and_update();
+                        self.set_speakers(report.speakers_playing, window);
+                        if report.expirations != expirations {
+                            expirations = report.expirations;
+                            self.microphone.send_if_modified(|claim| {
+                                if *claim == MicrophoneClaim::Independent {
+                                    return false;
+                                }
+                                std::mem::replace(claim, MicrophoneClaim::Pending) != MicrophoneClaim::Pending
+                            });
+                            next = tokio::time::Instant::now();
+                            break;
+                        }
+                    }
+                    (refresh, answer) = &mut renew => {
+                        next = refresh;
+                        match answer {
+                            Ok(Ok(None)) => return,
+                            Ok(Ok(Some(claim))) => {
+                                let claim = match claim.microphone {
+                                    Some(false) => MicrophoneClaim::Unavailable,
+                                    Some(true) => MicrophoneClaim::Ready(expirations),
+                                    None => MicrophoneClaim::Independent,
+                                };
+                                if claim == MicrophoneClaim::Independent
+                                    && *self.microphone.borrow() != claim
+                                    && session.voice_codec().is_some()
+                                {
+                                    session.release_audio_on_close(audio::Release::Claim {
+                                        independent_microphone: true,
+                                    });
+                                }
+                                self.microphone.send_if_modified(|previous| {
+                                    std::mem::replace(previous, claim) != claim
+                                });
+                            }
+                            Ok(Err(err)) => tracing::warn!(%err, "could not claim the computer's audio"),
+                            Err(_) => {}
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reports playback to the computer while the session is in use.
+    async fn tell(&self, session: &Session) {
         let mut status = self.status.subscribe();
         let mut played = false;
         let mut next = None;
@@ -266,7 +387,7 @@ mod tests {
     use jetkvm_desktop_client::session::{
         Acquaintance, Audio, Cipher, Destination, SessionOptions, VideoCodecs,
     };
-    use jetkvm_desktop_device::{Computer, Device, DeviceOptions, Event};
+    use jetkvm_desktop_device::{Call, Computer, Device, DeviceOptions, Event, Viewer};
     use serde_json::json;
 
     /// How long a step of a test may take before it counts as failed.
@@ -348,7 +469,7 @@ mod tests {
         let (frames, _) = std::sync::mpsc::sync_channel(1);
         let (sender, _) = packets();
         let (session, _events) =
-            Session::connect(&mut options, frames, Some(Audio::Sound(sender))).await?;
+            Session::connect_in_standby(&mut options, frames, Some(Audio::Sound(sender))).await?;
         assert_that!(session.open_voice(), none());
         Ok((device, session))
     }
@@ -372,6 +493,83 @@ mod tests {
         Ok(())
     }
 
+    async fn audio_call(viewer: &mut Viewer) -> googletest::Result<Call> {
+        let call = async {
+            while let Some(event) = viewer.next().await {
+                if let Event::Call(call) = event
+                    && matches!(call.method(), "guestAudioSet" | "guestSoundSet")
+                {
+                    return Some(call);
+                }
+            }
+            None
+        };
+        tokio::time::timeout(STEP_LIMIT, call).await?.or_fail()
+    }
+
+    /// Selection claims audio even before the computer sends a packet.
+    #[gtest]
+    #[tokio::test]
+    async fn a_selected_computer_keeps_audio_until_released() -> googletest::Result<()> {
+        let (mut device, session) = connect(Some(Computer::default()), "1.0.1").await?;
+        let mut viewer = tokio::time::timeout(STEP_LIMIT, device.accept())
+            .await?
+            .or_fail()?;
+        let shared: Arc<SessionAudio> = Arc::default();
+        shared.awaits_claim();
+        let mut microphone = shared.microphone.subscribe();
+        let (audio_news, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        let window = WindowProxy::new(move |event| {
+            if matches!(event, crate::UserEvent::Audio) {
+                let _ = audio_news.send(());
+            }
+            Ok(())
+        });
+        let owner = tokio::spawn({
+            let (session, shared) = (session.clone(), Arc::clone(&shared));
+            async move { shared.own(&session, &window).await }
+        });
+        let first = audio_call(&mut viewer).await?;
+        assert_that!(first.method(), eq("guestAudioSet"));
+        assert_that!(first.params(), eq(&json!({"active": true})));
+        assert_that!(*microphone.borrow(), eq(MicrophoneClaim::Pending));
+        first.succeed(&json!({"sound": true, "microphone": true}));
+        tokio::time::timeout(
+            STEP_LIMIT,
+            microphone.wait_for(|claim| *claim == MicrophoneClaim::Ready(0)),
+        )
+        .await??;
+
+        viewer.notify("guestSpeakers", &json!({"playing": true}));
+        tokio::time::timeout(STEP_LIMIT, heard.recv())
+            .await?
+            .or_fail()?;
+        assert_that!(shared.speakers_playing(), eq(true));
+
+        let renewal = audio_call(&mut viewer).await?;
+        assert_that!(renewal.params(), eq(&json!({"active": true})));
+        viewer.notify("guestAudioExpired", &json!({}));
+        let fresh = audio_call(&mut viewer).await?;
+        assert_that!(fresh.params(), eq(&json!({"active": true})));
+        assert_that!(*microphone.borrow(), eq(MicrophoneClaim::Pending));
+        assert_that!(shared.speakers_playing(), eq(false));
+        fresh.succeed(&json!({"sound": true, "microphone": true}));
+        tokio::time::timeout(
+            STEP_LIMIT,
+            microphone.wait_for(|claim| *claim == MicrophoneClaim::Ready(1)),
+        )
+        .await??;
+
+        session.close();
+        let release = audio_call(&mut viewer).await?;
+        assert_that!(release.method(), eq("guestAudioSet"));
+        assert_that!(release.params(), eq(&json!({"active": false})));
+        // The session finishes its graceful close even if the release goes unanswered.
+        tokio::time::timeout(STEP_LIMIT, owner).await??;
+        assert_that!(*microphone.borrow(), eq(MicrophoneClaim::Ended));
+        Ok(())
+    }
+
     /// The computer can forget playback while the viewer still has a working output.
     #[gtest]
     #[tokio::test]
@@ -380,21 +578,6 @@ mod tests {
         let mut viewer = tokio::time::timeout(STEP_LIMIT, device.accept())
             .await?
             .or_fail()?;
-        let mut told = async || {
-            let next = async {
-                while let Some(event) = viewer.next().await {
-                    if let Event::Call(call) = event
-                        && call.method() == "guestSoundSet"
-                    {
-                        return Some(call);
-                    }
-                }
-                None
-            };
-            let call = tokio::time::timeout(STEP_LIMIT, next).await;
-            call.or_fail()?.or_fail()
-        };
-
         // A suspended output can fill its initial buffer without ever consuming it.
         let (playout, mut feed) = playout::Playout::new(48_000, true, std::time::Instant::now());
         let output = || status(Output::open("Headphones", &playout));
@@ -404,28 +587,36 @@ mod tests {
         shared.status.send_replace(Some(output()));
         let teller = tokio::spawn({
             let (session, shared) = (session.clone(), Arc::clone(&shared));
-            async move { shared.tell(&session).await }
+            async move {
+                shared.own(&session, &WindowProxy::new(|_| Ok(()))).await;
+            }
         });
+        let claim = audio_call(&mut viewer).await?;
+        assert_that!(claim.method(), eq("guestAudioSet"));
+        claim.fail(-32601, "method not found");
+
         let shortly = Duration::from_millis(200);
         expect_that!(
-            tokio::time::timeout(shortly, told()).await.is_err(),
+            tokio::time::timeout(shortly, audio_call(&mut viewer))
+                .await
+                .is_err(),
             eq(true)
         );
 
         // The next request counts even though the viewer is muted.
         feed.fill(&mut [0.0; 2], 2, |sample| sample);
         shared.status.send_replace(Some(output()));
-        let first = told().await?;
+        let first = audio_call(&mut viewer).await?;
         expect_that!(*first.params(), eq(&json!({"played": true})));
         first.fail(-32603, "not now");
-        let retry = told().await?;
+        let retry = audio_call(&mut viewer).await?;
         expect_that!(*retry.params(), eq(&json!({"played": true})));
         retry.succeed(&json!(null));
 
         // An unanswered report must allow both a refresh and an immediate stop.
-        let refresh = told().await?;
+        let refresh = audio_call(&mut viewer).await?;
         expect_that!(*refresh.params(), eq(&json!({"played": true})));
-        let repeated = tokio::time::timeout(REPORT_INTERVAL * 3, told()).await??;
+        let repeated = tokio::time::timeout(REPORT_INTERVAL * 3, audio_call(&mut viewer)).await??;
         expect_that!(*repeated.params(), eq(&json!({"played": true})));
 
         for (report, played) in [
@@ -434,12 +625,16 @@ mod tests {
             (None, false),
         ] {
             shared.status.send_replace(report);
-            let call = told().await?;
+            let call = audio_call(&mut viewer).await?;
             expect_that!(*call.params(), eq(&json!({"played": played})));
             call.succeed(&json!(null));
         }
 
         session.close();
+        let release = audio_call(&mut viewer).await?;
+        expect_that!(release.method(), eq("guestSoundSet"));
+        expect_that!(release.params(), eq(&json!({"played": false})));
+        release.succeed(&json!(null));
         tokio::time::timeout(STEP_LIMIT, teller).await??;
         Ok(())
     }

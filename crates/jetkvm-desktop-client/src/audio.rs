@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use serde::{Deserialize, Deserializer};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::rpc::{METHOD_NOT_FOUND, RpcError};
 use crate::session::{CallError, Session};
@@ -105,6 +105,111 @@ pub async fn playback_enabled(session: &Session) -> Result<bool, CallError> {
     let result = session.call("getAudioConfig", json!({})).await?;
     let AudioConfig { enabled } = serde_json::from_value(result).map_err(CallError::Answer)?;
     Ok(enabled)
+}
+
+/// What the computer has reported about the current audio claim.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Report {
+    /// Counts ended claims even when several notifications arrive before the viewer reads them.
+    pub expirations: u64,
+    /// Whether the computer last reported that its speakers can play.
+    pub speakers_playing: bool,
+}
+
+impl Report {
+    pub(crate) fn apply(&mut self, method: &str, params: &Value) -> bool {
+        match method {
+            "guestAudioExpired" => {
+                self.expirations += 1;
+                self.speakers_playing = false;
+                true
+            }
+            "guestSpeakers" => {
+                let Some(playing) = params["playing"].as_bool() else {
+                    return false;
+                };
+                std::mem::replace(&mut self.speakers_playing, playing) != playing
+            }
+            _ => false,
+        }
+    }
+}
+
+/// What started when the viewer claimed the computer's audio.
+#[derive(Debug, Deserialize)]
+pub struct Claim {
+    /// A service that claims only sound omits this field.
+    pub microphone: Option<bool>,
+}
+
+/// The audio a direct session gives back during graceful close.
+#[derive(Debug, Clone, Copy)]
+pub enum Release {
+    /// The computer accepts claims.
+    Claim {
+        /// Whether a computer that claims only sound takes the microphone separately.
+        independent_microphone: bool,
+    },
+    /// An older computer handles the two directions separately.
+    Legacy {
+        /// Whether the computer accepts playback reports.
+        playback: bool,
+        /// Whether the computer takes the viewer's microphone.
+        microphone: bool,
+    },
+}
+
+impl Release {
+    pub(crate) fn requests(self) -> impl Iterator<Item = (&'static str, Value)> {
+        let (sound, microphone) = match self {
+            Self::Claim {
+                independent_microphone,
+            } => (
+                Some(("guestAudioSet", json!({"active": false}))),
+                independent_microphone,
+            ),
+            Self::Legacy {
+                playback,
+                microphone,
+            } => (
+                playback.then(|| ("guestSoundSet", json!({"played": false}))),
+                microphone,
+            ),
+        };
+        let requests = [
+            sound,
+            microphone.then(|| {
+                (
+                    "guestMicrophoneSet",
+                    json!({"enabled": false, "notifyEnded": true}),
+                )
+            }),
+        ];
+        requests.into_iter().flatten()
+    }
+}
+
+/// Takes a computer's audio, or renews the claim already in use.
+///
+/// Returns `None` if the computer does not know the call.
+///
+/// # Errors
+///
+/// Returns [`CallError`] for any other failure of the call or an invalid answer.
+pub async fn claim(session: &Session) -> Result<Option<Claim>, CallError> {
+    match session
+        .call("guestAudioSet", json!({ "active": true }))
+        .await
+    {
+        Ok(result) => serde_json::from_value(result)
+            .map(Some)
+            .map_err(CallError::Answer),
+        Err(CallError::Rpc(RpcError {
+            code: METHOD_NOT_FOUND,
+            ..
+        })) => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 /// Tells a computer whether the viewer plays its sound, even while muted.

@@ -46,7 +46,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{self, Message};
 
 use crate::address::{DeviceAddress, Endpoint};
-use crate::audio::{AudioCodec, EncodedAudio};
+use crate::audio::{self, AudioCodec, EncodedAudio};
 use crate::auth::{self, Login, LoginError};
 use crate::discovery::{Kind, NotFound, locate};
 use crate::guest::VideoRate;
@@ -137,7 +137,7 @@ pub(crate) const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 /// none.
 const SILENCE_LIMIT: Duration = Duration::from_secs(2);
 
-/// How long a graceful close waits for the releasing HID reports to flush through SCTP.
+/// How long a graceful close gives input and audio releases to flush through SCTP.
 const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// How long closing waits for the signaling WebSocket's close frame to flush.
@@ -540,6 +540,7 @@ enum Command {
         permit: Option<OwnedSemaphorePermit>,
     },
     Close(CloseReason),
+    ReleaseAudio(audio::Release),
     Voice(Carried),
 }
 
@@ -563,6 +564,7 @@ pub struct Session {
     statistics: watch::Receiver<Option<Statistics>>,
     device_state: watch::Sender<DeviceState>,
     pointer: watch::Sender<pointer::Look>,
+    audio_report: watch::Sender<crate::audio::Report>,
     load: watch::Sender<Option<Load>>,
 }
 
@@ -581,6 +583,7 @@ impl std::fmt::Debug for Command {
             Self::ChannelSend { id, .. } => write!(formatter, "ChannelSend({id:?})"),
             Self::CloseChannel { id, .. } => write!(formatter, "CloseChannel({id:?})"),
             Self::Close(reason) => write!(formatter, "Close({reason:?})"),
+            Self::ReleaseAudio(release) => write!(formatter, "ReleaseAudio({release:?})"),
             Self::Voice(_) => write!(formatter, "Voice"),
         }
     }
@@ -642,10 +645,34 @@ impl Session {
         video: SyncSender<EncodedFrame>,
         audio: Option<Audio>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<SessionEvent>), ConnectError> {
+        Self::connect_with_audio(options, video, audio, false).await
+    }
+
+    /// Connects a viewer that claims a computer's audio only once it puts the session in use.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::connect`].
+    pub async fn connect_in_standby(
+        options: &mut SessionOptions,
+        video: SyncSender<EncodedFrame>,
+        audio: Option<Audio>,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<SessionEvent>), ConnectError> {
+        Self::connect_with_audio(options, video, audio, true).await
+    }
+
+    async fn connect_with_audio(
+        options: &mut SessionOptions,
+        video: SyncSender<EncodedFrame>,
+        audio: Option<Audio>,
+        claims_audio: bool,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<SessionEvent>), ConnectError> {
         let consent = options.acquaintance.take_over.take();
         let (joined, expected, proved_at, passed_over) = {
             let mut candidates = Candidates::new(&options.destination, options.login.as_ref());
-            let joined = candidates.join(options, consent, audio.as_ref()).await;
+            let joined = candidates
+                .join(options, consent, audio.as_ref(), claims_audio)
+                .await;
             let Candidates {
                 expected,
                 proved_at,
@@ -677,6 +704,7 @@ impl Session {
         let (published, statistics_cell) = watch::channel(None);
         let device_state = watch::Sender::new(DeviceState::default());
         let pointer = watch::Sender::default();
+        let audio_report = watch::Sender::default();
         let peer = Peer {
             commands: commands.downgrade(),
             keyframe: Arc::clone(&keyframe),
@@ -704,6 +732,8 @@ impl Session {
             statistics: options.statistics.then(|| Collector::new(published)),
             device_state: device_state.clone(),
             pointer: pointer.clone(),
+            audio_report: audio_report.clone(),
+            audio_release: None,
             events,
             tap: options.tap.clone(),
             // Without video, as for a shell alone, OS Services has nothing to report on.
@@ -726,6 +756,7 @@ impl Session {
                 statistics: statistics_cell,
                 device_state,
                 pointer,
+                audio_report,
                 load: watch::Sender::default(),
             },
             event_receiver,
@@ -753,6 +784,12 @@ impl Session {
     pub fn supports_playback_reports(&self) -> bool {
         self.computer
             .is_some_and(|service| service.playback_reports)
+    }
+
+    /// Follows the computer's speaker state and audio claim expiry.
+    #[must_use]
+    pub fn audio_report(&self) -> watch::Receiver<crate::audio::Report> {
+        self.audio_report.subscribe()
     }
 
     /// Returns the addresses of the [`Destination`] where something else answered before this device did.
@@ -912,7 +949,12 @@ impl Session {
         self.keyframe.notify_one();
     }
 
-    /// Ends the session, first releasing every key and button the target holds.
+    /// Sets how to give back direct audio on graceful close, before making calls that take it.
+    pub fn release_audio_on_close(&self, release: audio::Release) {
+        self.send(Command::ReleaseAudio(release));
+    }
+
+    /// Ends the session, releasing held input and any claimed audio.
     ///
     /// [`Session::closed`] completes once the session has ended.
     pub fn close(&self) {
@@ -953,6 +995,7 @@ impl Session {
             statistics,
             device_state: watch::Sender::default(),
             pointer: watch::Sender::default(),
+            audio_report: watch::Sender::default(),
             load: watch::Sender::default(),
         }
     }
@@ -1113,6 +1156,8 @@ struct Peer {
     /// What the device last reported.
     device_state: watch::Sender<DeviceState>,
     pointer: watch::Sender<pointer::Look>,
+    audio_report: watch::Sender<crate::audio::Report>,
+    audio_release: Option<audio::Release>,
     events: mpsc::UnboundedSender<SessionEvent>,
     tap: Option<Arc<dyn Tap>>,
     /// Whether the tap has taken an access unit of this session.
@@ -1174,8 +1219,7 @@ impl Peer {
             .drive(&mut socket, &udp, &mut commands, &mut buffer)
             .await;
         let reason = self.with_advice(reason);
-        // Nothing the session has not sent yet goes out on its way out, such as a queued
-        // power action that the flushes releasing held keys would otherwise write.
+        // Drop queued actions such as power calls before flushing the releases.
         self.calls.fail_unsent();
         // The device may close these channels itself while the held keys are released.
         for (_, opened) in self.opened.drain() {
@@ -1333,18 +1377,34 @@ impl Peer {
         }
     }
 
-    /// Releases every key and button the target holds, waits briefly for SCTP to send the
-    /// releases, and closes the peer connection.
+    /// Gives SCTP one deadline for releasing held input and audio before closing the peer connection.
     async fn graceful_close(&mut self, udp: &UdpSocket, buffer: &mut [u8]) {
-        if self.open_channels.contains(&self.channels.hid) {
+        let now = Instant::now();
+        let hid = self.open_channels.contains(&self.channels.hid);
+        let mut audio = false;
+        if self.open_channels.contains(&self.channels.rpc)
+            && let Some(release) = self.audio_release.take()
+        {
+            for (method, params) in release.requests() {
+                self.calls.release(method, &params, now);
+                audio = true;
+            }
+        }
+        if hid {
             self.hid.release_all();
-            let deadline = Instant::now() + CLOSE_DRAIN_TIMEOUT;
+        }
+        if hid || audio {
+            let deadline = now + CLOSE_DRAIN_TIMEOUT;
             while let Ok(poll_deadline) = self.drain(udp) {
-                let hid_buffered = self
-                    .rtc
-                    .channel(self.channels.hid)
-                    .map_or(0, |mut channel| channel.buffered_amount());
-                if (self.hid.is_empty() && hid_buffered == 0) || Instant::now() >= deadline {
+                let mut buffered = |id| {
+                    self.rtc
+                        .channel(id)
+                        .is_some_and(|mut channel| channel.buffered_amount() != 0)
+                };
+                let input_pending = hid && (!self.hid.is_empty() || buffered(self.channels.hid));
+                let audio_pending =
+                    audio && (self.calls.has_unsent() || buffered(self.channels.rpc));
+                if !(input_pending || audio_pending) || Instant::now() >= deadline {
                     break;
                 }
                 tokio::select! {
@@ -1737,6 +1797,11 @@ impl Peer {
             }
             return;
         }
+        if matches!(method, "guestAudioExpired" | "guestSpeakers") {
+            self.audio_report
+                .send_if_modified(|report| report.apply(method, &params));
+            return;
+        }
         let mut applied = Ok(false);
         self.device_state.send_if_modified(|state| {
             applied = state.apply(method, params);
@@ -1834,6 +1899,7 @@ impl Peer {
                 }
             }
             Command::Close(reason) => return Err(reason),
+            Command::ReleaseAudio(release) => self.audio_release = Some(release),
             Command::Voice(voice) => {
                 let Carried(next) = &voice;
                 // A computer adds a microphone with a new decoder for each voice, and a JetKVM
@@ -2139,6 +2205,7 @@ impl<'a> Candidates<'a> {
         options: &SessionOptions,
         mut consent: Option<Occupied>,
         audio: Option<&Audio>,
+        claims_audio: bool,
     ) -> Result<Joined, ConnectError> {
         loop {
             let opened = self.next().await?;
@@ -2160,7 +2227,15 @@ impl<'a> Candidates<'a> {
                         // It was about somebody else.
                         self.failure = None;
                     }
-                    join(opened, known, options, &mut consent, audio.cloned()).await
+                    join(
+                        opened,
+                        known,
+                        options,
+                        &mut consent,
+                        audio.cloned(),
+                        claims_audio,
+                    )
+                    .await
                 }
                 Err(err) => Err(err),
             };
@@ -2208,6 +2283,7 @@ async fn join(
     options: &SessionOptions,
     consent: &mut Option<Occupied>,
     audio: Option<Audio>,
+    claims_audio: bool,
 ) -> Result<Joined, ConnectError> {
     let Opened {
         mut socket,
@@ -2235,7 +2311,13 @@ async fn join(
     else {
         return Err(ConnectError::Ended(CloseReason::lost("nothing to offer")));
     };
-    let sdp = sdp.to_sdp_string();
+    let mut sdp = sdp.to_sdp_string();
+    if claims_audio
+        && known.is_some()
+        && let Some(first_media) = sdp.find("\r\nm=")
+    {
+        sdp.insert_str(first_media + 2, "a=x-guest-audio\r\n");
+    }
     if let Some(known) = known {
         let answer = known.answer(&mut setup, &mut socket, &sdp, consent).await?;
         rtc.sdp_api().accept_answer(pending, answer)?;

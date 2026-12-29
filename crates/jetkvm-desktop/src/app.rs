@@ -979,13 +979,21 @@ impl App {
     }
 
     fn audio_controls(&self) -> controls::Controls {
-        controls::Controls::new(
+        let mut controls = controls::Controls::new(
             self.playback,
             &self.video_state,
             self.audio.status().as_ref(),
             self.muted.load(Ordering::Relaxed),
             self.microphone.view(),
-        )
+        );
+        if self.audio.speakers_playing() {
+            let note = controls.sound_note.get_or_insert_with(String::new);
+            if !note.is_empty() {
+                note.push(' ');
+            }
+            note.push_str("The other computer's speakers are still on.");
+        }
+        controls
     }
 
     /// Returns everything the side window shows, as of now.
@@ -1284,7 +1292,8 @@ impl App {
             && let Some(session) = &self.session
             && session.voice_codec().is_some()
         {
-            self.microphone.offer(session.clone(), &mut self.tasks);
+            self.microphone
+                .offer(session.clone(), Arc::clone(&self.audio), &mut self.tasks);
         }
     }
 
@@ -2911,13 +2920,13 @@ impl App {
                 self.pointer_look = Some(session.pointer());
                 self.session = Some(session);
                 self.keyboard = KeyboardId::next();
+                self.audio = audio;
                 self.offer_microphone();
                 self.follow_pointer();
                 self.set_input_ready(input_ready);
                 // A wake-up still queued from the last session stands in for this one's first.
                 self.take_device_state();
                 self.output = output;
-                self.audio = audio;
                 self.displays = displays;
             }
             #[cfg(target_os = "linux")]
