@@ -86,7 +86,6 @@ The picture, the sound, your input, the clipboard, files and the shell are alway
 | `"aes256-gcm"` | AES-256, **the strongest** | [a JetKVM about 14% more](https://github.com/romnn/jetkvm-desktop-rs/blob/main/adr/0014-str0m-and-dimpl-come-from-forks.md), a computer too little to measure |
 
 AES-128 is secure today as well, and the two sides agree on their keys in the same way with all three.
-So you need `aes256-gcm` only if you want the longest key, or a rule asks for it.
 
 For every connection, it stands at the top of [the settings file]({{< ref "/docs/settings/file.md" >}}):
 
@@ -104,7 +103,7 @@ cipher = "aes256-gcm"
 
 - **The viewer takes nothing weaker** than what you choose, and does not connect where the other side has nothing that strong.
 - **OS Services needs no setting for it,** but for `aes256-gcm` a version after 1.0.0.
-  When a direct connection does not come about, [the viewer says so]({{< ref "/docs/help/troubleshooting.md#aes256-gcm-needs-os-services-newer-than-100-there" >}}).
+  When a direct connection ends while the encryption is set up, [the viewer reminds you of that]({{< ref "/docs/help/troubleshooting.md#aes256-gcm-needs-os-services-newer-than-100-there" >}}).
 - **`--cipher`** counts before the settings file, also for [a shell]({{< ref "/docs/use/terminal.md" >}}) and [power]({{< ref "/docs/jetkvm/power.md#from-a-terminal-or-a-script" >}}), as in `jetkvm-desktop machine terminal office --cipher aes256-gcm`.
 - **It ends at the viewer.**
   What goes on to [a TV]({{< ref "/docs/use/tv.md" >}}) is encrypted as AirPlay, Google Cast or Moonlight do it, whatever you choose here.

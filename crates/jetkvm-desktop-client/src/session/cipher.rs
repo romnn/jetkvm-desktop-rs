@@ -78,4 +78,16 @@ mod tests {
         assert_that!(Cipher::from_str("aes128-cm"), ok(eq(Cipher::Aes128Cm)));
         assert_that!(Cipher::default(), eq(Cipher::Aes128Cm));
     }
+
+    /// Each cipher is offered first and only stronger ones after it, so a JetKVM, which gets the first, keeps
+    /// the cheapest one by default.
+    #[test]
+    fn a_cipher_is_offered_before_the_stronger_ones() {
+        use SrtpProfile::{AEAD_AES_128_GCM, AEAD_AES_256_GCM, AES128_CM_SHA1_80};
+        let all = [AES128_CM_SHA1_80, AEAD_AES_128_GCM, AEAD_AES_256_GCM];
+        for (weaker, &cipher) in Cipher::VARIANTS.iter().enumerate() {
+            let config = cipher.apply(RtcConfig::new());
+            assert_that!(config.srtp_profiles(), eq(&all[weaker..]), "{cipher}");
+        }
+    }
 }

@@ -103,8 +103,8 @@ async fn main() -> eyre::Result<()> {
                 match event {
                     SessionEvent::InputReady => {
                         println!("input ready after {:?}", started.elapsed());
-                        let state = session.call("getVideoState", json!({})).await;
-                        println!("video state: {state:?}");
+                        let state = session.call("getVideoState", json!({})).await?;
+                        println!("video state: {state}");
                     }
                     SessionEvent::Closed(reason) => {
                         println!("closed: {reason:?}");

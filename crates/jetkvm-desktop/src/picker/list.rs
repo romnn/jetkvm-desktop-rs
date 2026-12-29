@@ -97,7 +97,24 @@ impl View {
         let window = ui.max_rect();
         ui.painter()
             .rect_filled(window, CornerRadius::ZERO, palette.surface);
-        let (above, footer) = window.split_top_bottom_at_y(window.bottom() - FOOTER_HEIGHT);
+        // What is wrong with the address stands below it in as many lines as it takes, and the footer grows
+        // by all but the first.
+        let problem = self.problem.as_ref().map(|problem| {
+            let format = Face::Regular.format(TEXT, palette.trouble_ink);
+            let mut job = egui::text::LayoutJob::single_section(problem.clone(), format);
+            job.wrap.max_width = window.width() - 2.0 * INSET - PADDING;
+            ui.painter().layout_job(job)
+        });
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a message has a few lines, which a float holds exactly"
+        )]
+        let line = |text: &egui::Galley| text.size().y / text.rows.len().max(1) as f32;
+        let more = problem
+            .as_ref()
+            .map_or(0.0, |text| text.size().y - line(text));
+        let footer = window.bottom() - FOOTER_HEIGHT - more;
+        let (above, footer) = window.split_top_bottom_at_y(footer);
         let mut picked = None;
         ui.scope_builder(egui::UiBuilder::new().max_rect(above), |ui| {
             ui.set_clip_rect(above);
@@ -107,6 +124,11 @@ impl View {
                 .show(ui, |ui| picked = choose(ui, computers, &palette));
         });
         let address = self.address(ui, footer, &palette);
+        if let Some(problem) = problem {
+            let below =
+                footer.min + vec2(INSET + PADDING, 8.0 + 34.0 + 12.0 - 0.5 * line(&problem));
+            ui.painter().galley(below, problem, palette.trouble_ink);
+        }
         picked.or_else(|| address.map(Pick::Typed))
     }
 
@@ -136,16 +158,6 @@ impl View {
             .add_sized(inside.size(), field);
         if response.changed() {
             self.problem = None;
-        }
-        if let Some(problem) = &self.problem {
-            let below = pos2(rect.left() + PADDING, rect.bottom() + 12.0);
-            write_short(
-                ui,
-                below,
-                problem,
-                rect.width() - PADDING,
-                palette.trouble_ink,
-            );
         }
         let entered = response.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
         // It keeps the keyboard after an address, to correct one that is wrong.

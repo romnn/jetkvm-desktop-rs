@@ -1,6 +1,7 @@
 # 38. Each side knows the other by its key, and a code or a settings file makes the key known
 
-**Status:** proposed, extended by [ADR 56](0056-what-lets-somebody-in-is-off-at-first.md) · **Date:** 2026-12-28
+**Status:** proposed, extended by [ADR 54](0054-a-name-or-an-address-means-one-machine-or-none.md) and
+[ADR 56](0056-what-lets-somebody-in-is-off-at-first.md) · **Date:** 2026-12-28
 
 Extends [ADR 26](0026-one-way-to-the-target-is-in-use.md) with asking before one viewer replaces another,
 [ADR 28](0028-machines-are-found-by-asking.md) with what a computer says about itself, and
@@ -96,8 +97,8 @@ laptop = "pair_u7Xc…"
 - **Nobody chooses between several computers.**
   Where the addresses of a connection belong to two paired ones, it stops with their names, and its `key` in
   the settings decides.
-  An address that is typed has the key of the connections that declare one for it, and `--direct` first that of
-  the connection it is given with; if several declare different ones, it stops as well.
+  What a name or an address that is typed means, also with `--direct`, is in
+  [ADR 54](0054-a-name-or-an-address-means-one-machine-or-none.md).
   A JetKVM beside the computer goes on.
   Which paired computer a connection meant once is not saved, as `key` says that already.
 - **The service looks at both lists** for each offer, and about once a second while a viewer is connected.

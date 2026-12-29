@@ -40,6 +40,11 @@ pub struct Goal {
 }
 
 impl Goal {
+    /// Whether one of its addresses is where `address` leads.
+    pub fn is_at(&self, address: &DeviceAddress) -> bool {
+        self.addresses.iter().any(|own| address.leads_to(own))
+    }
+
     /// Returns what the client needs to connect there.
     ///
     /// # Errors

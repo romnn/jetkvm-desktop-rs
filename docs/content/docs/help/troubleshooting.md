@@ -47,6 +47,7 @@ Until you do, a JetKVM and the computers whose `key` is in [your settings]({{< r
 ### "The addresses of office belong to desk and to couch"
 
 The addresses in `direct` of this connection belong to two computers that you paired, and the viewer does not guess which one you mean.
+Until `key` says so, neither of the two is in the list by itself.
 Write [the `key`]({{< ref "/docs/direct/without-codes.md#the-keys" >}}) of the right one into the connection, and start the viewer anew.
 A JetKVM in the same connection works meanwhile.
 
@@ -55,8 +56,11 @@ A JetKVM in the same connection works meanwhile.
 What you gave can mean two of the machines that the viewer knows, and it does not guess which one you mean.
 It may be an address that two connections in your settings have, or the address of a connection and the name of another computer that you paired.
 
-The message says what starts each of them alone, and the name of a connection always works.
-For an address that you gave with `--direct`, start the connection by its name instead.
+The message says what starts each of them alone.
+The exact name of a connection always means that connection, and where the message says that one has to be settled first, it says how.
+
+With `--direct`, the viewer says "… is the connection office, and not the computer of rack" when the address belongs to another connection, or to another computer than the one whose `key` the connection has.
+Start one of them by its name then, without `--direct`.
 
 ### "Nothing called … was found"
 

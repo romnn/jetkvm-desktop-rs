@@ -54,12 +54,16 @@ So `office` is scaled with `bilinear`, and `laptop` and every other address with
 
 - **A name** has only letters, digits, `-` and `_`.
   It wins over everything else that is called the same, such as a computer in your network or one that you paired.
+  It counts as you wrote it: `Office` is not the connection `office`, while an address is the same in capitals.
 - **An address** finds its connection too: `jetkvm-desktop jetkvm` starts with the settings of `office`.
   The address in `direct` of a connection with a JetKVM opens the direct connection alone, with the same settings.
 - **A computer that you paired** starts with the settings of its connection too, by its own name and by the address where you paired it.
   Its connection is the one with its `key`, or the one without a `key` that has its address in `direct`.
+  The viewer also looks for it where you paired it, after the addresses in `direct`.
 - **What can mean two of them** starts neither, such as the address of one connection that is also the name of another computer.
-  The viewer then [says what starts each]({{< ref "/docs/help/troubleshooting.md#-names-more-than-one-machine" >}}), and the name of a connection always works.
+  The viewer then [says what starts each]({{< ref "/docs/help/troubleshooting.md#-names-more-than-one-machine" >}}).
+  The exact name of a connection always means that connection.
+  A direct connection still needs a computer that the viewer can know: one that you paired, or its `key`.
 - **The `machine` commands,** for [power]({{< ref "/docs/jetkvm/power.md#from-a-terminal-or-a-script" >}}) and [a shell]({{< ref "/docs/use/terminal.md" >}}), take a name as well.
 
 ## Which setting counts

@@ -54,7 +54,7 @@ use tokio::sync::watch;
 use winit::event_loop::{DeviceEvents, EventLoop, EventLoopProxy};
 
 use crate::audio::SessionAudio;
-use crate::config::{Config, Settings};
+use crate::config::{Config, Settings, Target};
 use crate::connection::Status;
 use crate::guest::{Problem, TransferUpdate};
 use crate::machine::MenuPick;
@@ -308,11 +308,7 @@ fn run(mut options: Options) -> eyre::Result<()> {
         Some(Command::Machine(options)) => machine::command::run(&options, &config, &runtime),
         // Looked up only here, so a `JETKVM_ADDRESS` set for the window cannot fail a subcommand.
         None => {
-            let address = options.address.take().filter(|_| !options.list);
-            let mut target = address.map(|address| config.find(&address)).transpose()?;
-            if let Some(direct) = options.direct.take() {
-                target = target.map(|target| config.beside(target, direct));
-            }
+            let target = options.target(&config)?;
             stages::run(event_loop()?, target, &options, &config, &runtime)
         }
     };
@@ -321,6 +317,18 @@ fn run(mut options: Options) -> eyre::Result<()> {
 }
 
 impl Options {
+    /// Takes what the window is started for, if the command line names it.
+    fn target(&mut self, config: &Config) -> eyre::Result<Option<Target>> {
+        let Some(address) = self.address.take().filter(|_| !self.list) else {
+            return Ok(None);
+        };
+        let target = config.find(&address)?;
+        Ok(Some(match self.direct.take() {
+            Some(direct) => config.beside(target, direct)?,
+            None => target,
+        }))
+    }
+
     /// What can stand in the settings file too.
     fn settings(&self) -> Settings {
         Settings {
@@ -509,6 +517,7 @@ fn event_loop() -> eyre::Result<EventLoop<UserEvent>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use color_eyre::eyre::OptionExt as _;
     use googletest::prelude::*;
     use indoc::indoc;
 
@@ -527,8 +536,8 @@ mod tests {
         Ok(())
     }
 
-    /// The cipher on the command line counts before that of a connection, for the window and for every command,
-    /// also where the address of the computer beside its JetKVM names the connection.
+    /// The cipher on the command line counts before that of a connection, however the connection is named:
+    /// for the window, with `--direct`, for a shell and for the power.
     #[gtest]
     fn the_cipher_goes_with_every_command() -> eyre::Result<()> {
         let folder = tempfile::tempdir()?;
@@ -541,21 +550,30 @@ mod tests {
         "#};
         std::fs::write(&path, text)?;
         let strongest = ["--cipher", "aes256-gcm"].as_slice();
-        for named in ["office", "studio"] {
-            let terminal = ["machine", "terminal", named];
-            let terminal = terminal.as_slice();
+        let commands: [&[&str]; 6] = [
+            &["office"],
+            // The address of its computer, alone and beside a JetKVM that the settings do not have
+            &["studio"],
+            &["192.0.2.50", "--direct", "studio"],
+            &["machine", "terminal", "office"],
+            &["machine", "terminal", "studio"],
+            &["machine", "power-button", "office"],
+        ];
+        for command in commands {
             for (arguments, cipher) in [
-                (terminal.to_vec(), Cipher::Aes128Gcm),
-                ([strongest, terminal].concat(), Cipher::Aes256Gcm),
-                ([terminal, strongest].concat(), Cipher::Aes256Gcm),
-                ([strongest, &[named]].concat(), Cipher::Aes256Gcm),
+                (command.to_vec(), Cipher::Aes128Gcm),
+                ([strongest, command].concat(), Cipher::Aes256Gcm),
+                ([command, strongest].concat(), Cipher::Aes256Gcm),
             ] {
                 let options = [&["jetkvm-desktop"], arguments.as_slice()].concat();
-                let options = Options::try_parse_from(options)?;
+                let mut options = Options::try_parse_from(options)?;
                 let data = Folder::for_test(folder.path());
                 let config = Config::read(Some(path.clone()), data, &options.settings())?;
-                let settings = config.find(named)?.settings;
-                expect_that!(settings.cipher, some(eq(cipher)), "{arguments:?}");
+                let target = match &options.command {
+                    Some(Command::Machine(machine)) => config.find(machine.address())?,
+                    None => options.target(&config)?.ok_or_eyre("no target")?,
+                };
+                expect_that!(target.settings.cipher, some(eq(cipher)), "{arguments:?}");
             }
         }
         Ok(())
