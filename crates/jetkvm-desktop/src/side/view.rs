@@ -26,6 +26,7 @@ pub const SMALL: f32 = 11.0;
 const TABS_HEIGHT: f32 = 29.0;
 
 const ROW_HEIGHT: f32 = 38.0;
+pub(super) const MENU_PADDING: i8 = 5;
 
 /// The space between the edge of a list and its rows.
 pub const PADDING: f32 = 12.0;
@@ -146,6 +147,7 @@ impl View {
         };
         let width = (rect.width() - 4.0) / count;
         let mut left = rect.left() + 2.0;
+        let mut buttons = Vec::with_capacity(tabs.len());
         for &(tab, name) in tabs {
             let button = Rect::from_min_size(
                 pos2(left, rect.top() + 2.0),
@@ -156,6 +158,15 @@ impl View {
             if response.clicked() {
                 self.select(tab);
             }
+            buttons.push(response);
+        }
+        for (&(tab, name), response) in tabs.iter().zip(buttons) {
+            let button = response.rect;
+            ui.ctx().accesskit_node_builder(response.id, |node| {
+                node.set_role(egui::Role::Tab);
+                node.set_label(name);
+                node.set_selected(self.tab == tab);
+            });
             let color = if self.tab == tab {
                 ui.painter()
                     .rect_filled(button, CornerRadius::same(7), palette.selected);
@@ -276,7 +287,9 @@ pub fn write_job(ui: &Ui, position: egui::Pos2, anchor: Align2, job: LayoutJob) 
 /// Draws `title` and below it one background for `count` rows; returns where each row's content
 /// goes, from the first to the last.
 pub fn list(ui: &mut Ui, title: &str, count: usize, palette: &Palette) -> Vec<Rect> {
-    let (heading, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+    let (heading, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Heading, true, title));
     write(
         ui,
         pos2(heading.left() + INSET + PADDING, heading.bottom() - 7.0),
@@ -311,11 +324,36 @@ pub fn list(ui: &mut Ui, title: &str, count: usize, palette: &Palette) -> Vec<Re
     rows
 }
 
+/// Only fixed messages may be announced automatically, as details can contain addresses.
+pub fn announce(ui: &Ui, rect: Rect, id: Id, message: &'static str) {
+    if ui.ctx().has_accesskit_node(egui::accesskit_root_id()) {
+        let response = ui.interact(rect, id, Sense::hover());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Status, true, message));
+        ui.ctx().accesskit_node_builder(id, |node| {
+            node.set_live(egui::accesskit::Live::Polite);
+        });
+    }
+}
+
+/// Gives text drawn by the painter a place in the reading order.
+pub fn read<T: ToString>(
+    ui: &Ui,
+    rect: Rect,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    text: impl Fn() -> T,
+) {
+    if ui.ctx().has_accesskit_node(egui::accesskit_root_id()) {
+        ui.interact(rect, Id::unique(id), Sense::hover())
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text()));
+    }
+}
+
 /// A filled button in `rect`, faded and dead unless `enabled`.
 pub fn button(
     ui: &Ui,
     rect: Rect,
     id: Id,
+    label: impl std::fmt::Display,
     radius: u8,
     enabled: bool,
     palette: &Palette,
@@ -326,6 +364,7 @@ pub fn button(
         Sense::hover()
     };
     let response = ui.interact(rect, id, sense);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &label));
     let hovered = ui
         .ctx()
         .animate_bool_with_time(id, enabled && response.hovered(), 0.12);
@@ -354,6 +393,46 @@ fn focus_ring(ui: &Ui, rect: Rect, radius: u8, palette: &Palette) {
         egui::Stroke::new(1.5, palette.accent),
         egui::StrokeKind::Middle,
     );
+}
+
+/// Shows the menu and returns whether it is open after clicks and screen reader requests.
+pub(super) fn menu(
+    button: &Response,
+    align: egui::RectAlign,
+    palette: &Palette,
+    contents: impl FnOnce(&mut Ui),
+) -> bool {
+    use egui::accesskit::{Action, HasPopup};
+
+    let mut popup = egui::Popup::menu(button).align(align).frame(
+        floating(palette)
+            .corner_radius(10)
+            .inner_margin(MENU_PADDING),
+    );
+    let id = popup.get_id();
+    let mut open = None;
+    button.ctx.input_mut(|input| {
+        input.consume_accesskit_action_requests(button.id, |request| {
+            open = Some(match request.action {
+                Action::Expand => true,
+                Action::Collapse => false,
+                _ => return false,
+            });
+            true
+        });
+    });
+    if let Some(open) = open {
+        popup = popup.open_memory(egui::SetOpenCommand::Bool(open));
+    }
+    popup.show(contents);
+    let expanded = egui::Popup::is_id_open(&button.ctx, id);
+    button.ctx.accesskit_node_builder(button.id, |node| {
+        node.set_has_popup(HasPopup::Menu);
+        node.set_expanded(expanded);
+        node.add_action(Action::Expand);
+        node.add_action(Action::Collapse);
+    });
+    expanded
 }
 
 /// The background of what floats above the window.
@@ -401,7 +480,7 @@ fn confirmation(context: &egui::Context, question: &Question, palette: &Palette)
             // The IDs are the question's own, so no click on another one's button counts here.
             let send_id = Id::unique(("send", question.id));
             let cancel_id = Id::unique(("cancel", question.id));
-            approved = button(ui, send, send_id, 7, true, &on_floating).clicked();
+            approved = button(ui, send, send_id, &question.verb, 7, true, &on_floating).clicked();
             write(
                 ui,
                 send.center(),
@@ -413,6 +492,7 @@ fn confirmation(context: &egui::Context, question: &Question, palette: &Palette)
             );
 
             let response = ui.interact(cancel, cancel_id, Sense::click());
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Cancel"));
             let focused = ui.memory(egui::Memory::focused);
             if focused != Some(send_id) && focused != Some(cancel_id) {
                 response.request_focus();
@@ -446,10 +526,197 @@ mod tests {
     use crate::side::history::{History, Values};
     use crate::side::preview::{self, State};
     use crate::side::snapshot::Stream;
+    use egui::accesskit::{Action as Request, ActionRequest, Role, Toggled, TreeId, TreeUpdate};
     use egui::epaint::ClippedShape;
     use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, RawInput, Shape, TouchPhase};
     use googletest::prelude::*;
     use std::time::Duration;
+
+    fn tree(
+        context: &egui::Context,
+        events: Vec<Event>,
+        show: impl FnMut(&mut Ui),
+    ) -> Option<TreeUpdate> {
+        context.enable_accesskit();
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(312.0, 900.0))),
+            events,
+            ..RawInput::default()
+        };
+        let mut output = context.run_ui(input, show);
+        output.textures_delta.clear();
+        output.platform_output.accesskit_update
+    }
+
+    /// egui builds the text runs before either field strips out the pasted separator.
+    #[gtest]
+    fn both_codes_are_masked_down_to_the_text_runs() -> googletest::Result<()> {
+        use crate::picker::preview::partner;
+        use crate::question::Question;
+
+        fn check(name: &str, mut show: impl FnMut(&mut Ui)) -> googletest::Result<()> {
+            let context = egui::Context::default();
+            crate::side::theme::dress(&context);
+            // Give the field focus before pasting.
+            for _ in 0..3 {
+                tree(&context, vec![], &mut show);
+            }
+            let paste = Event::Paste("12-34".into());
+            let update = tree(&context, vec![paste], show).or_fail()?;
+            let (_, field) = update
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(name))
+                .or_fail()?;
+            expect_that!(field.role(), eq(Role::PasswordInput));
+            expect_that!(field.value(), some(eq("•••••")));
+            let runs = update
+                .nodes
+                .iter()
+                .filter(|(id, _)| field.children().contains(id))
+                .filter_map(|(_, node)| node.value())
+                .collect::<String>();
+            expect_that!(runs, eq("•••••"));
+            Ok(())
+        }
+        let palette = Palette::of(egui::Theme::Light);
+        let mut question = Question::pair(partner(), None);
+        check("Pairing code", |ui| {
+            question.show(ui.ctx(), Id::unique("question"), "Computer", &palette);
+        })?;
+        let snapshot = preview::snapshot(State::Normal, Instant::now());
+        check("PIN on the TV", |ui| {
+            settings::show(ui, &snapshot, &palette, &mut Vec::new());
+        })
+    }
+
+    #[gtest]
+    fn a_reader_can_expand_and_collapse_menus() -> googletest::Result<()> {
+        let context = egui::Context::default();
+        crate::side::theme::dress(&context);
+        let now = Instant::now();
+        let snapshot = preview::snapshot(State::Normal, now);
+        let mut view = View {
+            tab: Tab::Settings,
+            ..View::new()
+        };
+        let mut draw = |events| {
+            tree(&context, events, |ui| {
+                view.show(ui, &snapshot, now);
+            })
+            .or_fail()
+        };
+        let mut menus = vec![("Scaling", "Bilinear")];
+        if HEADER != 0 {
+            menus.push(("Computers, office", "office"));
+        }
+        for (name, current) in menus {
+            let closed = draw(vec![])?;
+            let (id, button) = closed
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(name))
+                .or_fail()?;
+            expect_that!(button.is_expanded(), some(eq(false)));
+            let request = |action| {
+                expect_that!(button.supports_action(action), eq(true));
+                Event::AccessKitActionRequest(ActionRequest {
+                    action,
+                    target_tree: TreeId::ROOT,
+                    target_node: *id,
+                    data: None,
+                })
+            };
+            let expanded = |tree: &TreeUpdate| {
+                tree.nodes
+                    .iter()
+                    .find(|(node, _)| node == id)
+                    .and_then(|(_, node)| node.is_expanded())
+            };
+            expect_that!(
+                expanded(&draw(vec![request(Request::Expand)])?),
+                some(eq(true))
+            );
+            // egui measures the menu before showing its rows.
+            let open = draw(vec![])?;
+            let (_, choice) = open
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(current))
+                .or_fail()?;
+            expect_that!(choice.role(), eq(Role::MenuItemRadio));
+            expect_that!(choice.toggled(), some(eq(Toggled::True)));
+            expect_that!(choice.is_selected(), none());
+            expect_that!(choice.supports_action(Request::Click), eq(true));
+            expect_that!(
+                expanded(&draw(vec![request(Request::Collapse)])?),
+                some(eq(false))
+            );
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn a_reader_gets_the_measurements_without_the_animation() -> googletest::Result<()> {
+        let context = egui::Context::default();
+        crate::side::theme::dress(&context);
+        let start = Instant::now();
+        let taken = start + preview::HISTORY;
+        let now = taken + Duration::from_secs(3);
+        let mut view = View::new();
+        let mut draw = |snapshot: &Snapshot| {
+            tree(&context, vec![], |ui| {
+                view.show(ui, snapshot, now);
+            })
+            .or_fail()
+        };
+
+        // Start the counters at a higher frame rate and a shorter network delay.
+        draw(&preview::snapshot(State::Normal, start))?;
+        let mut snapshot = preview::snapshot(State::OlderService, start);
+        snapshot.history = History::default();
+        snapshot.history.push(
+            taken,
+            Values {
+                latency: Some(Latency {
+                    encode: None,
+                    network: 30.0,
+                    decode: 10.0,
+                }),
+                shown: Some(20.0),
+                ..Values::default()
+            },
+        );
+        let update = draw(&snapshot)?;
+        let labels: Vec<_> = update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.value())
+            .collect();
+        expect_that!(labels, contains(eq(&"4K via OS Services, 20 of 60 fps")));
+        expect_that!(labels, contains(eq(&"Average Network, 30 ms")));
+        expect_that!(
+            labels,
+            contains(eq(
+                &"Latency, 40 milliseconds, excluding encoding and JetKVM forwarding time"
+            ))
+        );
+
+        let failure = draw(&preview::snapshot(State::Disconnected, start))?;
+        let live: Vec<_> = failure
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.live().is_some())
+            .filter_map(|(_, node)| node.label())
+            .collect();
+        expect_that!(live, elements_are![eq(&"Disconnected")]);
+        let details = failure
+            .nodes
+            .iter()
+            .find(|(_, node)| node.value() == Some("Another client took over the device."));
+        expect_that!(details, some(anything()));
+        Ok(())
+    }
 
     #[test]
     fn power_names_the_jetkvm_even_beside_direct_controls() -> googletest::Result<()> {

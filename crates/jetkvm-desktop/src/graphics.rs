@@ -7,11 +7,12 @@ use std::time::Duration;
 use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
 use jetkvm_desktop_video::{Acceleration, GraphicsDevice};
 use winit::dpi::PhysicalSize;
-use winit::event_loop::OwnedDisplayHandle;
+use winit::event_loop::{ActiveEventLoop, EventLoopProxy, OwnedDisplayHandle};
 use winit::raw_window_handle::{HasDisplayHandle as _, RawDisplayHandle};
-use winit::window::Window;
+use winit::window::{Window, WindowAttributes};
 
-use crate::drawing::{Artist, Drawer, Drawing, Ended, Gate, Target};
+use crate::drawing::{Artist, Drawer, Drawing, Gate, Target};
+use crate::stages::Envelope;
 
 /// The first window chooses the driver for the whole app.
 ///
@@ -21,8 +22,7 @@ pub struct Devices {
     driver: OnceCell<Driver>,
     display: OwnedDisplayHandle,
     runtime: tokio::runtime::Handle,
-    /// Hears that the thread of a window has let go of it.
-    ended: Arc<dyn Fn(Ended) + Send + Sync>,
+    events: EventLoopProxy<Envelope>,
     /// The one that a hardware decoder can share.
     shared: OnceCell<Device>,
     /// The one for a viewer that decodes in software alone.
@@ -80,18 +80,42 @@ impl Devices {
     pub fn new(
         display: OwnedDisplayHandle,
         runtime: &tokio::runtime::Runtime,
-        ended: impl Fn(Ended) + Send + Sync + 'static,
+        events: EventLoopProxy<Envelope>,
     ) -> Self {
         Self {
             driver: OnceCell::new(),
             display,
             runtime: runtime.handle().clone(),
-            ended: Arc::new(ended),
+            events,
             shared: OnceCell::new(),
             plain: OnceCell::new(),
             side: OnceCell::new(),
             list: OnceCell::new(),
         }
+    }
+
+    /// AccessKit must attach to each egui window before the desktop sees it.
+    pub fn egui_window(
+        &self,
+        event_loop: &ActiveEventLoop,
+        attributes: WindowAttributes,
+    ) -> eyre::Result<(Arc<Window>, accesskit_winit::Adapter)> {
+        #[cfg(target_os = "macos")]
+        let active = attributes.active;
+        let window = Arc::new(event_loop.create_window(attributes.with_visible(false))?);
+        let access = accesskit_winit::Adapter::with_event_loop_proxy(
+            event_loop,
+            &window,
+            self.events.clone(),
+        );
+        // On macOS winit gives the keyboard to every window it shows after creation.
+        #[cfg(target_os = "macos")]
+        if !active {
+            crate::native::appkit_window(&window)?.orderFront(None);
+            return Ok((window, access));
+        }
+        window.set_visible(true);
+        Ok((window, access))
     }
 
     /// Has the thread for windows of this `role` draw `window`, on the GPU of the viewers once there was one.
@@ -107,8 +131,10 @@ impl Devices {
             Role::List => &self.list,
         };
         let start_thread = |instance| {
-            let ended = Arc::clone(&self.ended);
-            Drawer::begin(instance, self.runtime.clone(), move |window| ended(window))
+            let events = self.events.clone();
+            Drawer::begin(instance, self.runtime.clone(), move |window| {
+                let _ = events.send_event(Envelope::WindowEnded(window));
+            })
         };
         let (drawer, target) = if let Some(driver) = self.driver.get() {
             let drawer = if let Some(drawer) = drawer.get() {

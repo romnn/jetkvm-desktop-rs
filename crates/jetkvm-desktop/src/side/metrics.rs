@@ -17,7 +17,9 @@ use super::history::{History, Metric, Values};
 use super::path::{Cable, Encoder, Flow, Jetkvm, Link, Path};
 use super::snapshot::{Picture, Snapshot, Stream};
 use super::theme::{Face, Palette, ink_on, mix};
-use super::view::{MARGIN, SMALL, TEXT, write, write_dotted, write_job, write_number};
+use super::view::{
+    MARGIN, SMALL, TEXT, announce, read, write, write_dotted, write_job, write_number,
+};
 use crate::audio::microphone::Light;
 use crate::measure::{Latency, Part};
 use crate::verdict::{self, Verdict};
@@ -362,20 +364,25 @@ impl Metrics {
                     TEXT,
                     palette.quiet,
                 );
-                self.latency(frame, pos2(left, rect.top()), snapshot.path);
-                if frame.history.hot {
-                    line(below, "High JetKVM temperature", palette.trouble_ink);
-                } else if frame.live.is_some() {
-                    let (text, color) = match frame.history.verdict() {
+                self.latency(frame, pos2(left, rect.top()), snapshot.path, name);
+                let verdict = if frame.history.hot {
+                    Some(("High JetKVM temperature", palette.trouble_ink))
+                } else {
+                    frame.live.map(|_| match frame.history.verdict() {
                         Verdict::Good => ("Normal", palette.ink),
                         Verdict::Slow(part) => (verdict::words(part), palette.ink),
                         Verdict::Bad(part) => (verdict::words(part), palette.trouble_ink),
-                    };
+                    })
+                };
+                if let Some((text, color)) = verdict {
                     line(below, text, color);
+                    announce(ui, rect, Id::unique("stream status"), text);
                 }
                 self.frames(ui, pos2(right, below), picture, palette);
             }
             Stream::Absent(absence) => {
+                announce(ui, rect, Id::unique("stream status"), absence.headline);
+                read(ui, rect, "stream details", || &absence.text);
                 let ink = match snapshot.path.link {
                     Link::Connected {
                         picture: Flow::Missing,
@@ -408,7 +415,7 @@ impl Metrics {
             Light::On => "Microphone on",
             Light::Stopping => "Microphone stopping",
         };
-        write_dotted(
+        let place = write_dotted(
             ui,
             pos2(right, rect.top() + 28.5),
             Align2::RIGHT_TOP,
@@ -416,10 +423,11 @@ impl Metrics {
             TEXT,
             [palette.trouble, palette.quiet],
         );
+        read(ui, place, "microphone light", || microphone);
     }
 
     /// The latency in large with its unit, and which part of the way is not in it, below `top_left`.
-    fn latency(&self, frame: &Frame<'_>, top_left: Pos2, path: Path) {
+    fn latency(&self, frame: &Frame<'_>, top_left: Pos2, path: Path, name: &str) {
         let Frame { ui, palette, .. } = frame;
         let counts_encode = frame.live.map(|latency| latency.encode.is_some());
         let number = Number::Latency {
@@ -444,11 +452,17 @@ impl Metrics {
             22.0,
             palette.quiet,
         );
+        let [note, qualification] = left_out(counts_encode, path);
+        if let Some(latency) = frame.live {
+            read(ui, digits.union(unit), "latency", || {
+                format!("{name}, {:.0} milliseconds{qualification}", latency.sum())
+            });
+        }
         write(
             ui,
             pos2(unit.right() + 6.0, top_left.y + 82.0),
             Align2::LEFT_BOTTOM,
-            left_out(counts_encode, path),
+            note,
             Face::Regular,
             TEXT,
             palette.quiet,
@@ -469,8 +483,15 @@ impl Metrics {
         }
         job.append(" fps", 0.0, word);
         let galley = ui.painter().layout_job(job);
-        let corner = Align2::RIGHT_TOP.anchor_size(position, galley.size()).min;
-        ui.painter().galley(corner, galley, palette.quiet);
+        let place = Align2::RIGHT_TOP.anchor_size(position, galley.size());
+        read(ui, place, "picture rate", || {
+            let shown = self.reading(Number::Live(Metric::Shown), "");
+            match &picture.rate {
+                Some(rate) => format!("{}, {shown} of {rate} fps", picture.name),
+                None => format!("{}, {shown} fps", picture.name),
+            }
+        });
+        ui.painter().galley(place.min, galley, palette.quiet);
     }
 
     /// The latency split into its parts, by their averages, and their names.
@@ -524,6 +545,7 @@ impl Metrics {
                 StrokeKind::Inside,
             );
             write_share(segment, "?", "", palette.quiet);
+            read(ui, segment, "unknown encode", || "Encode unknown");
         }
         let gaps: f32 = split.iter().skip(1).map(|_| PART_GAP).sum();
         let averages: Vec<_> = split.iter().map(|(_, average)| *average).collect();
@@ -533,8 +555,12 @@ impl Metrics {
             left += width + PART_GAP;
             let corners = corners(index == 0 && !unknown, index + 1 == split.len());
             ui.painter().rect_filled(segment, corners, *color);
-            let (number, unit) = self.text(Number::Average(*part), " ms");
+            let average = Number::Average(*part);
+            let (number, unit) = self.text(average, " ms");
             write_share(segment, &number, unit, ink_on(*color));
+            read(ui, segment, ("average", part), || {
+                format!("Average {}, {}", part.name(), self.reading(average, unit))
+            });
         }
 
         let unknown = unknown.then_some(("Encode unknown", encode));
@@ -565,26 +591,60 @@ impl Metrics {
         );
     }
 
+    /// A reader gets the measurement once, without the steps of the animation.
+    fn reading(&self, number: Number, unit: &str) -> String {
+        match self.numbers.get(&number).and_then(Counter::goal) {
+            None => "Unavailable".to_owned(),
+            Some(value) if value > 0.0 && value < 0.5 => format!("Less than 1{unit}"),
+            Some(value) => format!("{value:.0}{unit}"),
+        }
+    }
+
+    fn describe(
+        &self,
+        response: &egui::Response,
+        owner: &str,
+        metric: Metric,
+        selected: bool,
+        trouble: bool,
+    ) {
+        response.ctx.accesskit_node_builder(response.id, |node| {
+            let Scale { name, unit, .. } = scale(metric);
+            node.set_role(egui::Role::Button);
+            node.set_label(format!("{owner}, {name}"));
+            node.set_toggled(selected.into());
+            let value = self.reading(Number::Live(metric), unit);
+            node.set_description(if trouble {
+                format!("{value}, high")
+            } else {
+                value
+            });
+        });
+    }
+
     /// One section: its name, its numbers, and the graph of one of them or its `problem`.
     fn section(
         &mut self,
         frame: &mut Frame<'_>,
         rect: Rect,
         section: &Section,
-        name: &str,
+        owner: &str,
         color: Color32,
         problem: Option<&str>,
     ) {
         let Frame { ui, palette, .. } = frame;
         let left = rect.left() + MARGIN;
         let mut job =
-            LayoutJob::single_section(name.to_owned(), Face::Medium.format(TEXT, palette.ink));
+            LayoutJob::single_section(owner.to_owned(), Face::Medium.format(TEXT, palette.ink));
         job.wrap = TextWrapping::truncate_at_width(rect.width() - 2.0 * MARGIN);
         let galley = ui.painter().layout_job(job);
         ui.painter()
             .galley(pos2(left, rect.top() + 14.0), galley, palette.ink);
         // The JetKVM has no numbers while it has a problem.
         if let Some(problem) = problem.filter(|_| section.owner == Owner::Device) {
+            read(ui, rect, ("problem", section.owner), || {
+                format!("{owner}, {problem}")
+            });
             write(
                 ui,
                 pos2(left, rect.top() + 37.0),
@@ -610,10 +670,23 @@ impl Metrics {
             }
             Metric::Bitrate | Metric::RoundTrip | Metric::Shown => false,
         };
+        // The first column takes what the others leave.
+        let widths = [rect.width() - 2.0 * MARGIN - 196.0, 76.0, 76.0, 44.0];
+        let mut column = left;
+        let mut buttons = Vec::with_capacity(section.metrics.len());
+        for (&metric, width) in section.metrics.iter().zip(widths) {
+            let cell = Rect::from_min_size(pos2(column, rect.top() + 37.0), vec2(width, 33.0));
+            column += width;
+            let response = ui.interact(cell, Id::unique((section.owner, metric)), Sense::click());
+            if response.clicked() {
+                self.picked.insert(section.owner, metric);
+            }
+            buttons.push(response);
+        }
         let picked = self.picked.get(&section.owner).copied();
         // The new session may lack the metric picked in the previous one.
         let picked = picked.filter(|metric| section.metrics.contains(metric));
-        let mut chosen = picked.or_else(|| {
+        let chosen = picked.or_else(|| {
             section
                 .metrics
                 .iter()
@@ -621,18 +694,11 @@ impl Metrics {
                 .find(|&metric| in_trouble(metric))
                 .or(section.metrics.first().copied())
         });
-        // The first column takes what the others leave.
-        let widths = [rect.width() - 2.0 * MARGIN - 196.0, 76.0, 76.0, 44.0];
-        let mut column = left;
-        for (&metric, width) in section.metrics.iter().zip(widths) {
-            let cell = Rect::from_min_size(pos2(column, rect.top() + 37.0), vec2(width, 33.0));
-            column += width;
+        for (&metric, response) in section.metrics.iter().zip(buttons) {
+            let cell = response.rect;
             let Scale { name, unit, .. } = scale(metric);
-            let response = ui.interact(cell, Id::unique((section.owner, name)), Sense::click());
-            if response.clicked() {
-                self.picked.insert(section.owner, metric);
-                chosen = Some(metric);
-            }
+            let trouble = in_trouble(metric);
+            self.describe(&response, owner, metric, chosen == Some(metric), trouble);
             let ink = if chosen == Some(metric) || response.hovered() {
                 palette.ink
             } else {
@@ -653,17 +719,14 @@ impl Metrics {
                 Align2::LEFT_TOP,
                 self.text(Number::Live(metric), unit),
                 TEXT,
-                if in_trouble(metric) {
-                    palette.trouble_ink
-                } else {
-                    ink
-                },
+                if trouble { palette.trouble_ink } else { ink },
             );
         }
         let graph = Rect::from_min_max(pos2(rect.left(), rect.top() + SECTION), rect.max);
         // A missing encode time leaves the CPU graph available.
         let problem = problem.filter(|_| chosen != Some(Metric::TargetLoad));
         if let Some(problem) = problem {
+            read(ui, graph, ("problem", section.owner), || problem);
             let font = Face::Regular.format(SMALL, palette.ink).font_id;
             let width = rect.width() - 2.0 * MARGIN;
             let painter = ui.painter();
@@ -676,15 +739,18 @@ impl Metrics {
     }
 }
 
-/// What the latency leaves out, while there is one.
-fn left_out(counts_encode: Option<bool>, path: Path) -> &'static str {
+/// What the latency leaves out, in print and in speech.
+fn left_out(counts_encode: Option<bool>, path: Path) -> [&'static str; 2] {
     // It passes the picture on, and does not say how long that takes.
     let is_passed_on = path.jetkvm == Some(Jetkvm::OnTheWay(Some(Cable::Usb)));
     match (counts_encode, is_passed_on) {
-        (Some(true), true) => "+ JetKVM",
-        (Some(false), true) => "+ encode + JetKVM",
-        (Some(false), false) => "+ encode",
-        (Some(true), false) | (None, _) => "",
+        (Some(true), true) => ["+ JetKVM", ", excluding JetKVM forwarding time"],
+        (Some(false), true) => [
+            "+ encode + JetKVM",
+            ", excluding encoding and JetKVM forwarding time",
+        ],
+        (Some(false), false) => ["+ encode", ", excluding encoding time"],
+        (Some(true), false) | (None, _) => ["", ""],
     }
 }
 

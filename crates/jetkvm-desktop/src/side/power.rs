@@ -39,7 +39,8 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
                 let rect = Rect::from_min_size(pos2(left, row.top()), vec2(width, row.height()));
                 left += width + TILE_GAP;
                 let label = offer.label();
-                if button(ui, rect, Id::unique(&label), 10, controls.enabled, palette).clicked() {
+                let id = Id::unique(&label);
+                if button(ui, rect, id, &label, 10, controls.enabled, palette).clicked() {
                     actions.push(Action::Ask(offer));
                 }
                 write(
@@ -102,7 +103,8 @@ fn hardware(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
         for ((place, icon, name), offer) in tiles {
             let rect = Rect::from_min_size(pos2(left, row.top()), vec2(width, TILE_HEIGHT));
             left += width + TILE_GAP;
-            if button(ui, rect, Id::unique(name), 10, controls.enabled, palette).clicked() {
+            let id = Id::unique(name);
+            if button(ui, rect, id, name, 10, controls.enabled, palette).clicked() {
                 actions.push(Action::Ask(Choice::JetKvm(offer.clone())));
             }
             // The power button shows whether the target is on, as the words above it do.
@@ -155,7 +157,8 @@ fn hardware(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
         );
         let wake = Rect::from_min_max(pos2(row.right() - 55.0, row.top()), row.max);
         let id = Id::unique(("wake", index));
-        if button(ui, wake, id, 7, controls.enabled, palette).clicked() {
+        let label = format_args!("Wake {}", device.name);
+        if button(ui, wake, id, label, 7, controls.enabled, palette).clicked() {
             actions.push(Action::Ask(Choice::JetKvm(offer.clone())));
         }
         write(
@@ -181,7 +184,14 @@ fn heading(ui: &mut Ui, title: &str, state: &str, palette: &Palette) {
     job.wrap.max_width = ui.available_width() - 2.0 * MARGIN - state.size().x - TILE_GAP;
     let title = ui.painter().layout_job(job);
     let size = vec2(ui.available_width(), title.size().y.max(26.0));
-    let (row, _) = ui.allocate_exact_size(size, Sense::hover());
+    let (row, response) = ui.allocate_exact_size(size, Sense::hover());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Heading,
+            true,
+            format!("{} {}", title.text(), state.text()).trim_end(),
+        )
+    });
     let row = row.shrink2(vec2(MARGIN, 0.0));
     ui.painter().galley(
         row.left_bottom() - vec2(0.0, title.size().y),
