@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **The direct connection always comes back by itself.** The JetKVM only stands in while a program of an administrator is in front on Windows or another viewer has the place, and you no longer press **Reconnect** afterwards. After another viewer, that needs OS Services newer than 1.0.0. ([#310](https://github.com/romnn/jetkvm-desktop-rs/pull/310))
 - **An older version can read the settings of a newer one.** It ignores the keys that it does not know and names them in its log, instead of not starting. ([#312](https://github.com/romnn/jetkvm-desktop-rs/pull/312))
 - **Music and films sound as they do there** over a direct connection: at full volume instead of 12 dB quieter, and in twice the quality with OS Services newer than 1.0.0. Through a JetKVM the sound stays quieter. A viewer that shows the computer it runs on now plays nothing. ([#306](https://github.com/romnn/jetkvm-desktop-rs/pull/306))
 - **Breaking: the viewer takes no weaker encryption than the `cipher` you choose.**

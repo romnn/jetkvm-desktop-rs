@@ -33,7 +33,7 @@ On Linux, OS Services can read the graphics card and use a virtual keyboard and 
   While another user remains signed in on that seat, the service withholds the picture and input.
 - **With a JetKVM configured too, the viewer needs both keyboard and mouse for the direct connection.**
   With several active displays, OS Services shows the sign-in screen but cannot accept mouse input.
-  After two seconds the viewer stops the direct connection until the user chooses **Reconnect**
+  After two seconds the JetKVM takes over, until the desktop of the user takes both
   ([ADR 26](0026-one-way-to-the-target-is-in-use.md)).
 
 ## Other ways

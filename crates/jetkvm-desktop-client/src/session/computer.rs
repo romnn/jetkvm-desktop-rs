@@ -76,6 +76,10 @@ pub struct Acquaintance {
     pub known: Vec<PublicKey>,
     /// Whom to replace at the computer, who said there that they are connected.
     pub take_over: Option<Occupied>,
+    /// Whether to come only if nobody is there, not even another viewer with the same key.
+    ///
+    /// OS Services 1.0.0 cannot be asked that, so it is left alone.
+    pub if_free: bool,
     /// The one place where the computer has proved its key, which an attempt to connect fills in, also when
     /// somebody else is connected there.
     pub proved_at: Option<DeviceAddress>,
@@ -235,6 +239,8 @@ pub(super) struct Known<'a> {
     computer: Computer,
     pub(super) key: PublicKey,
     own: &'a KeyPair,
+    /// Whether it gets the place only if nobody is there.
+    if_free: bool,
 }
 
 impl<'a> Known<'a> {
@@ -244,7 +250,12 @@ impl<'a> Known<'a> {
         expected: Expected,
         acquaintance: &'a Acquaintance,
     ) -> Result<Self, ConnectError> {
-        let Acquaintance { own, known, .. } = acquaintance;
+        let Acquaintance {
+            own,
+            known,
+            if_free,
+            ..
+        } = acquaintance;
         let introduction = introduction(first)?;
         let key = match expected {
             Expected::JetKvm => return Err(ConnectError::NoJetKvm),
@@ -257,11 +268,19 @@ impl<'a> Known<'a> {
                 key
             }
         };
+        let is_first_release = *introduction.version() == Version::new(1, 0, 0);
         let recognized = introduction.recognize(&key);
+        let computer = recognized.map_err(|_| ConnectError::AnotherKey)?;
+        let own = own.as_deref().ok_or(ConnectError::NoKey)?;
+        // This version would give away the place of another viewer with the same key.
+        if *if_free && is_first_release {
+            return Err(ConnectError::CannotAskIfFree);
+        }
         Ok(Self {
-            computer: recognized.map_err(|_| ConnectError::AnotherKey)?,
+            computer,
             key,
-            own: own.as_deref().ok_or(ConnectError::NoKey)?,
+            own,
+            if_free: *if_free,
         })
     }
 
@@ -274,7 +293,11 @@ impl<'a> Known<'a> {
         sdp: &str,
         consent: &mut Option<Occupied>,
     ) -> Result<SdpAnswer, ConnectError> {
-        let offer = self.computer.offer(self.own, sdp, consent.take().as_ref());
+        let offer = if self.if_free {
+            self.computer.offer_if_free(self.own, sdp)
+        } else {
+            self.computer.offer(self.own, sdp, consent.take().as_ref())
+        };
         match exchange(setup, socket, offer).await?.place {
             Place::Given { sdp } => Ok(SdpAnswer::from_sdp_string(&sdp)?),
             Place::Occupied(by) => Err(ConnectError::Occupied(by)),
@@ -360,6 +383,53 @@ mod tests {
             };
             expect_that!(refused, eq(expected), "{service} and {viewer}");
         }
+        Ok(())
+    }
+
+    /// Asking for a free place only refuses OS Services 1.0.0 after checking who answers.
+    #[gtest]
+    fn if_free_refuses_only_a_known_first_release() -> googletest::Result<()> {
+        let computer = Arc::new(KeyPair::generate());
+        let other = KeyPair::generate().public();
+        let own = Arc::new(KeyPair::generate());
+        let old = Connection::new(Arc::clone(&computer), Name::new("office")?, "1.0.0");
+        let newer = Connection::new(Arc::clone(&computer), Name::new("office")?, "1.1.0");
+        let base = Acquaintance {
+            own: Some(Arc::clone(&own)),
+            known: vec![computer.public()],
+            if_free: true,
+            ..Acquaintance::default()
+        };
+
+        // Identity checks still run before the 1.0.0 refusal.
+        expect_that!(
+            Known::recognize(old.message(), Expected::Computer(Some(other)), &base).err(),
+            some(matches_pattern!(ConnectError::AnotherKey))
+        );
+        let unpaired = Acquaintance {
+            known: Vec::new(),
+            ..base.clone()
+        };
+        expect_that!(
+            Known::recognize(old.message(), Expected::Computer(None), &unpaired).err(),
+            some(matches_pattern!(ConnectError::NotPaired))
+        );
+        let without_own = Acquaintance {
+            own: None,
+            ..base.clone()
+        };
+        expect_that!(
+            Known::recognize(old.message(), Expected::Computer(None), &without_own).err(),
+            some(matches_pattern!(ConnectError::NoKey))
+        );
+        expect_that!(
+            Known::recognize(old.message(), Expected::Computer(None), &base).err(),
+            some(matches_pattern!(ConnectError::CannotAskIfFree))
+        );
+        expect_that!(
+            Known::recognize(newer.message(), Expected::Computer(None), &base).is_ok(),
+            eq(true)
+        );
         Ok(())
     }
 }

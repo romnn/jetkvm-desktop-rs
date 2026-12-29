@@ -202,6 +202,8 @@ In an offer, it holds:
 
 - `sdp`: the session description, as text and not in base64.
 - `takeOver`: the key of the viewer whose place this one takes, only when the user agreed to that.
+- `ifFree`: `true` when the viewer comes only if nobody is there, not even another one with the same key.
+  OS Services 1.0.0 does not know it.
 
 In an answer, it holds exactly one of:
 
@@ -363,7 +365,8 @@ begins a pairing.
 | 4409 | another viewer took the place | says so, and offers to connect again |
 | 1011 | anything else, with a sentence for the user | shows that, and tries again later if it was not pairing |
 
-After the first three, the viewer never tries again by itself.
+After the first three, the viewer takes no place and asks no question by itself.
+It tries again for a free place ([ADR 26](0026-one-way-to-the-target-is-in-use.md)).
 
 ### Asking before taking over
 
@@ -371,6 +374,8 @@ The service has one place, for all its networks together.
 
 - **It is free, or the same key has it:** the newcomer gets it.
   A device that comes back after a break in the network finds its own place, without a question.
+- **Somebody has it, and the newcomer said `ifFree`:** it gets `occupied`, also where the key is the same.
+  So a viewer that comes back by itself after it was replaced leaves the place to whoever has it.
 - **Another key has it, and `takeOver` names that key:** the newcomer gets it.
 - **Another key has it otherwise:** the newcomer gets `occupied`, and nothing changes for the one before.
 
@@ -388,8 +393,8 @@ That a person was asked is up to the viewer:
   Whoever says no has the JetKVM, or else the viewer stays open with the reason and a button that connects
   anew.
 - **A viewer that connects by itself** never sends `takeOver` and asks nobody.
-  When it hears `occupied`, it stops, and the side window says who is there.
-  A JetKVM that is in use stays so.
+  When it hears `occupied`, the side window says who is there, and it asks again with `ifFree` until the place is free.
+  A JetKVM that is in use stays so meanwhile.
 - **Whoever was replaced and wants the place back** connects without `takeOver`, and is asked as above if
   somebody has it by then, whom the answer names.
 - **A `machine` command** fails and names who is there.

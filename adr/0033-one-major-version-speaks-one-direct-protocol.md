@@ -47,15 +47,16 @@ whichever of the two is the older one.
 - A version that cannot be read is no reason to refuse.
 - The refusal names both versions and the program to update, such as "OS Services on the target is
   version 2.1.0 and this viewer is 1.0.3. Update the viewer."
-  The way then waits until the user asks for another try, as trying again changes nothing before an
-  update, and the JetKVM stands in as for any direct way that does not work.
+  The JetKVM stands in as for any direct way that does not work, and the direct one comes back by itself after the update
+  ([ADR 26](0026-one-way-to-the-target-is-in-use.md)).
 
 ## Consequences
 
 - A change to the protocol that an older release cannot take part in costs a release of both programs.
   Whatever can be added so that an older one ignores it should be.
 - The first message, with the version and the source in it, has to stay readable in every major version.
-- After an update of OS Services, the user presses <kbd>Reconnect</kbd> or starts the viewer again.
+- After an update of OS Services, the direct way comes back by itself beside a JetKVM.
+  Without one, the user presses <kbd>Reconnect</kbd> or starts the viewer again.
 - OS Services gives its one place away only for an offer, so a viewer that refuses sends nobody away.
 
 ## References

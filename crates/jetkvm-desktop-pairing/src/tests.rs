@@ -708,6 +708,22 @@ fn a_viewer_replaces_only_whom_it_was_told_about() -> eyre::Result<()> {
     expect_that!(told.may_replace(&own), eq(true));
     expect_that!(told.may_replace(&other), eq(true));
     expect_that!(told.may_replace(&third), eq(false));
+
+    // Asking only if the place is free leaves it to everyone, even another viewer with the same key.
+    let connection = examples.connection(&examples.occupied.challenge)?;
+    let computer = known(
+        &examples.occupied.introduction,
+        examples.service()?.public(),
+    )?;
+    let sent = computer.offer_if_free(&examples.viewer()?, &examples.occupied.viewer_sdp);
+    expect_that!(sent.message(), contains_substring(r#"\"ifFree\":true"#));
+    expect_that!(examples.occupied.offer, not(contains_substring("ifFree")));
+    let gentle = unchecked(&connection, sent.message())?.check(|key| *key == own)?;
+    expect_that!(gentle.may_replace(&own), eq(false));
+    expect_that!(gentle.may_replace(&other), eq(false));
+    let message::Occupied { name, key } = &examples.other;
+    let answer = next(sent.read(&gentle.occupied(name.clone(), *key))?)?;
+    expect_that!(answer.place, matches_pattern!(Place::Occupied(anything())));
     Ok(())
 }
 

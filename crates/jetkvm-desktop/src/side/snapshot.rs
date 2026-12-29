@@ -259,15 +259,14 @@ impl WayState {
             } => with_problem(headline_after(setback), &setback.reason),
             Status::Connected {
                 failure: Some(setback),
-            } => with_problem("Waiting for a picture", &setback.reason),
+            } => with_problem("Waiting", &setback.reason),
             Status::Asking(_) => state("Waiting for you"),
             Status::Stopped { why, reconnect } => {
                 let stopped = match why {
                     Why::Failed(reason) => with_problem("Disconnected", reason),
                     Why::NotPaired => gave_up("not paired yet".to_owned()),
                     Why::AnotherKey => gave_up("something else may answer there".to_owned()),
-                    // It may be gone by now, as the viewer does not ask again by itself.
-                    Why::Occupied { by } => gave_up(format!("{by} was connected")),
+                    Why::Occupied { by } => gave_up(format!("{by} is connected")),
                     Why::TakenOver { by: Some(by) } => gave_up(format!("{by} took over")),
                     Why::TakenOver { by: None } => gave_up("another client took over".to_owned()),
                 };

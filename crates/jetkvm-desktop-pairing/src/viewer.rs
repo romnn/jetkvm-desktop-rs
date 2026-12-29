@@ -297,9 +297,27 @@ impl Computer {
     /// `take_over` is the viewer whose place this one takes, once the user has agreed to that.
     #[must_use]
     pub fn offer(self, viewer: &KeyPair, sdp: &str, take_over: Option<&Occupied>) -> Offer {
+        self.make_offer(viewer, sdp, take_over.map(|other| other.key), false)
+    }
+
+    /// Makes an offer that asks for the place only if nobody is connected, not even another viewer
+    /// with the same key.
+    #[must_use]
+    pub fn offer_if_free(self, viewer: &KeyPair, sdp: &str) -> Offer {
+        self.make_offer(viewer, sdp, None, true)
+    }
+
+    fn make_offer(
+        self,
+        viewer: &KeyPair,
+        sdp: &str,
+        take_over: Option<PublicKey>,
+        if_free: bool,
+    ) -> Offer {
         let signed = message::json(&message::Offered {
             sdp: sdp.to_owned(),
-            take_over: take_over.map(|other| other.key),
+            take_over,
+            if_free,
         });
         let key = viewer.public();
         let Introduction { text, .. } = &self.introduction;

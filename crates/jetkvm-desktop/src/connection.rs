@@ -44,6 +44,9 @@ use crate::{Hardware, UserEvent, WindowGone, WindowProxy};
 pub const FIRST_RETRY: Duration = Duration::from_millis(500);
 const LAST_RETRY: Duration = Duration::from_secs(10);
 
+/// How long a way that has stopped waits before it tries again by itself.
+const ASKS_AGAIN: Duration = if cfg!(test) { FIRST_RETRY } else { LAST_RETRY };
+
 /// How long OS Services may say that it takes no input before the JetKVM takes over.
 ///
 /// It says so for a moment when a monitor changes, while it does not know where that is, or when
@@ -154,6 +157,8 @@ enum Next {
     Retry(Setback),
     /// Connect again only when the user wants it.
     Stop(Why),
+    /// Stay stopped until the user asks for it, keeping any reason already shown.
+    StayStopped(Why),
     /// Connect again at once, as this side closed the session.
     Again,
     /// Connect again at once, as the user has answered, and may have agreed to replace this one.
@@ -277,10 +282,12 @@ pub async fn run(options: Options, video_context: VideoContext, window: WindowPr
         goal,
         displays: HashMap::new(),
         cause: Cause::Start,
+        only_if_free: false,
         decoder,
         preference: preference.clone(),
         needs_h264: tv.needs_h264.clone(),
         failure: None,
+        stopped: None,
         password_file,
         shared: &shared,
     };
@@ -331,11 +338,15 @@ struct Link<'a> {
     goal: Goal,
     displays: HashMap<PublicKey, Remembered>,
     cause: Cause,
+    /// Whether the next attempt asks a computer only for a free place, even across retries.
+    only_if_free: bool,
     decoder: Arc<DecoderWorker>,
     preference: watch::Receiver<Preference>,
     needs_h264: watch::Receiver<bool>,
     /// Why the last attempt failed, which the window shows until there is something better.
     failure: Option<Setback>,
+    /// Why it stopped and the button to go on, both of which the window shows while this way tries again by itself.
+    stopped: Option<(Why, oneshot::Receiver<()>)>,
     /// The file with the device's password, until the device refuses that.
     password_file: Option<PasswordFile>,
     shared: &'a Shared,
@@ -369,11 +380,13 @@ impl Link<'_> {
             // Where this has to wait, it goes on because the user asks for this way, and for no more.
             if !wanted(&self.preference.borrow()) {
                 self.cause = Cause::User;
+                self.only_if_free = false;
+                self.stopped = None;
                 consent = None;
             }
             if self.has_left()
                 || self.preference.wait_for(wanted).await.is_err()
-                || self.show_connecting().is_err()
+                || (self.stopped.is_none() && self.show_connecting().is_err())
             {
                 return;
             }
@@ -393,16 +406,20 @@ impl Link<'_> {
             };
             self.shared.report(match next {
                 Next::Answered(_) => News::Answered(way),
-                Next::Retry(_) | Next::Stop(_) | Next::Again => News::Ended(way),
+                Next::Retry(_) | Next::Stop(_) | Next::StayStopped(_) | Next::Again => {
+                    News::Ended(way)
+                }
             });
             match next {
-                Next::Again => {}
+                Next::Again => self.consume_press(),
                 Next::Answered(given) => {
                     self.cause = Cause::User;
+                    self.only_if_free = false;
                     consent = given;
                     retry = FIRST_RETRY;
                 }
                 Next::Retry(reason) => {
+                    self.consume_press();
                     // A session that held long enough starts the backoff over.
                     if stable {
                         retry = FIRST_RETRY;
@@ -419,25 +436,93 @@ impl Link<'_> {
                     retry = (retry * 2).min(LAST_RETRY);
                 }
                 Next::Stop(why) => {
-                    let (reconnect, wanted_again) = oneshot::channel();
-                    let reconnect = Some(reconnect);
-                    if self.show(Status::Stopped { why, reconnect }).is_err() {
+                    if self.stop(why, true).await.is_err() {
                         return;
                     }
-                    // The window may never hear of the question, nor drop it, once the user leaves.
-                    let wanted_again = tokio::select! {
-                        again = wanted_again => again.is_ok(),
-                        () = Self::left(self.preference.clone()) => false,
-                    };
-                    if !wanted_again {
-                        return;
-                    }
-                    self.cause = Cause::User;
                     // Whoever took the device over has logged in, which ended this login.
                     login = None;
                     retry = FIRST_RETRY;
                 }
+                Next::StayStopped(why) => {
+                    if self.stop(why, false).await.is_err() {
+                        return;
+                    }
+                    login = None;
+                    retry = FIRST_RETRY;
+                }
             }
+        }
+    }
+
+    /// Takes any stopped button and notes if the user pressed it while an attempt was under way.
+    fn consume_press(&mut self) {
+        if self
+            .stopped
+            .take()
+            .is_some_and(|(_, mut button)| button.try_recv().is_ok())
+        {
+            self.cause = Cause::User;
+            self.only_if_free = false;
+        }
+    }
+
+    /// Waits until the user presses the button to go on, or until this way tries again by itself
+    /// when `may_come_back` is set.
+    ///
+    /// Without `may_come_back`, any stopped state already on screen stays untouched.
+    /// Fails once the user has left.
+    async fn stop(&mut self, why: Why, may_come_back: bool) -> Result<(), WindowGone> {
+        let mut kept = None;
+        if let Some((before, mut button)) = self.stopped.take() {
+            // The user pressed the button while an attempt was under way.
+            if button.try_recv().is_ok() {
+                self.cause = Cause::User;
+                self.only_if_free = false;
+                return Ok(());
+            }
+            // The same stop, or staying stopped after one, whose button is still there.
+            if !may_come_back || before == why {
+                kept = Some(button);
+            }
+        }
+        let mut button = if let Some(button) = kept {
+            button
+        } else {
+            let (reconnect, button) = oneshot::channel();
+            self.show(Status::Stopped {
+                why: why.clone(),
+                reconnect: Some(reconnect),
+            })?;
+            button
+        };
+        let comes_back = may_come_back && self.comes_back_after(&why);
+        tokio::select! {
+            pressed = &mut button => {
+                pressed.map_err(|_| WindowGone)?;
+                self.cause = Cause::User;
+                self.only_if_free = false;
+            }
+            // The window may never hear of the question, nor drop it, once the user leaves.
+            () = Self::left(self.preference.clone()) => return Err(WindowGone),
+            // By itself it asks nothing, and takes nobody's place.
+            () = tokio::time::sleep(ASKS_AGAIN), if comes_back => {
+                self.cause = Cause::Itself;
+                self.only_if_free = true;
+                self.stopped = Some((why, button));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether it goes on by itself after it stopped for this reason.
+    ///
+    /// The direct way does, as it is in use whenever it can be, and it asks the computer only for a free place.
+    /// But whoever took a JetKVM over keeps it, as another attempt would end their session.
+    fn comes_back_after(&self, why: &Why) -> bool {
+        match why {
+            Why::TakenOver { .. } => matches!(self.goal.whom, Whom::Computer(_)),
+            Why::Occupied { .. } => true,
+            Why::Failed(_) | Why::NotPaired | Why::AnotherKey => self.way == Way::Direct,
         }
     }
 
@@ -582,6 +667,7 @@ impl Link<'_> {
                 None => Finding::NotPaired { forgotten: false },
             }),
             ConnectError::Occupied(by) => Err(Finding::Occupied(by)),
+            ConnectError::CannotAskIfFree => Ok(Next::StayStopped(Why::Failed(text))),
             // Another try helps only once the user has changed something.
             ConnectError::OtherProtocol { .. }
             | ConnectError::NoVersion
@@ -711,6 +797,7 @@ impl Link<'_> {
             destination,
             acquaintance: Acquaintance {
                 take_over: consent,
+                if_free: self.only_if_free,
                 ..Acquaintance::default()
             },
             codecs: VideoCodecs {
@@ -848,8 +935,7 @@ impl Link<'_> {
         let mut jetkvm = None;
         let mut waiting = None;
         let mut works = None;
-        let mut refuses_input = None;
-        let mut goes_dark = None;
+        let mut is_of_no_use = None;
         let reason = loop {
             let event = tokio::select! {
                 biased;
@@ -860,18 +946,12 @@ impl Link<'_> {
                 standby = finished(&mut works) => {
                     useful_since = Some(Instant::now());
                     shared.report(News::Ready(way, Box::new(standby)));
-                    // Before, it only stands by, and may do so for as long as the target is dark.
-                    goes_dark = Some(Box::pin(lasting(session.device_state(), darkness)));
+                    // Before, it only stands by, and may do so for as long as it is of no use.
+                    is_of_no_use = Some(Box::pin(lasting(session.device_state(), uselessness)));
                     continue;
                 }
-                Some(reason) = finished(&mut refuses_input) => {
-                    given_up = Some(Next::Stop(Why::Failed(reason)));
-                    session.close();
-                    continue;
-                }
-                // A locked desktop recovers without a change of its permissions, so the next session
-                // stands by for that.
-                Some(reason) = finished(&mut goes_dark) => {
+                // The next session stands by until this is over.
+                Some(reason) = finished(&mut is_of_no_use) => {
                     given_up = Some(Next::Retry(reason.into()));
                     session.close();
                     continue;
@@ -892,6 +972,8 @@ impl Link<'_> {
             };
             match event {
                 Some(SessionEvent::Connected) => {
+                    self.stopped = None;
+                    self.only_if_free = false;
                     let failure = self.failure.clone();
                     shared
                         .window
@@ -923,8 +1005,6 @@ impl Link<'_> {
                             if let Some(mut standby) = waiting.take() {
                                 standby.input_ready = true;
                                 works = Some(Box::pin(self::works(standby, &shared.window)));
-                                refuses_input =
-                                    Some(Box::pin(lasting(session.device_state(), input_refusal)));
                             }
                         }
                     }
@@ -1097,7 +1177,7 @@ async fn serve_jetkvm(shared: &Shared, session: &Session) {
 
 /// Returns `standby` once a picture of what OS Services shows has been decoded and it takes input.
 ///
-/// Meanwhile, the `window` learns why OS Services has no picture.
+/// Meanwhile, the `window` learns why it is of no use.
 async fn works(standby: Standby, window: &WindowProxy) -> Standby {
     let output = &standby.output;
     let mut states = standby.session.device_state();
@@ -1110,10 +1190,11 @@ async fn works(standby: Standby, window: &WindowProxy) -> Standby {
             // The first of the new screen can overtake the state, and then does not count either.
             // More follow, as OS Services keeps sending a still picture.
             let is_current = |at| state.video_since.is_none_or(|since| at >= since);
-            let works = handed_out.is_some_and(is_current)
-                && state.video.ready
-                && input_refusal(&state).is_none();
-            (works, state.video.error.clone())
+            let refusal = input_refusal(&state);
+            let works =
+                handed_out.is_some_and(is_current) && state.video.ready && refusal.is_none();
+            let failure = state.video.error.clone();
+            (works, failure.or(refusal))
         };
         if works {
             return standby;
@@ -1176,6 +1257,11 @@ fn darkness(state: &DeviceState) -> Option<String> {
         return None;
     }
     video.error.clone()
+}
+
+/// Returns why the way is of no use to the user while a JetKVM would be.
+fn uselessness(state: &DeviceState) -> Option<String> {
+    input_refusal(state).or_else(|| darkness(state))
 }
 
 /// Stops the JetKVM's video, which nobody sees, once the direct way is in use, and has it go on
@@ -1368,6 +1454,13 @@ mod tests {
                 computer: computer.then(os_services),
                 ..DeviceOptions::default()
             };
+            Self::with_options(options, state).await
+        }
+
+        async fn with_options(
+            options: DeviceOptions,
+            state: serde_json::Value,
+        ) -> googletest::Result<Self> {
             let mut device = Device::start(options).await?;
             let address = device.address();
             let (sender, seen) = unbounded_channel();
@@ -1990,11 +2083,10 @@ mod tests {
         Ok(())
     }
 
-    /// A computer is controlled through the JetKVM unless OS Services says that it takes the keyboard
-    /// and the mouse; the settings say how to allow them, and can ask for another try.
+    /// OS Services that takes no input stands by and says why, and is in use as soon as it takes some.
     #[gtest]
     #[tokio::test]
-    async fn a_direct_way_without_input_is_not_used() -> googletest::Result<()> {
+    async fn the_direct_way_stands_by_for_the_input() -> googletest::Result<()> {
         for (input, help) in [
             (
                 json!({"keyboard": true, "mouse": false}),
@@ -2002,37 +2094,45 @@ mod tests {
             ),
             (json!(null), "--install-linux-input-access"),
         ] {
-            falls_back_without(input, help).await?;
+            let (_jetkvm, mut app, _direct, mut viewer) = beside_a_jetkvm().await?;
+            let state = json!({"ready": true, "source": "guest", "guestInput": input});
+            viewer.notify("videoInputState", &state);
+            let (mut in_use, mut problem) = (None, None);
+            let stands_by = app.next(|event| {
+                match event {
+                    UserEvent::Session { way, .. } => in_use = Some(way),
+                    UserEvent::Status(Way::Direct, Status::Connected { failure }) => {
+                        problem = failure.or(problem.take());
+                    }
+                    _ => {}
+                }
+                (in_use.is_some() && problem.is_some()).then_some(())
+            });
+            let mut sent = 0;
+            answering(&mut viewer, &mut sent, stands_by).await?;
+            expect_that!(in_use, some(eq(Way::JetKvm)));
+            expect_that!(problem.or_fail()?.reason, contains_substring(help));
+
+            viewer.notify("videoInputState", &report(true, true));
+            answering(&mut viewer, &mut sent, app.session(Way::Direct)).await?;
         }
         Ok(())
     }
 
-    async fn falls_back_without(input: serde_json::Value, help: &str) -> googletest::Result<()> {
-        let jetkvm = StandIn::jetkvm().await?;
-        let state = json!({"ready": true, "source": "guest", "guestInput": input});
-        let mut direct = StandIn::start(any_port(), true, state).await?;
-        let mut app = App::connect(jetkvm.address, Some(direct.address))?;
+    /// The JetKVM only stands in: as soon as the direct way takes input again, it is in use again.
+    #[gtest]
+    #[tokio::test]
+    async fn the_direct_way_comes_back_with_the_input() -> googletest::Result<()> {
+        let (_jetkvm, mut app, mut direct, mut viewer) = beside_a_jetkvm().await?;
+        viewer.notify("videoInputState", &report(true, true));
+        answering(&mut viewer, &mut 0, app.session(Way::Direct)).await?;
 
-        let (reason, reconnect) = app.fallback().await?;
-        let status = Status::Stopped {
-            why: Why::Failed(reason),
-            reconnect: Some(reconnect),
-        };
-        let shown = WayState::of(Way::Direct, &status, false, Preference::Automatic, false);
-        expect_that!(shown.problem, some(contains_substring(help)));
-        expect_that!(shown.remedy, some(eq("Reconnect")));
-        expect_that!(direct.next().await?, eq(&Seen::Viewer));
-        expect_that!(direct.next().await?, eq(&Seen::Left));
+        viewer.notify("videoInputState", &report(true, false));
+        app.session(Way::JetKvm).await?;
 
-        let Status::Stopped {
-            reconnect: Some(reconnect),
-            ..
-        } = status
-        else {
-            return fail!("it cannot go on");
-        };
-        expect_that!(reconnect.send(()), ok(eq(())));
-        expect_that!(direct.next().await?, eq(&Seen::Viewer));
+        let mut viewer = within(direct.accept()).await?.or_fail()?;
+        viewer.notify("videoInputState", &report(true, true));
+        answering(&mut viewer, &mut 0, app.session(Way::Direct)).await?;
         Ok(())
     }
 
@@ -2054,8 +2154,8 @@ mod tests {
         );
     }
 
-    /// OS Services with another major version is left alone, and the JetKVM is in use, until the user
-    /// has updated it and asks for another try.
+    /// OS Services with another major version is left alone, and the JetKVM is in use, until it is
+    /// updated.
     #[gtest]
     #[tokio::test]
     async fn another_major_version_is_not_used() -> googletest::Result<()> {
@@ -2069,7 +2169,7 @@ mod tests {
         let address = direct.address();
         let mut app = App::connect(jetkvm.address, Some(address))?;
 
-        let (reason, reconnect) = app.fallback().await?;
+        let (reason, _reconnect) = app.fallback().await?;
         let expected = concat!(
             "OS Services on the target is version 999.0.0 and this viewer is ",
             env!("CARGO_PKG_VERSION"),
@@ -2078,8 +2178,13 @@ mod tests {
         expect_that!(reason, eq(expected));
 
         direct.stop().await;
-        let _updated = StandIn::os_services(address, true, true).await?;
-        expect_that!(reconnect.send(()), ok(eq(())));
+        let updated = DeviceOptions {
+            address,
+            computer: Some(os_services()),
+            version: "1.1.0".into(),
+            ..DeviceOptions::default()
+        };
+        let _updated = StandIn::with_options(updated, report(true, true)).await?;
         app.session(Way::Direct).await?;
         Ok(())
     }
@@ -2111,6 +2216,15 @@ mod tests {
         names: [&str; 2],
         code: Option<Code>,
     ) -> googletest::Result<(Device, [Arc<KeyPair>; 2])> {
+        // The first one that can be asked for only a free place.
+        strict_version(names, code, "1.1.0").await
+    }
+
+    async fn strict_version(
+        names: [&str; 2],
+        code: Option<Code>,
+        version: &str,
+    ) -> googletest::Result<(Device, [Arc<KeyPair>; 2])> {
         let viewers = names.map(|_| Arc::new(KeyPair::generate()));
         let known = viewers
             .iter()
@@ -2123,6 +2237,7 @@ mod tests {
         };
         let options = DeviceOptions {
             computer: Some(computer),
+            version: version.into(),
             ..DeviceOptions::default()
         };
         Ok((Device::start(options).await?, viewers))
@@ -2393,11 +2508,177 @@ mod tests {
         };
         expect_that!(why, eq(&taken));
 
-        reconnect.or_fail()?.send(()).ok();
+        let mut reconnect = reconnect.or_fail()?;
+        // A slow host can already have polled and replaced the button with `Occupied`.
+        while reconnect.send(()).is_err() {
+            reconnect = app
+                .next(|event| match event {
+                    UserEvent::Status(_, Status::Stopped { reconnect, .. }) => reconnect,
+                    _ => None,
+                })
+                .await?;
+        }
         let Pending { request, answer } = app.next(asked).await?;
         expect_that!(request, eq(&Request::Place { by }));
         answer.or_fail()?.send(Decision::TakeOver).ok();
         within(device.accept()).await?.or_fail()?;
+        Ok(())
+    }
+
+    /// Whoever takes the place keeps it, also another viewer of this computer, which has the same key.
+    /// Once they have left, the first one is back without a click.
+    #[gtest]
+    #[tokio::test]
+    async fn a_viewer_comes_back_once_the_place_is_free() -> googletest::Result<()> {
+        for has_same_key in [false, true] {
+            let (mut device, [laptop, tablet]) = strict(["laptop", "tablet"], None).await?;
+            let other = if has_same_key { &tablet } else { &laptop };
+            let address = Endpoint::from(device.address());
+            let mut app = App::with(address, None, files_with(&tablet)?);
+            within(device.accept()).await?;
+            let mut by = None;
+            if !has_same_key {
+                let refused = another_viewer(&device, other, None).await;
+                let Err(ConnectError::Occupied(viewer)) = refused else {
+                    return fail!("expected the place to be taken");
+                };
+                by = Some(viewer);
+            }
+            let other = another_viewer(&device, other, by).await?;
+            let mut seat = within(device.accept()).await?.or_fail()?;
+
+            let stopped = app.next(|event| match event {
+                UserEvent::Status(_, Status::Stopped { reconnect, .. }) => Some(reconnect),
+                _ => None,
+            });
+            // The window keeps each button to press.
+            let mut buttons = vec![stopped.await?];
+            // It asks again, in vain, and nobody loses the place.
+            let left = async { while seat.next().await.is_some() {} };
+            let left = tokio::time::timeout(4 * ASKS_AGAIN, left).await;
+            expect_that!(left.is_err(), eq(true), "the other one lost the place");
+
+            other.close();
+            let back = app.next(|event| match event {
+                UserEvent::Status(_, Status::Asking(_)) => Some(false),
+                UserEvent::Status(_, Status::Connected { .. }) => Some(true),
+                UserEvent::Status(_, Status::Stopped { reconnect, .. }) => {
+                    buttons.push(reconnect);
+                    None
+                }
+                _ => None,
+            });
+            expect_that!(back.await?, eq(true));
+        }
+        Ok(())
+    }
+
+    /// OS Services 1.0.0 cannot be asked for a free place only, so a viewer that was replaced keeps its
+    /// status untouched and waits for the user even after the place becomes free.
+    #[gtest]
+    #[tokio::test]
+    async fn first_release_waits_for_the_user_after_takeover() -> googletest::Result<()> {
+        let (mut device, [laptop, tablet]) =
+            strict_version(["laptop", "tablet"], None, "1.0.0").await?;
+        let mut app = App::with(Endpoint::from(device.address()), None, files_with(&tablet)?);
+        within(device.accept()).await?;
+        let refused = another_viewer(&device, &laptop, None).await;
+        let Err(ConnectError::Occupied(by)) = refused else {
+            return fail!("expected the place to be taken");
+        };
+        let laptop_session = another_viewer(&device, &laptop, Some(by)).await?;
+        within(device.accept()).await?;
+        let (why, reconnect) = app
+            .next(|event| match event {
+                UserEvent::Status(_, Status::Stopped { why, reconnect }) => Some((why, reconnect)),
+                _ => None,
+            })
+            .await?;
+        let taken = Why::TakenOver {
+            by: Some(Name::new("laptop")?),
+        };
+        expect_that!(why, eq(&taken));
+
+        // Even once the other viewer leaves, the stopped state stays until the user asks to reconnect.
+        laptop_session.close();
+        laptop_session.closed().await;
+        let changed = app.next(|event| match event {
+            UserEvent::Status(_, _) | UserEvent::Session { .. } => Some(()),
+            _ => None,
+        });
+        expect_that!(
+            tokio::time::timeout(3 * ASKS_AGAIN, changed).await.is_err(),
+            eq(true)
+        );
+        expect_that!(reconnect.or_fail()?.send(()), ok(eq(())));
+        within(device.accept()).await?.or_fail()?;
+        Ok(())
+    }
+
+    /// A transient error while polling does not let a replaced viewer kick out another viewer with the
+    /// same key.
+    #[gtest]
+    #[tokio::test]
+    async fn transient_error_keeps_asking_only_if_free() -> googletest::Result<()> {
+        let (mut device, [_, tablet]) = strict(["laptop", "tablet"], None).await?;
+        let target = device.address();
+        let listener = tokio::net::TcpListener::bind(any_port()).await?;
+        let proxy = listener.local_addr()?;
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            let mut forwarders = JoinSet::new();
+            let mut seen = 0_u32;
+            while let Ok((mut client, _)) = listener.accept().await {
+                seen += 1;
+                // Drop the first poll after takeover so `Link` hits `Next::Retry` and clears `stopped`.
+                if seen == 2 {
+                    continue;
+                }
+                forwarders.spawn(async move {
+                    if let Ok(mut server) = tokio::net::TcpStream::connect(target).await
+                        && let Err(err) =
+                            tokio::io::copy_bidirectional(&mut client, &mut server).await
+                    {
+                        tracing::debug!(%err, "test proxy ended");
+                    }
+                });
+            }
+        });
+
+        let mut app = App::with(Endpoint::from(proxy), None, files_with(&tablet)?);
+        within(device.accept()).await?;
+        let other = another_viewer(&device, &tablet, None).await?;
+        let mut seat = within(device.accept()).await?.or_fail()?;
+        let _reconnect = app
+            .next(|event| match event {
+                UserEvent::Status(_, Status::Stopped { reconnect, .. }) => Some(reconnect),
+                _ => None,
+            })
+            .await?;
+
+        // The dropped poll drives `Link` through `Next::Retry`, then the next attempt must still ask `ifFree`.
+        app.next(|event| match event {
+            UserEvent::Status(_, Status::Connecting { failure: Some(_) }) => Some(()),
+            _ => None,
+        })
+        .await?;
+        let (why, _button) = app
+            .next(|event| match event {
+                UserEvent::Status(_, Status::Stopped { why, reconnect }) => Some((why, reconnect)),
+                _ => None,
+            })
+            .await?;
+        expect_that!(why, matches_pattern!(Why::Occupied { .. }));
+        let left = async { while seat.next().await.is_some() {} };
+        let left = tokio::time::timeout(2 * ASKS_AGAIN, left).await;
+        expect_that!(left.is_err(), eq(true), "the other one lost the place");
+
+        other.close();
+        app.next(|event| match event {
+            UserEvent::Status(_, Status::Connected { .. }) => Some(()),
+            _ => None,
+        })
+        .await?;
         Ok(())
     }
 
@@ -3222,21 +3503,6 @@ mod tests {
             expect_that!(given_up, some(eq(&refusal(&lost).or_fail()?)));
             expect_that!(since.elapsed(), eq(INPUT_LOSS_LIMIT));
         }
-        Ok(())
-    }
-
-    /// The JetKVM takes over from OS Services that has lost the mouse for good, and stays.
-    #[gtest]
-    #[tokio::test]
-    async fn the_jetkvm_takes_over_the_input() -> googletest::Result<()> {
-        let (_jetkvm, mut app, _direct, mut viewer) = beside_a_jetkvm().await?;
-        app.session(Way::JetKvm).await?;
-        viewer.notify("videoInputState", &report(true, true));
-        answering(&mut viewer, &mut 0, app.session(Way::Direct)).await?;
-
-        viewer.notify("videoInputState", &report(true, false));
-        let (reason, _reconnect) = app.fallback().await?;
-        expect_that!(reason, contains_substring("The mouse does not work"));
         Ok(())
     }
 
