@@ -579,7 +579,8 @@ mod tests {
             .await?
             .or_fail()?;
         // A suspended output can fill its initial buffer without ever consuming it.
-        let (playout, mut feed) = playout::Playout::new(48_000, true, std::time::Instant::now());
+        let (playout, mut feed) =
+            playout::Playout::new(AudioCodec::Opus, 48_000, true, std::time::Instant::now())?;
         let output = || status(Output::open("Headphones", &playout));
         feed.fill(&mut [0.0; 1920], 2, |sample| sample);
         expect_that!(output().output, matches_pattern!(Output::Waiting));

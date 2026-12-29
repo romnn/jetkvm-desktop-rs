@@ -60,6 +60,9 @@ impl<const CHANNELS: usize> Resampler<CHANNELS> {
         chunk: usize,
         fixed: FixedAsync,
     ) -> Result<Self, ResamplerConstructionError> {
+        if output_rate == 0 {
+            return Err(ResamplerConstructionError::InvalidRatio(0.0));
+        }
         // The filter covers a span of the input, which has more samples in the same time at a
         // higher rate.
         let lowered = input_rate.div_ceil(output_rate).max(1);

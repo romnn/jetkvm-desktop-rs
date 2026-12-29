@@ -153,8 +153,15 @@ impl Drop for Player<'_> {
 impl Player<'_> {
     fn on_packet(&mut self, packet: &EncodedAudio) {
         self.codec = Some(packet.codec);
-        if let State::Open(open) = &mut self.state {
-            open.playout.push(packet, Instant::now());
+        if let State::Open(open) = &mut self.state
+            && let Err(err) = open.playout.push(packet, Instant::now())
+        {
+            tracing::warn!(%err, "could not set up audio conversion");
+            let retry_at = self.retry.after_failure();
+            self.close(
+                Some(format!("could not set up audio conversion: {err}")),
+                retry_at,
+            );
         }
     }
 
@@ -182,14 +189,11 @@ impl Player<'_> {
             open.playout.shared().set_muted(true);
         }
         self.allowed = Some(Err(safety::ATTACHED.into()));
-        self.close(None);
+        self.close(None, Instant::now());
     }
 
-    fn close(&mut self, reason: Option<String>) {
-        let closed = State::Closed {
-            retry_at: Instant::now(),
-            reason,
-        };
+    fn close(&mut self, reason: Option<String>, retry_at: Instant) {
+        let closed = State::Closed { retry_at, reason };
         // The driver can block while dropping the stream, so report the stop first.
         let _previous = std::mem::replace(&mut self.state, closed);
         self.publish();
@@ -201,14 +205,14 @@ impl Player<'_> {
         let now = Instant::now();
         match &mut self.state {
             State::Closed { retry_at, reason } => {
-                let Some(Ok(guard)) = self.allowed else {
+                let (Some(Ok(guard)), Some(codec)) = (self.allowed.as_ref(), self.codec) else {
                     return;
                 };
-                if self.codec.is_none() || now < *retry_at {
+                if now < *retry_at {
                     return;
                 }
                 let previous = reason.take();
-                match self.open(now, guard) {
+                match self.open(now, *guard, codec) {
                     Ok(open) => {
                         tracing::info!(output = %open.name, "audio output opened");
                         self.retry.reset();
@@ -243,7 +247,7 @@ impl Player<'_> {
                 };
                 if let Some(reason) = failure {
                     tracing::warn!(output = %open.name, reason, "reopening the audio output");
-                    self.close(Some(reason.into()));
+                    self.close(Some(reason.into()), now);
                     return;
                 }
                 if now.duration_since(open.logged) >= LOG_INTERVAL {
@@ -262,12 +266,13 @@ impl Player<'_> {
 
     /// Finds the default output, checks that it is safe under the `guard`, and starts playing on
     /// it; returns why the audio stays silent otherwise.
-    fn open(&self, now: Instant, guard: Guard) -> Result<Open, String> {
+    fn open(&self, now: Instant, guard: Guard, codec: AudioCodec) -> Result<Open, String> {
         let system = System::connect().map_err(|err| format!("{err:#}"))?;
         let default = system.default_output().map_err(|err| format!("{err:#}"))?;
         let muted = self.muted.load(Ordering::Relaxed);
         let endpoint = safety::select(default, guard)?;
-        let (playout, feed) = Playout::new(endpoint.endpoint().rate, muted, now);
+        let (playout, feed) = Playout::new(codec, endpoint.endpoint().rate, muted, now)
+            .map_err(|err| format!("could not set up audio conversion: {err}"))?;
         let stream = system
             .open(&endpoint, feed)
             .map_err(|err| format!("{err:#}"))?;
