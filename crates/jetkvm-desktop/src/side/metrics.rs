@@ -8,6 +8,7 @@ use egui::text::{LayoutJob, TextWrapping};
 use egui::{
     Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
+use strum::VariantArray as _;
 
 use super::counter::Counter;
 use super::diagram::{self, Diagram, Scene};
@@ -18,13 +19,11 @@ use super::snapshot::{Snapshot, Stream};
 use super::theme::{Face, Palette, ink_on, mix};
 use super::view::{MARGIN, SMALL, TEXT, write, write_dotted, write_job, write_number};
 use crate::audio::microphone::Light;
-use crate::measure::Latency;
+use crate::measure::{Latency, Part};
+use crate::verdict::{self, Verdict};
 
 /// The points a curve gets between two measurements, which are about 10 points apart.
 const CURVE_STEPS: u32 = 8;
-
-/// How much longer than usual a part of the latency takes before it counts as trouble, in ms.
-const NOTICEABLE: f64 = 9.0;
 
 /// How strongly the bar and the latency graph show a part's color over the background.
 const FILL: f32 = 0.86;
@@ -56,47 +55,11 @@ const PART_GAP: f32 = 2.0;
 const ENCODE_UNKNOWN: &str =
     "OS Services does not say how long it takes. Version 1.0.0 never does.";
 
-/// A part of the latency.
-struct Part {
-    name: &'static str,
-    metric: Metric,
-    /// Its share of a latency, if that is known.
-    of: fn(Latency) -> Option<f64>,
-    /// What it usually takes, in ms.
-    usual: f64,
-    trouble: &'static str,
-}
-
 /// A part of the latency, with its color now.
 struct Layer {
-    part: &'static Part,
+    part: Part,
     color: Color32,
 }
-
-/// In the order a frame goes through them; they add up to the latency.
-static PARTS: [Part; 3] = [
-    Part {
-        name: "Encode",
-        metric: Metric::Encode,
-        of: |latency| latency.encode,
-        usual: 14.0,
-        trouble: "High encode latency",
-    },
-    Part {
-        name: "Network",
-        metric: Metric::Network,
-        of: |latency| Some(latency.network),
-        usual: 4.0,
-        trouble: "High network latency",
-    },
-    Part {
-        name: "Decode",
-        metric: Metric::Decode,
-        of: |latency| Some(latency.decode),
-        usual: 10.0,
-        trouble: "High decode latency",
-    },
-];
 
 struct Section {
     owner: Owner,
@@ -116,7 +79,7 @@ enum Owner {
 const SECTIONS: [Section; 4] = [
     Section {
         owner: Owner::Computer,
-        metrics: &[Metric::Encode],
+        metrics: &[Metric::Part(Part::Encode)],
     },
     Section {
         owner: Owner::Device,
@@ -133,7 +96,7 @@ const SECTIONS: [Section; 4] = [
     },
     Section {
         owner: Owner::Viewer,
-        metrics: &[Metric::Decode, Metric::Cpu, Metric::Dropped],
+        metrics: &[Metric::Part(Part::Decode), Metric::Cpu, Metric::Dropped],
     },
 ];
 
@@ -141,7 +104,10 @@ const SECTIONS: [Section; 4] = [
 struct Scale {
     name: &'static str,
     unit: &'static str,
-    /// Above this it is in trouble.
+    /// Above this it is in trouble by itself.
+    ///
+    /// Only what makes the picture stutter or stop has such a value.
+    /// How long something takes counts in the latency as a whole, of which [`Verdict`] knows.
     worry: f64,
     /// The value at the top of its graph, unless it is higher.
     top: f64,
@@ -158,14 +124,21 @@ fn scale(metric: Metric) -> Scale {
         floor: 0.0,
     };
     match metric {
-        Metric::Encode => scale("Encode", " ms", 25.0),
-        Metric::Network => scale("Network", " ms", f64::INFINITY),
-        Metric::Decode => scale("Decode", " ms", 20.0),
+        Metric::Part(part) => Scale {
+            top: match part {
+                Part::Encode => 25.0,
+                Part::Network | Part::Decode => 20.0,
+            },
+            ..scale(part.name(), " ms", f64::INFINITY)
+        },
         Metric::Bitrate => Scale {
             top: 50.0,
             ..scale("Bitrate", " Mbit/s", f64::INFINITY)
         },
-        Metric::RoundTrip => scale("Round trip", " ms", 10.0),
+        Metric::RoundTrip => Scale {
+            top: 10.0,
+            ..scale("Round trip", " ms", f64::INFINITY)
+        },
         Metric::Jitter => scale("Jitter", " ms", 5.0),
         Metric::Loss => scale("Loss", "%", 1.0),
         Metric::Load => scale("Load", "%", 100.0),
@@ -192,7 +165,7 @@ enum Number {
         counts_encode: bool,
     },
     /// A part's average over the time the graphs show.
-    Average(Metric),
+    Average(Part),
     Live(Metric),
 }
 
@@ -261,8 +234,14 @@ impl Metrics {
             rect
         };
 
-        let trouble = self.measure(&frame, &sections);
-        self.hero(&frame, row(HERO), snapshot, trouble.as_ref());
+        self.measure(&frame, &sections);
+        let is_hot = worries(
+            Metric::Temperature,
+            frame
+                .history
+                .recent(now, |values| values.get(Metric::Temperature)),
+        );
+        self.hero(&frame, row(HERO), snapshot, is_hot);
         let path = row(PATH);
         let path = Rect::from_min_size(
             path.min + vec2(MARGIN, 26.0),
@@ -272,12 +251,12 @@ impl Metrics {
             path: snapshot.path,
             computer: snapshot.computer.as_deref(),
             address: &snapshot.address,
-            trouble: trouble.as_ref().and_then(|trouble| trouble.part),
-            is_hot: trouble.as_ref().is_some_and(|trouble| trouble.is_hot),
+            trouble: frame.history.verdict().bad(),
+            is_hot,
             palette,
         };
         self.diagram.show(frame.ui, path, &scene, now);
-        let parts = layers(&frame, trouble.as_ref());
+        let parts = layers(&frame);
         self.bar(&frame, row(BAR), &parts);
         row(LATENCY_MARGIN);
         latency_graph(&frame, row(LATENCY_MIN_HEIGHT + 5.0 * share), &parts);
@@ -311,8 +290,8 @@ impl Metrics {
     }
 
     /// Gives every number its newest goal and moves it a step, and asks for the frame of the next
-    /// one; returns what is in trouble.
-    fn measure(&mut self, frame: &Frame<'_>, sections: &[&Section]) -> Option<Trouble> {
+    /// one.
+    fn measure(&mut self, frame: &Frame<'_>, sections: &[&Section]) {
         let Frame { history, now, .. } = *frame;
         let step = |counter: &mut Counter| {
             if let Some(wait) = counter.step(now) {
@@ -340,27 +319,11 @@ impl Metrics {
         }
         let latency = frame.live.map(|latency| latency.sum());
         live(Number::Latency { counts_encode }, latency);
-        for part in &PARTS {
-            let counter = self
-                .numbers
-                .entry(Number::Average(part.metric))
-                .or_default();
-            counter.follow(frame.shown.and_then(part.of), now);
+        for &part in Part::VARIANTS {
+            let counter = self.numbers.entry(Number::Average(part)).or_default();
+            counter.follow(frame.shown.and_then(|latency| latency.of(part)), now);
             step(counter);
         }
-
-        if worries(Metric::Temperature, recent(Metric::Temperature)) {
-            return Some(Trouble {
-                text: "High JetKVM temperature",
-                part: culprit(&recent).map(|part| part.metric),
-                is_hot: true,
-            });
-        }
-        culprit(&recent).map(|part| Trouble {
-            text: part.trouble,
-            part: Some(part.metric),
-            is_hot: false,
-        })
     }
 
     /// The number as text with its `unit`, which one without a value goes without.
@@ -372,7 +335,7 @@ impl Metrics {
     }
 
     /// The latency in large, what the viewer shows, and whether all is well.
-    fn hero(&self, frame: &Frame<'_>, rect: Rect, snapshot: &Snapshot, trouble: Option<&Trouble>) {
+    fn hero(&self, frame: &Frame<'_>, rect: Rect, snapshot: &Snapshot, is_hot: bool) {
         let Frame { ui, palette, .. } = frame;
         let (left, right) = (rect.left() + MARGIN, rect.right() - MARGIN);
         let line = |y: f32, text: &str, color: Color32| {
@@ -391,7 +354,7 @@ impl Metrics {
             Some(_) | None => "Latency",
         };
         line(rect.top() + 8.0, name, palette.quiet);
-        let verdict = rect.top() + 92.0;
+        let below = rect.top() + 92.0;
         match &snapshot.stream {
             Stream::Picture(picture) => {
                 write(
@@ -404,11 +367,14 @@ impl Metrics {
                     palette.quiet,
                 );
                 self.latency(frame, pos2(left, rect.top()), snapshot.path);
-                match trouble {
-                    Some(trouble) => line(verdict, trouble.text, palette.trouble_ink),
-                    None => line(verdict, "Normal", palette.ink),
-                }
-                self.frames(ui, pos2(right, verdict), palette);
+                let (text, color) = match frame.history.verdict() {
+                    _ if is_hot => ("High JetKVM temperature", palette.trouble_ink),
+                    Verdict::Good => ("Normal", palette.ink),
+                    Verdict::Slow(part) => (verdict::words(part), palette.ink),
+                    Verdict::Bad(part) => (verdict::words(part), palette.trouble_ink),
+                };
+                line(below, text, color);
+                self.frames(ui, pos2(right, below), palette);
             }
             Stream::Absent(absence) => {
                 write(
@@ -427,8 +393,7 @@ impl Metrics {
                 // The viewer shows a long reason whole.
                 job.wrap = TextWrapping::truncate_at_width(right - left);
                 let galley = ui.painter().layout_job(job);
-                ui.painter()
-                    .galley(pos2(left, verdict), galley, palette.ink);
+                ui.painter().galley(pos2(left, below), galley, palette.ink);
             }
         }
         // Below the name of the picture, also while there is none, as the microphone can record then.
@@ -519,7 +484,7 @@ impl Metrics {
         let unknown = shown.encode.is_none();
         let split: Vec<_> = parts
             .iter()
-            .filter_map(|layer| Some((layer, (layer.part.of)(shown)?)))
+            .filter_map(|layer| Some((layer, shown.of(layer.part)?)))
             .collect();
         let corners = |first, last| {
             let corner = |outer| if outer { 7 } else { 2 };
@@ -542,7 +507,7 @@ impl Metrics {
         let mut left = bar.left();
         let encode = parts
             .iter()
-            .find(|layer| layer.part.metric == Metric::Encode)
+            .find(|layer| layer.part == Part::Encode)
             .map_or(palette.quiet, |layer| layer.color);
         if unknown {
             let segment = segment(left, PART_MIN_WIDTH);
@@ -563,14 +528,14 @@ impl Metrics {
             left += width + PART_GAP;
             let corners = corners(index == 0 && !unknown, index + 1 == split.len());
             ui.painter().rect_filled(segment, corners, *color);
-            let (number, unit) = self.text(Number::Average(part.metric), " ms");
+            let (number, unit) = self.text(Number::Average(*part), " ms");
             write_share(segment, &number, unit, ink_on(*color));
         }
 
         let unknown = unknown.then_some(("Encode unknown", encode));
         let known = split
             .iter()
-            .map(|(layer, _)| (layer.part.name, layer.color));
+            .map(|(layer, _)| (layer.part.name(), layer.color));
         let mut legend = rect.left() + MARGIN;
         for (name, color) in unknown.into_iter().chain(known) {
             let name = write_dotted(
@@ -627,13 +592,10 @@ impl Metrics {
             return;
         }
 
+        let bad = frame.history.verdict().bad();
         let in_trouble = |metric: Metric| {
-            worries(
-                metric,
-                self.numbers
-                    .get(&Number::Live(metric))
-                    .and_then(Counter::goal),
-            )
+            let number = self.numbers.get(&Number::Live(metric));
+            bad.map(Metric::Part) == Some(metric) || worries(metric, number.and_then(Counter::goal))
         };
         let mut chosen = self.picked.get(&section.owner).copied().or_else(|| {
             section
@@ -696,14 +658,6 @@ impl Metrics {
     }
 }
 
-/// What is wrong, in words, and which part of the latency it shows in.
-struct Trouble {
-    text: &'static str,
-    part: Option<Metric>,
-    /// Whether it is the JetKVM's temperature.
-    is_hot: bool,
-}
-
 /// What the latency leaves out, while there is one.
 fn left_out(counts_encode: Option<bool>, path: Path) -> &'static str {
     // It passes the picture on, and does not say how long that takes.
@@ -714,16 +668,6 @@ fn left_out(counts_encode: Option<bool>, path: Path) -> &'static str {
         (Some(false), false) => "+ encode",
         (Some(true), false) | (None, _) => "",
     }
-}
-
-/// The part furthest over its usual share of the latency, once that is enough to notice.
-fn culprit(recent: &impl Fn(Metric) -> Option<f64>) -> Option<&'static Part> {
-    PARTS
-        .iter()
-        .filter_map(|part| Some((recent(part.metric)? - part.usual, part)))
-        .filter(|(over, _)| *over > NOTICEABLE)
-        .max_by(|(one, _), (other, _)| one.total_cmp(other))
-        .map(|(_, part)| part)
 }
 
 /// How wide each part of the bar is in `room`: its share by its average, but no less than its number
@@ -752,20 +696,20 @@ fn widths(averages: &[f64], room: f32) -> Vec<f32> {
 }
 
 /// The parts of the latency, each in its color now, on its way to the color of trouble or back.
-fn layers(frame: &Frame<'_>, trouble: Option<&Trouble>) -> Vec<Layer> {
+fn layers(frame: &Frame<'_>) -> Vec<Layer> {
     let Frame { ui, palette, .. } = frame;
-    let culprit = trouble.and_then(|trouble| trouble.part);
-    PARTS
+    let bad = frame.history.verdict().bad();
+    Part::VARIANTS
         .iter()
-        .map(|part| {
-            let own = match part.metric {
-                Metric::Encode => palette.encode,
-                Metric::Network => palette.network,
-                _ => palette.client,
+        .map(|&part| {
+            let own = match part {
+                Part::Encode => palette.encode,
+                Part::Network => palette.network,
+                Part::Decode => palette.client,
             };
             let alarm = ui.ctx().animate_bool_with_time(
-                Id::unique(("part", part.name)),
-                culprit == Some(part.metric),
+                Id::unique(("part", part.name())),
+                bad == Some(part),
                 FADE,
             );
             let color = mix(palette.surface, mix(own, palette.trouble, alarm), FILL);
@@ -782,12 +726,12 @@ fn latency_graph(frame: &Frame<'_>, rect: Rect, parts: &[Layer]) {
     } = frame;
     let sum = |values: &Values, from: usize| {
         let parts = parts.iter().skip(from);
-        let parts = parts.map(|layer| values.latency.and_then(layer.part.of));
+        let parts = parts.map(|layer| values.latency.and_then(|latency| latency.of(layer.part)));
         parts.sum::<Option<f64>>()
     };
     let highest = parts
         .iter()
-        .filter_map(|layer| history.highest(layer.part.metric))
+        .filter_map(|layer| history.highest(Metric::Part(layer.part)))
         .sum::<f64>();
     let top = eased_top(ui, "latency", highest.max(LATENCY_TOP));
     // Each layer reaches down to the bottom and the next one is drawn over it.

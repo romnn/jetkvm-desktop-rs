@@ -23,7 +23,8 @@ Its colors and lines each have one meaning, which the code does not explain.
   _Decode_ on the one that decodes.
   One that does neither is black in light and white in dark.
 - **The color of a line says only how it is doing.**
-  Black or white is well.
+  Black or white is well, and also a network that is slow while one can still work
+  ([ADR 58](0058-the-side-window-is-read-at-a-glance.md)).
   A line never has the color of a part of the latency.
 - **On both, gray is cut off and red is trouble.**
 - **The thick line is the way in use, and a thin one stands by.**
@@ -55,7 +56,8 @@ Its colors and lines each have one meaning, which the code does not explain.
 
 ## Consequences
 
-- The line is red whenever the network takes more than 13 ms of the latency, which is normal from far away.
+- The line is red only while the whole latency is over 100 ms and the network is the slowest part of it, and not
+  because the other computer is far away.
 - The viewer asks `tailscale status` for the way, while the metrics are visible: every 30 seconds, and every 5
   through a relay, as that often gives way to a direct one.
   Until an answer is there, the line has no word.

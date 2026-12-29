@@ -64,7 +64,34 @@ pub struct Latency {
     pub decode: f64,
 }
 
+/// A part of the latency, in the order a frame goes through them; they add up to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, strum::VariantArray)]
+pub enum Part {
+    Encode,
+    Network,
+    Decode,
+}
+
+impl Part {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Encode => "Encode",
+            Self::Network => "Network",
+            Self::Decode => "Decode",
+        }
+    }
+}
+
 impl Latency {
+    /// Returns how long this `part` took, if that is known.
+    pub fn of(&self, part: Part) -> Option<f64> {
+        match part {
+            Part::Encode => self.encode,
+            Part::Network => Some(self.network),
+            Part::Decode => Some(self.decode),
+        }
+    }
+
     /// Returns the parts that are known, added up.
     pub fn sum(&self) -> f64 {
         self.encode.unwrap_or_default() + self.network + self.decode

@@ -7,7 +7,7 @@ description: "What each number in the side window means, when it turns red, what
 # Latency and metrics
 
 **Metrics** in the side window says how late the picture is, and why.
-The graphs show the last 30 seconds, and a number turns red when it is in trouble.
+The graphs show the last 30 seconds, and red means that something is wrong.
 
 ## The latency
 
@@ -45,11 +45,15 @@ Below it, one line says whether all is well:
 
 | It says | When | Go on with |
 |---|---|---|
-| **Normal** | nothing is wrong | |
-| **High encode latency** | the encode part is over 23 ms | [the other computer](#when-the-other-computer-is-slow) |
-| **High network latency** | the network part is over 13 ms | [the network](#when-the-network-is-slow) |
-| **High decode latency** | the decode part is over 19 ms | [your computer](#when-your-computer-is-slow) |
+| **Normal** | the latency is up to 50 ms, which is good | |
+| **Slow encoder** | it is over 50 ms, mostly because of the encode part | [the other computer](#when-the-other-computer-is-slow) |
+| **Slow network** | it is over 50 ms, mostly because of the network part | [the network](#when-the-network-is-slow) |
+| **Slow decoder** | it is over 50 ms, mostly because of the decode part | [your computer](#when-your-computer-is-slow) |
 | **High JetKVM temperature** | the JetKVM is over 78 °C | [the JetKVM](#when-the-jetkvm-is-busy) |
+
+Up to 100 ms, one can still work, and the latency turns nothing red.
+Over 100 ms, the mouse is hard to use: the line turns red, and so does that part in the bar, in the graph and in the drawing.
+Each of these comes after three seconds, and goes once the latency is 15% below the limit, so nothing flickers.
 
 On the right are two more:
 
@@ -69,7 +73,7 @@ Below the latency, a small drawing shows the way that the picture takes now, fro
   **JetKVM offline** did not answer, and **JetKVM not ready** has another problem, which **Settings** names.
 - **The yellow device** encodes the picture, and the purple one decodes it, as in the bar below.
 - **Gray** is cut off, such as a JetKVM with **JetKVM offline**, or a computer whose screen is off.
-- **Red** is in trouble, such as the line while the network is slow.
+- **Red** is in trouble, such as the line while the latency is over 100 ms because of the network.
 
 The name on the line says which network it is:
 
@@ -88,19 +92,20 @@ A TV that plays the picture is at the right end.
 ## Each number
 
 Click a number to see its graph.
+Encode and decode have no limit of their own, as [the whole latency](#the-latency) decides, and a long round trip is normal from far away.
 
 **The name of the other computer,** while OS Services captures the picture there:
 
 | Number | What it is | Red over |
 |---|---|---|
-| Encode | the encode part of the latency | 25 ms |
+| Encode | the encode part of the latency | 100 ms of latency, if this part is the slow one |
 
 **Network:**
 
 | Number | What it is | Red over |
 |---|---|---|
 | Bitrate | how much video arrives | |
-| Round trip | to the other side and back | 10 ms |
+| Round trip | to the other side and back | |
 | Jitter | how unevenly the packets arrive | 5 ms |
 | Loss | the share of packets that got lost | 1% |
 
@@ -108,7 +113,7 @@ Click a number to see its graph.
 
 | Number | What it is | Red over |
 |---|---|---|
-| Decode | the decode part of the latency | 20 ms |
+| Decode | the decode part of the latency | 100 ms of latency, if this part is the slow one |
 | CPU | the share of all your processor cores that the viewer takes | 50% |
 | Dropped | pictures that arrived and were never shown | 1 a second |
 
@@ -131,7 +136,7 @@ Click a number to see its graph.
 
 ## When the network is slow
 
-- **From far away,** a round trip over 10 ms is normal, and so is a red one.
+- **From far away,** a long round trip is normal, and nothing on your computer makes it shorter.
 - **Over Tailscale,** look at whether [the drawing](#the-way-of-the-picture) says **Tailscale · relay**, which is slower than a way straight to the other side.
 - **On a Mac, with a JetKVM in the same local network,** the video may go through a VPN although it need not.
   **Network** then says so, and [a permission]({{< ref "/docs/jetkvm/connect.md#local-network-on-macos" >}}) can help.

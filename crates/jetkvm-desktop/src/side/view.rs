@@ -400,6 +400,7 @@ fn confirmation(context: &egui::Context, question: &Question, palette: &Palette)
 mod tests {
     use super::*;
     use crate::audio::microphone::Light;
+    use crate::measure::Part;
     use crate::side::preview::{self, State};
     use egui::epaint::ClippedShape;
     use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, RawInput, Shape, TouchPhase};
@@ -516,6 +517,46 @@ mod tests {
             // The diagram names the computer, and so does a section with its numbers.
             let names = texts.iter().filter(|text| *text == "workbench").count();
             expect_that!(names, eq(1 + usize::from(target_encodes)), "{state:?}");
+        }
+    }
+
+    /// The whole latency decides what the tab says of it, and only a bad one makes the text red: a slow round
+    /// trip or a slow part does not by itself.
+    #[gtest]
+    fn red_is_how_the_latency_feels() {
+        let start = Instant::now();
+        let trouble = Palette::of(egui::Context::default().theme()).trouble_ink;
+        let is_red = |shape: &&ClippedShape| match &shape.shape {
+            Shape::Text(text) => {
+                let sections = &text.galley.job.sections;
+                sections
+                    .iter()
+                    .any(|section| section.format.color == trouble)
+            }
+            _ => false,
+        };
+        for (state, says, red) in [
+            (State::Normal, "Normal", vec![]),
+            (State::Far, "Normal", vec![]),
+            (State::Slow(Part::Network), "Slow network", vec![]),
+            (State::Slow(Part::Encode), "Slow encoder", vec![]),
+            // The number of that part in its section
+            (
+                State::Bad(Part::Encode),
+                "Slow encoder",
+                vec!["Slow encoder", "123 ms"],
+            ),
+        ] {
+            let snapshot = preview::snapshot(state, start);
+            let shapes = shapes_in(&mut View::new(), &snapshot, start + preview::HISTORY);
+            let texts: Vec<_> = shapes.iter().filter_map(text_in_sight).collect();
+            expect_that!(texts, contains(eq(says)), "{state:?}");
+            let found: Vec<_> = shapes
+                .iter()
+                .filter(is_red)
+                .filter_map(text_in_sight)
+                .collect();
+            expect_that!(found, eq(&red), "{state:?}");
         }
     }
 

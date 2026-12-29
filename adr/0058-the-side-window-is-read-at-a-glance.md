@@ -22,6 +22,28 @@ The code shows what came out, and not what was tried and taken back, so popups o
   The part that is in trouble turns red, in all of these places, and the others keep their colors.
   Any two of the four colors can be told apart in light and in dark, and with each kind of color blindness.
   A new color is checked for that.
+- **How the whole latency feels decides, and not how long one part takes:**
+
+  | End-to-end latency | What it means | What the window shows |
+  |---|---|---|
+  | up to 50 ms | good | **Normal** |
+  | 50 to 100 ms | not great, but one can work | a word for the slowest part, such as **Slow network**, in the usual color |
+  | over 100 ms | bad | the word and that part are red |
+
+  In [a study by MacKenzie and Ware](https://www.yorku.ca/mack/CHI93b.html), people hit a target with the mouse
+  3 % slower at a lag of 25 ms, 16 % slower at 75 ms and 64 % slower at 225 ms, with three times the errors there.
+  The number here is the way of the picture alone, and the way of the mouse and the display add to it.
+- **The slowest part is the one that is furthest over what is usual for it** in a local network: 14 ms to encode,
+  4 ms for the network and 10 ms to decode.
+  These three decide nothing else.
+- **A limit counts after three measurements in a row, one a second, and until the average of three is 15 %
+  below it.**
+  So nothing flickers while the latency stays near a limit, and one late picture is no trouble.
+  The part that is named changes only for one that is clearly further over.
+- **What makes the picture stutter or stop is red at any latency:** lost packets, uneven arrival and dropped
+  pictures, and a computer or a JetKVM that is overloaded or too hot.
+  Each of these has a limit of its own.
+- **One place in the code gives the verdict,** and whatever shows the latency takes it from there.
 - **A number belongs to whoever did the work.**
   The time to encode is the other computer's while OS Services encodes there, and never the JetKVM's.
   The JetKVM keeps its section, with its temperature and load, and is gray while it does not encode.
@@ -43,6 +65,12 @@ The code shows what came out, and not what was tried and taken back, so popups o
 
 ## What was left out
 
+- **A limit for each part and for the round trip.**
+  From far away, both were always over it, although all was well.
+- **A color for the middle,** such as yellow.
+  That is the encoder's.
+- **A margin of 8 ms** in the place of 15 %.
+  A long latency varies more than a short one, so one near 100 ms still came and went.
 - **Boxes with an explanation on hover.**
   They mostly repeated the name, the color and the message, and covered the graph that they explained.
 - **Gray for everything but the part in trouble.**
@@ -54,7 +82,10 @@ The code shows what came out, and not what was tried and taken back, so popups o
 
 - A number is up to four seconds behind, and differs a little from the end of its graph.
 - What a number means and when it turns red is in the documentation, as the window does not explain itself.
-- From far away, a round trip over 10 ms is normal, and red all the same.
+- The word comes three seconds after the latency got worse.
+- Without the time to encode, the latency is the sum of the other two parts, and feels worse than it says.
+- While the screen of the other computer stands still, no new picture is measured, and the number and the verdict
+  are those of the last one, so there a single late picture does count.
 
 ## References
 
