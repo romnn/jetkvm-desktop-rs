@@ -362,6 +362,7 @@ impl App {
         self.video_state = VideoState::default();
         self.video_rate = None;
         self.picture = None;
+        self.notices.end_session();
         self.measure_anew();
         // The ended session's decoder and pictures are its connection's to retire; the window
         // draws from them no more.
@@ -420,6 +421,9 @@ impl App {
             video, video_rate, ..
         }) = shown
         {
+            let is_shown = self.shown().is_some();
+            self.notices
+                .use_video(is_shown, &self.video_state, &video, Instant::now());
             if Absence::of(&video).is_some() {
                 self.picture = None;
             } else if Absence::of(&self.video_state).is_some() {

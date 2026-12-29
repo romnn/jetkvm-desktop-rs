@@ -20,6 +20,8 @@
   Where the time is unknown, as for a picture from HDMI, the side window now says so.
 - **The way of the picture:** the side window draws which way it takes, directly or through a JetKVM with HDMI or
   USB, over the local network or over Tailscale, there also whether through the internet or a relay.
+- **HDMI or OS Services:** when the picture through a JetKVM changes from one to the other, the viewer says briefly
+  where it comes from now.
 - **The language keys of a Japanese or Korean keyboard** go to the other computer from a Mac too, such as Eisū and
   Kana, and from Linux also where a keyboard has Katakana, Hiragana or Zenkaku/Hankaku as keys of their own.
 - On a Mac, the hint about the local network fits into the side window, and no longer sends whoever uses Terminal or SSH

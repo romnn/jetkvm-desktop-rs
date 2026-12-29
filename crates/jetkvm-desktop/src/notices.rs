@@ -19,8 +19,10 @@ use egui::{
     Align, Color32, Galley, Id, LayerId, Mesh, Order, Painter, Rect, Stroke, StrokeKind, Vec2,
     pos2, vec2,
 };
+use jetkvm_desktop_client::state::VideoState;
 
 use crate::audio::microphone::Light;
+use crate::side::path::Cable;
 use crate::side::theme::{Face, Palette, ink_on, mix};
 use crate::ways::Way;
 
@@ -201,6 +203,23 @@ impl Message {
         }
     }
 
+    fn comes_over(cable: Cable) -> Self {
+        let line = match cable {
+            Cable::Hdmi => "The picture comes over HDMI",
+            Cable::Usb => "The picture comes from OS Services",
+        };
+        Self {
+            line: line.into(),
+            quiet: None,
+        }
+    }
+
+    /// Whether it says where the picture comes from, which the side window shows all the time.
+    fn names_source(&self) -> bool {
+        let sources = [Cable::Hdmi, Cable::Usb].map(Self::comes_over);
+        sources.contains(self)
+    }
+
     fn characters(&self) -> usize {
         let lines = [Some(self.line.as_ref()), self.quiet];
         lines
@@ -241,6 +260,9 @@ impl Message {
 pub struct Notices {
     banner: Option<Banner>,
     way: Option<Way>,
+    /// Where the last picture that the user has seen in this session came from, or the one that was
+    /// said to come next.
+    cable: Option<Cable>,
     /// Whether it was said that the computer is not paired.
     said_not_paired: bool,
     input: Option<Message>,
@@ -302,13 +324,15 @@ struct Label {
 impl Notices {
     /// Says `message` at `now`, in the place of the one that shows.
     ///
-    /// The same one said again does not stay for longer.
+    /// The same one said again does not stay for longer, and where the picture comes from is left out while
+    /// anything else is said.
     pub fn say(&mut self, message: Message, now: Instant) {
         let over = match &self.banner {
             None => None,
             Some(banner) => match banner.stage {
                 Stage::Shown { words, .. } if now >= words.gone => None,
                 _ if banner.message == message => return,
+                _ if message.names_source() && !banner.message.names_source() => return,
                 Stage::Shown { last, .. } => Some(last),
                 Stage::Waiting { over } => over,
             },
@@ -331,13 +355,34 @@ impl Notices {
         }
     }
 
-    /// Takes the `way` that is in use from `now` on, and says so if it was the other one before.
+    /// Takes the `way` of the session that is in use from `now` on, and says so if it was the other one
+    /// before.
     ///
     /// The first way of all needs no word, as the picture comes with it.
     pub fn use_way(&mut self, way: Way, now: Instant) {
         let before = self.way.replace(way);
         if before.is_some_and(|before| before != way) {
             self.say(Message::connected(way), now);
+        }
+    }
+
+    /// Forgets where the picture came from as the session ends, and what is said of it.
+    pub fn end_session(&mut self) {
+        self.cable = None;
+        self.banner.take_if(|banner| banner.message.names_source());
+    }
+
+    /// Takes the device's `new` report at `now`, and says where the picture comes from if the last one that
+    /// the user saw came from elsewhere.
+    ///
+    /// One that `is_shown` came from where the `old` report says, which is nowhere while that changes.
+    pub fn use_video(&mut self, is_shown: bool, old: &VideoState, new: &VideoState, now: Instant) {
+        self.cable = Cable::of(old).filter(|_| is_shown).or(self.cable);
+        if let Some(cable) = Cable::of(new)
+            && self.cable.is_some_and(|known| known != cable)
+        {
+            self.cable = Some(cable);
+            self.say(Message::comes_over(cable), now);
         }
     }
 
@@ -586,6 +631,8 @@ mod tests {
     struct Window {
         start: Instant,
         notices: Notices,
+        /// What the device reported last.
+        video: VideoState,
         /// The size of the banner's text.
         text: Vec2,
         /// Whether nothing else is in the middle.
@@ -600,6 +647,7 @@ mod tests {
             Self {
                 start: Instant::now(),
                 notices: Notices::default(),
+                video: VideoState::default(),
                 text: vec2(200.0, 42.0),
                 free: true,
             }
@@ -625,6 +673,17 @@ mod tests {
 
         fn say(&mut self, milliseconds: u64, message: Message) {
             self.notices.say(message, self.at(milliseconds));
+        }
+
+        /// Takes a report that names `source`, which finds a picture on the screen or not.
+        fn report(&mut self, milliseconds: u64, is_shown: bool, source: &str) {
+            let video = VideoState {
+                source: source.into(),
+                ..VideoState::default()
+            };
+            let now = self.at(milliseconds);
+            let old = std::mem::replace(&mut self.video, video);
+            self.notices.use_video(is_shown, &old, &self.video, now);
         }
 
         /// Takes whether the target takes the mouse.
@@ -881,6 +940,90 @@ mod tests {
         }
     }
 
+    /// Only another source than that of the last picture is said, and of several in a row the last one
+    /// alone is left.
+    #[gtest]
+    fn another_source_is_said() {
+        let (hdmi, usb) = (Some(Cable::Hdmi), Some(Cable::Usb));
+        let mut window = Window::new();
+        for (at, is_shown, source, said) in [
+            // Neither had a picture.
+            (0, false, "guest", None),
+            (50, false, "physical", None),
+            // The first picture is here before the report that names its source.
+            (100, false, "switching_to_guest", None),
+            (150, true, "guest", None),
+            // On the way to the other one, and back
+            (200, true, "switching_to_physical", None),
+            (300, false, "guest", None),
+            (400, true, "switching_to_physical", None),
+            // The picture pauses while it changes.
+            (500, false, "physical", hdmi),
+            (600, false, "physical", hdmi),
+            (700, true, "switching_to_guest", hdmi),
+            (800, true, "guest", usb),
+            (900, true, "physical", hdmi),
+        ] {
+            window.report(at, is_shown, source);
+            window.draw(at);
+            let said = said.map(Message::comes_over);
+            expect_that!(window.message(), eq(&said), "at {at}");
+        }
+        // 0.3 + 1 + 0.06 × 27 s, and 0.4 s to go
+        expect_that!(window.draw(4220), eq(NOTHING));
+        // Still without a picture
+        window.report(5000, false, "physical");
+        expect_that!(window.message(), none());
+    }
+
+    /// What was said of the source ends with the session, whether the user saw it or not.
+    #[gtest]
+    fn the_next_session_says_nothing_of_the_last() {
+        for free in [false, true] {
+            let mut window = Window::new();
+            window.free = free;
+            window.report(0, false, "physical");
+            window.report(100, true, "guest");
+            window.draw(100);
+            window.draw(400);
+            expect_that!(window.message(), some(eq(&Message::comes_over(Cable::Usb))));
+
+            window.notices.end_session();
+            window.video = VideoState::default();
+            window.free = true;
+            window.report(500, false, "physical");
+            expect_that!(window.draw(500), eq(NOTHING), "free: {free}");
+        }
+    }
+
+    /// The source takes the place of its own kind only, and every other message takes that of all.
+    #[gtest]
+    fn the_source_pushes_nothing_out() {
+        let connected = Message::connected(Way::JetKvm);
+        for other in [Message::FILE_NOT_SENT, connected.clone()] {
+            let mut window = Window::new();
+            window.say(0, other.clone());
+            window.report(0, false, "physical");
+            for (at, source) in [(100, "guest"), (200, "physical")] {
+                window.report(at, true, source);
+                window.draw(at);
+                expect_that!(window.message(), some(eq(&other)));
+            }
+            // What was left out does not come later, and the next change is said again.
+            expect_that!(window.draw(20_000), eq(NOTHING));
+            window.report(20_100, true, "guest");
+            expect_that!(window.message(), some(eq(&Message::comes_over(Cable::Usb))));
+            window.say(20_200, other.clone());
+            expect_that!(window.message(), some(eq(&other)));
+        }
+
+        let mut window = Window::new();
+        window.notices.use_way(Way::Direct, window.at(0));
+        window.say(0, Message::FILE_NOT_SENT);
+        window.notices.use_way(Way::JetKvm, window.at(100));
+        expect_that!(window.message(), some(eq(&connected)));
+    }
+
     /// Every new attempt meets the same computer, and says nothing more of it.
     #[gtest]
     fn an_unpaired_computer_is_said_once() {
@@ -942,6 +1085,7 @@ mod tests {
         for (theme, desktop) in [("light", hero::LIGHT), ("dark", hero::DARK)] {
             for (name, size, message) in [
                 ("one-line", [1280, 720], jetkvm.clone()),
+                ("source", [1280, 720], Message::comes_over(Cable::Usb)),
                 ("two-lines", [1280, 720], Message::FILE_NOT_SENT),
                 ("large-one-line", [2560, 1440], jetkvm.clone()),
                 ("large-two-lines", [2560, 1440], Message::FILE_NOT_SENT),

@@ -50,4 +50,5 @@ In the viewer, **OS Services** in the settings of [the side window]({{< ref "/do
   The service has none of its own.
 - **A display:** for video, the computer needs the JetKVM's display over HDMI, or one of its own, such as a laptop panel or a monitor.
 - **Without video from the service,** the JetKVM shows the video from its HDMI capture.
+  When the picture changes from one to the other, the viewer says briefly where it comes from now.
   The clipboard, the terminal and file transfer still work.
