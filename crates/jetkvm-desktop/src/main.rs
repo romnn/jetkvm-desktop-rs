@@ -42,6 +42,7 @@ mod shortcut;
 mod side;
 mod stages;
 mod tasks;
+mod touch;
 mod tv;
 mod unfinished;
 mod verdict;
@@ -523,6 +524,8 @@ pub struct Preferences {
 fn event_loop() -> eyre::Result<EventLoop<Envelope>> {
     let mut event_loop = EventLoop::with_user_event();
     machine::prepare_event_loop(&mut event_loop);
+    #[cfg(windows)]
+    native::filter_promoted_touch(&mut event_loop);
     let event_loop = event_loop.build()?;
     // Input comes from the window's own events; raw device input, which winit otherwise
     // delivers on Windows and X11 while the window has focus, would wake the loop a second

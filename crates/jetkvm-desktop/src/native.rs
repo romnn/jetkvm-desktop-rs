@@ -5,6 +5,32 @@ use winit::event::{DeviceId, ElementState, WindowEvent};
 use winit::keyboard::ModifiersState;
 use winit::window::{Theme, Window};
 
+/// Keeps Windows from delivering the same touch contact as a mouse event too.
+#[cfg(windows)]
+pub fn filter_promoted_touch<T: 'static>(builder: &mut winit::event_loop::EventLoopBuilder<T>) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetMessageExtraInfo, MSG, WM_MOUSEFIRST, WM_MOUSELAST,
+    };
+    use winit::platform::windows::EventLoopBuilderExtWindows as _;
+
+    // SAFETY: Winit lends a live `MSG` before dispatch on the thread that owns the message queue,
+    // where `GetMessageExtraInfo` reads the extra info for that message.
+    #[expect(unsafe_code, reason = "winit exposes the native message as a pointer")]
+    let promoted = |message: *const std::ffi::c_void| unsafe {
+        let kind = (*message.cast::<MSG>()).message;
+        (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&kind)
+            && is_promoted_touch_info(GetMessageExtraInfo().0)
+    };
+    builder.with_msg_hook(promoted);
+}
+
+/// Windows marks mouse messages promoted from pen or touch with `0xff51_5700` and sets bit `0x80`
+/// for touch alone.
+#[cfg(any(windows, test))]
+fn is_promoted_touch_info(extra: isize) -> bool {
+    (extra.cast_unsigned() & 0xffff_ff80) == 0xff51_5780
+}
+
 /// The facts of a window that the system tells only as they change.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Facts {
@@ -239,5 +265,30 @@ mod tests {
             ..all
         };
         expect_that!(facts, eq(left));
+    }
+
+    /// Pen input keeps its mouse messages on Windows, while touch-promoted ones are dropped.
+    #[gtest]
+    fn only_touch_promoted_mouse_messages_match_the_windows_filter() {
+        let sign_extended = |low: usize| (!0xffff_ffff_usize | low).cast_signed();
+        for info in [
+            0,
+            0xff51_5700_usize.cast_signed(),
+            0xff51_5701_usize.cast_signed(),
+            0xff51_577f_usize.cast_signed(),
+            sign_extended(0xff51_5700),
+            sign_extended(0xff51_577f),
+        ] {
+            expect_that!(is_promoted_touch_info(info), eq(false), "{info:#x}");
+        }
+        for info in [
+            0xff51_5780_usize.cast_signed(),
+            0xff51_5781_usize.cast_signed(),
+            0xff51_57ff_usize.cast_signed(),
+            sign_extended(0xff51_5780),
+            sign_extended(0xff51_57ff),
+        ] {
+            expect_that!(is_promoted_touch_info(info), eq(true), "{info:#x}");
+        }
     }
 }

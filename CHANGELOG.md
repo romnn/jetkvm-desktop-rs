@@ -37,6 +37,7 @@
   whole steps as before. ([#248](https://github.com/romnn/jetkvm-desktop-rs/pull/248))
 - Scrolling no longer pauses and jumps on long-distance connections, and waiting scrolls still add up. ([#248](https://github.com/romnn/jetkvm-desktop-rs/pull/248))
 - With X11, a wheel that reports its steps as buttons no longer scrolls twice as far. ([#248](https://github.com/romnn/jetkvm-desktop-rs/pull/248))
+- **Touch the picture on Linux and Windows:** tap to click, move one finger to drag, hold for a right click, or move two fingers to scroll. ([#293](https://github.com/romnn/jetkvm-desktop-rs/pull/293))
 - On Windows, a touch that the system takes back, as for a gesture of its own, no longer leaves a finger down in
   the side window. ([#248](https://github.com/romnn/jetkvm-desktop-rs/pull/248))
 - The viewer and its other windows stop drawing when the desktop reports them hidden. Sound and TV playback continue, and the latest picture appears as soon as the viewer returns. ([#276](https://github.com/romnn/jetkvm-desktop-rs/pull/276))

@@ -26,7 +26,10 @@ use jetkvm_desktop_client::system_state::{self, Broker, Feed, SystemState};
 use jetkvm_desktop_video::{GraphicsDevice, Scaling, TooLarge, VideoRenderer, Viewport};
 use tokio::sync::watch;
 use winit::dpi::{LogicalPosition, PhysicalPosition, PhysicalSize};
-use winit::event::{DropEvent, ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{
+    DropEvent, ElementState, KeyEvent, MouseButton, MouseScrollDelta, Touch, TouchPhase,
+    WindowEvent,
+};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::KeyCode;
 use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
@@ -71,6 +74,7 @@ use crate::side::snapshot::{
 };
 use crate::side::theme::Palette;
 use crate::tasks::Tasks;
+use crate::touch::{self, Touches};
 use crate::tv::Tv;
 use crate::unfinished::Unfinished;
 use crate::ways::{ByWay, Preference, Way};
@@ -161,6 +165,8 @@ pub struct App {
     offers_buttons: bool,
     tv: Tv,
     drag: Drag,
+    touches: Touches,
+    pointer_source: PointerSource,
     scroll: Scroll,
     keys: Keys,
     send_all_keys: bool,
@@ -488,6 +494,14 @@ impl Drag {
     }
 }
 
+/// Which input device last positioned the pointer on the target.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum PointerSource {
+    #[default]
+    Mouse,
+    Touch,
+}
+
 /// The current session's frames shown, and the frame rate of each second, which is logged.
 #[derive(Default)]
 struct Stats {
@@ -618,6 +632,8 @@ impl App {
             offers_buttons: false,
             tv: streaming,
             drag: Drag::default(),
+            touches: Touches::default(),
+            pointer_source: PointerSource::Mouse,
             scroll: Scroll::default(),
             pending_drops: HashMap::new(),
             dropped: None,
@@ -649,6 +665,8 @@ impl App {
         self.set_input_ready(false);
         self.keys.end_session();
         self.drag = Drag::default();
+        self.touches.cancel();
+        self.pointer_source = PointerSource::Mouse;
         self.scroll.reset();
         self.device_state = None;
         self.statistics = None;
@@ -1461,12 +1479,14 @@ impl App {
         (is_full || self.send_all_keys) && self.takes_input() && self.is_focused()
     }
 
-    fn send(&mut self, message: ClientMessage) {
-        if let Some(session) = self.session.as_ref().filter(|_| self.takes_input()) {
-            for report in self.keys.reports(message, &self.keep_shortcuts) {
-                session.send_hid(report);
-            }
+    fn send(&mut self, message: ClientMessage) -> bool {
+        let Some(session) = self.session.as_ref().filter(|_| self.takes_input()) else {
+            return false;
+        };
+        for report in self.keys.reports(message, &self.keep_shortcuts) {
+            session.send_hid(report);
         }
+        true
     }
 
     /// Releases every key and button on the target, for example when the window loses focus.
@@ -1491,10 +1511,29 @@ impl App {
     }
 
     fn release_buttons(&mut self) {
+        self.touches.cancel();
         self.scroll.reset();
         if let Some(release) = self.drag.release() {
             self.send(release);
         }
+    }
+
+    fn on_focus(&mut self, focused: bool, pointed_at: bool) {
+        if focused {
+            self.keys.begin();
+        } else {
+            self.release_all();
+            self.keys = Keys::default();
+        }
+        // The pointer may have moved meanwhile, and neither the wheel nor a key says where.
+        if focused
+            && pointed_at
+            && !self.touches.owns_pointer()
+            && let Some(viewport) = self.picture_at_pointer()
+        {
+            self.send_pointer(viewport, self.drag.buttons());
+        }
+        self.share_clipboard();
     }
 
     /// Returns where the picture on screen is drawn, if the pointer is on it and the target takes
@@ -1508,13 +1547,24 @@ impl App {
     fn on_pointer_move(&mut self) {
         if let Some(viewport) = self.picture_at_pointer() {
             self.send_pointer(viewport, self.drag.buttons());
-        } else if self.shown().is_none()
-            && let Some(view) = &self.view
-            && let Some(report) = self
-                .drag
-                .wake(&self.video_state, view.area(), view.facts.pointer)
+        } else if let Some(position) = self.view.as_ref().and_then(|view| view.facts.pointer) {
+            self.wake_pointer(PointerSource::Mouse, position);
+        }
+    }
+
+    fn wake_pointer(&mut self, source: PointerSource, position: PhysicalPosition<f64>) {
+        if self.shown().is_some() {
+            return;
+        }
+        let Some(view) = &self.view else {
+            return;
+        };
+        if let Some(report) = self
+            .drag
+            .wake(&self.video_state, view.area(), Some(position))
+            && self.send(report)
         {
-            self.send(report);
+            self.pointer_source = source;
         }
     }
 
@@ -1523,10 +1573,22 @@ impl App {
         let Some(position) = self.view.as_ref().and_then(|view| view.facts.pointer) else {
             return;
         };
+        self.send_pointer_at(PointerSource::Mouse, viewport, position, buttons);
+    }
+
+    fn send_pointer_at(
+        &mut self,
+        source: PointerSource,
+        viewport: Viewport,
+        position: PhysicalPosition<f64>,
+        buttons: MouseButtons,
+    ) {
         let fraction = viewport.fraction_at(position.x, position.y);
         let shown = self.shown_reach();
-        if let Some(report) = self.drag.report(&self.displays, shown, fraction, buttons) {
-            self.send(report);
+        if let Some(report) = self.drag.report(&self.displays, shown, fraction, buttons)
+            && self.send(report)
+        {
+            self.pointer_source = source;
         }
     }
 
@@ -1819,15 +1881,144 @@ impl App {
         }
     }
 
-    fn on_wheel(&mut self, delta: MouseScrollDelta, scale_factor: f64) {
+    fn on_wheel(
+        &mut self,
+        source: PointerSource,
+        position: Option<(Viewport, PhysicalPosition<f64>)>,
+        delta: MouseScrollDelta,
+        scale_factor: f64,
+    ) {
         // The wheel turns where the pointer is, which can only be on another display then.
         if self.shown().is_none() || self.shown_reach().is_empty() || self.displays.pending() {
             return;
         }
         let fine = self.guest_input().is_some_and(|input| input.fine_wheel);
-        for report in self.scroll.add(delta, scale_factor, fine) {
+        let mut reports = self.scroll.add(delta, scale_factor, fine).peekable();
+        if reports.peek().is_none() {
+            return;
+        }
+        if self.pointer_source != source
+            && let Some((viewport, at)) = position
+        {
+            // Moving the pointer to the wheel's position first would move a touch drag with it.
+            if source == PointerSource::Mouse
+                && self.touches.owns_pointer()
+                && self.drag.buttons() != MouseButtons::default()
+            {
+                self.release_buttons();
+            }
+            // A wheel report has no position, and touch and mouse can be over different panes.
+            self.send_pointer_at(source, viewport, at, self.drag.buttons());
+        }
+        for report in reports {
             self.send(report);
         }
+    }
+
+    fn touch_target(&self) -> Option<touch::Target> {
+        let view = self.view.as_ref()?;
+        view.facts.drawable_size()?;
+        if !self.takes_input() {
+            return None;
+        }
+        if let Some(picture) = self.shown() {
+            let reach = picture.reach.unwrap_or(Reach::ALL);
+            (!reach.is_empty() && !self.displays.pending()).then_some(touch::Target::Picture(
+                touch::Picture {
+                    viewport: view.viewport()?,
+                    reach,
+                },
+            ))
+        } else {
+            may_wake(&self.video_state).then_some(touch::Target::Wake)
+        }
+    }
+
+    fn check_touches(&mut self, target: Option<touch::Target>) {
+        if self
+            .touches
+            .target()
+            .is_some_and(|start| Some(start) != target)
+        {
+            self.release_buttons();
+        }
+    }
+
+    /// Returns whether this contact belongs to the remote pointer.
+    fn on_touch(&mut self, touch: Touch) -> bool {
+        let Some(view) = &self.view else {
+            return false;
+        };
+        let scale = view.window.scale_factor();
+        let target = self.touch_target();
+        let start = target.filter(|target| {
+            touch.phase == TouchPhase::Started
+                && self.drag.buttons() == MouseButtons::default()
+                && !self.drag.is_over_panel(&view.egui, Some(touch.location))
+                && match target {
+                    touch::Target::Picture(picture) => picture
+                        .viewport
+                        .contains(touch.location.x, touch.location.y),
+                    touch::Target::Wake => true,
+                }
+        });
+        self.check_touches(target);
+        let action = self.touches.event(touch, start, scale, Instant::now());
+        if action == touch::Action::Local {
+            return false;
+        }
+        self.touch_action(action, target, scale);
+        true
+    }
+
+    fn touch_action(&mut self, action: touch::Action, target: Option<touch::Target>, scale: f64) {
+        use touch::{Action, Target};
+        let picture = match target {
+            Some(Target::Picture(picture)) => Some(picture.viewport),
+            Some(Target::Wake) | None => None,
+        };
+        match action {
+            Action::Wake(at) => self.wake_pointer(PointerSource::Touch, at),
+            Action::Release => self.release_buttons(),
+            Action::Click(at, button) => {
+                if let Some(viewport) = picture {
+                    self.click_at(viewport, at, button);
+                }
+            }
+            Action::Point(at, buttons) => {
+                if let Some(viewport) = picture {
+                    self.send_pointer_at(PointerSource::Touch, viewport, at, buttons);
+                }
+            }
+            Action::BeginDrag(from, to) => {
+                if let Some(viewport) = picture {
+                    self.send_pointer_at(
+                        PointerSource::Touch,
+                        viewport,
+                        from,
+                        MouseButtons::PRIMARY,
+                    );
+                    self.send_pointer_at(PointerSource::Touch, viewport, to, self.drag.buttons());
+                }
+            }
+            Action::Scroll { at, by } => {
+                if let Some(viewport) = picture {
+                    let position = viewport.contains(at.x, at.y).then_some((viewport, at));
+                    self.on_wheel(
+                        PointerSource::Touch,
+                        position,
+                        MouseScrollDelta::PixelDelta(by),
+                        scale,
+                    );
+                }
+            }
+            Action::Local | Action::Ignore => {}
+        }
+    }
+
+    fn click_at(&mut self, viewport: Viewport, at: PhysicalPosition<f64>, button: MouseButtons) {
+        self.send_pointer_at(PointerSource::Touch, viewport, at, button);
+        self.send_pointer_at(PointerSource::Touch, viewport, at, MouseButtons::default());
     }
 
     /// Takes the first picture and any change to what the decoder reports about it.
@@ -2819,6 +3010,15 @@ impl App {
         if self.frame_reports.due().is_some_and(|due| due <= now) {
             self.report_frames(now);
         }
+        if let Some(start) = self.touches.target() {
+            let target = self.touch_target();
+            self.check_touches(target);
+            if let touch::Target::Picture(picture) = start
+                && let Some(at) = self.touches.long_press(Instant::now())
+            {
+                self.click_at(picture.viewport, at, MouseButtons::SECONDARY);
+            }
+        }
         let on = self.wants_shortcuts(is_full);
         if let Some(view) = &mut self.view {
             #[cfg(target_os = "linux")]
@@ -2871,6 +3071,7 @@ impl App {
             self.pass_at(),
             confirm_at,
             control_at,
+            self.touches.due(),
             #[cfg(target_os = "linux")]
             self.view.as_ref().and_then(|view| view.guard.idle_at()),
             self.view.as_ref().and_then(|view| view.bars.wake_at()),
@@ -3143,10 +3344,17 @@ impl App {
         {
             return None;
         }
-        let view = self.view.as_mut()?;
-        if !view.is_active && is_input(&event) {
+        if !self.is_active() && is_input(&event) {
             return None;
         }
+        if let WindowEvent::Touch(touch) = &event
+            && self.on_touch(*touch)
+        {
+            return None;
+        }
+        let view = self.view.as_mut()?;
+        // X11 also reports motion of the first finger as mouse motion.
+        let touch_owns_pointer = self.touches.owns_pointer();
         let over_panel = self.drag.is_over_panel(&view.egui, view.facts.pointer);
         if is_for_egui(&event, over_panel)
             && view
@@ -3164,21 +3372,7 @@ impl App {
                 view.request_redraw();
             }
             WindowEvent::Focused(focused) => {
-                if focused {
-                    self.keys.begin();
-                } else {
-                    self.release_all();
-                    self.keys = Keys::default();
-                }
-                // The pointer may have moved meanwhile, and neither the wheel nor a key says where.
-                if focused
-                    && facts.is_pointed_at
-                    && !over_panel
-                    && let Some(viewport) = self.picture_at_pointer()
-                {
-                    self.send_pointer(viewport, self.drag.buttons());
-                }
-                self.share_clipboard();
+                self.on_focus(focused, facts.is_pointed_at && !over_panel);
             }
             WindowEvent::DroppedFile(path) => {
                 let active = view.is_active;
@@ -3187,14 +3381,14 @@ impl App {
                     FileDrop::new(self.session.as_ref(), &self.video_state, asking)
                 });
             }
-            WindowEvent::CursorMoved { .. } => {
+            WindowEvent::CursorMoved { .. } if !touch_owns_pointer => {
                 self.cursor.on_move();
                 if !over_panel && facts.is_focused {
                     self.on_pointer_move();
                 }
             }
-            WindowEvent::CursorLeft { .. } => self.scroll.reset(),
-            WindowEvent::MouseInput { state, button, .. } => {
+            WindowEvent::CursorLeft { .. } if !touch_owns_pointer => self.scroll.reset(),
+            WindowEvent::MouseInput { state, button, .. } if !touch_owns_pointer => {
                 let local_pointer = self.shown().is_some_and(|picture| picture.local_pointer);
                 if state == ElementState::Released
                     || (!over_panel && facts.can_press(local_pointer))
@@ -3204,7 +3398,11 @@ impl App {
             }
             WindowEvent::MouseWheel { delta, .. } if !over_panel && facts.is_focused => {
                 let scale_factor = view.window.scale_factor();
-                self.on_wheel(delta, scale_factor);
+                let position = facts
+                    .is_pointed_at
+                    .then(|| self.picture_at_pointer().zip(facts.pointer))
+                    .flatten();
+                self.on_wheel(PointerSource::Mouse, position, delta, scale_factor);
             }
             _ => {}
         }
