@@ -242,6 +242,10 @@ impl Switch {
         });
         if let (Some(player), Some(sound)) = (&self.player, sound) {
             player.play(sound);
+            tokio::spawn({
+                let (session, audio) = (session.clone(), Arc::clone(&audio));
+                async move { audio.tell(&session).await }
+            });
         }
         tap.set_in_use(true);
         match video {

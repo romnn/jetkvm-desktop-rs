@@ -129,7 +129,11 @@ impl System {
     /// Returns the default sink, with the sound hardware of this computer it plays on.
     pub fn default_output(&self) -> eyre::Result<Option<Endpoint<EndpointKey>>> {
         let server = wait(self.client.server_info())?;
-        let Some(name) = server.default_sink_name else {
+        // The server supplies a dummy sink when it has nowhere to play the sound.
+        let Some(name) = server
+            .default_sink_name
+            .filter(|name| name.as_c_str() != c"auto_null")
+        else {
             return Ok(None);
         };
         let sink = wait(self.client.sink_info_by_name(name))?;
@@ -271,6 +275,7 @@ impl System {
             flags: StreamFlags {
                 // The stream may not follow a later default onto another output.
                 no_move: true,
+                fail_on_suspend: true,
                 adjust_latency: true,
                 ..StreamFlags::default()
             },

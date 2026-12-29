@@ -19,6 +19,7 @@
   the connection that it is given with.
   `--direct` now needs a JetKVM before it, and no longer takes a computer in that place.
   `machine pair` with the address of a computer sends the code to that address alone.
+- **Sound moves to the viewer** when connected directly to OS Services newer than 1.0.0 on macOS 15 or later with audio recording permission, or on Linux with PipeWire and WirePlumber 0.5 or later. Set `keep-speakers-on = true` there to keep both outputs on.
 - **The pointer no longer lags behind the mouse** in a direct connection to a Mac: only your own one is left,
   in the shape that it has on the Mac.
   It takes a newer OS Services than 1.0.0 there; an older one works as before.

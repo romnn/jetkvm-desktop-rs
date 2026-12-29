@@ -1,7 +1,7 @@
 ---
 title: Connect directly to a Mac
 linkTitle: Mac
-description: "From nothing to the first picture of a Mac in the viewer, over Tailscale, with the two permissions that macOS asks for."
+description: "From nothing to the first picture of a Mac in the viewer, over Tailscale, with the permissions that macOS asks for."
 weight: 5
 ---
 
@@ -47,11 +47,14 @@ Do steps 1 to 4 on the Mac.
    macOS may say that the app added items that run in the background.
    You need the code that the command shows only after step 4.
 
-3. macOS asks for two permissions.
-   Turn on **IP-KVM OS Services** for both in **System Settings → Privacy & Security**:
+3. macOS asks for two permissions, or three from macOS 15 on.
+   In **System Settings → Privacy & Security**, turn on **IP-KVM OS Services** in these lists.
 
    - **Screen & System Audio Recording,** or up to macOS 13 **Screen Recording,** lets the viewer see the screen and, from macOS 13 on, hear the sound.
    - **Accessibility** lets the viewer use the keyboard and the mouse.
+   - **System Audio Recording Only** is a second list under **Screen & System Audio Recording** from macOS 15 on.
+     It lets the Mac silence its own speakers [while you listen]({{< ref "/docs/use/sound-and-microphone.md#directly" >}}).
+     Without it, the speakers stay on and everything else works.
 
    [macOS 27 has other names](#the-second-permission-on-macos-27) for the second one.
 
@@ -108,6 +111,7 @@ ipkvm-os-services --pair
 - **The picture** is as sharp as macOS draws the desktop, also on a Retina display.
 - **Without the first permission,** a viewer gets neither picture nor sound.
   Without the second one, it cannot type or click, but it still sees the screen, exchanges clipboard text and sends files.
+- **After updating OS Services,** macOS 15 or later also asks for **System Audio Recording Only** the first time the service starts with this feature.
 - **From macOS 15 on,** macOS asks again from time to time whether the app may go on recording the screen.
   Until someone allows that at the Mac, a viewer may get no picture.
 - **If the service does not start after you sign in,** turn the app on in **System Settings → General → Login Items & Extensions**.

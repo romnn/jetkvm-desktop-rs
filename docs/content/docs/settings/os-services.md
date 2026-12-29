@@ -1,7 +1,7 @@
 ---
 title: Settings of OS Services
 weight: 4
-description: "The settings file of OS Services on the other computer: whether viewers get a shell, whether the local network reaches it, and which viewers need no code."
+description: "The settings file of OS Services on the other computer: shell access, local network access, speakers and viewers that need no code."
 ---
 
 # Settings of OS Services
@@ -24,6 +24,9 @@ allow-terminal = true
 # The local network reaches this computer too
 reachable-from-local-network = true
 
+# Keep the speakers on while a viewer plays the sound
+keep-speakers-on = true
+
 # These viewers need no code
 [viewers]
 laptop = "pair_u7Xc…"
@@ -33,9 +36,10 @@ laptop = "pair_u7Xc…"
 |---|---|---|
 | {{< def "allow-terminal" >}}allow-terminal{{< /def >}} | `false` | lets every paired viewer [open a shell]({{< ref "/docs/use/terminal.md" >}}) as you, and a JetKVM whose own settings allow it |
 | {{< def "reachable-from-local-network" >}}reachable-from-local-network{{< /def >}} | `false` | lets paired viewers connect [from the local network]({{< ref "/docs/direct/local-network.md" >}}) too, in every network that the computer joins |
+| {{< def "keep-speakers-on" >}}keep-speakers-on{{< /def >}} | `false` | keeps this computer's speakers on [while the viewer plays its sound]({{< ref "/docs/use/sound-and-microphone.md#directly" >}}) |
 | {{< def "viewers" >}}[viewers]{{< /def >}} | none | a name and [the public key]({{< ref "/docs/direct/without-codes.md" >}}) of each viewer that needs no code |
 
-The first two stand above `[viewers]`, and count from the next start of the service.
+The first three stand above `[viewers]`, and count from the next start of the service.
 [Restart it]({{< ref "/docs/run/start.md#restart" >}}) after you changed one.
 A viewer counts at once, and one that you delete is disconnected.
 For a JetKVM, `allow-terminal` counts from its next connection with the computer.

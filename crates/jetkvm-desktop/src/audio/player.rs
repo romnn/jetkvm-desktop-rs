@@ -66,10 +66,9 @@ struct Open {
     system: System,
     playout: Playout,
     name: String,
-    /// The frames the output had asked for when last looked at.
-    played: u64,
-    /// When the output last asked for more.
-    played_at: Instant,
+    /// How many requests the player saw at its last check.
+    requests: u64,
+    last_request: Instant,
     logged: Instant,
 }
 
@@ -145,6 +144,12 @@ pub fn run(sound: Sound, muted: &AtomicBool, window: &WindowProxy) {
     }
 }
 
+impl Drop for Player<'_> {
+    fn drop(&mut self) {
+        self.shared.status.send_replace(None);
+    }
+}
+
 impl Player<'_> {
     fn on_packet(&mut self, packet: &EncodedAudio) {
         self.codec = Some(packet.codec);
@@ -177,10 +182,17 @@ impl Player<'_> {
             open.playout.shared().set_muted(true);
         }
         self.allowed = Some(Err(safety::ATTACHED.into()));
-        self.state = State::Closed {
+        self.close(None);
+    }
+
+    fn close(&mut self, reason: Option<String>) {
+        let closed = State::Closed {
             retry_at: Instant::now(),
-            reason: None,
+            reason,
         };
+        // The driver can block while dropping the stream, so report the stop first.
+        let _previous = std::mem::replace(&mut self.state, closed);
+        self.publish();
     }
 
     /// Opens the output once the session may have audio and audio arrives, and reopens it
@@ -217,24 +229,21 @@ impl Player<'_> {
             State::Open(open) => {
                 let shared = open.playout.shared();
                 shared.set_muted(self.muted.load(Ordering::Relaxed));
-                let played = shared.played();
+                let requests = shared.requests();
                 let failure = if shared.failed() {
                     Some("the output failed")
-                } else if played != open.played {
-                    open.played = played;
-                    open.played_at = now;
+                } else if requests != open.requests {
+                    open.requests = requests;
+                    open.last_request = now;
                     None
-                } else if now.duration_since(open.played_at) >= STALLED {
+                } else if now.duration_since(open.last_request) >= STALLED {
                     Some("the output stopped")
                 } else {
                     None
                 };
                 if let Some(reason) = failure {
                     tracing::warn!(output = %open.name, reason, "reopening the audio output");
-                    self.state = State::Closed {
-                        retry_at: now,
-                        reason: Some(reason.into()),
-                    };
+                    self.close(Some(reason.into()));
                     return;
                 }
                 if now.duration_since(open.logged) >= LOG_INTERVAL {
@@ -267,8 +276,8 @@ impl Player<'_> {
             system,
             playout,
             name: endpoint.endpoint().name.clone(),
-            played: 0,
-            played_at: now,
+            requests: 0,
+            last_request: now,
             logged: now,
         })
     }
@@ -277,10 +286,7 @@ impl Player<'_> {
     fn publish(&mut self) {
         let output = match (&self.allowed, &self.state) {
             (Some(Err(reason)), _) => Output::Off(reason.clone()),
-            (_, State::Open(open)) => Output::Playing {
-                name: open.name.clone(),
-                buffer: open.playout.target(),
-            },
+            (_, State::Open(open)) => Output::open(&open.name, &open.playout),
             (_, State::Closed { reason, .. }) => match reason {
                 Some(reason) => Output::Silent(reason.clone()),
                 None => Output::Waiting,
@@ -291,14 +297,15 @@ impl Player<'_> {
             codec: self.codec,
             output,
         };
-        let news = Some(status);
-        let mut published = self.shared.status.lock();
-        if *published != news {
-            *published = news;
-            drop(published);
-            if self.window.send_event(UserEvent::Audio).is_err() {
-                tracing::debug!("audio status after the window closed");
+        let changed = self.shared.status.send_if_modified(|published| {
+            if published.as_ref() == Some(&status) {
+                return false;
             }
+            *published = Some(status);
+            true
+        });
+        if changed && self.window.send_event(UserEvent::Audio).is_err() {
+            tracing::debug!("audio status after the window closed");
         }
     }
 }

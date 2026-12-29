@@ -6,6 +6,7 @@
 //! A computer the client is connected to directly sends what it plays as Opus, in packets of
 //! 10 ms.
 //! The client never changes the device's audio settings; it only reads them.
+//! A computer can silence its own speakers while the viewer plays its sound.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -13,6 +14,7 @@ use std::time::Instant;
 use serde::{Deserialize, Deserializer};
 use serde_json::json;
 
+use crate::rpc::{METHOD_NOT_FOUND, RpcError};
 use crate::session::{CallError, Session};
 
 /// An audio codec the device sends.
@@ -103,6 +105,27 @@ pub async fn playback_enabled(session: &Session) -> Result<bool, CallError> {
     let result = session.call("getAudioConfig", json!({})).await?;
     let AudioConfig { enabled } = serde_json::from_value(result).map_err(CallError::Answer)?;
     Ok(enabled)
+}
+
+/// Tells a computer whether the viewer plays its sound, even while muted.
+///
+/// Returns `false` if the computer does not know the call.
+///
+/// # Errors
+///
+/// Returns [`CallError`] for any other failure of the call.
+pub async fn set_played(session: &Session, played: bool) -> Result<bool, CallError> {
+    match session
+        .call("guestSoundSet", json!({"played": played}))
+        .await
+    {
+        Ok(_) => Ok(true),
+        Err(CallError::Rpc(RpcError {
+            code: METHOD_NOT_FOUND,
+            ..
+        })) => Ok(false),
+        Err(err) => Err(err),
+    }
 }
 
 /// Parses a USB ID from the device's settings.
