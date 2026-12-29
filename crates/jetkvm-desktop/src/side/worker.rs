@@ -15,6 +15,7 @@ use super::view::View;
 use crate::audio::controls::Control;
 use crate::drawing::{self, Frame, Gate};
 use crate::machine::QuestionId;
+use crate::press::Shortcuts;
 use crate::{UserEvent, WindowProxy};
 
 /// What one viewer has the window show, and what the user did there since its last frame.
@@ -50,6 +51,7 @@ struct Shown {
     question: Option<QuestionId>,
     /// Whose switch, and what a click on it does.
     microphone: Control,
+    shortcuts: Shortcuts,
 }
 
 impl Inbox {
@@ -116,13 +118,13 @@ impl Inbox {
         }
     }
 
-    /// Notes that `snapshot` is on the screen now. What was pressed before a question was there
-    /// to read is no answer to it, and turns no microphone on that was on or another session's then.
+    /// A queued press cannot answer a new question, start another microphone or send a new shortcut.
     fn shown(&self, snapshot: &Snapshot) {
         let question = snapshot.machine.question.as_ref();
         let shown = Some(Shown {
             question: question.map(|question| question.id),
             microphone: snapshot.audio.microphone,
+            shortcuts: snapshot.shortcuts,
         });
         let mut waiting = self.waiting.lock();
         if std::mem::replace(&mut waiting.shown, shown) != shown {
@@ -769,6 +771,26 @@ mod tests {
         snapshot.audio.sound = Control::Denied(By::Viewer);
         assert_eq!(click(&snapshot, mic), None);
         assert_eq!(click(&snapshot, sound), None);
+    }
+
+    #[gtest]
+    fn one_click_sends_the_shortcut_on_that_row() -> googletest::Result<()> {
+        let mut drawn = Drawn::new();
+        drawn.show_settings();
+        let snapshot = preview::snapshot(preview::State::Normal, Instant::now());
+        for press in snapshot.shortcuts.presses() {
+            let at = drawn.place_of(egui::Id::unique(press)).or_fail()?;
+            drawn.input(vec![
+                Event::PointerMoved(at),
+                button(at, true),
+                button(at, false),
+            ]);
+            expect_that!(
+                drawn.actions(),
+                elements_are![matches_pattern!(Action::Press(eq(&press)))]
+            );
+        }
+        Ok(())
     }
 
     #[gtest]

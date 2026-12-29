@@ -32,6 +32,7 @@ mod passes;
 mod password_file;
 mod picker;
 mod pipeline;
+mod press;
 mod prompts;
 mod question;
 mod reach;

@@ -134,6 +134,24 @@ Over a direct connection, the other computer may need one more step for them:
 | Windows | nothing, but [not everything takes them]({{< ref "/docs/direct/windows.md#what-does-not-work" >}}) |
 | Mac | [a permission]({{< ref "/docs/direct/mac.md" >}}) |
 
+### Send a shortcut with a click
+
+In the side window, open **Settings → Keyboard** and click **Send** beside the shortcut.
+On a Mac you can also choose it from the **Keyboard** menu.
+This works even when your own desktop keeps the shortcut.
+The viewer releases any keys you were holding before it sends the shortcut.
+
+| Connection | Shortcuts |
+|---|---|
+| Through a JetKVM | Ctrl+Alt+Delete, Windows key, Alt+Tab |
+| Directly to Linux | Ctrl+Alt+Delete, Super key, Alt+Tab |
+| Directly to Windows | Windows key, Alt+Tab |
+| Directly to a Mac | Command+Tab, Command+Space, Option+Command+Esc |
+
+A direct connection shows these shortcuts when OS Services reports the system and accepts keyboard input.
+To sign in to Windows with **Ctrl+Alt+Delete**, connect through the JetKVM.
+Windows only accepts that shortcut from a keyboard.
+
 ### Send all keys
 
 Full screen asks for desktop shortcuts such as <kbd>Alt</kbd>+<kbd>Tab</kbd> or <kbd>Command</kbd>+<kbd>Tab</kbd>.

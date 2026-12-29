@@ -7,11 +7,12 @@ use std::time::{Duration, Instant};
 use color_eyre::eyre;
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Ui, pos2};
 use jetkvm_desktop_cast::{Failure, PinRequest, Playing, Stage, Status as TvStatus, Tv, TvError};
+use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::display::GuestDisplay;
 use jetkvm_desktop_client::guest::{Progress, VideoRate};
 use jetkvm_desktop_client::network::{Network, Road};
 use jetkvm_desktop_client::power::{DirectAction, Extension, Power, WakeOnLanDevice};
-use jetkvm_desktop_client::state::GuestInput;
+use jetkvm_desktop_client::state::{GuestInput, GuestOs, VideoState};
 use jetkvm_desktop_offscreen::{Gpu, Target};
 use jetkvm_desktop_video::Scaling;
 
@@ -27,6 +28,7 @@ use crate::computers::Computers;
 use crate::guest::{Delivery, Services, TOO_LONG_THERE, Transfer, input_problem};
 use crate::machine::{Controls, Direct, Machine, Offer};
 use crate::measure::{Latency, Part};
+use crate::press::{KeyboardId, Shortcuts};
 use crate::tv;
 use crate::ways::Preference;
 
@@ -286,6 +288,55 @@ pub fn rename(snapshot: &mut Snapshot, name: Result<&str, &str>) {
     snapshot.computers = Arc::new(computers);
 }
 
+fn shortcuts(state: State) -> Shortcuts {
+    let kind = match state {
+        State::Disconnected | State::OlderServiceDirect => return Shortcuts::default(),
+        State::Overheating | State::ThroughJetkvm | State::OlderService => Kind::JetKvm,
+        _ => Kind::Computer,
+    };
+    let video = VideoState {
+        guest_system: if state == State::WithoutJetkvm {
+            GuestOs::MacOs
+        } else {
+            GuestOs::Linux
+        },
+        guest_input: Some(GuestInput {
+            keyboard: true,
+            ..GuestInput::default()
+        }),
+        ..VideoState::default()
+    };
+    KeyboardId::default().offers(Some(kind), &video)
+}
+
+fn stream(state: State) -> Stream {
+    if state == State::Disconnected {
+        Stream::Absent(Absence {
+            headline: "Disconnected",
+            text: "Another client took over the device.".into(),
+        })
+    } else {
+        Stream::Picture(Picture {
+            name: match state {
+                State::Overheating => "1080p via HDMI",
+                State::ThroughJetkvm | State::OlderService => "4K via OS Services",
+                _ => "4K direct",
+            }
+            .into(),
+            format: match state {
+                State::OlderServiceDirect | State::WithoutJetkvm => "3840 × 2160, H.265",
+                _ => "3840 × 2160, 60 Hz, H.265",
+            }
+            .into(),
+            // The screen of the one without a JetKVM changes its rate by itself.
+            rate: match state {
+                State::OlderServiceDirect | State::WithoutJetkvm => None,
+                _ => Some("60".into()),
+            },
+        })
+    }
+}
+
 pub fn snapshot(state: State, start: Instant) -> Snapshot {
     let offers = Power {
         extension: Some(Extension::Atx),
@@ -303,31 +354,7 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
             "office",
         )),
         history: history(state, start),
-        stream: if connected {
-            Stream::Picture(Picture {
-                name: match state {
-                    State::Overheating => "1080p via HDMI",
-                    State::ThroughJetkvm | State::OlderService => "4K via OS Services",
-                    _ => "4K direct",
-                }
-                .into(),
-                format: match state {
-                    State::OlderServiceDirect | State::WithoutJetkvm => "3840 × 2160, H.265",
-                    _ => "3840 × 2160, 60 Hz, H.265",
-                }
-                .into(),
-                // The screen of the one without a JetKVM changes its rate by itself.
-                rate: match state {
-                    State::OlderServiceDirect | State::WithoutJetkvm => None,
-                    _ => Some("60".into()),
-                },
-            })
-        } else {
-            Stream::Absent(Absence {
-                headline: "Disconnected",
-                text: "Another client took over the device.".into(),
-            })
-        },
+        stream: stream(state),
         machine: Controls {
             offers: connected.then_some(offers),
             direct: None,
@@ -343,6 +370,7 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         transfers: Vec::new(),
         displays: Vec::new(),
         missing_display: None,
+        shortcuts: shortcuts(state),
         paste_offer: None,
         paste: None,
         video_rate: (state != State::WithoutJetkvm).then_some(VideoRate::Automatic),
@@ -554,6 +582,7 @@ fn with_files(normal: &Snapshot) -> Snapshot {
 /// The window after the direct connection was given up for this `reason`, and the JetKVM took over.
 fn without_direct(normal: &Snapshot, reason: &str) -> Snapshot {
     let mut snapshot = without_tv(normal, Light::Off, None);
+    snapshot.shortcuts = shortcuts(State::ThroughJetkvm);
     snapshot.ways = Some(Ways {
         preference: Preference::Automatic,
         direct: WayState {
@@ -684,7 +713,12 @@ fn draw_the_side_window() -> eyre::Result<()> {
         }
         write("computer-load", &[below_header(106.0, 474.0)], &normal)?;
         write("power", &[power], &normal)?;
-        write_at([312, 1040 + HEADER], "settings", &[settings], &normal)?;
+        write_at([312, 1180 + HEADER], "settings", &[settings], &normal)?;
+        write(
+            "settings-keyboard",
+            &[settings],
+            &snapshot(State::ThroughJetkvm, start),
+        )?;
         write("settings-launch", &[settings], &next_launch(&normal))?;
         let taken = without_direct(&normal, "Another client took over the device.");
         write("settings-ways", &[settings], &taken)?;

@@ -22,6 +22,7 @@ use crate::machine::{Controls, Offer, QuestionId};
 use crate::pairing::ChosenDisplay;
 use crate::picker::NOT_REACHABLE;
 use crate::pipeline::PictureReport;
+use crate::press::{Press, Shortcuts};
 use crate::tv;
 use crate::ways::{Preference, Way};
 
@@ -41,6 +42,7 @@ pub struct Snapshot {
     pub input_problem: Option<&'static str>,
     /// The files that were dropped last.
     pub transfers: Vec<Transfer>,
+    pub shortcuts: Shortcuts,
     pub paste_offer: Option<u64>,
     pub paste: Option<Transfer>,
     /// The rate the device asks OS Services for, where the device has that setting.
@@ -183,6 +185,7 @@ pub enum Setting {
 pub enum Action {
     /// What the user picked in the menu of the computers.
     Go(Go),
+    Press(Press),
     Paste(u64),
     StopPaste(u64),
     Change(Setting),

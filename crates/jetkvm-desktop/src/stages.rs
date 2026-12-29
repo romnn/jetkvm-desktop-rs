@@ -475,6 +475,7 @@ impl Stages<'_> {
         match (picked, &mut self.stage) {
             (Some(Picked::Go(go)), _) => self.go(event_loop, go),
             (Some(Picked::Offer(offer)), Stage::View(viewer)) => viewer.app.ask(event_loop, offer),
+            (Some(Picked::Press(press)), Stage::View(viewer)) => viewer.app.press(press),
             (Some(Picked::Audio(change)), Stage::View(viewer)) => {
                 viewer.app.change_audio(event_loop, change);
             }
@@ -701,6 +702,7 @@ impl ApplicationHandler<Envelope> for Stages<'_> {
                     app.machine(),
                     app.has_side(),
                     app.microphone_control(),
+                    app.shortcuts(),
                 );
             }
             Stage::Leaving(_) | Stage::Over => {}
