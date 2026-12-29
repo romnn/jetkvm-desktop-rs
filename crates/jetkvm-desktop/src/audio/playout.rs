@@ -33,8 +33,8 @@ use rubato::ResamplerConstructionError;
 use super::codec::Decoder;
 use super::resample::Resampler;
 
-/// The gain of playback, about −12 dB, so the target's audio starts at a moderate volume.
-const GAIN: f32 = 0.25;
+/// The gain of what a JetKVM sends, about −12 dB, so that a loop through its sound card fades.
+const JETKVM_GAIN: f32 = 0.25;
 
 /// The reserve a stream starts with.
 const START_TARGET: Duration = Duration::from_millis(40);
@@ -135,6 +135,8 @@ pub struct Feed {
     shared: Arc<Shared>,
     /// Frames taken from the ring, as `Shared::taken` publishes them.
     taken: u64,
+    /// The volume, which is that of a JetKVM unless the player knows that nothing loops.
+    pub gain: f32,
 }
 
 impl Feed {
@@ -186,7 +188,7 @@ impl Feed {
         let gain = if self.shared.muted.load(Ordering::Relaxed) {
             0.0
         } else {
-            GAIN
+            self.gain
         };
         let available = self.stereo.slots().min(frames);
         let mut stereo = self.stereo.read_chunk(available).ok().into_iter().flatten();
@@ -304,6 +306,7 @@ impl Playout {
             stereo,
             shared,
             taken: 0,
+            gain: JETKVM_GAIN,
         };
         Ok((playout, feed))
     }
@@ -783,7 +786,7 @@ mod tests {
         playout.skip_to(1);
         let mut output = [9.0_f32; 4];
         feed.fill(&mut output, 2, |sample| sample);
-        assert_that!(output, eq([GAIN, GAIN, 0.0, 0.0]));
+        assert_that!(output, eq([JETKVM_GAIN, JETKVM_GAIN, 0.0, 0.0]));
         assert_that!(playout.shared().starved.load(Ordering::Relaxed), eq(1));
         assert_that!(playout.shared().requests(), eq(2));
         assert_that!(playout.counts().skipped, eq(1));
@@ -797,14 +800,15 @@ mod tests {
         let play = |channels: usize| -> Result<_, ResamplerConstructionError> {
             let (mut playout, mut feed) =
                 Playout::new(AudioCodec::Pcmu, OUTPUT_RATE, false, Instant::now())?;
+            feed.gain = 1.0;
             assert_that!(playout.ring.push([1.0, 0.5]), ok(anything()));
             let mut output = vec![9.0_f32; channels];
             feed.fill(&mut output, channels, |sample| sample);
             Ok(output)
         };
-        assert_that!(play(1)?, eq(&[0.75 * GAIN]));
-        assert_that!(play(2)?, eq(&[GAIN, 0.5 * GAIN]));
-        assert_that!(play(4)?, eq(&[GAIN, 0.5 * GAIN, 0.0, 0.0]));
+        assert_that!(play(1)?, eq(&[0.75]));
+        assert_that!(play(2)?, eq(&[1.0, 0.5]));
+        assert_that!(play(4)?, eq(&[1.0, 0.5, 0.0, 0.0]));
         Ok(())
     }
 
@@ -825,7 +829,13 @@ mod tests {
         feed.fill(&mut output, 2, Some);
         assert_that!(
             output,
-            eq([Some(GAIN), Some(GAIN), Some(0.0), Some(0.0), Some(0.0)])
+            eq([
+                Some(JETKVM_GAIN),
+                Some(JETKVM_GAIN),
+                Some(0.0),
+                Some(0.0),
+                Some(0.0)
+            ])
         );
         Ok(())
     }
@@ -847,7 +857,7 @@ mod tests {
         let mut output = [9.0_f32; 4];
         feed.fill(&mut output, 1, |sample| sample);
         assert_that!(playout.counts().skipped, eq(1));
-        assert_that!(output, eq([GAIN; 4]));
+        assert_that!(output, eq([JETKVM_GAIN; 4]));
 
         // Asked for once the callback is past it, the skip drops nothing.
         write(&mut playout, 10, 1.0);
@@ -857,7 +867,7 @@ mod tests {
         assert_that!(playout.occupancy(), eq(2));
         let mut output = [9.0_f32; 2];
         feed.fill(&mut output, 1, |sample| sample);
-        assert_that!(output, eq([GAIN; 2]));
+        assert_that!(output, eq([JETKVM_GAIN; 2]));
         assert_that!(playout.counts().skipped, eq(1));
         Ok(())
     }

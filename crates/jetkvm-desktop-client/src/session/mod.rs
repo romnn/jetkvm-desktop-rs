@@ -557,6 +557,7 @@ enum Command {
 #[derive(Debug, Clone)]
 pub struct Session {
     computer: Option<Service>,
+    is_this_computer: bool,
     pub(crate) local_ip: IpAddr,
     passed_over: Vec<DeviceAddress>,
     commands: mpsc::UnboundedSender<Command>,
@@ -679,16 +680,14 @@ impl Session {
         let consent = options.acquaintance.take_over.take();
         let (joined, expected, proved_at, passed_over) = {
             let mut candidates = Candidates::new(&options.destination, options.login.as_ref());
-            let joined = candidates
-                .join(options, consent, audio.as_ref(), claims_audio)
-                .await;
-            let Candidates {
-                expected,
-                proved_at,
-                passed_over,
-                ..
-            } = candidates;
-            (joined, expected, proved_at, passed_over)
+            let join = candidates.join(options, consent, audio.as_ref(), claims_audio);
+            let joined = join.await;
+            (
+                joined,
+                candidates.expected,
+                candidates.proved_at,
+                candidates.passed_over,
+            )
         };
         options.destination.expected = expected;
         options.acquaintance.proved_at = proved_at;
@@ -697,6 +696,7 @@ impl Session {
             setup,
             kind,
             computer,
+            is_this_computer,
             rtc,
             udp,
             local_address,
@@ -760,6 +760,7 @@ impl Session {
             Self {
                 local_ip: local_address.ip(),
                 computer,
+                is_this_computer,
                 passed_over,
                 commands,
                 keyframe,
@@ -786,6 +787,12 @@ impl Session {
         } else {
             Kind::JetKvm
         }
+    }
+
+    /// Whether the session is with the computer that it runs on.
+    #[must_use]
+    pub fn is_this_computer(&self) -> bool {
+        self.is_this_computer
     }
 
     /// Returns the key that a computer proved to have.
@@ -1014,6 +1021,7 @@ impl Session {
         Self {
             local_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             computer: None,
+            is_this_computer: false,
             passed_over: Vec::new(),
             commands,
             keyframe: Arc::default(),
@@ -2321,6 +2329,7 @@ struct Joined {
     setup: Setup,
     kind: Kind,
     computer: Option<Service>,
+    is_this_computer: bool,
     rtc: Rtc,
     udp: UdpSocket,
     local_address: SocketAddr,
@@ -2351,6 +2360,8 @@ async fn join(
     // Media goes the way signaling works, whichever address the name lists first.
     let signaling_address = socket.get_ref().local_addr();
     let local_ip = signaling_address.map_err(ConnectError::Socket)?.ip();
+    let peer = socket.get_ref().peer_addr();
+    let is_this_computer = peer.is_ok_and(|peer| peer.ip() == local_ip);
     let bound = bind_media_socket(local_ip).await;
     let (udp, local_address) = bound.map_err(ConnectError::Socket)?;
     let mut rtc = peer_connection(options, kind, audio.is_some(), local_address)?;
@@ -2387,6 +2398,7 @@ async fn join(
         setup,
         kind,
         computer,
+        is_this_computer,
         rtc,
         udp,
         local_address,
