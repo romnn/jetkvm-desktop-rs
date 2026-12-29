@@ -2486,7 +2486,7 @@ mod tests {
         static DTLS_128: dtls::Only = dtls::Only(Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256);
         let cases = [
             (Aes256Gcm, AEAD_AES_256_GCM, &dtls::AES_256, true),
-            (Aes256Gcm, AEAD_AES_128_GCM, &DTLS_128, false),
+            (Aes256Gcm, AEAD_AES_128_GCM, &dtls::AES_256, false),
             (Aes256Gcm, AEAD_AES_256_GCM, &DTLS_128, false),
             (Aes128Gcm, AES128_CM_SHA1_80, &DTLS_128, false),
             (Aes128Cm, AES128_CM_SHA1_80, &DTLS_128, true),
