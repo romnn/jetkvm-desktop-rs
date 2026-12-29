@@ -21,7 +21,9 @@ use color_eyre::eyre;
 use jetkvm_desktop_client::guest::{
     self, ClipboardStatus, FileDropError, FileOutcome, Terminal, TerminalOutput,
 };
-use jetkvm_desktop_client::hid::{AbsoluteCoordinate, ClientMessage, KeyUsage, MouseButtons};
+use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage, MouseButtons};
+use jetkvm_desktop_client::message::Message;
+use jetkvm_desktop_client::reach::Reach;
 use jetkvm_desktop_client::session::{
     Acquaintance, CallError, Cipher, ConnectError, Destination, EncodedFrame, Expected,
     KEYFRAME_RETRY, Session, SessionEvent, SessionOptions, VideoCodec, VideoCodecs,
@@ -119,14 +121,15 @@ fn session(scene: &mut Scene, viewer: &mut Option<Viewer>) -> Result<(), Verdict
     viewer.wait_for_picture(second)?;
     viewer.wait_for_offers()?;
     scene.wait_for_input()?;
-    use_input(scene, &viewer.session)?;
+    use_input(scene, viewer)?;
     exchange(scene, viewer)
 }
 
 /// Presses and releases keys and the mouse button, each once the one before arrived.
 ///
 /// Sent at once, a desktop can take them for a switch that bounces and leave some out.
-fn use_input(scene: &mut Scene, session: &Session) -> Result<(), Verdict> {
+fn use_input(scene: &mut Scene, viewer: &Viewer) -> Result<(), Verdict> {
+    let Viewer { session, reach, .. } = viewer;
     // OS Services releases a key by itself once it hears nothing more of it, but never a modifier, so
     // it is Shift that shows whether a release arrives.
     for (key, name) in [(KeyUsage(0xe1), "Shift_L"), (KeyUsage(0x04), "a")] {
@@ -139,14 +142,12 @@ fn use_input(scene: &mut Scene, session: &Session) -> Result<(), Verdict> {
     // On edges of cells, where the pointer hides nothing that a check judges after this one.
     let FrameSize { width, height } = scene.window.size();
     for (x, y) in [(width / 8, height / 8), (width * 7 / 8, height * 7 / 8)] {
-        let place = |pixel, all| {
-            AbsoluteCoordinate::from_fraction((f64::from(pixel) + 0.5) / f64::from(all))
-        };
+        let place = |pixel, all| (f64::from(pixel) + 0.5) / f64::from(all);
+        let (x_place, y_place) = reach.position(place(x, width), place(y, height));
         for (pressed, buttons) in [
             (true, MouseButtons::PRIMARY),
             (false, MouseButtons::default()),
         ] {
-            let [x_place, y_place] = [place(x, width), place(y, height)];
             session.send_hid(ClientMessage::Pointer {
                 x: x_place,
                 y: y_place,
@@ -412,6 +413,8 @@ struct Viewer {
     asked: Instant,
     /// How many access units arrived.
     units: u64,
+    /// The positions of the mouse that reach what the newest picture shows.
+    reach: Reach,
     /// The newest picture, as it was drawn.
     picture: Option<Target>,
 }
@@ -476,6 +479,7 @@ impl Viewer {
             monitor,
             asked: Instant::now(),
             units: 0,
+            reach: Reach::ALL,
             picture: None,
         })
     }
@@ -558,8 +562,10 @@ impl Viewer {
     ///
     /// Drawing each picture would take a busy computer longer than new ones take to come.
     fn shows(&mut self, number: u8, unit: EncodedFrame) -> Result<bool, Verdict> {
+        let mut reaches = Vec::new();
         for unit in std::iter::once(unit).chain(self.video.try_iter().take(QUEUE)) {
             self.units += 1;
+            reaches.push((self.units, Message::of(unit.codec, &unit.data).reach));
             let decoded = self.decoder.decode(AccessUnit {
                 codec: match unit.codec {
                     VideoCodec::H264 => Codec::H264,
@@ -582,6 +588,14 @@ impl Viewer {
             Ok(None) => return Ok(false),
             Err(err) => return Err(Failed(format!("a picture does not decode: {err}"))),
         };
+        let origin = reaches
+            .into_iter()
+            .find(|(tag, _)| frame.tag() == Some(*tag));
+        let Some((_, reach)) = origin else {
+            let reason = "the decoder does not say which unit a picture came from";
+            return Err(Inconclusive(reason.into()));
+        };
+        self.reach = reach;
 
         let Gpu { device, queue, .. } = &self.gpu;
         let size = frame.size();

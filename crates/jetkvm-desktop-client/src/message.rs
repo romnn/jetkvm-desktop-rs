@@ -5,10 +5,10 @@
 
 use std::time::Duration;
 
-use jetkvm_desktop_client::session::VideoCodec;
 use memchr::memmem;
 
 use crate::reach::Reach;
+use crate::session::VideoCodec;
 
 /// The UUID of the message.
 const MESSAGE: [u8; 16] = [
@@ -28,6 +28,7 @@ pub struct Message {
 
 impl Message {
     /// Returns what `access_unit` says about the picture it holds.
+    #[must_use]
     pub fn of(codec: VideoCodec, access_unit: &[u8]) -> Self {
         let fields = fields(codec, access_unit).unwrap_or_default();
         let (positions, rest) = fields.split_first_chunk().unzip();

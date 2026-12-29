@@ -15,6 +15,7 @@ use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_client::hid::{ClientMessage, Modifiers, MouseButtons};
 use jetkvm_desktop_client::pointer;
 use jetkvm_desktop_client::power::{Action as PowerAction, Offer};
+use jetkvm_desktop_client::reach::Reach;
 use jetkvm_desktop_client::session::{Cipher, Session, Statistics};
 use jetkvm_desktop_client::state::{DeviceState, GuestInput, VideoState};
 use jetkvm_desktop_client::system_state::{self, Broker, Feed, SystemState};
@@ -46,7 +47,7 @@ use crate::notices::{Message, Notices};
 use crate::passes::Passes;
 use crate::pipeline::{DecoderOutput, Fate, PictureReport, ReadyFrame};
 use crate::question::{Dialog, Gate, Outcome, Password, Question, Work};
-use crate::reach::{Drag, Reach};
+use crate::reach::Drag;
 use crate::route::{Route, Whom};
 use crate::side::history::{History, Values};
 use crate::side::path::{Cable, Flow, Jetkvm, Link, Path, Standby};
@@ -425,6 +426,7 @@ impl App {
             self.notices
                 .use_video(is_shown, &self.video_state, &video, Instant::now());
             if Absence::of(&video).is_some() {
+                self.release_buttons();
                 self.picture = None;
             } else if Absence::of(&self.video_state).is_some() {
                 // The new picture may have come before this report, and a still screen sends no other.
@@ -518,6 +520,13 @@ impl App {
     fn presented(&self) -> Result<PictureReport, Absence> {
         let status = self.statuses.of(self.shown_way());
         snapshot::presented(status, &self.video_state, self.picture.as_ref())
+    }
+
+    /// Returns the positions of the mouse that reach what the picture on screen shows.
+    fn shown_reach(&self) -> Reach {
+        self.shown()
+            .and_then(|picture| picture.reach)
+            .unwrap_or(Reach::ALL)
     }
 
     /// Returns the way whose state the viewer shows and whose questions it asks: the one in use, or else
@@ -811,12 +820,17 @@ impl App {
 
     /// Releases every key and button on the target, for example when the window loses focus.
     fn release_all(&mut self) {
-        let held = std::mem::take(&mut self.pointer.buttons);
         self.scroll.reset();
         self.send(ClientMessage::KeyboardReport {
             modifiers: Modifiers::default(),
             keys: Vec::new(),
         });
+        self.release_buttons();
+    }
+
+    /// Releases every button on the target, on the picture where it was pressed.
+    fn release_buttons(&mut self) {
+        let held = std::mem::take(&mut self.pointer.buttons);
         // Without a button to release, the report would only wake a target that sleeps.
         if held != MouseButtons::default() {
             self.send_release();
@@ -861,7 +875,7 @@ impl App {
         let Some(position) = self.pointer.position else {
             return;
         };
-        let shown = self.shown().map_or(Reach::ALL, |picture| picture.reach);
+        let shown = self.shown_reach();
         let reach = self.pointer.drag.reach(self.pointer.buttons, shown);
         let (fraction_x, fraction_y) = viewport.fraction_at(position.x, position.y);
         let (x, y) = reach.position(fraction_x, fraction_y);
@@ -980,15 +994,21 @@ impl App {
             MouseButton::Other(_) => return,
         };
         let pressed = state == ElementState::Pressed;
-        let next = self.pointer.buttons.with(bit, pressed);
         // A press beside the picture, or without one, does nothing; a release always counts when that
         // button was actually pressed on the target.
         if pressed {
             if let Some(viewport) = self.picture_at_pointer() {
-                self.pointer.buttons = next;
+                // The buttons that are held can be from a picture of another display.
+                if self.pointer.drag.is_from_another(self.shown_reach()) {
+                    self.release_buttons();
+                }
+                self.pointer.buttons = self.pointer.buttons.with(bit, true);
                 self.send_pointer(viewport);
             }
-        } else if next != self.pointer.buttons {
+            return;
+        }
+        let next = self.pointer.buttons.with(bit, false);
+        if next != self.pointer.buttons {
             self.pointer.buttons = next;
             self.send_release();
         }
@@ -1065,13 +1085,14 @@ impl App {
             } else if let Some(unit) = unit {
                 self.output.skip(&unit, Fate::Failed);
             }
-            let newest = Some(uploaded.map(|()| report));
+            let newest = Some(uploaded.map(|()| report.after(self.shown())));
             // While the target has no picture, this one was on its way when it lost it, and the
             // reason covers it.
             if self.picture != newest && Absence::of(&self.video_state).is_none() {
                 // The first picture, or one of another size, codec, decoder or display.
                 if let Err(err) = uploaded {
                     tracing::warn!(%err, "the target's picture is not shown");
+                    self.release_buttons();
                 }
                 self.picture = newest;
                 if let Status::Connected { failure } = self.statuses.of_mut(self.shown_way()) {

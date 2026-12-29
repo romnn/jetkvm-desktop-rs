@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+use jetkvm_desktop_client::message::Message;
+use jetkvm_desktop_client::reach::Reach;
 use jetkvm_desktop_client::session::{
     EncodedFrame, Intake, KEYFRAME_RETRY, LATENCY_LOG, Session, VideoCodec,
 };
@@ -16,8 +18,6 @@ use jetkvm_desktop_video::{AccessUnit, Codec, DecodedFrame, Decoder, FrameSize, 
 use parking_lot::{Condvar, Mutex};
 use tokio::sync::Notify;
 
-use crate::message::Message;
-use crate::reach::Reach;
 use crate::{UserEvent, WindowProxy};
 
 /// Encoded frames the decoder may fall behind by before the session drops frames.
@@ -60,8 +60,21 @@ pub struct PictureReport {
     /// The backend that decoded it.
     pub backend: Option<&'static str>,
     pub size: FrameSize,
-    /// The positions of the device's mouse that reach the display it shows.
-    pub reach: Reach,
+    /// The positions of the device's mouse that reach the display it shows, unless the hardware did not
+    /// say which unit it came from.
+    pub reach: Option<Reach>,
+}
+
+impl PictureReport {
+    /// Returns what counts once this picture is on screen after the one `before`, whose reach stays while
+    /// that of this one is unknown.
+    pub fn after(self, before: Option<Self>) -> Self {
+        let known = before.and_then(|before| before.reach);
+        Self {
+            reach: self.reach.or(known),
+            ..self
+        }
+    }
 }
 
 /// What the decoder thread shares with the render thread for one connection attempt.
@@ -636,7 +649,7 @@ fn hand_out(
                     codec: unit.as_ref().map(|unit| unit.codec),
                     backend: decoder.backend(),
                     size: frame.size(),
-                    reach: unit.as_ref().map_or(Reach::ALL, |unit| unit.message.reach),
+                    reach: unit.as_ref().map(|unit| unit.message.reach),
                 },
                 unit,
                 frame,
@@ -810,6 +823,36 @@ mod tests {
             none()
         );
     }
+
+    /// A picture whose decoder does not say where it came from is not known to show another display than
+    /// the one before it.
+    /// That is another thing than a picture whose message names the whole desktop.
+    #[gtest]
+    fn an_unknown_origin_leaves_the_reach_of_the_picture_shown() -> googletest::Result<()> {
+        let left = Reach::named([0, 0, 0x3f, 0xff, 0, 0, 0x7f, 0xff]).or_fail()?;
+        let picture = |reach| PictureReport {
+            codec: None,
+            backend: None,
+            size: FrameSize {
+                width: 1920,
+                height: 1080,
+            },
+            reach,
+        };
+        for (before, new, shown) in [
+            (None, None, None),
+            (None, Some(left), Some(left)),
+            (Some(left), None, Some(left)),
+            (Some(left), Some(Reach::ALL), Some(Reach::ALL)),
+            (Some(Reach::ALL), None, Some(Reach::ALL)),
+        ] {
+            let after = picture(new).after(Some(picture(before)));
+            expect_that!(after, eq(picture(shown)));
+        }
+        expect_that!(picture(None).after(None), eq(picture(None)));
+        Ok(())
+    }
+
     /// The keyframe the device sends a new session gets its time; a decoder that still waits
     /// then asks, also when no frame arrives, and asks again only after the retry interval.
     #[test]

@@ -14,6 +14,8 @@ Only that arrow says where a click lands, as each click carries its position
 - **There is one pointer on the screen, and it is always where a click made now lands.**
   It is the one of the user's own desktop.
   Nothing ever moves it, whatever moves the pointer of the other computer.
+  While another display takes over there, a click lands nowhere rather than beside it
+  ([ADR 53](0053-a-click-is-for-the-picture-it-was-made-on.md)).
 - **The viewer asks, with the call `guestPointerSet {"drawn": true}`.**
   OS Services leaves the pointer out of the picture then, and says what it looks like in `guestPointer`
   notifications: `{"hidden": true}`, `{}` for a shape that it does not know, or
