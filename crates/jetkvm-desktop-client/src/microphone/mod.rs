@@ -218,8 +218,13 @@ impl Drop for Carried {
     }
 }
 
+/// The code of a computer's error when its programs cannot hear the user.
+///
+/// Its message says why, or what somebody there has to do.
+pub const NO_MICROPHONE: i64 = -32000;
+
 /// What the device does with the user's voice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Offer {
     /// It gives it to the target's programs.
     Takes,
@@ -227,6 +232,8 @@ pub enum Offer {
     Off,
     /// Its USB microphone is on in its settings, but the target does not have it.
     Inactive,
+    /// The computer could have one, once somebody there does this.
+    Needs(String),
     /// It has no microphone for the target.
     Nothing,
 }
@@ -257,6 +264,11 @@ pub async fn offer(session: &Session) -> Result<Offer, CallError> {
                 (true, _) => Offer::Takes,
             })
         }
+        Err(CallError::Rpc(RpcError {
+            code: NO_MICROPHONE,
+            message,
+            ..
+        })) => Ok(Offer::Needs(message)),
         // A computer that can have no microphone does not know the call, and neither does old
         // firmware.
         Err(CallError::Rpc(RpcError {

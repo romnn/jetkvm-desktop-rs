@@ -190,8 +190,8 @@ impl Call {
     }
 
     /// Answers that the device knows the method and could not do it.
-    pub fn fail(mut self, message: &str) {
-        self.answer("error", &json!({"code": -32603, "message": message}));
+    pub fn fail(mut self, code: i64, message: &str) {
+        self.answer("error", &json!({"code": code, "message": message}));
     }
 
     fn answer(&mut self, outcome: &str, value: &Value) {

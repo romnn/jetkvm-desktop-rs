@@ -25,7 +25,7 @@ use jetkvm_desktop_client::session::{
 };
 use jetkvm_desktop_client::state::GuestInput;
 use jetkvm_desktop_device::{
-    Computer, Device, DeviceOptions, Event, FILE_CHANNEL, HidInput, VideoFrame, Viewer,
+    Call, Computer, Device, DeviceOptions, Event, FILE_CHANNEL, HidInput, VideoFrame, Viewer,
 };
 use nanoaudio_g722::G722Encoder;
 use serde_json::json;
@@ -368,6 +368,7 @@ fn computer() -> DeviceOptions {
 
 /// A device says whether its setting lets the target hear a voice, and the answer to the offer says
 /// in which codec.
+/// A computer that has none yet says what to do.
 /// Only an unknown method means that there is no microphone; an answer that nobody understands is
 /// told.
 #[gtest]
@@ -379,13 +380,10 @@ async fn a_device_says_whether_it_takes_a_voice() -> googletest::Result<()> {
     ] {
         let mut device = Device::start(options).await?;
         let (client, mut viewer) = session(&mut device).await?;
-        let mut ask = async |answer: Option<serde_json::Value>| {
+        let mut ask = async |answer: &dyn Fn(Call)| {
             let (offer, ()) = tokio::join!(microphone::offer(&client.session), async {
-                // Dropping the call refuses it.
-                if let Some(Event::Call(call)) = viewer.next().await
-                    && let Some(answer) = answer
-                {
-                    call.succeed(&answer);
+                if let Some(Event::Call(call)) = viewer.next().await {
+                    answer(call);
                 }
             });
             offer
@@ -397,10 +395,16 @@ async fn a_device_says_whether_it_takes_a_voice() -> googletest::Result<()> {
             (json!({"enabled": true, "active": false}), Offer::Inactive),
             (json!({"enabled": false, "active": false}), Offer::Off),
         ] {
-            assert_that!(ask(Some(answer)).await, ok(eq(&offer)));
+            assert_that!(ask(&|call| call.succeed(&answer)).await, ok(eq(&offer)));
         }
-        assert_that!(ask(None).await, ok(eq(&Offer::Nothing)));
-        assert_that!(ask(Some(json!(null))).await, err(anything()));
+        let needs = ask(&|call| call.fail(microphone::NO_MICROPHONE, "Install the driver")).await;
+        assert_that!(needs, ok(eq(&Offer::Needs("Install the driver".into()))));
+        // Dropping the call refuses it.
+        assert_that!(ask(&drop).await, ok(eq(&Offer::Nothing)));
+        assert_that!(
+            ask(&|call| call.succeed(&json!(null))).await,
+            err(anything())
+        );
     }
     Ok(())
 }

@@ -155,6 +155,12 @@ Run one of these in PowerShell instead:
    "$service" --uninstall-service
    ```
 
+   If you installed [the microphone]({{< ref "/docs/use/sound-and-microphone.md#directly-to-a-mac" >}}), remove it before the app, as an administrator:
+
+   ```sh
+   sudo "$service" --uninstall-microphone
+   ```
+
 2. Remove the app with `brew uninstall os-services`, or move the one from JetKVM from **Applications** to the Trash.
 
 3. Open **System Settings → Privacy & Security**.
