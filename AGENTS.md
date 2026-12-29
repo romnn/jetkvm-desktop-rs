@@ -174,4 +174,7 @@ The first release is 1.0.0, made with `bumpversion major`.
 
 A change users notice adds one bullet under `## Unreleased` in `CHANGELOG.md`; a breaking one
 starts with `**Breaking:**`.
+Each bullet ends with the number of its pull request, such as `(#281)`: open the pull request first and add
+the number with your next push.
+A change that rewrites a bullet adds its own number to those that are there, as in `(#281, #284)`.
 CI, tooling, tests, refactors and dependency bumps get no entry.

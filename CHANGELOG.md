@@ -7,7 +7,7 @@
   and the shell, which stayed at AES-128 without a word.
   A computer needs a newer OS Services than 1.0.0 for it, and the viewer reminds you of that when a direct
   connection ends while the encryption is set up.
-  `--cipher` now works with the `machine` commands as well.
+  `--cipher` now works with the `machine` commands as well. (#203)
 - **Breaking: a name or an address that can mean two machines starts neither.**
   The viewer says what starts each of them, where it took the first one without a word, which could be another
   computer or other settings than you meant.
@@ -18,31 +18,31 @@
   `--direct` with the address of a connection in your settings takes its settings too, and keeps the `key` of
   the connection that it is given with.
   `--direct` now needs a JetKVM before it, and no longer takes a computer in that place.
-  `machine pair` with the address of a computer sends the code to that address alone.
-- Set `allow-sound = false` or `allow-microphone = false` for one connection or all of them. The side window explains why a switch is gray.
-- Switch the microphone and sound in **Metrics**, or use **View → Microphone** on macOS. A red microphone means the viewer may be recording.
-- You can mute **Audio** before sound arrives, and **Microphone** shows **Turning off** until recording ends.
-- **Sound moves to the viewer** when connected directly to OS Services newer than 1.0.0 on macOS 15 or later with audio recording permission, or on Linux with PipeWire and WirePlumber 0.5 or later. Set `keep-speakers-on = true` there to keep both outputs on.
+  `machine pair` with the address of a computer sends the code to that address alone. (#203)
+- Set `allow-sound = false` or `allow-microphone = false` for one connection or all of them. The side window explains why a switch is gray. (#268)
+- Switch the microphone and sound in **Metrics**, or use **View → Microphone** on macOS. A red microphone means the viewer may be recording. (#274)
+- You can mute **Audio** before sound arrives, and **Microphone** shows **Turning off** until recording ends. (#268)
+- **Sound moves to the viewer** when connected directly to OS Services newer than 1.0.0 on macOS 15 or later with audio recording permission, or on Linux with PipeWire and WirePlumber 0.5 or later. Set `keep-speakers-on = true` there to keep both outputs on. (#253)
 - **The pointer no longer lags behind the mouse** in a direct connection to a Mac: only your own one is left,
   in the shape that it has on the Mac.
-  It takes a newer OS Services than 1.0.0 there; an older one works as before.
-- The viewer no longer shows a second pointer when you connect or when a TV starts or stops playing.
-- When the pointer is in the picture, clicking back into the viewer only moves it. After a keyboard switch, the first click goes through.
-- On a Retina display, the pointer over the picture is as sharp as elsewhere.
+  It takes a newer OS Services than 1.0.0 there; an older one works as before. (#193)
+- The viewer no longer shows a second pointer when you connect or when a TV starts or stops playing. (#275)
+- When the pointer is in the picture, clicking back into the viewer only moves it. After a keyboard switch, the first click goes through. (#275)
+- On a Retina display, the pointer over the picture is as sharp as elsewhere. (#249)
 - **Scrolling glides on a computer that is connected directly,** with a touchpad and with a wheel that turns
   in fine steps, also under Wayland, and the momentum that your system gives a touchpad comes along.
   It takes a newer OS Services than 1.0.0 there; an older one, a JetKVM, and a Linux desktop on X11 scroll in
-  whole steps as before.
-- Scrolling no longer pauses and jumps on long-distance connections, and waiting scrolls still add up.
-- With X11, a wheel that reports its steps as buttons no longer scrolls twice as far.
+  whole steps as before. (#248)
+- Scrolling no longer pauses and jumps on long-distance connections, and waiting scrolls still add up. (#248)
+- With X11, a wheel that reports its steps as buttons no longer scrolls twice as far. (#248)
 - On Windows, a touch that the system takes back, as for a gesture of its own, no longer leaves a finger down in
-  the side window.
-- The viewer and its other windows stop drawing when the desktop reports them hidden. Sound and TV playback continue, and the latest picture appears as soon as the viewer returns.
-- The picture no longer stutters while the mouse moves, which on X11 with an NVIDIA card showed only every fourth one.
+  the side window. (#248)
+- The viewer and its other windows stop drawing when the desktop reports them hidden. Sound and TV playback continue, and the latest picture appears as soon as the viewer returns. (#276)
+- The picture no longer stutters while the mouse moves, which on X11 with an NVIDIA card showed only every fourth one. (#190)
 - **Starts on more computers with Linux:** where Vulkan cannot draw into the window, or only with the processor,
-  the viewer tries OpenGL on the graphics card and says what it needs if neither driver works.
+  the viewer tries OpenGL on the graphics card and says what it needs if neither driver works. (#249)
 - **From a connection that fails back to the list:** below the reason, such as a mistyped name, the viewer
-  offers **Choose Another Computer**.
+  offers **Choose Another Computer**. (#179)
 - **Switch between computers and disconnect without closing the app:** **Computers** in the menu bar on
   macOS, or the computer's name at the top of the side window, leads to every saved computer, to a new one
   and back to the list.
@@ -50,54 +50,54 @@
   Held keys and marked passwords stay behind, and the next window reports unfinished work even without video.
   Only the latest choice counts, and settings stay with that connection even if another reaches the same computer.
   The next window reports failed or unconfirmed file transfers if you switch before the message is fully visible.
-  If the graphics device is lost, **Controls** reopens even during a switch and the list avoids a restart loop.
-- **Settings** lets you choose software decoding, open Controls at launch and change a saved JetKVM's address or MQTT broker for the next launch.
-- **MQTT broker** accepts IPv6 addresses. Clearing the field keeps the comments in your settings file.
-- **Choose a display** in the side window's settings when connected directly to OS Services newer than 1.0.0. The viewer remembers your choice for each computer and ignores clicks until the new picture appears.
-- On Windows and macOS with OS Services newer than 1.0.0, the viewer warns you when a JetKVM shows a secondary display and blocks clicks that would land on the main display.
-- **Full screen** hides the desktop bars and dock. Use the side window or the viewer's top edge on Linux and Windows, or the green button or **View** menu on macOS. Ctrl+Escape leaves full screen. Switching in or out ends a drag in place.
-- **Full screen bars** show the computer's name and latency where the picture leaves room and update with the video. Choose one of six themes or turn them off in Settings or with `full-screen-bars`.
-- **Settings → Keyboard** and the **Keyboard** menu on macOS send shortcuts with one click, including Ctrl+Alt+Delete through a JetKVM.
-- **Media and brightness keys** now reach a directly connected computer with OS Services newer than 1.0.0 when both desktops support the key. On Windows, unsupported playback keys stay local, including **Stop** when connected to a Mac.
-- **Send all keys** requests desktop shortcuts in full screen or, when switched on, in a window too. List shortcuts such as `Alt+D` in `keep-shortcuts` to keep them here.
-- On Linux, full screen and **Send all keys** forward Super and Alt+Tab when the desktop allows it. Super+L locks this computer even with Alt and Super swapped. On Wayland, a Super tap can work before **Lock This Computer** enables shortcut capture, and switching computers keeps the lock request. On X11 the viewer needs lock and sleep notifications and releases the keyboard after 50 seconds without input.
-- On Windows, held keys survive switching to full screen and keys stay in order with mouse presses and releases.
-- **On macOS, Windows and supported X11 desktops,** the viewer adjusts its height when the picture changes shape. On Windows, the viewer won't shrink just because it spans two monitors. Drag an edge or corner to keep the picture's shape, even past the screen edge.
-- **One clipboard for both computers.** A paste waits for the last text you copied. Ordinary copies are silent. Sending a marked password requires your permission and a paste shortcut for a known operating system.
-- **GNOME without Xwayland** shares text while the viewer has focus and lets Enter wait for a paste into a viewer field. Switch to **Controls** first to bring text back. Switching windows preserves newer copies and keeps prompt text private, and each marked password needs its own paste. OS Services on GNOME still needs Xwayland.
-- The viewer warns you once if you drop files before the new computer appears. On Linux, it lists unreadable items under **Settings → Files** and warns you if the list fails to arrive within five seconds or you switch computers first.
-- **Bring back files and folders** over a direct connection with **Paste here** under **Settings → Files** after copying them on the other computer. It needs `allow-file-copy = true` in OS Services newer than 1.0.0.
-- **Power** lets you restart, put to sleep or shut down a directly connected Linux computer with `allow-terminal` enabled, and wake it on the local network. JetKVM controls and confirmations show the device address.
-- [Sign in after a Linux restart](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/sign-in-screen/) explains how to let a paired viewer reach the sign-in screen with OS Services newer than 1.0.0.
-- **Screen readers** can use the list of computers and the **Controls** window, including the menus and latency readings. The viewer masks pairing codes and TV PINs and keeps addresses out of automatic announcements.
+  If the graphics device is lost, **Controls** reopens even during a switch and the list avoids a restart loop. (#205)
+- **Settings** lets you choose software decoding, open Controls at launch and change a saved JetKVM's address or MQTT broker for the next launch. (#273)
+- **MQTT broker** accepts IPv6 addresses. Clearing the field keeps the comments in your settings file. (#273)
+- **Choose a display** in the side window's settings when connected directly to OS Services newer than 1.0.0. The viewer remembers your choice for each computer and ignores clicks until the new picture appears. (#256)
+- On Windows and macOS with OS Services newer than 1.0.0, the viewer warns you when a JetKVM shows a secondary display and blocks clicks that would land on the main display. (#256)
+- **Full screen** hides the desktop bars and dock. Use the side window or the viewer's top edge on Linux and Windows, or the green button or **View** menu on macOS. Ctrl+Escape leaves full screen. Switching in or out ends a drag in place. (#250)
+- **Full screen bars** show the computer's name and latency where the picture leaves room and update with the video. Choose one of six themes or turn them off in Settings or with `full-screen-bars`. (#278)
+- **Settings → Keyboard** and the **Keyboard** menu on macOS send shortcuts with one click, including Ctrl+Alt+Delete through a JetKVM. (#280)
+- **Media and brightness keys** now reach a directly connected computer with OS Services newer than 1.0.0 when both desktops support the key. On Windows, unsupported playback keys stay local, including **Stop** when connected to a Mac. (#281, #284)
+- **Send all keys** requests desktop shortcuts in full screen or, when switched on, in a window too. List shortcuts such as `Alt+D` in `keep-shortcuts` to keep them here. (#272)
+- On Linux, full screen and **Send all keys** forward Super and Alt+Tab when the desktop allows it. Super+L locks this computer even with Alt and Super swapped. On Wayland, a Super tap can work before **Lock This Computer** enables shortcut capture, and switching computers keeps the lock request. On X11 the viewer needs lock and sleep notifications and releases the keyboard after 50 seconds without input. (#272)
+- On Windows, held keys survive switching to full screen and keys stay in order with mouse presses and releases. (#272)
+- **On macOS, Windows and supported X11 desktops,** the viewer adjusts its height when the picture changes shape. On Windows, the viewer won't shrink just because it spans two monitors. Drag an edge or corner to keep the picture's shape, even past the screen edge. (#266)
+- **One clipboard for both computers.** A paste waits for the last text you copied. Ordinary copies are silent. Sending a marked password requires your permission and a paste shortcut for a known operating system. (#264)
+- **GNOME without Xwayland** shares text while the viewer has focus and lets Enter wait for a paste into a viewer field. Switch to **Controls** first to bring text back. Switching windows preserves newer copies and keeps prompt text private, and each marked password needs its own paste. OS Services on GNOME still needs Xwayland. (#283)
+- The viewer warns you once if you drop files before the new computer appears. On Linux, it lists unreadable items under **Settings → Files** and warns you if the list fails to arrive within five seconds or you switch computers first. (#277)
+- **Bring back files and folders** over a direct connection with **Paste here** under **Settings → Files** after copying them on the other computer. It needs `allow-file-copy = true` in OS Services newer than 1.0.0. (#262)
+- **Power** lets you restart, put to sleep or shut down a directly connected Linux computer with `allow-terminal` enabled, and wake it on the local network. JetKVM controls and confirmations show the device address. (#263)
+- [Sign in after a Linux restart](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/sign-in-screen/) explains how to let a paired viewer reach the sign-in screen with OS Services newer than 1.0.0. (#267)
+- **Screen readers** can use the list of computers and the **Controls** window, including the menus and latency readings. The viewer masks pairing codes and TV PINs and keeps addresses out of automatic announcements. (#270)
 - **The window's title names the computer,** and the side window is called **Controls** instead of
-  Statistics.
+  Statistics. (#205)
 - `jetkvm-desktop machine terminal` through a JetKVM says which two settings to look at when there is no
-  shell: the JetKVM's, and `allow-terminal` of OS Services, which versions after 1.0.0 need there too.
-- **JetKVM sound plays on more computers**, including Windows laptops with Intel Smart Sound or Snapdragon X, USB headsets that Windows can identify behind Smart Sound, and Linux laptops and ARM boards with supported built-in audio.
+  shell: the JetKVM's, and `allow-terminal` of OS Services, which versions after 1.0.0 need there too. (#192)
+- **JetKVM sound plays on more computers**, including Windows laptops with Intel Smart Sound or Snapdragon X, USB headsets that Windows can identify behind Smart Sound, and Linux laptops and ARM boards with supported built-in audio. (#249, #271)
 - **Pictures no longer wait for the display,** so they can come up to a refresh earlier.
-  Fast motion can show a tear, mostly in full screen; `tearing = false` in the settings file waits as before.
+  Fast motion can show a tear, mostly in full screen; `tearing = false` in the settings file waits as before. (#197)
 - **What you drag follows the mouse more closely** over a direct connection, which now takes 250 positions a
-  second instead of 60.
+  second instead of 60. (#197)
 - **Programs on a Mac and on Windows can hear your microphone too,** over a direct connection to an OS Services
   newer than 1.0.0.
-  It takes a driver there, which an administrator installs once, and the viewer says what is missing.
+  It takes a driver there, which an administrator installs once, and the viewer says what is missing. (#244)
 - **The end-to-end latency:** the side window shows how long the other computer takes to capture and encode
   a picture, as a part of the latency and with a graph of its own, directly and through a JetKVM.
   It takes an OS Services there that is newer than 1.0.0.
-  Where the time is unknown, as for a picture from HDMI, the side window now says so.
-- **Metrics** names the slow part after three consecutive latency readings over 50 ms and turns it red after three over 100 ms.
-- The latency and its warning use the same three readings. A confirmed loss of picture turns the headline red.
-- In **Metrics**, the colors for packet loss, jitter and JetKVM temperature no longer flicker near their limits.
-- **Metrics** shows the other computer's CPU usage and screen refresh rate over a direct connection to OS Services newer than 1.0.0. CPU readings expire three seconds after the viewer asks for them.
+  Where the time is unknown, as for a picture from HDMI, the side window now says so. (#195)
+- **Metrics** names the slow part after three consecutive latency readings over 50 ms and turns it red after three over 100 ms. (#247)
+- The latency and its warning use the same three readings. A confirmed loss of picture turns the headline red. (#247)
+- In **Metrics**, the colors for packet loss, jitter and JetKVM temperature no longer flicker near their limits. (#265)
+- **Metrics** shows the other computer's CPU usage and screen refresh rate over a direct connection to OS Services newer than 1.0.0. CPU readings expire three seconds after the viewer asks for them. (#245)
 - **The way of the picture:** the side window draws which way it takes, directly or through a JetKVM with HDMI or
-  USB, over the local network or over Tailscale, there also whether through the internet or a relay.
+  USB, over the local network or over Tailscale, there also whether through the internet or a relay. (#202)
 - **HDMI or OS Services:** when the picture through a JetKVM changes from one to the other, the viewer says briefly
-  where it comes from now.
+  where it comes from now. (#204)
 - **The language keys of a Japanese or Korean keyboard** go to the other computer from a Mac too, such as Eisū and
-  Kana, and from Linux also where a keyboard has Katakana, Hiragana or Zenkaku/Hankaku as keys of their own.
+  Kana, and from Linux also where a keyboard has Katakana, Hiragana or Zenkaku/Hankaku as keys of their own. (#239)
 - On a Mac, the hint about the local network fits into the side window, and no longer sends whoever uses Terminal or SSH
-  to a permission that they do not need.
+  to a permission that they do not need. (#239)
 
 ## v1.0.0
 
@@ -105,50 +105,50 @@
   your keyboard, mouse and scroll wheel there.
   On a Mac, <kbd>Command</kbd>+<kbd>C</kbd> copies on the target, since <kbd>Command</kbd> acts as
   Control, and <kbd>Control</kbd> becomes the target's Super key.
-  The address may be the URL of the device's web page over plain HTTP, such as `http://jetkvm.local/`.
+  The address may be the URL of the device's web page over plain HTTP, such as `http://jetkvm.local/`. (#143)
 - **Starts without an address:** a window lists your connections, and the JetKVMs and computers on the
-  local network and on your tailnet, to pick one or type an address.
+  local network and on your tailnet, to pick one or type an address. (#113, #173)
 - **A direct connection is only for those who know each other:** the first time, the viewer asks for the 8
   digits that the computer shows, and afterwards a click connects.
   Without a person, `jetkvm-desktop machine pair` takes the code, or each side has the other's public key,
-  from `jetkvm-desktop --print-key`, in its settings file.
+  from `jetkvm-desktop --print-key`, in its settings file. (#173)
 - **Nobody is thrown out unasked:** when somebody else is connected directly, the viewer says who and asks
-  before it takes over, and whoever was replaced can take the computer back.
+  before it takes over, and whoever was replaced can take the computer back. (#173)
 - **The name of a computer is enough:** `jetkvm-desktop office` finds out whether a JetKVM or OS Services
-  answers there, and at which port, also when the computer starts later.
+  answers there, and at which port, also when the computer starts later. (#166)
 - **A JetKVM's password from a file:** with `password-file` for a connection in the settings file, the viewer
   and the `machine` commands log in by themselves, so the JetKVM can also stand in for a direct connection
-  from the start.
+  from the start. (#169)
 - **Quick to start:** the app starts connecting before it has prepared all of its video shaders, which can
-  take seconds on Windows and at the first start.
+  take seconds on Windows and at the first start. (#165)
 - **A side window with live metrics, power control and settings.** It shows the latency and which
   part of it comes from the network and from this computer, with graphs of the last 30 seconds, and
   what is in trouble turns red.
-  The viewer shows the picture, and otherwise only what needs you, such as a lost connection.
+  The viewer shows the picture, and otherwise only what needs you, such as a lost connection. (#75)
 - **H.265 and H.264 decoded on the GPU:** on Linux through Vulkan video, without a round trip
   through main memory, or else NVDEC or VAAPI, on Windows through Direct3D 11, and on macOS through
   VideoToolbox.
   Where no hardware decoder takes the stream, or one keeps failing, the CPU decodes it, and
-  `--software-decoding` skips the hardware altogether, the way around a broken decoder.
+  `--software-decoding` skips the hardware altogether, the way around a broken decoder. (#6, #7, #28, #57)
 - **Faster video on a Mac:** a picture stays on the GPU from the decoder to the window, instead of
-  going through the CPU. At 4K, it is ready after about 9 ms instead of 21 ms.
+  going through the CPU. At 4K, it is ready after about 9 ms instead of 21 ms. (#107)
 - **Vulkan video on Windows too:** where the graphics driver has it, a picture stays on the GPU
   from the decoder to the window.
   Direct3D 11 decodes everywhere else, and on Intel's graphics, some of whose drivers get the
   pictures wrong.
-  Nobody has tried either of them on a Windows GPU yet.
+  Nobody has tried either of them on a Windows GPU yet. (#118)
 - **A picture that stays current.** Lost packets are repaired where they still can be, even during
   a 4K keyframe, and a decoder that falls behind skips to a fresh keyframe rather than let the
   picture lag.
-  The window redraws only when something changed, so a still screen costs next to nothing.
+  The window redraws only when something changed, so a still screen costs next to nothing. (#32, #45, #58)
 - **Runs without a Vulkan driver on Linux,** as on an old computer or in a virtual machine, where it
-  draws with OpenGL instead.
+  draws with OpenGL instead. (#117)
 - **Pointer moves go out at most 60 times a second,** the newest position each time, so the device
   does not queue fast motion and play it back late; a key, wheel or button goes out at once.
   A device too busy to take that many, as one sending 4K OS Services video over its own Tailscale,
-  still falls behind.
+  still falls behind. (#49)
 - **A tap stays a tap while the viewer stands still,** as on a very busy computer: the target lets go of the key
-  before it would repeat it, and a key that you do hold goes down again.
+  before it would repeat it, and a key that you do hold goes down again. (#176)
 - **A direct connection to the target,** without the JetKVM in between, where
   [this fork of OS Services](https://github.com/romnn/os-services) runs there: name its address with
   `--direct` or as `direct` in the settings file.
@@ -157,71 +157,71 @@
   While Windows is locked or asks for permission, it does so after two seconds, and gives way by itself
   once the direct connection works again.
   The settings say how to allow your keyboard and mouse where the target does not take them yet.
-  A target whose screen sleeps wakes with a key or a mouse move.
+  A target whose screen sleeps wakes with a key or a mouse move. (#109, #111, #120, #136, #147, #148)
 - **The viewer says what changed, and then gets out of the way:** that the connection went from the
   direct one to the JetKVM, that dropped files arrived or a copied text did not, that the microphone
   stopped, or that the target takes no mouse.
   The words and the blur of the picture behind them fade out after a few seconds, and what lasts is in the
-  side window.
+  side window. (#147)
 - **The pointer stays on the monitor you see** when the target has several and OS Services sends one
   of them, instead of moving across all of them.
   OS Services has to say where that monitor is, which so far only
   [this fork](https://github.com/romnn/os-services) does, on Linux with Wayland, and with X11 on
-  NVIDIA cards.
+  NVIDIA cards. (#104)
 - **The target's audio plays in the window**, unless you mute it in the settings;
   `--no-audio` leaves it out.
   It plays on this computer's own sound hardware, USB speakers and headsets included, unless the
   output presents a JetKVM's USB identity, and stays off while a JetKVM is attached to this
   computer, to keep it from looping back through the device.
-  A target connected to directly plays in stereo, on any output.
+  A target connected to directly plays in stereo, on any output. (#40, #53, #75, #111)
 - **A hint when macOS may keep the video off the local network:** through a VPN such as Tailscale, it
   arrives later, so the log and the side window say what to allow before you connect again.
-  Nobody has tried it on a Mac yet.
+  Nobody has tried it on a Mac yet. (#134)
 - **Your microphone reaches the target,** for a call there, when you turn it on in the settings.
   It is off again with every new connection and once you close the side window.
   While it is on, the metrics there say so.
   It works with a direct connection to Linux.
-  Through a JetKVM whose USB microphone is on, nobody has tried it on a real one yet.
+  Through a JetKVM whose USB microphone is on, nobody has tried it on a real one yet. (#139, #141, #147)
 - **The clipboard and dropped files on targets that run IP-KVM OS Services,** and their shell in
   your own terminal with `jetkvm-desktop machine terminal`, with or without a JetKVM in between.
   Your terminal takes keys as before afterwards, also when the connection was cut off.
   Through a JetKVM, the settings also set the bitrate and frame rate of their video, where a lower rate can keep
   the picture and the input from falling behind over a slow path.
-  That rate is the device's own setting and stays until it is changed again.
+  That rate is the device's own setting and stays until it is changed again. (#67, #75, #119, #174)
 - **The clipboard outlasts a restart of a target that is connected to directly:** when the connection
-  comes back and nothing is on the target's clipboard, it gets the text again that both shared.
+  comes back and nothing is on the target's clipboard, it gets the text again that both shared. (#121)
 - **Passwords stay on this computer:** a text that your password manager marks as secret does not reach
-  the target's clipboard, unless you set `share-clipboard-passwords = true` in the settings file.
+  the target's clipboard, unless you set `share-clipboard-passwords = true` in the settings file. (#144)
 - **Power the target on and off** through the ATX or DC power extension or Wake-on-LAN, from the
-  side window, the menu bar on macOS or `jetkvm-desktop machine`, each action confirmed first.
+  side window, the menu bar on macOS or `jetkvm-desktop machine`, each action confirmed first. (#24, #75)
 - **The stream on a TV:** turn on **Stream to a TV** in the settings, and choose an Apple TV,
   Chromecast or Google TV there, which needs no app, or open the free Moonlight app on the TV for less
   delay.
   A TV that shows a PIN is paired by it once, and the picture is passed on as the JetKVM sends it, with
-  the sound.
+  the sound. (#81, #85)
 - **A settings file in TOML**, `~/.config/jetkvm-desktop/config.toml` or the one named with `-c`,
   with settings for every JetKVM and per connection.
   `jetkvm-desktop office` starts the connection of that name, and what you change in the side window
-  is saved there.
+  is saved there. (#77)
 - **Reconnecting on its own** after the network fails, and at the press of a button after another
   client took the device over.
-  The window says why the connection ended, in the target's own words where it has some.
+  The window says why the connection ended, in the target's own words where it has some. (#62, #120)
 - **Devices with a password.** The window asks for it, logs in, and asks again when the device
   ends the login.
-  Beside a direct connection, it asks once you choose the JetKVM in the settings.
+  Beside a direct connection, it asks once you choose the JetKVM in the settings. (#23, #143)
 - **Scaling algorithms to choose from,** in the settings or with `--scaling`: `bilinear`, the
-  default, `area`, `bicubic` and `lanczos`, so a 4K picture in a small window need not alias.
+  default, `area`, `bicubic` and `lanczos`, so a 4K picture in a small window need not alias. (#31, #75)
 - **The device encrypts media with its cheapest cipher,** AES-128 in counter mode, which cost it
   about 13% less CPU per megabit than AES-256-GCM and 10% less than AES-128-GCM; `--cipher`
-  prefers another.
+  prefers another. (#41)
 - **A heads-up display with `--hud`:** the frames received, decoded and shown per second, the
   latency from a frame's first packet, the bitrate, ICE round trip, jitter, loss, and the NACKs
-  and PLIs sent.
+  and PLIs sent. (#25, #26, #75)
 - **The JetKVM's own temperature, load and memory,** from the reports it publishes every 15 seconds
   once MQTT is on in its settings.
   Plain MQTT only; a login from `JETKVM_MQTT_USERNAME` and `JETKVM_MQTT_PASSWORD` goes only to a
-  broker named with `--mqtt-broker`, `JETKVM_MQTT_BROKER` or your own settings file, in cleartext.
+  broker named with `--mqtt-broker`, `JETKVM_MQTT_BROKER` or your own settings file, in cleartext. (#26, #75, #77)
 - **Prebuilt binaries for Linux, macOS and Windows, each for x86-64 and ARM,** and a Homebrew cask.
   On macOS, they run from macOS 11 on.
   Building from source on Linux and Windows compiles the static FFmpeg it links, and on Windows
-  needs Rust's GNU toolchain in MSYS2.
+  needs Rust's GNU toolchain in MSYS2. (#5, #57, #126)
