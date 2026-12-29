@@ -1245,6 +1245,25 @@ mod tests {
         Ok(())
     }
 
+    /// Speaks as a microphone does, without a pause, until a packet arrives.
+    ///
+    /// The recording drops what is too old or may not be sent yet, so a single block may never arrive.
+    async fn speak_until_heard<T>(
+        sink: &mut Sink,
+        heard: &mut mpsc::UnboundedReceiver<T>,
+    ) -> eyre::Result<T> {
+        let mut block = tokio::time::interval(Duration::from_millis(10));
+        tokio::time::timeout(STEP_LIMIT, async {
+            loop {
+                tokio::select! {
+                    packet = heard.recv() => return packet.ok_or_eyre("the recording ended"),
+                    _ = block.tick() => sink.write(RATE, None, std::iter::repeat_n(0.5, 480)),
+                }
+            }
+        })
+        .await?
+    }
+
     /// A physical microphone in a session that plays no sound opens no echo canceller and sends
     /// the first packet unmodified with no framing delay.
     #[tokio::test(flavor = "multi_thread")]
@@ -1294,10 +1313,7 @@ mod tests {
         let mut sink = tokio::time::timeout(STEP_LIMIT, sink_rx.recv())
             .await?
             .ok_or_eyre("no sink")?;
-        sink.write(RATE, None, std::iter::repeat_n(0.5, 480));
-        let first = tokio::time::timeout(STEP_LIMIT, sent_rx.recv())
-            .await?
-            .ok_or_eyre("no packet")?;
+        let first = speak_until_heard(&mut sink, &mut sent_rx).await?;
         // Without playback, no reference queue exists and the very first packet has zero delay.
         assert_that!(audio.echo.writer(stream, 0), none());
         assert_that!(first.samples, eq(&vec![0.5; 480]));
@@ -1345,11 +1361,8 @@ mod tests {
         trial.turn_on_as(true);
         trial.go_on_to(Step::Start).await?.send(()).ok();
         let mut sink = trial.sinks.recv().await.ok_or_eyre("it was opened")?;
-        // Wait for the recording thread to reach the packet loop and attach the echo tap.
-        sink.write(RATE, None, std::iter::repeat_n(0.5, 480));
-        tokio::time::timeout(STEP_LIMIT, trial.voice.recv())
-            .await?
-            .ok_or_eyre("no voice packet")?;
+        // The first packet comes once the recording thread has attached the echo tap.
+        speak_until_heard(&mut sink, &mut trial.voice).await?;
         let stream = super::super::echo::RenderStream {
             rate: RATE,
             opened: Instant::now(),
@@ -1358,17 +1371,19 @@ mod tests {
 
         // While the claim is pending renewal, nothing is sent to the target.
         audio.awaits_claim();
-        sink.write(RATE, None, std::iter::repeat_n(0.5, 480));
-        let dropped = tokio::time::timeout(Duration::from_millis(200), trial.voice.recv()).await;
-        assert_that!(dropped.is_err(), eq(true));
+        while trial.voice.try_recv().is_ok() {}
+        for _ in 0..5 {
+            sink.write(RATE, None, std::iter::repeat_n(0.5, 480));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let sent = std::iter::from_fn(|| trial.voice.try_recv().ok()).count();
+        // The recording thread may have been sending one when the claim ended.
+        assert_that!(sent, le(1));
 
         // Once renewed, packets flow again.
         audio.microphone.send_replace(MicrophoneClaim::Ready(1));
         trial.go_on_to(Step::AddToTarget).await?.send(()).ok();
-        sink.write(RATE, None, std::iter::repeat_n(0.5, 480));
-        tokio::time::timeout(STEP_LIMIT, trial.voice.recv())
-            .await?
-            .ok_or_eyre("no resumed packet")?;
+        speak_until_heard(&mut sink, &mut trial.voice).await?;
         Ok(())
     }
 }
