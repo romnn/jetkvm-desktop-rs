@@ -17,12 +17,10 @@ use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::microphone::{self, GAP, MOST_AGE, Voice, VoiceCodec, VoicePacket};
 use jetkvm_desktop_client::rpc::RpcError;
 use jetkvm_desktop_client::session::{CallError, Session};
-use tokio::sync::watch;
 
 use super::resample::Resampler;
 use super::safety::{self, Endpoint, Guard};
 use super::system::{self, System};
-use super::{MicrophoneClaim, SessionAudio};
 use crate::connection::error_chain;
 use crate::tasks::Tasks;
 use crate::{UserEvent, WindowProxy};
@@ -74,7 +72,6 @@ impl Drop for Stop {
 struct Offer {
     id: MicrophoneId,
     session: Session,
-    audio: Arc<SessionAudio>,
     switch: Switch,
     /// Why there is no switch, or why the device may still refuse.
     reason: Option<String>,
@@ -148,7 +145,7 @@ impl Microphone {
     }
 
     /// Asks the device of `session` whether its target can have a microphone, to offer it if so.
-    pub fn offer(&mut self, session: Session, audio: Arc<SessionAudio>, tasks: &mut Tasks) {
+    pub fn offer(&mut self, session: Session, tasks: &mut Tasks) {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = MicrophoneId(NEXT.fetch_add(1, Ordering::Relaxed));
         tasks.spawn({
@@ -162,7 +159,6 @@ impl Microphone {
         self.offer = Some(Offer {
             id,
             session,
-            audio,
             switch: Switch::Missing,
             reason: None,
         });
@@ -187,11 +183,10 @@ impl Microphone {
         permission: impl Future<Output = eyre::Result<()>> + Send + 'static,
         open: impl FnOnce(Sink, Guard) -> eyre::Result<Opened<I>> + Send + 'static,
     ) {
-        let (State::Off, Some(Offer { session, audio, .. })) = (&self.state, &self.offer) else {
+        let (State::Off, Some(Offer { session, .. })) = (&self.state, &self.offer) else {
             return;
         };
         let session = session.clone();
-        let claims = audio.microphone.subscribe();
         let Some(voice) = session.open_voice() else {
             return;
         };
@@ -200,7 +195,7 @@ impl Microphone {
         let window = self.window.clone();
         // Give the recording job time to close the device when leaving.
         tasks.spawn_to_its_end(async move {
-            let ended = job(&session, voice, claims, permission, open, window.clone()).await;
+            let ended = job(&session, voice, permission, open, window.clone()).await;
             let problem = ended.err().map(|err| format!("{err:#}"));
             tracing::info!(problem = problem.as_deref(), "the microphone is off");
             window.tell(UserEvent::Microphone(News::Ended(problem)));
@@ -285,7 +280,6 @@ impl Microphone {
 async fn job<I: Input>(
     session: &Session,
     voice: Voice,
-    mut claims: watch::Receiver<MicrophoneClaim>,
     permission: impl Future<Output = eyre::Result<()>>,
     open: impl FnOnce(Sink, Guard) -> eyre::Result<Opened<I>> + Send + 'static,
     window: WindowProxy,
@@ -301,54 +295,32 @@ async fn job<I: Input>(
         Kind::Computer => Guard::Nothing,
         Kind::JetKvm => check_jetkvm(session).await?,
     };
-    let (enabled, mut sending) = watch::channel(None);
-    let mut requested = None;
-    let recorded = {
-        let enable = async {
-            tokio::select! {
-                biased;
-                () = voice.ended() => Ok(()),
-                result = enable_on_claims(session, claims.clone(), enabled, &mut requested) => result,
-            }
-        };
-        tokio::pin!(enable);
-        tokio::select! {
-            biased;
-            result = &mut enable => result,
-            () = async { let _ = sending.wait_for(Option::is_some).await; } => {
-                let recording = voice.clone();
-                let claims = claims.clone();
-                let mut device = tokio::task::spawn_blocking(move || {
-                    record(&recording, |sink| open(sink, guard), &window, |packet| {
-                        if *sending.borrow() == Some(*claims.borrow()) {
-                            recording.send(packet);
-                        }
-                    })
-                });
-                let result = tokio::select! {
-                    result = &mut enable => {
-                        voice.end();
-                        let _ = device.await;
-                        result
-                    }
-                    result = &mut device => result.unwrap_or_else(|_| Err(eyre::eyre!("it crashed"))),
-                };
-                result.and_then(|()| {
-                    voice.problem().map_or(Ok(()), |problem| Err(eyre::eyre!("{problem}")))
-                })
-            }
+    // The target first, so that nothing is recorded for one that has no use for it.
+    let recorded = match microphone::switch(session, true).await {
+        Ok(()) => {
+            let recording = voice.clone();
+            tokio::task::spawn_blocking(move || {
+                record(&recording, |sink| open(sink, guard), &window)
+            })
+            .await
+            .unwrap_or_else(|_| Err(eyre::eyre!("it crashed")))
+            // The computer can end it too.
+            .and_then(|()| {
+                voice
+                    .problem()
+                    .map_or(Ok(()), |problem| Err(eyre::eyre!("{problem}")))
+            })
         }
+        // The computer says in its own words why.
+        Err(CallError::Rpc(RpcError {
+            code: microphone::NO_MICROPHONE,
+            message,
+            ..
+        })) => Err(eyre::eyre!(message)),
+        Err(err) => Err(eyre::eyre!("the target adds none: {}", error_chain(&err))),
     };
-    let Some(claim) = requested else {
-        return recorded;
-    };
-    // A failed enable can still have added the target's microphone.
-    let disabled = tokio::select! {
-        biased;
-        _ = claims.wait_for(|current| *current != claim) => return recorded,
-        answer = microphone::switch(session, false) => answer,
-    };
-    match disabled {
+    // Also after a failure, as the target may have added it all the same.
+    match microphone::switch(session, false).await {
         // With the session, the target's microphone is gone too.
         Ok(()) | Err(CallError::SessionClosed) => {}
         Err(err) => {
@@ -357,47 +329,6 @@ async fn job<I: Input>(
         }
     }
     recorded
-}
-
-/// Enables the target's microphone once per claim, dropping a request if its claim ends first.
-async fn enable_on_claims(
-    session: &Session,
-    mut claims: watch::Receiver<MicrophoneClaim>,
-    enabled: watch::Sender<Option<MicrophoneClaim>>,
-    requested: &mut Option<MicrophoneClaim>,
-) -> eyre::Result<()> {
-    while let Ok(claim) = claims
-        .wait_for(|claim| *claim != MicrophoneClaim::Pending)
-        .await
-        .map(|claim| *claim)
-    {
-        match claim {
-            MicrophoneClaim::Ended => return Ok(()),
-            MicrophoneClaim::Unavailable => {
-                eyre::bail!("the other computer did not start a microphone session")
-            }
-            MicrophoneClaim::Independent | MicrophoneClaim::Ready(_) | MicrophoneClaim::Pending => {
-            }
-        }
-        let changed = claims.wait_for(|current| *current != claim);
-        tokio::pin!(changed);
-        tokio::select! {
-            biased;
-            _ = &mut changed => continue,
-            answer = async {
-                *requested = Some(claim);
-                microphone::switch(session, true).await
-            } => match answer {
-                Ok(()) => enabled.send_replace(Some(claim)),
-                Err(CallError::Rpc(RpcError { code: microphone::NO_MICROPHONE, message, .. })) => {
-                    eyre::bail!(message);
-                }
-                Err(err) => eyre::bail!("the target adds none: {}", error_chain(&err)),
-            },
-        };
-        let _ = changed.await;
-    }
-    Ok(())
 }
 
 /// Asks the JetKVM of `session` whether the target has its USB microphone now, and returns what the
@@ -451,7 +382,6 @@ fn record<I: Input>(
     voice: &Voice,
     open: impl FnOnce(Sink) -> eyre::Result<Opened<I>>,
     window: &WindowProxy,
-    mut send: impl FnMut(VoicePacket),
 ) -> eyre::Result<()> {
     if !voice.is_open() {
         return Ok(());
@@ -492,7 +422,7 @@ fn record<I: Input>(
         if block.samples().iter().any(|&sample| sample != 0.0) {
             last_loud = Instant::now();
         }
-        packets.take(&block, &mut send);
+        packets.take(&block, |packet| voice.send(packet));
         let silent = last_loud.elapsed() >= SILENT;
         if told != Some(silent) {
             told = Some(silent);
@@ -815,7 +745,7 @@ mod tests {
             });
             let mut microphone = Microphone::new(window);
             let mut tasks = Tasks::new(tokio::runtime::Handle::current());
-            microphone.offer(session, Arc::default(), &mut tasks);
+            microphone.offer(session, &mut tasks);
             let (sink, sinks) = mpsc::unbounded_channel();
             let mut trial = Self {
                 tasks,
@@ -969,87 +899,6 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn an_expired_claim_cancels_the_pending_microphone_request() -> eyre::Result<()> {
-        let mut trial = Trial::new(true).await?;
-        let audio = Arc::clone(
-            &trial
-                .microphone
-                .offer
-                .as_ref()
-                .ok_or_eyre("no microphone offer")?
-                .audio,
-        );
-        audio.awaits_claim();
-        trial.turn_on();
-        trial.go_on_to(Step::Ask).await?.send(()).ok();
-
-        audio.microphone.send_replace(MicrophoneClaim::Ready(0));
-        let first = trial.go_on_to(Step::AddToTarget).await?;
-        audio.awaits_claim();
-        audio.microphone.send_replace(MicrophoneClaim::Ready(1));
-        first.send(()).ok();
-
-        let (step, proceed) = trial.next_step().await?;
-        assert_that!(step, eq(Step::AddToTarget));
-        proceed.send(()).ok();
-        trial.go_on_to(Step::Start).await?.send(()).ok();
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn an_expired_claim_does_not_hold_the_switch_in_turning_off() -> eyre::Result<()> {
-        let mut trial = Trial::new(true).await?;
-        let audio = Arc::clone(
-            &trial
-                .microphone
-                .offer
-                .as_ref()
-                .ok_or_eyre("no offer")?
-                .audio,
-        );
-        audio.microphone.send_replace(MicrophoneClaim::Ready(0));
-        trial.turn_on();
-        trial.go_on_to(Step::Start).await?.send(()).ok();
-
-        trial.microphone.turn_off();
-        let disable = trial.go_on_to(Step::RemoveFromTarget).await?;
-        audio.awaits_claim();
-        // The service drops its reply when the claim expires.
-        assert_that!(trial.hear().await?, eq(false));
-        assert_that!(trial.microphone.light(), eq(Light::Off));
-        disable.send(()).ok();
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn turning_off_ends_the_request_before_the_device_closes() -> eyre::Result<()> {
-        let mut trial = Trial::new(true).await?;
-        let audio = Arc::clone(
-            &trial
-                .microphone
-                .offer
-                .as_ref()
-                .ok_or_eyre("no offer")?
-                .audio,
-        );
-        audio.microphone.send_replace(MicrophoneClaim::Ready(0));
-        trial.turn_on();
-        trial.go_on_to(Step::Start).await?.send(()).ok();
-
-        audio.awaits_claim();
-        trial.microphone.turn_off();
-        let close = trial.go_on_to(Step::Close).await?;
-        audio.microphone.send_replace(MicrophoneClaim::Ready(1));
-        // The new claim starts with the microphone off and needs no request from this job.
-        let next = tokio::time::timeout(Duration::from_millis(200), trial.next_step()).await;
-        close.send(()).ok();
-        assert_that!(next.is_err(), eq(true));
-        assert_that!(trial.hear().await?, eq(false));
-        assert_that!(trial.microphone.light(), eq(Light::Off));
-        Ok(())
-    }
-
     /// The target hears what is fresh, and a device that fails is closed before the window says why.
     #[tokio::test(flavor = "multi_thread")]
     async fn it_records_until_the_device_fails() -> eyre::Result<()> {
@@ -1091,9 +940,7 @@ mod tests {
         trial.answer.send(Err("Install the driver"))?;
         let offer = trial.microphone.offer.as_ref();
         let session = offer.ok_or_eyre("there is a session")?.session.clone();
-        trial
-            .microphone
-            .offer(session, Arc::default(), &mut trial.tasks);
+        trial.microphone.offer(session, &mut trial.tasks);
         trial.hear().await?;
         let MicrophoneView { switch, note, .. } = trial.microphone.view();
         assert_that!(switch, matches_pattern!(Switch::Offered(anything())));

@@ -194,7 +194,7 @@ impl Player<'_> {
 
     fn close(&mut self, reason: Option<String>, retry_at: Instant) {
         let closed = State::Closed { retry_at, reason };
-        // The driver can block while dropping the stream, so report the stop first.
+        // The driver can block while dropping the stream, so publish the new state first.
         let _previous = std::mem::replace(&mut self.state, closed);
         self.publish();
     }
@@ -294,11 +294,14 @@ impl Player<'_> {
     fn publish(&mut self) {
         let output = match (&self.allowed, &self.state) {
             (Some(Err(reason)), _) => Output::Off(reason.clone()),
-            (_, State::Open(open)) => Output::open(&open.name, &open.playout),
-            (_, State::Closed { reason, .. }) => match reason {
-                Some(reason) => Output::Silent(reason.clone()),
-                None => Output::Waiting,
-            },
+            (
+                _,
+                State::Closed {
+                    reason: Some(reason),
+                    ..
+                },
+            ) => Output::Silent(reason.clone()),
+            _ => Output::Ready,
         };
         let status = AudioStatus {
             enabled: self.settings.as_ref().and_then(|settings| settings.enabled),

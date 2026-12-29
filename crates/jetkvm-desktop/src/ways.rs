@@ -8,7 +8,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::session::Session;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -248,13 +247,6 @@ impl Switch {
             .as_ref()
             .map(|sound| Arc::clone(&sound.shared))
             .unwrap_or_default();
-        if session.kind() == Kind::Computer && (sound.is_some() || session.voice_codec().is_some())
-        {
-            audio.awaits_claim();
-            let (session, audio, window) =
-                (session.clone(), Arc::clone(&audio), self.window.clone());
-            tokio::spawn(async move { audio.own(&session, &window).await });
-        }
         self.window.tell(UserEvent::Session {
             way,
             session: session.clone(),

@@ -113,7 +113,6 @@ ipkvm-os-services --pair
 - **Without the first permission,** a viewer gets neither picture nor sound.
   Without the second one, it cannot type or click, but it still sees the screen, exchanges clipboard text and sends files.
 - **After updating OS Services,** macOS 15 or later can ask for **System Audio Recording Only** the first time the service starts.
-  It skips this request if you set [`keep-speakers-on = true`]({{< ref "/docs/settings/os-services.md#keep-speakers-on" >}}).
 - **From macOS 15 on,** macOS asks again from time to time whether the app may go on recording the screen.
   Until someone allows that at the Mac, a viewer may get no picture.
 - **If the service does not start after you sign in,** turn the app on in **System Settings → General → Login Items & Extensions**.

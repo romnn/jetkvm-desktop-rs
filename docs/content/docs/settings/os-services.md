@@ -1,7 +1,7 @@
 ---
 title: Settings of OS Services
 weight: 4
-description: "The settings file of OS Services on the other computer: file transfers, shell access, local network access, speakers and viewers that need no code."
+description: "The settings file of OS Services on the other computer: file transfers, shell access, local network access, audio and viewers that need no code."
 ---
 
 # Settings of OS Services
@@ -27,9 +27,6 @@ allow-file-copy = true
 # The local network reaches this computer too
 reachable-from-local-network = true
 
-# Keep the speakers on while a viewer plays the sound
-keep-speakers-on = true
-
 # What the output and the microphone of jetkvm-desktop use on Linux
 [audio]
 speakers = "desk-output"
@@ -47,7 +44,6 @@ laptop = "pair_u7Xc…"
 | {{< def "reachable-from-local-network" >}}reachable-from-local-network{{< /def >}} | `false` | lets paired viewers connect [from the local network]({{< ref "/docs/direct/local-network.md" >}}) too, in every network that the computer joins |
 | {{< def "allow-sound" >}}allow-sound{{< /def >}} | `true` | lets directly connected viewers hear what this computer plays |
 | {{< def "allow-microphone" >}}allow-microphone{{< /def >}} | `true` | lets programs on this computer hear a directly connected viewer's microphone when the viewer turns it on |
-| {{< def "keep-speakers-on" >}}keep-speakers-on{{< /def >}} | `false` | keeps this computer's speakers on [while the viewer plays its sound]({{< ref "/docs/use/sound-and-microphone.md#directly" >}}) |
 | {{< def "audio" >}}[audio]{{< /def >}} | the defaults when you installed them | the speakers and the microphone behind [the two devices on Linux]({{< ref "/docs/use/sound-and-microphone.md#directly-to-linux" >}}), each by its `node.name` in `pw-dump` |
 | {{< def "viewers" >}}[viewers]{{< /def >}} | none | a name and [the public key]({{< ref "/docs/direct/without-codes.md" >}}) of each viewer that needs no code |
 

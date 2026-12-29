@@ -1029,21 +1029,13 @@ impl App {
     }
 
     fn audio_controls(&self) -> controls::Controls {
-        let mut controls = controls::Controls::new(
+        controls::Controls::new(
             self.playback,
             &self.video_state,
             self.audio.status().as_ref(),
             self.muted.load(Ordering::Relaxed),
             self.microphone.view(),
-        );
-        if self.audio.speakers_playing() {
-            let note = controls.sound_note.get_or_insert_with(String::new);
-            if !note.is_empty() {
-                note.push(' ');
-            }
-            note.push_str("The other computer's speakers are still on.");
-        }
-        controls
+        )
     }
 
     /// Returns everything the side window shows, as of now.
@@ -1338,8 +1330,7 @@ impl App {
             && let Some(session) = &self.session
             && session.voice_codec().is_some()
         {
-            self.microphone
-                .offer(session.clone(), Arc::clone(&self.audio), &mut self.tasks);
+            self.microphone.offer(session.clone(), &mut self.tasks);
         }
     }
 

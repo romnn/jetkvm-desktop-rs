@@ -28,9 +28,10 @@ It is the whole design: whatever needs an exception from it is wrong.
 
 ## Who uses the computer
 
-- **The viewer claims it** when it puts the direct connection in use, for sound and microphone together, and renews that every two seconds.
-  A connection that stands by beside a JetKVM claims nothing.
-- **It ends** when the viewer lets go of it or leaves, or four seconds after the last word from it.
+- **A viewer that is connected directly uses it.**
+  There is no message for that: what the connection carries, sound, microphone or both, says what belongs to the viewer.
+  When the user chooses the JetKVM, there is no direct connection ([ADR 26](0026-one-way-to-the-target-is-in-use.md)).
+- **It ends** with the connection, or four seconds after the last word from the viewer.
 - **Neither the volume, mute nor a broken output of the viewer changes who has it.**
   Somebody who mutes a confidential call must not make the other computer play it aloud.
 - **The microphone starts off in every session,** as [ADR 31](0031-the-microphone-is-on-for-one-session.md) says.
@@ -40,8 +41,8 @@ It is the whole design: whatever needs an exception from it is wrong.
 - **Linux with PipeWire:** a module inside the sound server owns both devices and what is behind them, and OS Services lends it the connection to a viewer.
   A service that crashes gives everything back without doing anything, as the sound server sees it go.
   The module is built on the computer for its version of PipeWire.
-- **Linux with PulseAudio:** no such devices, as a module there fits one version of the server alone.
-  The viewer hears the computer, its speakers stay on, and the microphone is there while the viewer's is on.
+- **Linux without PipeWire:** no such devices.
+  The viewer hears the computer, its speakers stay on, and there is no microphone.
 - **A Mac, the microphone:** a driver of our own, as [ADR 51](0051-a-microphone-of-a-driver.md) says.
   macOS lets no driver open a real microphone, so a small program beside it passes that one on, only while something records.
 - **A Mac, the sound:** from macOS 15 on, a tap of Core Audio that mutes what it takes while somebody reads it (`CATapMutedWhenTapped`).
@@ -49,7 +50,7 @@ It is the whole design: whatever needs an exception from it is wrong.
   It needs the permission "System Audio Recording Only".
   Without that, and before macOS 15, the viewer hears the computer and its speakers stay on.
 - **A Mac with another user at the screen:** no sound and no microphone, as they would be that user's.
-- **Windows:** the viewer hears the computer, and its speakers stay on.
+- **Windows:** the viewer hears the computer, its speakers stay on, and there is no microphone.
 
 ## Consequences
 

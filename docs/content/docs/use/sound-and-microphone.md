@@ -35,26 +35,22 @@ You hear the other computer in stereo, as loud as it is there and on any output.
 A viewer that shows the computer it runs on plays nothing, as it would hear itself again and again.
 Its own microphone is never sent.
 
-On supported computers, the viewer takes over sound as soon as the direct connection comes into use.
-The other computer keeps its audio devices while the direct connection stands by.
-It gets them back when you switch to the JetKVM, leave, or the viewer stops renewing its claim for four seconds.
-If OS Services reports that the speakers are still on, **Settings** says so.
-Versions of OS Services that use playback reports take over the speakers when the viewer starts playing and give them back if the viewer loses its output.
+On supported computers, the other computer's sound and microphone belong to the viewer while it is connected directly, as far as the connection carries them.
+The other computer gets them back when the direct connection ends, when you choose the JetKVM, or four seconds after the last word from the viewer.
 
 - **On Linux,** it takes PipeWire and [two devices that you install once](#directly-to-linux).
   Without them, you hear the sound and the speakers stay on.
 - **On a Mac,** it takes macOS 15 or later and [permission to record system audio]({{< ref "/docs/direct/mac.md#set-it-up" >}}).
-- **Everywhere else,** including Windows and Linux with PulseAudio, the speakers stay on because the system cannot reliably turn them back on after a crash.
-- **Both the viewer and OS Services** must be newer than 1.0.0.
-  With an older version of either, you hear the sound and the speakers stay on.
+- **Everywhere else,** including Windows and Linux without PipeWire, the speakers stay on because the system cannot reliably turn them back on after a crash.
+- **OS Services** must be newer than 1.0.0.
+  With 1.0.0, you hear the sound and the speakers stay on.
 
 **Muting the viewer** does not turn the other computer's speakers back on.
-To keep both outputs on, set [`keep-speakers-on = true`]({{< ref "/docs/settings/os-services.md#keep-speakers-on" >}}) on the other computer.
-On Linux with the two devices, choose the speakers as the output there instead.
+On Linux with the two devices, choose the speakers as the output there to play on them.
 
 > [!WARNING]
 > Even with the viewer muted, people at the other computer may hear a private call.
-> Its speakers can stay on or come back on if capture, playback or the connection fails.
+> Its speakers can stay on or come back on if capture or the connection fails.
 
 #### What you hear
 
