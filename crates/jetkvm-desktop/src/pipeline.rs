@@ -67,6 +67,8 @@ pub struct PictureReport {
     /// The positions of the device's mouse that reach the display it shows, unless the hardware did not
     /// say which unit it came from.
     pub reach: Option<Reach>,
+    /// Only a picture that says the capture left the pointer out gets a local one.
+    pub local_pointer: bool,
     /// Only a picture with a known origin can confirm a choice.
     pub choice: Option<u32>,
 }
@@ -676,6 +678,7 @@ fn hand_out(
                     backend: decoder.backend(),
                     size: frame.size(),
                     reach: unit.as_ref().map(|unit| unit.message.reach),
+                    local_pointer: unit.as_ref().is_some_and(|unit| unit.message.local_pointer),
                     choice: unit.as_ref().and_then(|unit| unit.message.choice),
                 },
                 unit,
@@ -851,7 +854,7 @@ mod tests {
         );
     }
 
-    /// A picture of unknown origin inherits the reach but cannot confirm a display choice.
+    /// Only the reach carries over from the previous picture.
     #[gtest]
     fn an_unknown_origin_leaves_the_reach_of_the_picture_shown() {
         let left = Reach::named([0, 0, 0x3f, 0xff, 0, 0, 0x7f, 0xff]);
@@ -863,6 +866,7 @@ mod tests {
                 height: 1080,
             },
             reach,
+            local_pointer: false,
             choice: None,
         };
         for (before, new, shown) in [
@@ -874,6 +878,7 @@ mod tests {
         ] {
             let previous = PictureReport {
                 choice: Some(1),
+                local_pointer: true,
                 ..picture(before)
             };
             let after = picture(new).after(Some(previous));

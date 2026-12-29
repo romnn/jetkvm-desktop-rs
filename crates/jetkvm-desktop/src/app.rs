@@ -400,6 +400,8 @@ impl Still {
 /// What a pass of egui comes to.
 struct Pass {
     output: egui::FullOutput,
+    /// The video behind the panels, if any.
+    picture: Option<PictureReport>,
     /// What the user chose in it.
     choice: Option<Choice>,
 }
@@ -1309,12 +1311,7 @@ impl App {
     /// input.
     fn picture_at_pointer(&self) -> Option<Viewport> {
         self.shown().filter(|_| self.takes_input())?;
-        let view = self.view.as_ref()?;
-        let position = view.facts.pointer?;
-        let viewport = view.viewport()?;
-        viewport
-            .contains(position.x, position.y)
-            .then_some(viewport)
+        self.view.as_ref()?.viewport_at_pointer()
     }
 
     /// Sends a move over the picture, or anywhere in the window where any move may wake the target.
@@ -1634,7 +1631,7 @@ impl App {
         }
     }
 
-    /// The first picture, or one of another size, codec, decoder or display.
+    /// Takes the first picture and any change to what the decoder reports about it.
     fn update_picture(&mut self, picture: Result<PictureReport, TooLarge>) {
         // A picture still on its way when the target lost video cannot clear the reason shown.
         if self.picture == Some(picture) || Absence::of(&self.video_state).is_some() {
@@ -1707,9 +1704,11 @@ impl App {
             self.update_picture(uploaded.map(|()| report.after(self.shown())));
         }
         let now = Instant::now();
-        let Pass { output, choice } = self.run_pass(now)?;
-        // What the viewer asks has the window for itself, also where there is a picture on the other way.
-        let picture = self.presented().ok().filter(|_| !self.is_asking());
+        let Pass {
+            output,
+            picture,
+            choice,
+        } = self.run_pass(now)?;
         let icon = output.platform_output.cursor_icon;
         if let Some(view) = self.view.as_mut() {
             let look = picture.map(|_| Look {
@@ -1756,7 +1755,7 @@ impl App {
         if !self.is_active() {
             self.activate();
         }
-        self.show_cursor(event_loop, icon);
+        self.show_cursor(event_loop, icon, picture);
         self.conclude(event_loop, choice)
     }
 
@@ -1769,20 +1768,30 @@ impl App {
         let output = egui.run_pass(raw_input, |context| {
             choice = self.panels(context, now);
         });
-        Some(Pass { output, choice })
+        // What the viewer asks has the window for itself, also where there is a picture on the other way.
+        let picture = self.presented().ok().filter(|_| !self.is_asking());
+        Some(Pass {
+            output,
+            picture,
+            choice,
+        })
     }
 
     /// Lets egui look at its panels, and draws the window again if they changed.
     fn update_panels(&mut self, event_loop: &ActiveEventLoop) -> Option<Go> {
         let now = Instant::now();
-        let Pass { output, choice } = self.run_pass(now)?;
+        let Pass {
+            output,
+            picture,
+            choice,
+        } = self.run_pass(now)?;
         if let Some(view) = self.view.as_mut() {
             if view.passes.changed(&output, now) {
                 view.request_redraw();
             }
             let icon = output.platform_output.cursor_icon;
             view.take_undrawn(output);
-            self.show_cursor(event_loop, icon);
+            self.show_cursor(event_loop, icon, picture);
         }
         self.conclude(event_loop, choice)
     }
@@ -1808,22 +1817,27 @@ impl App {
         }
     }
 
-    /// Gives the window the target's cursor over the picture, after a pass in which egui wanted `icon`.
-    fn show_cursor(&mut self, event_loop: &ActiveEventLoop, icon: egui::CursorIcon) {
-        let picture = self.picture_at_pointer();
+    /// The picture decides who draws the pointer even before the target takes input.
+    fn show_cursor(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        icon: egui::CursorIcon,
+        picture: Option<PictureReport>,
+    ) {
         let Some(view) = &self.view else {
             return;
         };
         let egui = &view.egui;
-        let scale = picture
+        let pointer = picture
             .filter(|_| !egui.egui_wants_pointer_input())
             .and_then(|picture| {
-                let size = view.video.frame_size()?;
-                Some(f64::from(picture.width) / f64::from(size.width))
+                let viewport = view.viewport_at_pointer()?;
+                let scale = f64::from(viewport.width) / f64::from(picture.size.width);
+                Some(self.cursor.over_picture(picture.local_pointer, scale))
             });
-        let is_here = egui.input(|input| input.pointer.latest_pos().is_some());
+        let is_here = view.egui_input.is_pointer_in_window();
         self.cursor
-            .show(&view.window, event_loop, is_here.then_some(icon), scale);
+            .show(&view.window, event_loop, is_here.then_some(icon), pointer);
     }
 
     /// Does what the user chose in a pass, if anything, and shows what comes of it; returns where they want
@@ -2441,6 +2455,12 @@ impl View {
         textures_delta.clear();
     }
 
+    fn viewport_at_pointer(&self) -> Option<Viewport> {
+        let position = self.facts.pointer?;
+        self.viewport()
+            .filter(|viewport| viewport.contains(position.x, position.y))
+    }
+
     /// Returns where the picture is drawn, once a picture exists.
     fn viewport(&self) -> Option<Viewport> {
         let Viewport { width, height, .. } = self.area();
@@ -2895,12 +2915,13 @@ impl App {
                 }
             }
             WindowEvent::CursorLeft { .. } => self.scroll.reset(),
-            // A click needs no focus, unlike moves and the wheel: the one that gives the viewer the
-            // focus can arrive before the event that says so.
-            WindowEvent::MouseInput { state, button, .. }
-                if !over_panel || state == ElementState::Released =>
-            {
-                self.on_mouse_button(state, button);
+            WindowEvent::MouseInput { state, button, .. } => {
+                let local_pointer = self.shown().is_some_and(|picture| picture.local_pointer);
+                if state == ElementState::Released
+                    || (!over_panel && facts.can_press(local_pointer))
+                {
+                    self.on_mouse_button(state, button);
+                }
             }
             WindowEvent::MouseWheel { delta, .. } if !over_panel && facts.is_focused => {
                 let scale_factor = view.window.scale_factor();

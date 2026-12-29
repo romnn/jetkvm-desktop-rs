@@ -884,11 +884,6 @@ impl Session {
         pointer
     }
 
-    /// Forgets how the target's pointer looked, as it is in the picture again.
-    pub(crate) fn forget_pointer(&self) {
-        self.pointer.send_replace(pointer::Look::Unknown);
-    }
-
     pub(crate) fn record_load(&self, load: Load) {
         self.load.send_replace(Some(load));
     }

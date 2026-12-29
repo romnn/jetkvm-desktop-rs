@@ -21,6 +21,8 @@ pub struct Message {
     /// The positions of the mouse that reach the display it shows, which are all without a message, as
     /// for the HDMI input.
     pub reach: Reach,
+    /// True only when the capture left the pointer for the viewer to draw.
+    pub local_pointer: bool,
     /// How long the target took from its screen showing the picture to sending it, or `None` where
     /// nothing says so, as with OS Services up to version 1.0.0.
     pub encode: Option<Duration>,
@@ -34,7 +36,7 @@ impl Message {
     pub fn of(codec: VideoCodec, access_unit: &[u8]) -> Self {
         let fields = fields(codec, access_unit).unwrap_or_default();
         let (positions, rest) = fields.split_first_chunk().unzip();
-        // Each word has its high bit set to keep start codes out of the video.
+        // The time and choice have their high bits set to keep start codes out of the video.
         let word = |bytes| u16::from_be_bytes(bytes) & 0x7fff;
         let (time, rest) = rest.and_then(<[u8]>::split_first_chunk).unzip();
         let choice = rest
@@ -42,6 +44,8 @@ impl Message {
             .map(|&[a, b, c, d]| (u32::from(word([a, b])) << 15) | u32::from(word([c, d])));
         Self {
             reach: positions.copied().map_or(Reach::ALL, Reach::named),
+            // Older senders always set the high bit of first_x.
+            local_pointer: positions.is_some_and(|[first, ..]| first & 0x80 == 0),
             encode: time
                 .copied()
                 .map(word)
@@ -115,12 +119,38 @@ mod tests {
         ] {
             let Message {
                 reach,
+                local_pointer,
                 encode,
                 choice,
             } = Message::of(VideoCodec::H265, &unit(&fields)?);
             expect_that!(reach, eq(left));
+            expect_that!(local_pointer, eq(false));
             expect_that!(choice, none());
             expect_that!(encode, eq(expected.map(Duration::from_micros)));
+        }
+        Ok(())
+    }
+
+    /// Only the high bit of the first position changes when the capture leaves out the pointer.
+    #[gtest]
+    fn the_pointer_belongs_to_each_picture() -> googletest::Result<()> {
+        let fields = [
+            0, 0, 0xbf, 0xff, 0x80, 0, 0xff, 0xff, 0x80, 74, 0x80, 0, 0x80, 3,
+        ];
+        let h265 = unit(&fields)?;
+        let h264 = [
+            &[0, 0, 1, 6, 5, 30][..],
+            &MESSAGE,
+            &fields,
+            &[0x80, 0, 0, 1, 0x65],
+        ]
+        .concat();
+        for (codec, picture) in [(VideoCodec::H264, h264), (VideoCodec::H265, h265)] {
+            let message = Message::of(codec, &picture);
+            expect_that!(message.local_pointer, eq(true));
+            expect_that!(message.reach, eq(Reach::named(LEFT)));
+            expect_that!(message.encode, some(eq(Duration::from_micros(7400))));
+            expect_that!(message.choice, some(eq(3)));
         }
         Ok(())
     }
@@ -142,6 +172,7 @@ mod tests {
     fn a_picture_without_a_message_is_the_whole_desktop() -> googletest::Result<()> {
         let nothing = Message {
             reach: Reach::ALL,
+            local_pointer: false,
             encode: None,
             choice: None,
         };
@@ -152,6 +183,7 @@ mod tests {
         let (cut_off, _) = message.split_at(message.len() - 3);
         for unit in [
             slice.to_vec(),
+            unit(&[0, 0])?,
             MESSAGE.to_vec(),
             [cut_off, &slice, &[0x80; 8]].concat(),
             // The picture itself can have any bytes.

@@ -58,8 +58,12 @@ impl Look {
     }
 }
 
-/// Has the target leave its pointer out of the picture and report its [`Look`] to
-/// [`Session::pointer`], or draw it into the picture again; returns whether the target can.
+/// Asks the target to leave the pointer to the viewer when `drawn` is true and returns whether it can.
+///
+/// The target then reports the [`Look`] through [`Session::pointer`].
+/// With `drawn` false it draws the pointer into the picture again.
+/// The reply says nothing about pictures still on their way.
+/// Each [`Message`](crate::message::Message) says who draws the pointer for that picture.
 ///
 /// # Errors
 ///
@@ -70,12 +74,7 @@ pub async fn draw(session: &Session, drawn: bool) -> Result<bool, CallError> {
         .call("guestPointerSet", json!({"drawn": drawn}))
         .await
     {
-        Ok(_) => {
-            if !drawn {
-                session.forget_pointer();
-            }
-            Ok(true)
-        }
+        Ok(_) => Ok(true),
         Err(CallError::Rpc(RpcError {
             code: METHOD_NOT_FOUND,
             ..

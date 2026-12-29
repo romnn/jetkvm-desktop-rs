@@ -431,6 +431,7 @@ mod tests {
             backend: None,
             size: FrameSize { width, height },
             reach: Some(Reach::ALL),
+            local_pointer: false,
             choice: None,
         }
     }
