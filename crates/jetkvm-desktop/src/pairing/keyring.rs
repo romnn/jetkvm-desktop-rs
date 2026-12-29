@@ -89,7 +89,7 @@ impl Keyring {
             Err(err) => return Err(Failure::Files(err)),
         }
         // Its future is large and runs once, so it lives on the heap instead of in every caller's future.
-        let connected = Box::pin(Session::connect(options, video, audio)).await;
+        let connected = Box::pin(Session::connect_in_standby(options, video, audio)).await;
         if let Expected::Computer(Some(key)) = options.destination.expected
             && let Some(address) = options.acquaintance.proved_at.take()
         {
