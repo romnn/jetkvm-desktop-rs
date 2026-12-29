@@ -25,7 +25,7 @@ This does not concern [a direct connection]({{< ref "/docs/direct" >}}), which p
 | Built-in speakers, a sound card, HDMI or DisplayPort | yes |
 | USB speakers, headsets and sound cards | yes, unless it may be a JetKVM's |
 | Bluetooth, AirPlay, virtual and network outputs | no |
-| Intel Smart Sound on Windows | no |
+| A USB headset on Windows whose name has "Intel® Smart Sound" in it | no |
 | Sound that is not on PCI or USB on Linux, as on many ARM boards | no |
 
 After you choose another output, connect again.

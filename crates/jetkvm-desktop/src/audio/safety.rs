@@ -13,8 +13,8 @@
 //!   by a list of the attached devices.
 //!   PCI and High Definition Audio hardware can never be a JetKVM's sound card.
 //!   A USB device plays unless its own identity may be the connected JetKVM's.
-//!   Anything else gets no audio, without an override; Bluetooth, virtual, remote and Intel
-//!   Smart Sound outputs among it.
+//!   Anything else gets no audio, without an override; Bluetooth, virtual and remote outputs
+//!   among it.
 //! - [`Guard::check`], a best-effort backstop, gives no audio for the session while the
 //!   connected JetKVM may be attached to this computer, or while that cannot be told.
 //!
