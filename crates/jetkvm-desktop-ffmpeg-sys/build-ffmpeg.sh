@@ -55,7 +55,8 @@ work=$(mktemp -d "$prefix.build.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
 fetch() {
-    curl -sSfL --retry 5 -o "$work/$2" "$1"
+    # Without --retry-all-errors, curl gives up when the server resets the connection.
+    curl -sSfL --retry 5 --retry-all-errors -o "$work/$2" "$1"
     echo "$3  $work/$2" | sha256sum -c --quiet
     tar -xf "$work/$2" -C "$work"
 }
