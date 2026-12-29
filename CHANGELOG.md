@@ -70,6 +70,7 @@
   Where the time is unknown, as for a picture from HDMI, the side window now says so.
 - **Metrics** names the slow part after three consecutive latency readings over 50 ms and turns it red after three over 100 ms.
 - The latency and its warning use the same three readings. A confirmed loss of picture turns the headline red.
+- In **Metrics**, the colors for packet loss, jitter and JetKVM temperature no longer flicker near their limits.
 - **Metrics** shows the other computer's CPU usage and screen refresh rate over a direct connection to OS Services newer than 1.0.0. CPU readings expire three seconds after the viewer asks for them.
 - **The way of the picture:** the side window draws which way it takes, directly or through a JetKVM with HDMI or
   USB, over the local network or over Tailscale, there also whether through the internet or a relay.

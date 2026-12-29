@@ -646,10 +646,19 @@ mod tests {
     /// The picture can arrive before the first round trip gives us a latency.
     #[gtest]
     fn only_temperature_can_warn_before_the_first_latency() {
-        let now = Instant::now();
+        let mut now = Instant::now();
         let mut snapshot = preview::snapshot(State::Overheating, now);
         snapshot.history = History::default();
-        for temperature in [None, Some(84.0)] {
+        let mut view = View::new();
+        // The counter still shows 77 °C when the third hot reading arrives.
+        for (temperature, red) in [
+            (Some(77.0), vec![]),
+            (Some(84.0), vec![]),
+            (Some(84.0), vec![]),
+            (Some(84.0), vec!["High JetKVM temperature", "77°C"]),
+            (None, vec![]),
+        ] {
+            now += Duration::from_secs(1);
             snapshot.history.push(
                 now,
                 Values {
@@ -657,10 +666,10 @@ mod tests {
                     ..Values::default()
                 },
             );
-            let texts = texts_of(&snapshot, Tab::Metrics, now);
+            let shapes = shapes_in(&mut view, &snapshot, now);
+            let texts: Vec<_> = shapes.iter().filter_map(text_in_sight).collect();
             expect_that!(texts, not(contains(eq("Normal"))));
-            let hot = texts.iter().any(|text| text == "High JetKVM temperature");
-            expect_that!(hot, eq(temperature.is_some()));
+            expect_that!(red_texts(&shapes), eq(&red));
         }
     }
 
@@ -743,6 +752,30 @@ mod tests {
             let said = texts.iter().filter(|text| *text == "CPU").count();
             expect_that!(said, eq(loads), "{state:?}");
             expect_that!(texts, contains(eq(rate)), "{state:?}");
+        }
+    }
+
+    /// Both averages cross their limits and back while the counters hold their first values.
+    #[gtest]
+    fn cpu_colors_stay_with_the_numbers() {
+        let mut now = Instant::now();
+        let mut snapshot = preview::snapshot(State::Normal, now);
+        snapshot.history = History::default();
+        let mut view = View::new();
+        for (cpu, target_load) in [(45.0, 92.0), (59.0, 85.0), (39.0, 98.0)] {
+            now += Duration::from_secs(1);
+            snapshot.history.push(
+                now,
+                Values {
+                    cpu: Some(cpu),
+                    target_load: Some(target_load),
+                    ..Values::default()
+                },
+            );
+            let shapes = shapes_in(&mut view, &snapshot, now);
+            let texts: Vec<_> = shapes.iter().filter_map(text_in_sight).collect();
+            expect_that!(texts, contains(eq("45%")));
+            expect_that!(red_texts(&shapes), elements_are![eq("92%")]);
         }
     }
 

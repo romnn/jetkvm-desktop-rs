@@ -71,7 +71,7 @@ If any of the three readings lacks an encode time, the viewer leaves encoding ou
 | **Slow encoder** | capturing and encoding add the most delay | [the other computer](#when-the-other-computer-is-slow) |
 | **Slow network** | the network adds the most delay | [the network](#when-the-network-is-slow) |
 | **Slow decoder** | decoding and drawing add the most delay | [your computer](#when-your-computer-is-slow) |
-| **High JetKVM temperature** | the JetKVM is over 78 °C | [the JetKVM](#when-the-jetkvm-is-busy) |
+| **High JetKVM temperature** | three viewer samples in a row over [78 °C](#each-number) | [the JetKVM](#when-the-jetkvm-is-busy) |
 
 ### To the right of the latency
 
@@ -115,6 +115,12 @@ A TV that plays the picture is at the right end.
 
 Click a number to see its graph.
 Encode and decode have no limit of their own, as [the whole latency](#the-latency) decides, and a long round trip is normal from far away.
+
+The viewer samples **Jitter**, **Loss** and **Temperature** once a second.
+Each turns red after three samples in a row over its limit.
+The JetKVM reports every 15 seconds, so one temperature report can count for all three samples.
+Red clears when the last three samples average 15% or more below the limit.
+That means 4.25 ms or less for jitter, 0.85% or less for loss and 66.3 °C or less for temperature.
 
 **The name of the other computer,** while OS Services captures the picture there:
 
