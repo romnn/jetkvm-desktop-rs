@@ -102,10 +102,13 @@ direct = "office"
 cipher = "aes256-gcm"
 ```
 
-- **The viewer takes nothing weaker** than what you choose.
-  It does not connect where the other side has nothing that strong, and [says so]({{< ref "/docs/help/troubleshooting.md#no-encryption-with-aes256-gcm-came-about" >}}).
+- **The viewer takes nothing weaker** than what you choose, and does not connect where the other side has nothing that strong.
 - **OS Services needs no setting for it,** but for `aes256-gcm` a version after 1.0.0.
-- **The stream to [a TV]({{< ref "/docs/use/tv.md" >}})** has an encryption of its own, which this does not change.
+  When a direct connection does not come about, [the viewer says so]({{< ref "/docs/help/troubleshooting.md#aes256-gcm-needs-os-services-newer-than-100-there" >}}).
+- **`--cipher`** counts before the settings file, also for [a shell]({{< ref "/docs/use/terminal.md" >}}) and [power]({{< ref "/docs/jetkvm/power.md#from-a-terminal-or-a-script" >}}), as in `jetkvm-desktop machine terminal office --cipher aes256-gcm`.
+- **It ends at the viewer.**
+  What goes on to [a TV]({{< ref "/docs/use/tv.md" >}}) is encrypted as AirPlay, Google Cast or Moonlight do it, whatever you choose here.
+  The sound for an older AirPlay receiver may not be encrypted at all.
 
 ## Environment variables
 

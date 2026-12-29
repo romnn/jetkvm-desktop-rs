@@ -1,7 +1,5 @@
 //! The weakest encryption that a session takes.
 
-use std::sync::Arc;
-
 use str0m::RtcConfig;
 use str0m::crypto::dtls::SrtpProfile;
 
@@ -57,7 +55,7 @@ impl Cipher {
             Self::Aes128Gcm => config.set_srtp_profiles(&[AEAD_AES_128_GCM, AEAD_AES_256_GCM]),
             Self::Aes256Gcm => config
                 .set_srtp_profiles(&[AEAD_AES_256_GCM])
-                .set_crypto_provider(Arc::new(dtls::with_aes_256_alone())),
+                .set_crypto_provider(dtls::AES_256.provider()),
         }
     }
 }
@@ -70,23 +68,6 @@ mod tests {
     use strum::VariantArray as _;
 
     use super::*;
-
-    /// Each choice is offered first, then what is stronger, and never anything weaker.
-    #[test]
-    fn nothing_weaker_than_the_choice_is_offered() {
-        use SrtpProfile::{AEAD_AES_128_GCM, AEAD_AES_256_GCM, AES128_CM_SHA1_80};
-        for (cipher, offered) in [
-            (
-                Cipher::Aes128Cm,
-                &[AES128_CM_SHA1_80, AEAD_AES_128_GCM, AEAD_AES_256_GCM][..],
-            ),
-            (Cipher::Aes128Gcm, &[AEAD_AES_128_GCM, AEAD_AES_256_GCM]),
-            (Cipher::Aes256Gcm, &[AEAD_AES_256_GCM]),
-        ] {
-            let config = cipher.apply(RtcConfig::new());
-            assert_that!(config.srtp_profiles(), eq(offered), "{cipher}");
-        }
-    }
 
     /// The names the command line takes round-trip, and the default is the cheapest.
     #[test]

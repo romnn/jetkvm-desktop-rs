@@ -357,9 +357,10 @@ impl CloseReason {
                 NO_CODE => return Self::NoCode,
                 _ => {}
             }
-            // OS Services ends with this code and a sentence for the user.
+            // OS Services ends with this code and a sentence for the user, but passes on an error of str0m.
             let reason = one_line(reason);
-            if *code == CloseCode::Error && !reason.is_empty() {
+            let is_sentence = !reason.is_empty() && !reason.starts_with("DTLS error");
+            if *code == CloseCode::Error && is_sentence {
                 return Self::Disconnected(reason);
             }
         }
@@ -1126,7 +1127,7 @@ impl Peer {
         let reason = self
             .drive(&mut socket, &udp, &mut commands, &mut buffer)
             .await;
-        let reason = self.explain(reason);
+        let reason = self.with_advice(reason);
         // Nothing the session has not sent yet goes out on its way out, such as a queued
         // power action that the flushes releasing held keys would otherwise write.
         self.calls.fail_unsent();
@@ -1413,23 +1414,20 @@ impl Peer {
         Ok(())
     }
 
-    /// Returns why the session ended, in words that help the user when no encryption came about.
+    /// Adds to the `reason` what AES-256 needs, if the encryption was being set up then.
     ///
-    /// Neither side can tell the other what it lacks: OS Services 1.0.0, which has no AES-256, closes signaling
-    /// with an error of its DTLS library.
-    /// The default leaves nothing out that a device could need.
-    fn explain(&self, reason: CloseReason) -> CloseReason {
+    /// Nobody can tell whether that is why: OS Services 1.0.0 ends with an error of its DTLS library, and a
+    /// network can break off in the same moment.
+    fn with_advice(&self, reason: CloseReason) -> CloseReason {
         match reason {
-            CloseReason::Disconnected(cause)
-                if self.is_securing && self.cipher != Cipher::default() =>
+            CloseReason::Disconnected(reason)
+                if self.is_securing
+                    && self.kind == Kind::Computer
+                    && self.cipher == Cipher::Aes256Gcm =>
             {
-                tracing::info!(%cause, cipher = %self.cipher, "no encryption came about");
-                let outdated = match self.kind {
-                    Kind::Computer => "OS Services there",
-                    Kind::JetKvm => "the JetKVM",
-                };
                 CloseReason::Disconnected(format!(
-                    "no encryption with {} came about. Update {outdated}, or choose another `cipher`",
+                    "{reason}. The encryption was being set up, and {} needs OS Services newer than \
+                     1.0.0 there",
                     self.cipher
                 ))
             }
@@ -2320,13 +2318,17 @@ mod tests {
     use super::*;
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as BASE64;
+    use dimpl::crypto::Dtls12CipherSuite;
+    use futures_util::future::join_all;
     use googletest::prelude::*;
-    use jetkvm_desktop_device::{Device, DeviceOptions};
+    use jetkvm_desktop_device::{Computer, Device, DeviceOptions};
     use jetkvm_desktop_pairing::service::{Connection, Message as First};
     use jetkvm_desktop_pairing::{KeyPair, Read};
     use serde_json::json;
     use std::convert::Infallible;
     use std::net::Ipv4Addr;
+    use str0m::RtcConfig;
+    use str0m::crypto::dtls::SrtpProfile;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
@@ -2442,6 +2444,71 @@ mod tests {
         let _connected = tokio::time::timeout(SETUP_STEP_TIMEOUT / 2, connected).await??;
         expect_that!(device.accept().await, some(anything()));
         Ok(())
+    }
+
+    /// Connects to a stand-in that takes only this `srtp` for the media and this `dtls` for the data channels, and
+    /// returns why that failed, or `None` once it takes input.
+    async fn refusal(
+        computer: Option<Computer>,
+        cipher: Cipher,
+        srtp: SrtpProfile,
+        dtls: &'static dtls::Only,
+    ) -> googletest::Result<Option<String>> {
+        let webrtc = RtcConfig::new().set_srtp_profiles(&[srtp]);
+        let device = Device::start(DeviceOptions {
+            computer,
+            webrtc: webrtc.set_crypto_provider(dtls.provider()),
+            ..DeviceOptions::default()
+        })
+        .await?;
+        let mut options = options(device.address().to_string().parse()?, None);
+        options.cipher = cipher;
+        options.acquaintance.own = Some(Arc::new(KeyPair::generate()));
+        options.acquaintance.known.extend(device.key());
+        let (video, _) = std::sync::mpsc::sync_channel(1);
+        let (_session, mut events) = Session::connect(&mut options, video, None).await?;
+        loop {
+            match events.recv().await.or_fail()? {
+                SessionEvent::Connected => {}
+                SessionEvent::InputReady => return Ok(None),
+                SessionEvent::Closed(reason) => return Ok(Some(reason.to_string())),
+            }
+        }
+    }
+
+    /// The media and the data channels have a cipher each, and a device that has only a weaker one than the
+    /// settings ask for, for either of them, is not connected to.
+    #[gtest]
+    #[tokio::test]
+    async fn nothing_weaker_than_the_cipher_connects() -> googletest::Result<()> {
+        use Cipher::{Aes128Cm, Aes128Gcm, Aes256Gcm};
+        use SrtpProfile::{AEAD_AES_128_GCM, AEAD_AES_256_GCM, AES128_CM_SHA1_80};
+        static DTLS_128: dtls::Only = dtls::Only(Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256);
+        let cases = [
+            (Aes256Gcm, AEAD_AES_256_GCM, &dtls::AES_256, true),
+            (Aes256Gcm, AEAD_AES_128_GCM, &DTLS_128, false),
+            (Aes256Gcm, AEAD_AES_256_GCM, &DTLS_128, false),
+            (Aes128Gcm, AES128_CM_SHA1_80, &DTLS_128, false),
+            (Aes128Cm, AES128_CM_SHA1_80, &DTLS_128, true),
+            (Aes128Cm, AEAD_AES_128_GCM, &DTLS_128, true),
+        ];
+        // A viewer waits 10 seconds for a JetKVM that has no cipher suite for it, so they all wait at once.
+        let check = async |(cipher, srtp, dtls, connects)| -> googletest::Result<()> {
+            for computer in [None, Some(Computer::default())] {
+                let is_computer = computer.is_some();
+                let refusal = refusal(computer, cipher, srtp, dtls).await?;
+                let case = format!("{cipher}, {srtp:?}, {dtls:?}, {is_computer}");
+                expect_that!(refusal.is_none(), eq(connects), "{case}");
+                // Only for a computer is it known what has to be newer.
+                let needs = "aes256-gcm needs OS Services newer than 1.0.0 there";
+                let says_so = refusal.is_some_and(|reason| reason.ends_with(needs));
+                let is_known = is_computer && !connects && cipher == Aes256Gcm;
+                expect_that!(says_so, eq(is_known), "{case}");
+            }
+            Ok(())
+        };
+        let outcomes = join_all(cases.map(check)).await;
+        outcomes.into_iter().collect()
     }
 
     /// What a client offered a device.

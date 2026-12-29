@@ -114,7 +114,7 @@ struct Options {
     scaling: Option<Scaling>,
     /// The weakest encryption to take, for everything that goes over the connection: `aes128-cm`, the
     /// default and the cheapest for a JetKVM, `aes128-gcm`, or `aes256-gcm`, the strongest.
-    #[arg(long)]
+    #[arg(long, global = true)]
     cipher: Option<Cipher>,
     /// Leaves the target's audio out, and the microphone with it: the client asks the device for
     /// neither, and looks at no sound device.
@@ -294,7 +294,11 @@ fn run(mut options: Options) -> eyre::Result<()> {
         println!("{}", Folder::of_user()?.key()?.public());
         return Ok(());
     }
-    let config = Config::read(options.config.take(), Folder::of_user()?)?;
+    let config = Config::read(
+        options.config.take(),
+        Folder::of_user()?,
+        &options.settings(),
+    )?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .thread_name("network")
@@ -317,18 +321,22 @@ fn run(mut options: Options) -> eyre::Result<()> {
 }
 
 impl Options {
-    /// What the viewer is started with: the command line, or else these `settings` from the file.
-    fn preferences(&self, settings: Settings, config: &Config) -> eyre::Result<Preferences> {
-        // A file that was only found may be someone else's, who must not get at the user's secrets.
-        let trusted = !config.found_locally;
-        let login_allowed = self.mqtt_broker.is_some() || trusted;
-        let chosen = Settings {
+    /// What can stand in the settings file too.
+    fn settings(&self) -> Settings {
+        Settings {
             scaling: self.scaling,
             software_decoding: self.software_decoding.then_some(true),
             cipher: self.cipher,
             mqtt_broker: self.mqtt_broker.clone(),
             ..Settings::default()
-        };
+        }
+    }
+
+    /// What the viewer is started with, by the `settings` of its target.
+    fn preferences(&self, settings: Settings, config: &Config) -> eyre::Result<Preferences> {
+        // A file that was only found may be someone else's, who must not get at the user's secrets.
+        let trusted = !config.found_locally;
+        let login_allowed = self.mqtt_broker.is_some() || trusted;
         let Settings {
             scaling,
             audio,
@@ -340,7 +348,7 @@ impl Options {
             side_window,
             tv,
             share_clipboard_passwords,
-        } = chosen.or(settings);
+        } = settings;
         let share_clipboard_passwords = share_clipboard_passwords.unwrap_or(false);
         if share_clipboard_passwords && !trusted {
             tracing::warn!(
@@ -502,6 +510,7 @@ fn event_loop() -> eyre::Result<EventLoop<UserEvent>> {
 mod tests {
     use super::*;
     use googletest::prelude::*;
+    use indoc::indoc;
 
     /// The settings file can be named before a subcommand as well as after it.
     #[gtest]
@@ -514,6 +523,35 @@ mod tests {
         ] {
             let options = Options::try_parse_from([&["jetkvm-desktop"], arguments].concat())?;
             expect_that!(options.config, some(eq("file.toml")), "{arguments:?}");
+        }
+        Ok(())
+    }
+
+    /// The cipher on the command line counts before that of a connection, for the window and for every command.
+    #[gtest]
+    fn the_cipher_goes_with_every_command() -> eyre::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("config.toml");
+        let text = indoc! {r#"
+            [connections.office]
+            address = "jetkvm"
+            cipher = "aes128-gcm"
+        "#};
+        std::fs::write(&path, text)?;
+        let strongest = ["--cipher", "aes256-gcm"].as_slice();
+        let terminal = ["machine", "terminal", "office"].as_slice();
+        for (arguments, cipher) in [
+            (terminal.to_vec(), Cipher::Aes128Gcm),
+            ([strongest, terminal].concat(), Cipher::Aes256Gcm),
+            ([terminal, strongest].concat(), Cipher::Aes256Gcm),
+            ([strongest, &["office"]].concat(), Cipher::Aes256Gcm),
+        ] {
+            let options = [&["jetkvm-desktop"], arguments.as_slice()].concat();
+            let options = Options::try_parse_from(options)?;
+            let data = Folder::for_test(folder.path());
+            let config = Config::read(Some(path.clone()), data, &options.settings())?;
+            let settings = config.find("office")?.settings;
+            expect_that!(settings.cipher, some(eq(cipher)), "{arguments:?}");
         }
         Ok(())
     }
@@ -549,10 +587,11 @@ mod tests {
             ("share-clipboard-passwords = true", true, false),
         ] {
             std::fs::write(&path, text)?;
-            let mut config = Config::read(Some(path.clone()), Folder::for_test(folder.path()))?;
+            let options = Options::try_parse_from(["jetkvm-desktop"])?;
+            let data = Folder::for_test(folder.path());
+            let mut config = Config::read(Some(path.clone()), data, &options.settings())?;
             config.found_locally = found_locally;
             let settings = config.find("192.168.1.50")?.settings;
-            let options = Options::try_parse_from(["jetkvm-desktop"])?;
             let preferences = options.preferences(settings, &config)?;
             expect_that!(
                 preferences.share_clipboard_passwords,

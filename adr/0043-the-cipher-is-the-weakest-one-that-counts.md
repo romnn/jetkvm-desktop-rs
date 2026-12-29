@@ -32,9 +32,12 @@ The default has to stay the cheapest (ADR 9), and no older release may lose its 
 - The client makes the DTLS of str0m itself for that one suite, in `session/dtls.rs`.
   str0m passes no suites on to dimpl, and the provider that dimpl takes from the process would count for every
   session in it.
-- Where the DTLS handshake fails with another cipher than the default, the reason that the user sees is that no
-  encryption came about, with what to update.
-  The viewer goes on trying, as a network that breaks off in that moment looks the same.
+- The command line and the settings file are resolved in one place, `Config`, into the settings of a target.
+  The window and the `machine` commands take the cipher of a session from there.
+- Where a direct connection ends while DTLS is being set up, the viewer adds to the reason that `aes256-gcm` needs
+  OS Services newer than 1.0.0 there.
+  It does not say that this is the reason, and goes on trying, as a network that breaks off in that moment looks
+  the same.
 
 ## What was left out
 
@@ -51,6 +54,7 @@ The default has to stay the cheapest (ADR 9), and no older release may lose its 
 ## Consequences
 
 - A choice can fail the connection: OS Services 1.0.0 has no AES-256 for the media.
+- The setting ends at the viewer: what goes on to a TV is encrypted as AirPlay, Google Cast or Moonlight do it.
 - A JetKVM offers all three to the client, so each choice works there.
   Firmware 0.5.12 has used each for the media.
   AES-256 for DTLS was tried with pion 4.2.1, the library of the firmware, and not on a device.
@@ -62,5 +66,5 @@ The default has to stay the cheapest (ADR 9), and no older release may lose its 
 ## References
 
 - `crates/jetkvm-desktop-client/src/session/cipher.rs` and `dtls.rs`
-- `the_cipher_counts_for_all_that_is_sent` in `crates/jetkvm-desktop-client/tests/device.rs`
+- `nothing_weaker_than_the_cipher_connects` in `crates/jetkvm-desktop-client/src/session/mod.rs`
 - `fn peer` in `src/direct/viewer.rs` of [OS Services](https://github.com/romnn/os-services)

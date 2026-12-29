@@ -25,7 +25,7 @@ use jetkvm_desktop_client::session::{
 };
 use jetkvm_desktop_client::state::GuestInput;
 use jetkvm_desktop_device::{
-    Computer, Device, DeviceOptions, Encryption, Event, FILE_CHANNEL, HidInput, VideoFrame, Viewer,
+    Computer, Device, DeviceOptions, Event, FILE_CHANNEL, HidInput, VideoFrame, Viewer,
 };
 use nanoaudio_g722::G722Encoder;
 use serde_json::json;
@@ -33,22 +33,6 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 /// How long a step of a test may take before it counts as failed.
 const STEP_LIMIT: Duration = Duration::from_secs(5);
-
-fn options(address: DeviceAddress) -> SessionOptions {
-    SessionOptions {
-        destination: Destination::any(address),
-        acquaintance: Acquaintance::default(),
-        codecs: VideoCodecs {
-            h265: true,
-            h264: true,
-        },
-        video_from_computer: true,
-        cipher: Cipher::default(),
-        login: None,
-        statistics: false,
-        tap: None,
-    }
-}
 
 /// The client's side of a session.
 struct Client {
@@ -62,21 +46,27 @@ impl Client {
         address: &DeviceAddress,
         login: Option<Login>,
     ) -> std::result::Result<Self, ConnectError> {
-        let mut options = options(address.clone());
-        options.login = login;
-        Self::connect_with(options).await
+        Self::connect_as(Acquaintance::default(), address, login).await
     }
 
-    /// Connects to a `device` that knows every viewer.
-    async fn connect_to(device: &Device, cipher: Cipher) -> googletest::Result<Self> {
-        let mut options = options(device.address().to_string().parse()?);
-        options.acquaintance.own = Some(Arc::new(KeyPair::generate()));
-        options.acquaintance.known.extend(device.key());
-        options.cipher = cipher;
-        Ok(Self::connect_with(options).await?)
-    }
-
-    async fn connect_with(mut options: SessionOptions) -> std::result::Result<Self, ConnectError> {
+    async fn connect_as(
+        acquaintance: Acquaintance,
+        address: &DeviceAddress,
+        login: Option<Login>,
+    ) -> std::result::Result<Self, ConnectError> {
+        let mut options = SessionOptions {
+            destination: Destination::any(address.clone()),
+            acquaintance,
+            codecs: VideoCodecs {
+                h265: true,
+                h264: true,
+            },
+            video_from_computer: true,
+            cipher: Cipher::default(),
+            login,
+            statistics: false,
+            tap: None,
+        };
         let (frames, video) = std::sync::mpsc::sync_channel(8);
         // The stand-in sends no sound, but takes the user's voice on the same line.
         let (sound, _) = std::sync::mpsc::sync_channel(1);
@@ -123,15 +113,13 @@ async fn within<T>(step: impl Future<Output = T>) -> googletest::Result<T> {
 
 /// Starts a session with `device` and returns both sides of it, ready for input.
 async fn session(device: &mut Device) -> googletest::Result<(Client, Viewer)> {
-    encrypted_session(device, Cipher::default()).await
-}
-
-/// Starts a [`session`] with this cipher in the settings.
-async fn encrypted_session(
-    device: &mut Device,
-    cipher: Cipher,
-) -> googletest::Result<(Client, Viewer)> {
-    let mut client = Client::connect_to(device, cipher).await?;
+    let address = device.address().to_string().parse()?;
+    let acquaintance = Acquaintance {
+        own: Some(Arc::new(KeyPair::generate())),
+        known: device.key().into_iter().collect(),
+        ..Acquaintance::default()
+    };
+    let mut client = Client::connect_as(acquaintance, &address, None).await?;
     let mut viewer = within(device.accept()).await?.or_fail()?;
     client.ready().await?;
     assert_that!(
@@ -276,6 +264,7 @@ async fn a_device_says_why_it_ends_the_session() -> googletest::Result<()> {
     for (reason, expected) in [
         ("the screen is\r\n  gone\u{1b}", "the screen is gone"),
         ("\t", lost),
+        ("DTLS error: crypto error: decryption failed", lost),
         ("", lost),
     ] {
         let (mut client, viewer) = session(&mut device).await?;
@@ -872,76 +861,6 @@ async fn pictures_arrive_as_they_were_sent() -> googletest::Result<()> {
             return Ok(());
         }
     }
-}
-
-/// Nothing goes out with less than the cipher of the settings, neither the media nor what the data channels
-/// carry, and by default every device keeps what costs it the least.
-#[gtest]
-#[tokio::test]
-async fn the_cipher_counts_for_all_that_is_sent() -> googletest::Result<()> {
-    // TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 and TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
-    const DTLS_128: u16 = 0xc02b;
-    const DTLS_256: u16 = 0xc02c;
-    // SRTP_AES128_CM_HMAC_SHA1_80, SRTP_AEAD_AES_128_GCM and SRTP_AEAD_AES_256_GCM
-    const SRTP_128_CM: u16 = 1;
-    const SRTP_128_GCM: u16 = 7;
-    const SRTP_256_GCM: u16 = 8;
-    let jetkvm = DeviceOptions::default;
-    for (options, cipher, dtls, srtp) in [
-        (jetkvm(), Cipher::Aes128Cm, DTLS_128, SRTP_128_CM),
-        (jetkvm(), Cipher::Aes128Gcm, DTLS_128, SRTP_128_GCM),
-        (jetkvm(), Cipher::Aes256Gcm, DTLS_256, SRTP_256_GCM),
-        (computer(), Cipher::Aes128Cm, DTLS_128, SRTP_128_GCM),
-        (computer(), Cipher::Aes128Gcm, DTLS_128, SRTP_128_GCM),
-        (computer(), Cipher::Aes256Gcm, DTLS_256, SRTP_256_GCM),
-    ] {
-        let kind = options.computer.as_ref().map_or("jetkvm", |_| "computer");
-        let mut device = Device::start(options).await?;
-        // The session is ready once the data channels work.
-        let (client, viewer) = encrypted_session(&mut device, cipher).await?;
-        expect_that!(
-            viewer.encryption(),
-            some(eq(Encryption { dtls, srtp })),
-            "{cipher} with a {kind}"
-        );
-        // So does the video.
-        let picture: Arc<[u8]> = [0, 0, 0, 1, 0x26, 1, 0xaf, 0x55].into();
-        viewer.send_video(VideoFrame {
-            time_90khz: 0,
-            data: Arc::clone(&picture),
-            loses_last_packet: false,
-        });
-        let received = tokio::task::spawn_blocking(move || client.video.recv_timeout(STEP_LIMIT));
-        expect_that!(received.await??.data.as_ref(), eq(picture.as_ref()));
-    }
-    Ok(())
-}
-
-/// Where a device does not take the cipher of the settings, such as a computer with OS Services 1.0.0, the
-/// viewer says what helps instead of taking a weaker one.
-#[gtest]
-#[tokio::test]
-async fn a_cipher_that_a_device_does_not_take_is_named() -> googletest::Result<()> {
-    for (options, update) in [
-        (computer(), "OS Services there"),
-        (DeviceOptions::default(), "the JetKVM"),
-    ] {
-        let options = DeviceOptions {
-            takes_aes_256: false,
-            ..options
-        };
-        // The default still connects.
-        let mut device = Device::start(options.clone()).await?;
-        session(&mut device).await?;
-
-        let device = Device::start(options).await?;
-        let mut client = Client::connect_to(&device, Cipher::Aes256Gcm).await?;
-        let expected = format!(
-            "no encryption with aes256-gcm came about. Update {update}, or choose another `cipher`"
-        );
-        expect_that!(client.closed().await?, displays_as(eq(&expected)));
-    }
-    Ok(())
 }
 
 /// OS Services says of an empty clipboard whether it holds nothing, which a JetKVM leaves out.

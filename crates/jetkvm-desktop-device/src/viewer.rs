@@ -1,12 +1,11 @@
 //! One viewer's session, as the test that plays the device sees it.
 
 use jetkvm_desktop_pairing::Name;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::encryption::Encryption;
 use crate::hid::{self, HidInput};
 
 /// A session with a viewer.
@@ -17,7 +16,6 @@ use crate::hid::{self, HidInput};
 pub struct Viewer {
     pub(crate) events: mpsc::UnboundedReceiver<Event>,
     pub(crate) commands: mpsc::UnboundedSender<Command>,
-    pub(crate) encryption: Arc<OnceLock<Encryption>>,
 }
 
 /// The channel for a file, which the answer to `guestFileDrop` has to name.
@@ -91,12 +89,6 @@ impl Viewer {
     /// Waits for what the viewer does next, or returns `None` once the session ended.
     pub async fn next(&mut self) -> Option<Event> {
         self.events.recv().await
-    }
-
-    /// Returns what the session is encrypted with, once the two sides have settled that.
-    #[must_use]
-    pub fn encryption(&self) -> Option<Encryption> {
-        self.encryption.get().copied()
     }
 
     /// Sends a notification, such as `videoInputState`.

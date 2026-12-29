@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -15,11 +15,10 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use str0m::change::SdpOffer;
 use str0m::channel::{ChannelData, ChannelId};
-use str0m::crypto::dtls::SrtpProfile;
 use str0m::format::{Codec, PayloadParams};
 use str0m::media::{Frequency, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
-use str0m::{Candidate, Input, Output, Rtc};
+use str0m::{Candidate, Input, Output, Rtc, RtcConfig};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tokio_tungstenite::WebSocketStream;
@@ -32,7 +31,6 @@ use tokio_tungstenite::tungstenite::{self, Message};
 
 use crate::DeviceOptions;
 use crate::computer::{Gate, Refusal};
-use crate::encryption::Encryption;
 use crate::hid::{HANDSHAKE, HidInput};
 use crate::login::Lock;
 use crate::viewer::{Call, Command, Event, FILE_CHANNEL, VideoFrame, Viewer, VoicePacket};
@@ -63,7 +61,7 @@ pub(crate) struct Seat {
     pub(crate) gate: Option<Gate>,
     version: String,
     overtakes: bool,
-    takes_aes_256: bool,
+    webrtc: RtcConfig,
 }
 
 impl Seat {
@@ -74,7 +72,7 @@ impl Seat {
             gate: options.computer.clone().map(Gate::new),
             version: options.version.clone(),
             overtakes: options.overtakes,
-            takes_aes_256: options.takes_aes_256,
+            webrtc: options.webrtc.clone(),
         }
     }
 
@@ -103,11 +101,9 @@ impl Seat {
         {
             tracing::debug!("the viewer before has already left");
         }
-        let encryption = Arc::default();
         let viewer = Viewer {
             events,
             commands: commands.clone(),
-            encryption: Arc::clone(&encryption),
         };
         if self.entered.send(viewer).is_err() {
             tracing::debug!("the device was dropped");
@@ -116,7 +112,6 @@ impl Seat {
             events: events_out,
             commands: commands_in,
             answers: commands,
-            encryption,
         }
     }
 }
@@ -135,7 +130,6 @@ struct Link {
     commands: mpsc::UnboundedReceiver<Command>,
     /// For the answers of the calls.
     answers: mpsc::UnboundedSender<Command>,
-    encryption: Arc<OnceLock<Encryption>>,
 }
 
 /// Lets a viewer in and serves its session until one of them ends it.
@@ -188,16 +182,9 @@ pub(crate) async fn serve(stream: TcpStream, lock: Arc<Lock>, seat: &Seat) -> ey
         },
         _ => None,
     };
-    // OS Services takes the cheapest one for a computer that it can, and the firmware leaves the choice to the
-    // viewer.
-    let mut srtp_profiles = match seat.gate {
-        Some(_) => vec![SrtpProfile::AEAD_AES_128_GCM, SrtpProfile::AEAD_AES_256_GCM],
-        None => SrtpProfile::ALL.to_vec(),
-    };
-    srtp_profiles.retain(|profile| seat.takes_aes_256 || *profile != SrtpProfile::AEAD_AES_256_GCM);
     let mut rtc = Box::new(
-        Rtc::builder()
-            .set_srtp_profiles(&srtp_profiles)
+        seat.webrtc
+            .clone()
             // A viewer hears of it this often even while it sends no video, as from OS Services.
             .set_rtcp_report_interval_video(Duration::from_millis(250))
             .clear_codecs()
@@ -394,7 +381,6 @@ impl Session {
     }
 
     fn receive(&mut self, packet: &[u8], source: SocketAddr) -> eyre::Result<()> {
-        self.look_for_encryption(packet);
         let packet = Receive {
             proto: Protocol::Udp,
             source,
@@ -406,13 +392,6 @@ impl Session {
         Ok(())
     }
 
-    /// Remembers what a `ServerHello` in `packet` says, whichever of the two sides is the server.
-    fn look_for_encryption(&self, packet: &[u8]) {
-        if let Some(encryption) = Encryption::of_server_hello(packet) {
-            self.link.encryption.get_or_init(|| encryption);
-        }
-    }
-
     /// Sends everything that can go out, and returns when to look again.
     async fn flush(&mut self) -> eyre::Result<Instant> {
         loop {
@@ -420,7 +399,6 @@ impl Session {
                 match self.rtc.poll_output()? {
                     Output::Timeout(wake) => break wake,
                     Output::Transmit(packet) => {
-                        self.look_for_encryption(&packet.contents);
                         let incomplete = self.incomplete;
                         if !incomplete.is_some_and(|time| ends_picture(&packet.contents, time)) {
                             self.udp

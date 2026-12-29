@@ -134,6 +134,18 @@ impl Contents {
         Ok(Self::parse(&text)?)
     }
 
+    /// Puts what the `command_line` says before the settings of every connection.
+    fn after(mut self, command_line: &Settings) -> Self {
+        let connections = self.connections.values_mut();
+        for settings in connections
+            .map(|connection| &mut connection.settings)
+            .chain([&mut self.settings])
+        {
+            *settings = command_line.clone().or(std::mem::take(settings));
+        }
+        self
+    }
+
     fn parse(text: &str) -> Result<Self, Error> {
         Document::parse(text)
             .map_err(Error::from)
@@ -311,11 +323,11 @@ pub struct Config {
     keyring: Keyring,
 }
 
-/// What a name, an address or an entry of the list stands for: whom to connect to, and what the settings
-/// file says for it.
+/// What a name, an address or an entry of the list stands for: whom to connect to, and with what settings.
 #[derive(Debug, Clone)]
 pub struct Target {
     pub route: Route,
+    /// What the command line says, then its connection in the file, and then what is there for every one.
     pub settings: Settings,
     pub place: Place,
 }
@@ -372,12 +384,17 @@ impl Config {
 
     /// Reads the file `named`, or else the one in the working directory, or else the user's own,
     /// which may not exist.
+    /// What the `command_line` says counts before it, for every machine.
     ///
     /// # Errors
     ///
     /// Fails when the file cannot be read or holds anything but settings, or the user has no
     /// home directory to look for it.
-    pub fn read(named: Option<PathBuf>, folder: Folder) -> eyre::Result<Self> {
+    pub fn read(
+        named: Option<PathBuf>,
+        folder: Folder,
+        command_line: &Settings,
+    ) -> eyre::Result<Self> {
         let local = PathBuf::from(LOCAL_FILE);
         let found_locally = named.is_none() && local.exists();
         let path = match named {
@@ -388,7 +405,8 @@ impl Config {
                     .config_dir()
                     .join(OWN_FILE);
                 if !own.exists() {
-                    return Ok(Self::new(own, found_locally, Contents::default(), folder));
+                    let contents = Contents::default().after(command_line);
+                    return Ok(Self::new(own, found_locally, contents, folder));
                 }
                 own
             }
@@ -396,6 +414,7 @@ impl Config {
         let contents = Contents::open(&path)
             .wrap_err_with(|| format!("reading the settings in {} failed", path.display()))?;
         tracing::info!(path = %path.display(), "read the settings");
+        let contents = contents.after(command_line);
         Ok(Self::new(path, found_locally, contents, folder))
     }
 
@@ -443,8 +462,8 @@ impl Config {
         }
     }
 
-    /// Finds the connection called `text`, or else the paired computer, or else the one to the
-    /// address `text`, which need not be known.
+    /// Finds the connection called `text`, or else the one with the address `text`, or else the paired computer
+    /// called so, or else whatever is at that address, which need not be known.
     ///
     /// Only what the user typed is looked up here, and only once.
     ///
@@ -460,16 +479,25 @@ impl Config {
     }
 
     fn look_up(&self, text: &str) -> eyre::Result<Target> {
-        let connections = &self.contents.connections;
-        if let Some((name, connection)) = connections.get_key_value(text) {
-            // Nothing else has to wait for the disk, or for a list that is broken.
-            let needs_list = connection.computer().is_some() && self.declared(connection).is_none();
-            let read = if needs_list {
-                self.folder.paired()
-            } else {
-                Ok(Vec::new())
-            };
-            return Ok(self.connection(name, connection, &read));
+        if let Some((name, connection)) = self.contents.connections.get_key_value(text) {
+            return Ok(self.connection(name, connection, &self.read_for(connection)));
+        }
+        let address = text.parse::<DeviceAddress>();
+        if let Ok(address) = &address
+            && let Some((name, connection)) = self.connection_at(address)?
+        {
+            let mut target = self.connection(name, connection, &self.read_for(connection));
+            if !connection.is_at(address)
+                && let Some(computer) = target.route.direct.take()
+            {
+                target.route = Route {
+                    name: text.trim().to_owned(),
+                    main: computer,
+                    password_file: None,
+                    ..target.route
+                };
+            }
+            return Ok(target);
         }
         let read = self.folder.paired();
         let paired = read.as_deref().unwrap_or_default();
@@ -482,7 +510,7 @@ impl Config {
             }
             return Ok(self.computer(computer));
         }
-        let address = match (text.parse::<DeviceAddress>(), &read) {
+        let address = match (address, &read) {
             (Ok(address), _) => address,
             // It may be the name of a computer in the list, which cannot be read.
             (Err(_), Err(broken)) => eyre::bail!("{broken:#}"),
@@ -492,21 +520,7 @@ impl Config {
                 });
             }
         };
-        let mut matching = connections
-            .iter()
-            .filter(|(_, connection)| connection.is_at(&address));
-        let found = matching.next();
-        if let (Some((name, _)), Some((other, _))) = (found, matching.next()) {
-            eyre::bail!(
-                "the connections {name:?} and {other:?} both have the address {address}, \
-                 start one by its name"
-            );
-        }
-        if let Some((name, connection)) = found {
-            return Ok(self.connection(name, connection, &read));
-        }
-        let whom = self.declared_at(&address);
-        let whom = whom.unwrap_or_else(|| self.paired_at(&address, &read));
+        let whom = self.paired_at(&address, &read);
         let address = match &whom {
             Whom::Computer(_) | Whom::Unclear(_) => address.of_os_services(),
             Whom::Anybody | Whom::JetKvm => address,
@@ -516,6 +530,38 @@ impl Config {
             whom,
         };
         Ok(self.target(text.trim().to_owned(), main))
+    }
+
+    /// Returns the connection with this address, or else the one whose computer beside a JetKVM has it.
+    fn connection_at(
+        &self,
+        address: &DeviceAddress,
+    ) -> eyre::Result<Option<(&String, &Connection)>> {
+        let connections = self.contents.connections.iter();
+        let mut matching: Vec<_> = connections
+            .filter(|(_, connection)| connection.is_at(address))
+            .collect();
+        if matching.is_empty() {
+            matching = self.computers_at(address).collect();
+        }
+        match matching.as_slice() {
+            [] => Ok(None),
+            [found] => Ok(Some(*found)),
+            [(name, _), (other, _), ..] => eyre::bail!(
+                "the connections {name:?} and {other:?} both have the address {address}, \
+                 start one by its name"
+            ),
+        }
+    }
+
+    /// Reads the list of the paired computers if this connection needs it, as nothing else has to wait for the
+    /// disk, or for a list that is broken.
+    fn read_for(&self, connection: &Connection) -> Read {
+        if connection.computer().is_some() && self.declared(connection).is_none() {
+            self.folder.paired()
+        } else {
+            Ok(Vec::new())
+        }
     }
 
     /// Returns `target` with its JetKVM, and beside it the computer at the address `direct`.
@@ -1291,7 +1337,50 @@ mod tests {
         Ok(())
     }
 
-    /// Which of two connections to one device is meant only their names can say.
+    /// The settings of a connection count for its address, whatever a paired computer is called, and also for that
+    /// of the computer beside its JetKVM.
+    /// A paired computer that no connection has is found by its name.
+    #[gtest]
+    fn an_address_counts_before_the_name_of_a_computer() -> eyre::Result<()> {
+        let data = tempfile::tempdir()?;
+        let text = indoc! {r#"
+            [connections.work]
+            direct = "office"
+            cipher = "aes256-gcm"
+            [connections.rack]
+            address = "jetkvm"
+            direct = "studio"
+            cipher = "aes256-gcm"
+        "#};
+        let config = Config::for_test(text, data.path())?;
+        for (name, address, connection) in [
+            ("office", "office", Some("work")),
+            ("studio", "studio", Some("rack")),
+            ("laptop", "192.0.2.30", None),
+        ] {
+            let key = KeyPair::generate().public();
+            let paired = PairedComputer {
+                name: Name::new(name)?,
+                key,
+                addresses: vec![address.parse()?],
+            };
+            config.folder.save(paired, None)?;
+
+            let Target {
+                route,
+                settings,
+                place,
+            } = config.find(name)?;
+            expect_that!(route.main, eq(&computer(&[address], Some(by_code(key)))?));
+            expect_that!(route.direct, none());
+            expect_that!(place.connection.as_deref(), eq(connection));
+            let cipher = connection.map(|_| Cipher::Aes256Gcm);
+            expect_that!(settings.cipher, eq(cipher), "{name}");
+        }
+        Ok(())
+    }
+
+    /// Which of two connections to one device is meant only their names can say, and not that of a computer.
     #[gtest]
     fn an_address_two_connections_have_needs_a_name() -> eyre::Result<()> {
         let data = tempfile::tempdir()?;
@@ -1300,12 +1389,27 @@ mod tests {
             address = "jetkvm.local"
             [connections.sharp]
             address = "http://jetkvm.local/"
+            [connections.home]
+            address = "jetkvm.home"
+            direct = "office"
+            [connections.work]
+            address = "jetkvm.work"
+            direct = "office"
         "#};
         let config = Config::for_test(text, data.path())?;
-        expect_that!(
-            config.find("jetkvm.local").map_err(|err| err.to_string()),
-            err(contains_substring(r#""fast" and "sharp""#))
-        );
+        let paired = PairedComputer {
+            name: Name::new("office")?,
+            key: KeyPair::generate().public(),
+            addresses: vec!["office".parse()?],
+        };
+        config.folder.save(paired, None)?;
+        for (address, both) in [
+            ("jetkvm.local", r#""fast" and "sharp""#),
+            ("office", r#""home" and "work""#),
+        ] {
+            let refused = config.find(address).map_err(|err| err.to_string());
+            expect_that!(refused.err(), some(contains_substring(both)));
+        }
         expect_that!(config.find("sharp")?.place.connection, some(eq("sharp")));
         Ok(())
     }

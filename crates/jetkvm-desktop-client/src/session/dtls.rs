@@ -1,4 +1,4 @@
-//! DTLS with AES-256 alone.
+//! DTLS with one cipher suite alone.
 //!
 //! DTLS encrypts the data channels, with a cipher suite that is negotiated apart from the SRTP profile of the
 //! media.
@@ -15,18 +15,23 @@ use str0m::crypto::dtls::{
 };
 use str0m::crypto::{CryptoError, CryptoProvider, from_feature_flags};
 
-/// Returns str0m's crypto provider, whose DTLS takes nothing but AES-256.
-pub(super) fn with_aes_256_alone() -> CryptoProvider {
-    CryptoProvider {
-        dtls_provider: &Aes256,
-        ..from_feature_flags()
+/// DTLS that takes nothing but this cipher suite.
+#[derive(Debug)]
+pub(super) struct Only(pub(super) Dtls12CipherSuite);
+
+pub(super) static AES_256: Only = Only(Dtls12CipherSuite::ECDHE_ECDSA_AES256_GCM_SHA384);
+
+impl Only {
+    /// Returns str0m's crypto provider with this DTLS.
+    pub(super) fn provider(&'static self) -> Arc<CryptoProvider> {
+        Arc::new(CryptoProvider {
+            dtls_provider: self,
+            ..from_feature_flags()
+        })
     }
 }
 
-#[derive(Debug)]
-struct Aes256;
-
-impl DtlsProvider for Aes256 {
+impl DtlsProvider for Only {
     fn generate_certificate(&self) -> Option<DtlsCert> {
         from_feature_flags().dtls_provider.generate_certificate()
     }
@@ -35,15 +40,20 @@ impl DtlsProvider for Aes256 {
         &self,
         certificate: &DtlsCert,
         now: Instant,
-        _version: DtlsVersion,
+        version: DtlsVersion,
         mtu: Option<usize>,
         srtp_profiles: &[SrtpProfile],
     ) -> Result<Box<dyn DtlsInstance>, CryptoError> {
+        if version != DtlsVersion::Dtls12 {
+            return Err(CryptoError::Other(format!(
+                "no {version} with one cipher suite"
+            )));
+        }
         let mut config = dimpl::Config::builder()
             // ICE has shown already that the other side is where it says.
             .use_server_cookie(false)
             .srtp_profiles(srtp_profiles)
-            .dtls12_cipher_suites(&[Dtls12CipherSuite::ECDHE_ECDSA_AES256_GCM_SHA384]);
+            .dtls12_cipher_suites(&[self.0]);
         if let Some(mtu) = mtu {
             config = config.mtu(mtu);
         }

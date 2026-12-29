@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use color_eyre::eyre::{self, OptionExt as _};
 use jetkvm_desktop_client::audio::EncodedAudio;
 use jetkvm_desktop_client::session::{
-    Cipher, Destination, EncodedFrame, Session, SessionEvent, SessionOptions, VideoCodecs,
+    Cipher, Destination, Session, SessionEvent, SessionOptions, VideoCodecs,
 };
 use serde_json::json;
 
@@ -40,7 +40,7 @@ async fn main() -> eyre::Result<()> {
     let (video_sender, video) = std::sync::mpsc::sync_channel(8);
     let (audio_sender, audio) = std::sync::mpsc::sync_channel(8);
     let mut options = SessionOptions {
-        cipher: std::env::var("CIPHER").map_or(Ok(Cipher::default()), |cipher| cipher.parse())?,
+        cipher: cipher()?,
         destination: Destination::any(address),
         acquaintance: common::acquaintance()?,
         codecs: VideoCodecs {
@@ -58,7 +58,37 @@ async fn main() -> eyre::Result<()> {
     println!("answer applied after {:?}", started.elapsed());
 
     // Record video on a plain thread, as a decoder would.
-    let recorder = std::thread::spawn(move || record_video(&video, output));
+    let recorder = std::thread::spawn(move || -> eyre::Result<()> {
+        let mut file = output.map(std::fs::File::create).transpose()?;
+        let mut frames = 0_u64;
+        let mut keyframes = 0_u64;
+        let mut bytes = 0_u64;
+        let mut first = None;
+        while let Ok(frame) = video.recv() {
+            first.get_or_insert((Instant::now(), frame.codec));
+            frames += 1;
+            keyframes += u64::from(frame.keyframe);
+            bytes += frame.data.len() as u64;
+            if let Some(file) = file.as_mut() {
+                file.write_all(&frame.data)?;
+            }
+        }
+        if let Some((at, codec)) = first {
+            let elapsed = at.elapsed().as_secs_f64();
+            #[expect(clippy::cast_precision_loss, reason = "rates need no exact integers")]
+            let (frame_rate, kilobits_per_second) = (
+                frames as f64 / elapsed,
+                bytes as f64 * 8.0 / 1000.0 / elapsed,
+            );
+            println!(
+                "video: {codec:?}, {frames} frames ({keyframes} keyframes), \
+                 {frame_rate:.1} fps, {kilobits_per_second:.0} kbit/s",
+            );
+        } else {
+            println!("video: nothing arrived");
+        }
+        Ok(())
+    });
 
     // Count audio on a plain thread, as a player would, playing nothing.
     let listener = std::thread::spawn(move || count_audio(&audio));
@@ -74,9 +104,7 @@ async fn main() -> eyre::Result<()> {
                     SessionEvent::InputReady => {
                         println!("input ready after {:?}", started.elapsed());
                         let state = session.call("getVideoState", json!({})).await;
-                        // The stand-in for a device refuses every call.
-                        let state = state.map_or_else(|err| err.to_string(), |state| state.to_string());
-                        println!("video state: {state}");
+                        println!("video state: {state:?}");
                     }
                     SessionEvent::Closed(reason) => {
                         println!("closed: {reason:?}");
@@ -103,38 +131,10 @@ async fn main() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Counts the pictures that arrive until the session ends, writes them to the file `output`, and prints
-/// how many there were.
-fn record_video(video: &Receiver<EncodedFrame>, output: Option<String>) -> eyre::Result<()> {
-    let mut file = output.map(std::fs::File::create).transpose()?;
-    let mut frames = 0_u64;
-    let mut keyframes = 0_u64;
-    let mut bytes = 0_u64;
-    let mut first = None;
-    while let Ok(frame) = video.recv() {
-        first.get_or_insert((Instant::now(), frame.codec));
-        frames += 1;
-        keyframes += u64::from(frame.keyframe);
-        bytes += frame.data.len() as u64;
-        if let Some(file) = file.as_mut() {
-            file.write_all(&frame.data)?;
-        }
-    }
-    if let Some((at, codec)) = first {
-        let elapsed = at.elapsed().as_secs_f64();
-        #[expect(clippy::cast_precision_loss, reason = "rates need no exact integers")]
-        let (frame_rate, kilobits_per_second) = (
-            frames as f64 / elapsed,
-            bytes as f64 * 8.0 / 1000.0 / elapsed,
-        );
-        println!(
-            "video: {codec:?}, {frames} frames ({keyframes} keyframes), \
-             {frame_rate:.1} fps, {kilobits_per_second:.0} kbit/s",
-        );
-    } else {
-        println!("video: nothing arrived");
-    }
-    Ok(())
+/// Reads the cipher from `CIPHER`, of which anything but a cipher is an error.
+fn cipher() -> eyre::Result<Cipher> {
+    let cipher = std::env::var_os("CIPHER").map(|cipher| cipher.to_string_lossy().parse());
+    Ok(cipher.transpose()?.unwrap_or_default())
 }
 
 /// Counts the audio packets that arrive until the session ends, and prints the count.

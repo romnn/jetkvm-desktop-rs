@@ -105,16 +105,15 @@ Another viewer or a browser connected to the JetKVM, and the last one wins there
 The two programs have different major versions.
 [Update]({{< ref "/docs/run/update.md#versions" >}}) the one that the message names, and press <kbd>Reconnect</kbd>.
 
-### "No encryption with aes256-gcm came about"
+### "aes256-gcm needs OS Services newer than 1.0.0 there"
 
-You chose [this encryption]({{< ref "/docs/settings/reference.md#encryption" >}}) with `cipher` in the settings file or with `--cipher`, and the viewer takes nothing weaker.
+The connection ended while its encryption was being set up, and you chose [this one]({{< ref "/docs/settings/reference.md#encryption" >}}) with `cipher` or `--cipher`.
+The viewer cannot tell whether that is why, so look at [the version of OS Services]({{< ref "/docs/run/update.md#versions" >}}) on the other computer:
 
-- **Directly,** it takes a version of OS Services after 1.0.0.
-  [Update it]({{< ref "/docs/run/update.md#os-services" >}}) on the other computer, and the viewer connects by itself.
-- **Or choose another one,** and start the viewer anew.
-  The default is secure as well.
-
-If the message goes away by itself, only the network broke off at that moment.
+- **1.0.0** does not have it.
+  [Update it]({{< ref "/docs/run/update.md#os-services" >}}), and the viewer connects by itself.
+  Or choose another encryption, and start the viewer anew: the default is secure as well.
+- **A newer one** has it, and something else ended the connection, such as the network.
 
 ### "No OS Services answers there"
 

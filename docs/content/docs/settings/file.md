@@ -54,7 +54,8 @@ So `office` is scaled with `bilinear`, and `laptop` and every other address with
 
 - **A name** has only letters, digits, `-` and `_`.
   It wins over a computer that has the same name in your network.
-- **An address** finds its connection too: `jetkvm-desktop jetkvm` starts with the settings of `office`.
+- **An address** finds its connection too, before a computer that you paired and that has the same name: `jetkvm-desktop jetkvm` starts with the settings of `office`.
+  The address in `direct` of a connection with a JetKVM opens the direct connection alone, with the same settings.
 - **The `machine` commands,** for [power]({{< ref "/docs/jetkvm/power.md#from-a-terminal-or-a-script" >}}) and [a shell]({{< ref "/docs/use/terminal.md" >}}), take a name as well.
 
 ## Which setting counts

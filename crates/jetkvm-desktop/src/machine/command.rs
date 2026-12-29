@@ -65,6 +65,8 @@ enum MachineCommand {
     },
     /// Pairs this viewer with a computer that runs OS Services, by the code that the computer shows.
     /// Whoever is connected there stays.
+    ///
+    /// It opens no session, so `--cipher` does not count here.
     Pair {
         /// The computer's address, such as `office`, or the name of its connection in the settings file.
         address: String,
