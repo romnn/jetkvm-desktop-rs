@@ -371,6 +371,7 @@ impl Options {
         let Settings {
             scaling,
             full_screen_bars,
+            menu_bar_icon: _,
             audio,
             allow_sound,
             allow_microphone,

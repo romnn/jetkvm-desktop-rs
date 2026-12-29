@@ -160,7 +160,12 @@ impl History {
 
     /// The average behind the verdict, available from the first reading.
     pub fn live(&self) -> Option<Latency> {
-        self.live.map(|live| live.latency)
+        self.reading().map(|live| live.latency)
+    }
+
+    /// The current reading and its verdict together.
+    pub fn reading(&self) -> Option<Live> {
+        self.live
     }
 
     /// How the latency of the pictures from the source now feels.

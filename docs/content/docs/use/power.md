@@ -7,6 +7,8 @@ description: "Restart a Linux computer, put it to sleep or shut it down over a d
 # Restart, sleep and wake
 
 Open **Power** in [the side window]({{< ref "/docs/use/keyboard-and-mouse.md#the-side-window" >}}), or in the menu bar on a Mac.
+On macOS, click the viewer's icon beside its latency in the system menu bar to see the computer's name and power actions.
+Turn it off in **Settings → Window → Menu bar icon** or set `menu-bar-icon = false` in the settings file.
 On a direct connection to Linux, choose **Restart**, **Sleep** or **Shut Down**.
 The viewer asks once and names the computer.
 Pressing <kbd>Enter</kbd> cancels.

@@ -305,6 +305,8 @@ impl Stages<'_> {
     fn leave(&mut self, to: To) {
         let (id, config, left, tasks) = match std::mem::replace(&mut self.stage, Stage::Over) {
             Stage::View(viewer) => {
+                #[cfg(target_os = "macos")]
+                self.menu.leave_viewer();
                 let Viewer { id, app, .. } = *viewer;
                 let config = Arc::clone(app.config());
                 let (left, tasks) = app.leave();
@@ -707,6 +709,8 @@ impl ApplicationHandler<Envelope> for Stages<'_> {
                     app.microphone_control(),
                     app.shortcuts(),
                 );
+                #[cfg(target_os = "macos")]
+                self.menu.show_status(app);
             }
             Stage::Leaving(_) | Stage::Over => {}
         }

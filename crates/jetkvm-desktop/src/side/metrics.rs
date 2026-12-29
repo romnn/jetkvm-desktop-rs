@@ -23,7 +23,6 @@ use super::view::{
 use crate::audio::controls::Control;
 use crate::audio::microphone::Light;
 use crate::measure::{Latency, Part};
-use crate::verdict::{self, Verdict};
 
 /// The points a curve gets between two measurements, which are about 10 points apart.
 const CURVE_STEPS: u32 = 8;
@@ -372,10 +371,14 @@ impl Metrics {
                 let verdict = if frame.history.hot {
                     Some(("High JetKVM temperature", palette.trouble_ink))
                 } else {
-                    frame.live.map(|_| match frame.history.verdict() {
-                        Verdict::Good => ("Normal", palette.ink),
-                        Verdict::Slow(part) => (verdict::words(part), palette.ink),
-                        Verdict::Bad(part) => (verdict::words(part), palette.trouble_ink),
+                    frame.history.reading().map(|reading| {
+                        let verdict = reading.verdict;
+                        let color = if verdict.bad().is_some() {
+                            palette.trouble_ink
+                        } else {
+                            palette.ink
+                        };
+                        (verdict.label(), color)
                     })
                 };
                 if let Some((text, color)) = verdict {
