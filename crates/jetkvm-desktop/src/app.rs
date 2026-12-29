@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::guest::VideoRate;
-use jetkvm_desktop_client::hid::{AbsoluteCoordinate, ClientMessage, MouseButtons};
+use jetkvm_desktop_client::hid::{AbsoluteCoordinate, ClientMessage, MediaKey, MouseButtons};
 use jetkvm_desktop_client::numbers::Load;
 use jetkvm_desktop_client::pairing::PublicKey;
 use jetkvm_desktop_client::pointer;
@@ -31,26 +31,27 @@ use winit::event::{
     WindowEvent,
 };
 use winit::event_loop::ActiveEventLoop;
-use winit::keyboard::KeyCode;
+use winit::keyboard::{KeyCode, ModifiersState};
 use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 use crate::audio::SessionAudio;
 use crate::audio::controls::{self, Change};
 use crate::audio::microphone::{Light, Microphone};
 use crate::bars;
-use crate::clipboard::{Asked, Fields, LocalClipboard};
+use crate::clipboard::{Asked, CopyArrival, Fields, LocalClipboard};
 use crate::computers::{Computers, Go};
 use crate::config::{Config, Edits, Identity, Reader, Saving, Target, Writer};
 use crate::connection::{self, Answer, Decision, Pending, Status, Why};
 use crate::cursor::Cursor;
 use crate::displays::Displays;
 use crate::drawing::Ended;
+use crate::follow::{Link as KeyboardLink, Message as Keyboard, NativeHandover, NativeKey};
 use crate::graphics::{Canvas, Device, Devices};
 use crate::guard::Guard;
 use crate::guest::{self, ClipboardSync, FileDrop, Problem, Services, Transfer};
 use crate::hud::Hud;
 use crate::input::{Keys, Scroll, Stroke, mouse_button};
-use crate::keymap;
+use crate::keymap::{self, Usage};
 use crate::machine::{Direct, Machine, Offer};
 use crate::measure::{self, Counts, FrameReports, Meter, Timing, milliseconds};
 use crate::native::{self, Facts};
@@ -120,7 +121,7 @@ pub struct App {
     /// Its session.
     session: Option<Session>,
     input_ready: bool,
-    keyboard: KeyboardId,
+    keyboard_id: KeyboardId,
     /// What the current session's decoder hands over.
     output: Arc<DecoderOutput>,
     /// Whether the target is known to have a JetKVM.
@@ -167,9 +168,13 @@ pub struct App {
     drag: Drag,
     touches: Touches,
     pointer_source: PointerSource,
+    /// Keeps X11 touch-emulated pointer entry from claiming the keyboard.
+    pointer_from_touch: bool,
     scroll: Scroll,
     keys: Keys,
     send_all_keys: bool,
+    follow_mouse: bool,
+    keyboard: Option<KeyboardLink>,
     #[cfg(target_os = "linux")]
     screen_lock: Rc<crate::guard::ScreenLock>,
     keep_shortcuts: Vec<Shortcut>,
@@ -555,22 +560,8 @@ impl App {
         target: Target,
         preferences: Preferences,
     ) -> Self {
-        let Preferences {
-            hud,
-            state_source,
-            playback,
-            muted,
-            scaling,
-            full_screen_bars,
-            cipher,
-            always_on_top,
-            tv,
-            share_clipboard_passwords,
-            send_all_keys,
-            keep_shortcuts,
-        } = preferences;
         let mut streaming = Tv::new(proxy.clone());
-        if tv {
+        if preferences.tv {
             streaming.switch(true);
         }
         Self {
@@ -578,10 +569,12 @@ impl App {
             screen_lock: resources.screen_lock,
             machine: Machine::default(),
             keys: Keys::default(),
-            send_all_keys,
-            keep_shortcuts,
+            send_all_keys: preferences.send_all_keys,
+            follow_mouse: preferences.follow_mouse,
+            keyboard: None,
+            keep_shortcuts: preferences.keep_shortcuts,
             clipboard: None,
-            shares_secrets: share_clipboard_passwords,
+            shares_secrets: preferences.share_clipboard_passwords,
             local_clipboard: resources.clipboard,
             asked: None,
             clipboard_problem: None,
@@ -607,7 +600,7 @@ impl App {
             way: None,
             session: None,
             input_ready: false,
-            keyboard: KeyboardId::default(),
+            keyboard_id: KeyboardId::default(),
             output: Arc::default(),
             hardware: None,
             view: None,
@@ -628,12 +621,13 @@ impl App {
             history: History::default(),
             side: None,
             next_address: None,
-            side_on_top: always_on_top,
+            side_on_top: preferences.always_on_top,
             offers_buttons: false,
             tv: streaming,
             drag: Drag::default(),
             touches: Touches::default(),
             pointer_source: PointerSource::Mouse,
+            pointer_from_touch: false,
             scroll: Scroll::default(),
             pending_drops: HashMap::new(),
             dropped: None,
@@ -642,20 +636,58 @@ impl App {
             next_transfer: 0,
             transfer_turns: Arc::new(tokio::sync::Semaphore::new(1)),
             notices: Notices::default(),
-            hud: hud.then(|| Hud::new(state_source.login_ignored)),
-            broker: Some(state_source.broker),
-            playback,
-            muted: Arc::new(AtomicBool::new(muted)),
-            scaling,
-            full_screen_bars,
-            cipher,
+            hud: preferences
+                .hud
+                .then(|| Hud::new(preferences.state_source.login_ignored)),
+            broker: Some(preferences.state_source.broker),
+            playback: preferences.playback,
+            muted: Arc::new(AtomicBool::new(preferences.muted)),
+            scaling: preferences.scaling,
+            full_screen_bars: preferences.full_screen_bars,
+            cipher: preferences.cipher,
             audio: Arc::default(),
             displays: Displays::default(),
         }
     }
 
+    fn use_session(
+        &mut self,
+        way: Way,
+        session: Session,
+        input_ready: bool,
+        output: Arc<DecoderOutput>,
+        audio: Arc<SessionAudio>,
+        displays: Displays,
+    ) {
+        self.end_keyboard();
+        self.touches.cancel();
+        self.pointer_source = PointerSource::Mouse;
+        self.way = Some(way);
+        self.notices.use_way(way, Instant::now());
+        self.say_not_paired();
+        if let Some(key) = session.computer() {
+            self.recognize(key);
+        }
+        self.has_jetkvm = way == Way::Direct || session.kind() == Kind::JetKvm;
+        self.device_state = Some(session.device_state());
+        self.statistics = Some(session.statistics());
+        self.pointer_look = Some(session.pointer());
+        self.session = Some(session);
+        self.keyboard_id = KeyboardId::next();
+        self.audio = audio;
+        self.offer_microphone();
+        self.follow_pointer();
+        self.set_input_ready(input_ready);
+        self.output = output;
+        // A wake-up still queued from the last session stands in for this one's first.
+        self.take_device_state();
+        self.sync_media_key_system();
+        self.displays = displays;
+    }
+
     /// Clears the active session while keeping Wake available for the selected computer.
     fn forget_session(&mut self) {
+        self.end_keyboard();
         self.paste.disconnect();
         self.machine.disconnected();
         self.session = None;
@@ -663,7 +695,6 @@ impl App {
         self.cursor.take(&pointer::Look::Unknown);
         self.way = None;
         self.set_input_ready(false);
-        self.keys.end_session();
         self.drag = Drag::default();
         self.touches.cancel();
         self.pointer_source = PointerSource::Mouse;
@@ -806,12 +837,22 @@ impl App {
 
     fn set_video_state(&mut self, video: VideoState) {
         self.video_state = video;
+        self.sync_media_key_system();
+    }
+
+    fn sync_media_key_system(&mut self) {
+        let own = self.media_key_system();
+        if let Some(link) = &mut self.keyboard {
+            link.sync_media_key_system(own);
+        }
         #[cfg(windows)]
-        {
-            let media_key_system = self.media_key_system();
-            if let Some(view) = &self.view {
-                view.guard.set_media_key_system(media_key_system);
-            }
+        if let Some(view) = &self.view {
+            let system = self
+                .keyboard
+                .as_ref()
+                .filter(|link| link.forwards_keys())
+                .map_or(own, |link| link.media_key_system);
+            view.guard.set_media_key_system(system);
         }
     }
 
@@ -1123,6 +1164,9 @@ impl App {
                 .map(|_| self.side_on_top),
             is_full: self.is_full(),
             send_all_keys: self.send_all_keys,
+            follow_mouse: self
+                .follow_mouse
+                .then(|| self.has_keyboard() && self.takes_input()),
             #[cfg(target_os = "linux")]
             needs_lock: self
                 .view
@@ -1371,6 +1415,7 @@ impl App {
     pub fn leave(mut self) -> (Left, Tasks) {
         // Nothing that is said from now on goes there.
         self.microphone.withdraw();
+        self.end_keyboard();
         self.notices.finish_drop(&mut self.transfers);
         let unfinished = Unfinished {
             name: self.computers.title().to_owned(),
@@ -1479,6 +1524,238 @@ impl App {
         (is_full || self.send_all_keys) && self.takes_input() && self.is_focused()
     }
 
+    fn forwards_keys(&self) -> bool {
+        self.keyboard
+            .as_ref()
+            .is_some_and(KeyboardLink::forwards_keys)
+    }
+
+    fn has_keyboard(&self) -> bool {
+        self.keyboard.as_ref().map_or_else(
+            || self.is_focused(),
+            |link| {
+                if link.finished {
+                    self.is_focused()
+                } else {
+                    link.has_keyboard()
+                }
+            },
+        )
+    }
+
+    fn can_follow(&self, full: bool) -> bool {
+        self.follow_mouse
+            && full
+            && self.takes_input()
+            && !self.tv.asks_pin()
+            && self.view.as_ref().is_some_and(|view| {
+                view.facts.drawable_size().is_some() && !view.egui.egui_wants_keyboard_input()
+            })
+    }
+
+    fn close_keyboard_link(&mut self) -> Option<KeyboardLink> {
+        let link = self.keyboard.take()?;
+        if let Some(clipboard) = &self.clipboard {
+            clipboard.copy_arrived(CopyArrival::Failed);
+        }
+        Some(link)
+    }
+
+    fn stop_following(&mut self) {
+        if let Some(mut link) = self.close_keyboard_link() {
+            if link.focused {
+                self.keys.stop_forwarding();
+            } else if !link.finished && self.keys.has_presses() {
+                self.release_keys();
+                self.keys = Keys::default();
+            }
+            self.share_clipboard();
+            self.sync_media_key_system();
+            if let Some(native) = link.native.take() {
+                self.deliver_native_keys(native.keys);
+            }
+            self.update_side();
+        }
+    }
+
+    fn hand_over_clipboard(&mut self) {
+        if !self.local_clipboard.needs_focus()
+            && let (Some(link), Some(clipboard)) = (&self.keyboard, &self.clipboard)
+        {
+            if link.has_keyboard() {
+                clipboard.expect_copy();
+            } else {
+                link.acknowledge(clipboard.relinquish(), &mut self.tasks);
+            }
+        }
+        self.share_clipboard();
+    }
+
+    fn follow_mouse(&mut self, full: bool) {
+        if !self.can_follow(full) {
+            self.stop_following();
+            return;
+        }
+        let focused = self.is_focused();
+        let here = !self.pointer_from_touch
+            && self
+                .view
+                .as_ref()
+                .is_some_and(|view| view.facts.is_pointed_at);
+        if self.keyboard.as_ref().is_some_and(|link| {
+            if link.focused {
+                link.finished && focused
+            } else {
+                !link.connected() && (focused || !here)
+                    || link
+                        .native
+                        .as_ref()
+                        .is_some_and(|native| native.deadline <= Instant::now())
+            }
+        }) {
+            self.stop_following();
+        }
+        if self.touches.owns_pointer() {
+            self.close_finished_keyboard();
+            return;
+        }
+        if self.keyboard.is_none() && (focused || here) {
+            self.keyboard = Some(KeyboardLink::start(
+                focused,
+                &mut self.tasks,
+                self.proxy.clone(),
+            ));
+        }
+        self.sync_media_key_system();
+        if let Some(link) = &mut self.keyboard
+            && !link.finished
+            && link.focused == focused
+            && link.follow(here, self.drag.buttons())
+        {
+            self.hand_over_clipboard();
+            self.sync_media_key_system();
+            self.update_side();
+        }
+        self.close_finished_keyboard();
+    }
+
+    fn close_finished_keyboard(&mut self) {
+        if self.is_focused()
+            && self
+                .keyboard
+                .as_ref()
+                .is_some_and(|link| !link.focused && link.finished)
+            && !self
+                .clipboard
+                .as_ref()
+                .is_some_and(ClipboardSync::awaiting_copy)
+        {
+            self.stop_following();
+        }
+    }
+
+    fn queue_native_key(&mut self, key: impl FnOnce() -> NativeKey) -> bool {
+        let Some(native) = self.keyboard.as_mut().and_then(|link| link.native.as_mut()) else {
+            return false;
+        };
+        if native.push(key) {
+            return true;
+        }
+        self.stop_following();
+        false
+    }
+
+    fn deliver_native_keys(&mut self, keys: Vec<NativeKey>) {
+        if !self.is_focused() {
+            return;
+        }
+        for key in keys {
+            match key {
+                NativeKey::Window(event, counting, synthetic) => {
+                    self.on_key(&event, counting, synthetic, self.is_full());
+                }
+                #[cfg(target_os = "macos")]
+                NativeKey::Modifiers(modifiers) => self.release_inactive_modifiers(modifiers),
+                #[cfg(windows)]
+                NativeKey::Captured(stroke) => {
+                    self.on_stroke(stroke, false, false, self.is_full());
+                }
+                NativeKey::CapsLock => self.send_caps_lock(),
+            }
+        }
+    }
+
+    fn on_keyboard(&mut self) {
+        use tokio::sync::mpsc::error::TryRecvError;
+        let full = self.is_full();
+        if !self.can_follow(full) {
+            return self.stop_following();
+        }
+        while let Some(link) = &mut self.keyboard {
+            let message = match link.next() {
+                Ok(message) => message,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return self.stop_following(),
+            };
+            match message {
+                Keyboard::Pointing(here) if link.focused => {
+                    link.pointing = here;
+                    self.follow_mouse(full);
+                }
+                Keyboard::MediaKeys(system) if link.focused => {
+                    link.media_key_system = system;
+                    self.sync_media_key_system();
+                }
+                Keyboard::Grant(granted) if !link.focused => {
+                    link.grant(granted);
+                    self.hand_over_clipboard();
+                    self.update_side();
+                    if granted && !self.touches.owns_pointer() {
+                        self.on_pointer_move();
+                    }
+                }
+                Keyboard::ClipboardDone { turn, copy } => {
+                    if turn == link.turn
+                        && let Some(clipboard) = &self.clipboard
+                    {
+                        clipboard.copy_arrived(copy);
+                    }
+                }
+                Keyboard::Finish if !link.focused && !link.finished => {
+                    link.finished = true;
+                    let native = link.native.take();
+                    self.share_clipboard();
+                    let held = native
+                        .as_ref()
+                        .map_or(&[][..], |native| native.held.as_slice());
+                    for release in self.keys.release_unconfirmed(held, &self.keep_shortcuts) {
+                        self.send(release);
+                    }
+                    if let Some(native) = native {
+                        self.deliver_native_keys(native.keys);
+                    }
+                    self.update_side();
+                }
+                Keyboard::Key { stroke, repeat }
+                    if !link.focused
+                        && !link.finished
+                        && (link.has_keyboard() || !stroke.state.is_pressed()) =>
+                {
+                    self.route_stroke(stroke, repeat, false, full);
+                }
+                Keyboard::ExitFullScreen if !link.focused && link.has_keyboard() => {
+                    self.exit_full_screen();
+                    return self.stop_following();
+                }
+                Keyboard::CapsLock if !link.focused && link.has_keyboard() => self.send_caps_lock(),
+                #[cfg(target_os = "linux")]
+                Keyboard::CancelSuper if !link.focused => self.keys.cancel_super_tap(),
+                _ => return self.stop_following(),
+            }
+        }
+        self.close_finished_keyboard();
+    }
+
     fn send(&mut self, message: ClientMessage) -> bool {
         let Some(session) = self.session.as_ref().filter(|_| self.takes_input()) else {
             return false;
@@ -1489,16 +1766,33 @@ impl App {
         true
     }
 
+    /// Only native presses can still deliver a release after the link closes.
+    fn end_keyboard(&mut self) {
+        match self.close_keyboard_link() {
+            Some(link) if !link.focused => self.keys = Keys::default(),
+            Some(_) => {
+                self.keys.stop_forwarding();
+                self.keys.end_session();
+            }
+            None => self.keys.end_session(),
+        }
+    }
+
     /// Releases every key and button on the target, for example when the window loses focus.
     fn release_all(&mut self) {
+        self.end_keyboard();
+        self.release_keys();
+        self.release_buttons();
+    }
+
+    fn release_keys(&mut self) {
         let release = self.keys.release();
         self.send(release);
-        self.release_buttons();
     }
 
     pub fn shortcuts(&self) -> Shortcuts {
         let session = self.session.as_ref().filter(|_| self.takes_input());
-        self.keyboard
+        self.keyboard_id
             .offers(session.map(Session::kind), &self.video_state)
     }
 
@@ -1516,24 +1810,6 @@ impl App {
         if let Some(release) = self.drag.release() {
             self.send(release);
         }
-    }
-
-    fn on_focus(&mut self, focused: bool, pointed_at: bool) {
-        if focused {
-            self.keys.begin();
-        } else {
-            self.release_all();
-            self.keys = Keys::default();
-        }
-        // The pointer may have moved meanwhile, and neither the wheel nor a key says where.
-        if focused
-            && pointed_at
-            && !self.touches.owns_pointer()
-            && let Some(viewport) = self.picture_at_pointer()
-        {
-            self.send_pointer(viewport, self.drag.buttons());
-        }
-        self.share_clipboard();
     }
 
     /// Returns where the picture on screen is drawn, if the pointer is on it and the target takes
@@ -1600,8 +1876,13 @@ impl App {
         } else {
             self.asked = None;
         }
+        let shares = if self.local_clipboard.needs_focus() {
+            self.is_focused()
+        } else {
+            self.has_keyboard()
+        };
         if let Some(clipboard) = &self.clipboard {
-            clipboard.update(self.is_focused(), self.session.as_ref(), &self.video_state);
+            clipboard.update(shares, self.session.as_ref(), &self.video_state);
         }
     }
 
@@ -1705,6 +1986,11 @@ impl App {
             view.guard.input();
         }
         let changed_full_screen = view.facts.follow_viewer(is_full, event);
+        if matches!(event, Some(WindowEvent::Focused(true)))
+            && let Some(link) = &self.keyboard
+        {
+            link.on_native_focus(&mut view.facts);
+        }
         if changed_full_screen {
             view.hint_until = None;
         }
@@ -1743,7 +2029,16 @@ impl App {
     }
 
     /// Forwards a key to its owner and returns whether a prompt can see it.
-    fn on_key(&mut self, event: &KeyEvent, synthetic: bool, is_full: bool) -> bool {
+    fn on_key(
+        &mut self,
+        event: &KeyEvent,
+        counting: ModifiersState,
+        synthetic: bool,
+        is_full: bool,
+    ) -> bool {
+        if self.queue_native_key(|| NativeKey::Window(event.clone(), counting, synthetic)) {
+            return false;
+        }
         let Some(view) = &self.view else {
             return false;
         };
@@ -1754,14 +2049,41 @@ impl App {
         #[cfg(target_os = "linux")]
         if event.state.is_pressed() && !event.repeat {
             self.keys.cancel_super_tap();
+            if self.keys.forwarded_super()
+                && let Some(link) = &mut self.keyboard
+            {
+                link.send(Keyboard::CancelSuper);
+            }
         }
         let panel = view.egui.egui_wants_keyboard_input();
-        let Some(stroke) = Stroke::of(event, view.facts.modifiers) else {
+        let Some(stroke) = Stroke::of(event, counting) else {
             return panel;
         };
         #[cfg(target_os = "macos")]
-        let Some(stroke) = view.guard.destination(stroke) else {
+        let Some(stroke) = view
+            .guard
+            .destination(stroke, self.forwards_keys() && !panel)
+        else {
             return false;
+        };
+        #[cfg(target_os = "linux")]
+        let stroke = {
+            if !event.repeat && self.keys.take_lock(stroke) {
+                self.lock_screen();
+                return false;
+            }
+            let mut stroke = stroke;
+            stroke.super_tap = stroke.state.is_pressed()
+                && matches!(
+                    stroke.code(),
+                    Some(KeyCode::SuperLeft | KeyCode::SuperRight)
+                )
+                && self.wants_shortcuts(is_full)
+                && self
+                    .view
+                    .as_mut()
+                    .is_some_and(|view| view.guard.allows_super_tap());
+            stroke
         };
         self.on_stroke(stroke, event.repeat, panel, is_full)
     }
@@ -1769,10 +2091,14 @@ impl App {
     #[cfg(windows)]
     fn deliver_captured(&mut self, before: Option<&WindowEvent>) {
         while let Some(stroke) = self.view.as_ref().and_then(|view| view.guard.next(before)) {
-            if self.is_focused() && self.takes_input() {
+            let focused = self.is_focused();
+            if self.queue_native_key(|| NativeKey::Captured(stroke)) {
+                continue;
+            }
+            if focused && self.takes_input() {
                 self.on_stroke(stroke, false, false, self.is_full());
             } else {
-                self.keys.inherit(stroke.key, stroke.state);
+                self.keys.inherit(stroke.key(), stroke.state);
             }
         }
     }
@@ -1793,36 +2119,60 @@ impl App {
     }
 
     fn on_stroke(&mut self, stroke: Stroke, repeat: bool, panel: bool, is_full: bool) -> bool {
-        let key = stroke.key;
-        if !self.keys.take(key, stroke.state, repeat) {
+        let away = self.forwards_keys();
+        if is_full && self.keys.exits(stroke, repeat) {
+            if away && !panel {
+                self.keys.inherit(stroke.key(), stroke.state);
+                if let Some(link) = &mut self.keyboard {
+                    link.send(Keyboard::ExitFullScreen);
+                }
+            } else {
+                for release in self.keys.take_exit(stroke, &self.keep_shortcuts) {
+                    self.send(release);
+                }
+                self.exit_full_screen();
+            }
             return false;
         }
-        if is_full && let Some(releases) = self.keys.take_exit(stroke, repeat, &self.keep_shortcuts)
+        if let Some(link) = self
+            .keyboard
+            .as_mut()
+            .filter(|link| link.focused && !link.finished)
+            && self.keys.forward(stroke, repeat, away && !panel)
         {
-            for release in releases {
-                self.send(release);
-            }
-            if let Some(view) = &self.view {
-                self.fill_screen(false, &view.window);
+            let forwards_repeat = repeat
+                && away
+                && matches!(
+                    stroke.key(),
+                    Usage::Consumer(MediaKey::BrightnessUp | MediaKey::BrightnessDown)
+                );
+            if !repeat || forwards_repeat {
+                link.send(Keyboard::Key {
+                    stroke: stroke.forwarded(),
+                    repeat,
+                });
             }
             return false;
         }
-        #[cfg(target_os = "linux")]
-        if !repeat && self.keys.take_lock(stroke) {
-            self.lock_screen();
+        self.route_stroke(stroke, repeat, panel, is_full)
+    }
+
+    fn exit_full_screen(&self) {
+        if let Some(view) = &self.view {
+            self.fill_screen(false, &view.window);
+        }
+    }
+
+    fn route_stroke(&mut self, stroke: Stroke, repeat: bool, panel: bool, is_full: bool) -> bool {
+        let key = stroke.key();
+        if !self.keys.take(key, stroke.state, repeat) {
             return false;
         }
         if repeat && !self.keys.repeats(key) || panel && stroke.state.is_pressed() {
             return panel;
         }
         #[cfg(target_os = "linux")]
-        if self.wants_shortcuts(is_full)
-            && self.keys.wait_for_super(stroke, || {
-                self.view
-                    .as_mut()
-                    .is_some_and(|view| view.guard.allows_super_tap())
-            })
-        {
+        if self.keys.wait_for_super(stroke) {
             return false;
         }
         let takes_input = self.takes_input() && key.supported(self.media_key_system());
@@ -1847,11 +2197,23 @@ impl App {
     /// Presses and releases Caps Lock on the target, if the viewer has the keyboard.
     fn on_caps_lock(&mut self) {
         let is_wanted = |view: &View| view.egui.egui_wants_keyboard_input();
-        if self.is_focused() && !self.view.as_ref().is_some_and(is_wanted) {
-            let key = keymap::usage(KeyCode::CapsLock);
-            for (key, pressed) in key.into_iter().flat_map(|key| [(key, true), (key, false)]) {
-                self.send(ClientMessage::Keypress { key, pressed });
+        let focused = self.is_focused();
+        if self.queue_native_key(|| NativeKey::CapsLock) {
+            return;
+        }
+        if focused && !self.view.as_ref().is_some_and(is_wanted) {
+            if let Some(link) = self.keyboard.as_mut().filter(|link| link.forwards_keys()) {
+                link.send(Keyboard::CapsLock);
+            } else {
+                self.send_caps_lock();
             }
+        }
+    }
+
+    fn send_caps_lock(&mut self) {
+        let key = keymap::usage(KeyCode::CapsLock);
+        for (key, pressed) in key.into_iter().flat_map(|key| [(key, true), (key, false)]) {
+            self.send(ClientMessage::Keypress { key, pressed });
         }
     }
 
@@ -2299,6 +2661,10 @@ impl App {
             Setting::SendAllKeys(on) => {
                 self.send_all_keys = on;
                 settings.send_all_keys = Some(on);
+            }
+            Setting::FollowMouse(on) => {
+                self.follow_mouse = on;
+                settings.follow_mouse = Some(on);
             }
             Setting::AlwaysOnTop(on) => {
                 self.side_on_top = on;
@@ -3052,11 +3418,25 @@ impl App {
                 self.click_at(picture.viewport, at, MouseButtons::SECONDARY);
             }
         }
+        self.follow_mouse(is_full);
         let on = self.wants_shortcuts(is_full);
+        #[cfg(windows)]
+        let on = on
+            && !self
+                .keyboard
+                .as_ref()
+                .is_some_and(|link| link.awaiting_finish(self.is_focused()));
         if let Some(view) = &mut self.view {
             #[cfg(target_os = "linux")]
-            view.guard
-                .set(on, view.facts.is_pointed_at, &self.screen_lock);
+            view.guard.set(
+                on,
+                view.facts.is_pointed_at
+                    || self
+                        .keyboard
+                        .as_ref()
+                        .is_some_and(KeyboardLink::forwards_keys),
+                &self.screen_lock,
+            );
             #[cfg(target_os = "macos")]
             {
                 view.guard.set(on, is_full);
@@ -3107,6 +3487,10 @@ impl App {
             confirm_at,
             control_at,
             self.touches.due(),
+            self.keyboard
+                .as_ref()
+                .and_then(|link| link.native.as_ref())
+                .map(|native| native.deadline),
             #[cfg(target_os = "linux")]
             self.view.as_ref().and_then(|view| view.guard.idle_at()),
             self.view.as_ref().and_then(|view| view.bars.wake_at()),
@@ -3207,6 +3591,7 @@ impl App {
 
     fn take(&mut self, event: UserEvent) {
         match event {
+            UserEvent::Keyboard => return self.on_keyboard(),
             UserEvent::FrameReady => return self.draw_waiting_picture(),
             UserEvent::Pointer => return self.follow_pointer(),
             UserEvent::Bars(ready) => return self.take_bars(*ready),
@@ -3225,29 +3610,7 @@ impl App {
                 output,
                 audio,
                 displays,
-            } => {
-                self.way = Some(way);
-                self.keys.end_session();
-                self.notices.use_way(way, Instant::now());
-                self.say_not_paired();
-                if let Some(key) = session.computer() {
-                    self.recognize(key);
-                }
-                self.has_jetkvm = way == Way::Direct || session.kind() == Kind::JetKvm;
-                self.device_state = Some(session.device_state());
-                self.statistics = Some(session.statistics());
-                self.pointer_look = Some(session.pointer());
-                self.session = Some(session);
-                self.keyboard = KeyboardId::next();
-                self.audio = audio;
-                self.offer_microphone();
-                self.follow_pointer();
-                self.set_input_ready(input_ready);
-                self.output = output;
-                // A wake-up still queued from the last session stands in for this one's first.
-                self.take_device_state();
-                self.displays = displays;
-            }
+            } => self.use_session(way, session, input_ready, output, audio, displays),
             #[cfg(target_os = "linux")]
             UserEvent::ShortcutsReady => return,
             #[cfg(windows)]
@@ -3340,6 +3703,107 @@ impl App {
             .is_some_and(|view| view.window.id() == id)
     }
 
+    /// Keeps touch-caused pointer events from claiming the keyboard on X11.
+    fn track_pointer_source(&mut self, event: &WindowEvent) {
+        match event {
+            WindowEvent::CursorEntered { .. } => {
+                self.pointer_from_touch = self.touches.has_contacts();
+            }
+            WindowEvent::CursorMoved { .. }
+            | WindowEvent::CursorLeft { .. }
+            | WindowEvent::MouseInput { .. }
+                if !self.touches.has_contacts() =>
+            {
+                self.pointer_from_touch = false;
+            }
+            WindowEvent::Touch(touch)
+                if touch.phase == TouchPhase::Started && !self.has_keyboard() =>
+            {
+                self.pointer_from_touch = true;
+                if !self.is_focused() {
+                    self.stop_following();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn lose_focus(&mut self) {
+        if let Some(link) = self
+            .keyboard
+            .as_mut()
+            .filter(|link| link.focused && link.connected())
+        {
+            link.finish();
+        } else {
+            self.stop_following();
+        }
+        self.release_keys();
+        self.release_buttons();
+        self.keys = Keys::default();
+    }
+
+    fn on_focus(&mut self, focused: bool, over_panel: bool) {
+        if focused {
+            self.keys.begin();
+            if let Some(link) = self
+                .keyboard
+                .as_mut()
+                .filter(|link| link.awaiting_finish(focused))
+            {
+                #[cfg(target_os = "linux")]
+                if let Some(view) = &mut self.view {
+                    link.native = Some(NativeHandover::new(view.guard.held_keys()));
+                }
+                #[cfg(any(windows, target_os = "macos"))]
+                {
+                    link.native = Some(NativeHandover::new(keymap::held_keys()));
+                }
+            }
+        }
+        // The pointer may have moved meanwhile, and neither the wheel nor a key says where.
+        if focused
+            && !over_panel
+            && !self.touches.owns_pointer()
+            && !self.pointer_from_touch
+            && self
+                .view
+                .as_ref()
+                .is_some_and(|view| view.facts.is_pointed_at)
+            && let Some(viewport) = self.picture_at_pointer()
+        {
+            self.send_pointer(viewport, self.drag.buttons());
+        }
+        self.share_clipboard();
+        self.update_side();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn release_inactive_modifiers(&mut self, modifiers: ModifiersState) {
+        for release in self
+            .keys
+            .release_inactive_modifiers(modifiers, &self.keep_shortcuts)
+        {
+            self.send(release);
+        }
+    }
+
+    fn side_event(&mut self, id: WindowId, event: &WindowEvent) {
+        // A window that is closing takes no more events.
+        let Some(side) = self.side.as_mut().filter(|side| side.id() == id) else {
+            return;
+        };
+        if matches!(event, WindowEvent::CloseRequested) {
+            self.close_side();
+        } else {
+            let metrics = side.shows_metrics();
+            side.on_event(event);
+            if metrics != side.shows_metrics() {
+                self.update_side();
+            }
+        }
+    }
+
     /// Takes an event of one of the windows, and returns where the user wants to go.
     pub fn window_event(
         &mut self,
@@ -3348,23 +3812,18 @@ impl App {
         event: WindowEvent,
     ) -> Option<Go> {
         if !self.is_viewer(id) {
-            // A window that is closing takes no more events.
-            let side = self.side.as_mut().filter(|side| side.id() == id)?;
-            if matches!(event, WindowEvent::CloseRequested) {
-                self.close_side();
-            } else {
-                let metrics = side.shows_metrics();
-                side.on_event(&event);
-                if metrics != side.shows_metrics() {
-                    self.update_side();
-                }
-            }
+            self.side_event(id, &event);
             return None;
         }
         #[cfg(windows)]
         self.deliver_captured(Some(&event));
         let is_full = self.is_full();
         self.follow_window(is_full, Some(&event));
+        if matches!(event, WindowEvent::Focused(false)) {
+            self.lose_focus();
+        }
+        self.track_pointer_source(&event);
+        self.follow_mouse(is_full);
         // egui answers every redraw with a request for the next, so the redraws stay the app's.
         if matches!(event, WindowEvent::RedrawRequested) {
             return self.redraw(event_loop);
@@ -3375,7 +3834,12 @@ impl App {
             is_synthetic,
             ..
         } = &event
-            && !self.on_key(event, *is_synthetic, is_full)
+            && !self.on_key(
+                event,
+                self.view.as_ref()?.facts.modifiers,
+                *is_synthetic,
+                is_full,
+            )
         {
             return None;
         }
@@ -3387,6 +3851,7 @@ impl App {
         {
             return None;
         }
+        let has_keyboard = self.has_keyboard();
         let view = self.view.as_mut()?;
         // X11 also reports motion of the first finger as mouse motion.
         let touch_owns_pointer = self.touches.owns_pointer();
@@ -3406,8 +3871,13 @@ impl App {
                 view.resize(size);
                 view.request_redraw();
             }
-            WindowEvent::Focused(focused) => {
-                self.on_focus(focused, facts.is_pointed_at && !over_panel);
+            WindowEvent::Focused(focused) => self.on_focus(focused, over_panel),
+            #[cfg(target_os = "macos")]
+            WindowEvent::ModifiersChanged(modifiers) if facts.is_focused => {
+                let modifiers = modifiers.state();
+                if !self.queue_native_key(|| NativeKey::Modifiers(modifiers)) {
+                    self.release_inactive_modifiers(modifiers);
+                }
             }
             WindowEvent::DroppedFile(path) => {
                 let active = view.is_active;
@@ -3418,7 +3888,7 @@ impl App {
             }
             WindowEvent::CursorMoved { .. } if !touch_owns_pointer => {
                 self.cursor.on_move();
-                if !over_panel && facts.is_focused {
+                if !over_panel && has_keyboard {
                     self.on_pointer_move();
                 }
             }
@@ -3426,12 +3896,12 @@ impl App {
             WindowEvent::MouseInput { state, button, .. } if !touch_owns_pointer => {
                 let local_pointer = self.shown().is_some_and(|picture| picture.local_pointer);
                 if state == ElementState::Released
-                    || (!over_panel && facts.can_press(local_pointer))
+                    || (!over_panel && facts.can_press(local_pointer, has_keyboard))
                 {
                     self.on_mouse_button(state, button);
                 }
             }
-            WindowEvent::MouseWheel { delta, .. } if !over_panel && facts.is_focused => {
+            WindowEvent::MouseWheel { delta, .. } if !over_panel && has_keyboard => {
                 let scale_factor = view.window.scale_factor();
                 let position = facts
                     .is_pointed_at

@@ -6,6 +6,8 @@ use std::time::Duration;
 #[cfg(target_os = "linux")]
 use jetkvm_desktop_clipboard::window;
 use jetkvm_desktop_clipboard::{Changes, Clipboard, Error, Held as Read, Version};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex, oneshot, watch};
 use tokio::task::block_in_place;
@@ -53,6 +55,16 @@ pub trait System: Send + 'static {
     fn put(&mut self, content: &str, version: Version) -> Result<Option<Version>, Error>;
 }
 
+cfg_select! {
+    target_os = "linux" => {
+        type WindowClipboard = window::Clipboard;
+    }
+    _ => {
+        #[derive(Clone)]
+        enum WindowClipboard {}
+    }
+}
+
 /// The owner of this computer's clipboard, whichever computer the viewer is for.
 ///
 /// Text copied for a viewer prompt stays here across switches until the next copy.
@@ -62,8 +74,7 @@ pub struct LocalClipboard<S = Backend> {
     version: Arc<dyn Fn() -> Version + Send + Sync>,
     notes: watch::Sender<Notes>,
     runtime: Handle,
-    #[cfg(target_os = "linux")]
-    window: Option<window::Clipboard>,
+    window: Option<WindowClipboard>,
 }
 
 /// The clipboard, and the content on it that stays here.
@@ -114,6 +125,11 @@ impl LocalClipboard {
         Self::with(Backend::Desktop(Desktop::default()), runtime)
     }
 
+    /// Returns whether this desktop shares the clipboard only while a viewer window has focus.
+    pub fn needs_focus(&self) -> bool {
+        self.window.is_some()
+    }
+
     /// Lets go of it as the app ends, for the system to keep a text that came from a computer.
     pub async fn close(&self) {
         match &mut self.kept.lock().await.system {
@@ -131,7 +147,6 @@ impl<S> Clone for LocalClipboard<S> {
             version: Arc::clone(&self.version),
             notes: self.notes.clone(),
             runtime: self.runtime.clone(),
-            #[cfg(target_os = "linux")]
             window: self.window.clone(),
         }
     }
@@ -148,7 +163,6 @@ impl<S: System> LocalClipboard<S> {
             kept: Arc::new(Mutex::new(kept)),
             notes: watch::Sender::default(),
             runtime,
-            #[cfg(target_os = "linux")]
             window: None,
         }
     }
@@ -185,6 +199,25 @@ impl<S: System> LocalClipboard<S> {
         let version = (self.version)();
         let held = self.read_held(&mut kept, secrets).await;
         Snapshot { version, held }
+    }
+
+    async fn read_at(
+        &self,
+        version: Version,
+        secrets: bool,
+        deadline: Instant,
+    ) -> Option<Snapshot> {
+        timeout_at(deadline, async {
+            let mut kept = self.kept.lock().await;
+            if (self.version)() != version {
+                return None;
+            }
+            let held = self.read_held(&mut kept, secrets).await;
+            ((self.version)() == version).then_some(Snapshot { version, held })
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     async fn read_held(&self, kept: &mut Kept<S>, secrets: bool) -> Held {
@@ -247,6 +280,29 @@ pub struct Snapshot {
     pub held: Held,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CopyArrival {
+    Unchanged,
+    /// A fingerprint identifies the plain text without carrying it between viewers.
+    Published([u8; 32]),
+    Failed,
+}
+
+impl CopyArrival {
+    pub fn published(text: &str) -> Self {
+        Self::Published(Sha256::digest(text).into())
+    }
+}
+
+#[derive(Clone, Default)]
+pub enum Arrival {
+    #[default]
+    Ready,
+    Pending(watch::Sender<Option<CopyArrival>>),
+    /// Refuse one paste while automatic sharing resumes.
+    Failed,
+}
+
 /// The clipboard as it is shared with one computer.
 pub struct Share<S = Backend> {
     clipboard: LocalClipboard<S>,
@@ -261,21 +317,49 @@ impl<S: System> Share<S> {
     }
 
     /// Pin the copy at the key press and read it independently of outstanding transfers.
-    pub fn capture(&self, deadline: Instant) -> oneshot::Receiver<Snapshot> {
+    pub fn capture(&self, deadline: Instant, arrival: Arrival) -> oneshot::Receiver<Snapshot> {
         let (send, receive) = oneshot::channel();
+        let mut arrival = match arrival {
+            Arrival::Ready => None,
+            Arrival::Pending(wait) => Some(wait.subscribe()),
+            Arrival::Failed => return receive,
+        };
         let version = self.version();
-        let clipboard = self.clipboard.clone();
+        let local = self.clipboard.clone();
         let secrets = self.secrets;
         self.clipboard.runtime.spawn(async move {
-            let Ok(mut kept) = timeout_at(deadline, clipboard.kept.lock()).await else {
-                return;
-            };
-            if send.is_closed() || (clipboard.version)() != version {
+            let pinned = local.read_at(version, secrets, deadline).await;
+            if send.is_closed() {
                 return;
             }
-            let held = clipboard.read_held(&mut kept, secrets).await;
-            if (clipboard.version)() == version {
-                let _ = send.send(Snapshot { version, held });
+            let copy = if let Some(arrival) = &mut arrival {
+                let result = match timeout_at(deadline, arrival.wait_for(Option::is_some)).await {
+                    Ok(Ok(result)) => *result,
+                    _ => return,
+                };
+                match result {
+                    Some(CopyArrival::Unchanged) => pinned,
+                    // The peer's selection event can advance the watcher mid-read.
+                    Some(CopyArrival::Published(fingerprint)) => {
+                        timeout_at(deadline, local.read(false))
+                            .await
+                            .ok()
+                            .filter(|copy| {
+                                matches!(
+                                    &copy.held,
+                                    Held::Text(text)
+                                        if CopyArrival::published(text)
+                                            == CopyArrival::Published(fingerprint)
+                                )
+                            })
+                    }
+                    Some(CopyArrival::Failed) | None => None,
+                }
+            } else {
+                pinned
+            };
+            if let Some(copy) = copy {
+                let _ = send.send(copy);
             }
         });
         receive

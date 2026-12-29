@@ -19,7 +19,7 @@ use jetkvm_desktop_clipboard::Version;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use winit::event::{DropEntry, DropEvent};
 
-use crate::clipboard::{Held, Questions, Share, Snapshot, System};
+use crate::clipboard::{Arrival, CopyArrival, Held, Questions, Share, Snapshot, System};
 use crate::input::PasteShortcut;
 use crate::notices::Message;
 use crate::tasks::Tasks;
@@ -273,7 +273,7 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const LOOK_INTERVAL: Duration = Duration::from_millis(100);
 
 /// A paste waits at most as long as a JetKVM waits for the clipboard write.
-const PASTE_PATIENCE: Duration = Duration::from_secs(2);
+pub const PASTE_PATIENCE: Duration = Duration::from_secs(2);
 
 /// Shares text with the computer that has the input.
 pub struct ClipboardSync {
@@ -290,6 +290,8 @@ struct Usage<T> {
     target: Option<T>,
     allows: Option<GuestClipboard>,
     generation: u64,
+    arrival: Arrival,
+    departed: Option<watch::Sender<Option<CopyArrival>>>,
 }
 
 impl<T: PartialEq> Usage<T> {
@@ -299,6 +301,8 @@ impl<T: PartialEq> Usage<T> {
             target: None,
             allows: None,
             generation: 0,
+            arrival: Arrival::Ready,
+            departed: None,
         })
     }
 
@@ -310,18 +314,54 @@ impl<T: PartialEq> Usage<T> {
     ) {
         usage.send_if_modified(|usage| {
             let changed = usage.focused != focused || usage.target != target;
-            if !changed && usage.allows == allows {
+            let permissions_changed = usage.allows != allows;
+            if !focused && matches!(usage.arrival, Arrival::Failed) {
+                usage.arrival = Arrival::Ready;
+            }
+            if !changed && !permissions_changed {
                 return false;
             }
             // Only the first announcement may complete a paste that was already waiting.
-            if changed || usage.allows.is_some() {
+            if changed || permissions_changed && usage.allows.is_some() {
                 usage.generation += 1;
             }
+            usage.departed = None;
             usage.focused = focused;
             usage.target = target;
             usage.allows = allows;
             true
         });
+    }
+
+    fn relinquish(usage: &watch::Sender<Self>) -> watch::Receiver<Option<CopyArrival>> {
+        let (done, wait) = watch::channel(None);
+        usage.send_modify(|usage| {
+            usage.focused = false;
+            usage.generation += 1;
+            if let Arrival::Pending(arrival) = std::mem::take(&mut usage.arrival) {
+                arrival.send_replace(Some(CopyArrival::Failed));
+                done.send_replace(Some(CopyArrival::Failed));
+            }
+            usage.departed = Some(done);
+        });
+        wait
+    }
+
+    fn expect_copy(&mut self) {
+        self.arrival = Arrival::Pending(watch::channel(None).0);
+    }
+
+    fn copy_arrived(&mut self, copy: CopyArrival) -> bool {
+        let Arrival::Pending(wait) = &self.arrival else {
+            return false;
+        };
+        let had_waiting_paste = wait.send(Some(copy)).is_ok();
+        self.arrival = if matches!(copy, CopyArrival::Failed) && !had_waiting_paste {
+            Arrival::Failed
+        } else {
+            Arrival::Ready
+        };
+        true
     }
 }
 
@@ -351,11 +391,21 @@ impl PasteRequest {
         if !questions.stand()
             && let Ok(slot) = pastes.try_reserve()
         {
+            let (generation, arrival) = {
+                let usage = usage.borrow();
+                (usage.generation, usage.arrival.clone())
+            };
+            if matches!(arrival, Arrival::Failed) {
+                usage.send_if_modified(|usage| {
+                    usage.arrival = Arrival::Ready;
+                    false
+                });
+            }
             slot.send(Self {
-                generation: usage.borrow().generation,
+                generation,
                 questions,
                 shortcut,
-                copy: local.capture(deadline),
+                copy: local.capture(deadline, arrival),
                 deadline,
                 answer,
             });
@@ -377,6 +427,30 @@ impl PasteRequest {
             _ = usage.wait_for(ready) => {}
             () = self.answer.closed() => {}
             () = tokio::time::sleep_until(self.deadline) => {}
+        }
+    }
+
+    async fn deliver<T: Clipboard + Clone + PartialEq>(
+        self,
+        exchange: &mut Exchange<T>,
+        target: &mut Target<T>,
+        moot: impl Fn() -> bool,
+    ) {
+        let Self {
+            shortcut,
+            copy,
+            answer,
+            deadline,
+            ..
+        } = self;
+        let result = exchange
+            .paste(shortcut, copy, target, || moot() || answer.is_closed())
+            .await;
+        if !moot() {
+            let (released, wait) = oneshot::channel();
+            if answer.send(result.map(|()| released)).is_ok() {
+                let _ = tokio::time::timeout_at(deadline, wait).await;
+            }
         }
     }
 }
@@ -431,6 +505,24 @@ impl ClipboardSync {
         Usage::update(&self.usage, focused, session.cloned(), permissions(state));
     }
 
+    pub fn expect_copy(&self) {
+        self.usage.send_modify(Usage::expect_copy);
+    }
+
+    pub fn awaiting_copy(&self) -> bool {
+        matches!(self.usage.borrow().arrival, Arrival::Pending(_))
+    }
+
+    pub fn copy_arrived(&self, copy: CopyArrival) {
+        self.usage
+            .send_if_modified(|usage| usage.copy_arrived(copy));
+    }
+
+    /// The next viewer needs to know when our last remote copy is available locally.
+    pub fn relinquish(&self) -> watch::Receiver<Option<CopyArrival>> {
+        Usage::relinquish(&self.usage)
+    }
+
     /// A known absence of sharing leaves the target's own shortcuts alone.
     pub fn paste(&self, key: KeyUsage, shortcut: PasteShortcut, tasks: &mut Tasks) -> bool {
         let paste = match &*self.usage.borrow() {
@@ -466,7 +558,7 @@ async fn share_clipboard<T: Clipboard + Clone + PartialEq>(
 ) {
     let mut questions = local.questions();
     let mut exchange = Exchange::new();
-    let mut was_focused = false;
+    let mut was_sharing = false;
     let mut is_used = false;
     loop {
         let request = tokio::select! {
@@ -490,15 +582,26 @@ async fn share_clipboard<T: Clipboard + Clone + PartialEq>(
             target,
             allows,
             generation,
+            arrival,
+            departed,
         } = usage.borrow_and_update().clone();
-        let left = was_focused && !focused;
-        was_focused = focused;
+        let left = was_sharing && !focused;
+        was_sharing = focused && !matches!(arrival, Arrival::Pending(_));
         let asks = questions.stand();
-        is_used = focused
+        is_used = was_sharing
             && !asks
             && target.is_some()
             && allows.is_some_and(|access| access.read || access.write);
+        let connected = target.is_some();
         let (Some(session), Some(allows)) = (target.filter(|_| !asks), allows) else {
+            if let Some(done) = departed.filter(|done| done.borrow().is_none()) {
+                let copy = if asks || connected {
+                    CopyArrival::Failed
+                } else {
+                    CopyArrival::Unchanged
+                };
+                done.send_replace(Some(copy));
+            }
             continue;
         };
         let request = request.filter(|request| {
@@ -518,30 +621,28 @@ async fn share_clipboard<T: Clipboard + Clone + PartialEq>(
         };
         let told = exchange.problem.clone();
         if focused {
-            let moot = || usage.has_changed().unwrap_or(true) || questions.has_changed();
+            let moot = || usage.borrow().generation != generation || questions.has_changed();
             if let Some(request) = request {
-                let result = exchange
-                    .paste(request.shortcut, request.copy, &mut target, || {
-                        moot() || request.answer.is_closed()
-                    })
-                    .await;
-                if !moot() {
-                    let (released, wait) = oneshot::channel();
-                    if request.answer.send(result.map(|()| released)).is_ok() {
-                        let _ = tokio::time::timeout_at(deadline, wait).await;
-                    }
-                }
+                request.deliver(&mut exchange, &mut target, moot).await;
             } else if is_used {
                 let copy = local.read().await;
                 let _ = exchange.begin(copy, &mut target, moot, false).await;
             }
-        } else if left {
+        } else if departed
+            .as_ref()
+            .map_or(left, |done| done.borrow().is_none())
+        {
             let (mut newer, mut asked) = (usage.clone(), questions.clone());
-            tokio::select! {
+            let copy = tokio::select! {
                 biased;
-                _ = newer.changed() => {}
-                () = asked.changed() => {}
-                () = exchange.end(&local, &mut target) => {}
+                _ = newer.changed() => CopyArrival::Failed,
+                () = asked.changed() => CopyArrival::Failed,
+                result = tokio::time::timeout_at(deadline, exchange.end(&local, &mut target)) => {
+                    result.unwrap_or(CopyArrival::Failed)
+                }
+            };
+            if let Some(done) = departed {
+                done.send_replace(Some(copy));
             }
         }
         if exchange.problem != told {
@@ -800,36 +901,46 @@ impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
     }
 
     /// Fetch what changed there on focus loss unless a newer copy here would be overwritten.
-    async fn end(&mut self, local: &Share<impl System>, target: &mut Target<T>) {
+    async fn end(&mut self, local: &Share<impl System>, target: &mut Target<T>) -> CopyArrival {
         let version = local.version();
-        let Some(before) = self
-            .before
-            .as_ref()
-            .filter(|_| self.looked == Some(version))
-        else {
-            return;
+        if self.looked.is_some_and(|looked| looked != version) {
+            return CopyArrival::Unchanged;
+        }
+        let Some(before) = self.before.as_ref() else {
+            return if target.allows.read {
+                CopyArrival::Failed
+            } else {
+                CopyArrival::Unchanged
+            };
         };
-        match target.read().await {
-            None => return,
-            Some(Held::TooLarge) => self.problem = Some(TOO_LONG_THERE),
-            Some(held) if held == *before || held == self.here => {}
+        let copy = match target.read().await {
+            None if !target.allows.read => return CopyArrival::Unchanged,
+            None => return CopyArrival::Failed,
+            Some(Held::TooLarge) => {
+                self.problem = Some(TOO_LONG_THERE);
+                CopyArrival::Failed
+            }
+            Some(held) if held == *before || held == self.here => CopyArrival::Unchanged,
             Some(Held::Text(content)) => {
                 match local.put(&content, version).await {
                     Ok(Some(written)) => self.looked = Some(written),
-                    Ok(None) => return,
+                    Ok(None) => return CopyArrival::Unchanged,
                     Err(err) => {
                         let reason = crate::connection::error_chain(&err);
                         tracing::warn!(%reason, "setting the local clipboard failed");
-                        return;
+                        return CopyArrival::Failed;
                     }
                 }
+                let published = CopyArrival::published(&content);
                 self.here = Held::Text(content);
                 self.refused = None;
                 self.problem = None;
+                published
             }
-            Some(_) => {}
-        }
+            Some(_) => CopyArrival::Failed,
+        };
         self.before = None;
+        copy
     }
 }
 
@@ -2162,7 +2273,7 @@ mod tests {
         let _slow = shared.local.slow.lock().await;
         shared.set(true, true).await;
         let deadline = tokio::time::Instant::now() + PASTE_PATIENCE;
-        let mut copy = shared.share.capture(deadline);
+        let mut copy = shared.share.capture(deadline, Arrival::Ready);
         shared.settle().await;
         tokio::time::advance(PASTE_PATIENCE).await;
         shared.settle().await;
@@ -2302,6 +2413,136 @@ mod tests {
             assert_that!(shared.press(paste).await.is_ok(), eq(true));
             shared.assert("secret", "secret");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_immediate_paste_waits_for_the_departing_viewers_copy() -> googletest::Result<()> {
+        let first = Shared::new("earlier", "earlier");
+        let desktop = LocalClipboard::with(first.local.clone(), Handle::current());
+        let second = Shared::with(first.local.clone(), desktop, "earlier", false);
+        first.set(true, true).await;
+        first.target.copy("latest");
+        let slow_read = first.target.slow.lock().await;
+        let mut departure = Usage::relinquish(&first.usage);
+        second.usage.send_modify(Usage::expect_copy);
+        second.set(true, true).await;
+        let paste = second.press(PasteShortcut::ControlV);
+        tokio::pin!(paste);
+        second.settle().await;
+        assert!(
+            tokio::time::timeout(Duration::ZERO, &mut paste)
+                .await
+                .is_err()
+        );
+        assert!(departure.borrow().is_none());
+        second.assert("earlier", "earlier");
+
+        drop(slow_read);
+        let copy = departure
+            .wait_for(Option::is_some)
+            .await?
+            .expect("completed clipboard read");
+        assert!(matches!(copy, CopyArrival::Published(_)));
+        second
+            .usage
+            .send_if_modified(|usage| usage.copy_arrived(copy));
+        assert!(paste.await.is_ok());
+        second.assert("latest", "latest");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_copy_survives_its_own_change_notification_mid_read() -> googletest::Result<()> {
+        let shared = Shared::new("earlier", "earlier");
+        shared.usage.send_modify(Usage::expect_copy);
+        shared.set(true, true).await;
+        let paste = shared.press(PasteShortcut::ControlV);
+        shared.settle().await;
+
+        // The peer publishes text locally before this viewer's watcher has counted the change.
+        *shared.local.content.lock() = Some("latest".into());
+        let reading = shared.local.slow.lock().await;
+        shared
+            .usage
+            .send_if_modified(|usage| usage.copy_arrived(CopyArrival::published("latest")));
+        shared.settle().await;
+        // The watcher processes the peer's own selection event while the read is in flight.
+        shared.local.copies.fetch_add(1, Ordering::Relaxed);
+        drop(reading);
+
+        assert!(paste.await.is_ok());
+        shared.assert("latest", "latest");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_paste_during_a_crossing_keeps_its_copy_unless_the_peer_published_text() {
+        for copy in [
+            CopyArrival::Unchanged,
+            CopyArrival::published("overwritten"),
+            CopyArrival::published("later"),
+        ] {
+            let shared = Shared::new("earlier", "earlier").switch("there", true);
+            shared.usage.send_modify(Usage::expect_copy);
+            shared.set(true, true).await;
+            shared.local.copy("dictated");
+            let paste = shared.press(PasteShortcut::ControlV);
+            shared.settle().await;
+            shared.local.copy_password("later");
+            shared
+                .usage
+                .send_if_modified(|usage| usage.copy_arrived(copy));
+            let answer = paste.await;
+            if matches!(copy, CopyArrival::Unchanged) {
+                assert!(answer.is_ok());
+                shared.assert("later", "dictated");
+            } else {
+                assert_eq!(answer.err(), Some(Message::NOT_PASTED_FAILED));
+                shared.assert("later", "there");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_interrupted_crossing_resumes_sharing_and_can_hand_over_again() {
+        let shared = Shared::new("here", "there");
+        shared.usage.send_modify(Usage::expect_copy);
+        shared.set(true, true).await;
+        let interrupted = Usage::relinquish(&shared.usage);
+        assert!(matches!(*interrupted.borrow(), Some(CopyArrival::Failed)));
+
+        shared.usage.send_modify(Usage::expect_copy);
+        shared.set(true, true).await;
+        shared
+            .usage
+            .send_if_modified(|usage| usage.copy_arrived(CopyArrival::Failed));
+        shared.local.copy("new");
+        tokio::time::sleep(LOOK_INTERVAL * 2).await;
+        shared.assert("new", "new");
+        assert_eq!(shared.paste().await, Some(Message::NOT_PASTED_FAILED));
+        assert!(shared.paste().await.is_none());
+
+        shared.target.copy("latest");
+        let mut departure = Usage::relinquish(&shared.usage);
+        assert!(matches!(
+            *departure.wait_for(Option::is_some).await.unwrap(),
+            Some(CopyArrival::Published(_))
+        ));
+        shared.assert("latest", "latest");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_crossing_refuses_only_the_paste_already_waiting() {
+        let shared = Shared::new("here", "there");
+        shared.usage.send_modify(Usage::expect_copy);
+        shared.set(true, true).await;
+        let paste = shared.press(PasteShortcut::ControlV);
+        shared.settle().await;
+        shared
+            .usage
+            .send_if_modified(|usage| usage.copy_arrived(CopyArrival::Failed));
+        assert_eq!(paste.await.err(), Some(Message::NOT_PASTED_FAILED));
+        assert!(shared.paste().await.is_none());
     }
 
     #[tokio::test(start_paused = true)]

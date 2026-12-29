@@ -85,6 +85,8 @@ pub struct Snapshot {
     pub is_full: bool,
     /// Whether the viewer sends all keys outside full screen too.
     pub send_all_keys: bool,
+    /// Whether this viewer has the keyboard, or none when following the mouse is off.
+    pub follow_mouse: Option<bool>,
     /// Wayland shortcuts need a confirmed lock of this computer first.
     #[cfg(target_os = "linux")]
     pub needs_lock: bool,
@@ -176,6 +178,7 @@ pub enum Setting {
     #[cfg(target_os = "macos")]
     MenuBarIcon(bool),
     SendAllKeys(bool),
+    FollowMouse(bool),
     AlwaysOnTop(bool),
     OpenAtLaunch(bool),
     SoftwareDecoding(bool),

@@ -59,6 +59,10 @@ enum Gesture {
 }
 
 impl Touches {
+    pub fn has_contacts(&self) -> bool {
+        !self.fingers.is_empty()
+    }
+
     pub fn owns_pointer(&self) -> bool {
         !matches!(self.owner, Owner::Local)
     }
@@ -370,10 +374,13 @@ mod tests {
     fn local_and_cancelled_contacts_keep_their_owner_until_they_lift() {
         let now = Instant::now();
         let mut touches = Touches::default();
+        assert!(!touches.has_contacts());
         assert_eq!(
             touches.event(contact(1, TouchPhase::Started, START), None, 1.0, now),
             Action::Local
         );
+        assert!(touches.has_contacts());
+        assert!(!touches.owns_pointer());
         assert_eq!(
             touches.event(
                 contact(2, TouchPhase::Started, MOVED),
@@ -387,10 +394,12 @@ mod tests {
             touches.event(contact(1, TouchPhase::Ended, START), None, 1.0, now),
             Action::Local
         );
+        assert!(touches.has_contacts());
         assert_eq!(
             touches.event(contact(2, TouchPhase::Ended, MOVED), None, 1.0, now),
             Action::Local
         );
+        assert!(!touches.has_contacts());
 
         touches.event(
             contact(1, TouchPhase::Started, START),
@@ -399,12 +408,14 @@ mod tests {
             now,
         );
         touches.cancel();
+        assert!(touches.has_contacts());
         assert!(touches.owns_pointer());
         assert_eq!(touches.due(), None);
         assert_eq!(
             touches.event(contact(1, TouchPhase::Ended, START), None, 1.0, now),
             Action::Ignore
         );
+        assert!(!touches.has_contacts());
         assert!(!touches.owns_pointer());
     }
 

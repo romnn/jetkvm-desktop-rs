@@ -34,6 +34,7 @@ egui-winit = { version = "0.38.0", default-features = false, features = [
 etcetera = "0.11.0"
 fluent-uri = "0.4.1"
 futures-util = "0.3.34"
+getrandom = "0.4.4"
 gethostname = "1.1.0"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 indoc = "2.0.8"
@@ -52,7 +53,9 @@ rubato = { version = "5.1.1", default-features = false }
 same-file = "1"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.154"
+sha2 = "0.10.9"
 strum = { version = "0.28.0", features = ["derive"] }
+subtle = "2.6.1"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tiny-skia = { version = "0.12.0", default-features = false, features = ["std", "simd"] }
@@ -61,7 +64,7 @@ toml_edit = { version = "0.25.21", features = ["serde"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 wgpu = "30"
-winit = "0.30.13"
+winit = { version = "0.30.13", features = ["serde"] }
 zeroize = "1.9.2"
 
 [lints]
@@ -142,6 +145,12 @@ objc2-core-foundation = { version = "0.3.2", default-features = false, features 
   "CFCGTypes",
   "CFString",
 ] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "CGEventSource",
+  "CGEventTypes",
+  "CGRemoteOperation",
+] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
   "std",
   "NSArray",
@@ -161,6 +170,7 @@ windows = { version = "0.62.2", features = [
     "Win32_System_Console",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
+    "Win32_System_RemoteDesktop",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

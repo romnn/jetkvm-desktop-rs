@@ -120,7 +120,7 @@ Your screen reader cannot read the windows inside that picture.
 
 ## Keyboard and mouse
 
-Both go to the other computer while the viewer has the focus.
+Both go to the computer whose viewer has focus, with one exception for [two full-screen viewers](#two-full-screen-viewers).
 
 - **The viewer sends which key you press, not the letter on it,** so the other computer's keyboard layout decides what it types.
   Directly, that is the layout of the whole desktop, and one that is set for one keyboard only does not apply.
@@ -152,6 +152,23 @@ The viewer releases any keys you were holding before it sends the shortcut.
 A direct connection shows these shortcuts when OS Services reports the system and accepts keyboard input.
 To sign in to Windows with **Ctrl+Alt+Delete**, connect through the JetKVM.
 Windows only accepts that shortcut from a keyboard.
+
+### Two full-screen viewers
+
+Open a viewer on each monitor and put both in full screen.
+Move the mouse to the other viewer and type there without clicking.
+The [clipboard]({{< ref "/docs/use/clipboard-and-files.md" >}}) follows the keyboard.
+A key or mouse button you hold down stays with the computer where you pressed it.
+Finish a drag before typing on the other computer.
+Touching either viewer does not move the keyboard on its own.
+Tapping the other viewer clicks its picture, and the keyboard moves there only if your desktop focuses that viewer and the mouse is not still on the first one.
+
+In **Controls → Settings → Window**, **Keyboard** says **Here** in the viewer that takes new keys.
+To keep using a click, turn off **Keyboard follows mouse** in either viewer or set `follow-mouse = false` in the settings file.
+
+Both pictures must be ready for input on the same desktop.
+A question, a lost connection or switching to another app ends the handoff.
+In a window, even with **Send all keys** on, your desktop decides which window gets the keyboard.
 
 ### Send all keys
 

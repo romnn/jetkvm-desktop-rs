@@ -19,13 +19,15 @@ cfg_select! {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub use macos::held_keys;
 pub use system::{code, watch_caps_lock};
 
 cfg_select! {
     windows => {
         #[expect(unsafe_code, reason = "the state of a key is reached through the interface of Windows")]
         mod windows;
-        pub use self::windows::print_screen_is_down;
+        pub use self::windows::{held_keys, print_screen_is_down};
     }
     _ => {
         /// Whether Print Screen is held, which only Windows does not tell as it is pressed.

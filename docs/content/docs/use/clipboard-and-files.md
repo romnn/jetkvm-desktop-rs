@@ -18,6 +18,9 @@ The last copy counts, even when a dictation program or clipboard history copies 
 An ordinary copy makes no announcement.
 
 - **To paste there,** give the viewer the focus.
+  Between [two full-screen viewers]({{< ref "/docs/use/keyboard-and-mouse.md#two-full-screen-viewers" >}}), move the mouse to the other picture.
+  A paste shortcut waits up to two seconds for the clipboard from the computer you just left.
+  If the handoff cannot confirm the text, it skips that paste and resumes sharing new copies.
   It sends the text on your clipboard when you connect and shares new text while you work.
   Returning to the viewer leaves a newer copy on the other computer alone.
 - **To paste here,** copy on the other computer and switch to a local window.
@@ -76,6 +79,7 @@ This keeps a terminal from running an older command.
 ### GNOME without Xwayland
 
 **On the computer running the viewer**, give the viewer the keyboard focus to share text.
+Between [two full-screen viewers]({{< ref "/docs/use/keyboard-and-mouse.md#two-full-screen-viewers" >}}), click the other viewer to move clipboard sharing there.
 You can also paste into the viewer's own fields, including pairing codes and the address and MQTT broker under **Controls → Settings**.
 If you press <kbd>Enter</kbd> right after pasting, the viewer waits for the text before submitting it.
 Switching to another field cancels a pending paste.

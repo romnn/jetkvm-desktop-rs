@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant};
 
 use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage, MediaKey, Modifiers, MouseButtons};
+use serde::{Deserialize, Serialize};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey};
 
@@ -35,7 +36,7 @@ pub enum PasteShortcut {
 }
 
 /// A physical V can type another letter, and keypad zero can mean Insert.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 enum PasteKey {
     V,
     Insert,
@@ -54,21 +55,21 @@ impl PasteKey {
 }
 
 /// A key's physical place and what a shortcut means by it on this layout.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Stroke {
-    /// Physical position on the local keyboard.
-    pub code: Option<KeyCode>,
-    /// Usage after the local modifier mapping.
-    pub key: Usage,
+    position: Position,
     meant: Option<KeyCode>,
     paste: Option<PasteKey>,
     /// A press or its release.
     pub state: ElementState,
     source: Source,
     alt_gr: bool,
+    /// Only the window with native focus knows whether the desktop permits a Super tap.
+    #[cfg(target_os = "linux")]
+    pub super_tap: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 enum Source {
     /// Includes latched modifiers such as Sticky Keys.
     Window(ModifiersState),
@@ -77,18 +78,93 @@ enum Source {
     Captured { exit: bool },
 }
 
+/// Only the physical position or brightness key crosses between viewers.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(try_from = "WireKey", into = "WireKey")]
+enum Position {
+    Code(KeyCode, Usage),
+    BrightnessUp,
+    BrightnessDown,
+}
+
+#[derive(Serialize, Deserialize)]
+enum WireKey {
+    Code(KeyCode),
+    BrightnessUp,
+    BrightnessDown,
+}
+
+impl TryFrom<WireKey> for Position {
+    type Error = &'static str;
+
+    fn try_from(wire: WireKey) -> Result<Self, Self::Error> {
+        Ok(match wire {
+            WireKey::Code(code) => {
+                let key = Usage::of(code).ok_or("key has no USB usage")?;
+                Self::Code(code, key)
+            }
+            WireKey::BrightnessUp => Self::BrightnessUp,
+            WireKey::BrightnessDown => Self::BrightnessDown,
+        })
+    }
+}
+
+impl From<Position> for WireKey {
+    fn from(position: Position) -> Self {
+        match position {
+            Position::Code(code, _) => Self::Code(code),
+            Position::BrightnessUp => Self::BrightnessUp,
+            Position::BrightnessDown => Self::BrightnessDown,
+        }
+    }
+}
+
 impl Stroke {
+    pub fn code(self) -> Option<KeyCode> {
+        match self.position {
+            Position::Code(code, _) => Some(code),
+            Position::BrightnessUp | Position::BrightnessDown => None,
+        }
+    }
+
+    pub fn key(self) -> Usage {
+        match self.position {
+            Position::Code(_, key) => key,
+            Position::BrightnessUp => Usage::Consumer(MediaKey::BrightnessUp),
+            Position::BrightnessDown => Usage::Consumer(MediaKey::BrightnessDown),
+        }
+    }
+
+    /// The hook matched the shortcuts of the focused window only.
+    pub fn forwarded(self) -> Self {
+        match self.source {
+            #[cfg(any(windows, target_os = "macos", test))]
+            Source::Captured { exit: false } => Self {
+                source: Source::Window(ModifiersState::empty()),
+                ..self
+            },
+            _ => self,
+        }
+    }
+
     /// A key the desktop handed to the window, with any latched modifiers.
     pub fn of(event: &KeyEvent, counting: ModifiersState) -> Option<Self> {
         let (code, key) = keymap::resolve(keymap::code(event.physical_key), &event.logical_key)?;
+        let position = match (code, key) {
+            (Some(code), key) => Position::Code(code, key),
+            (None, Usage::Consumer(MediaKey::BrightnessUp)) => Position::BrightnessUp,
+            (None, Usage::Consumer(MediaKey::BrightnessDown)) => Position::BrightnessDown,
+            (None, _) => return None,
+        };
         Some(Self {
-            code,
-            key,
+            position,
             meant: code.map(|code| shortcut::meant(code, event)),
             paste: code.and_then(|code| PasteKey::of(code, &event.logical_key)),
             state: event.state,
             source: Source::Window(counting),
             alt_gr: shortcut::is_alt_gr(event),
+            #[cfg(target_os = "linux")]
+            super_tap: false,
         })
     }
 
@@ -96,8 +172,7 @@ impl Stroke {
     #[cfg(any(windows, test))]
     pub fn from_hook(code: KeyCode, key: Usage, logical: Option<KeyCode>, exit: bool) -> Self {
         Self {
-            code: Some(code),
-            key,
+            position: Position::Code(code, key),
             meant: Some(logical.unwrap_or(code)),
             paste: match logical {
                 Some(KeyCode::KeyV) => Some(PasteKey::V),
@@ -107,6 +182,8 @@ impl Stroke {
             state: ElementState::Pressed,
             source: Source::Captured { exit },
             alt_gr: false,
+            #[cfg(target_os = "linux")]
+            super_tap: false,
         }
     }
 
@@ -130,6 +207,8 @@ enum Held {
     No,
     /// Its press belongs elsewhere, even if the system calls its first repeat a press.
     Elsewhere,
+    /// The full-screen viewer on the other monitor took this press.
+    Forwarded,
     /// The viewer itself.
     Here,
     /// A possible Super tap, with a deadline only for Control mapped to Super on a Mac.
@@ -181,8 +260,14 @@ impl Keys {
 
     /// On X11 a synthetic press can precede a repeat without the repeat flag.
     pub fn inherit_event(&mut self, event: &KeyEvent) {
+        // X11 repeats held presses on focus gain and synthesizes releases on focus loss.
+        // Only a physical release can settle a forwarded press.
         if let Some((_, key)) =
             keymap::resolve(keymap::code(event.physical_key), &event.logical_key)
+            && match event.state {
+                ElementState::Pressed => self.held(key) == Held::No,
+                ElementState::Released => self.held(key) != Held::Forwarded,
+            }
         {
             self.inherit(key, event.state);
         }
@@ -208,7 +293,7 @@ impl Keys {
     /// Forgets which keys the target has, as the session with it has ended.
     pub fn end_session(&mut self) {
         for (_, held) in &mut self.held {
-            if *held != Held::Here {
+            if !matches!(*held, Held::Here | Held::Forwarded) {
                 *held = Held::Elsewhere;
             }
         }
@@ -220,6 +305,109 @@ impl Keys {
         ClientMessage::KeyboardReport {
             modifiers: Modifiers::default(),
             keys: Vec::new(),
+        }
+    }
+
+    /// Only a new press follows the pointer.
+    pub fn forward(&mut self, stroke: Stroke, repeat: bool, away: bool) -> bool {
+        let held = self.held(stroke.key());
+        if held == Held::Forwarded {
+            if !stroke.state.is_pressed() {
+                self.set(stroke.key(), Held::No);
+            }
+            return true;
+        }
+        if !away || repeat || held != Held::No {
+            return false;
+        }
+        if cfg!(windows) && stroke.code() == Some(KeyCode::PrintScreen) {
+            return true;
+        }
+        if stroke.state.is_pressed() {
+            self.set(stroke.key(), Held::Forwarded);
+            return true;
+        }
+        false
+    }
+
+    pub fn has_presses(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    /// Only keys still physically held at native focus can keep their remote press.
+    pub fn release_unconfirmed(
+        &mut self,
+        confirmed: &[KeyUsage],
+        kept: &[Shortcut],
+    ) -> Vec<ClientMessage> {
+        self.release_where(
+            |key, _| !matches!(key, Usage::Keyboard(key) if confirmed.contains(&key)),
+            kept,
+        )
+    }
+
+    /// Releases an inactive modifier even when macOS reports no individual key release.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn release_inactive_modifiers(
+        &mut self,
+        active: ModifiersState,
+        kept: &[Shortcut],
+    ) -> Vec<ClientMessage> {
+        self.release_where(
+            |key, held| {
+                held != Held::Forwarded
+                    && MODIFIERS.into_iter().any(|(code, modifier)| {
+                        !active.contains(modifier) && Usage::of(code) == Some(key)
+                    })
+            },
+            kept,
+        )
+    }
+
+    fn release_where(
+        &mut self,
+        release: impl Fn(Usage, Held) -> bool,
+        kept: &[Shortcut],
+    ) -> Vec<ClientMessage> {
+        let keys: Vec<_> = self
+            .held
+            .iter()
+            .filter_map(|&(key, held)| release(key, held).then_some(key))
+            .collect();
+        let mut reports = Vec::new();
+        for key in keys {
+            self.release_key(key, Held::No, kept, &mut reports);
+        }
+        reports
+    }
+
+    /// Releases a key held on the target after parting any local shortcut that would appear.
+    fn release_key(
+        &mut self,
+        key: Usage,
+        next: Held,
+        kept: &[Shortcut],
+        reports: &mut Vec<ClientMessage>,
+    ) {
+        let held = self.held(key);
+        self.set(key, next);
+        if let Usage::Keyboard(key) = key
+            && matches!(held, Held::There(_) | Held::AltGr)
+        {
+            self.part_shortcuts(kept, reports);
+            reports.push(ClientMessage::Keypress {
+                key,
+                pressed: false,
+            });
+        }
+    }
+
+    /// The next viewer must not inherit releases owed to one that went away.
+    pub fn stop_forwarding(&mut self) {
+        for (_, held) in &mut self.held {
+            if *held == Held::Forwarded {
+                *held = Held::Elsewhere;
+            }
         }
     }
 
@@ -261,7 +449,7 @@ impl Keys {
         let ClientMessage::Keypress { key, pressed: true } = *report else {
             return None;
         };
-        if Usage::Keyboard(key) != stroke.key {
+        if Usage::Keyboard(key) != stroke.key() {
             return None;
         }
         // A Mac viewer swaps Control and Command when it maps keys to USB usages.
@@ -293,15 +481,23 @@ impl Keys {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn forwarded_super(&self) -> bool {
+        [KeyCode::SuperLeft, KeyCode::SuperRight]
+            .into_iter()
+            .filter_map(keymap::usage)
+            .any(|key| self.held(key) == Held::Forwarded)
+    }
+
     /// Only a lone Super press needs to check whether the desktop allows the tap.
     #[cfg(target_os = "linux")]
-    pub fn wait_for_super(&mut self, stroke: Stroke, allowed: impl FnOnce() -> bool) -> bool {
+    pub fn wait_for_super(&mut self, stroke: Stroke) -> bool {
         if stroke.state.is_pressed()
-            && let Some(code @ (KeyCode::SuperLeft | KeyCode::SuperRight)) = stroke.code
+            && let Some(code @ (KeyCode::SuperLeft | KeyCode::SuperRight)) = stroke.code()
             && self.held.len() == 1
-            && allowed()
+            && stroke.super_tap
         {
-            self.set(stroke.key, Held::Pending(code, None));
+            self.set(stroke.key(), Held::Pending(code, None));
             return true;
         }
         false
@@ -314,47 +510,35 @@ impl Keys {
             && matches!(stroke.source, Source::Window(counting)
                 if stroke.meant.is_some_and(|key| shortcut::locks(counting, key)))
         {
-            self.set(stroke.key, Held::Elsewhere);
+            self.set(stroke.key(), Held::Elsewhere);
             return true;
         }
         false
     }
 
+    /// The window receiving physical events sees the whole chord across the two viewers.
+    pub fn exits(&self, stroke: Stroke, repeats: bool) -> bool {
+        stroke.state.is_pressed()
+            && !repeats
+            && stroke.code() == Some(KeyCode::Escape)
+            && self.held(stroke.key()) == Held::No
+            && match stroke.source {
+                Source::Window(_) => self.physical_modifiers() == ModifiersState::CONTROL,
+                #[cfg(any(windows, target_os = "macos", test))]
+                Source::Captured { exit } => exit,
+            }
+    }
+
     /// Takes Ctrl+Escape until release and releases any Control keys sent to the target.
-    pub fn take_exit(
-        &mut self,
-        stroke: Stroke,
-        repeats: bool,
-        kept: &[Shortcut],
-    ) -> Option<Vec<ClientMessage>> {
-        if !stroke.state.is_pressed() || repeats || stroke.code != Some(KeyCode::Escape) {
-            return None;
-        }
-        let exits = match stroke.source {
-            Source::Window(_) => self.physical_modifiers() == ModifiersState::CONTROL,
-            #[cfg(any(windows, target_os = "macos", test))]
-            Source::Captured { exit } => exit,
-        };
-        if !exits {
-            return None;
-        }
+    pub fn take_exit(&mut self, stroke: Stroke, kept: &[Shortcut]) -> Vec<ClientMessage> {
         let mut reports = Vec::new();
         for control in CONTROLS.into_iter().filter_map(keymap::usage) {
-            match self.held(control) {
-                Held::There(_) => {
-                    self.set(control, Held::Elsewhere);
-                    self.part_shortcuts(kept, &mut reports);
-                    reports.push(ClientMessage::Keypress {
-                        key: control,
-                        pressed: false,
-                    });
-                }
-                Held::No | Held::Here => {}
-                _ => self.set(control, Held::Elsewhere),
+            if !matches!(self.held(control), Held::No | Held::Here | Held::Forwarded) {
+                self.release_key(control.into(), Held::Elsewhere, kept, &mut reports);
             }
         }
-        self.set(stroke.key, Held::Elsewhere);
-        Some(reports)
+        self.set(stroke.key(), Held::Elsewhere);
+        reports
     }
 
     /// A prompt or a previous session can own Control when Escape arrives.
@@ -402,9 +586,9 @@ impl Keys {
         takes_input: bool,
         defer_control: bool,
     ) -> Vec<ClientMessage> {
+        let code = stroke.code();
+        let key = stroke.key();
         let Stroke {
-            code,
-            key,
             meant,
             state,
             source,
@@ -475,6 +659,13 @@ impl Keys {
                 return reports;
             }
         }
+        if state == ElementState::Released
+            && !(cfg!(windows) && meant == KeyCode::PrintScreen)
+            && !matches!(self.held(key), Held::Pending(..))
+        {
+            self.release_key(key.into(), Held::No, kept, &mut reports);
+            return reports;
+        }
         let changes = self.send(meant, key, state, takes_input, defer_control);
         if modifier.is_some() && !changes.is_empty() {
             self.part_shortcuts(kept, &mut reports);
@@ -518,9 +709,12 @@ impl Keys {
                 match held {
                     Held::Pending(..) => &[true, false],
                     Held::There(_) | Held::AltGr => &[false],
-                    Held::No | Held::Here | Held::Elsewhere | Held::Tapped | Held::Waiting(_) => {
-                        &[]
-                    }
+                    Held::No
+                    | Held::Here
+                    | Held::Elsewhere
+                    | Held::Forwarded
+                    | Held::Tapped
+                    | Held::Waiting(_) => &[],
                 }
             }
         }
@@ -698,13 +892,14 @@ pub(crate) mod tests {
 
     pub(crate) fn stroke(code: KeyCode, state: ElementState) -> Stroke {
         Stroke {
-            code: Some(code),
-            key: Usage::of(code).unwrap(),
+            position: Position::try_from(WireKey::Code(code)).unwrap(),
             meant: Some(code),
             paste: None,
             state,
             source: Source::Window(ModifiersState::empty()),
             alt_gr: false,
+            #[cfg(target_os = "linux")]
+            super_tap: false,
         }
     }
 
@@ -714,10 +909,82 @@ pub(crate) mod tests {
         stroke: Stroke,
         kept: &[Shortcut],
     ) -> Vec<ClientMessage> {
-        if !keys.take(stroke.key, stroke.state, false) {
+        if !keys.take(stroke.key(), stroke.state, false) {
             return Vec::new();
         }
         keys.route(stroke, kept, true, false)
+    }
+
+    #[gtest]
+    fn native_modifier_changes_release_a_transferred_shift() -> googletest::Result<()> {
+        use ElementState::{Pressed, Released};
+        use KeyCode::{AltLeft, KeyA, KeyD, ShiftLeft};
+
+        let shift_usage = keymap::usage(ShiftLeft).or_fail()?;
+        let alt_usage = keymap::usage(AltLeft).or_fail()?;
+        let a_usage = keymap::usage(KeyA).or_fail()?;
+        let d_usage = keymap::usage(KeyD).or_fail()?;
+        let release = |key| ClientMessage::Keypress {
+            key,
+            pressed: false,
+        };
+
+        let shift = stroke(ShiftLeft, Pressed);
+        let letter = stroke(KeyA, Pressed);
+        let mut keys = Keys::default();
+        expect_that!(deliver(&mut keys, shift, &[]), len(eq(1)));
+        expect_that!(deliver(&mut keys, letter, &[]), len(eq(1)));
+        expect_that!(
+            keys.release_unconfirmed(&[shift_usage, a_usage], &[]),
+            is_empty()
+        );
+        expect_that!(
+            keys.release_inactive_modifiers(ModifiersState::SHIFT, &[]),
+            is_empty()
+        );
+        expect_that!(
+            keys.release_inactive_modifiers(ModifiersState::empty(), &[]),
+            elements_are![eq(&release(shift_usage))]
+        );
+        expect_that!(keys.held(a_usage), eq(Held::There(KeyA)));
+        expect_that!(
+            keys.release_inactive_modifiers(ModifiersState::empty(), &[]),
+            is_empty()
+        );
+
+        // Reconciling a transferred Shift release must part Alt+D before releasing Shift.
+        let kept = ["Alt+D".parse()?];
+        for reconcile_by_modifiers in [true, false] {
+            let mut keys = Keys::default();
+            expect_that!(deliver(&mut keys, shift, &kept), len(eq(1)));
+            expect_that!(keys.release_unconfirmed(&[shift_usage], &kept), is_empty());
+            expect_that!(
+                deliver(&mut keys, stroke(AltLeft, Pressed), &kept),
+                is_empty()
+            );
+            expect_that!(deliver(&mut keys, stroke(KeyD, Pressed), &kept), len(eq(2)));
+            let released = if reconcile_by_modifiers {
+                keys.release_inactive_modifiers(ModifiersState::ALT, &kept)
+            } else {
+                keys.release_unconfirmed(&[alt_usage, d_usage], &kept)
+            };
+            expect_that!(
+                released,
+                elements_are![eq(&release(d_usage)), eq(&release(shift_usage))]
+            );
+            expect_that!(keys.held(d_usage), eq(Held::Elsewhere));
+            expect_that!(keys.held(alt_usage), eq(Held::There(AltLeft)));
+            expect_that!(
+                deliver(&mut keys, stroke(KeyD, Released), &kept),
+                is_empty()
+            );
+            expect_that!(
+                deliver(&mut keys, stroke(AltLeft, Released), &kept),
+                elements_are![eq(&release(alt_usage))]
+            );
+            expect_that!(keys.has_presses(), eq(false));
+        }
+        Ok(())
     }
 
     #[gtest]
@@ -729,15 +996,20 @@ pub(crate) mod tests {
         let alt = stroke(AltLeft, Pressed);
         assert_that!(deliver(&mut keys, alt, &[]), is_empty());
         let (code, key) = keymap::resolve(None, &Key::Named(NamedKey::BrightnessUp)).or_fail()?;
+        assert_that!(code, none());
         let brighter = Stroke {
-            code,
-            key,
-            meant: code,
+            position: Position::BrightnessUp,
+            meant: None,
             paste: None,
             state: Pressed,
             source: Source::Window(ModifiersState::ALT),
             alt_gr: false,
+            #[cfg(target_os = "linux")]
+            super_tap: false,
         };
+        let round_trip: Stroke = serde_json::from_slice(&serde_json::to_vec(&brighter)?)?;
+        expect_that!(round_trip.code(), none());
+        expect_that!(round_trip.key(), eq(key));
         let press = ClientMessage::Keypress {
             key: keymap::usage(AltLeft).or_fail()?,
             pressed: true,
@@ -932,8 +1204,8 @@ pub(crate) mod tests {
             expect_that!(deliver(&mut keys, stroke(code, Pressed), &kept), len(eq(1)));
         }
         let escape = stroke(Escape, Pressed);
-        assert!(keys.take(escape.key, Pressed, false));
-        let released = keys.take_exit(escape, false, &kept).unwrap();
+        assert!(keys.exits(escape, false));
+        let released = keys.take_exit(escape, &kept);
         let release = |code| ClientMessage::Keypress {
             key: keymap::usage(code).unwrap(),
             pressed: false,
@@ -953,10 +1225,10 @@ pub(crate) mod tests {
             source: Source::Captured { exit: true },
             ..stroke(Escape, Pressed)
         };
-        assert!(keys.take(event.key, Pressed, false));
-        expect_that!(keys.take_exit(event, false, &[]), some(is_empty()));
-        expect_that!(keys.take(event.key, Pressed, true), eq(false));
-        expect_that!(keys.take(event.key, Released, false), eq(false));
+        assert!(keys.exits(event, false));
+        expect_that!(keys.take_exit(event, &[]), is_empty());
+        expect_that!(keys.take(event.key(), Pressed, true), eq(false));
+        expect_that!(keys.take(event.key(), Released, false), eq(false));
         // A queued press may arrive after the window has already been restored.
         expect_that!(deliver(&mut keys, event, &[]), is_empty());
     }
@@ -1063,7 +1335,10 @@ pub(crate) mod tests {
             let press = || {
                 let mut keys = Keys::default();
                 assert!(keys.take(key, Pressed, false));
-                assert!(keys.wait_for_super(command, || true));
+                assert!(keys.wait_for_super(Stroke {
+                    super_tap: true,
+                    ..command
+                }));
                 keys
             };
             let mut keys = press();
@@ -1084,13 +1359,13 @@ pub(crate) mod tests {
                     source: Source::Window(ModifiersState::SUPER),
                     ..stroke(letter, Pressed)
                 };
-                assert!(keys.take(next.key, Pressed, false));
+                assert!(keys.take(next.key(), Pressed, false));
                 let locks = keys.take_lock(next);
                 expect_that!(locks, eq(letter == KeyL));
                 if !locks {
                     expect_that!(keys.route(next, &kept, true, false), is_empty());
                 }
-                expect_that!(keys.take(next.key, Pressed, true), eq(false));
+                expect_that!(keys.take(next.key(), Pressed, true), eq(false));
                 expect_that!(
                     deliver(&mut keys, stroke(letter, Released), &kept),
                     is_empty()
@@ -1133,10 +1408,10 @@ pub(crate) mod tests {
                 source: Source::Window(ModifiersState::SUPER),
                 ..stroke(KeyL, Pressed)
             };
-            assert!(keys.take(letter.key, Pressed, false));
+            assert!(keys.take(letter.key(), Pressed, false));
             expect_that!(keys.take_lock(letter), eq(true));
-            expect_that!(keys.take(letter.key, Pressed, true), eq(false));
-            expect_that!(keys.take(letter.key, Released, false), eq(false));
+            expect_that!(keys.take(letter.key(), Pressed, true), eq(false));
+            expect_that!(keys.take(letter.key(), Released, false), eq(false));
             if let Some(code) = physical {
                 expect_that!(deliver(&mut keys, stroke(code, Released), &[]), is_empty());
             }
@@ -1163,8 +1438,11 @@ pub(crate) mod tests {
         for (modifier, letter) in [(SuperLeft, KeyE), (AltLeft, Tab)] {
             let mut keys = Keys::default();
             let first = stroke(modifier, Pressed);
-            assert!(keys.take(first.key, Pressed, false));
-            if !keys.wait_for_super(first, || true) {
+            assert!(keys.take(first.key(), Pressed, false));
+            if !keys.wait_for_super(Stroke {
+                super_tap: true,
+                ..first
+            }) {
                 expect_that!(keys.route(first, &[], true, false), is_empty());
             }
             let mut sent = deliver(&mut keys, stroke(letter, Pressed), &[]);
@@ -1215,11 +1493,8 @@ pub(crate) mod tests {
 
             // Ctrl+Escape leaves no Windows key tap behind.
             send(&mut keys, &mut reports, code, control, Pressed);
-            assert_that!(keys.take(escape, Pressed, false), eq(true));
-            assert_that!(
-                keys.take_exit(stroke(Escape, Pressed), false, &[]),
-                some(is_empty())
-            );
+            assert!(keys.exits(stroke(Escape, Pressed), false));
+            assert_that!(keys.take_exit(stroke(Escape, Pressed), &[]), is_empty());
             expect_that!(keys.control_at(), none());
             expect_that!(keys.take(escape, Released, false), eq(false));
             expect_that!(keys.take(control, Released, false), eq(false));
@@ -1330,10 +1605,8 @@ pub(crate) mod tests {
                 assert_that!(keys.take(key, Pressed, false), eq(true));
                 assert_that!(keys.send(code, key, Pressed, true, false), eq(&[true]));
             }
-            assert_that!(keys.take(escape, Pressed, false), eq(true));
-            let released = keys
-                .take_exit(stroke(Escape, Pressed), false, &[])
-                .or_fail()?;
+            assert!(keys.exits(stroke(Escape, Pressed), false));
+            let released = keys.take_exit(stroke(Escape, Pressed), &[]);
             expect_that!(
                 released,
                 elements_are![eq(&ClientMessage::Keypress {
@@ -1348,9 +1621,23 @@ pub(crate) mod tests {
             expect_that!(keys.take(escape, Released, false), eq(false));
             expect_that!(keys.send(KeyA, a, Released, true, false), eq(&[false]));
             expect_that!(keys.take(escape, Pressed, false), eq(true));
-            expect_that!(keys.take_exit(stroke(Escape, Pressed), false, &[]), none());
+            expect_that!(keys.exits(stroke(Escape, Pressed), false), eq(false));
         }
         Ok(())
+    }
+
+    #[test]
+    fn the_viewer_with_native_focus_matches_escape_with_a_forwarded_control() {
+        let mut keys = Keys::default();
+        let control = stroke(KeyCode::ControlLeft, ElementState::Pressed);
+        assert!(keys.forward(control, false, true));
+        let escape = stroke(KeyCode::Escape, ElementState::Pressed);
+        assert!(keys.exits(escape, false));
+        assert!(keys.forward(
+            stroke(KeyCode::ControlLeft, ElementState::Released),
+            false,
+            false
+        ));
     }
 
     #[gtest]
@@ -1362,18 +1649,16 @@ pub(crate) mod tests {
         let shift = keymap::usage(ShiftLeft).or_fail()?;
         let control = keymap::usage(ControlLeft).or_fail()?;
         assert_that!(keys.take(control, Pressed, false), eq(true));
-        expect_that!(keys.take_exit(stroke(F11, Pressed), false, &[]), none());
-        expect_that!(keys.take_exit(stroke(Escape, Pressed), true, &[]), none());
-        expect_that!(keys.take_exit(stroke(Escape, Released), false, &[]), none());
+        expect_that!(keys.exits(stroke(F11, Pressed), false), eq(false));
+        expect_that!(keys.exits(stroke(Escape, Pressed), true), eq(false));
+        expect_that!(keys.exits(stroke(Escape, Released), false), eq(false));
         assert_that!(keys.take(shift, Pressed, false), eq(true));
-        expect_that!(keys.take_exit(stroke(Escape, Pressed), false, &[]), none());
+        expect_that!(keys.exits(stroke(Escape, Pressed), false), eq(false));
         keys.send(ShiftLeft, shift, Released, false, false);
 
         // A prompt took Control, so there is nothing to release on the other computer.
-        expect_that!(
-            keys.take_exit(stroke(Escape, Pressed), false, &[]),
-            some(is_empty())
-        );
+        assert!(keys.exits(stroke(Escape, Pressed), false));
+        expect_that!(keys.take_exit(stroke(Escape, Pressed), &[]), is_empty());
         Ok(())
     }
 
@@ -1464,7 +1749,7 @@ pub(crate) mod tests {
 
         let mut keys = Keys::default();
         let control = stroke(ControlLeft, Pressed);
-        assert!(keys.take(control.key, Pressed, false));
+        assert!(keys.take(control.key(), Pressed, false));
         expect_that!(keys.route(control, &[], true, true), is_empty());
         let v = typed(KeyV, &Key::Character("v".into()));
         let reports = deliver(&mut keys, v, &[]);

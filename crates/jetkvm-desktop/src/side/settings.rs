@@ -184,7 +184,20 @@ fn window(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut Vec
             snapshot.send_all_keys,
             Setting::SendAllKeys,
         ),
+        toggle(
+            "Keyboard follows mouse",
+            snapshot.follow_mouse.is_some(),
+            Setting::FollowMouse,
+        ),
     ];
+    if snapshot.is_full
+        && let Some(here) = snapshot.follow_mouse
+    {
+        rows.push(Row {
+            name: "Keyboard",
+            value: Value::Text(if here { "Here" } else { "Elsewhere" }),
+        });
+    }
     #[cfg(target_os = "macos")]
     rows.push(toggle(
         "Menu bar icon",

@@ -3,9 +3,12 @@
 use std::ptr::NonNull;
 
 use block2::RcBlock;
+use jetkvm_desktop_client::hid::KeyUsage;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSEvent, NSEventMask, NSEventType};
+use objc2_core_graphics::{CGEventSource, CGEventSourceStateID};
 use winit::keyboard::{KeyCode, NativeKeyCode, PhysicalKey};
+use winit::platform::scancode::PhysicalKeyExtScancode as _;
 
 /// macOS's code for the Caps Lock key.
 const CAPS_LOCK: u16 = 0x39;
@@ -61,11 +64,26 @@ fn backquote_or_iso_key() -> KeyCode {
         .and_then(|main_thread| NSApplication::sharedApplication(main_thread).currentEvent())
         // Only an event of a key has a code.
         .filter(|event| matches!(event.r#type(), NSEventType::KeyDown | NSEventType::KeyUp));
-    // SAFETY: neither function has requirements beyond the main thread, where winit reports keys.
-    let layout = unsafe { KBGetLayoutType(LMGetKbdType().into()) };
     event.map_or(KeyCode::Backquote, |event| {
-        place(event.keyCode(), layout == ISO)
+        place(event.keyCode(), iso_keyboard())
     })
+}
+
+fn iso_keyboard() -> bool {
+    // SAFETY: these functions only need the main thread, where the window receives keyboard events.
+    unsafe { KBGetLayoutType(LMGetKbdType().into()) == ISO }
+}
+
+pub fn held_keys() -> Vec<KeyUsage> {
+    let iso = iso_keyboard();
+    (0..=0x7f)
+        .filter(|&scan| CGEventSource::key_state(CGEventSourceStateID::HIDSystemState, scan))
+        .filter_map(|scan| match scan {
+            GRAVE | SECTION => Some(place(scan, iso)),
+            _ => code(PhysicalKey::from_scancode(scan.into())),
+        })
+        .filter_map(super::usage)
+        .collect()
 }
 
 /// Returns the place of [`GRAVE`] or [`SECTION`] on a keyboard that macOS takes for an `iso` one or
@@ -107,7 +125,6 @@ mod tests {
     use crate::keymap::usage;
     use googletest::prelude::*;
     use jetkvm_desktop_client::hid::KeyUsage;
-    use winit::platform::scancode::PhysicalKeyExtScancode as _;
 
     /// The key left of 1 and the one beside the left Shift are told apart on an ISO keyboard, and
     /// on one that macOS takes for ANSI, whose codes it does not swap.

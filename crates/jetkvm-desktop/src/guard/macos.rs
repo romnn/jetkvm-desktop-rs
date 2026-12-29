@@ -76,8 +76,8 @@ impl Guard {
     }
 
     /// The menu can decline a shortcut and return it to the view.
-    pub fn destination(&self, stroke: Stroke) -> Option<Stroke> {
-        let Some(code) = stroke.code else {
+    pub fn destination(&self, stroke: Stroke, away: bool) -> Option<Stroke> {
+        let Some(code) = stroke.code() else {
             return Some(stroke);
         };
         let mut presses = self.presses.borrow_mut();
@@ -86,9 +86,9 @@ impl Guard {
             return Some(stroke);
         }
         match presses.down.get(&code) {
-            Some(Destination::Desktop) => None,
+            Some(Destination::Desktop) if !away => None,
+            Some(Destination::Desktop) | None => Some(stroke),
             Some(&owner) => Some(stroke.captured(owner == Destination::Exit)),
-            None => Some(stroke),
         }
     }
 

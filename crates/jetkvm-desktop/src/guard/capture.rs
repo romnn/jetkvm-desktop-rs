@@ -96,7 +96,7 @@ impl Capture {
             self.down.insert(key, owner);
             owner
         } else {
-            self.down.remove(&key).flatten()
+            self.down.remove(&key).flatten().filter(|_| foreground)
         };
         let Some(mut stroke) = stroke else {
             return false;
@@ -231,7 +231,7 @@ mod tests {
     #[gtest]
     fn capture_leaves_an_inherited_press_until_its_real_release() -> googletest::Result<()> {
         let mut keys = Keys::default();
-        let key = stroke(KeyD, Pressed).key;
+        let key = stroke(KeyD, Pressed).key();
         keys.inherit(key, Pressed);
         let mut capture = start(&keys);
         for state in [Pressed, Released] {
@@ -327,7 +327,7 @@ mod tests {
         expect_that!(capture.take(escape, &[], true), eq(true));
         let up = Change::Button(MouseButtons::PRIMARY, Released);
         let cancel = capture.pop(Some(1), Some(up)).or_fail()?;
-        expect_that!(cancel.code, some(eq(Escape)));
+        expect_that!(cancel.code(), some(eq(Escape)));
         Ok(())
     }
 
@@ -338,7 +338,7 @@ mod tests {
         let up = Change::Button(MouseButtons::PRIMARY, Released);
         expect_that!(capture.pop(Some(1), Some(up)), none());
         let next = capture.pop(None, None).or_fail()?;
-        expect_that!(next.code, some(eq(Escape)));
+        expect_that!(next.code(), some(eq(Escape)));
         Ok(())
     }
 
@@ -419,13 +419,13 @@ mod tests {
         let exit = capture
             .pop(Some(1), Some(Change::Modifier(ctrl, Released)))
             .or_fail()?;
-        expect_that!(keys.take(exit.key, exit.state, false), eq(true));
+        assert!(keys.exits(exit, false));
         expect_that!(
-            keys.take_exit(exit, false, &[]),
-            some(elements_are![eq(&ClientMessage::Keypress {
+            keys.take_exit(exit, &[]),
+            elements_are![eq(&ClientMessage::Keypress {
                 key: usage(ControlLeft).unwrap(),
                 pressed: false
-            })])
+            })]
         );
         expect_that!(
             deliver(&mut keys, stroke(ControlLeft, Released), &[]),

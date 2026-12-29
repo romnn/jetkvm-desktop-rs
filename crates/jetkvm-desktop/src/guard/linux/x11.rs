@@ -115,6 +115,24 @@ impl Guard {
         self.active().then_some(self.last_input + IDLE)
     }
 
+    #[expect(unsafe_code, reason = "Xlib is a C interface")]
+    pub fn held_at_focus(&self) -> Vec<u32> {
+        let Some(display) = self.keyboard.display() else {
+            return Vec::new();
+        };
+        let mut keys = [0; 32];
+        // SAFETY: the display is live and XQueryKeymap writes exactly 32 bytes.
+        unsafe { (self.keyboard.xlib.XQueryKeymap)(display, keys.as_mut_ptr()) };
+        (0..256_u32)
+            .zip(
+                keys.into_iter()
+                    .flat_map(|byte| (0..8).map(move |bit| byte & (1 << bit) != 0)),
+            )
+            .skip(8)
+            .filter_map(|(code, down)| down.then_some(code - 8))
+            .collect()
+    }
+
     pub fn set(&self, on: bool) {
         let mut state = self.keyboard.state.lock();
         if !state.wants_grab(on, self.last_input, Instant::now()) {

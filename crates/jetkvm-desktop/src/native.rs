@@ -105,9 +105,19 @@ impl Facts {
         }
     }
 
-    /// With the pointer in the picture, the click that gives focus only positions it.
-    pub fn can_press(&self, local_pointer: bool) -> bool {
-        local_pointer || (self.is_focused && !self.just_focused)
+    /// A click into a viewer with a live keyboard grant can go through as it gains focus.
+    pub fn already_had_keyboard(&mut self) {
+        self.just_focused = false;
+    }
+
+    /// With the pointer in the picture, a click without keyboard ownership only gives focus.
+    pub fn can_press(&self, local_pointer: bool, has_keyboard: bool) -> bool {
+        local_pointer
+            || if self.is_focused {
+                !self.just_focused
+            } else {
+                has_keyboard
+            }
     }
 }
 
@@ -197,21 +207,21 @@ mod tests {
             }
             facts.take(&moved(x));
             facts.take(&click(ElementState::Pressed));
-            expect_that!(facts.can_press(false), eq(false));
-            expect_that!(facts.can_press(true), eq(true));
+            expect_that!(facts.can_press(false, facts.is_focused), eq(false));
+            expect_that!(facts.can_press(true, facts.is_focused), eq(true));
             if !focus_first {
                 facts.take(&WindowEvent::Focused(true));
             }
             facts.take(&click(ElementState::Released));
             facts.take(&click(ElementState::Pressed));
-            expect_that!(facts.can_press(false), eq(true));
+            expect_that!(facts.can_press(false, facts.is_focused), eq(true));
         }
 
         // After switching back with the keyboard the user can click without moving the mouse.
         away.take(&WindowEvent::Focused(true));
         away.follow_viewer(false, None);
         away.take(&click(ElementState::Pressed));
-        expect_that!(away.can_press(false), eq(true));
+        expect_that!(away.can_press(false, true), eq(true));
     }
 
     #[gtest]

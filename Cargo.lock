@@ -1317,6 +1317,9 @@ name = "cursor-icon"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "curve25519-dalek"
@@ -1546,6 +1549,9 @@ name = "dpi"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "dunce"
@@ -2710,6 +2716,7 @@ dependencies = [
  "fluent-uri",
  "futures-util",
  "gethostname",
+ "getrandom 0.4.4",
  "googletest",
  "image",
  "indoc",
@@ -2730,6 +2737,7 @@ dependencies = [
  "objc2-core-audio",
  "objc2-core-audio-types",
  "objc2-core-foundation",
+ "objc2-core-graphics",
  "objc2-foundation 0.3.2",
  "opus-rs",
  "parking_lot 0.13.0",
@@ -2740,8 +2748,10 @@ dependencies = [
  "same-file",
  "serde",
  "serde_json",
+ "sha2",
  "socket2",
  "strum",
+ "subtle",
  "tempfile",
  "thiserror 2.0.21",
  "tiny-skia",
@@ -6679,6 +6689,7 @@ dependencies = [
  "redox_syscall 0.4.1",
  "rustix 0.38.44",
  "sctk-adwaita",
+ "serde",
  "smithay-client-toolkit",
  "smol_str",
  "tracing",

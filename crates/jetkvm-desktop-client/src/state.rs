@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::display::GuestDisplay;
@@ -145,7 +145,7 @@ pub struct Sender {
 }
 
 /// Which shortcuts the target understands.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GuestOs {
     /// Windows uses the ordinary clipboard for Shift+Insert.

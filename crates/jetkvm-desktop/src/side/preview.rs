@@ -401,6 +401,7 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         on_top: Some(false),
         is_full: false,
         send_all_keys: false,
+        follow_mouse: Some(false),
         #[cfg(target_os = "linux")]
         needs_lock: false,
         tv_on: true,

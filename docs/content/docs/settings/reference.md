@@ -21,6 +21,7 @@ OS Services on the other computer has [a few of its own]({{< ref "/docs/settings
 | `allow-microphone` | `true` | `false` keeps the viewer from offering your microphone, asking permission to record or opening the microphone |
 | `always-on-top` | `false` | keeps the side window on top, but not under Wayland, and not over a picture in full screen |
 | `send-all-keys` | `false` | requests [desktop shortcuts]({{< ref "/docs/use/keyboard-and-mouse.md#send-all-keys" >}}) in a window too |
+| `follow-mouse` | `true` | lets the keyboard and clipboard follow the mouse between [two full-screen viewers]({{< ref "/docs/use/keyboard-and-mouse.md#two-full-screen-viewers" >}}) |
 | `keep-shortcuts` | `[]` | [shortcuts to keep here]({{< ref "/docs/use/keyboard-and-mouse.md#shortcuts-to-keep-here" >}}) in both window sizes, such as `["Alt+D"]` |
 | `side-window` | `true` | opens the side window at the start |
 | `menu-bar-icon` | `true` | shows the macOS menu bar icon for the open viewer, with latency and power actions |

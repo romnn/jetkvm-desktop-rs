@@ -10,10 +10,13 @@ use std::ptr::NonNull;
 use color_eyre::eyre;
 use wayland_client::backend::{Backend, ObjectId};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
+use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
-use wayland_client::protocol::wl_seat::WlSeat;
+use wayland_client::protocol::wl_seat::{self, WlSeat};
 use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy as _, QueueHandle, delegate_noop};
+use wayland_client::{
+    Connection, Dispatch, EventQueue, Proxy as _, QueueHandle, WEnum, delegate_noop,
+};
 use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
     zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1 as Manager,
     zwp_keyboard_shortcuts_inhibitor_v1::{Event, ZwpKeyboardShortcutsInhibitorV1 as Inhibitor},
@@ -35,6 +38,8 @@ pub struct Guard {
 struct Answers {
     inhibitor: Option<Inhibitor>,
     active: bool,
+    keyboard: Option<WlKeyboard>,
+    held_at_focus: Vec<u32>,
 }
 
 impl Answers {
@@ -62,9 +67,12 @@ impl Guard {
         let surface = WlSurface::from_id(&connection, surface?)?;
         let (globals, events) = registry_queue_init::<Answers>(&connection)?;
         let queue = events.handle();
+        let manager = globals.bind(&queue, 1..=1, ())?;
+        let seat = globals.bind(&queue, 1..=5, surface.clone())?;
+        connection.flush()?;
         Ok(Self {
-            manager: globals.bind(&queue, 1..=1, ())?,
-            seat: globals.bind(&queue, 1..=5, ())?,
+            manager,
+            seat,
             connection,
             events,
             surface,
@@ -81,7 +89,17 @@ impl Guard {
         self.answers.allows_super_tap()
     }
 
+    pub fn held_at_focus(&mut self) -> Vec<u32> {
+        if self.events.dispatch_pending(&mut self.answers).is_err() {
+            return Vec::new();
+        }
+        std::mem::take(&mut self.answers.held_at_focus)
+    }
+
     pub fn set(&mut self, on: bool) {
+        if let Err(err) = self.events.dispatch_pending(&mut self.answers) {
+            tracing::warn!(%err, "could not read the desktop’s reply about shortcuts");
+        }
         if on == self.answers.inhibitor.is_some() {
             return;
         }
@@ -105,10 +123,25 @@ impl Guard {
 impl Drop for Guard {
     fn drop(&mut self) {
         self.set(false);
+        self.answers.drop_keyboard();
         self.manager.destroy();
         if self.seat.version() >= 5 {
             self.seat.release();
         }
+    }
+}
+
+impl Answers {
+    fn drop_keyboard(&mut self) -> bool {
+        self.held_at_focus.clear();
+        let Some(keyboard) = self.keyboard.take() else {
+            return false;
+        };
+        if keyboard.version() >= 3 {
+            keyboard.release();
+            return true;
+        }
+        false
     }
 }
 
@@ -139,7 +172,66 @@ impl Dispatch<Inhibitor, ()> for Answers {
     }
 }
 
-delegate_noop!(Answers: ignore WlSeat);
+impl Dispatch<WlSeat, WlSurface> for Answers {
+    fn event(
+        answers: &mut Self,
+        seat: &WlSeat,
+        event: wl_seat::Event,
+        window: &WlSurface,
+        connection: &Connection,
+        queue: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(capabilities),
+        } = event
+        {
+            let changed = if capabilities.contains(wl_seat::Capability::Keyboard) {
+                let fresh = answers.keyboard.is_none();
+                if fresh {
+                    answers.keyboard = Some(seat.get_keyboard(queue, window.clone()));
+                }
+                fresh
+            } else {
+                answers.drop_keyboard()
+            };
+            if changed && let Err(err) = connection.flush() {
+                tracing::warn!(%err, "could not update the Wayland keyboard watch");
+            }
+        }
+    }
+}
+
+impl Dispatch<WlKeyboard, WlSurface> for Answers {
+    fn event(
+        answers: &mut Self,
+        keyboard: &WlKeyboard,
+        event: wl_keyboard::Event,
+        window: &WlSurface,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if answers.keyboard.as_ref() != Some(keyboard) {
+            return;
+        }
+        match event {
+            // The compositor gives the physical keys already held when it moves focus here.
+            wl_keyboard::Event::Enter { surface, keys, .. } if &surface == window => {
+                answers.held_at_focus = keys
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u32::from_ne_bytes)
+                    .collect();
+            }
+            wl_keyboard::Event::Leave { surface, .. } if &surface == window => {
+                answers.held_at_focus.clear();
+            }
+            _ => {}
+        }
+    }
+}
+
 delegate_noop!(Answers: Manager);
 
 #[cfg(test)]
@@ -156,10 +248,11 @@ mod tests {
     fn a_delivered_super_tap_needs_no_inhibition_request() {
         let answers = Answers::default();
         let mut keys = Keys::default();
-        let press = stroke(SuperLeft, Pressed);
+        let mut press = stroke(SuperLeft, Pressed);
+        press.super_tap = answers.allows_super_tap();
         let key = crate::keymap::usage(SuperLeft).unwrap();
         assert!(keys.take(key, Pressed, false));
-        assert!(keys.wait_for_super(press, || answers.allows_super_tap()));
+        assert!(keys.wait_for_super(press));
         let report = |pressed| ClientMessage::Keypress { key, pressed };
         expect_that!(
             deliver(&mut keys, stroke(SuperLeft, Released), &[]),

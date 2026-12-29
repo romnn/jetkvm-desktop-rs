@@ -7,14 +7,17 @@ mod x11;
 use std::cell::RefCell;
 use std::time::Instant;
 
+use jetkvm_desktop_client::hid::KeyUsage;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 use winit::event_loop::ActiveEventLoop;
+use winit::keyboard::PhysicalKey;
+use winit::platform::scancode::PhysicalKeyExtScancode as _;
 use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 use winit::window::Window;
 
-use crate::WindowProxy;
 use crate::tasks::Tasks;
+use crate::{WindowProxy, keymap};
 
 /// Requests desktop shortcuts for one window.
 pub enum Guard {
@@ -59,6 +62,20 @@ impl Guard {
             Self::X11(guard) => guard.idle_at(),
             _ => None,
         }
+    }
+
+    pub fn held_keys(&mut self) -> Vec<KeyUsage> {
+        let scans = match self {
+            Self::X11(guard) => guard.held_at_focus(),
+            Self::Wayland(guard) => guard.held_at_focus(),
+            Self::Missing => return Vec::new(),
+        };
+        scans
+            .into_iter()
+            .map(PhysicalKey::from_scancode)
+            .filter_map(keymap::code)
+            .filter_map(keymap::usage)
+            .collect()
     }
 
     /// A desktop without shortcut capture can still deliver a bare Super tap.

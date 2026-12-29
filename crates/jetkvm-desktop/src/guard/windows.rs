@@ -97,7 +97,12 @@ impl Guard {
             Some(WindowEvent::MouseInput { button, state, .. }) => {
                 mouse_button(*button).map(|bit| Change::Button(bit, *state))
             }
-            Some(WindowEvent::MouseWheel { .. } | WindowEvent::CursorMoved { .. }) | None => None,
+            Some(
+                WindowEvent::MouseWheel { .. }
+                | WindowEvent::CursorMoved { .. }
+                | WindowEvent::Focused(false),
+            )
+            | None => None,
             Some(_) => return None,
         };
         let mut capture = self.capture.lock();
