@@ -48,7 +48,7 @@ If the other computer's screen has another shape than yours, the rest stays blac
   **Microphone on** stands there for as long as the other computer can hear you.
 - **Power** switches the other computer on and off, [through a JetKVM]({{< ref "/docs/jetkvm/power.md" >}}).
   Without one, there is no such tab.
-- **Settings** shows the video's format, the decoder, the files that you sent and the connection, and changes the sound, the microphone, the scaling and the TV.
+- **Settings** shows the video's format, the decoder, the files that you sent and the connection, and changes the display, the sound, the microphone, the scaling and the TV.
   When something does not work, it also says why.
   Most changes [are saved]({{< ref "/docs/settings/file.md#what-the-side-window-saves" >}}).
 
@@ -129,7 +129,18 @@ Two cases differ:
 
 ## Several monitors
 
-**Directly,** you see one of them, and the pointer stays on it:
+**Directly,** you see one of them, and the pointer stays on it.
+To see another one, choose it under **Display** in the settings of the side window.
+The viewer remembers your choice for each computer, even if it reconnects right away.
+Choosing a display ends a drag and ignores clicks until the first picture appears.
+The keyboard still works.
+
+If the monitor is disconnected or cannot be shown, you see another display and the settings say why.
+To keep that display when the missing monitor returns, choose it under **Display**.
+
+That takes an OS Services on the other computer that is newer than 1.0.0.
+With an older one, there is no such row.
+There, and until you choose, you see:
 
 - **On Windows and a Mac,** the main one.
   When another one becomes that, for example after you unplug a dock, the picture and the mouse follow.
@@ -141,13 +152,18 @@ On Linux, the mouse does nothing while that display is rotated, except with NVID
 
 **Through a JetKVM,** you see what it gets over HDMI.
 With [OS Services behind it]({{< ref "/docs/behind-jetkvm" >}}), you choose the display and its size on the JetKVM's web page.
-For the pointer to stay on that display, the other computer needs [this fork of OS Services](https://github.com/romnn/os-services), with Wayland, or with X11 on NVIDIA graphics.
+Where the mouse goes then depends on the other computer:
+
+- **On Windows and a Mac,** the mouse of a JetKVM works on the main display only.
+  When you choose another one, the mouse does nothing, and the settings of the side window say why.
+  Make that display the main one, or connect directly.
+- **On Linux,** it stays on the display that you see, with [this fork of OS Services](https://github.com/romnn/os-services) and Wayland, or X11 on NVIDIA graphics.
 
 ## A screen that sleeps
 
 It has no picture, and the viewer says so.
 
-- **On Linux,** a key or a mouse move from the viewer wakes it.
+- **On Linux,** a key or a mouse move from the viewer wakes it, even while the viewer restores your display.
 - **On Windows and a Mac,** it turns on when a viewer connects directly, and stays on while it is there.
   On Windows, a screen saver still starts.
 

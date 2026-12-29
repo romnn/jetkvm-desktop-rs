@@ -127,6 +127,12 @@ pub struct Problem {
     pub message: Message,
 }
 
+/// Why a JetKVM's mouse does nothing on a display of Windows or macOS that is not the main one.
+pub const BEYOND_THE_MOUSE: Problem = Problem {
+    reason: "The JetKVM mouse only reaches the main display. Set this display as main or connect directly.",
+    message: Message::NO_MOUSE,
+};
+
 /// Returns what is wrong with the `input` that OS Services takes, if anything is.
 pub fn input_problem(input: GuestInput) -> Option<Problem> {
     match input {

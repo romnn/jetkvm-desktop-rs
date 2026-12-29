@@ -10,6 +10,7 @@ pub mod address;
 pub mod audio;
 pub mod auth;
 pub mod discovery;
+pub mod display;
 pub mod guest;
 pub mod hid;
 mod http;

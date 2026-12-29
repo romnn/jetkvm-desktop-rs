@@ -6,6 +6,7 @@ use std::time::Instant;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::display::GuestDisplay;
 use crate::guest::VideoRate;
 use crate::power::Reading;
 
@@ -100,6 +101,9 @@ pub struct VideoState {
     /// Which input OS Services takes from a viewer connected straight to it, which is none until it
     /// says so; `None` from a JetKVM too, which always takes all.
     pub guest_input: Option<GuestInput>,
+    /// The displays OS Services offers after a direct viewer asks for one.
+    /// A JetKVM or an older version of OS Services leaves the list empty.
+    pub guest_displays: Vec<GuestDisplay>,
 }
 
 /// The state of OS Services on the target.

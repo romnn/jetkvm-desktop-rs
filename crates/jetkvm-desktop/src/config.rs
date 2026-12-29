@@ -26,7 +26,9 @@ use toml_edit::de::{Error, from_document};
 use toml_edit::{Document, DocumentMut, Item, Table, TableLike};
 
 use crate::connection::brief;
-use crate::pairing::{Before, Folder, Keyring, KnownBy, KnownKey, PairedComputer, Partner};
+use crate::pairing::{
+    Before, ChosenDisplay, Folder, Keyring, KnownBy, KnownKey, PairedComputer, Partner,
+};
 use crate::password_file::PasswordFile;
 use crate::route::{Goal, Route, Whom};
 use crate::tasks::Tasks;
@@ -1246,19 +1248,24 @@ impl Saving {
     }
 }
 
-/// One writer replaces the settings file for the whole app, even when a viewer stops waiting.
+/// One writer saves settings and display choices in order across viewers.
 #[derive(Clone)]
 pub struct Writer {
-    changes: mpsc::Sender<Change>,
+    changes: mpsc::Sender<(Change, watch::Receiver<()>)>,
     pending: watch::Sender<()>,
 }
 
-struct Change {
-    place: Place,
-    settings: Settings,
-    window: WindowProxy,
-    /// Keeps the writer busy until the window has been told.
-    pending: watch::Receiver<()>,
+enum Change {
+    Settings {
+        place: Place,
+        settings: Settings,
+        window: WindowProxy,
+    },
+    Display {
+        keyring: Keyring,
+        computer: PublicKey,
+        display: ChosenDisplay,
+    },
 }
 
 struct Unsaved {
@@ -1284,33 +1291,57 @@ impl Writer {
         settings: Settings,
         window: &WindowProxy,
     ) -> Result<(), String> {
-        let change = Change {
+        let change = Change::Settings {
             place: place.clone(),
             settings,
             window: window.clone(),
-            pending: self.pending.subscribe(),
         };
-        self.changes.try_send(change).map_err(|err| {
-            let path = place.path.display();
-            tracing::warn!(%path, %err, "could not queue a settings change");
-            format!("{path}: the settings writer could not take the change")
-        })
+        self.changes
+            .try_send((change, self.pending.subscribe()))
+            .map_err(|err| {
+                let path = place.path.display();
+                tracing::warn!(%path, %err, "could not queue a settings change");
+                format!("{path}: the settings writer could not take the change")
+            })
+    }
+
+    pub fn save_display(&self, keyring: &Keyring, computer: PublicKey, display: ChosenDisplay) {
+        let change = Change::Display {
+            keyring: keyring.clone(),
+            computer,
+            display,
+        };
+        if let Err(err) = self.changes.try_send((change, self.pending.subscribe())) {
+            tracing::warn!(%err, "could not queue a display choice");
+        }
     }
 
     pub async fn settled(&self) {
         self.pending.closed().await;
     }
 
-    async fn write(mut queue: mpsc::Receiver<Change>) {
+    async fn write(mut queue: mpsc::Receiver<(Change, watch::Receiver<()>)>) {
         let mut viewer: Option<WindowProxy> = None;
         let mut unsaved: Vec<Unsaved> = Vec::new();
-        while let Some(Change {
-            place,
-            mut settings,
-            window,
-            pending: _pending,
-        }) = queue.recv().await
-        {
+        // Keep the receiver until the write and any reply to the window are finished.
+        while let Some((change, _pending)) = queue.recv().await {
+            let (place, mut settings, window) = match change {
+                Change::Settings {
+                    place,
+                    settings,
+                    window,
+                } => (place, settings, window),
+                Change::Display {
+                    keyring,
+                    computer,
+                    display,
+                } => {
+                    if let Err(err) = keyring.save_display(computer, display).await {
+                        tracing::warn!("cannot save the chosen display: {err:#}");
+                    }
+                    continue;
+                }
+            };
             if viewer.as_ref().is_none_or(|last| !last.same(&window)) {
                 viewer = Some(window.clone());
                 unsaved.clear();
@@ -2946,6 +2977,31 @@ mod tests {
             );
         }
         expect_that!(std::fs::read_to_string(path)?, eq("audio = false\n"));
+        Ok(())
+    }
+
+    /// Closing the viewer drains the queue and keeps the last display in its own file.
+    #[gtest]
+    #[tokio::test]
+    async fn the_last_display_choice_is_saved_on_exit() -> googletest::Result<()> {
+        let data = tempfile::tempdir()?;
+        let keyring = Keyring::for_test(data.path(), Vec::new());
+        let computer = KeyPair::generate().public();
+        let path = data.path().join("config.toml");
+        let writer = Writer::new(&tokio::runtime::Handle::current());
+        let display = |id: &str| ChosenDisplay {
+            id: id.into(),
+            name: id.into(),
+        };
+        for id in ["first", "second"] {
+            writer.save_display(&keyring, computer, display(id));
+        }
+        writer.settled().await;
+        expect_that!(
+            keyring.display_of(computer).await.or_fail()?,
+            some(eq(&display("second")))
+        );
+        expect_that!(path.exists(), eq(false));
         Ok(())
     }
 

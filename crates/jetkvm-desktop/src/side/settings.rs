@@ -2,6 +2,7 @@
 
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Ui, pos2, vec2};
 use jetkvm_desktop_cast::{Failure, PinRequest, Playing, Stage, Status};
+use jetkvm_desktop_client::display::GuestDisplay;
 use jetkvm_desktop_client::guest::{Progress, VideoRate};
 use jetkvm_desktop_video::Scaling;
 
@@ -12,6 +13,7 @@ use crate::NAME;
 use crate::audio::AudioStatus;
 use crate::audio::microphone::{Light, Switch};
 use crate::guest::{Delivery, LOW_VIDEO_RATE, Services, Transfer, video_rate_name};
+use crate::pairing::ChosenDisplay;
 use crate::tv;
 use crate::ways::{Preference, Way};
 
@@ -66,25 +68,24 @@ pub fn unsaved(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette) {
 }
 
 pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut Vec<Action>) {
-    let mut stream = vec![
-        Row {
-            name: "Video",
-            value: Value::Text(match &snapshot.stream {
-                Stream::Picture(picture) => &picture.format,
-                Stream::Absent(_) => "–",
-            }),
-        },
-        Row {
-            name: "OS Services",
-            value: Value::Text(match &snapshot.services {
-                None => "–",
-                Some(Services::Off) => "Off",
-                Some(Services::AwaitingApproval { .. }) => "Waiting for approval",
-                Some(Services::NotConnected) => "Not connected",
-                Some(Services::Connected) => "Connected",
-            }),
-        },
-    ];
+    let mut stream = vec![Row {
+        name: "Video",
+        value: Value::Text(match &snapshot.stream {
+            Stream::Picture(picture) => &picture.format,
+            Stream::Absent(_) => "–",
+        }),
+    }];
+    stream.extend(displays(snapshot));
+    stream.push(Row {
+        name: "OS Services",
+        value: Value::Text(match &snapshot.services {
+            None => "–",
+            Some(Services::Off) => "Off",
+            Some(Services::AwaitingApproval { .. }) => "Waiting for approval",
+            Some(Services::NotConnected) => "Not connected",
+            Some(Services::Connected) => "Connected",
+        }),
+    });
     // The target's user compares it with the one OS Services shows there.
     if let Some(Services::AwaitingApproval { fingerprint }) = &snapshot.services {
         stream.push(Row {
@@ -100,7 +101,6 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
             value: video_rate(current),
         });
     }
-    let audio_problem = snapshot.audio.as_ref().and_then(AudioStatus::problem);
     if snapshot.audio.is_some() {
         stream.push(Row {
             name: "Audio",
@@ -131,16 +131,7 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
         value: Value::Text(&decoder),
     });
     group(ui, "Stream", stream, palette, actions);
-    let microphone = snapshot.microphone.note.as_deref();
-    let notes = [
-        snapshot.input_problem,
-        snapshot.clipboard_problem,
-        audio_problem.as_deref(),
-        microphone,
-    ];
-    for text in notes.into_iter().flatten() {
-        note(ui, text, palette);
-    }
+    problems(ui, snapshot, palette);
     files(ui, &snapshot.transfers, palette, actions);
     television(ui, snapshot, palette, actions);
 
@@ -157,6 +148,31 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
     }
     connection(ui, snapshot, palette, actions);
     ui.add_space(INSET);
+}
+
+/// Says what does not work.
+fn problems(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette) {
+    let failed = snapshot.displays.iter().find(|display| display.failed);
+    let failed = failed.map(|display| {
+        let name = &display.name;
+        format!("Cannot show {name}. See the OS Services log.")
+    });
+    let missing = snapshot
+        .missing_display
+        .as_ref()
+        .map(|name| format!("{name} is disconnected."));
+    let audio = snapshot.audio.as_ref().and_then(AudioStatus::problem);
+    let notes = [
+        failed.as_deref(),
+        missing.as_deref(),
+        snapshot.input_problem,
+        snapshot.clipboard_problem,
+        audio.as_deref(),
+        snapshot.microphone.note.as_deref(),
+    ];
+    for text in notes.into_iter().flatten() {
+        note(ui, text, palette);
+    }
 }
 
 /// The switch of the microphone, or why there is nothing to switch.
@@ -376,6 +392,36 @@ fn video_rate(current: &VideoRate) -> Value<'static> {
     )
 }
 
+/// The user can keep the only remaining display when the chosen one is missing.
+fn displays(snapshot: &Snapshot) -> Option<Row<'static>> {
+    let displays = &snapshot.displays;
+    if displays.is_empty() || (displays.len() == 1 && snapshot.missing_display.is_none()) {
+        return None;
+    }
+    let choices = displays.iter().map(|display| {
+        let GuestDisplay {
+            id,
+            name,
+            width,
+            height,
+            shown,
+            ..
+        } = display;
+        Choice {
+            name: format!("{name}, {width} × {height}"),
+            current: *shown,
+            action: Action::ShowDisplay(ChosenDisplay {
+                id: id.clone(),
+                name: name.clone(),
+            }),
+        }
+    });
+    Some(Row {
+        name: "Display",
+        value: Value::Choice(choices.collect()),
+    })
+}
+
 fn capitalized(text: &str) -> String {
     let mut characters = text.chars();
     characters.next().map_or_else(String::new, |first| {
@@ -392,7 +438,14 @@ fn group(
 ) {
     let frames = list(ui, title, rows.len(), palette);
     for (Row { name, value }, row) in rows.into_iter().zip(frames) {
-        write_short(ui, row.left_center(), name, row.width() * 0.7, palette.ink);
+        let label = write_short(
+            ui,
+            row.left_center(),
+            Align2::LEFT_CENTER,
+            name,
+            row.width() * 0.7,
+            palette.ink,
+        );
         match value {
             Value::Text(text) => {
                 write(
@@ -410,7 +463,9 @@ fn group(
                     actions.push(action);
                 }
             }
-            Value::Choice(choices) => choose(ui, row, name, choices, palette, actions),
+            Value::Choice(choices) => {
+                choose(ui, row, name, label.right(), choices, palette, actions);
+            }
             Value::Button { id, label, action } => {
                 if button(ui, row, id, label, palette) {
                     actions.push(action);
@@ -506,6 +561,7 @@ fn choose(
     ui: &Ui,
     row: Rect,
     name: &str,
+    label_end: f32,
     choices: Vec<Choice>,
     palette: &Palette,
     actions: &mut Vec<Action>,
@@ -526,13 +582,17 @@ fn choose(
         ink,
     );
     if let Some(current) = choices.iter().find(|choice| choice.current) {
-        write(
+        let text = match &current.action {
+            Action::ShowDisplay(display) => &display.name,
+            _ => &current.name,
+        };
+        let right = icon.left() - 4.0;
+        write_short(
             ui,
-            pos2(icon.left() - 4.0, row.center().y),
+            pos2(right, row.center().y),
             Align2::RIGHT_CENTER,
-            &current.name,
-            Face::Regular,
-            TEXT,
+            text,
+            right - label_end - 8.0,
             ink,
         );
     }
@@ -561,7 +621,9 @@ fn choose(
                 }
                 let left = row.left_center() + vec2(10.0, -galley.size().y / 2.0);
                 ui.painter().galley(left, galley, ink);
-                if response.clicked() && !choice.current {
+                // The display that is shown can stand in for the one that the user chose before.
+                let counts = !choice.current || matches!(choice.action, Action::ShowDisplay(_));
+                if response.clicked() && counts {
                     actions.push(choice.action);
                 }
             }

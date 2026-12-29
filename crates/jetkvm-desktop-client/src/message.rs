@@ -24,6 +24,8 @@ pub struct Message {
     /// How long the target took from its screen showing the picture to sending it, or `None` where
     /// nothing says so, as with OS Services up to version 1.0.0.
     pub encode: Option<Duration>,
+    /// The display request that led to this picture, on a direct connection.
+    pub choice: Option<u32>,
 }
 
 impl Message {
@@ -32,16 +34,20 @@ impl Message {
     pub fn of(codec: VideoCodec, access_unit: &[u8]) -> Self {
         let fields = fields(codec, access_unit).unwrap_or_default();
         let (positions, rest) = fields.split_first_chunk().unzip();
+        // Each word has its high bit set to keep start codes out of the video.
+        let word = |bytes| u16::from_be_bytes(bytes) & 0x7fff;
+        let (time, rest) = rest.and_then(<[u8]>::split_first_chunk).unzip();
+        let choice = rest
+            .and_then(<[u8]>::first_chunk)
+            .map(|&[a, b, c, d]| (u32::from(word([a, b])) << 15) | u32::from(word([c, d])));
         Self {
-            reach: positions
+            reach: positions.copied().map_or(Reach::ALL, Reach::named),
+            encode: time
                 .copied()
-                .and_then(Reach::named)
-                .unwrap_or(Reach::ALL),
-            encode: rest
-                .and_then(<[u8]>::first_chunk)
-                // The highest bit is only set to keep zero bytes out of the video stream.
-                .map(|tenths| u16::from_be_bytes(*tenths) & 0x7fff)
+                .map(word)
+                .filter(|&tenths| choice.is_none() || tenths != 0x7fff)
                 .map(|tenths| Duration::from_micros(100) * u32::from(tenths)),
+            choice,
         }
     }
 }
@@ -107,9 +113,26 @@ mod tests {
             ([&LEFT[..], &encode].concat(), Some(7400)),
             ([&LEFT[..], &encode, &[0x81, 2]].concat(), Some(7400)),
         ] {
-            let Message { reach, encode } = Message::of(VideoCodec::H265, &unit(&fields)?);
-            expect_that!(Some(reach), eq(left));
+            let Message {
+                reach,
+                encode,
+                choice,
+            } = Message::of(VideoCodec::H265, &unit(&fields)?);
+            expect_that!(reach, eq(left));
+            expect_that!(choice, none());
             expect_that!(encode, eq(expected.map(Duration::from_micros)));
+        }
+        Ok(())
+    }
+
+    /// The display choice survives a missing encode time.
+    #[gtest]
+    fn pictures_identify_the_display_choice() -> googletest::Result<()> {
+        for (time, expected) in [([0x80, 74], Some(7400)), ([0xff, 0xff], None)] {
+            let fields = [&LEFT[..], &time, &[0x80, 2, 0x80, 3]].concat();
+            let message = Message::of(VideoCodec::H265, &unit(&fields)?);
+            expect_that!(message.choice, some(eq(65539)));
+            expect_that!(message.encode, eq(expected.map(Duration::from_micros)));
         }
         Ok(())
     }
@@ -120,6 +143,7 @@ mod tests {
         let nothing = Message {
             reach: Reach::ALL,
             encode: None,
+            choice: None,
         };
         let slice = [0, 0, 0, 1, 0x26, 0x01, 0xaf];
         let whole = unit(&[&LEFT[..], &[0x80, 74]].concat())?;
@@ -132,7 +156,6 @@ mod tests {
             [cut_off, &slice, &[0x80; 8]].concat(),
             // The picture itself can have any bytes.
             [&slice[..], &whole].concat(),
-            unit(&[0xff, 0xff, 0x80, 0x00, 0x80, 0x00, 0xff, 0xff])?,
         ] {
             expect_that!(Message::of(VideoCodec::H265, &unit), eq(nothing));
         }

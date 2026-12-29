@@ -123,15 +123,21 @@ fn messages(
     pointer: &mut (f64, f64),
 ) -> eyre::Result<Vec<ClientMessage>> {
     let words: Vec<&str> = line.split_whitespace().collect();
-    if let ["move", x, y] = words[..] {
-        *pointer = (x.parse()?, y.parse()?);
-    }
-    let (x, y) = *pointer;
-    let (x, y) = reach.position(x, y);
-    let point = |buttons| ClientMessage::Pointer { x, y, buttons };
+    let point = |(x, y): (f64, f64), buttons| -> eyre::Result<_> {
+        let (x, y) = reach
+            .position(x, y)
+            .ok_or_eyre("the mouse does not reach the display")?;
+        Ok(ClientMessage::Pointer { x, y, buttons })
+    };
     Ok(match &words[..] {
-        ["move", _, _] => vec![point(MouseButtons::default())],
-        ["click"] => vec![point(MouseButtons::PRIMARY), point(MouseButtons::default())],
+        ["move", x, y] => {
+            *pointer = (x.parse()?, y.parse()?);
+            vec![point(*pointer, MouseButtons::default())?]
+        }
+        ["click"] => vec![
+            point(*pointer, MouseButtons::PRIMARY)?,
+            point(*pointer, MouseButtons::default())?,
+        ],
         ["press", usages @ ..] => {
             let keys = usages
                 .iter()
@@ -143,4 +149,28 @@ fn messages(
         }
         _ => eyre::bail!("{line:?} is no command"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+
+    #[gtest]
+    fn keys_work_beyond_the_mouse() -> eyre::Result<()> {
+        let reach = Reach::named([0xff, 0xff, 0x80, 0, 0xff, 0xff, 0x80, 0]);
+        let mut pointer = (0.0, 0.0);
+        let key = |pressed| ClientMessage::Keypress {
+            key: KeyUsage(4),
+            pressed,
+        };
+        expect_that!(
+            messages("press 4", reach, &mut pointer)?,
+            elements_are![eq(&key(true)), eq(&key(false))]
+        );
+        for line in ["move 0 0", "click"] {
+            expect_that!(messages(line, reach, &mut pointer).is_err(), eq(true));
+        }
+        Ok(())
+    }
 }

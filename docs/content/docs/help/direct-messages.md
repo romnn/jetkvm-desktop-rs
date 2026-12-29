@@ -140,6 +140,16 @@ A computer [without a monitor]({{< ref "/docs/direct/no-monitor.md" >}}) needs s
 
 </details>
 
+<details>
+<summary>{{< def "display-refused" >}}direct: the chosen display cannot be shown: …{{< /def >}}</summary>
+
+**Cause:** The other computer has no picture of the display that you chose in the side window, for the reason in the same line, such as an encoder that does not take its size.
+The viewer shows another display and stays connected.
+
+**Fix:** Do what the reason says, then choose the display again.
+
+</details>
+
 ### On Linux
 
 <details>

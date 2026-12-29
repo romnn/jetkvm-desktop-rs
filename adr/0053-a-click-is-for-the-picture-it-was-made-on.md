@@ -66,7 +66,8 @@ OS Services entered such a click on the new display, where nobody had aimed.
   The encoders of AMD and Intel were not tried.
 - **After four changes, the first quarter comes again.**
   A viewer whose picture stands still for so long can then click on a wrong display.
-  When the user can choose the display, this needs an answer that does not run out.
+  For a manual choice, [ADR 65](0065-the-viewer-chooses-the-display.md) drops clicks until the viewer
+  presents a picture for that choice.
 - **A viewer counts a picture as seen once it has handed it to the desktop,** which can show it one refresh later.
 - **What changes under the pointer without a change of the display,** such as a window that opens, is not known
   here, as with any remote desktop.

@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use crate::audio::{AudioWorker, SessionAudio, Sound};
+use crate::displays::Displays;
 use crate::pipeline::{DecoderAttempt, DecoderOutput, DecoderWorker};
 use crate::tv::SessionTap;
 use crate::{UserEvent, WindowProxy};
@@ -96,6 +97,8 @@ pub struct Standby {
     /// Its sound, unless the app is to play none.
     pub sound: Option<Sound>,
     pub tap: Arc<SessionTap>,
+    /// Which display it shows.
+    pub displays: Displays,
     pub input_ready: bool,
 }
 
@@ -237,6 +240,7 @@ impl Switch {
             video,
             sound,
             tap,
+            displays,
             input_ready,
         } = standby;
         let audio = sound
@@ -249,6 +253,7 @@ impl Switch {
             input_ready,
             output,
             audio: Arc::clone(&audio),
+            displays,
         });
         if let (Some(player), Some(sound)) = (&self.player, sound) {
             player.play(sound);

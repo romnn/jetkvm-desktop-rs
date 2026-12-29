@@ -11,13 +11,15 @@ use etcetera::BaseStrategy as _;
 use indoc::indoc;
 use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::pairing::{KeyPair, Name, PublicKey};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use tokio::sync::watch;
 
 const KEY: &str = "key";
 const PAIRED: &str = "paired.toml";
-/// Held while [`PAIRED`] changes, as the file itself is replaced.
+const DISPLAYS: &str = "displays.toml";
+/// Held while one of the two lists changes, as the file itself is replaced.
 const LOCK: &str = "paired.lock";
 
 /// The most addresses that are kept of a computer, which is in one or two networks at a time.
@@ -26,6 +28,11 @@ const ADDRESSES: usize = 4;
 const HEADING: &str = indoc! {"
     # The computers that a code paired with this viewer, which writes this file itself.
     # Computers that you want to add by hand belong in the settings.
+
+"};
+
+const DISPLAYS_HEADING: &str = indoc! {"
+    # The display that each computer shows, which this viewer writes itself as you choose one.
 
 "};
 
@@ -69,11 +76,53 @@ impl PairedComputer {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+/// The display that the user chose to see of a computer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChosenDisplay {
+    /// How the computer knows it again.
+    pub id: String,
+    /// What the computer calls it, for as long as it is missing.
+    pub name: String,
+}
+
+/// A list that this program alone writes, with a heading for whoever opens its file.
+trait List: Default + Clone + PartialEq + Serialize + DeserializeOwned {
+    const FILE: &str;
+    const HEADING: &str;
+    /// What an error calls it.
+    const NAME: &str;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Contents {
+struct Paired {
     #[serde(default)]
     computers: Vec<PairedComputer>,
+}
+
+impl List for Paired {
+    const FILE: &str = PAIRED;
+    const HEADING: &str = HEADING;
+    const NAME: &str = "the paired computers";
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct Displays {
+    #[serde(default)]
+    computers: Vec<DisplayOf>,
+}
+
+/// The display of the computer with this key.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct DisplayOf {
+    key: PublicKey,
+    display: ChosenDisplay,
+}
+
+impl List for Displays {
+    const FILE: &str = DISPLAYS;
+    const HEADING: &str = DISPLAYS_HEADING;
+    const NAME: &str = "the chosen displays";
 }
 
 mod addresses {
@@ -181,18 +230,43 @@ impl Folder {
     ///
     /// Fails when the file is broken, others can get at it, or it cannot be read.
     pub fn paired(&self) -> eyre::Result<Vec<PairedComputer>> {
-        let path = self.path(PAIRED);
-        let read = || -> eyre::Result<Contents> {
+        let Paired { computers } = self.read()?;
+        Ok(computers)
+    }
+
+    /// Returns the display that the user chose to see of the computer with this key, if any.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file is broken, others can get at it, or it cannot be read.
+    pub fn display_of(&self, key: &PublicKey) -> eyre::Result<Option<ChosenDisplay>> {
+        let Displays { computers } = self.read()?;
+        let chosen = computers.into_iter().find(|chosen| chosen.key == *key);
+        Ok(chosen.map(|chosen| chosen.display))
+    }
+
+    /// Saves which `display` the user wants to see of the computer with this key.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file is broken, which this does not change, or cannot be written.
+    pub fn save_display(&self, key: PublicKey, display: ChosenDisplay) -> eyre::Result<()> {
+        self.change(|Displays { computers }| {
+            computers.retain(|chosen| chosen.key != key);
+            computers.push(DisplayOf { key, display });
+        })
+    }
+
+    fn read<L: List>(&self) -> eyre::Result<L> {
+        let path = self.path(L::FILE);
+        let read = || -> eyre::Result<L> {
             match File::open(&path) {
                 Ok(file) => Ok(toml_edit::de::from_str(&read_private(file)?)?),
-                Err(err) if err.kind() == ErrorKind::NotFound => Ok(Contents::default()),
+                Err(err) if err.kind() == ErrorKind::NotFound => Ok(L::default()),
                 Err(err) => Err(err.into()),
             }
         };
-        let Contents { computers } = read().wrap_err_with(|| {
-            format!("reading the paired computers in {} failed", path.display())
-        })?;
-        Ok(computers)
+        read().wrap_err_with(|| format!("reading {} in {} failed", L::NAME, path.display()))
     }
 
     /// Saves `computer`, which proved its key at its first address, in the place of the one with the same key
@@ -206,7 +280,7 @@ impl Folder {
         mut computer: PairedComputer,
         replaces: Option<PublicKey>,
     ) -> eyre::Result<()> {
-        self.change(|computers| {
+        self.change(|Paired { computers }| {
             computers.retain_mut(|old| {
                 if old.key == computer.key {
                     old.addresses.retain(|address| !computer.is_at(address));
@@ -229,7 +303,7 @@ impl Folder {
     ///
     /// Fails when the file is broken, which this does not change, or cannot be written.
     pub fn remember(&self, key: &PublicKey, address: &DeviceAddress) -> eyre::Result<()> {
-        self.change(|computers| proved(computers, key, address))
+        self.change(|Paired { computers }| proved(computers, key, address))
     }
 
     /// Forgets the computer with this key, and returns whether it was there.
@@ -238,36 +312,37 @@ impl Folder {
     ///
     /// Fails when the file is broken, which this does not change, or cannot be written.
     pub fn forget(&self, key: &PublicKey) -> eyre::Result<bool> {
-        self.change(|computers| {
+        let was_there = self.change(|Paired { computers }| {
             let before = computers.len();
             computers.retain(|computer| computer.key != *key);
             computers.len() < before
-        })
+        })?;
+        self.change(|Displays { computers }| computers.retain(|chosen| chosen.key != *key))?;
+        Ok(was_there)
     }
 
-    /// Changes the list in one step for every process, and leaves the file alone where nothing changes.
-    fn change<T>(&self, change: impl FnOnce(&mut Vec<PairedComputer>) -> T) -> eyre::Result<T> {
-        let path = self.path(PAIRED);
+    /// Changes a list in one step for every process, and leaves the file alone where nothing changes.
+    fn change<L: List, T>(&self, change: impl FnOnce(&mut L) -> T) -> eyre::Result<T> {
+        let path = self.path(L::FILE);
         let write = || -> eyre::Result<T> {
             let folder = self.open()?;
             let lock = private::create_file(&self.path(LOCK))?;
             wait_for(&lock)?;
-            let mut computers = self.paired()?;
-            let before = computers.clone();
-            let output = change(&mut computers);
-            if computers == before {
+            let mut list = self.read::<L>()?;
+            let before = list.clone();
+            let output = change(&mut list);
+            if list == before {
                 return Ok(output);
             }
-            let text = toml_edit::ser::to_string_pretty(&Contents { computers })?;
+            let text = toml_edit::ser::to_string_pretty(&list)?;
             let mut file = NamedTempFile::new_in(folder)?;
-            file.write_all(HEADING.as_bytes())?;
+            file.write_all(L::HEADING.as_bytes())?;
             file.write_all(text.as_bytes())?;
             file.as_file().sync_all()?;
             file.persist(&path)?;
             Ok(output)
         };
-        write()
-            .wrap_err_with(|| format!("saving the paired computers in {} failed", path.display()))
+        write().wrap_err_with(|| format!("saving {} in {} failed", L::NAME, path.display()))
     }
 
     fn read_or_make_key(&self) -> eyre::Result<KeyPair> {
@@ -502,6 +577,27 @@ mod tests {
         expect_that!(folder.forget(&laptop.key)?, eq(true));
         expect_that!(folder.forget(&laptop.key)?, eq(false));
         expect_that!(folder.paired()?, container_eq([anew]));
+        Ok(())
+    }
+
+    /// Each computer keeps its own display choice until the viewer forgets that computer.
+    #[gtest]
+    fn the_display_of_each_computer_is_kept() -> eyre::Result<()> {
+        let data = tempfile::tempdir()?;
+        let folder = Folder::for_test(&data.path().join("viewer"));
+        let [office, studio] = [(); 2].map(|()| KeyPair::generate().public());
+        let display = |id: &str| ChosenDisplay {
+            id: id.into(),
+            name: format!("Monitor {id}"),
+        };
+        expect_that!(folder.display_of(&office)?, none());
+        folder.save_display(office, display("1"))?;
+        folder.save_display(studio, display("2"))?;
+        folder.save_display(office, display("3"))?;
+        expect_that!(folder.display_of(&office)?, some(eq(&display("3"))));
+        folder.forget(&office)?;
+        expect_that!(folder.display_of(&office)?, none());
+        expect_that!(folder.display_of(&studio)?, some(eq(&display("2"))));
         Ok(())
     }
 

@@ -183,7 +183,14 @@ impl View {
         let mut inside = rect.shrink2(vec2(PADDING, 0.0));
         if self.typed.is_empty() {
             let (at, ink) = (inside.left_center(), ui.visuals().weak_text_color());
-            write_short(ui, at, "Name or address", inside.width(), ink);
+            write_short(
+                ui,
+                at,
+                Align2::LEFT_CENTER,
+                "Name or address",
+                inside.width(),
+                ink,
+            );
             // The caret stands before these words, where one on their edge would touch them.
             inside.min.x -= 3.0;
         }
@@ -468,6 +475,7 @@ impl Computer {
         write_short(
             ui,
             frame.left_center(),
+            Align2::LEFT_CENTER,
             &self.name,
             frame.width() * 0.68,
             ink,

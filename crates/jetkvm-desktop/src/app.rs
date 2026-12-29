@@ -37,6 +37,7 @@ use crate::computers::{Computers, Go};
 use crate::config::{Config, Identity, Reader, Saving, Settings, Target, Writer};
 use crate::connection::{self, Answer, Decision, Pending, Status, Why};
 use crate::cursor::Cursor;
+use crate::displays::Displays;
 use crate::drawing::Ended;
 use crate::graphics::{Canvas, Device, Devices};
 use crate::guest::{self, ClipboardSync, FileDrop, Problem, Refusal, Services, Transfer};
@@ -146,7 +147,7 @@ pub struct App {
     /// Whether the buttons at the top edge show.
     offers_buttons: bool,
     tv: Tv,
-    pointer: Pointer,
+    drag: Drag,
     scroll: Scroll,
     keys: Keys,
     /// This computer's clipboard, and what shares it with the target.
@@ -190,6 +191,8 @@ pub struct App {
     cipher: Cipher,
     /// What the current session's audio player reports.
     audio: Arc<SessionAudio>,
+    /// Which display the current session shows.
+    displays: Displays,
     /// The user's microphone, which is on only for the current session and while the side window is
     /// open.
     microphone: Microphone,
@@ -384,43 +387,12 @@ enum SurfaceRepair {
     Lost,
 }
 
-#[derive(Default)]
-struct Pointer {
-    buttons: MouseButtons,
-    drag: Drag,
-    /// The last position sent to the target, independent of the window's size.
-    sent: Option<(AbsoluteCoordinate, AbsoluteCoordinate)>,
-}
-
-impl Pointer {
-    fn report(&mut self, shown: Reach, (x, y): (f64, f64)) -> ClientMessage {
-        let buttons = self.buttons;
-        let reach = self.drag.reach(buttons, shown);
-        let (x, y) = reach.position(x, y);
-        self.sent = Some((x, y));
-        ClientMessage::Pointer { x, y, buttons }
-    }
-
-    /// Ends a drag at the last position sent, even if the window has already moved.
-    fn release(&mut self) -> Option<ClientMessage> {
-        let Self { buttons, sent, .. } = std::mem::take(self);
-        // A report without a button to release would only wake a sleeping target.
-        if buttons == MouseButtons::default() {
-            return None;
-        }
-        let (x, y) = sent?;
-        Some(ClientMessage::Pointer {
-            x,
-            y,
-            buttons: MouseButtons::default(),
-        })
-    }
-
+impl Drag {
     /// Whether a panel is under the pointer or still holds it after a press.
     ///
     /// A click can arrive before egui sees the move in its next pass.
     fn is_over_panel(&self, egui: &egui::Context, position: Option<PhysicalPosition<f64>>) -> bool {
-        let is_dragging = self.buttons != MouseButtons::default();
+        let is_dragging = self.buttons() != MouseButtons::default();
         let panel = position.filter(|_| !is_dragging).and_then(|position| {
             let scale = f64::from(egui.pixels_per_point());
             let LogicalPosition { x, y } = position.to_logical(scale);
@@ -428,6 +400,25 @@ impl Pointer {
         });
         egui.egui_is_using_pointer()
             || panel.is_some_and(|layer| layer.order != egui::Order::Background)
+    }
+
+    /// A sleeping screen has no picture to aim at.
+    fn wake(
+        &self,
+        source: &VideoState,
+        area: Viewport,
+        position: Option<PhysicalPosition<f64>>,
+    ) -> Option<ClientMessage> {
+        if self.buttons() != MouseButtons::default() || !may_wake(source) {
+            return None;
+        }
+        let position = position?;
+        let (x, y) = area.fraction_at(position.x, position.y);
+        Some(ClientMessage::Pointer {
+            x: AbsoluteCoordinate::from_fraction(x),
+            y: AbsoluteCoordinate::from_fraction(y),
+            buttons: MouseButtons::default(),
+        })
     }
 }
 
@@ -549,7 +540,7 @@ impl App {
             side_on_top: always_on_top,
             offers_buttons: false,
             tv: streaming,
-            pointer: Pointer::default(),
+            drag: Drag::default(),
             scroll: Scroll::default(),
             dropped: None,
             transfers: Vec::new(),
@@ -563,6 +554,7 @@ impl App {
             scaling,
             cipher,
             audio: Arc::default(),
+            displays: Displays::default(),
         }
     }
 
@@ -575,7 +567,7 @@ impl App {
         self.way = None;
         self.input_ready = false;
         self.keys.end_session();
-        self.pointer = Pointer::default();
+        self.drag = Drag::default();
         self.scroll.reset();
         self.device_state = None;
         self.statistics = None;
@@ -588,6 +580,7 @@ impl App {
         // draws from them no more.
         self.output = Arc::default();
         self.audio = Arc::default();
+        self.displays = Displays::default();
         self.microphone.withdraw();
         if let Some(hud) = &mut self.hud {
             hud.reset();
@@ -656,10 +649,7 @@ impl App {
             }
             self.video_state = video;
             self.video_rate = video_rate;
-            if let Some(input) = self.guest_input() {
-                let message = guest::input_problem(input).map(|problem| problem.message);
-                self.notices.use_input(message, Instant::now());
-            }
+            self.say_input_problem();
         }
         if let Some(reading) = powering.and_then(|state| state.power) {
             self.machine.set_reading(reading);
@@ -673,6 +663,23 @@ impl App {
         self.video_state
             .guest_input
             .filter(|_| self.video_state.ready)
+    }
+
+    /// Returns what is wrong with the keyboard and mouse on the target, if anything is.
+    fn input_problem(&self) -> Option<Problem> {
+        let is_beyond = self.shown_reach().is_empty();
+        let beyond = is_beyond.then_some(guest::BEYOND_THE_MOUSE);
+        self.guest_input().and_then(guest::input_problem).or(beyond)
+    }
+
+    /// Says what is wrong with the keyboard and mouse, if that is new.
+    ///
+    /// Without a picture, nothing tells whether it is over.
+    fn say_input_problem(&mut self) {
+        if self.guest_input().is_some() || self.shown().is_some() {
+            let message = self.input_problem().map(|problem| problem.message);
+            self.notices.use_input(message, Instant::now());
+        }
     }
 
     /// Returns what the picture on screen is, while there is one.
@@ -840,12 +847,11 @@ impl App {
                 .clipboard_problem
                 .as_ref()
                 .map(|problem| problem.reason),
-            input_problem: self
-                .guest_input()
-                .and_then(guest::input_problem)
-                .map(|problem| problem.reason),
+            input_problem: self.input_problem().map(|problem| problem.reason),
             transfers: self.transfers.clone(),
             video_rate: self.video_rate.clone(),
+            displays: self.video_state.guest_displays.clone(),
+            missing_display: self.displays.missing(&self.video_state.guest_displays),
             audio: self.audio.status(),
             muted: self.muted.load(Ordering::Relaxed),
             microphone: self.microphone.view(),
@@ -1164,7 +1170,6 @@ impl App {
     /// Releases every key and button on the target, for example when the window loses focus.
     fn release_all(&mut self) {
         self.keys.end_session();
-        self.scroll.reset();
         self.send(ClientMessage::KeyboardReport {
             modifiers: Modifiers::default(),
             keys: Vec::new(),
@@ -1173,7 +1178,8 @@ impl App {
     }
 
     fn release_buttons(&mut self) {
-        if let Some(release) = self.pointer.release() {
+        self.scroll.reset();
+        if let Some(release) = self.drag.release() {
             self.send(release);
         }
     }
@@ -1192,34 +1198,28 @@ impl App {
 
     /// Sends a move over the picture, or anywhere in the window where any move may wake the target.
     fn on_pointer_move(&mut self) {
-        let viewport = if self.shown().is_none()
-            && self.pointer.buttons == MouseButtons::default()
-            && may_wake(&self.video_state)
+        if let Some(viewport) = self.picture_at_pointer() {
+            self.send_pointer(viewport, self.drag.buttons());
+        } else if self.shown().is_none()
+            && let Some(view) = &self.view
+            && let Some(report) = self
+                .drag
+                .wake(&self.video_state, view.area(), view.facts.pointer)
         {
-            self.view.as_ref().map(View::area)
-        } else {
-            self.picture_at_pointer()
-        };
-        if let Some(viewport) = viewport {
-            self.send_pointer(viewport);
+            self.send(report);
         }
     }
 
-    /// Sends that a button was released, wherever that was, also once the picture is gone.
-    fn send_release(&mut self) {
-        if let Some(viewport) = self.view.as_ref().and_then(View::viewport) {
-            self.send_pointer(viewport);
-        }
-    }
-
-    /// Sends the pointer's buttons, and its position in `viewport` or at the nearest edge of it.
-    fn send_pointer(&mut self, viewport: Viewport) {
+    /// Sends the buttons and the position in `viewport` or at its nearest edge.
+    fn send_pointer(&mut self, viewport: Viewport, buttons: MouseButtons) {
         let Some(position) = self.view.as_ref().and_then(|view| view.facts.pointer) else {
             return;
         };
-        let point = viewport.fraction_at(position.x, position.y);
-        let report = self.pointer.report(self.shown_reach(), point);
-        self.send(report);
+        let fraction = viewport.fraction_at(position.x, position.y);
+        let shown = self.shown_reach();
+        if let Some(report) = self.drag.report(&self.displays, shown, fraction, buttons) {
+            self.send(report);
+        }
     }
 
     /// Shares the clipboard as the viewer's focus, the session or what the target allows changed.
@@ -1413,29 +1413,52 @@ impl App {
         if pressed {
             if let Some(viewport) = self.picture_at_pointer() {
                 // The buttons that are held can be from a picture of another display.
-                if self.pointer.drag.is_from_another(self.shown_reach()) {
+                if self.drag.is_from_another(self.shown_reach()) {
                     self.release_buttons();
                 }
-                self.pointer.buttons = self.pointer.buttons.with(bit, true);
-                self.send_pointer(viewport);
+                self.send_pointer(viewport, self.drag.buttons().with(bit, true));
             }
             return;
         }
-        let next = self.pointer.buttons.with(bit, false);
-        if next != self.pointer.buttons {
-            self.pointer.buttons = next;
-            self.send_release();
+        let buttons = self.drag.buttons();
+        let next = buttons.with(bit, false);
+        if next != buttons
+            && let Some(viewport) = self.view.as_ref().and_then(View::viewport)
+        {
+            self.send_pointer(viewport, next);
         }
     }
 
     fn on_wheel(&mut self, delta: MouseScrollDelta, scale_factor: f64) {
-        if self.shown().is_none() {
+        // The wheel turns where the pointer is, which can only be on another display then.
+        if self.shown().is_none() || self.shown_reach().is_empty() || self.displays.pending() {
             return;
         }
         let fine = self.guest_input().is_some_and(|input| input.fine_wheel);
         for report in self.scroll.add(delta, scale_factor, fine) {
             self.send(report);
         }
+    }
+
+    /// The first picture, or one of another size, codec, decoder or display.
+    fn update_picture(&mut self, picture: Result<PictureReport, TooLarge>) {
+        // A picture still on its way when the target lost video cannot clear the reason shown.
+        if self.picture == Some(picture) || Absence::of(&self.video_state).is_some() {
+            return;
+        }
+        if let Err(err) = picture {
+            tracing::warn!(%err, "the target's picture is not shown");
+        }
+        self.picture = Some(picture);
+        if picture.is_err() || self.shown_reach().is_empty() {
+            self.release_buttons();
+        }
+        self.say_input_problem();
+        if let Status::Connected { failure } = self.statuses.of_mut(self.shown_way()) {
+            *failure = None;
+        }
+        // Building the side window must not hold up this picture.
+        self.proxy.tell(UserEvent::SideOutdated);
     }
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop) -> Option<Go> {
@@ -1487,35 +1510,24 @@ impl App {
             } else if let Some(unit) = unit {
                 self.output.skip(&unit, Fate::Failed);
             }
-            let newest = Some(uploaded.map(|()| report.after(self.shown())));
-            // While the target has no picture, this one was on its way when it lost it, and the
-            // reason covers it.
-            if self.picture != newest && Absence::of(&self.video_state).is_none() {
-                // The first picture, or one of another size, codec, decoder or display.
-                if let Err(err) = uploaded {
-                    tracing::warn!(%err, "the target's picture is not shown");
-                    self.release_buttons();
-                }
-                self.picture = newest;
-                if let Status::Connected { failure } = self.statuses.of_mut(self.shown_way()) {
-                    *failure = None;
-                }
-                // Building what that shows must not hold up this picture.
-                self.proxy.tell(UserEvent::SideOutdated);
-            }
+            self.update_picture(uploaded.map(|()| report.after(self.shown())));
         }
         let now = Instant::now();
         let Pass { output, choice } = self.run_pass(now)?;
         // What the viewer asks has the window for itself, also where there is a picture on the other way.
-        let shows_picture = self.presented().is_ok() && !self.is_asking();
+        let picture = self.presented().ok().filter(|_| !self.is_asking());
         let icon = output.platform_output.cursor_icon;
         if let Some(view) = self.view.as_mut() {
-            let look = shows_picture.then(|| Look {
+            let look = picture.map(|_| Look {
                 scaling: self.scaling,
                 blur: self.notices.blur(),
             });
             view.passes.drawn(&output, now);
-            view.draw(surface_texture, output, look);
+            if view.draw(surface_texture, output, look)
+                && let Some(picture) = picture
+            {
+                self.displays.presented(picture.choice);
+            }
             self.notices.presented();
             let refresh = || graphics::refresh(&view.window);
             let notices = self.notices.next_draw(now, timing.is_some(), refresh);
@@ -1748,6 +1760,14 @@ impl App {
             Action::SetVideoRate(rate) => {
                 if let Some(session) = &self.session {
                     guest::set_video_rate(rate, session, &mut self.tasks);
+                }
+            }
+            Action::ShowDisplay(display) => {
+                if let Some(computer) = self.session.as_ref().and_then(Session::computer) {
+                    self.release_buttons();
+                    self.displays.choose(display.clone());
+                    self.writer
+                        .save_display(&self.target.route.keyring, computer, display);
                 }
             }
             Action::SetMuted(muted) => {
@@ -2090,14 +2110,13 @@ impl View {
         true
     }
 
-    /// Draws the picture uploaded last with its `look`, or black without one, with what lies over it,
-    /// and presents the result.
+    /// Presents the window and returns whether it drew the video picture.
     fn draw(
         &mut self,
         surface_texture: wgpu::SurfaceTexture,
         output: egui::FullOutput,
         look: Option<Look>,
-    ) {
+    ) -> bool {
         self.egui_input
             .handle_platform_output(&self.window, output.platform_output);
         let jobs = self.egui.tessellate(output.shapes, output.pixels_per_point);
@@ -2165,6 +2184,7 @@ impl View {
         }
         self.queue.present(surface_texture);
         self.free_textures(output.textures_delta);
+        look.is_some()
     }
 
     /// Takes the output of a pass that nothing is drawn of.
@@ -2410,6 +2430,7 @@ impl App {
                 input_ready,
                 output,
                 audio,
+                displays,
             } => {
                 self.way = Some(way);
                 self.keys.end_session();
@@ -2433,6 +2454,7 @@ impl App {
                 self.take_device_state();
                 self.output = output;
                 self.audio = audio;
+                self.displays = displays;
             }
             UserEvent::CapsLock => return self.on_caps_lock(),
             UserEvent::Read(number, config) => self.on_read(number, config),
@@ -2540,7 +2562,7 @@ impl App {
         if !view.is_active && is_input(&event) {
             return None;
         }
-        let over_panel = self.pointer.is_over_panel(&view.egui, view.facts.pointer);
+        let over_panel = self.drag.is_over_panel(&view.egui, view.facts.pointer);
         if is_for_egui(&event, over_panel)
             && view
                 .egui_input
@@ -2574,7 +2596,7 @@ impl App {
                     && !over_panel
                     && let Some(viewport) = self.picture_at_pointer()
                 {
-                    self.send_pointer(viewport);
+                    self.send_pointer(viewport, self.drag.buttons());
                 }
                 self.share_clipboard();
             }
@@ -2623,14 +2645,15 @@ mod tests {
         };
         let old = moved(PhysicalPosition::new(200.0, 450.0));
         facts.follow_viewer(false, Some(&old));
-        let first = Reach::named([0, 0, 0x3f, 0xff, 0, 0, 0x3f, 0xff]).or_fail()?;
-        let mut pointer = Pointer {
-            buttons: MouseButtons::PRIMARY.with(MouseButtons::SECONDARY, true),
-            ..Pointer::default()
-        };
-        pointer.report(first, (0.0, 0.0));
-        pointer.report(Reach::ALL, (0.25, 0.75));
-        let (x, y) = first.position(0.25, 0.75);
+        let first = Reach::named([0, 0, 0x3f, 0xff, 0, 0, 0x3f, 0xff]);
+        let displays = Displays::default();
+        let mut drag = Drag::default();
+        let buttons = MouseButtons::PRIMARY.with(MouseButtons::SECONDARY, true);
+        drag.report(&displays, first, (0.0, 0.0), buttons)
+            .or_fail()?;
+        drag.report(&displays, Reach::ALL, (0.25, 0.75), buttons)
+            .or_fail()?;
+        let (x, y) = first.position(0.25, 0.75).or_fail()?;
         let release = ClientMessage::Pointer {
             x,
             y,
@@ -2639,26 +2662,29 @@ mod tests {
         let resized = WindowEvent::Resized(PhysicalSize::new(1600, 1200));
         assert_that!(facts.follow_viewer(true, Some(&resized)), eq(true));
         assert_that!(facts.pointer, none());
-        assert_that!(pointer.release(), some(eq(&release)));
-        assert_that!(pointer.buttons, eq(MouseButtons::default()));
-        assert_that!(pointer.drag.is_from_another(Reach::ALL), eq(false));
+        assert_that!(drag.release(), some(eq(&release)));
+        assert_that!(drag.buttons(), eq(MouseButtons::default()));
+        assert_that!(drag.is_from_another(Reach::ALL), eq(false));
 
         let new = PhysicalPosition::new(800.0, 600.0);
         assert_that!(facts.follow_viewer(true, Some(&moved(new))), eq(false));
-        let (x, y) = Reach::ALL.position(0.5, 0.5);
+        let (x, y) = Reach::ALL.position(0.5, 0.5).or_fail()?;
         let movement = ClientMessage::Pointer {
             x,
             y,
             buttons: MouseButtons::default(),
         };
-        assert_that!(pointer.report(Reach::ALL, (0.5, 0.5)), eq(&movement));
+        assert_that!(
+            drag.report(&displays, Reach::ALL, (0.5, 0.5), MouseButtons::default()),
+            some(eq(&movement))
+        );
         let up = WindowEvent::MouseInput {
             device_id,
             state: ElementState::Released,
             button: MouseButton::Left,
         };
         assert_that!(facts.follow_viewer(true, Some(&up)), eq(false));
-        assert_that!(pointer.release(), none());
+        assert_that!(drag.release(), none());
         assert_that!(facts.follow_viewer(true, None), eq(false));
         assert_that!(facts.pointer, some(eq(new)));
         Ok(())
@@ -2685,17 +2711,65 @@ mod tests {
             output.drop_without_applying_deltas();
         }
 
-        let mut pointer = Pointer::default();
+        let mut drag = Drag::default();
         let at = |y| Some(PhysicalPosition::new(400.0, y));
         for (y, on_the_button) in [(1.0, false), (22.0, true), (300.0, false)] {
             assert_that!(
-                pointer.is_over_panel(&egui, at(y)),
+                drag.is_over_panel(&egui, at(y)),
                 eq(on_the_button),
                 "at {y}"
             );
         }
-        pointer.buttons = MouseButtons::PRIMARY;
-        assert_that!(pointer.is_over_panel(&egui, at(22.0)), eq(false));
+        assert_that!(
+            drag.report(
+                &Displays::default(),
+                Reach::ALL,
+                (0.5, 0.5),
+                MouseButtons::PRIMARY
+            ),
+            some(anything())
+        );
+        assert_that!(drag.is_over_panel(&egui, at(22.0)), eq(false));
+    }
+
+    #[gtest]
+    fn a_move_can_wake_the_screen_while_its_display_is_pending() {
+        let mut drag = Drag::default();
+        let position = Some(PhysicalPosition::new(0.0, 99.0));
+        let area = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+        };
+        let asleep = VideoState {
+            source: "guest".into(),
+            error: Some("the screen is off".into()),
+            ..VideoState::default()
+        };
+        let mut displays = Displays::default();
+        let _requests = displays.requests();
+        displays.choose(crate::pairing::ChosenDisplay {
+            id: "1".into(),
+            name: "Monitor".into(),
+        });
+        let press = |drag: &mut Drag, displays: &Displays| {
+            drag.report(displays, Reach::ALL, (0.0, 1.0), MouseButtons::PRIMARY)
+        };
+        expect_that!(press(&mut drag, &displays), none());
+        expect_that!(drag.wake(&VideoState::default(), area, position), none());
+        expect_that!(
+            drag.wake(&asleep, area, position),
+            some(eq(&ClientMessage::Pointer {
+                x: AbsoluteCoordinate::FIRST,
+                y: AbsoluteCoordinate::LAST,
+                buttons: MouseButtons::default(),
+            }))
+        );
+        expect_that!(press(&mut drag, &displays), none());
+        displays.presented(Some(1));
+        expect_that!(press(&mut drag, &displays), some(anything()));
+        expect_that!(drag.wake(&asleep, area, position), none());
     }
 
     /// A middle click on the picture stays away from egui, which would paste with it, while other

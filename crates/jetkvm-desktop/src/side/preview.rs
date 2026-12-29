@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use color_eyre::eyre;
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Ui, pos2};
 use jetkvm_desktop_cast::{Failure, PinRequest, Playing, Stage, Status as TvStatus, Tv, TvError};
+use jetkvm_desktop_client::display::GuestDisplay;
 use jetkvm_desktop_client::guest::{Progress, VideoRate};
 use jetkvm_desktop_client::network::{Network, Road};
 use jetkvm_desktop_client::power::{Extension, Power, WakeOnLanDevice};
@@ -339,6 +340,8 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         clipboard_problem: None,
         input_problem: None,
         transfers: Vec::new(),
+        displays: Vec::new(),
+        missing_display: None,
         video_rate: (state != State::WithoutJetkvm).then_some(VideoRate::Automatic),
         audio: Some(AudioStatus {
             enabled: Some(true),
@@ -491,6 +494,26 @@ fn with_question(normal: &Snapshot) -> Snapshot {
     snapshot
 }
 
+/// The window directly connected to a computer with several displays, whose `missing` one was chosen.
+fn with_displays(direct: &Snapshot, missing: Option<&str>) -> Snapshot {
+    let display = |id: &str, name: &str, width, height| GuestDisplay {
+        id: id.into(),
+        name: name.into(),
+        width,
+        height,
+        shown: id == "1",
+        ..GuestDisplay::default()
+    };
+    let mut snapshot = direct.clone();
+    snapshot.displays = vec![
+        display("1", "DELL U2723QE", 3840, 2160),
+        display("2", "Built-in display", 3024, 1964),
+        display("3", "LG ULTRAGEAR+ (2)", 2560, 1440),
+    ];
+    snapshot.missing_display = missing.map(Into::into);
+    snapshot
+}
+
 /// The window while files are on their way to a target that takes no input.
 fn with_files(normal: &Snapshot) -> Snapshot {
     let file = |id, name: &str, sent, outcome| Transfer {
@@ -538,6 +561,10 @@ fn without_direct(normal: &Snapshot, reason: &str) -> Snapshot {
     snapshot
 }
 
+fn below_header(x: f32, y: f32) -> Pos2 {
+    pos2(x, f32::from(HEADER) + y)
+}
+
 /// Writes every state and tab, light and dark, to `target/side-window`.
 #[test]
 #[ignore = "draws on a GPU, for a person to look at"]
@@ -546,7 +573,6 @@ fn draw_the_side_window() -> eyre::Result<()> {
     std::fs::create_dir_all(&directory)?;
     let gpu = Gpu::new(wgpu::Features::empty())?;
     let start = Instant::now();
-    let below_header = |x, y| pos2(x, f32::from(HEADER) + y);
     let tab = |x| below_header(x, 22.0);
     let (power, settings) = (tab(156.0), tab(250.0));
     let normal = snapshot(State::Normal, start);
@@ -701,6 +727,37 @@ fn draw_the_full_screen_button() -> eyre::Result<()> {
             let mut view = View::new();
             draw(&gpu, &file, SIZE, theme, clicks, |ui, elapsed| {
                 view.show(ui, &snapshot, start + elapsed);
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Writes the settings for a computer with several displays, light and dark, to `target/side-window`.
+#[test]
+#[ignore = "draws on a GPU, for a person to look at"]
+fn draw_the_displays() -> eyre::Result<()> {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/side-window");
+    std::fs::create_dir_all(&directory)?;
+    let gpu = Gpu::new(wgpu::Features::empty())?;
+    let start = Instant::now();
+    let mut computer = snapshot(State::WithoutJetkvm, start);
+    computer.tv = tv::State::Off;
+    computer.tv_on = false;
+    let several = with_displays(&computer, None);
+    let missing = with_displays(&computer, Some("Studio Display"));
+    let settings = below_header(215.0, 22.0);
+    let choice = below_header(200.0, 134.0);
+    for (theme, name) in [(egui::Theme::Light, "light"), (egui::Theme::Dark, "dark")] {
+        for (what, clicks, snapshot) in [
+            ("settings", &[settings][..], &several),
+            ("choice", &[settings, choice], &several),
+            ("missing", &[settings], &missing),
+        ] {
+            let file = directory.join(format!("{name}-displays-{what}.png"));
+            let mut view = View::new();
+            draw(&gpu, &file, SIZE, theme, clicks, |ui, elapsed| {
+                view.show(ui, snapshot, start + elapsed);
             })?;
         }
     }

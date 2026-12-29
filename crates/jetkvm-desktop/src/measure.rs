@@ -248,13 +248,19 @@ impl Meter {
     }
 }
 
-/// Returns whether the pictures that the device told of in `video` end with `next`: none follow, as while
-/// the target's screen is off, or they are from another source.
+/// Returns whether the picture stops or changes source or display.
 ///
-/// Their end counts and not the next ones' beginning, as the first of those can be here before the device
-/// tells of them, and a still screen sends no other.
+/// Measurements reset at the end of the old stream.
+/// The first new picture may arrive before its announcement and be the only one on a still screen.
 pub fn ends(video: &VideoState, next: &VideoState) -> bool {
-    video.ready && !(next.ready && next.source == video.source)
+    fn display(video: &VideoState) -> Option<&str> {
+        let shown = video.guest_displays.iter().find(|display| display.shown);
+        shown.map(|display| display.id.as_str())
+    }
+    let is_another = display(video)
+        .zip(display(next))
+        .is_some_and(|(before, now)| before != now);
+    video.ready && (!next.ready || next.source != video.source || is_another)
 }
 
 fn cpu_between(before: &Baseline, now: &Baseline) -> Option<f64> {
