@@ -1,10 +1,17 @@
 //! Tracks which viewer owns each key press and turns scrolling into reports for the target.
 
-use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage};
+use std::time::{Duration, Instant};
+
+use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage, MouseButtons};
 use winit::event::{ElementState, KeyEvent, MouseScrollDelta};
 use winit::keyboard::KeyCode;
 
 use crate::keymap;
+
+const CONTROLS: [KeyCode; 2] = [KeyCode::ControlLeft, KeyCode::ControlRight];
+
+/// How long a Mac waits for Escape before treating Control alone as a hold.
+const EXIT_CHORD: Duration = Duration::from_millis(200);
 
 /// Returns the physical key and its USB usage, if it has one.
 pub fn code_and_usage(event: &KeyEvent) -> Option<(KeyCode, KeyUsage)> {
@@ -29,6 +36,8 @@ enum Held {
     Elsewhere,
     /// The viewer itself.
     Here,
+    /// Sending Control as Super before Escape would tap the Windows key on the target.
+    Pending(Instant),
     /// The target.
     There,
 }
@@ -77,7 +86,7 @@ impl Keys {
     /// Forgets which keys the target has, as the session with it has ended.
     pub fn end_session(&mut self) {
         for held in &mut self.held {
-            if *held == Held::There {
+            if matches!(held, Held::There | Held::Pending(_)) {
                 *held = Held::Elsewhere;
             }
         }
@@ -102,14 +111,55 @@ impl Keys {
         }
     }
 
-    /// Returns the changes of a key that the target gets, in their order, of which it takes a press only if it
-    /// `takes_input`.
+    /// Takes Ctrl+Escape until release and returns the Control keys to release on the target.
+    pub fn take_exit(
+        &mut self,
+        key: KeyUsage,
+        state: ElementState,
+        repeats: bool,
+    ) -> Option<Vec<KeyUsage>> {
+        use KeyCode::{AltLeft, AltRight, ShiftLeft, ShiftRight, SuperLeft, SuperRight};
+
+        if !state.is_pressed() || repeats || Some(key) != keymap::usage(KeyCode::Escape) {
+            return None;
+        }
+        let others = [
+            ShiftLeft, ShiftRight, AltLeft, AltRight, SuperLeft, SuperRight,
+        ];
+        if others
+            .into_iter()
+            .filter_map(keymap::usage)
+            .any(|key| *self.held(key) != Held::No)
+        {
+            return None;
+        }
+        // On a Mac the physical Control keys send Super.
+        let controls = CONTROLS.into_iter().filter_map(keymap::usage);
+        if !controls.clone().any(|key| *self.held(key) != Held::No) {
+            return None;
+        }
+        let mut sent = Vec::new();
+        for control in controls {
+            let held = self.held(control);
+            if *held == Held::There {
+                sent.push(control);
+            }
+            if matches!(held, Held::Pending(_) | Held::There) {
+                *held = Held::Elsewhere;
+            }
+        }
+        *self.held(key) = Held::Elsewhere;
+        Some(sent)
+    }
+
+    /// Returns the changes of a key in order, taking a new press only while the target takes input.
     pub fn send(
         &mut self,
         code: KeyCode,
         key: KeyUsage,
         state: ElementState,
         takes_input: bool,
+        defer_control: bool,
     ) -> &'static [bool] {
         // Windows tells only of its release, which stands for the press too.
         if cfg!(windows) && code == KeyCode::PrintScreen {
@@ -118,16 +168,67 @@ impl Keys {
         }
         let held = self.held(key);
         match state {
-            ElementState::Pressed if takes_input => {
+            ElementState::Pressed if !takes_input => &[],
+            ElementState::Pressed if defer_control && CONTROLS.contains(&code) => {
+                *held = Held::Pending(Instant::now() + EXIT_CHORD);
+                &[]
+            }
+            ElementState::Pressed => {
                 *held = Held::There;
                 &[true]
             }
-            ElementState::Pressed => &[],
             ElementState::Released => match std::mem::take(held) {
+                Held::Pending(_) => &[true, false],
                 Held::There => &[false],
                 Held::No | Held::Here | Held::Elsewhere => &[],
             },
         }
+    }
+
+    /// Sends Control before the input it modifies, even when that is a click or a scroll.
+    pub fn reports(&mut self, message: ClientMessage) -> impl Iterator<Item = ClientMessage> {
+        let needs_control = match message {
+            ClientMessage::Pointer { buttons, .. } => buttons != MouseButtons::default(),
+            ClientMessage::Keypress { .. }
+            | ClientMessage::Wheel { .. }
+            | ClientMessage::Scroll { .. } => true,
+            _ => false,
+        };
+        self.press_controls(move |_| needs_control).chain([message])
+    }
+
+    /// Returns when a held Control key first needs a report without further input.
+    pub fn control_at(&self) -> Option<Instant> {
+        CONTROLS
+            .into_iter()
+            .filter_map(keymap::usage)
+            .filter_map(|KeyUsage(usage)| match self.held.get(usize::from(usage))? {
+                Held::Pending(at) => Some(*at),
+                _ => None,
+            })
+            .min()
+    }
+
+    /// Presses the Control keys still held after the wait for Escape.
+    pub fn controls_due(&mut self, now: Instant) -> impl Iterator<Item = ClientMessage> {
+        self.press_controls(move |at| at <= now)
+    }
+
+    fn press_controls(
+        &mut self,
+        due: impl Fn(Instant) -> bool,
+    ) -> impl Iterator<Item = ClientMessage> {
+        CONTROLS
+            .into_iter()
+            .filter_map(keymap::usage)
+            .filter_map(move |key| {
+                let held = self.held(key);
+                if !matches!(*held, Held::Pending(at) if due(at)) {
+                    return None;
+                }
+                *held = Held::There;
+                Some(ClientMessage::Keypress { key, pressed: true })
+            })
     }
 
     fn held(&mut self, KeyUsage(usage): KeyUsage) -> &mut Held {
@@ -248,7 +349,179 @@ fn reports(up: f64, right: f64, fine: bool) -> impl Iterator<Item = ClientMessag
 mod tests {
     use super::*;
     use googletest::prelude::*;
+    use jetkvm_desktop_client::hid::AbsoluteCoordinate;
     use winit::dpi::PhysicalPosition;
+
+    #[gtest]
+    fn mac_control_in_full_screen() -> googletest::Result<()> {
+        use ClientMessage::{Keypress, Pointer};
+        use ElementState::{Pressed, Released};
+        use KeyCode::{Escape, KeyA};
+
+        let escape = keymap::usage(Escape).or_fail()?;
+        let a = keymap::usage(KeyA).or_fail()?;
+        let press = |key, pressed| Keypress { key, pressed };
+        let pointer = |buttons| Pointer {
+            x: AbsoluteCoordinate::FIRST,
+            y: AbsoluteCoordinate::FIRST,
+            buttons,
+        };
+        let click = pointer(MouseButtons::PRIMARY);
+        let up = pointer(MouseButtons::default());
+        for code in CONTROLS {
+            let control = keymap::usage(code).or_fail()?;
+            let down = press(control, true);
+            let released = press(control, false);
+            let mut keys = Keys::default();
+            let mut reports = Vec::new();
+            let send = |keys: &mut Keys, reports: &mut Vec<_>, code, key, state| {
+                assert_that!(keys.take(key, state, false), eq(true));
+                for &pressed in keys.send(code, key, state, true, true) {
+                    reports.extend(keys.reports(press(key, pressed)));
+                }
+            };
+
+            // Ctrl+Escape leaves no Windows key tap behind.
+            send(&mut keys, &mut reports, code, control, Pressed);
+            assert_that!(keys.take(escape, Pressed, false), eq(true));
+            assert_that!(keys.take_exit(escape, Pressed, false), some(is_empty()));
+            expect_that!(keys.control_at(), none());
+            expect_that!(keys.take(escape, Released, false), eq(false));
+            expect_that!(keys.take(control, Released, false), eq(false));
+            expect_that!(reports, is_empty());
+
+            // A short tap goes down and up when released.
+            send(&mut keys, &mut reports, code, control, Pressed);
+            expect_that!(reports, is_empty());
+            send(&mut keys, &mut reports, code, control, Released);
+            expect_that!(reports, elements_are![eq(&down), eq(&released)]);
+            reports.clear();
+
+            send(&mut keys, &mut reports, code, control, Pressed);
+            send(&mut keys, &mut reports, KeyA, a, Pressed);
+            expect_that!(keys.control_at(), none());
+            send(&mut keys, &mut reports, KeyA, a, Released);
+            send(&mut keys, &mut reports, code, control, Released);
+            expect_that!(
+                reports,
+                elements_are![
+                    eq(&down),
+                    eq(&press(a, true)),
+                    eq(&press(a, false)),
+                    eq(&released)
+                ]
+            );
+            reports.clear();
+
+            // Moving the pointer alone leaves the shortcut available.
+            send(&mut keys, &mut reports, code, control, Pressed);
+            reports.extend(keys.reports(up.clone()));
+            reports.extend(keys.reports(click.clone()));
+            reports.extend(keys.reports(up.clone()));
+            send(&mut keys, &mut reports, code, control, Released);
+            expect_that!(
+                reports,
+                elements_are![eq(&up), eq(&down), eq(&click), eq(&up), eq(&released)]
+            );
+            reports.clear();
+
+            for delta in [wheel(0.0, 1.0), touchpad(0.0, 1.0)] {
+                let scroll = Scroll::default().add(delta, 1.0, true).next().or_fail()?;
+                send(&mut keys, &mut reports, code, control, Pressed);
+                reports.extend(keys.reports(scroll.clone()));
+                send(&mut keys, &mut reports, code, control, Released);
+                expect_that!(
+                    reports,
+                    elements_are![eq(&down), eq(&scroll), eq(&released)]
+                );
+                reports.clear();
+            }
+
+            // A new session cannot inherit the pending press.
+            send(&mut keys, &mut reports, code, control, Pressed);
+            keys.end_session();
+            expect_that!(keys.control_at(), none());
+            reports.extend(keys.reports(click.clone()));
+            expect_that!(keys.take(control, Released, false), eq(false));
+            expect_that!(reports, elements_are![eq(&click)]);
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn mac_control_held_alone_reaches_the_target_before_release() -> googletest::Result<()> {
+        use ElementState::{Pressed, Released};
+
+        for code in CONTROLS {
+            let key = keymap::usage(code).or_fail()?;
+            let mut keys = Keys::default();
+            let start = Instant::now();
+            assert_that!(keys.take(key, Pressed, false), eq(true));
+            assert_that!(keys.send(code, key, Pressed, true, true), is_empty());
+            let deadline = keys.control_at().or_fail()?;
+            expect_that!(deadline, ge(start + EXIT_CHORD));
+            expect_that!(keys.controls_due(start).next(), none());
+            let press = ClientMessage::Keypress { key, pressed: true };
+            let reports: Vec<_> = keys.controls_due(deadline).collect();
+            expect_that!(reports, elements_are![eq(&press)]);
+            expect_that!(keys.control_at(), none());
+            assert_that!(keys.take(key, Released, false), eq(true));
+            expect_that!(keys.send(code, key, Released, true, true), eq(&[false]));
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn ctrl_escape_releases_only_the_controls_sent_and_keeps_escape() -> googletest::Result<()> {
+        use ElementState::{Pressed, Released};
+        use KeyCode::{ControlLeft, ControlRight, Escape, KeyA};
+
+        let escape = keymap::usage(Escape).or_fail()?;
+        let a = keymap::usage(KeyA).or_fail()?;
+        for code in [ControlLeft, ControlRight] {
+            let control = keymap::usage(code).or_fail()?;
+            let mut keys = Keys::default();
+            for (code, key) in [(KeyA, a), (code, control)] {
+                assert_that!(keys.take(key, Pressed, false), eq(true));
+                assert_that!(keys.send(code, key, Pressed, true, false), eq(&[true]));
+            }
+            assert_that!(keys.take(escape, Pressed, false), eq(true));
+            let released = keys.take_exit(escape, Pressed, false).or_fail()?;
+            expect_that!(released, elements_are![eq(&control)]);
+
+            // The window can be restored before either key comes up.
+            expect_that!(keys.take(control, Released, false), eq(false));
+            expect_that!(keys.take(escape, Pressed, true), eq(false));
+            expect_that!(keys.take(escape, Released, false), eq(false));
+            expect_that!(keys.send(KeyA, a, Released, true, false), eq(&[false]));
+            expect_that!(keys.take(escape, Pressed, false), eq(true));
+            expect_that!(keys.take_exit(escape, Pressed, false), none());
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn only_ctrl_escape_leaves_full_screen() -> googletest::Result<()> {
+        use ElementState::{Pressed, Released};
+        use KeyCode::{ControlLeft, Escape, F11, ShiftLeft};
+
+        let mut keys = Keys::default();
+        let escape = keymap::usage(Escape).or_fail()?;
+        let shift = keymap::usage(ShiftLeft).or_fail()?;
+        let control = keymap::usage(ControlLeft).or_fail()?;
+        let f11 = keymap::usage(F11).or_fail()?;
+        assert_that!(keys.take(control, Pressed, false), eq(true));
+        expect_that!(keys.take_exit(f11, Pressed, false), none());
+        expect_that!(keys.take_exit(escape, Pressed, true), none());
+        expect_that!(keys.take_exit(escape, Released, false), none());
+        assert_that!(keys.take(shift, Pressed, false), eq(true));
+        expect_that!(keys.take_exit(escape, Pressed, false), none());
+        keys.send(ShiftLeft, shift, Released, false, false);
+
+        // A prompt took Control, so there is nothing to release on the other computer.
+        expect_that!(keys.take_exit(escape, Pressed, false), some(is_empty()));
+        Ok(())
+    }
 
     /// A key belongs to the viewer and the session that took its press, whoever is there by its release.
     #[gtest]
@@ -257,7 +530,7 @@ mod tests {
         const A: KeyUsage = KeyUsage(4);
         let send = |keys: &mut Keys, state, takes_input| {
             expect_that!(keys.take(A, state, false), eq(true));
-            keys.send(KeyCode::KeyA, A, state, takes_input)
+            keys.send(KeyCode::KeyA, A, state, takes_input, false)
         };
         let mut last = Keys::default();
         expect_that!(send(&mut last, Pressed, true), eq(&[true]));
@@ -315,7 +588,7 @@ mod tests {
             let released = ElementState::Released;
             keys.take(key, released, false)
                 && !keys
-                    .send(KeyCode::PrintScreen, key, released, takes_input)
+                    .send(KeyCode::PrintScreen, key, released, takes_input, false)
                     .is_empty()
         };
         for (takes_input, is_sent) in [(true, false), (false, false), (true, cfg!(windows))] {

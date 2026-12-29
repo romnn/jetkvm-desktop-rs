@@ -387,6 +387,21 @@ pub fn needs_frame_callbacks(adapter: &wgpu::Adapter, window: &Window) -> bool {
     adapter.get_info().backend == wgpu::Backend::Gl && is_on_wayland(window)
 }
 
+/// Brings `window` to the front and gives it the keyboard.
+/// Wayland needs to know which window received the click.
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(unused_variables, reason = "only Wayland asks where the user clicked")
+)]
+pub fn bring_to_front(window: &Window, clicked: &Window) {
+    if window.is_minimized() == Some(true) {
+        window.set_minimized(false);
+    }
+    window.focus_window();
+    #[cfg(target_os = "linux")]
+    winit::platform::wayland::WindowExtWayland::activate_for_click_in(window, clicked);
+}
+
 pub fn is_on_wayland(window: &Window) -> bool {
     window
         .display_handle()

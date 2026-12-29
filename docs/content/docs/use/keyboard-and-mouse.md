@@ -7,11 +7,39 @@ description: "The viewer and its side window, which keys go to the other compute
 # Screen, keyboard and mouse
 
 The viewer has two windows: one with the other computer's screen, and the side window beside it.
-It has no full screen of its own, so use that of your system.
 
 The viewer shows nothing over the picture for long.
 When something changes, such as the connection, it says so in the middle for a few seconds, and the picture behind the words is blurred meanwhile.
 What lasts is in the side window.
+
+## Full screen
+
+The picture fills the whole screen that the window is on, without a bar, a dock or a taskbar.
+
+- **On Linux and Windows,** click the button beside the computer's name in the side window.
+  Or move the pointer to the top edge of the viewer, and click <kbd>Full Screen</kbd>.
+  <kbd>Exit Full Screen</kbd> is at the same edge.
+- **On macOS,** use the green button of the window, or **View → Enter Full Screen** in the menu bar.
+  Both come back when you move the pointer to the top edge.
+
+Your desktop's own full-screen shortcut works too.
+Entering or leaving full screen ends a drag at the last position sent to the other computer.
+
+To leave full screen with the keyboard, press <kbd>Ctrl</kbd>+<kbd>Escape</kbd>.
+The viewer keeps Escape here and releases any Control it already sent.
+If Windows on your own computer opens Start instead, use **Exit Full Screen** at the top edge.
+
+On a Mac, press <kbd>Control</kbd> and <kbd>Escape</kbd> together, even though <kbd>Command</kbd> usually sends Ctrl.
+The viewer waits up to 200 ms for Escape before sending a held Control as the other computer's Windows or Command key.
+If you hold Control longer before pressing Escape, the Start menu may open on the other computer.
+
+The side window stays open behind the picture, or beside it on another monitor.
+On Sway, leave full screen to reach [the side window](#the-side-window).
+
+With two monitors, two viewers can each fill one, and the mouse moves from one to the other.
+A click gives the keyboard to the viewer that you click.
+
+If the other computer's screen has another shape than yours, the rest stays black.
 
 ## The side window
 
@@ -25,7 +53,7 @@ What lasts is in the side window.
   Most changes [are saved]({{< ref "/docs/settings/file.md#what-the-side-window-saves" >}}).
 
 Closing it leaves the viewer open.
-To get it back:
+You can reopen the side window or bring it to the front in full screen.
 
 - **On macOS,** choose **View → Controls** in the menu bar.
 - **On Linux and Windows,** move the pointer to the top edge of the viewer, and click <kbd>Controls</kbd>.
@@ -48,9 +76,6 @@ Over a direct connection, the other computer may need one more step for them:
 | Mac | [a permission]({{< ref "/docs/direct/mac.md" >}}) |
 
 ### The pointer
-
-With a high-resolution mouse wheel, the viewer adds up small movements until they make a whole notch.
-If you reverse direction partway through a notch, it starts counting again.
 
 Directly to a Mac, the pointer over the picture is your own, so it does not lag behind your hand.
 It has the shape that it has on the Mac, such as the one for text, and disappears while you type there until you move the mouse.

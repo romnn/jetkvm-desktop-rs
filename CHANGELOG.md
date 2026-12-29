@@ -45,6 +45,7 @@
   Only the latest choice counts, and settings stay with that connection even if another reaches the same computer.
   The next window reports failed or unconfirmed file transfers if you switch before the message is fully visible.
   If the graphics device is lost, **Controls** reopens even during a switch and the list avoids a restart loop.
+- **Full screen** hides the desktop bars and dock. Use the side window or the viewer's top edge on Linux and Windows, or the green button or **View** menu on macOS. Ctrl+Escape leaves full screen. Switching in or out ends a drag in place.
 - **The window's title names the computer,** and the side window is called **Controls** instead of
   Statistics.
 - `jetkvm-desktop machine terminal` through a JetKVM says which two settings to look at when there is no
