@@ -12,6 +12,12 @@ The viewer shows nothing over the picture for long.
 When something changes, such as the connection, it says so in the middle for a few seconds, and the picture behind the words is blurred meanwhile.
 What lasts is in the side window.
 
+When your desktop reports that a window is minimized or completely covered, the viewer stops drawing that window to save power.
+Windows reports minimization only, and some Wayland desktops cannot report hidden windows.
+The connection, sound, input and any stream to a TV continue.
+Screen readers can still use the list of computers and the **Controls** window.
+When the window returns, you see the latest picture right away.
+
 ## Resize the viewer
 
 On macOS, Windows and supported X11 desktops, the viewer adjusts its height to the first picture unless you've already resized it.

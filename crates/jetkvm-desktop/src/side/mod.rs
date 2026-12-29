@@ -59,7 +59,6 @@ pub struct SideWindow {
     access: accesskit_winit::Adapter,
     drawing: Drawing,
     input: egui_winit::State,
-    reader: bool,
     /// What the viewer that has it now shows there.
     inbox: Arc<Mutex<Arc<Inbox>>>,
     /// Whether it has its Metrics tab open, with which it begins.
@@ -87,25 +86,19 @@ impl SideWindow {
             attributes = attributes.with_position(position);
         }
         let (window, access) = devices.egui_window(event_loop, attributes)?;
-        let gate = Arc::new(Gate::new(window.inner_size()));
-        let inbox = Inbox::new(
-            snapshot,
-            proxy.clone(),
-            window.id(),
-            Arc::clone(&gate),
-            false,
-        );
+        let facts = Facts::new(window.inner_size());
+        let gate = Arc::new(Gate::new(facts.drawable_size()));
+        let inbox = Inbox::new(snapshot, proxy.clone(), window.id(), Arc::clone(&gate));
         let inbox = Arc::new(Mutex::new(Arc::new(inbox)));
-        let input = input_of(&window, Facts::default());
+        let input = input_of(&window, facts);
         let artist = Artist::new(Arc::clone(&inbox));
         let mut side = Self {
             access,
             drawing: devices.draw(Role::Side, window, gate, artist)?,
             input,
-            reader: false,
             inbox,
             is_on_metrics: true,
-            facts: Facts::default(),
+            facts,
         };
         side.hand_over_input();
         Ok(side)
@@ -114,7 +107,7 @@ impl SideWindow {
     /// Belongs to another viewer from now on, of which it shows `snapshot`, and nothing of the last one.
     pub fn hand_over(&mut self, snapshot: Snapshot, proxy: &WindowProxy) {
         let gate = Arc::clone(&self.drawing.gate);
-        let inbox = Inbox::new(snapshot, proxy.clone(), self.id(), gate, self.reader);
+        let inbox = Inbox::new(snapshot, proxy.clone(), self.id(), gate);
         *self.inbox.lock() = Arc::new(inbox);
         self.input = input_of(&self.drawing.window, self.facts);
         self.is_on_metrics = true;
@@ -126,10 +119,8 @@ impl SideWindow {
     }
 
     /// Whether the user can see the Metrics tab, as far as the system tells.
-    ///
-    /// Some do not tell of a window that is hidden, such as Wayland and Windows, and it counts as seen there.
     pub fn shows_metrics(&self) -> bool {
-        self.is_on_metrics && !self.facts.is_occluded
+        self.is_on_metrics && self.facts.drawable_size().is_some()
     }
 
     pub fn id(&self) -> WindowId {
@@ -162,9 +153,8 @@ impl SideWindow {
         self.access.process_event(&self.drawing.window, event);
         self.facts.take(event);
         match event {
-            WindowEvent::Resized(size) => self.drawing.put_size(*size),
+            WindowEvent::Resized(_) | WindowEvent::Occluded(_) => self.hand_over_input(),
             WindowEvent::RedrawRequested if self.drawing.on_redraw() => self.drawing.gate.wake(),
-            WindowEvent::Occluded(false) => self.drawing.gate.wake(),
             _ => {}
         }
     }
@@ -180,8 +170,9 @@ impl SideWindow {
                 self.hand_over_input();
             }
             WindowEvent::InitialTreeRequested | WindowEvent::AccessibilityDeactivated => {
-                self.reader = event == WindowEvent::InitialTreeRequested;
-                self.inbox.lock().read(self.reader);
+                self.inbox
+                    .lock()
+                    .read(event == WindowEvent::InitialTreeRequested);
             }
         }
     }
@@ -197,9 +188,11 @@ impl SideWindow {
     pub fn on_event(&mut self, event: &WindowEvent) {
         self.on_change(event);
         match event {
+            WindowEvent::RedrawRequested | WindowEvent::Resized(_) | WindowEvent::Occluded(_) => {
+                return;
+            }
             // The viewer takes the files.
-            WindowEvent::RedrawRequested
-            | WindowEvent::HoveredFile(_)
+            WindowEvent::HoveredFile(_)
             | WindowEvent::HoveredFileCancelled
             | WindowEvent::DroppedFile(_) => return,
             WindowEvent::MouseInput { button, .. } if *button != MouseButton::Left => return,
@@ -218,7 +211,9 @@ impl SideWindow {
 
     fn hand_over_input(&mut self) {
         let input = self.input.take_egui_input(&self.drawing.window);
+        // The first frame after a resize needs the new layout before the thread wakes.
         self.inbox.lock().put_input(input);
+        self.drawing.gate.put_size(self.facts.drawable_size());
     }
 }
 

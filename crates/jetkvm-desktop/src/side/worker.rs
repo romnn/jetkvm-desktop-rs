@@ -53,19 +53,13 @@ struct Shown {
 }
 
 impl Inbox {
-    pub fn new(
-        snapshot: Snapshot,
-        viewer: WindowProxy,
-        window: WindowId,
-        gate: Arc<Gate>,
-        reader: bool,
-    ) -> Self {
+    pub fn new(snapshot: Snapshot, viewer: WindowProxy, window: WindowId, gate: Arc<Gate>) -> Self {
         Self {
             viewer,
             window,
             tree: Mutex::default(),
             waiting: Mutex::new(Waiting {
-                reader: Some(reader),
+                reader: Some(gate.has_reader()),
                 snapshot: Arc::new(snapshot),
                 input: RawInput::default(),
                 shown: None,
@@ -76,7 +70,7 @@ impl Inbox {
 
     pub fn read(&self, enabled: bool) {
         self.waiting.lock().reader = Some(enabled);
-        self.gate.wake();
+        self.gate.set_reader(enabled);
     }
 
     pub fn take_tree(&self) -> Option<TreeUpdate> {
@@ -89,12 +83,9 @@ impl Inbox {
     }
 
     pub fn put_input(&self, newer: RawInput) {
-        {
-            let input = &mut self.waiting.lock().input;
-            input.append(newer);
-            drop_stale_moves(&mut input.events);
-        }
-        self.gate.wake();
+        let input = &mut self.waiting.lock().input;
+        input.append(newer);
+        drop_stale_moves(&mut input.events);
     }
 
     /// Takes the input for the next frame, with the snapshot to show.
@@ -194,6 +185,8 @@ struct Scene {
     started: Instant,
     /// An animation that leaves the tree unchanged need not wake the viewer.
     last_tree: Option<TreeUpdate>,
+    /// Glyphs first used by a reader still have to reach the next visible frame.
+    textures: egui::TexturesDelta,
     drawn: Option<Drawn>,
 }
 
@@ -220,12 +213,24 @@ impl Scene {
             view: View::new(),
             started: Instant::now(),
             last_tree: None,
+            textures: egui::TexturesDelta::default(),
             drawn: None,
         }
     }
 }
 
+impl Drop for Scene {
+    fn drop(&mut self) {
+        self.textures.clear();
+    }
+}
+
 impl drawing::Artist for Artist {
+    fn read(&mut self) {
+        self.scene.textures = self.draw().output.textures_delta;
+        self.presented();
+    }
+
     fn draw(&mut self) -> Frame {
         let inbox = Arc::clone(&self.inbox.lock());
         if !Arc::ptr_eq(&inbox, &self.scene.inbox) {
@@ -237,6 +242,7 @@ impl drawing::Artist for Artist {
             view,
             started,
             last_tree,
+            textures,
             drawn,
         } = &mut self.scene;
         let Content {
@@ -257,6 +263,10 @@ impl drawing::Artist for Artist {
         let mut output = context.run_ui(input, |ui| {
             actions = view.show(ui, &snapshot, Instant::now());
         });
+        if !textures.is_empty() {
+            textures.append(output.textures_delta);
+            output.textures_delta = std::mem::take(textures);
+        }
         *drawn = Some(Drawn {
             snapshot,
             actions,
@@ -320,8 +330,10 @@ mod tests {
             preview::snapshot(preview::State::Normal, Instant::now()),
             WindowProxy::new(|_| Ok(())),
             WindowId::dummy(),
-            Arc::new(Gate::new(PhysicalSize::new(312, 834 + u32::from(HEADER)))),
-            false,
+            Arc::new(Gate::new(Some(PhysicalSize::new(
+                312,
+                834 + u32::from(HEADER),
+            )))),
         )
     }
 
@@ -330,6 +342,24 @@ mod tests {
         let inbox = new_inbox();
         inbox.shown(&preview::snapshot(preview::State::Normal, Instant::now()));
         inbox
+    }
+
+    #[gtest]
+    fn a_reader_can_open_controls_before_the_first_visible_frame() {
+        use crate::drawing::Artist as _;
+
+        let inbox = Arc::new(new_inbox());
+        let mut artist = Artist::new(Arc::new(Mutex::new(Arc::clone(&inbox))));
+        inbox.gate.put_size(None);
+        inbox.read(true);
+        artist.read();
+        expect_that!(inbox.take_tree(), some(anything()));
+
+        // Reading again must not lose the font atlas of the first pass.
+        artist.read();
+        let mut textures = artist.draw().output.textures_delta;
+        expect_that!(textures.set.is_empty(), eq(false));
+        textures.clear();
     }
 
     #[gtest]

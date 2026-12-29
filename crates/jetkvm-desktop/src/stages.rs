@@ -330,8 +330,9 @@ impl Stages<'_> {
             unfinished,
             shaders,
         } = left;
-        if !matches!(to, To::Computer(_)) {
-            windows.hide();
+        match to {
+            To::Computer(_) => windows.hand_over(),
+            To::List | To::Out => windows.hide(),
         }
         let runtime = &self.start.runtime;
         if let Some(tv) = tv {

@@ -1,6 +1,6 @@
 //! What the system has told of a window, which stays true for whoever has the window next.
 
-use winit::dpi::PhysicalPosition;
+use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{DeviceId, ElementState, WindowEvent};
 use winit::keyboard::ModifiersState;
 use winit::window::{Theme, Window};
@@ -13,7 +13,8 @@ pub struct Facts {
     /// Modifiers that count for the next key, including Sticky Keys.
     pub modifiers: ModifiersState,
     /// Whether nothing of it is on the screen, where the system says so.
-    pub is_occluded: bool,
+    is_occluded: bool,
+    size: PhysicalSize<u32>,
     /// Where the pointer was last, as Windows does not say so again when it comes back to the same place.
     pub pointer: Option<PhysicalPosition<f64>>,
     /// Whether the pointer is over it.
@@ -25,6 +26,20 @@ pub struct Facts {
 }
 
 impl Facts {
+    pub fn new(size: PhysicalSize<u32>) -> Self {
+        Self {
+            size,
+            ..Self::default()
+        }
+    }
+
+    /// Windows reports a minimized window as a resize to zero.
+    /// Elsewhere a window can change size while it stays covered.
+    pub fn drawable_size(&self) -> Option<PhysicalSize<u32>> {
+        let size = self.size;
+        (!self.is_occluded && size.width != 0 && size.height != 0).then_some(size)
+    }
+
     /// Returns whether the desktop changed full screen before this viewer event or the end of the batch.
     pub fn follow_viewer(&mut self, is_full: bool, event: Option<&WindowEvent>) -> bool {
         let changed = std::mem::replace(&mut self.was_full, is_full) != is_full;
@@ -43,6 +58,7 @@ impl Facts {
 
     pub fn take(&mut self, event: &WindowEvent) {
         match event {
+            WindowEvent::Resized(size) => self.size = *size,
             WindowEvent::Focused(is_focused) => {
                 self.is_focused = *is_focused;
                 self.just_focused = *is_focused;
@@ -172,6 +188,20 @@ mod tests {
         expect_that!(away.can_press(false), eq(true));
     }
 
+    #[gtest]
+    fn uncovering_and_restoring_the_size_are_independent() {
+        let size = PhysicalSize::new(800, 600);
+        let mut facts = Facts::new(size);
+        expect_that!(facts.drawable_size(), some(eq(size)));
+        facts.take(&WindowEvent::Resized(PhysicalSize::default()));
+        expect_that!(facts.drawable_size(), none());
+        facts.take(&WindowEvent::Occluded(true));
+        facts.take(&WindowEvent::Resized(size));
+        expect_that!(facts.drawable_size(), none());
+        facts.take(&WindowEvent::Occluded(false));
+        expect_that!(facts.drawable_size(), some(eq(size)));
+    }
+
     /// Whoever takes over the window knows what was told of it before, and nothing that the user did there.
     #[gtest]
     fn a_window_keeps_what_the_system_told_of_it() {
@@ -194,6 +224,7 @@ mod tests {
             is_focused: true,
             modifiers: ModifiersState::empty(),
             is_occluded: true,
+            size: PhysicalSize::default(),
             pointer: Some(position),
             is_pointed_at: true,
             just_focused: true,
