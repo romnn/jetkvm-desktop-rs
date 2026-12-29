@@ -964,6 +964,67 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    #[gtest]
+    fn enter_saves_the_text_pasted_into_a_connection_field() -> googletest::Result<()> {
+        use crate::clipboard::Pastes;
+        use crate::picker::preview::press;
+        use egui::{Event, Key, Modifiers, RawInput};
+
+        for field in [Field::Address, Field::Broker] {
+            let context = context();
+            let row = Rect::from_min_size(pos2(10.0, 10.0), vec2(160.0, 38.0));
+            let palette = Palette::of(egui::Theme::Light);
+            let draw = |input| {
+                let mut saved = None;
+                let mut output = context.run_ui(input, |ui| {
+                    saved = field
+                        .edit(ui, row, "Host", "", &palette)
+                        .transpose()
+                        .or(saved.take());
+                });
+                output.textures_delta.clear();
+                saved
+            };
+            draw(RawInput::default());
+            context.memory_mut(|memory| memory.request_focus(Id::unique(("setting", field, ""))));
+
+            let mut pastes = Pastes::default();
+            let mut input = RawInput {
+                events: vec![
+                    Event::Key {
+                        key: Key::V,
+                        physical_key: Some(Key::V),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::COMMAND | Modifiers::CTRL,
+                    },
+                    press(Key::Enter),
+                ],
+                ..RawInput::default()
+            };
+            let mut reply = None;
+            pastes.translate(&context, &mut input.events, 0, |send| reply = Some(send));
+            pastes.deliver(&context, &mut input);
+            assert_that!(draw(input.take()), none());
+
+            let host = "device.example:8080";
+            reply.or_fail()?.send(host.into()).unwrap();
+            pastes.deliver(&context, &mut input);
+            let saved = draw(input).or_fail()?;
+            match field {
+                Field::Address => {
+                    let address = host.parse::<DeviceAddress>()?.of_jetkvm();
+                    expect_that!(saved, ok(matches_pattern!(Setting::Address(eq(&address)))));
+                }
+                Field::Broker => {
+                    expect_that!(saved, ok(matches_pattern!(Setting::MqttBroker(eq(host)))));
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[gtest]
     fn enter_saves_a_broker_and_escape_discards_the_draft() {
         use crate::picker::preview::{Pages, press};

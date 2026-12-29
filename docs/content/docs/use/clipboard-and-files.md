@@ -76,7 +76,7 @@ This keeps a terminal from running an older command.
 ### GNOME without Xwayland
 
 **On the computer running the viewer**, give the viewer the keyboard focus to share text.
-You can also paste into its own fields, such as an address or a pairing code.
+You can also paste into the viewer's own fields, including pairing codes and the address and MQTT broker under **Controls → Settings**.
 If you press <kbd>Enter</kbd> right after pasting, the viewer waits for the text before submitting it.
 Switching to another field cancels a pending paste.
 

@@ -11,6 +11,9 @@ use tokio::sync::{Mutex, oneshot, watch};
 use tokio::task::block_in_place;
 use tokio::time::{Instant, timeout_at};
 
+#[cfg(target_os = "linux")]
+pub use fields::Pastes;
+
 /// Retry a busy clipboard, but leave a different copy for the next read.
 const RETRIES: usize = 3;
 const RETRY: Duration = Duration::from_millis(30);
@@ -451,9 +454,10 @@ impl Fields {
                     let response = self.input.on_window_event(window, event);
                     let context = self.input.egui_ctx().clone();
                     let events = &mut self.input.egui_input_mut().events;
-                    if let Some(send) = self.pastes.translate(&context, events, start) {
-                        clipboard.paste(device, proxy, send);
-                    }
+                    self.pastes.translate(&context, events, start, |send| {
+                        let proxy = proxy.clone();
+                        clipboard.paste(device, send, move || proxy.tell(crate::UserEvent::Redraw));
+                    });
                     return response.repaint;
                 }
             }
@@ -477,13 +481,12 @@ mod fields {
     use std::collections::VecDeque;
 
     use super::LocalClipboard;
-    use crate::{UserEvent, WindowProxy};
-    use egui::{Event, Key};
+    use egui::{Event, Key, accesskit};
     use jetkvm_desktop_clipboard::{Held, window};
     use tokio::sync::oneshot;
 
     #[derive(Default)]
-    pub(super) struct Pastes(VecDeque<Paste>);
+    pub struct Pastes(VecDeque<Paste>);
 
     struct Paste {
         field: egui::Id,
@@ -500,61 +503,87 @@ mod fields {
                     pressed: true,
                     ..
                 }
+                | Event::AccessKitActionRequest(accesskit::ActionRequest {
+                    action: accesskit::Action::Focus,
+                    ..
+                })
         )
     }
 
     impl Pastes {
-        pub(super) fn translate(
+        pub fn translate(
             &mut self,
             context: &egui::Context,
             events: &mut Vec<Event>,
             start: usize,
-        ) -> Option<oneshot::Sender<String>> {
-            if takes_paste(events, start) {
-                let field = context.memory(egui::Memory::focused)?;
-                // A held shortcut must not start a thread for every repeat while the owner stalls.
-                if self.0.len() == 16 {
-                    tracing::warn!("too many pending pastes");
-                    return None;
+            mut read: impl FnMut(oneshot::Sender<String>),
+        ) {
+            let mut index = start;
+            while let Some(event) = events.get_mut(index) {
+                match shortcut(event) {
+                    Some(Shortcut::Paste) => {
+                        events.remove(index);
+                        if let Some(send) = self.begin(context) {
+                            read(send);
+                        }
+                        continue;
+                    }
+                    Some(Shortcut::Copy) => *event = Event::Copy,
+                    Some(Shortcut::Cut) => *event = Event::Cut,
+                    None => {}
                 }
-                let (send, text) = oneshot::channel();
-                self.0.push_back(Paste {
-                    field,
-                    text,
-                    following: Vec::new(),
-                });
-                return Some(send);
-            }
 
-            let paste = self.0.back_mut()?;
-            let event = events.get(start)?;
-            if matches!(event, Event::WindowFocused(false))
-                || !context.memory(|memory| memory.has_focus(paste.field))
-            {
-                self.0.clear();
-            } else if !moves_focus(event)
-                && matches!(
-                    event,
-                    Event::Key { .. } | Event::Text(_) | Event::Ime(_) | Event::Cut | Event::Copy
-                )
-            {
-                if paste.following.len() < 1024 {
-                    paste.following.extend(events.drain(start..));
-                } else {
-                    events.truncate(start);
-                    tracing::warn!("too many keys waiting for a paste");
+                if let Some(paste) = self.0.back_mut() {
+                    if matches!(event, Event::WindowFocused(false))
+                        || !context.memory(|memory| memory.has_focus(paste.field))
+                    {
+                        self.0.clear();
+                    } else if !moves_focus(event)
+                        && matches!(
+                            event,
+                            Event::Key { .. }
+                                | Event::Text(_)
+                                | Event::Ime(_)
+                                | Event::Cut
+                                | Event::Copy
+                        )
+                    {
+                        let event = events.remove(index);
+                        if paste.following.len() < 1024 {
+                            paste.following.push(event);
+                        } else {
+                            tracing::warn!("too many keys waiting for a paste");
+                        }
+                        continue;
+                    }
                 }
+                index += 1;
             }
-            None
         }
 
-        pub(super) fn deliver(&mut self, context: &egui::Context, input: &mut egui::RawInput) {
+        fn begin(&mut self, context: &egui::Context) -> Option<oneshot::Sender<String>> {
+            let field = context.memory(egui::Memory::focused)?;
+            // A held shortcut must not start a thread for every repeat while the owner stalls.
+            if self.0.len() == 16 {
+                tracing::warn!("too many pending pastes");
+                return None;
+            }
+            let (send, text) = oneshot::channel();
+            self.0.push_back(Paste {
+                field,
+                text,
+                following: Vec::new(),
+            });
+            Some(send)
+        }
+
+        pub fn deliver(&mut self, context: &egui::Context, input: &mut egui::RawInput) {
             while let Some(paste) = self.0.front_mut() {
                 if !input.focused || !context.memory(|memory| memory.has_focus(paste.field)) {
                     self.0.pop_front();
                     continue;
                 }
-                // Give egui a pass to settle a click or Tab before handing it a password.
+                // Give egui a pass to settle focus changes before handing it a password.
                 if input.events.iter().any(moves_focus) {
                     context.request_repaint();
                     break;
@@ -573,40 +602,57 @@ mod fields {
         }
     }
 
+    enum Shortcut {
+        Cut,
+        Copy,
+        Paste,
+    }
+
     /// Keep egui's layout mapping, including its physical key for non-Latin layouts.
-    fn takes_paste(events: &mut Vec<Event>, start: usize) -> bool {
-        let Some(Event::Key {
+    fn shortcut(event: &Event) -> Option<Shortcut> {
+        let Event::Key {
             key,
             modifiers,
             pressed: true,
             ..
-        }) = events.get(start)
+        } = event
         else {
-            return false;
+            return None;
         };
-        let replacement = match (key, modifiers.command_only()) {
-            (Key::Cut, _) | (Key::X, true) => Some(Event::Cut),
-            (Key::Copy, _) | (Key::C, true) => Some(Event::Copy),
-            (Key::Paste, _) | (Key::V, true) => None,
-            (Key::Insert, _) if modifiers.shift_only() => None,
-            _ => return false,
-        };
-        let paste = replacement.is_none();
-        events.splice(start.., replacement);
-        paste
+        match (key, modifiers.command_only()) {
+            (Key::Cut, _) | (Key::X, true) => Some(Shortcut::Cut),
+            (Key::Copy, _) | (Key::C, true) => Some(Shortcut::Copy),
+            (Key::Paste, _) | (Key::V, true) => Some(Shortcut::Paste),
+            (Key::Insert, _) if modifiers.shift_only() => Some(Shortcut::Paste),
+            _ => None,
+        }
     }
 
     impl LocalClipboard {
+        pub fn paste_fields(
+            &self,
+            pastes: &mut Pastes,
+            context: &egui::Context,
+            input: &mut egui::RawInput,
+            wake: impl FnOnce() + Clone + Send + 'static,
+        ) {
+            if let Some(window) = &self.window {
+                pastes.translate(context, &mut input.events, 0, |send| {
+                    self.paste(window, send, wake.clone());
+                });
+                pastes.deliver(context, input);
+            }
+        }
+
         /// A paste into the viewer itself can include a marked password.
         pub(super) fn paste(
             &self,
             window: &window::Clipboard,
-            proxy: &WindowProxy,
             send: oneshot::Sender<String>,
+            wake: impl FnOnce() + Send + 'static,
         ) {
             let window = window.clone();
             let version = window.version();
-            let proxy = proxy.clone();
             self.runtime.spawn_blocking(move || {
                 let held = window.read(true);
                 {
@@ -617,7 +663,7 @@ mod fields {
                         let _ = send.send(text.replace("\r\n", "\n"));
                     }
                 }
-                proxy.tell(UserEvent::Redraw);
+                wake();
             });
         }
 
@@ -655,16 +701,21 @@ mod fields {
             for succeeds in [true, false] {
                 input.events.push(press(Key::Paste));
                 {
-                    let send = pastes.translate(&context, &mut input.events, 0).unwrap();
+                    let mut send = None;
+                    pastes.translate(&context, &mut input.events, 0, |request| {
+                        send = Some(request);
+                    });
                     for event in [Event::Text("x".into()), press(Key::Enter)] {
                         input.events.push(event);
-                        assert_that!(pastes.translate(&context, &mut input.events, 0), none());
+                        pastes.translate(&context, &mut input.events, 0, |_| {
+                            panic!("a key behind the paste started another read");
+                        });
                         pastes.deliver(&context, &mut input);
                         expect_that!(input.events, is_empty());
                     }
 
                     if succeeds {
-                        send.send("new".into()).unwrap();
+                        send.unwrap().send("new".into()).unwrap();
                     }
                 }
                 pastes.deliver(&context, &mut input);
@@ -693,8 +744,9 @@ mod fields {
             for focused in [false, true] {
                 context.memory_mut(|memory| memory.request_focus(field));
                 input.events.push(press(Key::Paste));
-                let send = pastes.translate(&context, &mut input.events, 0).unwrap();
-                send.send("private".into()).unwrap();
+                pastes.translate(&context, &mut input.events, 0, |send| {
+                    send.send("private".into()).unwrap();
+                });
                 input.focused = focused;
                 if focused {
                     context.memory_mut(|memory| memory.request_focus(egui::Id::unique("address")));
@@ -703,6 +755,51 @@ mod fields {
                 expect_that!(input.events.is_empty(), eq(true));
                 expect_that!(pastes.0.is_empty(), eq(true));
             }
+        }
+
+        #[gtest]
+        fn a_screen_reader_can_move_focus_before_a_paste_and_enter_arrive() {
+            let context = egui::Context::default();
+            context.enable_accesskit();
+            let address = egui::Id::unique("address");
+            let mut list_row = None;
+            let mut text = String::new();
+            let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+                ui.add(egui::TextEdit::singleline(&mut text).id(address));
+                list_row = Some(ui.button("Connect").id);
+            });
+            output.textures_delta.clear();
+            context.memory_mut(|memory| memory.request_focus(address));
+
+            let mut pastes = Pastes::default();
+            let mut input = egui::RawInput {
+                events: vec![press(Key::Paste), press(Key::Enter)],
+                ..egui::RawInput::default()
+            };
+            pastes.translate(&context, &mut input.events, 0, |send| {
+                send.send("device.example".into()).unwrap();
+            });
+            let list_row = list_row.unwrap();
+            let focus = Event::AccessKitActionRequest(accesskit::ActionRequest {
+                action: accesskit::Action::Focus,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: list_row.accesskit_id(),
+                data: None,
+            });
+            input.events.push(focus.clone());
+            pastes.deliver(&context, &mut input);
+            assert_that!(input.events, elements_are![eq(&focus)]);
+            let mut opened = false;
+            let mut output = context.run_ui(input.take(), |ui| {
+                ui.add(egui::TextEdit::singleline(&mut text).id(address));
+                opened |= ui.button("Connect").clicked();
+            });
+            output.textures_delta.clear();
+            assert_that!(context.memory(egui::Memory::focused), some(eq(list_row)));
+            pastes.deliver(&context, &mut input);
+            expect_that!(input.events, is_empty());
+            expect_that!(text.as_str(), eq(""));
+            expect_that!(opened, eq(false));
         }
     }
 }

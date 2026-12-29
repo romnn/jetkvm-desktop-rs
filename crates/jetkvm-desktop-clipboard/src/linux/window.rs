@@ -79,6 +79,7 @@ impl Clipboard {
     }
 
     /// Attaches the window's one data device to its clipboard.
+    /// The owner keeps a borrowed display alive while clipboard requests can be sent.
     #[must_use]
     pub fn attach<D>(
         &self,
@@ -86,6 +87,7 @@ impl Clipboard {
         queue: &QueueHandle<D>,
         manager: WlDataDeviceManager,
         device: WlDataDevice,
+        owner: impl Send + Sync + 'static,
     ) -> Selection
     where
         D: Dispatch<WlCallback, Request> + 'static,
@@ -94,6 +96,7 @@ impl Clipboard {
         let queue = queue.clone();
         self.sync.get_or_init(|| {
             Box::new(move |request| {
+                let _owner = &owner;
                 let backend = display.backend().upgrade().ok_or(Error::Changed)?;
                 display.sync(&queue, request);
                 backend.flush().map_err(desktop)

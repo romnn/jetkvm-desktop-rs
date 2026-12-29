@@ -1144,6 +1144,8 @@ impl App {
             &view.window,
             &self.proxy,
             self.snapshot(),
+            #[cfg(target_os = "linux")]
+            self.local_clipboard.clone(),
         );
         match opened {
             Ok(side) => {
