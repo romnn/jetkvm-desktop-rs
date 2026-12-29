@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+use jetkvm_desktop_client::message::Message;
+use jetkvm_desktop_client::reach::Reach;
 use jetkvm_desktop_client::session::{
     EncodedFrame, Intake, KEYFRAME_RETRY, LATENCY_LOG, Session, VideoCodec,
 };
@@ -16,8 +18,6 @@ use jetkvm_desktop_video::{AccessUnit, Codec, DecodedFrame, Decoder, FrameSize, 
 use parking_lot::{Condvar, Mutex};
 use tokio::sync::Notify;
 
-use crate::message::Message;
-use crate::reach::Reach;
 use crate::{UserEvent, WindowProxy};
 
 /// Encoded frames the decoder may fall behind by before the session drops frames.
@@ -485,6 +485,7 @@ fn decode(attempt: DecoderAttempt, video_context: &VideoContext, window: &Window
     let mut queued: Vec<EncodedFrame> = Vec::with_capacity(VIDEO_QUEUE);
     // The units of one pass the decoder took, by tag.
     let mut pass: Vec<(u64, Unit)> = Vec::new();
+    let mut last_reach = LastReach::default();
     // The device's first keyframe is too old to decode by now if the attempt had to wait.
     let mut asks = KeyframeAsks::new(if started.elapsed() > MAX_UNIT_WAIT {
         session.request_keyframe();
@@ -563,7 +564,8 @@ fn decode(attempt: DecoderAttempt, video_context: &VideoContext, window: &Window
             settle(&mut pass, None, &output);
             return true;
         }
-        if !pass.is_empty() && !hand_out(&mut decoder, &mut pass, &output, window) {
+        if !pass.is_empty() && !hand_out(&mut decoder, &mut pass, &mut last_reach, &output, window)
+        {
             return false;
         }
         // Decoding, and handing the picture out, may leave the decoder waiting for a
@@ -622,9 +624,11 @@ impl KeyframeAsks {
 fn hand_out(
     decoder: &mut Decoder,
     pass: &mut Vec<(u64, Unit)>,
+    last_reach: &mut LastReach,
     output: &DecoderOutput,
     window: &WindowProxy,
 ) -> bool {
+    let unnamed = last_reach.before(pass);
     match decoder.take_picture() {
         Ok(Some(frame)) => {
             // Settling logs the superseded units, which the hand-out time leaves out.
@@ -636,7 +640,7 @@ fn hand_out(
                     codec: unit.as_ref().map(|unit| unit.codec),
                     backend: decoder.backend(),
                     size: frame.size(),
-                    reach: unit.as_ref().map_or(Reach::ALL, |unit| unit.message.reach),
+                    reach: unit.as_ref().map_or(unnamed, |unit| unit.message.reach),
                 },
                 unit,
                 frame,
@@ -671,6 +675,23 @@ fn hand_out(
         }
     }
     true
+}
+
+/// The reach that the last pass of units ended with.
+#[derive(Default)]
+struct LastReach(Option<Reach>);
+
+impl LastReach {
+    /// Returns the reach for a picture of `pass` whose decoder does not say which unit it came from,
+    /// which can be one from before.
+    ///
+    /// Taken for a newer one, a click on it would land on a display that the user does not see yet.
+    fn before(&mut self, pass: &[(u64, Unit)]) -> Reach {
+        let newest = pass.last().map(|(_, unit)| unit.message.reach);
+        let last = self.0;
+        self.0 = newest.or(last);
+        last.or(newest).unwrap_or(Reach::ALL)
+    }
 }
 
 /// Empties `pass`, ending the lines of its units but the one tagged `picture`, whose
@@ -810,6 +831,36 @@ mod tests {
             none()
         );
     }
+
+    /// A picture that no unit claims keeps the positions of the units before it, also right after
+    /// another display took over.
+    #[gtest]
+    fn a_picture_of_an_unknown_unit_has_the_reach_from_before() -> googletest::Result<()> {
+        let now = Instant::now();
+        let pass = |last: u8| -> googletest::Result<Vec<(u64, Unit)>> {
+            let reach = Reach::named([0, 0, last, 0xff, 0, 0, last, 0xff]).or_fail()?;
+            let message = Message {
+                reach,
+                encode: None,
+            };
+            let unit = Unit {
+                received: now,
+                handed_over: now,
+                codec: VideoCodec::H265,
+                message,
+                times: None,
+            };
+            Ok(vec![(0, unit)])
+        };
+        let [first, second] = [pass(0x3f)?, pass(0x7f)?];
+        let reach = |pass: &[(u64, Unit)]| pass.first().map(|(_, unit)| unit.message.reach);
+        let mut last = LastReach::default();
+        expect_that!(Some(last.before(&first)), eq(reach(&first)));
+        expect_that!(Some(last.before(&second)), eq(reach(&first)));
+        expect_that!(Some(last.before(&second)), eq(reach(&second)));
+        Ok(())
+    }
+
     /// The keyframe the device sends a new session gets its time; a decoder that still waits
     /// then asks, also when no frame arrives, and asks again only after the retry interval.
     #[test]

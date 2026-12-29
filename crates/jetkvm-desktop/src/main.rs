@@ -18,7 +18,6 @@ mod input;
 mod keymap;
 mod machine;
 mod measure;
-mod message;
 mod network;
 mod notices;
 mod pairing;

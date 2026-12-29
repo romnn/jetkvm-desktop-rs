@@ -2,12 +2,13 @@
 //!
 //! Usage: `cargo run --example input -- <address>`
 //!
-//! - `move <x> <y>` moves the pointer, from `0 0` in the top left corner to `1 1`.
+//! - `move <x> <y>` moves the pointer, from `0 0` in the top left corner of the picture to `1 1`.
 //! - `click` clicks with the primary button where the pointer was moved to.
 //! - `press <usage>...` presses these keys one after the other and then releases them.
 //!   The numbers are their USB usages, so `press 227 6` is Command+C.
 //!
-//! It prints `ready` once the device takes both, and leaves when the standard input ends.
+//! It prints `ready` once the device takes both and has sent a picture, and leaves when the standard
+//! input ends.
 //! Leaving drops what is not sent yet, so a script keeps the input open until its last line has
 //! had its effect.
 
@@ -15,10 +16,12 @@ mod common;
 
 use color_eyre::eyre::{self, OptionExt as _};
 use jetkvm_desktop_client::hid::{AbsoluteCoordinate, ClientMessage, KeyUsage, MouseButtons};
+use jetkvm_desktop_client::message::Message;
+use jetkvm_desktop_client::reach::Reach;
 use jetkvm_desktop_client::session::{
-    Cipher, Destination, Session, SessionEvent, SessionOptions, VideoCodecs,
+    Cipher, Destination, EncodedFrame, Session, SessionEvent, SessionOptions, VideoCodecs,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 #[tokio::main]
 async fn main() -> eyre::Result<()> {
@@ -33,9 +36,10 @@ async fn main() -> eyre::Result<()> {
         .ok_or_eyre("usage: input <address>")?
         .parse()?;
 
-    // OS Services takes the pointer only while it shows its screen, so ask for the video too.
-    // A closed receiver makes the session discard it.
-    let (video, _) = std::sync::mpsc::sync_channel(1);
+    // OS Services takes the pointer only while it shows its screen, and its pictures say which positions
+    // reach that.
+    let (video, pictures) = std::sync::mpsc::sync_channel(1);
+    let mut reach = follow_reach(pictures);
     let mut options = SessionOptions {
         cipher: Cipher::default(),
         destination: Destination::any(address),
@@ -62,6 +66,7 @@ async fn main() -> eyre::Result<()> {
             state.video.ready && input.is_none_or(|input| input.keyboard && input.mouse)
         })
         .await?;
+    reach.wait_for(Option::is_some).await?;
     println!("ready");
 
     let mut lines = lines();
@@ -71,7 +76,8 @@ async fn main() -> eyre::Result<()> {
             () = session.closed() => eyre::bail!("the session ended"),
             line = lines.recv() => {
                 let Some(line) = line else { break };
-                for message in messages(&line, &mut pointer)? {
+                let reach = reach.borrow().unwrap_or(Reach::ALL);
+                for message in messages(&line, reach, &mut pointer)? {
                     session.send_hid(message);
                 }
             }
@@ -80,6 +86,20 @@ async fn main() -> eyre::Result<()> {
     session.close();
     session.closed().await;
     Ok(())
+}
+
+/// Returns the reach that the newest of `pictures` names, or `None` before the first one, which a thread
+/// reads until the session ends.
+fn follow_reach(
+    pictures: std::sync::mpsc::Receiver<EncodedFrame>,
+) -> watch::Receiver<Option<Reach>> {
+    let (sender, receiver) = watch::channel(None);
+    std::thread::spawn(move || {
+        for EncodedFrame { codec, data, .. } in pictures {
+            sender.send_replace(Some(Message::of(codec, &data).reach));
+        }
+    });
+    receiver
 }
 
 /// Reads the standard input on a thread, which does not keep the program from ending while it
@@ -96,17 +116,16 @@ fn lines() -> mpsc::UnboundedReceiver<String> {
     receiver
 }
 
-/// Returns the input that `line` asks for, and keeps where it moves the `pointer`.
+/// Returns the input that `line` asks for on a picture with this `reach`, and keeps where it moves
+/// the `pointer`.
 fn messages(
     line: &str,
+    reach: Reach,
     pointer: &mut (AbsoluteCoordinate, AbsoluteCoordinate),
 ) -> eyre::Result<Vec<ClientMessage>> {
     let words: Vec<&str> = line.split_whitespace().collect();
     if let ["move", x, y] = words[..] {
-        *pointer = (
-            AbsoluteCoordinate::from_fraction(x.parse()?),
-            AbsoluteCoordinate::from_fraction(y.parse()?),
-        );
+        *pointer = reach.position(x.parse()?, y.parse()?);
     }
     let (x, y) = *pointer;
     let point = |buttons| ClientMessage::Pointer { x, y, buttons };

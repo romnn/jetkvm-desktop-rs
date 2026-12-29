@@ -17,6 +17,7 @@ hyper = { version = "1.13.1", default-features = false, features = ["client", "h
 hyper-util = { version = "0.1.22", default-features = false, features = ["client-legacy", "tokio"] }
 if-addrs = "0.15.0"
 jetkvm-desktop-pairing.workspace = true
+memchr = "2.8.4"
 nanoaudio-g722 = "0.1.1"
 opus-rs = "0.1.42"
 parking_lot = "0.13.0"

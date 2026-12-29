@@ -356,8 +356,8 @@ pub fn capitalized(text: &str) -> String {
 mod tests {
     use super::super::path::{Flow, Link, Standby};
     use super::*;
-    use crate::reach::Reach;
     use googletest::prelude::*;
+    use jetkvm_desktop_client::reach::Reach;
     use jetkvm_desktop_client::state::OsServices;
     use tokio::sync::oneshot;
 
