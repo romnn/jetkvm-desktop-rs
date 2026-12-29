@@ -300,16 +300,20 @@ Through a JetKVM, both need OS Services behind it.
 
 ## The settings
 
-- **"Reading the settings in … failed":** the message shows the line.
-  A key that the viewer does not know is one reason, and it lists [those that it knows]({{< ref "/docs/settings/reference.md#in-the-settings-file" >}}):
+- **"Reading the settings in … failed":** the message shows the line, such as for a value that the viewer cannot read:
 
   ```text
-  TOML parse error at line 1, column 1
+  TOML parse error at line 1, column 11
     |
-  1 | volume = 50
-    | ^^^^^^
-  unknown field `volume`, expected one of `scaling`, `audio`, …
+  1 | scaling = "sharp"
+    |           ^^^^^^^
+  unknown variant `sharp`, expected one of `bilinear`, `area`, `bicubic`, `lanczos`
   ```
+
+  [All settings and options]({{< ref "/docs/settings/reference.md#in-the-settings-file" >}}) lists every key and its values.
+
+- **A setting is ignored, or "this version does not know these settings and ignores them" in the log:** the viewer ignores any key that it does not know, such as one of a newer version or a mistyped one, and names it there.
+  Version 1.0.0 does not start with such a key.
 
 - **"Your changes are not saved in …":** the file is read-only, or something else keeps the viewer from writing it, as the message says.
   The settings count until you close the viewer.

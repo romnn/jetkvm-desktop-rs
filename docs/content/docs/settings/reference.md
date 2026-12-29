@@ -53,7 +53,9 @@ key = "pair_QHk2…"
 
 If the addresses in `direct` belong to two computers that you paired, `key` decides which one it is.
 
-The viewer does not start with a key that it does not know, and names the line.
+The viewer ignores a key that it does not know, such as one of a newer version, and names it in its log.
+Version 1.0.0 does not start with such a key.
+It does not start with a value that it cannot read, and names the line.
 
 ## On the command line
 

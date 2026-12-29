@@ -60,10 +60,12 @@ For a JetKVM, `allow-terminal` counts from its next connection with the computer
 No program writes into this file.
 Whom a code paired is in [a file of its own]({{< ref "/docs/direct/who-can-connect.md#keys-and-files" >}}).
 
+OS Services ignores a key that it does not know, such as one of a newer version, and names it in its log when it starts.
+Version 1.0.0 takes such a key for a mistake.
+
 ## A mistake in the file
 
-A key that OS Services does not know is a mistake too.
-Nobody from the file can connect until it is gone, so that a viewer that you wanted to remove is out in any case.
+Nobody from the file can connect until the mistake is gone, so that a viewer that you wanted to remove is out in any case.
 
 - Whom a code paired can still connect, and `--forget-viewer` still removes them.
 - Whoever is connected at the moment stays.

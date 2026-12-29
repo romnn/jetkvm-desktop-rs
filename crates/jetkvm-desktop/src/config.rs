@@ -22,7 +22,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::{mpsc, watch};
 use tokio::task::block_in_place;
 use tokio::time::{Duration, Instant, timeout_at};
-use toml_edit::de::{Error, from_document};
+use toml_edit::de::{Deserializer as Reading, Error, from_document};
 use toml_edit::{Document, DocumentMut, Item, RawString, Table};
 
 use crate::connection::brief;
@@ -43,7 +43,7 @@ const OWN_FILE: &str = "jetkvm-desktop/config.toml";
 
 /// The settings one source gives, or the one the user just changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(default, rename_all = "kebab-case")]
 pub struct Settings {
     /// How the video is scaled to the window.
     pub scaling: Option<Scaling>,
@@ -83,6 +83,17 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// Reads them from a `table` at this `place`, and adds the keys that this version does not know to `unknown`.
+    fn from_table(
+        table: Table,
+        place: Option<&str>,
+        unknown: &mut Vec<String>,
+    ) -> Result<Self, Error> {
+        serde_ignored::deserialize(Reading::from(DocumentMut::from(table)), |key| {
+            unknown.push(place.map_or_else(|| key.to_string(), |place| format!("{place}.{key}")));
+        })
+    }
+
     /// Whether to open the Controls window when the viewer starts.
     pub fn open_at_launch(&self) -> bool {
         self.side_window.unwrap_or(true)
@@ -132,6 +143,8 @@ struct Contents {
     /// The settings for every JetKVM.
     settings: Settings,
     connections: BTreeMap<String, Connection>,
+    /// The keys that this version does not know, such as those of a newer one.
+    unknown: Vec<String>,
 }
 
 /// A connection in the settings file.
@@ -172,6 +185,10 @@ impl Contents {
         let contents = contents
             .wrap_err_with(|| format!("reading the settings in {} failed", path.display()))?;
         tracing::info!(path = %path.display(), "read the settings");
+        if !contents.unknown.is_empty() {
+            let keys = contents.unknown.join(", ");
+            tracing::warn!("this version does not know these settings and ignores them: {keys}");
+        }
         Ok(contents)
     }
 
@@ -190,7 +207,7 @@ impl Contents {
     fn parse(text: &str) -> Result<Self, Error> {
         Document::parse(text)
             .map_err(Error::from)
-            .and_then(|document| Self::from_table(document.into_table(), text))
+            .and_then(|document| Self::from_table(document.into_table()))
             .map_err(|mut err| {
                 // With the text, the error shows the line it is about.
                 err.set_input(Some(text));
@@ -198,9 +215,10 @@ impl Contents {
             })
     }
 
-    /// Reads the table of the whole `text`.
-    fn from_table(mut root: Table, text: &str) -> Result<Self, Error> {
+    /// Reads the table of the whole file.
+    fn from_table(mut root: Table) -> Result<Self, Error> {
         let mut connections = BTreeMap::new();
+        let mut unknown = Vec::new();
         if let Some(tables) = root.remove("connections") {
             for (name, connection) in table("connections", tables)? {
                 // Else a file could send whoever starts the app with a device's address elsewhere.
@@ -212,25 +230,20 @@ impl Contents {
                         "the connection name {name:?} has more than letters, digits, `-` and `_`"
                     )));
                 }
+                let place = format!("connections.{name}");
                 let connection = table(&name, connection)
-                    .and_then(Connection::from_table)
+                    .and_then(|table| Connection::from_table(table, &place, &mut unknown))
                     .map_err(|mut err| {
-                        err.add_key(format!("connections.{name}"));
-                        if !err.message().starts_with("unknown field") {
-                            return err;
-                        }
-                        // The error itself names only the settings that count everywhere.
-                        err.set_input(Some(text));
-                        Error::custom(format!(
-                            "{err}a connection also takes `address`, `password-file`, `direct` and `key`"
-                        ))
+                        err.add_key(place);
+                        err
                     })?;
                 connections.insert(name, connection);
             }
         }
         Ok(Self {
-            settings: from_document(DocumentMut::from(root))?,
+            settings: Settings::from_table(root, None, &mut unknown)?,
             connections,
+            unknown,
         })
     }
 }
@@ -262,8 +275,8 @@ impl Connection {
         own.jetkvm() == other.jetkvm() && own.computer() == other.computer()
     }
 
-    /// Reads the addresses apart from the rest, so that [`Settings`] can refuse unknown keys.
-    fn from_table(mut table: Table) -> Result<Self, Error> {
+    /// Reads the addresses apart from the rest, which is its [`Settings`].
+    fn from_table(mut table: Table, place: &str, unknown: &mut Vec<String>) -> Result<Self, Error> {
         #[derive(Deserialize)]
         #[serde(rename_all = "kebab-case")]
         struct Addressed {
@@ -345,7 +358,7 @@ impl Connection {
         };
         Ok(Self {
             leads_to,
-            settings: from_document(DocumentMut::from(table))?,
+            settings: Settings::from_table(table, Some(place), unknown)?,
         })
     }
 }
@@ -2510,7 +2523,6 @@ mod tests {
     #[gtest]
     fn a_mistake_names_its_line() {
         for (text, line, reason) in [
-            (r#"scalling = "area""#, 1, "unknown field `scalling`"),
             (
                 r#"scaling = "sharp""#,
                 1,
@@ -2527,7 +2539,6 @@ mod tests {
                 1,
                 "99999 is not a valid port",
             ),
-            (r#"address = "jetkvm.local""#, 1, "unknown field `address`"),
             (
                 indoc! {r#"
                     [connections.office]
@@ -2578,15 +2589,6 @@ mod tests {
                 3,
                 "leave out https://",
             ),
-            (
-                indoc! {r#"
-                    [connections.office]
-                    address = "jetkvm.local"
-                    hud = true
-                "#},
-                3,
-                "unknown field `hud`",
-            ),
         ] {
             expect_that!(
                 Contents::parse(text).map_err(|err| err.to_string()),
@@ -2599,18 +2601,33 @@ mod tests {
         }
     }
 
-    /// An unknown key in a connection is refused with every key that one takes.
+    /// A file for a newer version still works in this one, which names what it ignores.
     #[gtest]
-    fn an_unknown_key_of_a_connection_names_the_known_ones() {
-        let text = indoc! {r#"
+    fn a_key_of_a_newer_version_is_ignored() -> googletest::Result<()> {
+        let contents = Contents::parse(indoc! {r#"
+            scaling = "area"
+            hologram = true
+
             [connections.office]
             address = "jetkvm.local"
-            password = "jetkvm"
-        "#};
-        let refused = Contents::parse(text).map_err(|err| err.to_string());
-        for part in ["line 3", "`scaling`", "`password-file`"] {
-            expect_that!(refused, err(contains_substring(part)));
-        }
+            audio = false
+            smell = { strength = 3 }
+
+            [someday]
+            maybe = 1
+        "#})?;
+        expect_that!(contents.settings.scaling, some(eq(Scaling::Area)));
+        let office = contents.connections.get("office").or_fail()?;
+        expect_that!(office.settings.audio, some(eq(false)));
+        expect_that!(
+            contents.unknown,
+            unordered_elements_are![
+                eq("hologram"),
+                eq("someday"),
+                eq("connections.office.smell")
+            ]
+        );
+        Ok(())
     }
 
     /// A mistake about a connection as a whole names the connection.
