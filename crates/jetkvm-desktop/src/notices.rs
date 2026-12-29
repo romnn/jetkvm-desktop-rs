@@ -21,6 +21,7 @@ use egui::{
 };
 
 use crate::audio::microphone::Light;
+use crate::side::path::Cable;
 use crate::side::theme::{Face, Palette, ink_on, mix};
 use crate::ways::Way;
 
@@ -201,6 +202,17 @@ impl Message {
         }
     }
 
+    fn comes_over(cable: Cable) -> Self {
+        let line = match cable {
+            Cable::Hdmi => "The picture comes over HDMI",
+            Cable::Usb => "The picture comes from OS Services",
+        };
+        Self {
+            line: line.into(),
+            quiet: None,
+        }
+    }
+
     fn characters(&self) -> usize {
         let lines = [Some(self.line.as_ref()), self.quiet];
         lines
@@ -241,6 +253,8 @@ impl Message {
 pub struct Notices {
     banner: Option<Banner>,
     way: Option<Way>,
+    /// Where the JetKVM has the picture of this session from.
+    cable: Option<Cable>,
     /// Whether it was said that the computer is not paired.
     said_not_paired: bool,
     input: Option<Message>,
@@ -331,13 +345,29 @@ impl Notices {
         }
     }
 
-    /// Takes the `way` that is in use from `now` on, and says so if it was the other one before.
+    /// Takes the `way` of the session that is in use from `now` on, and says so if it was the other one
+    /// before.
     ///
     /// The first way of all needs no word, as the picture comes with it.
     pub fn use_way(&mut self, way: Way, now: Instant) {
+        self.cable = None;
         let before = self.way.replace(way);
         if before.is_some_and(|before| before != way) {
             self.say(Message::connected(way), now);
+        }
+    }
+
+    /// Takes the `cable` that the JetKVM names at `now`, and says so if the picture of this session came
+    /// over the other one before.
+    ///
+    /// While it changes from one to the other, or to the same one again, it names none.
+    pub fn use_cable(&mut self, cable: Option<Cable>, now: Instant) {
+        let Some(cable) = cable else {
+            return;
+        };
+        let before = self.cable.replace(cable);
+        if before.is_some_and(|before| before != cable) {
+            self.say(Message::comes_over(cable), now);
         }
     }
 
@@ -881,6 +911,41 @@ mod tests {
         }
     }
 
+    /// Only another source than the one before in the same session is said, and of several in a row the
+    /// last one alone is left.
+    #[gtest]
+    fn another_source_is_said() {
+        let (hdmi, usb) = (Some(Cable::Hdmi), Some(Cable::Usb));
+        let mut window = Window::new();
+        window.notices.use_way(Way::JetKvm, window.at(0));
+        for (at, cable, said) in [
+            // Before the first report, and with it
+            (0, None, None),
+            (100, hdmi, None),
+            // On the way to the other one, and back
+            (200, None, None),
+            (300, hdmi, None),
+            (400, None, None),
+            (500, usb, usb),
+            (600, usb, usb),
+            (700, None, usb),
+            (800, hdmi, hdmi),
+            (900, usb, usb),
+        ] {
+            window.notices.use_cable(cable, window.at(at));
+            window.draw(at);
+            let said = said.map(Message::comes_over);
+            expect_that!(window.message(), eq(&said), "at {at}");
+        }
+        // 0.3 + 1 + 0.06 × 34 s, and 0.4 s to go
+        expect_that!(window.draw(4640), eq(NOTHING));
+
+        // The next session begins with the other one.
+        window.notices.use_way(Way::JetKvm, window.at(5000));
+        window.notices.use_cable(hdmi, window.at(5100));
+        expect_that!(window.message(), none());
+    }
+
     /// Every new attempt meets the same computer, and says nothing more of it.
     #[gtest]
     fn an_unpaired_computer_is_said_once() {
@@ -942,6 +1007,7 @@ mod tests {
         for (theme, desktop) in [("light", hero::LIGHT), ("dark", hero::DARK)] {
             for (name, size, message) in [
                 ("one-line", [1280, 720], jetkvm.clone()),
+                ("source", [1280, 720], Message::comes_over(Cable::Usb)),
                 ("two-lines", [1280, 720], Message::FILE_NOT_SENT),
                 ("large-one-line", [2560, 1440], jetkvm.clone()),
                 ("large-two-lines", [2560, 1440], Message::FILE_NOT_SENT),

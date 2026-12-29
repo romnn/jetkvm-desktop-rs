@@ -431,6 +431,8 @@ impl App {
             }
             self.video_state = video;
             self.video_rate = video_rate;
+            let cable = Cable::of(&self.video_state);
+            self.notices.use_cable(cable, Instant::now());
             if let Some(input) = self.guest_input() {
                 let message = guest::input_problem(input).map(|problem| problem.message);
                 self.notices.use_input(message, Instant::now());

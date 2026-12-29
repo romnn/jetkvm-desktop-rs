@@ -24,6 +24,8 @@
   Kana, and from Linux also where a keyboard has Katakana, Hiragana or Zenkaku/Hankaku as keys of their own.
 - On a Mac, the hint about the local network fits into the side window, and no longer sends whoever uses Terminal or SSH
   to a permission that they do not need.
+- **HDMI or OS Services:** when the picture through a JetKVM changes from one to the other, the viewer says briefly
+  where it comes from now.
 
 ## v1.0.0
 
