@@ -60,7 +60,7 @@ If you choose again while the viewer reads the list, only the last choice counts
 This includes opening **Pair** or **Forget**.
 If the viewer cannot read the settings again, or the entry has disappeared or leads to another computer, the viewer returns to the list and says why.
 
-The next window tells you about interrupted file drops, power actions and settings changes, even while it connects.
+The next window tells you about interrupted file transfers, power actions and settings changes, even while it connects.
 If you switch before a warning about a failed or unconfirmed file transfer has fully faded in, the next window reports it too.
 If you switch again before that report appears, it follows you to the next window.
 If delivery is unconfirmed, check the Downloads folder on the computer you left before sending the file again.

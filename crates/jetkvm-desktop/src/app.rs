@@ -170,6 +170,7 @@ pub struct App {
     dropped: Option<FileDrop<Session>>,
     /// The files that were dropped last, and those before that were still on their way.
     transfers: Vec<Transfer>,
+    paste: guest::Paste,
     next_transfer: u64,
     transfer_turns: Arc<tokio::sync::Semaphore>,
     machine: Machine,
@@ -544,6 +545,7 @@ impl App {
             scroll: Scroll::default(),
             dropped: None,
             transfers: Vec::new(),
+            paste: guest::Paste::default(),
             next_transfer: 0,
             transfer_turns: Arc::new(tokio::sync::Semaphore::new(1)),
             notices: Notices::default(),
@@ -561,6 +563,7 @@ impl App {
     /// Forgets the session of the way in use and what belonged to it, so nothing of it shows with
     /// the next.
     fn forget_session(&mut self) {
+        self.paste.disconnect();
         self.session = None;
         self.pointer_look = None;
         self.cursor.take(&pointer::Look::Unknown);
@@ -848,6 +851,8 @@ impl App {
                 .as_ref()
                 .map(|problem| problem.reason),
             input_problem: self.input_problem().map(|problem| problem.reason),
+            paste: self.paste.state.clone(),
+            paste_offer: self.paste_offer(),
             transfers: self.transfers.clone(),
             video_rate: self.video_rate.clone(),
             displays: self.video_state.guest_displays.clone(),
@@ -1083,6 +1088,7 @@ impl App {
             dropped: self.dropped.is_some_and(|drop| drop.to.is_ok()),
             saving: self.saving,
             transfers: self.transfers,
+            paste: self.paste.active(),
             missed: self.notices.missed(),
             action: self.machine.into_sending(),
         };
@@ -1242,6 +1248,14 @@ impl App {
             self.notices.say(message.clone(), Instant::now());
         }
         self.clipboard_problem = problem;
+    }
+
+    fn paste_offer(&self) -> Option<u64> {
+        self.paste.offer(
+            self.session
+                .as_ref()
+                .filter(|_| self.is_active() && !self.is_asking()),
+        )
     }
 
     /// Begins a drop, for which it counts what the viewer does now.
@@ -1750,6 +1764,15 @@ impl App {
                 }
             }
             Action::Go(go) => return Some(go),
+            Action::Paste(id) => {
+                if self.paste_offer() == Some(id)
+                    && let Some(session) = &self.session
+                {
+                    self.paste
+                        .start(session.clone(), &mut self.tasks, self.proxy.clone());
+                }
+            }
+            Action::StopPaste(id) => self.paste.stop(id),
             Action::Scale(scaling) => {
                 self.scaling = scaling;
                 self.save(Settings {
@@ -2483,6 +2506,12 @@ impl App {
                     self.notices
                         .say(Message::MICROPHONE_STOPPED, Instant::now());
                 }
+            }
+            UserEvent::Paste(update) => {
+                let Some(message) = self.paste.update(update) else {
+                    return self.update_side();
+                };
+                self.notices.paste(message, Instant::now());
             }
             UserEvent::Transfer(update) => {
                 let Some(message) = guest::update(&mut self.transfers, update) else {

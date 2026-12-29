@@ -232,6 +232,8 @@ pub enum UserEvent {
     Drop(wayland_drops::News),
     /// A file drop progressed or ended.
     Transfer(TransferUpdate),
+    /// A paste from the computer progressed or ended.
+    Paste(TransferUpdate),
     /// The JetKVM takes calls, or its session ended.
     Hardware(Option<Hardware>),
     /// What the JetKVM offers to power the target with.

@@ -20,7 +20,8 @@ It can:
 
 - see the screen, type and click
 - hear the sound, and on Linux talk to programs
-- read and replace the clipboard, and send files
+- read and replace text on the clipboard, and send files
+- with `allow-file-copy`, [get the files and folders on the clipboard]({{< ref "/docs/use/clipboard-and-files.md#get-files-and-folders" >}}), including anything copied before the viewer connected
 - with [`allow-terminal`]({{< ref "/docs/use/terminal.md" >}}), open a shell as you, also while the screen is locked
 
 Nothing on the screen of the other computer tells that a viewer is connected.

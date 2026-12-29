@@ -282,6 +282,8 @@ For a microphone without a switch, see [where there is one]({{< ref "/docs/use/s
 
 - **"Copied text not shared":** it is longer than about 64 KB.
 - **"Copied password not shared":** your password manager marked it as secret, and [a setting]({{< ref "/docs/use/clipboard-and-files.md#what-is-not-shared" >}}) sends it too.
+- If **Paste here** is missing, check the [connection, versions and file permission]({{< ref "/docs/use/clipboard-and-files.md#get-files-and-folders" >}}).
+- If **"Files not saved"** appears, look under **Settings → Files**. [Copy a smaller selection]({{< ref "/docs/use/clipboard-and-files.md#get-files-and-folders" >}}) without links and try again.
 - **"File not sent":** **Files** in the settings of the side window says why.
 
 Through a JetKVM, both need OS Services behind it.

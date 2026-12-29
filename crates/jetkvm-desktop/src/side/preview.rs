@@ -342,6 +342,8 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         transfers: Vec::new(),
         displays: Vec::new(),
         missing_display: None,
+        paste_offer: None,
+        paste: None,
         video_rate: (state != State::WithoutJetkvm).then_some(VideoRate::Automatic),
         audio: Some(AudioStatus {
             enabled: Some(true),

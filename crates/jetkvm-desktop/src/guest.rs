@@ -1,8 +1,7 @@
-//! The target's OS Services in the windows: a shared clipboard, dropped files, and what is wrong.
+//! The viewer shares clipboard text and transfers files through OS Services.
 //!
-//! The clipboard is shared the way virtual machine tools share it: the local clipboard
-//! goes to the target while the window has the focus, and what was copied on the target
-//! meanwhile comes back when the window loses it, so each side pastes with its own shortcut.
+//! Text goes to the target when the viewer gets focus and comes back when it loses focus.
+//! Files move only when the user drops them on the viewer or chooses Paste here.
 
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -553,7 +552,158 @@ pub enum Delivery {
     Unknown(String),
 }
 
-/// A file on its way to the target, as the side window shows it.
+fn downloads() -> std::io::Result<PathBuf> {
+    let path = download_dir().ok_or_else(|| std::io::Error::other("no Downloads folder"))?;
+    std::fs::create_dir_all(&path).map_err(|error| {
+        std::io::Error::other(format!(
+            "Cannot open Downloads at {} ({error})",
+            path.display()
+        ))
+    })?;
+    if let Some(home) = dirs::home_dir()
+        && same_file::is_same_file(home, &path)?
+    {
+        return Err(std::io::Error::other("Downloads is the home folder"));
+    }
+    Ok(path)
+}
+
+cfg_select! {
+    windows => {
+        /// Ask Explorer for the configured path even when its disk or share is offline.
+        fn download_dir() -> Option<PathBuf> {
+            use std::ffi::OsString;
+            use std::os::windows::ffi::OsStringExt as _;
+            use windows::Win32::System::Com::CoTaskMemFree;
+            use windows::Win32::UI::Shell::{
+                FOLDERID_Downloads, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath,
+            };
+
+            // SAFETY: The shell returns a terminated string that we copy before freeing it with the COM allocator.
+            #[expect(unsafe_code, reason = "the shell returns an owned pointer")]
+            unsafe {
+                let downloads = FOLDERID_Downloads;
+                let path = SHGetKnownFolderPath(&raw const downloads, KF_FLAG_DONT_VERIFY, None).ok()?;
+                let folder = OsString::from_wide(path.as_wide());
+                CoTaskMemFree(Some(path.as_ptr().cast()));
+                Some(folder.into())
+            }
+        }
+    }
+    _ => {
+        fn download_dir() -> Option<PathBuf> {
+            dirs::download_dir().or_else(|| Some(dirs::home_dir()?.join("Downloads")))
+        }
+    }
+}
+
+/// A paste belongs to the session whose button the user saw.
+pub struct Paste {
+    /// Each button gets a fresh ID, even when the window stays.
+    id: u64,
+    /// Dropping the sender stops the worker.
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    pub state: Option<Transfer>,
+}
+
+impl Default for Paste {
+    fn default() -> Self {
+        Self {
+            id: paste_id(),
+            stop: None,
+            state: None,
+        }
+    }
+}
+
+fn paste_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+impl Paste {
+    pub fn active(&self) -> Option<u64> {
+        self.state
+            .as_ref()
+            .filter(|file| file.outcome.is_none())
+            .map(|file| file.id)
+    }
+
+    pub fn offer(&self, session: Option<&Session>) -> Option<u64> {
+        (self.active().is_none() && session.is_some_and(jetkvm_desktop_client::download::offered))
+            .then_some(self.id)
+    }
+
+    pub fn disconnect(&mut self) {
+        self.id = paste_id();
+        self.stop = None;
+    }
+
+    pub fn stop(&mut self, id: u64) {
+        if self.active() == Some(id) {
+            self.stop = None;
+        }
+    }
+
+    pub fn start(&mut self, session: Session, tasks: &mut Tasks, window: WindowProxy) {
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        self.stop = Some(stop);
+        let id = self.id;
+        self.id = paste_id();
+        self.state = Some(Transfer {
+            id,
+            name: "This computer".into(),
+            progress: Progress::default(),
+            outcome: None,
+        });
+        tasks.spawn(async move {
+            let report = move |progress, outcome| {
+                window.tell(UserEvent::Paste(TransferUpdate {
+                    id,
+                    progress,
+                    outcome,
+                }));
+            };
+            let update = report.clone();
+            let mut last = Instant::now();
+            let paste =
+                jetkvm_desktop_client::download::paste(&session, downloads, move |progress| {
+                    if last.elapsed() >= PROGRESS_INTERVAL {
+                        last = Instant::now();
+                        update(progress, None);
+                    }
+                });
+            let outcome = tokio::select! {
+                biased;
+                _ = stopped => Delivery::Failed("Stopped".into()),
+                result = paste => match result {
+                    Ok(path) => Delivery::Saved(path.display().to_string()),
+                    Err(err) => Delivery::Failed(err.to_string()),
+                }
+            };
+            report(Progress::default(), Some(outcome));
+        });
+    }
+
+    pub fn update(&mut self, update: TransferUpdate) -> Option<Message> {
+        let transfer = self
+            .state
+            .as_mut()
+            .filter(|transfer| transfer.id == update.id && transfer.outcome.is_none())?;
+        transfer.progress = update.progress;
+        transfer.outcome = update.outcome;
+        let outcome = transfer.outcome.as_ref()?;
+        self.stop = None;
+        Some(if matches!(outcome, Delivery::Saved(_)) {
+            Message::RECEIVED
+        } else {
+            Message::NOT_RECEIVED
+        })
+    }
+}
+
+/// A file transfer as the side window shows it.
 #[derive(Debug, Clone)]
 pub struct Transfer {
     pub id: u64,
@@ -910,11 +1060,51 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_stop_and_late_progress_belong_to_one_paste() {
+        let (stop, mut stopped) = tokio::sync::oneshot::channel();
+        let mut paste = Paste {
+            stop: Some(stop),
+            state: Some(Transfer {
+                id: 8,
+                name: String::new(),
+                progress: Progress::default(),
+                outcome: None,
+            }),
+            ..Paste::default()
+        };
+        paste.stop(7);
+        assert!(matches!(
+            stopped.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        paste.stop(8);
+        assert!(matches!(
+            stopped.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
+
+        let news = |outcome| TransferUpdate {
+            id: 8,
+            progress: Progress::default(),
+            outcome,
+        };
+        assert_eq!(
+            paste.update(news(Some(Delivery::Failed("Stopped".into())))),
+            Some(Message::NOT_RECEIVED)
+        );
+        assert_eq!(paste.update(news(None)), None);
+        assert_eq!(paste.active(), None);
+    }
+
     /// Files that are dropped while a question stands are refused, which is settled as they are dropped.
     #[gtest]
     fn files_are_refused_while_a_question_stands() {
         let takes = VideoState {
-            guest_file: Some(GuestFile { receive: true }),
+            guest_file: Some(GuestFile {
+                receive: true,
+                send: false,
+            }),
             ..VideoState::default()
         };
         let drop = |is_asking| FileDrop::new(Some(&"target"), &takes, is_asking).to;
@@ -933,7 +1123,10 @@ mod tests {
         };
         let direct = |receive| VideoState {
             source: "guest".into(),
-            guest_file: Some(GuestFile { receive }),
+            guest_file: Some(GuestFile {
+                receive,
+                send: false,
+            }),
             ..VideoState::default()
         };
         let jetkvm = |os_services| VideoState {

@@ -12,7 +12,7 @@ use super::view::{INSET, TEXT, floating, list, write, write_short};
 use crate::NAME;
 use crate::audio::AudioStatus;
 use crate::audio::microphone::{Light, Switch};
-use crate::guest::{Delivery, LOW_VIDEO_RATE, Services, Transfer, video_rate_name};
+use crate::guest::{Delivery, LOW_VIDEO_RATE, Services, video_rate_name};
 use crate::pairing::ChosenDisplay;
 use crate::tv;
 use crate::ways::{Preference, Way};
@@ -132,7 +132,7 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
     });
     group(ui, "Stream", stream, palette, actions);
     problems(ui, snapshot, palette);
-    files(ui, &snapshot.transfers, palette, actions);
+    files(ui, snapshot, palette, actions);
     television(ui, snapshot, palette, actions);
 
     if let Some(on) = snapshot.on_top {
@@ -200,29 +200,52 @@ fn microphone(snapshot: &Snapshot) -> Option<Row<'static>> {
     })
 }
 
-/// Shows what became of the files that were dropped last, and where those are that arrived.
-fn files(ui: &mut Ui, transfers: &[Transfer], palette: &Palette, actions: &mut Vec<Action>) {
-    if transfers.is_empty() {
+fn files(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut Vec<Action>) {
+    let transfers = &snapshot.transfers;
+    if transfers.is_empty() && snapshot.paste_offer.is_none() && snapshot.paste.is_none() {
         return;
     }
+    let percent = |Progress { sent, size }| u128::from(sent) * 100 / u128::from(size.max(1));
     let states: Vec<_> = transfers
         .iter()
         .map(|transfer| match &transfer.outcome {
-            None => {
-                let Progress { sent, size } = transfer.progress;
-                format!("{}%", 100 * sent / size.max(1))
-            }
+            None => format!("{}%", percent(transfer.progress)),
             Some(Delivery::Saved(_)) => "Sent".to_owned(),
             Some(Delivery::Failed(_)) => "Not sent".to_owned(),
             Some(Delivery::Unknown(_)) => "Unconfirmed".to_owned(),
         })
         .collect();
-    let rows = transfers.iter().zip(&states).map(|(transfer, state)| Row {
+    let mut rows = Vec::new();
+    let progress;
+    if let Some(id) = snapshot.paste_offer {
+        rows.push(Row {
+            name: "Computer",
+            value: Value::Button {
+                id: Id::unique(("paste", id)),
+                label: "Paste here",
+                action: Action::Paste(id),
+            },
+        });
+    }
+    if let Some(paste) = &snapshot.paste
+        && paste.outcome.is_none()
+    {
+        progress = format!("Receiving · {}%", percent(paste.progress));
+        rows.push(Row {
+            name: &progress,
+            value: Value::Button {
+                id: Id::unique(("stop paste", paste.id)),
+                label: "Stop",
+                action: Action::StopPaste(paste.id),
+            },
+        });
+    }
+    rows.extend(transfers.iter().zip(&states).map(|(transfer, state)| Row {
         name: &transfer.name,
         value: Value::Text(state),
-    });
-    group(ui, "Files", rows.collect(), palette, actions);
-    for transfer in transfers {
+    }));
+    group(ui, "Files", rows, palette, actions);
+    for transfer in snapshot.paste.iter().chain(transfers) {
         let name = &transfer.name;
         match &transfer.outcome {
             None => {}

@@ -140,12 +140,14 @@ pub struct GuestClipboard {
     pub write: bool,
 }
 
-/// What the target accepts as files.
+/// Which file transfers the target allows.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct GuestFile {
     /// Whether files can be dropped onto the target.
     pub receive: bool,
+    /// Whether a direct connection can bring back files copied on the computer.
+    pub send: bool,
 }
 
 /// Which input OS Services takes.

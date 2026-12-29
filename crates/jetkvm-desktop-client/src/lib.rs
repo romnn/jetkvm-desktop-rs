@@ -11,6 +11,7 @@ pub mod audio;
 pub mod auth;
 pub mod discovery;
 pub mod display;
+pub mod download;
 pub mod guest;
 pub mod hid;
 mod http;
