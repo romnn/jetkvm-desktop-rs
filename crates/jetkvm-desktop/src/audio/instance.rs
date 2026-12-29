@@ -18,19 +18,39 @@ pub(super) fn classify(parent: &str, usb_device: impl FnOnce() -> Option<UsbIds>
     let mut fields = device.split('&');
     let first = fields.next().unwrap_or_default();
     let second = fields.next();
+    let third = fields.next();
     let ids = match bus {
         "HDAUDIO" | "INTELAUDIO" if first.starts_with("FUNC_") => return Hardware::LocalNotUsb,
         // SoundWire connects the laptop's codecs to Intel Smart Sound.
         "INTELAUDIO"
             if first.starts_with("CTLR_DEV_")
                 && second == Some("LINKTYPE_05")
-                && fields.next() == Some("DEVTYPE_05") =>
+                && third == Some("DEVTYPE_05") =>
         {
             return Hardware::LocalNotUsb;
         }
         // The Aqstic adapter on Snapdragon X.
         "AUCD" if first == "VEN_QCOM" && second == Some("DEV_0C29") => {
             return Hardware::LocalNotUsb;
+        }
+        // Intel Smart Sound built-in digital microphone arrays.
+        "INTELAUDIO"
+            if first.starts_with("CTLR_DEV_")
+                && second == Some("LINKTYPE_02")
+                && third == Some("DEVTYPE_00") =>
+        {
+            return Hardware::BuiltInMicrophone;
+        }
+        // Physical Bluetooth speakers and headsets, including Intel Smart Sound Bluetooth offload.
+        "BTHENUM" | "BTHHFENUM" | "BTHLEDEVICE" => return Hardware::Bluetooth,
+        "INTELAUDIO"
+            if first.starts_with("CTLR_DEV_")
+                && second == Some("LINKTYPE_03")
+                && third
+                    .and_then(|field| field.strip_prefix("DEVTYPE_"))
+                    .is_some_and(|kind| !kind.is_empty()) =>
+        {
+            return Hardware::Bluetooth;
         }
         "INTELAUDIO" if second == Some("LINKTYPE_06") => usb_device(),
         "USB" => usb_ids(device),
@@ -121,14 +141,32 @@ mod tests {
             eq(&usb(0x2717, 0x5086))
         );
 
-        // A laptop's own microphones, a headset and a virtual device
+        // Physical Bluetooth speakers and headsets
         for parent in [
-            r"INTELAUDIO\CTLR_DEV_51C8&LINKTYPE_02&DEVTYPE_00&VEN_8086&DEV_AE20\5&2b5a&0&0000",
+            r"BTHENUM\{0000110b-0000-1000-8000-00805f9b34fb}_VID&0001005d_PID&223b\8&1a2b&0&1234",
+            r"BTHHFENUM\{0000111e-0000-1000-8000-00805f9b34fb}\1",
+            r"BTHLEDEVICE\{0000184e-0000-1000-8000-00805f9b34fb}\1",
             r"INTELAUDIO\CTLR_DEV_51C8&LINKTYPE_03&DEVTYPE_00&VEN_8086&DEV_AE30\1",
+            r"INTELAUDIO\CTLR_DEV_51C8&LINKTYPE_03&DEVTYPE_02&VEN_8086&DEV_AE30\1",
+        ] {
+            assert_that!(classify(parent), eq(&Hardware::Bluetooth), "{parent}");
+        }
+
+        // Built-in Intel Smart Sound digital microphone arrays
+        assert_that!(
+            classify(
+                r"INTELAUDIO\CTLR_DEV_51C8&LINKTYPE_02&DEVTYPE_00&VEN_8086&DEV_AE20\5&2b5a&0&0000"
+            ),
+            eq(&Hardware::BuiltInMicrophone)
+        );
+
+        // Virtual or unrecognized devices
+        for parent in [
+            r"INTELAUDIO\CTLR_DEV_51C8&LINKTYPE_02&DEVTYPE_01&VEN_8086&DEV_AE20\1",
+            r"INTELAUDIO\CTLR_DEV_51C8&LINKTYPE_03&DEVTYPE_\1",
             r"INTELAUDIO\CTLR_DEV_51C8&LINKTYPE_050&DEVTYPE_05\1",
             r"AUCD\VEN_QCOM&DEV_0C290\1",
             r"ACPI\QCOM0C29\1",
-            r"BTHHFENUM\{0000111e-0000-1000-8000-00805f9b34fb}\1",
             r"ROOT\MEDIA\0000",
         ] {
             assert_that!(

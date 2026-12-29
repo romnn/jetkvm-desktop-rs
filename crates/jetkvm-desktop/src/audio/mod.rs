@@ -9,6 +9,7 @@
 
 pub mod codec;
 pub mod controls;
+mod echo;
 #[cfg(any(windows, test))]
 mod instance;
 pub mod microphone;
@@ -164,6 +165,9 @@ pub struct SessionAudio {
     status: watch::Sender<Option<AudioStatus>>,
     microphone: watch::Sender<MicrophoneClaim>,
     speakers_playing: AtomicBool,
+    echo: echo::Reference,
+    /// Whether the viewer can still play sound during this session.
+    may_play: AtomicBool,
     /// Whether the session is over, which ends its audio at the player's next step.
     ended: AtomicBool,
 }
@@ -172,6 +176,28 @@ impl SessionAudio {
     /// Returns the last report while the player handles this session.
     pub fn status(&self) -> Option<AudioStatus> {
         self.status.borrow().clone()
+    }
+
+    /// Marks that the player will handle sound for this session.
+    pub fn enable_playback(&self) {
+        self.may_play.store(true, Ordering::Relaxed);
+    }
+
+    /// Marks that the viewer will play no more sound for this session.
+    pub(super) fn disable_playback(&self) {
+        self.may_play.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether the viewer can still play sound during this session.
+    pub(super) fn may_play(&self) -> bool {
+        self.may_play.load(Ordering::Relaxed)
+            && !matches!(
+                self.status.borrow().as_ref(),
+                Some(AudioStatus {
+                    output: Output::Off(_),
+                    ..
+                })
+            )
     }
 
     pub fn speakers_playing(&self) -> bool {
@@ -367,6 +393,7 @@ impl AudioWorker {
 
     /// Ends the audio of the session that shares `shared`, whether it plays or still waits.
     pub fn end(&self, shared: &Arc<SessionAudio>) {
+        shared.disable_playback();
         shared.ended.store(true, Ordering::Relaxed);
         self.next
             .remove_if(|sound| Arc::ptr_eq(&sound.shared, shared));
@@ -638,5 +665,25 @@ mod tests {
         release.succeed(&json!(null));
         tokio::time::timeout(STEP_LIMIT, teller).await??;
         Ok(())
+    }
+
+    /// Playback is ineligible by default, once the output is off for the session, or once
+    /// playback ends.
+    #[test]
+    fn playback_eligibility_stops_when_output_is_off_or_disabled() {
+        let shared = SessionAudio::default();
+        assert_that!(shared.may_play(), eq(false));
+        shared.enable_playback();
+        assert_that!(shared.may_play(), eq(true));
+        shared.status.send_replace(Some(status(Output::Waiting)));
+        assert_that!(shared.may_play(), eq(true));
+        shared
+            .status
+            .send_replace(Some(status(Output::Off("attached".into()))));
+        assert_that!(shared.may_play(), eq(false));
+        shared.status.send_replace(Some(status(Output::Waiting)));
+        assert_that!(shared.may_play(), eq(true));
+        shared.disable_playback();
+        assert_that!(shared.may_play(), eq(false));
     }
 }

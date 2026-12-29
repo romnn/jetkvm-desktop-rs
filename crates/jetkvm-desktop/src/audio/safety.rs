@@ -149,11 +149,32 @@ pub enum Hardware {
     /// A sound device attached to this computer by USB, as the USB device the output belongs
     /// to describes itself.
     LocalUsb(Descriptor),
-    /// Something that is known to be none of these, such as a Bluetooth headset or a virtual device, for
+    /// A physical Bluetooth audio device, refused for JetKVM playback but eligible for echo
+    /// cancellation on direct calls.
+    Bluetooth,
+    /// A built-in microphone link, such as Intel Smart Sound DMIC, refused for JetKVM playback
+    /// but eligible for echo cancellation.
+    #[cfg_attr(
+        not(any(windows, test)),
+        expect(dead_code, reason = "only Windows Smart Sound constructs this variant")
+    )]
+    BuiltInMicrophone,
+    /// Something that is known to be none of these, such as AirPlay or a virtual device, for
     /// this reason.
     Other(String),
     /// It could not be found out what it is, for this reason, so it may be on USB.
     Unidentified(String),
+}
+
+impl Hardware {
+    /// Whether the endpoint is positively identified physical hardware rather than a virtual or
+    /// unidentified device, so viewer-side echo cancellation can use it.
+    pub(super) fn is_physical(&self) -> bool {
+        matches!(
+            self,
+            Self::LocalNotUsb | Self::LocalUsb(_) | Self::Bluetooth | Self::BuiltInMicrophone
+        )
+    }
 }
 
 /// An audio output or a microphone, with what a stream on it needs.
@@ -193,6 +214,16 @@ pub fn select<K>(default: Option<Endpoint<K>>, guard: Guard) -> Result<SafeEndpo
             Err("the default output may be a JetKVM's sound card".into())
         }
         Hardware::LocalNotUsb | Hardware::LocalUsb(_) => Ok(SafeEndpoint(endpoint)),
+        Hardware::Bluetooth => Err(
+            "cannot tell whether the default output is a JetKVM's sound card: it is a \
+             Bluetooth device"
+                .into(),
+        ),
+        Hardware::BuiltInMicrophone => Err(
+            "cannot tell whether the default output is a JetKVM's sound card: it is a \
+             built-in microphone"
+                .into(),
+        ),
         Hardware::Unidentified(reason) | Hardware::Other(reason) => Err(format!(
             "cannot tell whether the default output is a JetKVM's sound card: {reason}"
         )),
@@ -222,9 +253,11 @@ pub fn select_microphone<K>(
         Hardware::Unidentified(reason) => Err(format!(
             "cannot tell whether the default microphone is a JetKVM's: {reason}"
         )),
-        Hardware::LocalUsb(_) | Hardware::LocalNotUsb | Hardware::Other(_) => {
-            Ok(SafeEndpoint(endpoint))
-        }
+        Hardware::LocalUsb(_)
+        | Hardware::LocalNotUsb
+        | Hardware::Bluetooth
+        | Hardware::BuiltInMicrophone
+        | Hardware::Other(_) => Ok(SafeEndpoint(endpoint)),
     }
 }
 
@@ -288,7 +321,14 @@ mod tests {
             );
         }
 
-        // Anything unidentified, or no output
+        // Bluetooth, built-in microphones, anything unidentified, or no output
+        let bluetooth = select(Some(output(Hardware::Bluetooth)), guard);
+        assert_that!(key(bluetooth), err(contains_substring("Bluetooth")));
+        let built_in_mic = select(Some(output(Hardware::BuiltInMicrophone)), guard);
+        assert_that!(
+            key(built_in_mic),
+            err(contains_substring("built-in microphone"))
+        );
         let other = select(
             Some(output(Hardware::Other("it is no sound card".into()))),
             guard,
@@ -358,7 +398,8 @@ mod tests {
             .map_err(|reason| color_eyre::eyre::eyre!(reason))?;
         for hardware in [
             Hardware::LocalUsb(jetkvm),
-            Hardware::Other("it is a Bluetooth headset".into()),
+            Hardware::Bluetooth,
+            Hardware::Other("it is a virtual output".into()),
         ] {
             let output = Endpoint {
                 key: 7,
@@ -394,8 +435,14 @@ mod tests {
                 assert_that!(refusal, err(contains_substring("JetKVM's")));
             }
         }
-        let headset = Hardware::Other("it is a Bluetooth headset".into());
-        for microphone in [usb(0x1234, Some("Blue")), Hardware::LocalNotUsb, headset] {
+        let virtual_mic = Hardware::Other("it is a virtual microphone".into());
+        for microphone in [
+            usb(0x1234, Some("Blue")),
+            Hardware::LocalNotUsb,
+            Hardware::Bluetooth,
+            Hardware::BuiltInMicrophone,
+            virtual_mic,
+        ] {
             for guard in [beside_a_jetkvm, Guard::Nothing] {
                 assert_that!(select(microphone.clone(), guard), ok(anything()));
             }
@@ -407,6 +454,24 @@ mod tests {
         assert_that!(select(configured, Guard::Nothing), ok(anything()));
         let none = select_microphone::<u32>(None, Guard::Nothing);
         assert_that!(none, err(anything()));
+    }
+
+    /// Physical devices, Bluetooth included, qualify for echo cancellation; virtual and
+    /// unidentified devices do not.
+    #[test]
+    fn physical_hardware_includes_bluetooth_and_excludes_virtual_devices() {
+        assert_that!(Hardware::LocalNotUsb.is_physical(), eq(true));
+        assert_that!(
+            Hardware::LocalUsb(device(0x2717, 0x5086, None)).is_physical(),
+            eq(true)
+        );
+        assert_that!(Hardware::Bluetooth.is_physical(), eq(true));
+        assert_that!(Hardware::BuiltInMicrophone.is_physical(), eq(true));
+        assert_that!(Hardware::Other("virtual".into()).is_physical(), eq(false));
+        assert_that!(
+            Hardware::Unidentified("unknown".into()).is_physical(),
+            eq(false)
+        );
     }
 
     /// A JetKVM attached later is recognized, other devices are not.

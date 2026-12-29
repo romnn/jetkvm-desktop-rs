@@ -146,6 +146,7 @@ pub fn run(sound: Sound, muted: &AtomicBool, window: &WindowProxy) {
 
 impl Drop for Player<'_> {
     fn drop(&mut self) {
+        self.shared.disable_playback();
         self.shared.status.send_replace(None);
     }
 }
@@ -273,6 +274,11 @@ impl Player<'_> {
         let endpoint = safety::select(default, guard)?;
         let (playout, feed) = Playout::new(codec, endpoint.endpoint().rate, muted, now)
             .map_err(|err| format!("could not set up audio conversion: {err}"))?;
+        let feed = if endpoint.endpoint().hardware.is_physical() {
+            feed.with_reference(Arc::clone(&self.shared), endpoint.endpoint().rate, now)
+        } else {
+            feed
+        };
         let stream = system
             .open(&endpoint, feed)
             .map_err(|err| format!("{err:#}"))?;
