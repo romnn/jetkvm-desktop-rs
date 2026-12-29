@@ -72,6 +72,11 @@ tasks:
         cmds:
             - python3 e2e/run.py
 
+    stand-in:
+        desc: "try the programs against a stand-in for a TV or a tailnet, such as `task stand-in -- moonlight`"
+        cmds:
+            - e2e/stand-ins/run.sh {{.CLI_ARGS}}
+
     lint:
         desc: "lint the workspace with clippy, ast-grep and depfence"
         cmds:

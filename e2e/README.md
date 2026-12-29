@@ -56,6 +56,40 @@ The `.sh` names the type of its session, starts the desktop with `programs.sh` i
 A step of the desktop that goes wrong there says what and ends with 3, and what `session` ends with stays as
 it is.
 
+## Stand-ins for TVs and a tailnet
+
+What the viewer meets outside a virtual machine has a stand-in of its own in `stand-ins`:
+
+```sh
+task stand-in -- moonlight
+```
+
+This builds the programs and a container for each computer, says `ready` once the screen is there, and ends with
+`passed` or `failed`, and with an error if it failed.
+It passes once the screen shows the three pictures of a clip one after the other, each in its place.
+Each run has a folder of its own in `target/stand-ins`: `screen.png` is the screen at the end, `program.log` what
+the program on it said, and `others.log` what the other computers said.
+
+| Name | What it stands in for | What you can look at in `screen.png` too |
+| --- | --- | --- |
+| `moonlight` | a TV with the Moonlight app, which is Moonlight for Linux | |
+| `airplay` | a TV with AirPlay that insists on FairPlay, which is [UxPlay](https://github.com/FDH2/UxPlay) | |
+| `tailnet` | Tailscale's server, which is [Headscale](https://headscale.net), and a computer named `office` in its tailnet | `Tailscale · local` above the way to `office` |
+
+- **They need** an x86-64 Linux whose glibc is not newer than that of Ubuntu 26.04, [what the viewer is built
+  with](../docs/content/docs/getting-started/install.md#build-from-source), and Docker 28 or newer with Compose.
+  `moonlight` and `airplay` need its macvlan networks, which not every rootless Docker has, and `tailnet` needs
+  `/dev/net/tun`.
+- **While they run, they reach nothing:** neither the internet nor your network nor your computer.
+  Their screens and sound are their own, and the tailnet needs no account.
+  Only building them fetches something, each of a fixed version.
+- **What stays** is the folder of the run, and what Docker and Cargo built.
+- **One run of each at a time,** as a second one would take over the containers of the first.
+- **`airplay` tries only the way with FairPlay,** for which it builds the viewer's crate with the `fairplay`
+  feature that no release has.
+  Unlike an Apple TV, UxPlay takes no stream without it.
+- **Google Cast has none yet,** as Chromium's own receiver has to be compiled first.
+
 ## Rules for a check
 
 1. The exit code is the verdict: 0 for passed, 2 for failed, 3 for inconclusive.

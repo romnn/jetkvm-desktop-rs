@@ -1,0 +1,22 @@
+# A TV with AirPlay that insists on FairPlay: UxPlay, which plays the clip in H.264.
+name: jetkvm-desktop-airplay
+
+services:
+    clip:
+        extends: { file: clip.yaml, service: clip }
+        environment: { CLIP: /clip.h264, TV: Stand-in }
+
+    trial:
+        build: { context: ., target: airplay }
+        depends_on: [clip]
+        volumes: [./screen.sh:/screen.sh:ro]
+        command:
+            - sh
+            - -ec
+            - |
+                dbus-daemon --system
+                avahi-daemon --daemonize
+                exec /screen.sh 1280:720:0:0 uxplay -n Stand-in -nh -vs ximagesink -as fakesink
+
+# Reaches nothing else, and lets a TV announce itself, which a bridge without a way out does not.
+networks: { default: { driver: macvlan, internal: true } }
