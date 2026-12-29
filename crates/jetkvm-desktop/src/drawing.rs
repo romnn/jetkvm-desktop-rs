@@ -33,6 +33,9 @@ pub trait Artist: Send {
     /// Returns the next frame.
     fn draw(&mut self) -> Frame;
 
+    /// Updates a screen reader without acquiring a surface texture.
+    fn read(&mut self) {}
+
     /// Hears that the last frame is on the screen.
     fn presented(&mut self) {}
 
@@ -117,11 +120,12 @@ pub struct Gate {
 }
 
 struct Waiting {
-    size: PhysicalSize<u32>,
+    size: Option<PhysicalSize<u32>>,
     /// Whether the next frame may be presented, which only OpenGL under Wayland withholds.
     permission: Permission,
     /// Whether anything changed since the thread last looked.
     changed: bool,
+    reader: bool,
     close: bool,
 }
 
@@ -239,10 +243,6 @@ impl Drawing {
         self.window.id()
     }
 
-    pub fn put_size(&self, size: PhysicalSize<u32>) {
-        self.gate.put_size(size);
-    }
-
     /// Takes a redraw of the window, and returns whether that is to show its content again.
     pub fn on_redraw(&self) -> bool {
         let redraw = self.gate.take_redraw();
@@ -261,12 +261,13 @@ impl Drop for Drawing {
 }
 
 impl Gate {
-    pub fn new(size: PhysicalSize<u32>) -> Self {
+    pub fn new(size: Option<PhysicalSize<u32>>) -> Self {
         Self {
             waiting: Mutex::new(Waiting {
                 size,
                 permission: Permission::Granted,
                 changed: true,
+                reader: false,
                 close: false,
             }),
             changed: Condvar::new(),
@@ -278,8 +279,16 @@ impl Gate {
         self.change(|_| {});
     }
 
-    fn put_size(&self, size: PhysicalSize<u32>) {
+    pub fn put_size(&self, size: Option<PhysicalSize<u32>>) {
         self.change(|waiting| waiting.size = size);
+    }
+
+    pub fn set_reader(&self, enabled: bool) {
+        self.change(|waiting| waiting.reader = enabled);
+    }
+
+    pub fn has_reader(&self) -> bool {
+        self.waiting.lock().reader
     }
 
     /// Ends the thread at its next step.
@@ -292,6 +301,9 @@ impl Gate {
             let mut waiting = self.waiting.lock();
             change(&mut waiting);
             waiting.changed = true;
+            if waiting.size.is_none() && !waiting.reader && !waiting.close {
+                return;
+            }
         }
         self.changed.notify_one();
     }
@@ -320,24 +332,30 @@ impl Gate {
         self.waiting.lock().permission = Permission::Presented;
     }
 
-    /// Waits until the next frame is permitted, and something changes or `patience` has passed;
-    /// returns the window's size, or `None` once the thread shall end.
-    fn wait(&self, patience: Duration) -> Option<PhysicalSize<u32>> {
+    /// Hidden windows answer a reader only on changes, never on an animation deadline.
+    fn wait(&self, patience: Duration, mut read: impl FnMut()) -> Option<PhysicalSize<u32>> {
         let mut waiting = self.waiting.lock();
-        while waiting.permission != Permission::Granted && !waiting.close {
-            self.changed.wait(&mut waiting);
-        }
-        if !waiting.changed {
-            // An endless wait has no deadline to compute.
-            match Instant::now().checked_add(patience) {
-                Some(deadline) => {
-                    self.changed.wait_until(&mut waiting, deadline);
-                }
-                None => self.changed.wait(&mut waiting),
+        self.changed
+            .wait_while_for(&mut waiting, |w| !w.changed, patience);
+        loop {
+            if waiting.close {
+                return None;
+            }
+            if let Some(size) = waiting.size
+                && waiting.permission == Permission::Granted
+            {
+                waiting.changed = false;
+                return Some(size);
+            }
+            if waiting.reader && waiting.changed {
+                waiting.changed = false;
+                drop(waiting);
+                read();
+                waiting = self.waiting.lock();
+            } else {
+                self.changed.wait(&mut waiting);
             }
         }
-        waiting.changed = false;
-        (!waiting.close).then_some(waiting.size)
     }
 }
 
@@ -354,7 +372,7 @@ fn draw(
         gate,
         mut artist,
     } = job;
-    let Some(size) = gate.wait(Duration::ZERO) else {
+    let Some(size) = gate.wait(Duration::ZERO, || artist.read()) else {
         return Ok(Over::Closed);
     };
     let (drawing, config) = match (setup, opened) {
@@ -383,12 +401,11 @@ fn draw(
     );
     let mut patience = Duration::ZERO;
     while !drawing.is_lost() {
-        let Some(size) = gate.wait(patience) else {
+        let Some(size) = gate.wait(patience, || artist.read()) else {
             return Ok(Over::Closed);
         };
         // Vulkan never takes back an image that was acquired for nothing, and has but a few.
-        // A minimized window has no size, and nothing to draw on until it has one.
-        if !artist.is_ready() || size.width == 0 || size.height == 0 {
+        if !artist.is_ready() {
             patience = Duration::MAX;
             continue;
         }
@@ -473,7 +490,7 @@ mod tests {
     use googletest::prelude::*;
 
     fn gate() -> Gate {
-        Gate::new(PhysicalSize::new(312, 790))
+        Gate::new(Some(PhysicalSize::new(312, 790)))
     }
 
     /// A redraw that winit chose before the frame was presented permits no other frame, only the one
@@ -498,9 +515,52 @@ mod tests {
 
         // The next frame has the size the window got meanwhile
         let size = PhysicalSize::new(624, 1580);
-        gate.put_size(size);
-        expect_that!(gate.wait(Duration::MAX), some(eq(size)));
+        gate.put_size(Some(size));
+        expect_that!(gate.wait(Duration::MAX, || {}), some(eq(size)));
         expect_that!(permission(), eq(Permission::Granted));
+    }
+
+    /// Even a graph that asks for another frame immediately has to wait for the window.
+    #[gtest]
+    fn a_hidden_window_waits_for_its_new_size() {
+        let gate = gate();
+        gate.put_size(None);
+        gate.wake();
+        std::thread::scope(|scope| {
+            let (send, receive) = std::sync::mpsc::channel();
+            let gate = &gate;
+            scope.spawn(move || {
+                let _ = send.send(gate.wait(Duration::ZERO, || {}));
+            });
+            let early = receive.recv_timeout(Duration::from_millis(30));
+            let size = PhysicalSize::new(500, 700);
+            gate.put_size(Some(size));
+            expect_that!(early, err(anything()));
+            expect_that!(
+                receive.recv_timeout(Duration::from_secs(1)),
+                ok(some(eq(size)))
+            );
+        });
+    }
+
+    /// A reader can ask again while the compositor withholds the next frame.
+    #[gtest]
+    fn reading_a_hidden_window_needs_no_frame() {
+        let gate = gate();
+        gate.presented();
+        gate.put_size(None);
+        gate.set_reader(true);
+        let mut reads = 0;
+        let size = gate.wait(Duration::ZERO, || {
+            reads += 1;
+            if reads == 1 {
+                gate.wake();
+            } else {
+                gate.close();
+            }
+        });
+        expect_that!(size, none());
+        expect_that!(reads, eq(2));
     }
 
     /// Closing the window ends the thread's wait for either of the two redraws.
@@ -509,8 +569,9 @@ mod tests {
         for permission in [Permission::Presented, Permission::Requested] {
             let gate = gate();
             gate.waiting.lock().permission = permission;
+            gate.put_size(None);
             gate.close();
-            expect_that!(gate.wait(Duration::MAX), none());
+            expect_that!(gate.wait(Duration::MAX, || {}), none());
         }
     }
 }

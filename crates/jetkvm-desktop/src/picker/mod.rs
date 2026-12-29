@@ -178,6 +178,7 @@ enum Waiting {
 /// The window while it is open.
 struct Open {
     access: accesskit_winit::Adapter,
+    reader: bool,
     drawing: Drawing,
     input: egui_winit::State,
     painted: Arc<Mutex<Option<Painted>>>,
@@ -452,8 +453,14 @@ impl Picker {
         use accesskit_winit::WindowEvent;
         if let Some(open) = &mut self.window {
             match event {
-                WindowEvent::InitialTreeRequested => open.input.egui_ctx().enable_accesskit(),
-                WindowEvent::AccessibilityDeactivated => open.input.egui_ctx().disable_accesskit(),
+                WindowEvent::InitialTreeRequested => {
+                    open.reader = true;
+                    open.input.egui_ctx().enable_accesskit();
+                }
+                WindowEvent::AccessibilityDeactivated => {
+                    open.reader = false;
+                    open.input.egui_ctx().disable_accesskit();
+                }
                 WindowEvent::ActionRequested(request) => open
                     .input
                     .egui_input_mut()
@@ -475,8 +482,14 @@ impl Picker {
         match event {
             WindowEvent::CloseRequested => return Next::Close,
             WindowEvent::RedrawRequested => redraws = open.drawing.on_redraw(),
-            WindowEvent::Resized(size) => open.drawing.put_size(*size),
-            WindowEvent::Occluded(occluded) => redraws = !occluded,
+            WindowEvent::Resized(_) | WindowEvent::Occluded(_) => {
+                // Only a fresh layout can wake the drawing thread after the window returns.
+                if open.facts.drawable_size().is_none() {
+                    open.drawing.gate.put_size(None);
+                } else {
+                    redraws = true;
+                }
+            }
             // A search that is under way goes on.
             WindowEvent::Focused(true) => self.returned.notify_waiters(),
             _ => {}
@@ -501,7 +514,11 @@ impl Picker {
         {
             return Next::Ask;
         }
-        let Some(open) = self.window.as_mut().filter(|open| !open.facts.is_occluded) else {
+        let Some(open) = self
+            .window
+            .as_mut()
+            .filter(|open| open.reader || open.facts.drawable_size().is_some())
+        else {
             return Next::Ask;
         };
         let window = &open.drawing.window;
@@ -539,7 +556,8 @@ impl Picker {
         let viewports = std::mem::take(&mut output.viewport_output);
         let delays = viewports.values().map(|viewport| viewport.repaint_delay);
         // The thread draws at the pace of the display, and nothing more often than that is worth it here.
-        self.redraw_at = after(delays.min().unwrap_or(Duration::MAX).max(FRAME));
+        let size = open.facts.drawable_size();
+        self.redraw_at = size.and_then(|_| after(delays.min().unwrap_or(Duration::MAX).max(FRAME)));
         {
             let mut painted = open.painted.lock();
             let frame = painted.get_or_insert_default();
@@ -549,7 +567,7 @@ impl Picker {
                 Intent::Asking(_) => None,
             };
         }
-        open.drawing.gate.wake();
+        open.drawing.gate.put_size(size);
 
         let closes = context.input(|input| {
             // The menu bar of a Mac has no item for this key.
@@ -699,7 +717,7 @@ impl Open {
         let (window, access) = devices.egui_window(event_loop, attributes)?;
         let context = egui::Context::default();
         theme::dress(&context);
-        let facts = Facts::default();
+        let facts = Facts::new(window.inner_size());
         let input = native::egui_input(context.clone(), &window, facts, window.theme());
         let painted = Arc::default();
         let artist = Painter {
@@ -707,9 +725,10 @@ impl Open {
             painted: Arc::clone(&painted),
             drawn: None,
         };
-        let gate = Arc::new(Gate::new(window.inner_size()));
+        let gate = Arc::new(Gate::new(facts.drawable_size()));
         Ok(Self {
             access,
+            reader: false,
             drawing: devices.draw(Role::List, window, gate, artist)?,
             input,
             painted,

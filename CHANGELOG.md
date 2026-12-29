@@ -37,6 +37,7 @@
 - With X11, a wheel that reports its steps as buttons no longer scrolls twice as far.
 - On Windows, a touch that the system takes back, as for a gesture of its own, no longer leaves a finger down in
   the side window.
+- The viewer and its other windows stop drawing when the desktop reports them hidden. Sound and TV playback continue, and the latest picture appears as soon as the viewer returns.
 - The picture no longer stutters while the mouse moves, which on X11 with an NVIDIA card showed only every fourth one.
 - **Starts on more computers with Linux:** where Vulkan cannot draw into the window, or only with the processor,
   the viewer tries OpenGL on the graphics card and says what it needs if neither driver works.

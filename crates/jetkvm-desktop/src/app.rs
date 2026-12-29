@@ -282,8 +282,8 @@ struct Still {
     config: wgpu::SurfaceConfiguration,
     /// See [`graphics::needs_frame_callbacks`].
     needs_frame_callbacks: bool,
-    /// Whether nothing of the computer is there any more.
-    is_blank: bool,
+    /// Only a window on its way to another computer needs a clearing draw.
+    needs_clear: bool,
 }
 
 impl Windows {
@@ -299,11 +299,20 @@ impl Windows {
         }
     }
 
+    /// Clears the old picture only if the next computer will use this window.
+    pub fn hand_over(&mut self) {
+        if let Some(viewer) = &mut self.viewer {
+            viewer.needs_clear = true;
+            viewer.request_clear();
+        }
+    }
+
     /// Takes them off the screen.
     pub fn hide(&mut self) {
         self.side = Side::Closed;
-        if let Some(Still { window, .. }) = &self.viewer {
-            window.set_visible(false);
+        if let Some(viewer) = &mut self.viewer {
+            viewer.needs_clear = false;
+            viewer.window.set_visible(false);
         }
     }
 
@@ -332,6 +341,7 @@ impl Windows {
             .follow_viewer(viewer.window.fullscreen().is_some(), Some(event));
         match event {
             WindowEvent::RedrawRequested => viewer.clear(),
+            WindowEvent::Occluded(false) | WindowEvent::Resized(_) => viewer.request_clear(),
             WindowEvent::Focused(false) => self.keys = Keys::default(),
             WindowEvent::KeyboardInput { event, .. } => self.keys.inherit_event(event),
             _ => {}
@@ -354,9 +364,19 @@ impl Windows {
 }
 
 impl Still {
+    fn can_clear(&self) -> bool {
+        self.needs_clear && self.facts.drawable_size().is_some()
+    }
+
+    fn request_clear(&self) {
+        if self.can_clear() {
+            self.window.request_redraw();
+        }
+    }
+
     /// Draws nothing but black, the background of every viewer, once.
     fn clear(&mut self) {
-        if self.is_blank {
+        if !self.can_clear() {
             return;
         }
         let texture = match self.surface.get_current_texture() {
@@ -393,7 +413,7 @@ impl Still {
             self.window.pre_present_notify();
         }
         self.queue.present(texture);
-        self.is_blank = true;
+        self.needs_clear = false;
     }
 }
 
@@ -1654,11 +1674,9 @@ impl App {
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop) -> Option<Go> {
         let view = self.view.as_mut()?;
-        if view.facts.is_occluded {
-            return None;
-        }
-        // Acknowledge the frame-ready wake-up before anything can skip this redraw, so a
-        // skipped redraw cannot leave `FrameSlot` permanently muted.
+        // While hidden, leave the newest frame in its slot with the wake-up still pending.
+        // Uncovering the window requests a redraw even if no more pictures arrive.
+        view.facts.drawable_size()?;
         self.output.slot.clear_notified();
         // Configuring the surface would block this thread until the GPU has finished every
         // draw, and replacing a picture in the decoder's images gives them back to the
@@ -2246,8 +2264,7 @@ impl View {
         }
     }
 
-    /// Has the window drawn once more, with nothing on it, and returns also the thread that creates the
-    /// pipelines, which ends without the renderer.
+    /// Keeps the surface alive until the shader thread has finished.
     fn into_still(self) -> (Still, Option<JoinHandle<()>>) {
         let Self {
             window,
@@ -2261,7 +2278,6 @@ impl View {
             shaders,
             ..
         } = self;
-        window.request_redraw();
         let still = Still {
             surface,
             window,
@@ -2271,14 +2287,16 @@ impl View {
             queue,
             config,
             needs_frame_callbacks,
-            is_blank: false,
+            needs_clear: false,
         };
         (still, shaders)
     }
 
     fn request_redraw(&mut self) {
         self.passes.await_draw();
-        self.window.request_redraw();
+        if self.facts.drawable_size().is_some() {
+            self.window.request_redraw();
+        }
     }
 
     /// Returns the next surface texture, or `None` when this redraw has to be skipped.
@@ -2590,7 +2608,9 @@ impl App {
 
     /// Returns when egui has to look at its panels.
     fn pass_at(&self) -> Option<Instant> {
-        self.view.as_ref().and_then(|view| view.passes.due())
+        let view = self.view.as_ref()?;
+        view.facts.drawable_size()?;
+        view.passes.due()
     }
 
     /// Returns when there is something to do again without anything happening before, if ever.
@@ -2637,8 +2657,8 @@ impl App {
         } else {
             let attributes = Window::default_attributes().with_title(self.computers.title());
             let window = event_loop.create_window(attributes)?;
-            let shape = Shape::Opening(window.inner_size());
-            (Arc::new(window), shape, Facts::default())
+            let size = window.inner_size();
+            (Arc::new(window), Shape::Opening(size), Facts::new(size))
         };
         let canvas =
             self.devices
@@ -2837,8 +2857,9 @@ impl App {
             if matches!(event, WindowEvent::CloseRequested) {
                 self.close_side();
             } else {
+                let metrics = side.shows_metrics();
                 side.on_event(&event);
-                if matches!(event, WindowEvent::Occluded(_)) {
+                if metrics != side.shows_metrics() {
                     self.update_side();
                 }
             }
@@ -2878,11 +2899,7 @@ impl App {
         let facts = view.facts;
         match event {
             WindowEvent::CloseRequested => return Some(Go::Quit),
-            WindowEvent::Occluded(occluded) => {
-                if !occluded {
-                    view.request_redraw();
-                }
-            }
+            WindowEvent::Occluded(false) => view.request_redraw(),
             WindowEvent::Resized(size) => {
                 view.resize(size);
                 view.request_redraw();
