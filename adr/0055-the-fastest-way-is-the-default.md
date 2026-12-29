@@ -45,8 +45,27 @@ There, whoever works on the other computer should feel no difference to the one 
 ## Consequences
 
 - A connection that is paid by its volume, or shared with others, takes more than it would have to.
-- Two things are not so yet.
-  On a Mac, OS Services still encodes with the slow rate control and has no setting for it.
-  On Windows, it uses the system's own encryption, before anybody has measured whether OpenSSL is faster
-  ([os-services#125](https://github.com/romnn/os-services/issues/125)).
+- On a Mac, OS Services still encodes with the slow rate control and has no setting for it
+  ([os-services#128](https://github.com/romnn/os-services/issues/128)).
+- **Each system keeps the encryption that it has:** Windows its own, Linux and macOS OpenSSL.
+  They were compared on GitHub's computers in December 2026
+  ([os-services#125](https://github.com/romnn/os-services/issues/125)), with a picture of 60,000 bytes and a keyframe
+  of 1.1 MB in packets of 1,120 bytes, encrypted with AES-128-GCM and sent.
+  Another one had to save 0.1 ms for a picture, 1 ms for a keyframe or 1 % of a processor core at 50 Mbit/s, and
+  none came near that:
+
+  | To encrypt and send | Picture | Keyframe |
+  |---|---|---|
+  | Windows on x86-64: its own | 0.358 ms | 7.25 ms |
+  | Windows on x86-64: OpenSSL | 0.372 ms | 7.45 ms |
+  | Windows on x86-64: AWS-LC | 0.353 ms | 7.13 ms |
+  | Windows on ARM: its own | 0.331 ms | 6.17 ms |
+  | Windows on ARM: AWS-LC | 0.329 ms | 6.16 ms |
+  | Linux on ARM: OpenSSL | 0.410 ms | 8.10 ms |
+  | Linux on ARM: AWS-LC | 0.395 ms | 7.92 ms |
+
+  The encryption alone takes 0.02 ms of a picture, so most of this is the sending, packet by packet.
+- **AES-128-GCM is the default cipher on every processor.**
+  One without instructions for AES, as on some ARM boards, takes 0.36 ms to encrypt a picture and not 0.02.
+  The ciphers that SRTP has are all AES, so there is no better one for it.
 - There is no feature for pure Rust today.
