@@ -14,7 +14,7 @@ use std::time::Instant;
 use color_eyre::eyre::{self, OptionExt as _};
 use jetkvm_desktop_client::audio::{self, AudioCodec, EncodedAudio};
 use jetkvm_desktop_client::session::{
-    Cipher, Destination, Expected, Session, SessionOptions, VideoCodecs,
+    Audio, Cipher, Destination, Expected, Session, SessionOptions, VideoCodecs,
 };
 use opus_rs::OpusDecoder;
 use parking_lot::Mutex;
@@ -51,7 +51,8 @@ async fn main() -> eyre::Result<()> {
         statistics: false,
         tap: None,
     };
-    let (session, _events) = Session::connect(&mut options, video, Some(sender)).await?;
+    let (session, _events) =
+        Session::connect(&mut options, video, Some(Audio::Sound(sender))).await?;
     let recording = Arc::new(Mutex::new(Recording::new()));
     let listener = std::thread::spawn({
         let recording = Arc::clone(&recording);

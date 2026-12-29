@@ -124,8 +124,7 @@ struct Options {
     /// default and the cheapest for a JetKVM, `aes128-gcm`, or `aes256-gcm`, the strongest.
     #[arg(long, global = true)]
     cipher: Option<Cipher>,
-    /// Leaves the target's audio out, and the microphone with it: the client asks the device for
-    /// neither, and looks at no sound device.
+    /// Disables sound and the microphone for this run without opening any sound device.
     #[arg(long)]
     no_audio: bool,
 }
@@ -337,8 +336,11 @@ impl Options {
 
     /// What can stand in the settings file too.
     fn settings(&self) -> Settings {
+        let allow_audio = self.no_audio.then_some(false);
         Settings {
             scaling: self.scaling,
+            allow_sound: allow_audio,
+            allow_microphone: allow_audio,
             software_decoding: self.software_decoding.then_some(true),
             cipher: self.cipher,
             mqtt_broker: self.mqtt_broker.clone(),
@@ -354,6 +356,8 @@ impl Options {
         let Settings {
             scaling,
             audio,
+            allow_sound,
+            allow_microphone,
             software_decoding,
             tearing,
             cipher,
@@ -379,7 +383,8 @@ impl Options {
                 } else {
                     Acceleration::Hardware
                 },
-                audio: !self.no_audio,
+                allow_sound: allow_sound.unwrap_or(true),
+                allow_microphone: allow_microphone.unwrap_or(true),
                 tearing: tearing.unwrap_or(true),
             },
             muted: !audio.unwrap_or(true),
@@ -459,7 +464,9 @@ pub struct Playback {
     /// How far video may be decoded in hardware.
     pub acceleration: Acceleration,
     /// Whether to ask the device for the target's audio.
-    pub audio: bool,
+    pub allow_sound: bool,
+    /// Whether the user may turn on the microphone for this connection.
+    pub allow_microphone: bool,
     /// Whether a picture shows at once, also in the middle of the display's refresh.
     pub tearing: bool,
 }
@@ -560,6 +567,49 @@ mod tests {
                 };
                 expect_that!(target.settings.cipher, some(eq(cipher)), "{arguments:?}");
             }
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn sound_and_microphone_follow_the_connection_and_mute_is_independent() -> eyre::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("config.toml");
+        let file = indoc! {r#"
+            allow-microphone = false
+            [connections.office]
+            direct = "desk"
+            allow-sound = false
+            allow-microphone = true
+            [connections.calls]
+            address = "device"
+            allow-sound = true
+            allow-microphone = true
+            audio = false
+        "#};
+        for (text, args, sound, microphone, muted) in [
+            ("", &["other"][..], true, true, false),
+            (file, &["other"], true, false, false),
+            (file, &["office"], false, true, false),
+            (file, &["calls"], true, true, true),
+            (file, &["--no-audio", "calls"], false, false, true),
+        ] {
+            std::fs::write(&path, text)?;
+            let mut options = Options::try_parse_from([&["jetkvm-desktop"], args].concat())?;
+            let config = Config::read(
+                Some(path.clone()),
+                Folder::for_test(folder.path()),
+                options.settings(),
+            )?;
+            let target = options.target(&config)?.ok_or_eyre("no target")?;
+            let preferences = options.preferences(target.settings, &config)?;
+            expect_that!(preferences.playback.allow_sound, eq(sound), "{args:?}");
+            expect_that!(
+                preferences.playback.allow_microphone,
+                eq(microphone),
+                "{args:?}"
+            );
+            expect_that!(preferences.muted, eq(muted), "{args:?}");
         }
         Ok(())
     }

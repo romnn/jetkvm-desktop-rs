@@ -11,7 +11,7 @@ use winit::window::WindowId;
 use super::snapshot::{Action, Snapshot};
 use super::theme;
 use super::view::View;
-use crate::audio::microphone::{Light, Switch};
+use crate::audio::controls::Control;
 use crate::drawing::{self, Frame, Gate};
 use crate::machine::QuestionId;
 use crate::{UserEvent, WindowProxy};
@@ -44,7 +44,7 @@ struct Content {
 struct Shown {
     question: Option<QuestionId>,
     /// Whose switch, and what a click on it does.
-    microphone: (Switch, Light),
+    microphone: Control,
 }
 
 impl Inbox {
@@ -108,7 +108,7 @@ impl Inbox {
         let question = snapshot.machine.question.as_ref();
         let shown = Some(Shown {
             question: question.map(|question| question.id),
-            microphone: (snapshot.microphone.switch, snapshot.microphone.light),
+            microphone: snapshot.audio.microphone,
         });
         let mut waiting = self.waiting.lock();
         if std::mem::replace(&mut waiting.shown, shown) != shown {
@@ -242,7 +242,8 @@ mod tests {
     use super::super::snapshot::Action;
     use super::super::{HEADER, preview};
     use super::*;
-    use crate::audio::microphone::MicrophoneId;
+    use crate::audio::controls::{By, Change};
+    use crate::audio::microphone::{Light, MicrophoneId, Switch};
     use crate::machine::Question;
     use egui::{Event, Modifiers, PointerButton, pos2};
     use googletest::prelude::*;
@@ -393,11 +394,23 @@ mod tests {
             self.inbox.put_snapshot(snapshot);
         }
 
+        fn show_settings(&mut self) {
+            assert_that!(self.actions(), is_empty());
+            let Some(settings) = self.place_of(egui::Id::unique(("tab", "Settings"))) else {
+                panic!("the window has a tab for the settings");
+            };
+            self.input(vec![Event::PointerMoved(settings)]);
+            self.input(vec![button(settings, true), button(settings, false)]);
+            let left_metrics = matches_pattern!(Action::LookAtMetrics(eq(&false)));
+            assert_that!(self.actions(), elements_are![left_metrics]);
+        }
+
         /// Shows a session with a microphone.
         fn offer_microphone(&self, id: u64, light: Light) {
             let mut snapshot = preview::snapshot(preview::State::Normal, Instant::now());
-            snapshot.microphone.switch = Switch::Offered(MicrophoneId(id));
-            snapshot.microphone.light = light;
+            snapshot.audio.microphone =
+                Control::microphone(Switch::Offered(MicrophoneId(id)), light);
+            snapshot.audio.light = light;
             self.inbox.put_snapshot(snapshot);
         }
 
@@ -502,6 +515,35 @@ mod tests {
         expect_that!(drawn.answers(), elements_are![eq(&(3, true))]);
     }
 
+    #[gtest]
+    fn disabled_audio_switches_take_no_clicks() -> googletest::Result<()> {
+        let mut drawn = Drawn::new();
+        drawn.show_settings();
+        let sound = drawn.place_of(egui::Id::unique("Audio")).or_fail()?;
+        let mic = drawn
+            .place_of(egui::Id::unique((
+                "microphone",
+                MicrophoneId::default(),
+                false,
+            )))
+            .or_fail()?;
+
+        let mut snapshot = preview::snapshot(preview::State::Normal, Instant::now());
+        snapshot.audio.sound = Control::Denied(By::Computer);
+        snapshot.audio.microphone = Control::Denied(By::Viewer);
+        drawn.inbox.put_snapshot(snapshot);
+        drawn.actions();
+        for place in [sound, mic] {
+            drawn.input(vec![
+                Event::PointerMoved(place),
+                button(place, true),
+                button(place, false),
+            ]);
+            assert_that!(drawn.actions(), is_empty());
+        }
+        Ok(())
+    }
+
     /// A press on the switch of a session that is gone turns on no other session's microphone, and one that
     /// was to turn it off never turns it on after it ended by itself.
     /// Neither does it where the click comes just before the change is there to see.
@@ -511,14 +553,7 @@ mod tests {
             let mut drawn = Drawn::new();
             let (id, light) = before;
             drawn.offer_microphone(id, light);
-            assert_that!(drawn.actions(), is_empty());
-            let Some(settings) = drawn.place_of(egui::Id::unique(("tab", "Settings"))) else {
-                panic!("the window has a tab for the settings");
-            };
-            drawn.input(vec![Event::PointerMoved(settings)]);
-            drawn.input(vec![button(settings, true), button(settings, false)]);
-            let left_metrics = matches_pattern!(Action::LookAtMetrics(eq(&false)));
-            assert_that!(drawn.actions(), elements_are![left_metrics]);
+            drawn.show_settings();
             let place = |drawn: &Drawn, id, light| {
                 let id = egui::Id::unique(("microphone", MicrophoneId(id), light == Light::On));
                 let Some(place) = drawn.place_of(id) else {
@@ -550,7 +585,8 @@ mod tests {
         };
         for before in [(1, Light::Off), (1, Light::On), (2, Light::On)] {
             for straddles in [true, false] {
-                let switched = matches_pattern!(Action::TurnMicrophoneOn(eq(&MicrophoneId(2))));
+                let switched =
+                    matches_pattern!(Action::Audio(eq(&Change::Record(MicrophoneId(2)))));
                 expect_that!(clicked(before, straddles), elements_are![switched]);
             }
         }

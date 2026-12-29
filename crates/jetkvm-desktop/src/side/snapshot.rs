@@ -13,8 +13,7 @@ use jetkvm_desktop_video::{FrameSize, Scaling, TooLarge};
 
 use super::history::History;
 use super::path::{Cable, Jetkvm, Path};
-use crate::audio::AudioStatus;
-use crate::audio::microphone::{MicrophoneId, MicrophoneView};
+use crate::audio::controls;
 use crate::computers::{Computers, Go};
 use crate::connection::{Setback, Status, Why};
 use crate::guest::{Services, Transfer};
@@ -49,10 +48,7 @@ pub struct Snapshot {
     pub displays: Vec<GuestDisplay>,
     /// The name of the display that the user chose, while the computer has not got it.
     pub missing_display: Option<String>,
-    pub audio: Option<AudioStatus>,
-    /// Whether the user muted the audio.
-    pub muted: bool,
-    pub microphone: MicrophoneView,
+    pub audio: controls::Controls,
     pub scaling: Scaling,
     /// The backend that decodes, once it decoded a picture.
     pub decoder: Option<&'static str>,
@@ -164,10 +160,7 @@ pub enum Action {
     Scale(Scaling),
     SetVideoRate(VideoRate),
     ShowDisplay(ChosenDisplay),
-    SetMuted(bool),
-    /// Turns the microphone on for the session that the window showed.
-    TurnMicrophoneOn(MicrophoneId),
-    TurnMicrophoneOff,
+    Audio(controls::Change),
     KeepOnTop(bool),
     /// Fills the screen with the viewer, or gives it back its window.
     FillScreen(bool),

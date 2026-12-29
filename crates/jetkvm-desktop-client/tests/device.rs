@@ -22,8 +22,8 @@ use jetkvm_desktop_client::pairing::KeyPair;
 use jetkvm_desktop_client::pointer::{self, Look, Shape};
 use jetkvm_desktop_client::rpc::RpcError;
 use jetkvm_desktop_client::session::{
-    Acquaintance, CallError, Cipher, CloseReason, ConnectError, Destination, EncodedFrame, Session,
-    SessionEvent, SessionOptions, VideoCodecs,
+    Acquaintance, Audio, CallError, Cipher, CloseReason, ConnectError, Destination, EncodedFrame,
+    Session, SessionEvent, SessionOptions, VideoCodecs,
 };
 use jetkvm_desktop_client::state::GuestInput;
 use jetkvm_desktop_device::{
@@ -72,7 +72,8 @@ impl Client {
         let (frames, video) = std::sync::mpsc::sync_channel(8);
         // The stand-in sends no sound, but takes the user's voice on the same line.
         let (sound, _) = std::sync::mpsc::sync_channel(1);
-        let (session, events) = Session::connect(&mut options, frames, Some(sound)).await?;
+        let (session, events) =
+            Session::connect(&mut options, frames, Some(Audio::Both(sound))).await?;
         Ok(Self {
             session,
             events,

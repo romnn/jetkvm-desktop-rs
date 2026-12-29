@@ -10,8 +10,7 @@ use super::snapshot::{Action, Snapshot, Stream};
 use super::theme::{self, Face, Palette, mix};
 use super::view::{INSET, TEXT, floating, list, write, write_short};
 use crate::NAME;
-use crate::audio::AudioStatus;
-use crate::audio::microphone::{Light, Switch};
+use crate::audio::controls::{Change, Control};
 use crate::guest::{Delivery, LOW_VIDEO_RATE, Services, video_rate_name};
 use crate::pairing::ChosenDisplay;
 use crate::tv;
@@ -33,8 +32,8 @@ enum Value<'a> {
     Switch {
         id: Id,
         on: bool,
-        /// Flips it.
-        action: Action,
+        /// A disabled switch has no action or hit area.
+        action: Option<Action>,
     },
     Choice(Vec<Choice>),
     Button {
@@ -101,17 +100,8 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
             value: video_rate(current),
         });
     }
-    if snapshot.audio.is_some() {
-        stream.push(Row {
-            name: "Audio",
-            value: Value::Switch {
-                id: Id::unique("audio"),
-                on: !snapshot.muted,
-                action: Action::SetMuted(!snapshot.muted),
-            },
-        });
-    }
-    stream.extend(microphone(snapshot));
+    stream.extend(audio_switch("Audio", snapshot.audio.sound));
+    stream.extend(audio_switch("Microphone", snapshot.audio.microphone));
     stream.push(Row {
         name: "Scaling",
         value: Value::Choice(
@@ -141,7 +131,7 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
             value: Value::Switch {
                 id: Id::unique("on top"),
                 on,
-                action: Action::KeepOnTop(!on),
+                action: Some(Action::KeepOnTop(!on)),
             },
         };
         group(ui, "Window", vec![row], palette, actions);
@@ -161,43 +151,44 @@ fn problems(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette) {
         .missing_display
         .as_ref()
         .map(|name| format!("{name} is disconnected."));
-    let audio = snapshot.audio.as_ref().and_then(AudioStatus::problem);
+    let restriction = snapshot.audio.restriction();
     let notes = [
         failed.as_deref(),
         missing.as_deref(),
         snapshot.input_problem,
         snapshot.clipboard_problem,
-        audio.as_deref(),
-        snapshot.microphone.note.as_deref(),
+        restriction.as_deref(),
+        snapshot.audio.sound_note.as_deref(),
+        snapshot.audio.microphone_note.as_deref(),
     ];
     for text in notes.into_iter().flatten() {
         note(ui, text, palette);
     }
 }
 
-/// The switch of the microphone, or why there is nothing to switch.
-/// None where the target cannot hear one.
-fn microphone(snapshot: &Snapshot) -> Option<Row<'static>> {
-    let value = match (snapshot.microphone.switch, snapshot.microphone.light) {
-        (Switch::Missing, _) => return None,
-        (Switch::Blocked, _) => Value::Text("Off in the JetKVM"),
-        (Switch::Offered(_), Light::Stopping) => Value::Text("Turning off"),
-        (Switch::Offered(microphone), light) => Value::Switch {
-            // A press that began on the switch of another session, or while this one would have done the
-            // opposite, is no click on it.
-            id: Id::unique(("microphone", microphone, light == Light::On)),
-            on: light == Light::On,
-            action: if light == Light::On {
-                Action::TurnMicrophoneOff
-            } else {
-                Action::TurnMicrophoneOn(microphone)
-            },
-        },
+fn audio_switch(name: &'static str, control: Control) -> Option<Row<'static>> {
+    if control == Control::Missing {
+        return None;
+    }
+    if control == Control::Stopping {
+        return Some(Row {
+            name,
+            value: Value::Text("Turning off"),
+        });
+    }
+    let on = matches!(control, Control::On(_));
+    let change = control.change();
+    // A press on an old microphone switch cannot carry over to another session or turn it back on.
+    let id = match change {
+        Some(Change::Record(id) | Change::Stop(id)) => Id::unique(("microphone", id, on)),
+        _ => Id::unique(name),
     };
-    Some(Row {
-        name: "Microphone",
-        value,
-    })
+    let value = Value::Switch {
+        id,
+        on,
+        action: change.map(Action::Audio),
+    };
+    Some(Row { name, value })
 }
 
 fn files(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut Vec<Action>) {
@@ -309,7 +300,7 @@ fn television(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut
         value: Value::Switch {
             id: Id::unique("stream to tv"),
             on: snapshot.tv_on,
-            action: Action::StreamToTvs(!snapshot.tv_on),
+            action: Some(Action::StreamToTvs(!snapshot.tv_on)),
         },
     }];
     let hint = match &snapshot.tv {
@@ -467,7 +458,11 @@ fn group(
             Align2::LEFT_CENTER,
             name,
             row.width() * 0.7,
-            palette.ink,
+            if matches!(value, Value::Switch { action: None, .. }) {
+                palette.quiet
+            } else {
+                palette.ink
+            },
         );
         match value {
             Value::Text(text) => {
@@ -482,9 +477,7 @@ fn group(
                 );
             }
             Value::Switch { id, on, action } => {
-                if switch(ui, row, id, on, palette) {
-                    actions.push(action);
-                }
+                switch(ui, row, id, on, action, palette, actions);
             }
             Value::Choice(choices) => {
                 choose(ui, row, name, label.right(), choices, palette, actions);
@@ -561,12 +554,28 @@ fn pin(ui: &mut Ui, row: Rect, request: PinRequest, palette: &Palette) -> Option
     None
 }
 
-/// Draws a switch at the right edge of `row`; returns whether the user flipped it.
-fn switch(ui: &Ui, row: Rect, id: Id, on: bool, palette: &Palette) -> bool {
+fn switch(
+    ui: &Ui,
+    row: Rect,
+    id: Id,
+    on: bool,
+    action: Option<Action>,
+    palette: &Palette,
+    actions: &mut Vec<Action>,
+) {
     let size = vec2(34.0, 20.0);
     let rect = Align2::RIGHT_CENTER.anchor_size(row.right_center(), size);
-    let response = ui.interact(rect.expand(4.0), id, Sense::click());
-    let slide = ui.ctx().animate_bool_with_time(id, on, 0.15);
+    let (slide, knob_color) = if let Some(action) = action {
+        if ui.interact(rect.expand(4.0), id, Sense::click()).clicked() {
+            actions.push(action);
+        }
+        (
+            ui.ctx().animate_bool_with_time(id, on, 0.15),
+            Color32::WHITE,
+        )
+    } else {
+        (0.0, palette.idle)
+    };
     let off = mix(palette.raised, palette.ink, 0.18);
     ui.painter().rect_filled(
         rect,
@@ -575,8 +584,7 @@ fn switch(ui: &Ui, row: Rect, id: Id, on: bool, palette: &Palette) -> bool {
     );
     let knob = egui::lerp(rect.left() + 10.0..=rect.right() - 10.0, slide);
     ui.painter()
-        .circle_filled(pos2(knob, rect.center().y), 8.0, Color32::WHITE);
-    response.clicked()
+        .circle_filled(pos2(knob, rect.center().y), 8.0, knob_color);
 }
 
 /// Draws the current choice at the right edge of `row`, which opens the others.

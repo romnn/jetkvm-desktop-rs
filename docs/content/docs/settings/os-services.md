@@ -40,13 +40,18 @@ laptop = "pair_u7Xc…"
 | {{< def "allow-terminal" >}}allow-terminal{{< /def >}} | `false` | lets every paired viewer [open a shell]({{< ref "/docs/use/terminal.md" >}}) as you, and a JetKVM whose own settings allow it |
 | {{< def "allow-file-copy" >}}allow-file-copy{{< /def >}} | `false` | lets every paired viewer [get files and folders from the clipboard]({{< ref "/docs/use/clipboard-and-files.md#get-files-and-folders" >}}), even those copied before it connected |
 | {{< def "reachable-from-local-network" >}}reachable-from-local-network{{< /def >}} | `false` | lets paired viewers connect [from the local network]({{< ref "/docs/direct/local-network.md" >}}) too, in every network that the computer joins |
+| {{< def "allow-sound" >}}allow-sound{{< /def >}} | `true` | lets directly connected viewers hear what this computer plays |
+| {{< def "allow-microphone" >}}allow-microphone{{< /def >}} | `true` | lets programs on this computer hear a directly connected viewer's microphone when the viewer turns it on |
 | {{< def "keep-speakers-on" >}}keep-speakers-on{{< /def >}} | `false` | keeps this computer's speakers on [while the viewer plays its sound]({{< ref "/docs/use/sound-and-microphone.md#directly" >}}) |
 | {{< def "viewers" >}}[viewers]{{< /def >}} | none | a name and [the public key]({{< ref "/docs/direct/without-codes.md" >}}) of each viewer that needs no code |
 
 On Linux, `allow-terminal` also allows [power requests over a direct connection]({{< ref "/docs/use/power.md" >}}).
 It leaves file transfers unchanged.
 
-Put all four settings above `[viewers]` and [restart the service]({{< ref "/docs/run/start.md#restart" >}}) after changing any of them.
+The [viewer settings]({{< ref "/docs/settings/file.md#sound-and-microphone" >}}) can also rule out sound or the microphone.
+Either computer can say no.
+
+Put these settings above `[viewers]` and [restart the service]({{< ref "/docs/run/start.md#restart" >}}) after changing any of them.
 A viewer counts at once, and one that you delete is disconnected.
 For a JetKVM, `allow-terminal` counts from its next connection with the computer.
 

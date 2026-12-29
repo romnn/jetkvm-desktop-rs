@@ -272,7 +272,11 @@ Choose [another scaling]({{< ref "/docs/settings/picture.md#scaling" >}}), such 
 
 ## There is no sound
 
-- **"The target sends no audio":** turn the audio on under **Audio & Camera** on the JetKVM's web page.
+- **A gray switch** can mean that the [viewer settings]({{< ref "/docs/settings/file.md#sound-and-microphone" >}}), `--no-audio` or OS Services on the other computer rules out sound.
+  Check the line under **Stream** in the side window.
+- **"The target sends no audio"** can mean the other computer has no audio output connected.
+  On a direct connection, sound can start when the output returns.
+  On a JetKVM, turn the audio on under **Audio & Camera** on its web page.
 - **"Audio is silent" or "Audio is off for this connection":** the message goes on with the reason.
   Through a JetKVM, the sound plays [only on some outputs]({{< ref "/docs/help/jetkvm-sound.md" >}}).
 - **It plays on the wrong output:** choose the right one as the default of your system, and connect again.

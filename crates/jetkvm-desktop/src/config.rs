@@ -46,8 +46,12 @@ const OWN_FILE: &str = "jetkvm-desktop/config.toml";
 pub struct Settings {
     /// How the video is scaled to the window.
     pub scaling: Option<Scaling>,
-    /// Whether the target's audio is heard.
+    /// Whether the viewer starts unmuted.
     pub audio: Option<bool>,
+    /// Whether to receive sound, including for a TV.
+    pub allow_sound: Option<bool>,
+    /// Whether to offer the user's microphone.
+    pub allow_microphone: Option<bool>,
     /// Whether video is decoded only in software.
     pub software_decoding: Option<bool>,
     /// Whether a picture shows at once, also in the middle of the display's refresh.
@@ -73,6 +77,8 @@ impl Settings {
         Self {
             scaling: self.scaling.or(other.scaling),
             audio: self.audio.or(other.audio),
+            allow_sound: self.allow_sound.or(other.allow_sound),
+            allow_microphone: self.allow_microphone.or(other.allow_microphone),
             software_decoding: self.software_decoding.or(other.software_decoding),
             tearing: self.tearing.or(other.tearing),
             cipher: self.cipher.or(other.cipher),
