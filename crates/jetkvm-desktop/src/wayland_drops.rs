@@ -87,18 +87,12 @@ pub fn watch(display: OwnedDisplayHandle, runtime: Handle) -> (Taker, Option<win
         return (viewer, None);
     }
     let clipboard = window::Clipboard::fallback();
-    let drops = Drops {
-        selection: None,
-        keyboard: None,
-        viewer: viewer.clone(),
-        runtime,
-        drag: None,
-    };
+    let taker = viewer.clone();
     let window_clipboard = clipboard.clone();
     let started = std::thread::Builder::new()
         .name("wayland data device".into())
         .spawn(move || {
-            let Err(err) = drops.run(&display, window_clipboard);
+            let Err(err) = Drops::run(display, taker, runtime, window_clipboard);
             tracing::warn!(%err, "the wayland data device stopped");
         });
     if let Err(err) = started {
@@ -108,12 +102,20 @@ pub fn watch(display: OwnedDisplayHandle, runtime: Handle) -> (Taker, Option<win
 }
 
 struct Drops {
+    display: Display,
     viewer: Taker,
     runtime: Handle,
     /// The drag that is over one of the app's windows.
     drag: Option<Drag>,
     selection: Option<window::Selection>,
     keyboard: Option<WlKeyboard>,
+}
+
+#[derive(Clone)]
+struct Display {
+    /// The foreign connection must drop before the handle that keeps its display alive.
+    connection: Connection,
+    owner: OwnedDisplayHandle,
 }
 
 struct Drag {
@@ -152,44 +154,65 @@ struct Formats(Mutex<Vec<String>>);
 
 impl Drops {
     fn run(
-        mut self,
-        display: &OwnedDisplayHandle,
+        owner: OwnedDisplayHandle,
+        viewer: Taker,
+        runtime: Handle,
         clipboard: Option<window::Clipboard>,
     ) -> eyre::Result<Infallible> {
-        let RawDisplayHandle::Wayland(handle) = display.display_handle()?.as_raw() else {
+        let RawDisplayHandle::Wayland(handle) = owner.display_handle()?.as_raw() else {
             eyre::bail!("the display is not a wayland one");
         };
-        // SAFETY: `display` keeps winit's connection open for longer than this function runs.
+        // SAFETY: Each user of the foreign connection keeps a clone of its owning display handle.
         #[expect(
             unsafe_code,
             reason = "winit gives its connection away as a pointer only"
         )]
         let backend = unsafe { Backend::from_foreign_display(handle.display.as_ptr().cast()) };
-        let connection = Connection::from_backend(backend);
-        let (globals, mut events) = registry_queue_init::<Self>(&connection)?;
+        let display = Display {
+            connection: Connection::from_backend(backend),
+            owner,
+        };
+        let (globals, mut events) = registry_queue_init::<Self>(&display.connection)?;
         let queue = events.handle();
         let seat: WlSeat = globals.bind(&queue, 1..=1, ())?;
         // Version 3 brings the actions, without which a source does not know how a drop ended.
         let manager: WlDataDeviceManager = globals.bind(&queue, 3..=3, ())?;
         let device = manager.get_data_device(&seat, &queue, ());
-        self.selection =
-            clipboard.map(|clipboard| clipboard.attach(&connection, &queue, manager, device));
+        let selection = clipboard.map(|clipboard| {
+            clipboard.attach(
+                &display.connection,
+                &queue,
+                manager,
+                device,
+                display.owner.clone(),
+            )
+        });
+        let mut drops = Self {
+            display: display.clone(),
+            viewer,
+            runtime,
+            drag: None,
+            selection,
+            keyboard: None,
+        };
         loop {
-            events.blocking_dispatch(&mut self)?;
+            events.blocking_dispatch(&mut drops)?;
         }
     }
 
     /// Takes the files of a drag that was dropped on `viewer`.
-    fn take(&self, drag: Drag, viewer: WindowProxy, connection: &Connection) {
+    fn take(&self, drag: Drag, viewer: WindowProxy) {
         // What the viewer does as they are dropped counts, and the list may take a while.
         viewer.tell(UserEvent::Drop(DropEvent::Began(drag.serial)));
-        let connection = connection.clone();
+        let display = self.display.clone();
         // The data device must keep taking clipboard events while the file manager writes.
         self.runtime.spawn(async move {
+            let display = display;
+            let connection = &display.connection;
             // Mutter can drop files that only the previous window accepted.
             // Only a negotiated copy allows us to finish the offer.
             let entries = if drag.copies {
-                let list = read_list(&drag.offer, &connection).await;
+                let list = read_list(&drag.offer, connection).await;
                 // The other window may have answered during the read.
                 drag.accept();
                 drag.offer.finish();
@@ -235,7 +258,7 @@ impl Dispatch<WlDataDevice, ()> for Drops {
         _: &WlDataDevice,
         event: wl_data_device::Event,
         (): &(),
-        connection: &Connection,
+        _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         match event {
@@ -272,7 +295,7 @@ impl Dispatch<WlDataDevice, ()> for Drops {
                 if let Some(drag) = drops.drag.take() {
                     if let Some(viewer) = drag.surface.and_then(|surface| drops.viewer.at(surface))
                     {
-                        drops.take(drag, viewer, connection);
+                        drops.take(drag, viewer);
                     } else {
                         drag.offer.destroy();
                     }
