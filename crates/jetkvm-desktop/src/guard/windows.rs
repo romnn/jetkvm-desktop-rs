@@ -81,6 +81,10 @@ impl Guard {
         }
     }
 
+    pub fn set_media_keys(&self, media_keys: bool) {
+        self.capture.lock().media_keys = media_keys;
+    }
+
     /// A redraw can interrupt the message loop with earlier input still queued.
     pub fn next(&self, before: Option<&WindowEvent>) -> Option<Stroke> {
         let change = match before {

@@ -23,6 +23,11 @@ pub enum HidInput {
         /// Whether it goes down.
         pressed: bool,
     },
+    /// A tap on the USB consumer page, understood only by a directly connected computer.
+    MediaKey {
+        /// The consumer usage.
+        usage: u16,
+    },
     /// The keys that are down stay down.
     KeepAlive,
     /// The absolute pointer.
@@ -82,6 +87,9 @@ impl HidInput {
             [0x05, key, pressed @ (0 | 1)] => Self::Key {
                 key,
                 pressed: pressed == 1,
+            },
+            [0x81, high, low] => Self::MediaKey {
+                usage: u16::from_be_bytes([high, low]),
             },
             [0x09] => Self::KeepAlive,
             // After the type come the paste flags and the number of the run.

@@ -193,8 +193,20 @@ You can lock this computer with <kbd>Super</kbd>+<kbd>L</kbd>, the desktop menu 
 Before sleep the viewer gives GNOME time to lock.
 This computer can stay unlocked if the viewer hangs, if you set automatic locking to less than 50 seconds, or if a program asks GNOME to lock directly.
 
-The volume and mute keys go to the other computer if your system gives them to the viewer.
-Play, pause, next track and brightness cannot be sent.
+### Media and brightness keys
+
+The viewer sends these keys whenever your desktop gives them to it, even in a window with **Send all keys** off.
+Your system can still keep some keys for itself.
+
+- **Volume and mute** work both directly and through a JetKVM.
+- **Play/pause, next track and previous track** need a direct connection to OS Services newer than 1.0.0.
+  You can also send **Stop** to Linux and Windows.
+  Only the combined **Play/Pause** key toggles playback on the other computer.
+- **Brightness** works directly with Linux and macOS when the display supports it.
+  Hold the key to send more steps.
+
+JetKVM firmware has no report for playback or brightness keys.
+On Windows, **Send all keys** and full screen leave playback keys with Windows when the connection has no report for them.
 
 ### Shortcuts to keep here
 

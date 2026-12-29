@@ -2,11 +2,11 @@
 
 use std::time::{Duration, Instant};
 
-use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage, Modifiers, MouseButtons};
+use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage, MediaKey, Modifiers, MouseButtons};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey};
 
-use crate::keymap;
+use crate::keymap::{self, Usage};
 use crate::shortcut::{self, MODIFIERS, Shortcut};
 
 const CONTROLS: [KeyCode; 2] = [KeyCode::ControlLeft, KeyCode::ControlRight];
@@ -24,12 +24,6 @@ pub fn mouse_button(button: MouseButton) -> Option<MouseButtons> {
         MouseButton::Forward => MouseButtons::FORWARD,
         MouseButton::Other(_) => return None,
     })
-}
-
-/// Returns the physical key and its USB usage, if it has one.
-fn code_and_usage(event: &KeyEvent) -> Option<(KeyCode, KeyUsage)> {
-    let code = keymap::code(event.physical_key)?;
-    Some((code, keymap::usage(code)?))
 }
 
 /// The shortcut as it reaches the target, after the host key mapping.
@@ -63,10 +57,10 @@ impl PasteKey {
 #[derive(Debug, Clone, Copy)]
 pub struct Stroke {
     /// Physical position on the local keyboard.
-    pub code: KeyCode,
+    pub code: Option<KeyCode>,
     /// Usage after the local modifier mapping.
-    pub key: KeyUsage,
-    meant: KeyCode,
+    pub key: Usage,
+    meant: Option<KeyCode>,
     paste: Option<PasteKey>,
     /// A press or its release.
     pub state: ElementState,
@@ -86,12 +80,12 @@ enum Source {
 impl Stroke {
     /// A key the desktop handed to the window, with any latched modifiers.
     pub fn of(event: &KeyEvent, counting: ModifiersState) -> Option<Self> {
-        let (code, key) = code_and_usage(event)?;
+        let (code, key) = keymap::resolve(keymap::code(event.physical_key), &event.logical_key)?;
         Some(Self {
             code,
             key,
-            meant: shortcut::meant(code, event),
-            paste: PasteKey::of(code, &event.logical_key),
+            meant: code.map(|code| shortcut::meant(code, event)),
+            paste: code.and_then(|code| PasteKey::of(code, &event.logical_key)),
             state: event.state,
             source: Source::Window(counting),
             alt_gr: shortcut::is_alt_gr(event),
@@ -100,11 +94,11 @@ impl Stroke {
 
     /// The hook has already matched this press against the local shortcuts.
     #[cfg(any(windows, test))]
-    pub fn from_hook(code: KeyCode, key: KeyUsage, logical: Option<KeyCode>, exit: bool) -> Self {
+    pub fn from_hook(code: KeyCode, key: Usage, logical: Option<KeyCode>, exit: bool) -> Self {
         Self {
-            code,
+            code: Some(code),
             key,
-            meant: logical.unwrap_or(code),
+            meant: Some(logical.unwrap_or(code)),
             paste: match logical {
                 Some(KeyCode::KeyV) => Some(PasteKey::V),
                 Some(KeyCode::Insert) => Some(PasteKey::Insert),
@@ -126,7 +120,7 @@ impl Stroke {
 /// A modifier must go down in the order it was pressed, even when it waits for another key.
 #[derive(Debug, Default)]
 pub struct Keys {
-    held: Vec<(KeyUsage, Held)>,
+    held: Vec<(Usage, Held)>,
 }
 
 /// Who took the press of a key.
@@ -144,6 +138,8 @@ enum Held {
     Waiting(KeyCode),
     /// The target has this key, which meant this letter or position when pressed.
     There(KeyCode),
+    /// The target got a tap and can take another brightness step on repeat.
+    Tapped,
     /// The target has right Alt, which types a third character here.
     AltGr,
 }
@@ -151,18 +147,20 @@ enum Held {
 impl Keys {
     /// A newly installed hook must let Windows finish these presses.
     #[cfg(any(windows, test))]
-    pub fn down(&self) -> impl Iterator<Item = KeyUsage> + '_ {
+    pub fn down(&self) -> impl Iterator<Item = Usage> + '_ {
         self.held.iter().map(|&(key, _)| key)
     }
 
-    fn held(&self, key: KeyUsage) -> Held {
+    fn held(&self, key: impl Into<Usage>) -> Held {
+        let key = key.into();
         self.held
             .iter()
             .find(|&&(usage, _)| usage == key)
             .map_or(Held::No, |&(_, held)| held)
     }
 
-    fn set(&mut self, key: KeyUsage, owner: Held) {
+    fn set(&mut self, key: impl Into<Usage>, owner: Held) {
+        let key = key.into();
         if owner == Held::No {
             self.held.retain(|&(usage, _)| usage != key);
         } else if let Some((_, held)) = self.held.iter_mut().find(|(usage, _)| *usage == key) {
@@ -183,12 +181,14 @@ impl Keys {
 
     /// On X11 a synthetic press can precede a repeat without the repeat flag.
     pub fn inherit_event(&mut self, event: &KeyEvent) {
-        if let Some((_, key)) = code_and_usage(event) {
+        if let Some((_, key)) =
+            keymap::resolve(keymap::code(event.physical_key), &event.logical_key)
+        {
             self.inherit(key, event.state);
         }
     }
 
-    pub(crate) fn inherit(&mut self, key: KeyUsage, state: ElementState) {
+    pub(crate) fn inherit(&mut self, key: impl Into<Usage>, state: ElementState) {
         self.set(
             key,
             match state {
@@ -224,7 +224,8 @@ impl Keys {
     }
 
     /// Returns whether this event belongs to the viewer, before a local prompt sees it.
-    pub fn take(&mut self, key: KeyUsage, state: ElementState, repeats: bool) -> bool {
+    pub fn take(&mut self, key: impl Into<Usage>, state: ElementState, repeats: bool) -> bool {
+        let key = key.into();
         let held = self.held(key);
         if held == Held::Elsewhere {
             if state == ElementState::Released {
@@ -242,10 +243,25 @@ impl Keys {
         }
     }
 
+    /// The computer repeats ordinary keys itself, but a brightness tap is a single step.
+    pub fn repeats(&self, key: Usage) -> bool {
+        matches!(
+            key,
+            Usage::Consumer(MediaKey::BrightnessUp | MediaKey::BrightnessDown)
+        ) && self.held(key) == Held::Tapped
+    }
+
     /// Only the outgoing press can authorize a paste, after any waiting modifiers went down.
-    pub fn paste(&self, stroke: Stroke, report: &ClientMessage) -> Option<PasteShortcut> {
+    pub fn paste(
+        &self,
+        stroke: Stroke,
+        report: &ClientMessage,
+    ) -> Option<(KeyUsage, PasteShortcut)> {
         let paste = stroke.paste?;
-        if !matches!(report, ClientMessage::Keypress { key, pressed: true } if *key == stroke.key) {
+        let ClientMessage::Keypress { key, pressed: true } = *report else {
+            return None;
+        };
+        if Usage::Keyboard(key) != stroke.key {
             return None;
         }
         // A Mac viewer swaps Control and Command when it maps keys to USB usages.
@@ -258,15 +274,16 @@ impl Keys {
         let shift = holds(0xE1, 0xE5);
         let alt = holds(0xE2, 0xE6);
         let command = holds(0xE3, 0xE7);
-        match (paste, control, shift, alt, command) {
-            (PasteKey::V, true, false, false, false) => Some(PasteShortcut::ControlV),
-            (PasteKey::V, false, false, false, true) => Some(PasteShortcut::CommandV),
-            (PasteKey::Insert, false, true, false, false) => Some(PasteShortcut::ShiftInsert),
-            _ => None,
-        }
+        let shortcut = match (paste, control, shift, alt, command) {
+            (PasteKey::V, true, false, false, false) => PasteShortcut::ControlV,
+            (PasteKey::V, false, false, false, true) => PasteShortcut::CommandV,
+            (PasteKey::Insert, false, true, false, false) => PasteShortcut::ShiftInsert,
+            _ => return None,
+        };
+        Some((key, shortcut))
     }
 
-    /// Even a key without a USB usage, such as Play, ends a possible Super tap.
+    /// Even a key without a USB usage ends a possible Super tap.
     #[cfg(target_os = "linux")]
     pub fn cancel_super_tap(&mut self) {
         if let [(_, owner)] = self.held.as_mut_slice()
@@ -280,11 +297,11 @@ impl Keys {
     #[cfg(target_os = "linux")]
     pub fn wait_for_super(&mut self, stroke: Stroke, allowed: impl FnOnce() -> bool) -> bool {
         if stroke.state.is_pressed()
-            && matches!(stroke.code, KeyCode::SuperLeft | KeyCode::SuperRight)
+            && let Some(code @ (KeyCode::SuperLeft | KeyCode::SuperRight)) = stroke.code
             && self.held.len() == 1
             && allowed()
         {
-            self.set(stroke.key, Held::Pending(stroke.code, None));
+            self.set(stroke.key, Held::Pending(code, None));
             return true;
         }
         false
@@ -295,7 +312,7 @@ impl Keys {
     pub fn take_lock(&mut self, stroke: Stroke) -> bool {
         if stroke.state.is_pressed()
             && matches!(stroke.source, Source::Window(counting)
-                if shortcut::locks(counting, stroke.meant))
+                if stroke.meant.is_some_and(|key| shortcut::locks(counting, key)))
         {
             self.set(stroke.key, Held::Elsewhere);
             return true;
@@ -310,7 +327,7 @@ impl Keys {
         repeats: bool,
         kept: &[Shortcut],
     ) -> Option<Vec<ClientMessage>> {
-        if !stroke.state.is_pressed() || repeats || stroke.code != KeyCode::Escape {
+        if !stroke.state.is_pressed() || repeats || stroke.code != Some(KeyCode::Escape) {
             return None;
         }
         let exits = match stroke.source {
@@ -365,7 +382,7 @@ impl Keys {
     fn part_shortcuts(&mut self, kept: &[Shortcut], reports: &mut Vec<ClientMessage>) {
         let modifiers = self.modifiers(false);
         for (key, held) in &mut self.held {
-            if let Held::There(meant) = *held
+            if let (Usage::Keyboard(key), Held::There(meant)) = (key, *held)
                 && shortcut::keep(kept, modifiers, meant)
             {
                 *held = Held::Elsewhere;
@@ -396,14 +413,18 @@ impl Keys {
         } = stroke;
         let mut reports = Vec::new();
         let pressed = state.is_pressed();
-        let modifier = MODIFIERS.into_iter().find(|&(place, _)| place == code);
-        let print = cfg!(windows) && code == KeyCode::PrintScreen;
+        let modifier = MODIFIERS
+            .into_iter()
+            .find(|&(place, _)| Some(place) == code);
+        let print = cfg!(windows) && code == Some(KeyCode::PrintScreen);
         if takes_input && modifier.is_none() && (pressed || print) {
             let local = match source {
                 Source::Window(counting) => {
                     let held = self.modifiers(true);
-                    shortcut::keep(kept, held | counting, meant)
-                        || shortcut::keep(kept, held, meant)
+                    meant.is_some_and(|key| {
+                        shortcut::keep(kept, held | counting, key)
+                            || shortcut::keep(kept, held, key)
+                    })
                 }
                 #[cfg(any(windows, target_os = "macos", test))]
                 Source::Captured { exit } => exit,
@@ -414,6 +435,19 @@ impl Keys {
             }
             self.press_modifiers(kept, &mut reports);
         }
+        let (key, meant) = match (key, meant) {
+            (Usage::Keyboard(key), Some(meant)) => (key, meant),
+            (Usage::Keyboard(_), None) => return reports,
+            (Usage::Consumer(media), _) => {
+                if !pressed {
+                    self.set(key, Held::No);
+                } else if takes_input {
+                    self.set(key, Held::Tapped);
+                    reports.push(ClientMessage::TapMediaKey(media));
+                }
+                return reports;
+            }
+        };
         if takes_input && pressed {
             if alt_gr {
                 self.press_modifiers(kept, &mut reports);
@@ -421,7 +455,7 @@ impl Keys {
                 reports.push(ClientMessage::Keypress { key, pressed });
                 return reports;
             }
-            if let Some((_, modifier)) = modifier
+            if let Some((code, modifier)) = modifier
                 && (modifier.intersects(ModifiersState::SUPER | ModifiersState::ALT)
                     || kept
                         .iter()
@@ -484,7 +518,9 @@ impl Keys {
                 match held {
                     Held::Pending(..) => &[true, false],
                     Held::There(_) | Held::AltGr => &[false],
-                    Held::No | Held::Here | Held::Elsewhere | Held::Waiting(_) => &[],
+                    Held::No | Held::Here | Held::Elsewhere | Held::Tapped | Held::Waiting(_) => {
+                        &[]
+                    }
                 }
             }
         }
@@ -532,8 +568,10 @@ impl Keys {
     }
 
     fn press_modifiers(&mut self, kept: &[Shortcut], reports: &mut Vec<ClientMessage>) {
-        while let Some((key, code)) = self.held.iter().find_map(|&(key, held)| match held {
-            Held::Waiting(code) | Held::Pending(code, _) => Some((key, code)),
+        while let Some((key, code)) = self.held.iter().find_map(|&(key, held)| match (key, held) {
+            (Usage::Keyboard(key), Held::Waiting(code) | Held::Pending(code, _)) => {
+                Some((key, code))
+            }
             _ => None,
         }) {
             self.set(key, Held::There(code));
@@ -660,9 +698,9 @@ pub(crate) mod tests {
 
     pub(crate) fn stroke(code: KeyCode, state: ElementState) -> Stroke {
         Stroke {
-            code,
-            key: keymap::usage(code).unwrap(),
-            meant: code,
+            code: Some(code),
+            key: Usage::of(code).unwrap(),
+            meant: Some(code),
             paste: None,
             state,
             source: Source::Window(ModifiersState::empty()),
@@ -680,6 +718,45 @@ pub(crate) mod tests {
             return Vec::new();
         }
         keys.route(stroke, kept, true, false)
+    }
+
+    #[gtest]
+    fn brightness_repeats_only_for_the_session_that_took_the_press() -> googletest::Result<()> {
+        use ElementState::{Pressed, Released};
+        use KeyCode::AltLeft;
+
+        let mut keys = Keys::default();
+        let alt = stroke(AltLeft, Pressed);
+        assert_that!(deliver(&mut keys, alt, &[]), is_empty());
+        let (code, key) = keymap::resolve(None, &Key::Named(NamedKey::BrightnessUp)).or_fail()?;
+        let brighter = Stroke {
+            code,
+            key,
+            meant: code,
+            paste: None,
+            state: Pressed,
+            source: Source::Window(ModifiersState::ALT),
+            alt_gr: false,
+        };
+        let press = ClientMessage::Keypress {
+            key: keymap::usage(AltLeft).or_fail()?,
+            pressed: true,
+        };
+        let tap = ClientMessage::TapMediaKey(MediaKey::BrightnessUp);
+        expect_that!(
+            deliver(&mut keys, brighter, &[]),
+            elements_are![eq(&press), eq(&tap)]
+        );
+        assert!(keys.take(key, Pressed, true) && keys.repeats(key));
+        expect_that!(
+            keys.route(brighter, &[], true, false),
+            elements_are![eq(&tap)]
+        );
+        keys.end_session();
+        expect_that!(keys.take(key, Pressed, true), eq(false));
+        expect_that!(keys.take(key, Released, false), eq(false));
+        expect_that!(keys.repeats(key), eq(false));
+        Ok(())
     }
 
     #[gtest]
@@ -739,7 +816,7 @@ pub(crate) mod tests {
         let kept = ["Alt+D".parse().unwrap()];
         let mut keys = Keys::default();
         let d = Stroke {
-            meant: KeyD,
+            meant: Some(KeyD),
             ..stroke(KeyE, Pressed)
         };
         for event in [
@@ -902,7 +979,11 @@ pub(crate) mod tests {
         let press = |key| ClientMessage::Keypress { key, pressed: true };
         expect_that!(
             sent,
-            elements_are![eq(&press(alt.key)), eq(&press(ctrl.key)), eq(&click)]
+            elements_are![
+                eq(&press(keymap::usage(KeyCode::AltLeft).unwrap())),
+                eq(&press(keymap::usage(KeyCode::ControlLeft).unwrap())),
+                eq(&click)
+            ]
         );
         keys.end_session();
         let sent: Vec<_> = keys.reports(click.clone(), &kept).collect();
@@ -960,7 +1041,11 @@ pub(crate) mod tests {
         };
         expect_that!(deliver(&mut keys, event, &[]), is_empty());
         expect_that!(
-            deliver(&mut keys, stroke(command.code, ElementState::Released), &[]),
+            deliver(
+                &mut keys,
+                stroke(KeyCode::SuperLeft, ElementState::Released),
+                &[]
+            ),
             is_empty()
         );
     }
@@ -974,7 +1059,7 @@ pub(crate) mod tests {
         let kept = ["Super+D".parse()?];
         for code in [SuperLeft, SuperRight] {
             let command = stroke(code, Pressed);
-            let key = command.key;
+            let key = keymap::usage(code).or_fail()?;
             let press = || {
                 let mut keys = Keys::default();
                 assert!(keys.take(key, Pressed, false));
@@ -1015,7 +1100,7 @@ pub(crate) mod tests {
                     is_empty()
                 );
             }
-            // Play has no report of its own.
+            // A key with no report still cancels the tap.
             let mut keys = press();
             keys.cancel_super_tap();
             expect_that!(
@@ -1386,7 +1471,10 @@ pub(crate) mod tests {
         let press = |key| ClientMessage::Keypress { key, pressed: true };
         assert_that!(
             reports,
-            elements_are![eq(&press(control.key)), eq(&press(v.key))]
+            elements_are![
+                eq(&press(keymap::usage(ControlLeft).unwrap())),
+                eq(&press(keymap::usage(KeyV).unwrap()))
+            ]
         );
         let shortcut = if keymap::COMMAND_IS_CONTROL {
             PasteShortcut::CommandV
@@ -1394,7 +1482,10 @@ pub(crate) mod tests {
             PasteShortcut::ControlV
         };
         expect_that!(keys.paste(v, &reports[0]), none());
-        expect_that!(keys.paste(v, &reports[1]), some(eq(shortcut)));
+        expect_that!(
+            keys.paste(v, &reports[1]),
+            some(eq((keymap::usage(KeyV).unwrap(), shortcut)))
+        );
         let up = Stroke {
             state: Released,
             ..v
@@ -1452,13 +1543,14 @@ pub(crate) mod tests {
             let mut keys = Keys::default();
             let event = typed(code, &logical);
             let press = ClientMessage::Keypress {
-                key: event.key,
+                key: keymap::usage(code).unwrap(),
                 pressed: true,
             };
             expect_that!(keys.paste(event, &press), none());
             deliver(&mut keys, stroke(held, Pressed), &[]);
             let reports = deliver(&mut keys, event, &[]);
             let paste = reports.iter().find_map(|report| keys.paste(event, report));
+            let expected = expected.map(|shortcut| (keymap::usage(code).unwrap(), shortcut));
             expect_that!(paste, eq(expected), "{held:?} {code:?}");
             keys.leave();
             expect_that!(keys.paste(event, &press), none());

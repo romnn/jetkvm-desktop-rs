@@ -653,7 +653,7 @@ impl App {
         self.scroll.reset();
         self.device_state = None;
         self.statistics = None;
-        self.video_state = VideoState::default();
+        self.set_video_state(VideoState::default());
         self.video_rate = None;
         self.picture = None;
         self.notices.end_session();
@@ -770,7 +770,7 @@ impl App {
                     .map(|power| Direct::Connected(power.wake(session)));
                 self.machine.set_direct(direct);
             }
-            self.video_state = video;
+            self.set_video_state(video);
             self.video_rate = video_rate;
             self.say_input_problem();
         }
@@ -778,6 +778,27 @@ impl App {
             self.machine.set_reading(reading);
         }
         any
+    }
+
+    fn set_video_state(&mut self, video: VideoState) {
+        self.video_state = video;
+        #[cfg(windows)]
+        {
+            let media_keys = self.media_keys();
+            if let Some(view) = &self.view {
+                view.guard.set_media_keys(media_keys);
+            }
+        }
+    }
+
+    fn media_keys(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.kind() == Kind::Computer)
+            && self
+                .video_state
+                .guest_input
+                .is_some_and(|input| input.media_keys)
     }
 
     /// Returns which input OS Services takes, which it can say only while it shows a picture: the
@@ -1647,7 +1668,7 @@ impl App {
             self.lock_screen();
             return false;
         }
-        if repeat || panel && stroke.state.is_pressed() {
+        if repeat && !self.keys.repeats(key) || panel && stroke.state.is_pressed() {
             return panel;
         }
         #[cfg(target_os = "linux")]
@@ -1660,14 +1681,14 @@ impl App {
         {
             return false;
         }
-        let takes_input = self.takes_input();
+        let takes_input = self.takes_input() && key.supported(self.media_keys());
         let defer_control = is_full && keymap::COMMAND_IS_CONTROL;
         let reports = self
             .keys
             .route(stroke, &self.keep_shortcuts, takes_input, defer_control);
         if let Some(session) = self.session.as_ref().filter(|_| takes_input) {
             for report in reports {
-                if let Some(shortcut) = self.keys.paste(stroke, &report)
+                if let Some((key, shortcut)) = self.keys.paste(stroke, &report)
                     && let Some(clipboard) = &self.clipboard
                     && clipboard.paste(key, shortcut, &mut self.tasks)
                 {
@@ -2806,6 +2827,8 @@ impl App {
         #[cfg(target_os = "linux")]
         let guard = Guard::new(event_loop, &window, &mut self.tasks, &self.proxy);
         let mut view = View::new(window, shape, facts, canvas, guard);
+        #[cfg(windows)]
+        view.guard.set_media_keys(self.media_keys());
         view.shaders = view.video.create_ahead(self.scaling);
         view.request_redraw();
         self.view = Some(view);

@@ -3,13 +3,13 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use jetkvm_desktop_client::hid::{KeyUsage, MouseButtons};
+use jetkvm_desktop_client::hid::MouseButtons;
 use winit::event::ElementState;
 use winit::keyboard::{KeyCode, ModifiersState};
 
 use super::{Destination, destination};
 use crate::input::{Keys, Stroke};
-use crate::keymap;
+use crate::keymap::Usage;
 use crate::shortcut::{MODIFIERS, Shortcut};
 
 /// Limit outstanding input as in the session, plus one release per captured key.
@@ -19,8 +19,9 @@ const PRESS_LIMIT: usize = 256;
 pub(super) struct Capture {
     /// The window size for new presses, or none while finishing earlier presses.
     pub full_screen: Option<bool>,
+    pub media_keys: bool,
     /// Windows owns a press without a captured stroke, including its repeats.
-    down: HashMap<KeyUsage, Option<Stroke>>,
+    down: HashMap<Usage, Option<Stroke>>,
     pending: VecDeque<Captured>,
 }
 
@@ -71,7 +72,7 @@ impl Capture {
             held,
             buttons,
         } = event;
-        let Some(key) = keymap::usage(code) else {
+        let Some(key) = Usage::of(code) else {
             return false;
         };
         let stroke = if state.is_pressed() {
@@ -79,7 +80,8 @@ impl Capture {
                 return owner.is_some();
             }
             let owner = self.full_screen.filter(|_| foreground).and_then(|full| {
-                if self.pending.len() >= PRESS_LIMIT
+                if !key.supported(self.media_keys)
+                    || self.pending.len() >= PRESS_LIMIT
                     || MODIFIERS.iter().any(|&(place, _)| place == code)
                     || held.super_key()
                     || code == KeyCode::Delete && held.control_key() && held.alt_key()
@@ -137,6 +139,7 @@ impl Capture {
 mod tests {
     use super::*;
     use crate::input::tests::{deliver, stroke};
+    use crate::keymap::usage;
     use ElementState::{Pressed, Released};
     use KeyCode::{ControlLeft, Escape, KeyD, KeyV, ShiftLeft, Space};
     use googletest::prelude::*;
@@ -161,6 +164,49 @@ mod tests {
     }
 
     #[gtest]
+    fn captured_media_keys_send_one_tap_even_when_held() {
+        let mut keys = Keys::default();
+        let mut capture = start(&keys);
+        capture.media_keys = true;
+        let mut reports = Vec::new();
+        for state in [Pressed, Pressed, Released] {
+            let play = event(KeyCode::MediaPlayPause, state, 1);
+            assert_that!(capture.take(play, &[], true), eq(true));
+            while let Some(stroke) = capture.pop(None, None) {
+                reports.extend(deliver(&mut keys, stroke, &[]));
+            }
+        }
+        let tap = ClientMessage::TapMediaKey(jetkvm_desktop_client::hid::MediaKey::PlayPause);
+        expect_that!(reports, elements_are![eq(&tap)]);
+        expect_that!(keys.down().next(), none());
+    }
+
+    #[gtest]
+    fn a_media_key_keeps_its_owner_when_receiver_support_changes() {
+        let mut capture = start(&Keys::default());
+        let play = |state| event(KeyCode::MediaPlayPause, state, 1);
+        expect_that!(capture.take(play(Pressed), &[], true), eq(false));
+        capture.media_keys = true;
+        expect_that!(capture.take(play(Pressed), &[], true), eq(false));
+        expect_that!(capture.take(play(Released), &[], true), eq(false));
+        expect_that!(capture.has_pending(), eq(false));
+
+        expect_that!(capture.take(play(Pressed), &[], true), eq(true));
+        capture.media_keys = false;
+        expect_that!(capture.take(play(Pressed), &[], true), eq(true));
+        expect_that!(capture.take(play(Released), &[], true), eq(true));
+        expect_that!(
+            capture.pop(None, None).map(|key| key.state),
+            some(eq(Pressed))
+        );
+        expect_that!(
+            capture.pop(None, None).map(|key| key.state),
+            some(eq(Released))
+        );
+        expect_that!(capture.take(play(Pressed), &[], true), eq(false));
+    }
+
+    #[gtest]
     fn entering_full_screen_with_shift_down_leaves_its_release_to_the_window() {
         let mut keys = Keys::default();
         let shift = stroke(ShiftLeft, Pressed);
@@ -173,7 +219,7 @@ mod tests {
         expect_that!(
             deliver(&mut keys, stroke(ShiftLeft, Released), &[]),
             elements_are![eq(&ClientMessage::Keypress {
-                key: shift.key,
+                key: usage(ShiftLeft).unwrap(),
                 pressed: false
             })]
         );
@@ -220,7 +266,7 @@ mod tests {
         reports.extend(keys.reports(up.clone(), &[]));
         reports.extend(deliver(&mut keys, stroke(ControlLeft, Released), &[]));
         let ctrl = |pressed| ClientMessage::Keypress {
-            key: control.key,
+            key: usage(ControlLeft).unwrap(),
             pressed,
         };
         expect_that!(
@@ -279,7 +325,7 @@ mod tests {
         expect_that!(capture.take(escape, &[], true), eq(true));
         let up = Change::Button(MouseButtons::PRIMARY, Released);
         let cancel = capture.pop(Some(1), Some(up)).or_fail()?;
-        expect_that!(cancel.code, eq(Escape));
+        expect_that!(cancel.code, some(eq(Escape)));
         Ok(())
     }
 
@@ -290,7 +336,7 @@ mod tests {
         let up = Change::Button(MouseButtons::PRIMARY, Released);
         expect_that!(capture.pop(Some(1), Some(up)), none());
         let next = capture.pop(None, None).or_fail()?;
-        expect_that!(next.code, eq(Escape));
+        expect_that!(next.code, some(eq(Escape)));
         Ok(())
     }
 
@@ -345,8 +391,8 @@ mod tests {
         expect_that!(
             reports,
             elements_are![
-                eq(&press(control.key)),
-                eq(&press(stroke(KeyV, Pressed).key))
+                eq(&press(usage(ControlLeft).or_fail()?)),
+                eq(&press(usage(KeyV).or_fail()?))
             ]
         );
         Ok(())
@@ -375,7 +421,7 @@ mod tests {
         expect_that!(
             keys.take_exit(exit, false, &[]),
             some(elements_are![eq(&ClientMessage::Keypress {
-                key: control.key,
+                key: usage(ControlLeft).unwrap(),
                 pressed: false
             })])
         );
