@@ -178,6 +178,31 @@ impl Message {
         line: Cow::Borrowed("Copied password not shared"),
         quiet: Some("The settings file can allow it"),
     };
+    pub const NO_CLIPBOARD: Self = Self {
+        line: Cow::Borrowed("The clipboard is not shared"),
+        quiet: Some("Settings says why"),
+    };
+
+    /// Said instead of a paste, which would have pasted something older.
+    pub const NOT_PASTED_YET: Self = Self::not_pasted("The copied text is still on its way");
+    pub const NOT_PASTED_TOO_LONG: Self = Self::not_pasted("The copied text is too long");
+    pub const NOT_PASTED_PASSWORD: Self =
+        Self::not_pasted("A copied password stays on this computer");
+    pub const NOT_PASTED_PRIVATE: Self =
+        Self::not_pasted("Text copied for the viewer stays on this computer");
+    pub const NOT_PASTED_KIND: Self = Self::not_pasted("Only text goes to the other computer");
+    pub const NOT_PASTED_PRIMARY: Self =
+        Self::not_pasted("The other computer cannot confirm Shift+Insert");
+    pub const NOT_PASTED_FAILED: Self =
+        Self::not_pasted("The other computer did not get the copied text");
+
+    const fn not_pasted(why: &'static str) -> Self {
+        Self {
+            line: Cow::Borrowed("Not pasted"),
+            quiet: Some(why),
+        }
+    }
+
     pub const NO_MOUSE: Self = Self {
         line: Cow::Borrowed("The mouse does not work on this display"),
         quiet: Some("Settings says why"),

@@ -2,6 +2,7 @@
 //! state the reports SCTP has taken leave on the target.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -61,6 +62,8 @@ pub(super) struct HidQueue {
 #[derive(Debug, Default)]
 struct Waiting {
     reports: VecDeque<Queued>,
+    /// How many pastes were announced so far, which numbers them.
+    pastes: u64,
     /// Whether reports are admitted: from the HID handshake until the session ends.
     open: bool,
     /// Whether a report found the queue full, which ends the session.
@@ -80,18 +83,32 @@ struct Waiting {
 }
 
 #[derive(Debug)]
-struct Queued {
-    message: ClientMessage,
-    /// Whether the report is a pointer move with the buttons unchanged, which the next such
-    /// move may replace.
-    motion: bool,
+enum Queued {
+    Report {
+        message: ClientMessage,
+        /// The next move can replace this one if neither changes the buttons.
+        motion: bool,
+    },
+    /// An approved paste keeps its place until any earlier paste has been decided.
+    Paste(Option<u64>),
 }
 
 impl Queued {
+    /// Returns a report that no other one replaces.
+    fn report(message: ClientMessage) -> Self {
+        Self::Report {
+            message,
+            motion: false,
+        }
+    }
+
     fn is_scroll(&self) -> bool {
         matches!(
-            self.message,
-            ClientMessage::Wheel { .. } | ClientMessage::Scroll { .. }
+            self,
+            Self::Report {
+                message: ClientMessage::Wheel { .. } | ClientMessage::Scroll { .. },
+                ..
+            }
         )
     }
 }
@@ -110,8 +127,11 @@ impl Waiting {
                     .reports
                     .iter()
                     .rev()
-                    .find_map(|q| match q.message {
-                        ClientMessage::Pointer { x, y, buttons } => Some((x, y, buttons)),
+                    .find_map(|q| match q {
+                        Queued::Report {
+                            message: ClientMessage::Pointer { x, y, buttons },
+                            ..
+                        } => Some((*x, *y, *buttons)),
                         _ => None,
                     })
                     .or(self.delivered.pointer);
@@ -132,22 +152,92 @@ impl Waiting {
 
     /// Queues `message`, or merges a `motion` or a scroll into the one that waits last.
     fn queue(&mut self, message: ClientMessage, motion: bool) {
-        if let Some(last) = self.reports.back_mut() {
-            if motion && last.motion {
-                last.message = message;
+        if let Some(Queued::Report {
+            message: last,
+            motion: last_motion,
+        }) = self.reports.back_mut()
+        {
+            if motion && *last_motion {
+                *last = message;
                 return;
             }
-            if let Some(sum) = add_scrolls(&last.message, &message) {
-                last.message = sum;
+            if let Some(sum) = add_scrolls(last, &message) {
+                *last = sum;
                 return;
             }
         }
-        if self.reports.len() >= QUEUE_LIMIT {
-            self.open = false;
-            self.overflowed = true;
-        } else {
-            self.reports.push_back(Queued { message, motion });
+        if self.has_room() {
+            self.reports.push_back(Queued::Report { message, motion });
         }
+    }
+
+    fn has_room(&mut self) -> bool {
+        if self.reports.len() < QUEUE_LIMIT {
+            return true;
+        }
+        self.open = false;
+        self.overflowed = true;
+        false
+    }
+
+    /// Returns the place of the first paste that waits.
+    fn first_paste(&self) -> Option<usize> {
+        let is_paste = |queued: &Queued| matches!(queued, Queued::Paste(Some(_)));
+        self.reports.iter().position(is_paste)
+    }
+
+    /// Queues the `message` of the session's own ahead of a paste that waits.
+    fn queue_ahead(&mut self, message: ClientMessage) {
+        if self.has_room() {
+            let place = self.first_paste().unwrap_or(self.reports.len());
+            self.reports.insert(place, Queued::report(message));
+        }
+    }
+
+    /// Ends the wait of this `paste`, and leaves it out unless it `goes`.
+    ///
+    /// The keys pressed after it were meant for what it pastes, such as Enter, so they go with it.
+    /// Releases stay, or the target would hold a key for ever.
+    fn settle(&mut self, paste: u64, goes: bool) {
+        let is_it =
+            |queued: &Queued| matches!(queued, Queued::Paste(Some(waiting)) if *waiting == paste);
+        let Some(place) = self.reports.iter().position(is_it) else {
+            return;
+        };
+        if goes {
+            if let Some(Queued::Paste(number)) = self.reports.get_mut(place) {
+                *number = None;
+            }
+            return;
+        }
+        self.reports.remove(place);
+        let mut after = self.reports.split_off(place);
+        let next = after
+            .iter()
+            .position(|queued| matches!(queued, Queued::Paste(_)));
+        let later = after.split_off(next.unwrap_or(after.len()));
+        after.retain(|queued| {
+            let Queued::Report {
+                message: ClientMessage::Keypress { key, pressed: true },
+                ..
+            } = queued
+            else {
+                return true;
+            };
+            let is_modifier = MODIFIER_USAGES.contains(&key.0);
+            // The same key can already be down for the next paste.
+            let pressed_again = later.iter().any(|report| {
+                matches!(report, Queued::Report {
+                    message: ClientMessage::Keypress { key: later_key, pressed: true }, ..
+                } if later_key == key)
+            });
+            if !is_modifier && !pressed_again {
+                self.keys.remove(key);
+            }
+            is_modifier
+        });
+        self.reports.extend(after);
+        self.reports.extend(later);
     }
 
     /// When the waiting move may go out, if a move waits alone for `interval` to pass since the last
@@ -155,7 +245,11 @@ impl Waiting {
     ///
     /// A move with a report behind it goes at once, so a press or a key is never held back.
     fn motion_due(&self, interval: Duration) -> Option<Instant> {
-        let lone_motion = self.reports.len() == 1 && self.reports.front().is_some_and(|q| q.motion);
+        let lone_motion = self.reports.len() == 1
+            && matches!(
+                self.reports.front(),
+                Some(Queued::Report { motion: true, .. })
+            );
         self.pointer_sent
             .filter(|_| lone_motion)
             .map(|sent| sent + interval)
@@ -257,10 +351,32 @@ impl HidQueue {
     /// Puts `message` ahead of every waiting report, as the handshake that opens the
     /// protocol must be.
     pub(super) fn push_front(&self, message: ClientMessage) {
-        self.waiting.lock().reports.push_front(Queued {
-            message,
-            motion: false,
-        });
+        let mut waiting = self.waiting.lock();
+        waiting.reports.push_front(Queued::report(message));
+    }
+
+    /// Admits the key with its wait so that even an immediate refusal removes the press.
+    pub(super) fn paste(self: &Arc<Self>, key: KeyUsage) -> Paste {
+        let mut waiting = self.waiting.lock();
+        waiting.pastes += 1;
+        let number = waiting.pastes;
+        if waiting.open && waiting.has_room() {
+            waiting.reports.push_back(Queued::Paste(Some(number)));
+            waiting.admit(
+                ClientMessage::Keypress { key, pressed: true },
+                Instant::now(),
+            );
+        }
+        self.admitted.notify_one();
+        Paste {
+            queue: Arc::clone(self),
+            number,
+        }
+    }
+
+    fn settle(&self, paste: u64, goes: bool) {
+        self.waiting.lock().settle(paste, goes);
+        self.admitted.notify_one();
     }
 
     /// Whether the app holds ordinary keys, which the target lets go of unless they are kept alive.
@@ -294,13 +410,15 @@ impl HidQueue {
             let said = waiting.confirmed.map_or(pressed, |at| at.max(pressed));
             now.saturating_duration_since(said) < HOLD_LIMIT
         };
+        // A key that waits with a paste was never down there.
+        let is_paste_waiting = waiting.first_paste().is_some();
         let mut reports = Vec::new();
         for (&key, &pressed_here) in &waiting.keys {
             let pressed_there = waiting.delivered.keys.get(&key);
             if counts_as_held(pressed_here) {
                 let is_down = pressed_there.is_some() && waiting.reported.contains(&key);
                 let last_press = *pressed_there.unwrap_or(&pressed_here);
-                if !is_down && now.duration_since(last_press) >= REPEAT_DELAY {
+                if !is_down && !is_paste_waiting && now.duration_since(last_press) >= REPEAT_DELAY {
                     tracing::debug!(?key, "the target let go of a held key; pressing it again");
                     reports.push(ClientMessage::Keypress { key, pressed: true });
                 }
@@ -316,7 +434,7 @@ impl HidQueue {
             reports.push(ClientMessage::KeypressKeepAlive);
         }
         for report in reports {
-            waiting.queue(report, false);
+            waiting.queue_ahead(report);
         }
         self.admitted.notify_one();
     }
@@ -347,7 +465,15 @@ impl HidQueue {
         let mut any_taken = false;
         // Only a move held for its interval wakes the session; one SCTP refused waits for SCTP.
         waiting.held_until = None;
-        while let Some(front) = waiting.reports.front() {
+        while let Some(queued) = waiting.reports.front() {
+            let message = match queued {
+                Queued::Paste(Some(_)) => break,
+                Queued::Paste(None) => {
+                    waiting.reports.pop_front();
+                    continue;
+                }
+                Queued::Report { message, .. } => message,
+            };
             if let Some(due) = waiting
                 .motion_due(self.motion_interval)
                 .filter(|&due| now < due)
@@ -355,10 +481,10 @@ impl HidQueue {
                 waiting.held_until = Some(due);
                 break;
             }
-            if !write(&front.message.encode())? {
+            if !write(&message.encode())? {
                 break;
             }
-            if let Some(Queued { message, .. }) = waiting.reports.pop_front() {
+            if let Some(Queued::Report { message, .. }) = waiting.reports.pop_front() {
                 if matches!(message, ClientMessage::Pointer { .. }) {
                     waiting.pointer_sent = Some(now);
                 }
@@ -402,12 +528,32 @@ impl HidQueue {
         waiting.reports = keyboard
             .into_iter()
             .chain(pointer)
-            .map(|message| Queued {
-                message,
-                motion: false,
-            })
+            .map(Queued::report)
             .collect();
         waiting.keys.clear();
+    }
+}
+
+/// The paste key and all later input wait until the target has the text.
+///
+/// Dropping it leaves the paste out, so that nothing waits for ever and no older text is pasted.
+#[derive(Debug)]
+pub struct Paste {
+    queue: Arc<HidQueue>,
+    number: u64,
+}
+
+impl Paste {
+    /// Lets the paste go, as the target has its text.
+    pub fn go(self) {
+        self.queue.settle(self.number, true);
+    }
+}
+
+impl Drop for Paste {
+    fn drop(&mut self) {
+        // One that went no longer waits.
+        self.queue.settle(self.number, false);
     }
 }
 
@@ -741,6 +887,115 @@ mod tests {
             take_all(&queue, now),
             eq(&vec![pointer(0.25, 0.75, up).encode()])
         );
+    }
+
+    /// Only the paste and the reports after it wait, and they keep their order.
+    #[test]
+    fn a_paste_waits_for_its_text() {
+        let up = MouseButtons::default();
+        let queue = Arc::new(open_queue(Kind::Computer));
+        let (control, v, enter) = (KeyUsage(0xE0), KeyUsage(0x19), KeyUsage(0x28));
+        queue.admit(keypress(control, true));
+        let scroll = |vertical| ClientMessage::Scroll {
+            vertical,
+            horizontal: 0,
+        };
+        queue.admit(scroll(1));
+        let first = queue.paste(v);
+        queue.admit(keypress(v, false));
+        queue.admit(scroll(2));
+        queue.admit(scroll(3));
+        let second = queue.paste(v);
+        queue.admit(keypress(enter, true));
+        queue.admit(pointer(0.5, 0.5, up));
+
+        let now = Instant::now();
+        let sent = take_all(&queue, now);
+        assert_that!(
+            sent,
+            eq(&vec![keypress(control, true).encode(), scroll(1).encode()])
+        );
+        // The text of the second one is there first.
+        second.go();
+        assert_that!(take_all(&queue, now), is_empty());
+        first.go();
+        let rest = [
+            keypress(v, true),
+            keypress(v, false),
+            scroll(5),
+            keypress(v, true),
+            keypress(enter, true),
+            pointer(0.5, 0.5, up),
+        ];
+        let rest: Vec<_> = rest.iter().map(ClientMessage::encode).collect();
+        assert_that!(take_all(&queue, now), eq(&rest));
+    }
+
+    /// Refusing the first paste cannot cancel a later one whose answer came first.
+    #[test]
+    fn a_paste_survives_an_earlier_refusal() {
+        let queue = Arc::new(open_queue(Kind::Computer));
+        let v = KeyUsage(0x19);
+        let first = queue.paste(v);
+        queue.admit(keypress(v, false));
+        queue.paste(v).go();
+        drop(first);
+        let sent = take_all(&queue, Instant::now());
+        assert_that!(
+            sent,
+            eq(&vec![
+                keypress(v, false).encode(),
+                keypress(v, true).encode()
+            ])
+        );
+        assert_that!(queue.keys_held(), eq(true));
+    }
+
+    /// A refused paste drops subsequent presses and leaves no key held or repeating.
+    #[test]
+    fn a_paste_that_is_left_out_leaves_nothing_behind() {
+        let queue = Arc::new(open_queue(Kind::Computer));
+        let (control, v, enter) = (KeyUsage(0xE0), KeyUsage(0x19), KeyUsage(0x28));
+        let start = Instant::now();
+        queue.admit(keypress(control, true));
+        let paste = queue.paste(v);
+        queue.admit(keypress(control, false));
+        queue.admit(keypress(enter, true));
+        assert_that!(take_all(&queue, start), len(eq(1)));
+
+        // The V is held while it waits, for long enough to be pressed again.
+        let later = REPEAT_DELAY * 2;
+        queue.confirm_keys(start + later);
+        let kept = kept_alive(&queue, start, later);
+        assert_that!(kept, eq(&vec![ClientMessage::KeypressKeepAlive.encode()]));
+
+        drop(paste);
+        let left = take_all(&queue, start + later);
+        assert_that!(left, eq(&vec![keypress(control, false).encode()]));
+        assert_that!(
+            queue.waiting.lock().delivered.modifiers,
+            eq(Modifiers::default())
+        );
+        assert_that!(queue.keys_held(), eq(false));
+        // Its release comes later.
+        queue.admit(keypress(v, false));
+        assert_that!(take_all(&queue, start + later), len(eq(1)));
+    }
+
+    /// A session that ends lets go of what the target holds, whatever waits.
+    #[test]
+    fn a_waiting_paste_does_not_hold_the_release_up() {
+        let queue = Arc::new(open_queue(Kind::Computer));
+        queue.admit(keypress(KeyUsage(0xE0), true));
+        let paste = queue.paste(KeyUsage(0x19));
+        let now = Instant::now();
+        assert_that!(take_all(&queue, now), len(eq(1)));
+        queue.close();
+        queue.release_all();
+        assert_that!(take_all(&queue, now), len(eq(1)));
+        assert_that!(queue.waiting.lock().delivered, eq(&InputState::default()));
+        paste.go();
+        assert_that!(queue.is_empty(), eq(true));
     }
 
     /// A write error leaves the refused report queued, and the target's state reflects

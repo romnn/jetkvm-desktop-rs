@@ -20,7 +20,7 @@ OS Services on the other computer has [a few of its own]({{< ref "/docs/settings
 | `always-on-top` | `false` | keeps the side window on top, but not under Wayland, and not over a picture in full screen |
 | `side-window` | `true` | opens the side window at the start |
 | `tv` | `false` | lets [a TV]({{< ref "/docs/use/tv.md" >}}) play the stream |
-| `share-clipboard-passwords` | `false` | also sends [what is marked as secret]({{< ref "/docs/use/clipboard-and-files.md#what-is-not-shared" >}}) on your clipboard |
+| `share-clipboard-passwords` | `false` | allows a paste shortcut to send [marked passwords]({{< ref "/docs/use/clipboard-and-files.md#what-is-not-shared" >}}) when the other computer reports its operating system |
 | `software-decoding` | `false` | [decodes the video on the CPU]({{< ref "/docs/settings/picture.md#a-broken-decoder" >}}) |
 | `tearing` | `true` | `false` waits for the display, [without a tear in fast motion]({{< ref "/docs/settings/picture.md#a-tear-in-fast-motion" >}}) |
 | `cipher` | `"aes128-cm"` | the weakest [encryption](#encryption) that the viewer takes |

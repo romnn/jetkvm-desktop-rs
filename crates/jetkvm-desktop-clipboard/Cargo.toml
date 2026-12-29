@@ -1,0 +1,35 @@
+[package]
+name = "jetkvm-desktop-clipboard"
+description = "Reads the clipboard of a desktop with the marks of a secret, and sets it"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+publish = false
+# OS Services builds this too, with this compiler.
+rust-version = "1.92"
+
+[dependencies]
+arboard = { version = "3.6.1", default-features = false, features = ["wayland-data-control"] }
+thiserror = "2.0.21"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+googletest = "0.14.4"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.2", default-features = false, features = ["event", "std"] }
+wayland-client = "0.31"
+wl-clipboard-rs = "0.9.5"
+x11rb = { version = "0.13.2", features = ["xfixes"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.4"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSPasteboard"] }
+
+[target.'cfg(windows)'.dependencies]
+clipboard-win = "5.4.1"

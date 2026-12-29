@@ -63,7 +63,7 @@ pub struct Settings {
     pub side_window: Option<bool>,
     /// Whether TVs with Moonlight can play the stream.
     pub tv: Option<bool>,
-    /// Whether the target gets a password that is copied here, too.
+    /// Whether a paste shortcut can send a marked password to the target.
     pub share_clipboard_passwords: Option<bool>,
 }
 

@@ -13,7 +13,7 @@ use jetkvm_desktop_client::discovery::{Kind, identify};
 use jetkvm_desktop_client::display::{self, GuestDisplay};
 use jetkvm_desktop_client::guest::{
     ClipboardStatus, FileDropError, FileOutcome, Progress, Terminal, TerminalOutput, clipboard_get,
-    drop_file,
+    clipboard_set, drop_file,
 };
 use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage};
 use jetkvm_desktop_client::microphone::{self, Offer, Voice, VoiceCodec, VoicePacket};
@@ -936,6 +936,44 @@ async fn pictures_arrive_as_they_were_sent() -> googletest::Result<()> {
             return Ok(());
         }
     }
+}
+
+/// Only the paste key waits for the target to acknowledge the text.
+#[gtest]
+#[tokio::test]
+async fn a_paste_arrives_after_its_text() -> googletest::Result<()> {
+    let mut device = Device::start(DeviceOptions::default()).await?;
+    let (client, mut viewer) = session(&mut device).await?;
+    let press = |key| ClientMessage::Keypress { key, pressed: true };
+    let (control, v) = (KeyUsage(0xE0), KeyUsage(0x19));
+
+    client.session.send_hid(press(control));
+    let paste = client.session.paste(v);
+    let shared = async {
+        let status = clipboard_set(&client.session, "dictated").await;
+        paste.go();
+        status
+    };
+    let target = async {
+        let mut keys = Vec::new();
+        while keys.len() < 2 {
+            match within(viewer.next()).await?.or_fail()? {
+                Event::Input(HidInput::Key { key, .. }) => keys.push(key),
+                Event::Call(call) => {
+                    expect_that!(call.method(), eq("guestClipboardSet"));
+                    expect_that!(call.params(), eq(&json!({"text": "dictated"})));
+                    expect_that!(keys, not(contains(eq(&v.0))));
+                    call.succeed(&json!({"status": "ok"}));
+                }
+                _ => {}
+            }
+        }
+        Ok(keys)
+    };
+    let (status, keys): (_, googletest::Result<_>) = tokio::join!(shared, target);
+    expect_that!(status?, eq(ClipboardStatus::Ok));
+    expect_that!(keys?, eq(&vec![control.0, v.0]));
+    Ok(())
 }
 
 /// OS Services says of an empty clipboard whether it holds nothing, which a JetKVM leaves out.

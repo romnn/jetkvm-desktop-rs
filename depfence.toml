@@ -26,6 +26,11 @@ root = "jetkvm-desktop-pairing"
 crates = ["jetkvm-desktop-*", "str0m", "tokio", "winit", "wgpu", "egui"]
 reason = "OS Services builds the pairing crate too, which only turns messages into messages"
 
+[[tool.cargo.forbid]]
+root = "jetkvm-desktop-clipboard"
+crates = ["jetkvm-desktop-*", "str0m", "tokio", "winit", "wgpu", "egui"]
+reason = "OS Services builds the clipboard crate too, which knows no connection and no window"
+
 [[tool.cargo.restrict]]
 crate = "winit"
 only = ["jetkvm-desktop"]

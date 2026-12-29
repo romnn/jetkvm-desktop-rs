@@ -13,31 +13,67 @@ Both need OS Services on the other computer:
 
 ## Clipboard
 
-- **When the viewer gets the focus,** or connects while it has it, the text that you copied on your computer goes to the other one.
-- **When it loses the focus,** the text that you copied on the other one comes back.
+Copy text on either computer and paste it with the usual shortcut.
+The last copy counts, even when a dictation program or clipboard history copies and pastes while the viewer already has the focus.
+An ordinary copy makes no announcement.
+
+- **To paste there,** give the viewer the focus.
+  It sends the text on your clipboard when you connect and shares new text while you work.
+  Returning to the viewer leaves a newer copy on the other computer alone.
+- **To paste here,** copy on the other computer and switch to a local window.
+  The text comes back unless you copied something else here in the meantime.
 
 > [!WARNING]
-> The viewer sends any text on your clipboard, passwords included, unless it is marked as secret.
+> The viewer shares unmarked text automatically, including passwords that have no secret mark.
 
 ### What is not shared
 
-- **A text that your password manager marks as secret** stays on your computer, and the settings say so.
-  To send it too, turn on [`share-clipboard-passwords`]({{< ref "/docs/settings/reference.md#in-the-settings-file" >}}).
-  Even then, a marked secret already on the clipboard when the viewer first draws a computer stays here.
-- **What a password manager marks as secret on the other computer** never leaves that one over a direct connection.
-- **A text that you copied for the viewer itself,** such as a code or the password of a JetKVM, stays on your computer.
-  What you copy after you have answered the viewer is shared again.
-- **Pictures and files** stay where they are when you change windows. To bring back files, use [Paste here](#get-files-and-folders).
-- **A text longer than about 64 KB** stays where it is, and the settings say so.
+- **Marked passwords** stay on the computer where you copied them.
+  To send one from here, enable [`share-clipboard-passwords`]({{< ref "/docs/settings/reference.md#in-the-settings-file" >}}), copy it after the viewer shows the computer and press a paste shortcut in the viewer.
+  Even with that setting, a marked password already on your clipboard when the viewer first shows a computer stays here.
+- **Text copied for the viewer itself,** such as a pairing code or the password of a JetKVM, stays here even when you switch computers.
+- **Pictures, files and formatting** stay on their own computer.
+  To bring back files, use [Paste here](#get-files-and-folders).
+- **Text longer than about 64 KB** stays where it is.
+  The side window says why under **Settings**.
 
-On Sway and other desktops that are built on wlroots, a program that runs through Xwayland loses the mark, so what it copies is shared.
+On Sway and other desktops built on wlroots, a program running through Xwayland can lose the secret mark.
+The viewer treats that text like any other unmarked text.
+
+### When a paste is left out
+
+The viewer waits up to two seconds for the other computer to confirm it has the text.
+Use the shortcut that pastes on the other computer, without extra modifiers.
+
+| Other computer | From Linux or Windows | From a Mac |
+| --- | --- | --- |
+| Linux or Windows | <kbd>Ctrl</kbd>+<kbd>V</kbd> | <kbd>Command</kbd>+<kbd>V</kbd> |
+| Mac | <kbd>Super</kbd> or <kbd>Windows</kbd> + <kbd>V</kbd> | <kbd>Control</kbd>+<kbd>V</kbd> |
+
+The viewer [swaps Command and Control on a Mac]({{< ref "/docs/use/keyboard-and-mouse.md#from-a-mac" >}}).
+If the other computer does not report its operating system, the viewer assumes the Linux and Windows shortcut for ordinary text.
+In that case, marked passwords stay here even with password sharing enabled.
+
+If the clipboard changes before the viewer can read the copy you meant, the viewer leaves out the paste.
+A paste from a menu or with the mouse cannot wait.
+
+If the viewer says **Not pasted**, it also leaves out keys you pressed while waiting, such as <kbd>Enter</kbd>.
+This keeps a terminal from running an older command.
+
+- If the text is still on its way or the transfer failed, try pasting again in a moment.
+- If the copy must stay here, paste again to use what the other computer has.
 
 ### What to know
 
-- **After the other computer restarted,** a direct connection puts the text there again, unless something else is on the clipboard by then.
-  Through a JetKVM, copy something else first.
-- **A clipboard that you empty yourself** during a direct connection stays empty.
-- **On GNOME under Wayland,** your computer needs Xwayland for the clipboard, and to paste into the viewer's own fields.
+- <kbd>Shift</kbd>+<kbd>Insert</kbd> also waits on Windows and Linux.
+  A Linux terminal can paste the primary selection, so on Linux or an unknown system the viewer needs confirmation that OS Services sets both selections.
+- If the viewer has no access to a local clipboard, you can still copy and paste on the other computer.
+- If a dictation program puts the previous text back after a paste, that counts as another copy.
+  It replaces whatever was on the other clipboard with plain text.
+- After a restart, a direct connection can put the shared text back if the other clipboard is entirely empty.
+  Through a JetKVM, copy the text again.
+- GNOME needs Xwayland for clipboard sharing.
+  If **Settings** reports that it is missing, install `xwayland` or `xorg-x11-server-Xwayland` on that computer and sign in again.
 
 ## Files
 
