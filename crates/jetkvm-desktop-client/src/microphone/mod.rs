@@ -303,7 +303,7 @@ pub async fn offer(session: &Session) -> Result<Offer, CallError> {
 /// Returns [`CallError`] when the computer cannot add one, or the session ends.
 pub async fn switch(session: &Session, on: bool) -> Result<(), CallError> {
     if session.kind() == Kind::Computer {
-        let enabled = json!({"enabled": on});
+        let enabled = json!({"enabled": on, "notifyEnded": true});
         session.call("guestMicrophoneSet", enabled).await?;
     }
     Ok(())
