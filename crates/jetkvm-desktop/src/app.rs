@@ -1561,6 +1561,13 @@ impl Canvas {
             &adapter,
             playback.acceleration,
         ))?;
+        // A lost device draws nothing more, and wgpu panics once it is polled, for which an event
+        // that closes the app would come too late.
+        // The JetKVM releases what the target holds once it misses the session.
+        device.set_device_lost_callback(|_, message| {
+            tracing::error!(%message, "the graphics device is lost, which ends the app");
+            crate::end(true);
+        });
         let config = graphics::configure(
             runtime,
             &surface,
@@ -1569,13 +1576,6 @@ impl Canvas {
             window.inner_size(),
             playback.tearing,
         )?;
-        // A lost device draws nothing more, and wgpu panics once it is polled, for which an event
-        // that closes the app would come too late.
-        // The JetKVM releases what the target holds once it misses the session.
-        device.set_device_lost_callback(|_, message| {
-            tracing::error!(%message, "the graphics device is lost, which ends the app");
-            crate::end(true);
-        });
         let info = adapter.get_info();
         tracing::info!(
             format = ?config.format,
