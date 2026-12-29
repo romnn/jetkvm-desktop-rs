@@ -659,9 +659,8 @@ async fn answer_pointer(viewer: &mut Viewer, known: bool) -> googletest::Result<
     }
 }
 
-/// The viewer hears how the pointer looks while it draws that, and no longer once a TV has it in the
-/// picture.
-/// One that it cannot read is not known.
+/// The viewer keeps the last reported shape even when a TV asks for the pointer in the video.
+/// An unreadable shape counts as unknown.
 #[gtest]
 #[tokio::test]
 async fn the_look_of_the_pointer_is_followed() -> googletest::Result<()> {
@@ -697,7 +696,7 @@ async fn the_look_of_the_pointer_is_followed() -> googletest::Result<()> {
         answer_pointer(&mut viewer, true)
     );
     assert_that!((drawn?, asked?), eq((true, false)));
-    assert_that!(*pointer.borrow(), eq(&Look::Unknown));
+    assert_that!(*pointer.borrow(), eq(&shape));
     Ok(())
 }
 

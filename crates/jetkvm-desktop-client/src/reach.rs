@@ -63,7 +63,7 @@ impl Span {
 
     /// Reads two positions.
     ///
-    /// The highest bit of each is only set to keep zero bytes out of the video stream.
+    /// Only the lower 15 bits of each word give the position.
     fn new(first: [u8; 2], last: [u8; 2]) -> Self {
         let [first, last] = [first, last].map(|bytes| u16::from_be_bytes(bytes) & ABSOLUTE_MAX);
         Self {

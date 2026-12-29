@@ -1012,8 +1012,8 @@ async fn ask_for_numbers(session: &Session) {
     }
 }
 
-/// Has a computer leave its pointer out of the picture, so that the one of the user's own desktop is
-/// the only one, except while a TV shows the picture, which has no other.
+/// Asks for the pointer in the picture while a TV plays the same video.
+/// Each picture says whether the capture did so.
 async fn draw_pointer(shared: &Shared, session: &Session) {
     if session.kind() != Kind::Computer {
         return;
@@ -2994,11 +2994,10 @@ mod tests {
         Ok(())
     }
 
-    /// The computer leaves its pointer out of the picture once it has one, and draws it again while a TV
-    /// shows that; the window hears how it looks.
+    /// The viewer asks for the pointer in the picture only while a TV plays.
     #[gtest]
     #[tokio::test]
-    async fn only_a_tv_has_the_pointer_in_the_picture() -> googletest::Result<()> {
+    async fn a_tv_needs_the_pointer_in_the_picture() -> googletest::Result<()> {
         let (_jetkvm, mut app, _direct, mut viewer) = beside_a_jetkvm().await?;
         viewer.notify("videoInputState", &report(true, true));
         for (watched, works) in [(false, true), (true, false), (true, true), (false, true)] {
@@ -3107,17 +3106,18 @@ mod tests {
         app.displays.presented(Some(2));
         expect_that!(app.displays.pending(), eq(true));
 
-        // The picture of choice 3 has the same size and reach as the original.
+        // The picture of choice 3 has the same size and reach but leaves the pointer to the viewer.
         let (sets, slice) = KEYFRAME.split_at(PARAMETER_SETS);
         let message = [
             0x4e, 1, 5, 30, 0x6b, 0x1e, 0x0f, 0x5d, 0x52, 0xa7, 0x4c, 0x39, 0x9d, 0x84, 0x2f, 0xc6,
-            0x71, 0xe8, 0x3a, 0x95, 0x80, 0, 0xff, 0xff, 0x80, 0, 0xff, 0xff, 0x80, 74, 0x80, 0,
-            0x80, 3, 0x80,
+            0x71, 0xe8, 0x3a, 0x95, 0, 0, 0xff, 0xff, 0x80, 0, 0xff, 0xff, 0x80, 74, 0x80, 0, 0x80,
+            3, 0x80,
         ];
         let frame = [sets, &message, &[0, 0, 1], slice].concat();
         viewer.send_video(picture(0, &frame, false));
         app.decoded().await?;
         let decoded = app.output.slot.take().or_fail()?;
+        expect_that!(decoded.report.local_pointer, eq(true));
         expect_that!(app.displays.pending(), eq(true));
         app.displays.presented(decoded.report.choice);
         expect_that!(app.displays.pending(), eq(false));

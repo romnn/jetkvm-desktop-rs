@@ -1,7 +1,7 @@
 //! What the system has told of a window, which stays true for whoever has the window next.
 
 use winit::dpi::PhysicalPosition;
-use winit::event::{DeviceId, WindowEvent};
+use winit::event::{DeviceId, ElementState, WindowEvent};
 use winit::keyboard::ModifiersState;
 use winit::window::{Theme, Window};
 
@@ -18,6 +18,8 @@ pub struct Facts {
     pub pointer: Option<PhysicalPosition<f64>>,
     /// Whether the pointer is over it.
     pub is_pointed_at: bool,
+    /// The click that gives focus can itself report a new pointer position before the press.
+    just_focused: bool,
     /// Whether the viewer filled the screen when it last looked.
     was_full: bool,
 }
@@ -32,6 +34,9 @@ impl Facts {
         }
         if let Some(event) = event {
             self.take(event);
+        } else {
+            // A keyboard switch gives focus without a mouse release.
+            self.just_focused = false;
         }
         changed
     }
@@ -40,6 +45,7 @@ impl Facts {
         match event {
             WindowEvent::Focused(is_focused) => {
                 self.is_focused = *is_focused;
+                self.just_focused = *is_focused;
                 if !is_focused {
                     self.modifiers = ModifiersState::empty();
                 }
@@ -47,10 +53,19 @@ impl Facts {
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::Occluded(is_occluded) => self.is_occluded = *is_occluded,
             WindowEvent::CursorMoved { position, .. } => self.pointer = Some(*position),
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                ..
+            } => self.just_focused = false,
             WindowEvent::CursorEntered { .. } => self.is_pointed_at = true,
             WindowEvent::CursorLeft { .. } => self.is_pointed_at = false,
             _ => {}
         }
+    }
+
+    /// With the pointer in the picture, the click that gives focus only positions it.
+    pub fn can_press(&self, local_pointer: bool) -> bool {
+        local_pointer || (self.is_focused && !self.just_focused)
     }
 }
 
@@ -111,6 +126,51 @@ pub fn egui_input(
 mod tests {
     use super::*;
     use googletest::prelude::*;
+    use winit::event::MouseButton;
+
+    /// The press that brings the viewer back from the side window can arrive either side of focus.
+    #[gtest]
+    fn returning_to_a_pointer_in_the_picture_only_moves_it() {
+        let device_id = DeviceId::dummy();
+        let moved = |x| WindowEvent::CursorMoved {
+            device_id,
+            position: PhysicalPosition::new(x, 30.0),
+        };
+        let click = |state| WindowEvent::MouseInput {
+            device_id,
+            state,
+            button: MouseButton::Left,
+        };
+        let mut away = Facts::default();
+        away.take(&WindowEvent::Focused(true));
+        away.take(&moved(20.0));
+        away.follow_viewer(false, None);
+        away.take(&WindowEvent::Focused(false));
+
+        // X11 can repeat the last position and a macOS press can supply a new one.
+        for (focus_first, x) in [(false, 20.0), (true, 20.0), (true, 40.0)] {
+            let mut facts = away;
+            if focus_first {
+                facts.take(&WindowEvent::Focused(true));
+            }
+            facts.take(&moved(x));
+            facts.take(&click(ElementState::Pressed));
+            expect_that!(facts.can_press(false), eq(false));
+            expect_that!(facts.can_press(true), eq(true));
+            if !focus_first {
+                facts.take(&WindowEvent::Focused(true));
+            }
+            facts.take(&click(ElementState::Released));
+            facts.take(&click(ElementState::Pressed));
+            expect_that!(facts.can_press(false), eq(true));
+        }
+
+        // After switching back with the keyboard the user can click without moving the mouse.
+        away.take(&WindowEvent::Focused(true));
+        away.follow_viewer(false, None);
+        away.take(&click(ElementState::Pressed));
+        expect_that!(away.can_press(false), eq(true));
+    }
 
     /// Whoever takes over the window knows what was told of it before, and nothing that the user did there.
     #[gtest]
@@ -136,6 +196,7 @@ mod tests {
             is_occluded: true,
             pointer: Some(position),
             is_pointed_at: true,
+            just_focused: true,
             was_full: false,
         };
         expect_that!(facts, eq(all));

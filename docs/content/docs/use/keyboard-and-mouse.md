@@ -185,12 +185,18 @@ A click or scroll with Alt held still gets Alt first.
 
 ### The pointer
 
-Directly to a Mac, the pointer over the picture is your own, so it does not lag behind your hand.
-It has the shape that it has on the Mac, such as the one for text, and disappears while you type there until you move the mouse.
-A click always lands where you see it.
+On a direct connection, when the other computer can leave the pointer out of the picture, the viewer shows your own pointer.
+It follows your hand immediately and takes its shape from the other computer.
+If it disappears while you type, move the mouse to bring it back.
 
-From other computers, and while a TV shows the picture, the picture has the other computer's pointer in it, a moment behind yours.
-Then too, a click lands at your own one.
+While a TV plays, the other computer puts its pointer in the picture for both screens.
+The viewer hides your own pointer as soon as it shows the first such picture.
+With a JetKVM or OS Services 1.0.0, the pointer is always part of the picture.
+
+The pointer in the picture can lag behind your hand.
+When you click back into the viewer from another window, that first click only moves the pointer.
+Wait for it to catch up before you click again, since clicks land at the current position of your mouse.
+If you switch back with the keyboard, you can click without moving the mouse first.
 
 ### Scrolling
 

@@ -26,6 +26,8 @@
 - **The pointer no longer lags behind the mouse** in a direct connection to a Mac: only your own one is left,
   in the shape that it has on the Mac.
   It takes a newer OS Services than 1.0.0 there; an older one works as before.
+- The viewer no longer shows a second pointer when you connect or when a TV starts or stops playing.
+- When the pointer is in the picture, clicking back into the viewer only moves it. After a keyboard switch, the first click goes through.
 - On a Retina display, the pointer over the picture is as sharp as elsewhere.
 - **Scrolling glides on a computer that is connected directly,** with a touchpad and with a wheel that turns
   in fine steps, also under Wayland, and the momentum that your system gives a touchpad comes along.

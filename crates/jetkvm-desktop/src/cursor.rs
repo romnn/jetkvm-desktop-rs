@@ -1,4 +1,4 @@
-//! The mouse pointer over the picture, in the shape that it has on the target.
+//! The desktop cursor over a picture that leaves the pointer to the viewer.
 //!
 //! It is the one of the user's own desktop, which is where a click made now lands.
 //! So nothing here ever moves it: only its shape comes from the target, and may come late.
@@ -25,6 +25,13 @@ const MOST_PIXELS: u32 = 512;
 /// that is smaller than a point.
 /// Which scale counts there only winit knows, and this fits all of 1 to 4.
 const SIDE_STEP: u32 = 12;
+
+/// What the window shows over the video.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Pointer {
+    Hidden,
+    Local(f64),
+}
 
 /// The cursor of the viewer's window, which egui sets over its panels.
 #[derive(Default)]
@@ -82,10 +89,19 @@ impl Cursor {
         self.hidden = false;
     }
 
+    /// Moving the mouse can reveal a hidden local pointer only on a picture that calls for one.
+    pub fn over_picture(&self, local_pointer: bool, scale: f64) -> Pointer {
+        if local_pointer && !self.hidden {
+            Pointer::Local(scale)
+        } else {
+            Pointer::Hidden
+        }
+    }
+
     /// Gives the window its cursor, after egui has handled the output of a pass with `icon`, which is
     /// `None` when the mouse is elsewhere.
     ///
-    /// Over the picture, `scale` says how large that is drawn.
+    /// Outside the video and over panels, `pointer` is `None`.
     ///
     /// egui sets a cursor only when it wants another one, and this does the same: on Wayland, winit copies
     /// the image each time, and a pass follows every move.
@@ -94,17 +110,17 @@ impl Cursor {
         window: &Window,
         event_loop: &ActiveEventLoop,
         icon: Option<CursorIcon>,
-        scale: Option<f64>,
+        pointer: Option<Pointer>,
     ) {
         if self.egui != icon {
             self.egui = icon;
             self.set = Set::Egui;
         }
-        let wanted = match scale.filter(|_| icon == Some(CursorIcon::Default)) {
-            Some(_) if self.hidden => Set::Hidden,
-            Some(scale) => self
+        let wanted = match pointer.filter(|_| icon == Some(CursorIcon::Default)) {
+            Some(Pointer::Local(scale)) => self
                 .fitted(window, event_loop, scale)
                 .map_or(Set::Egui, Set::Image),
+            Some(Pointer::Hidden) => Set::Hidden,
             None => Set::Egui,
         };
         if wanted == self.set {
@@ -329,6 +345,22 @@ mod tests {
         assert_that!((cursor.hidden, &cursor.image), eq((true, &image)));
         cursor.on_move();
         assert_that!((cursor.hidden, &cursor.image), eq((false, &image)));
+        Ok(())
+    }
+
+    /// A shape can arrive before the first picture without a pointer and outlast it when a TV joins.
+    #[gtest]
+    fn only_the_picture_can_hand_the_pointer_to_the_viewer() -> googletest::Result<()> {
+        let mut cursor = Cursor::default();
+        assert_that!(cursor.over_picture(false, 1.0), eq(Pointer::Hidden));
+        cursor.take(&Look::Shape(half_red()?));
+        assert_that!(cursor.over_picture(false, 1.0), eq(Pointer::Hidden));
+        assert_that!(cursor.over_picture(true, 0.5), eq(Pointer::Local(0.5)));
+        cursor.take(&Look::Hidden);
+        assert_that!(cursor.over_picture(true, 0.5), eq(Pointer::Hidden));
+        cursor.on_move();
+        assert_that!(cursor.over_picture(false, 0.5), eq(Pointer::Hidden));
+        assert_that!(cursor.over_picture(true, 0.5), eq(Pointer::Local(0.5)));
         Ok(())
     }
 
