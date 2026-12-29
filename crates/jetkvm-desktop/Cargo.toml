@@ -25,7 +25,6 @@ egui-wgpu = "0.38.0"
 # All features but `smithay-clipboard`, with which GNOME brings no dropped files, as
 # `wayland_drops.rs` explains.
 egui-winit = { version = "0.38.0", default-features = false, features = [
-  "arboard",
   "links",
   "wayland",
   "x11",

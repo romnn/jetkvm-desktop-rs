@@ -1211,7 +1211,6 @@ impl App {
             &view.window,
             &self.proxy,
             self.snapshot(),
-            #[cfg(target_os = "linux")]
             self.local_clipboard.clone(),
         );
         match opened {
@@ -2160,15 +2159,10 @@ impl App {
         let raw_input = view.fields.take(&view.window);
         let egui = view.egui.clone();
         let mut choice = None;
-        let output = egui.run_pass(raw_input, |context| {
+        let mut output = egui.run_pass(raw_input, |context| {
             choice = self.panels(context, now);
         });
-        #[cfg(target_os = "linux")]
-        let output = {
-            let mut output = output;
-            self.local_clipboard.copy_field(&mut output.platform_output);
-            output
-        };
+        self.local_clipboard.copy_field(&mut output.platform_output);
         // What the viewer asks has the window for itself, also where there is a picture on the other way.
         let picture = self.presented().ok().filter(|_| !self.is_asking());
         Some(Pass {

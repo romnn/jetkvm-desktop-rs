@@ -970,7 +970,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
     #[gtest]
     fn enter_saves_the_text_pasted_into_a_connection_field() -> googletest::Result<()> {
         use crate::clipboard::Pastes;

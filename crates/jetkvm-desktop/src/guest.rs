@@ -1863,6 +1863,43 @@ mod tests {
         }
     }
 
+    /// The fields of every window go through the owner of the clipboard, not through egui's own.
+    #[tokio::test]
+    async fn a_field_pastes_what_another_one_copied() -> googletest::Result<()> {
+        use crate::clipboard::Pastes;
+        use crate::picker::preview::press;
+        use egui::{Event, Key, OutputCommand, PlatformOutput, RawInput};
+
+        let local = Text::new("before");
+        let clipboard = LocalClipboard::with(local.clone(), Handle::current());
+        let mut output = PlatformOutput::default();
+        let copy = OutputCommand::CopyText("device.example".into());
+        output.commands.push(copy);
+        clipboard.copy_field(&mut output);
+
+        let context = egui::Context::default();
+        context.memory_mut(|memory| memory.request_focus(egui::Id::unique("address")));
+        let mut pastes = Pastes::default();
+        let mut input = RawInput {
+            events: vec![press(Key::Paste)],
+            ..RawInput::default()
+        };
+        let woken = Arc::new(tokio::sync::Notify::new());
+        let wake = {
+            let woken = Arc::clone(&woken);
+            move || woken.notify_one()
+        };
+        clipboard.paste_fields(&mut pastes, &context, &mut input, wake.clone());
+        assert_that!(input.events, is_empty());
+        woken.notified().await;
+
+        clipboard.paste_fields(&mut pastes, &context, &mut input, wake);
+        let expected = Event::Paste("device.example".into());
+        assert_that!(input.events, elements_are![eq(&expected)]);
+        assert_that!(local.get(), some(eq("device.example")));
+        Ok(())
+    }
+
     /// The first viewer to present may already be the second computer.
     #[tokio::test]
     async fn a_secret_before_the_first_picture_stays_here() {
