@@ -4,6 +4,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use jetkvm_desktop_client::hid::MouseButtons;
+use jetkvm_desktop_client::state::GuestOs;
 use winit::event::ElementState;
 use winit::keyboard::{KeyCode, ModifiersState};
 
@@ -19,7 +20,7 @@ const PRESS_LIMIT: usize = 256;
 pub(super) struct Capture {
     /// The window size for new presses, or none while finishing earlier presses.
     pub full_screen: Option<bool>,
-    pub media_keys: bool,
+    pub media_key_system: Option<GuestOs>,
     /// Windows owns a press without a captured stroke, including its repeats.
     down: HashMap<Usage, Option<Stroke>>,
     pending: VecDeque<Captured>,
@@ -80,7 +81,7 @@ impl Capture {
                 return owner.is_some();
             }
             let owner = self.full_screen.filter(|_| foreground).and_then(|full| {
-                if !key.supported(self.media_keys)
+                if !key.supported(self.media_key_system)
                     || self.pending.len() >= PRESS_LIMIT
                     || MODIFIERS.iter().any(|&(place, _)| place == code)
                     || held.super_key()
@@ -167,7 +168,7 @@ mod tests {
     fn captured_media_keys_send_one_tap_even_when_held() {
         let mut keys = Keys::default();
         let mut capture = start(&keys);
-        capture.media_keys = true;
+        capture.media_key_system = Some(GuestOs::Linux);
         let mut reports = Vec::new();
         for state in [Pressed, Pressed, Released] {
             let play = event(KeyCode::MediaPlayPause, state, 1);
@@ -184,17 +185,18 @@ mod tests {
     #[gtest]
     fn a_media_key_keeps_its_owner_when_receiver_support_changes() {
         let mut capture = start(&Keys::default());
-        let play = |state| event(KeyCode::MediaPlayPause, state, 1);
-        expect_that!(capture.take(play(Pressed), &[], true), eq(false));
-        capture.media_keys = true;
-        expect_that!(capture.take(play(Pressed), &[], true), eq(false));
-        expect_that!(capture.take(play(Released), &[], true), eq(false));
+        let stop = |state| event(KeyCode::MediaStop, state, 1);
+        capture.media_key_system = Some(GuestOs::MacOs);
+        expect_that!(capture.take(stop(Pressed), &[], true), eq(false));
+        capture.media_key_system = Some(GuestOs::Windows);
+        expect_that!(capture.take(stop(Pressed), &[], true), eq(false));
+        expect_that!(capture.take(stop(Released), &[], true), eq(false));
         expect_that!(capture.has_pending(), eq(false));
 
-        expect_that!(capture.take(play(Pressed), &[], true), eq(true));
-        capture.media_keys = false;
-        expect_that!(capture.take(play(Pressed), &[], true), eq(true));
-        expect_that!(capture.take(play(Released), &[], true), eq(true));
+        expect_that!(capture.take(stop(Pressed), &[], true), eq(true));
+        capture.media_key_system = Some(GuestOs::MacOs);
+        expect_that!(capture.take(stop(Pressed), &[], true), eq(true));
+        expect_that!(capture.take(stop(Released), &[], true), eq(true));
         expect_that!(
             capture.pop(None, None).map(|key| key.state),
             some(eq(Pressed))
@@ -203,7 +205,7 @@ mod tests {
             capture.pop(None, None).map(|key| key.state),
             some(eq(Released))
         );
-        expect_that!(capture.take(play(Pressed), &[], true), eq(false));
+        expect_that!(capture.take(stop(Pressed), &[], true), eq(false));
     }
 
     #[gtest]

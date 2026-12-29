@@ -21,7 +21,7 @@ use jetkvm_desktop_client::pointer;
 use jetkvm_desktop_client::power::Action as PowerAction;
 use jetkvm_desktop_client::reach::Reach;
 use jetkvm_desktop_client::session::{Cipher, Session, Statistics};
-use jetkvm_desktop_client::state::{DeviceState, GuestInput, VideoState};
+use jetkvm_desktop_client::state::{DeviceState, GuestInput, GuestOs, VideoState};
 use jetkvm_desktop_client::system_state::{self, Broker, Feed, SystemState};
 use jetkvm_desktop_video::{GraphicsDevice, Scaling, TooLarge, VideoRenderer, Viewport};
 use tokio::sync::watch;
@@ -784,21 +784,23 @@ impl App {
         self.video_state = video;
         #[cfg(windows)]
         {
-            let media_keys = self.media_keys();
+            let media_key_system = self.media_key_system();
             if let Some(view) = &self.view {
-                view.guard.set_media_keys(media_keys);
+                view.guard.set_media_key_system(media_key_system);
             }
         }
     }
 
-    fn media_keys(&self) -> bool {
-        self.session
+    fn media_key_system(&self) -> Option<GuestOs> {
+        (self
+            .session
             .as_ref()
             .is_some_and(|session| session.kind() == Kind::Computer)
             && self
                 .video_state
                 .guest_input
-                .is_some_and(|input| input.media_keys)
+                .is_some_and(|input| input.media_keys))
+        .then_some(self.video_state.guest_system)
     }
 
     /// Returns which input OS Services takes, which it can say only while it shows a picture: the
@@ -1681,7 +1683,7 @@ impl App {
         {
             return false;
         }
-        let takes_input = self.takes_input() && key.supported(self.media_keys());
+        let takes_input = self.takes_input() && key.supported(self.media_key_system());
         let defer_control = is_full && keymap::COMMAND_IS_CONTROL;
         let reports = self
             .keys
@@ -2836,7 +2838,7 @@ impl App {
         let guard = Guard::new(event_loop, &window, &mut self.tasks, &self.proxy);
         let mut view = View::new(window, shape, facts, canvas, guard);
         #[cfg(windows)]
-        view.guard.set_media_keys(self.media_keys());
+        view.guard.set_media_key_system(self.media_key_system());
         view.shaders = view.video.create_ahead(self.scaling);
         view.request_redraw();
         self.view = Some(view);

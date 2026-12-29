@@ -4,6 +4,7 @@
 //! keyboard layout decides what each key types, as with a real USB keyboard.
 
 use jetkvm_desktop_client::hid::{KeyUsage, MediaKey};
+use jetkvm_desktop_client::state::GuestOs;
 use winit::keyboard::{Key, KeyCode, NamedKey};
 
 cfg_select! {
@@ -64,9 +65,23 @@ impl Usage {
         })
     }
 
-    /// A receiver that takes ordinary keys can still lack the consumer report.
-    pub fn supported(self, media_keys: bool) -> bool {
-        media_keys || matches!(self, Self::Keyboard(_))
+    /// `media_key_system` names the system on a direct connection that accepts consumer reports.
+    pub fn supported(self, media_key_system: Option<GuestOs>) -> bool {
+        match self {
+            Self::Keyboard(_) => true,
+            Self::Consumer(MediaKey::BrightnessUp | MediaKey::BrightnessDown) => {
+                matches!(media_key_system, Some(GuestOs::Linux | GuestOs::MacOs))
+            }
+            Self::Consumer(MediaKey::Stop) => {
+                matches!(media_key_system, Some(GuestOs::Linux | GuestOs::Windows))
+            }
+            Self::Consumer(MediaKey::PlayPause | MediaKey::NextTrack | MediaKey::PreviousTrack) => {
+                matches!(
+                    media_key_system,
+                    Some(GuestOs::Linux | GuestOs::MacOs | GuestOs::Windows)
+                )
+            }
+        }
     }
 }
 
@@ -252,23 +267,35 @@ mod tests {
     use googletest::prelude::*;
 
     #[gtest]
-    fn only_a_receiver_with_consumer_reports_accepts_consumer_usages() -> googletest::Result<()> {
-        for (code, name, expected) in [
-            (Some(KeyCode::MediaPlayPause), NamedKey::MediaPlay, 0xCD),
-            (None, NamedKey::MediaPlayPause, 0xCD),
-            (Some(KeyCode::MediaStop), NamedKey::MediaStop, 0xB7),
+    fn consumer_usages_require_support_on_the_receiving_system() -> googletest::Result<()> {
+        for (code, name, expected, unsupported) in [
+            (
+                Some(KeyCode::MediaPlayPause),
+                NamedKey::MediaPlay,
+                0xCD,
+                None,
+            ),
+            (None, NamedKey::MediaPlayPause, 0xCD, None),
+            (
+                Some(KeyCode::MediaStop),
+                NamedKey::MediaStop,
+                0xB7,
+                Some(GuestOs::MacOs),
+            ),
             (
                 Some(KeyCode::MediaTrackNext),
                 NamedKey::MediaTrackNext,
                 0xB5,
+                None,
             ),
             (
                 Some(KeyCode::MediaTrackPrevious),
                 NamedKey::MediaTrackPrevious,
                 0xB6,
+                None,
             ),
-            (None, NamedKey::BrightnessUp, 0x6F),
-            (None, NamedKey::BrightnessDown, 0x70),
+            (None, NamedKey::BrightnessUp, 0x6F, Some(GuestOs::Windows)),
+            (None, NamedKey::BrightnessDown, 0x70, Some(GuestOs::Windows)),
         ] {
             let (_, key) = resolve(code, &Key::Named(name)).or_fail()?;
             let Usage::Consumer(media) = key else {
@@ -278,8 +305,17 @@ mod tests {
                 jetkvm_desktop_client::hid::ClientMessage::TapMediaKey(media).encode(),
                 eq(&[0x81, 0, expected])
             );
-            expect_that!(key.supported(false), eq(false));
-            expect_that!(key.supported(true), eq(true));
+            expect_that!(key.supported(None), eq(false));
+            expect_that!(key.supported(Some(GuestOs::Unknown)), eq(false));
+            expect_that!(key.supported(Some(GuestOs::Linux)), eq(true));
+            expect_that!(
+                key.supported(Some(GuestOs::MacOs)),
+                eq(unsupported != Some(GuestOs::MacOs))
+            );
+            expect_that!(
+                key.supported(Some(GuestOs::Windows)),
+                eq(unsupported != Some(GuestOs::Windows))
+            );
         }
         for (code, expected) in [
             (KeyCode::AudioVolumeMute, 0x7F),
@@ -288,7 +324,7 @@ mod tests {
         ] {
             let key = Usage::of(code).or_fail()?;
             expect_that!(key, eq(Usage::Keyboard(KeyUsage(expected))));
-            expect_that!(key.supported(false), eq(true));
+            expect_that!(key.supported(None), eq(true));
         }
         expect_that!(resolve(None, &Key::Named(NamedKey::MediaPlay)), none());
         expect_that!(resolve(None, &Key::Named(NamedKey::MediaPause)), none());
