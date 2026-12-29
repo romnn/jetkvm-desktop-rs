@@ -32,7 +32,7 @@ Nobody has used the viewer on [some of these systems]({{< ref "/docs/help/not-tr
 
 - **glibc** 2.30 or newer, which Debian has since version 11 and Ubuntu since 20.04.
 - **To draw the windows:** Vulkan.
-  Without a Vulkan driver, as on an old computer or in a virtual machine, OpenGL 3.3 or OpenGL ES 3.0.
+  Where the graphics card cannot draw with it, as on an old computer or in a virtual machine, OpenGL 3.3 or OpenGL ES 3.0.
   Under Wayland, NVIDIA's OpenGL without its Vulkan driver does not work.
 - **For the sound:** PulseAudio or PipeWire.
 

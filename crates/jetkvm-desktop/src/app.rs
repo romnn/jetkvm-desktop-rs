@@ -36,6 +36,7 @@ use crate::audio::microphone::{Light, Microphone};
 use crate::config::Settings;
 use crate::connection::{self, Answer, Decision, Pending, Status, Why};
 use crate::cursor::Cursor;
+use crate::graphics::Drawing;
 use crate::guest::{self, ClipboardSync, FileDrop, Problem, Refusal, Services, Transfer};
 use crate::hud::Hud;
 use crate::input::ScrollAccumulator;
@@ -74,8 +75,7 @@ const QUIT_TIMEOUT: Duration = Duration::from_secs(2);
 /// The application state across the windows' lifetime.
 pub struct App {
     runtime: tokio::runtime::Handle,
-    /// Creates the windows' surfaces, also again when one is lost.
-    instance: wgpu::Instance,
+    driver: graphics::Driver,
     proxy: EventLoopProxy<UserEvent>,
     route: Route,
     /// Which of the two the user wants.
@@ -176,6 +176,8 @@ pub struct App {
 /// What exists only while the window does.
 struct View {
     window: Arc<Window>,
+    /// Creates the surface again when it is lost.
+    instance: wgpu::Instance,
     /// The side window's device comes from it too.
     adapter: wgpu::Adapter,
     surface: wgpu::Surface<'static>,
@@ -262,7 +264,7 @@ impl Stats {
 impl App {
     pub fn new(
         runtime: tokio::runtime::Handle,
-        instance: wgpu::Instance,
+        driver: graphics::Driver,
         proxy: EventLoopProxy<UserEvent>,
         route: Route,
         preferences: Preferences,
@@ -294,7 +296,7 @@ impl App {
             microphone: Microphone::new(proxy.clone().into(), runtime.clone()),
             inquiry: Inquiry::new(runtime.clone(), proxy.clone().into()),
             runtime,
-            instance,
+            driver,
             proxy,
             has_jetkvm: route.direct.is_some() || route.main.whom == Whom::JetKvm,
             route,
@@ -682,7 +684,7 @@ impl App {
             return;
         };
         let graphics = Graphics {
-            instance: &self.instance,
+            instance: &view.instance,
             adapter: &view.adapter,
         };
         let opened = SideWindow::open(
@@ -1052,7 +1054,7 @@ impl App {
             return;
         }
         if let Some(repair) = view.repair.take()
-            && !view.repair_surface(&self.instance, repair)
+            && !view.repair_surface(repair)
         {
             self.redraw_at = after(SURFACE_RETRY_INTERVAL);
             return;
@@ -1537,6 +1539,7 @@ pub fn present_mode(capabilities: &wgpu::SurfaceCapabilities, tearing: bool) -> 
 /// The window, its surface, and the graphics device it is drawn with.
 struct Canvas {
     window: Arc<Window>,
+    instance: wgpu::Instance,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     adapter: wgpu::Adapter,
@@ -1550,19 +1553,22 @@ impl Canvas {
     fn open(
         event_loop: &ActiveEventLoop,
         runtime: &tokio::runtime::Handle,
-        instance: &wgpu::Instance,
+        driver: &graphics::Driver,
         playback: Playback,
     ) -> color_eyre::eyre::Result<(Self, VideoContext)> {
         let window = Arc::new(
             event_loop.create_window(Window::default_attributes().with_title(crate::NAME))?,
         );
-        let surface = instance.create_surface(Arc::clone(&window))?;
-        let adapter = runtime.block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: Some(&surface),
-            apply_limit_buckets: false,
-        }))?;
+        let Drawing {
+            instance,
+            surface,
+            adapter,
+        } = driver.open(
+            event_loop,
+            runtime,
+            &window,
+            wgpu::PowerPreference::HighPerformance,
+        )?;
         let GraphicsDevice {
             device,
             queue,
@@ -1611,6 +1617,7 @@ impl Canvas {
         };
         let canvas = Self {
             window,
+            instance,
             surface,
             config,
             adapter,
@@ -1626,6 +1633,7 @@ impl View {
     fn new(canvas: Canvas) -> Self {
         let Canvas {
             window,
+            instance,
             surface,
             config,
             adapter,
@@ -1657,6 +1665,7 @@ impl View {
         Self {
             needs_frame_callbacks: graphics::needs_frame_callbacks(&adapter, &window),
             window,
+            instance,
             adapter,
             surface,
             device,
@@ -1721,10 +1730,10 @@ impl View {
 
     /// Configures the surface again, after creating it again when it was lost, and logs how
     /// long that took; returns whether there is a surface to draw on.
-    fn repair_surface(&mut self, instance: &wgpu::Instance, repair: SurfaceRepair) -> bool {
+    fn repair_surface(&mut self, repair: SurfaceRepair) -> bool {
         let replacement = match repair {
             SurfaceRepair::Resized | SurfaceRepair::Outdated => None,
-            SurfaceRepair::Lost => match instance.create_surface(Arc::clone(&self.window)) {
+            SurfaceRepair::Lost => match self.instance.create_surface(Arc::clone(&self.window)) {
                 Ok(surface) => Some(surface),
                 Err(err) => {
                     tracing::warn!(%err, "creating the lost surface again failed");
@@ -1982,7 +1991,7 @@ impl App {
             return Ok(());
         }
         let (canvas, video_context) =
-            Canvas::open(event_loop, &self.runtime, &self.instance, self.playback)?;
+            Canvas::open(event_loop, &self.runtime, &self.driver, self.playback)?;
         // The connection needs no more than the device, so it does not wait for what draws.
         if let Some(broker) = self.broker.take() {
             let options = connection::Options {

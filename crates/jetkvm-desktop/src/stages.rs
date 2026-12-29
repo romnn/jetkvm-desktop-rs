@@ -28,7 +28,7 @@ pub fn run(
         config,
         proxy: event_loop.create_proxy(),
         runtime: runtime.handle().clone(),
-        instance: graphics::instance(event_loop.owned_display_handle(), runtime),
+        driver: graphics::Driver::default(),
     };
     let stage = if let Some(target) = target {
         Stage::View(Box::new(start.viewer(target)?))
@@ -36,7 +36,7 @@ pub fn run(
         Stage::Pick(Box::new(Picker::new(
             config,
             start.runtime.clone(),
-            start.instance.clone(),
+            start.driver.clone(),
             start.proxy.clone(),
         )))
     };
@@ -78,9 +78,9 @@ struct Start<'a> {
     config: &'a Config,
     proxy: EventLoopProxy<UserEvent>,
     runtime: tokio::runtime::Handle,
-    /// The one instance of the graphics driver, for every window but the side window with OpenGL.
+    /// The one graphics driver, for every window but the side window with OpenGL.
     /// On Wayland, NVIDIA's crashes when one instance goes while another begins.
-    instance: wgpu::Instance,
+    driver: graphics::Driver,
 }
 
 struct Viewer {
@@ -101,7 +101,7 @@ impl Start<'_> {
         Ok(Viewer {
             app: App::new(
                 self.runtime.clone(),
-                self.instance.clone(),
+                self.driver.clone(),
                 self.proxy.clone(),
                 route,
                 preferences,

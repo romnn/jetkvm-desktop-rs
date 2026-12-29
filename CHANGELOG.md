@@ -23,6 +23,8 @@
   in the shape that it has on the Mac.
   It takes a newer OS Services than 1.0.0 there; an older one works as before.
 - The picture no longer stutters while the mouse moves, which on X11 with an NVIDIA card showed only every fourth one.
+- **Starts on more computers with Linux:** where Vulkan cannot draw into the window, or only with the processor,
+  the viewer draws with OpenGL on the graphics card.
 - **From a connection that fails back to the list:** below the reason, such as a mistyped name, the viewer
   offers **Choose Another Computer**.
 - `jetkvm-desktop machine terminal` through a JetKVM says which two settings to look at when there is no

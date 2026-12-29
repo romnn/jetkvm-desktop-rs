@@ -1,8 +1,8 @@
-# 29. OpenGL where there is no Vulkan
+# 29. OpenGL where Vulkan cannot draw with the graphics card
 
 **Status:** proposed · **Date:** 2026-12-26
 
-Supersedes, for Linux without Vulkan, that the side window takes its device from the viewer's adapter
+Supersedes, for Linux with OpenGL, that the side window takes its device from the viewer's adapter
 and presents with `Mailbox` ([ADR 21](0021-a-viewer-and-a-side-window.md)), and that all windows
 share one instance of the graphics driver ([ADR 28](0028-machines-are-found-by-asking.md)).
 
@@ -12,6 +12,10 @@ On a Linux computer without a Vulkan driver, such as an old or a virtual one, th
 error, although `wgpu` draws with OpenGL too.
 `wgpu`'s OpenGL presents to a window only if its instance was created with the handle of the window's
 display, which the app did not pass.
+
+A Vulkan driver is no promise either.
+Its device may not present to the window, as with older drivers of NVIDIA under Wayland, on laptops with two
+cards and in virtual machines, or it may run on the processor beside a graphics card that only has OpenGL.
 
 OpenGL in `wgpu` 30 differs from Vulkan in three ways that matter to two windows on two threads:
 
@@ -27,10 +31,16 @@ Covering the viewer hung the app.
 
 ## Decision
 
-- **Linux draws with OpenGL only where Vulkan offers no adapter at all.**
-  The app lists Vulkan's adapters as it starts, one probe more than before, and opens OpenGL only if
-  there are none.
+- **On Linux, the first window chooses between Vulkan and OpenGL,** and only devices that can draw into it
+  count.
+  A graphics card comes before the processor, whichever of the two it has, and Vulkan comes before OpenGL.
+  The app opens OpenGL only if no graphics card draws into the window with Vulkan.
+  Where Vulkan works on the processor, OpenGL takes its place only once it has configured a surface for the
+  window, as a driver can refuse just that.
   Left to choose, `wgpu` would take OpenGL over some Vulkan adapters, such as a virtual GPU's.
+- **Every later window draws with the same driver**, as NVIDIA's crashes under Wayland when one instance goes
+  while another begins.
+- **If neither can draw into the window, the app ends and says what it takes.**
 - **With OpenGL, the side window has an instance of its own**, which gives it its own EGL context and
   lock.
   The picker and the viewer share a thread and an instance, and with Vulkan the side window shares
@@ -61,8 +71,8 @@ Covering the viewer hung the app.
   with NVIDIA's EGL but no Vulkan driver still cannot open a window there until `wgpu` changes that.
 - A video decoder that keeps its pictures on the GPU needs Vulkan, so with OpenGL they pass through
   main memory, from NVDEC, VAAPI or the CPU.
-- On a computer whose only Vulkan driver runs on the CPU, the windows are still drawn by the CPU,
-  even if OpenGL could use the GPU.
+- A graphics card with OpenGL alone draws the windows also where Vulkan runs on the CPU, with the waiting
+  that OpenGL brings.
 - Once `wgpu` can present with OpenGL without waiting, the permission for each frame can go.
 
 ## References
