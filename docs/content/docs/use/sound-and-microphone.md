@@ -21,7 +21,7 @@ At the other computer's sign-in screen, both stay off.
 ## Sound
 
 The viewer plays what the other computer plays, on the default output of your computer.
-It plays about 12 dB quieter than there, so you may have to turn your computer up.
+Through a JetKVM it plays about 12 dB quieter than there, so you may have to turn your computer up.
 
 - **To mute it,** click the speaker in **Metrics** or switch off **Audio** in **Settings**.
   You can mute the viewer before the other computer starts sending sound.
@@ -31,7 +31,8 @@ It plays about 12 dB quieter than there, so you may have to turn your computer u
 
 ### Directly
 
-You hear the other computer in stereo, on any output.
+You hear the other computer in stereo, as loud as it is there and on any output.
+A viewer that shows the computer it runs on plays nothing, as it would hear itself again and again.
 Its own microphone is never sent.
 
 On supported computers, the viewer takes over sound as soon as the direct connection comes into use.

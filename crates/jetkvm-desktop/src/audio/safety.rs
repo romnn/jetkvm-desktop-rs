@@ -95,6 +95,7 @@ impl Guard {
                 },
             })),
             Identity::NoJetkvm => Ok(Self::Nothing),
+            Identity::ThisComputer => Err("this computer would hear itself".into()),
             Identity::Unknown => Err("the device's USB identity could not be read".into()),
         }
     }

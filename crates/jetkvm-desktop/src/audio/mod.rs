@@ -78,8 +78,10 @@ pub async fn identity(session: &Session) -> Identity {
         .inspect_err(
             |err| tracing::warn!(reason = %error_chain(err), "reading the USB identity failed"),
         )
-        .map_or(Identity::Unknown, |usb| {
-            usb.map_or(Identity::NoJetkvm, Identity::Usb)
+        .map_or(Identity::Unknown, |usb| match usb {
+            Some(usb) => Identity::Usb(usb),
+            None if session.is_this_computer() => Identity::ThisComputer,
+            None => Identity::NoJetkvm,
         })
 }
 
@@ -90,6 +92,8 @@ pub enum Identity {
     Usb(UsbIdentity),
     /// Nothing, as it says: it is a computer the app is connected to directly.
     NoJetkvm,
+    /// The computer the app runs on, which would hear itself again and again.
+    ThisComputer,
     /// That could not be read.
     Unknown,
 }

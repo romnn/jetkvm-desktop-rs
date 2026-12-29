@@ -271,8 +271,11 @@ impl Player<'_> {
         let default = system.default_output().map_err(|err| format!("{err:#}"))?;
         let muted = self.muted.load(Ordering::Relaxed);
         let endpoint = safety::select(default, guard)?;
-        let (playout, feed) = Playout::new(codec, endpoint.endpoint().rate, muted, now)
+        let (playout, mut feed) = Playout::new(codec, endpoint.endpoint().rate, muted, now)
             .map_err(|err| format!("could not set up audio conversion: {err}"))?;
+        if let Guard::Nothing = guard {
+            feed.gain = 1.0;
+        }
         let stream = system
             .open(&endpoint, feed)
             .map_err(|err| format!("{err:#}"))?;
