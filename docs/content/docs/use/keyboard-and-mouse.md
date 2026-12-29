@@ -267,6 +267,13 @@ This happens with a JetKVM, a Linux computer with X11 or OS Services 1.0.0 and e
 If the other computer runs Linux, turning on natural scrolling for its mouse reverses the direction again.
 A few Windows programs ignore scrolls of less than one notch.
 
+### With a touchscreen
+
+On Linux and Windows, tap the picture to click the other computer.
+Move one finger to drag from where it touched down, or hold it still for half a second to right-click.
+Move two fingers together to scroll.
+These gestures work over a direct connection and through a JetKVM.
+
 ### From a Mac
 
 <kbd>Command</kbd> is the other computer's <kbd>Ctrl</kbd>, and <kbd>Control</kbd> is its Windows or Super key.
