@@ -16,6 +16,7 @@ use jetkvm_desktop_client::guest::{
 };
 use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage};
 use jetkvm_desktop_client::microphone::{self, Offer, Voice, VoiceCodec, VoicePacket};
+use jetkvm_desktop_client::numbers;
 use jetkvm_desktop_client::pairing::KeyPair;
 use jetkvm_desktop_client::pointer::{self, Look, Shape};
 use jetkvm_desktop_client::rpc::RpcError;
@@ -984,5 +985,99 @@ async fn a_silent_computer_is_given_up() -> googletest::Result<()> {
     // Its last word came a quarter of a second before, or longer on a busy machine.
     expect_that!(silent_since.elapsed(), gt(Duration::from_secs(1)));
     expect_that!(to_jetkvm.events.try_recv().is_err(), eq(true));
+    Ok(())
+}
+
+async fn request_for_numbers(viewer: &mut Viewer) -> googletest::Result<Call> {
+    within(async {
+        loop {
+            if let Event::Call(call) = viewer.next().await.or_fail()? {
+                assert_that!(call.method(), eq("guestNumbers"));
+                return Ok(call);
+            }
+        }
+    })
+    .await?
+}
+
+/// The computer may supply other numbers alongside the load or miss a reading.
+#[gtest]
+#[tokio::test]
+async fn the_load_of_the_computer_is_followed() -> googletest::Result<()> {
+    let mut device = Device::start(computer()).await?;
+    let (client, mut viewer) = session(&mut device).await?;
+    let mut told = client.session.load();
+    assert_that!(*told.borrow_and_update(), none());
+    let readings = async {
+        for (report, share) in [
+            (json!({"load": 0.25}), 0.25),
+            (json!({"load": 1, "of-a-later-one": 7}), 1.0),
+        ] {
+            request_for_numbers(&mut viewer).await?.succeed(&report);
+            within(told.changed()).await??;
+            let load = told.borrow_and_update().or_fail()?;
+            assert_that!(load.at(Instant::now()), some(eq(share)));
+        }
+        request_for_numbers(&mut viewer)
+            .await?
+            .succeed(&json!({"load": null}));
+        let _next = request_for_numbers(&mut viewer).await?;
+        expect_that!(told.has_changed()?, eq(false));
+        Ok(())
+    };
+    tokio::select! {
+        result = readings => result,
+        done = numbers::follow(&client.session) => fail!("stopped asking for the load: {done:?}"),
+    }
+}
+
+/// A reliable answer can spend seconds in transit while video keeps coming.
+#[gtest]
+#[tokio::test]
+async fn a_delayed_load_never_reaches_the_window() -> googletest::Result<()> {
+    let mut device = Device::start(computer()).await?;
+    let (client, mut viewer) = session(&mut device).await?;
+    let mut told = client.session.load();
+    let delayed = async {
+        let late = request_for_numbers(&mut viewer).await?;
+        for frame in 0..7 {
+            viewer.send_video(VideoFrame {
+                time_90khz: frame * 45_000,
+                data: Arc::from([0, 0, 0, 1, 0x26, 1, 0xaf]),
+                loses_last_packet: false,
+            });
+            let another =
+                tokio::time::timeout(Duration::from_millis(500), request_for_numbers(&mut viewer))
+                    .await;
+            assert_that!(another.is_err(), eq(true));
+        }
+        assert_that!(client.video.try_iter().count(), gt(1));
+        late.succeed(&json!({"load": 0.97}));
+        let next = request_for_numbers(&mut viewer).await?;
+        assert_that!(*told.borrow_and_update(), none());
+        next.succeed(&json!({"load": 0.07}));
+        within(told.changed()).await??;
+        let load = told.borrow_and_update().or_fail()?;
+        expect_that!(load.at(Instant::now()), some(eq(0.07)));
+        Ok(())
+    };
+    tokio::select! {
+        result = delayed => result,
+        done = numbers::follow(&client.session) => fail!("stopped asking for the load: {done:?}"),
+    }
+}
+
+/// OS Services 1.0.0 does not know the call, and the session goes on without the numbers.
+#[gtest]
+#[tokio::test]
+async fn an_older_computer_tells_no_numbers() -> googletest::Result<()> {
+    let mut device = Device::start(computer()).await?;
+    let (client, mut viewer) = session(&mut device).await?;
+    let (ended, refused) = tokio::join!(within(numbers::follow(&client.session)), async {
+        request_for_numbers(&mut viewer).await.map(drop)
+    });
+    refused?;
+    ended??;
+    assert_that!(*client.session.load().borrow(), none());
     Ok(())
 }

@@ -80,7 +80,7 @@ pub struct VideoState {
     pub width: u32,
     /// The picture's height in pixels, `0` while there is none.
     pub height: u32,
-    /// The source frame rate, `0` when the device names none, as OS Services itself does.
+    /// The source frame rate, `0` when the device names none, as OS Services 1.0.0 itself does.
     pub fps: f64,
     /// Where the picture comes from: `physical` for HDMI capture, `guest` for OS Services,
     /// or a `switching_to_*` state between the two.

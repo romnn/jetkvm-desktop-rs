@@ -23,6 +23,7 @@ use jetkvm_desktop_client::guest::{
 };
 use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage, MouseButtons};
 use jetkvm_desktop_client::message::Message;
+use jetkvm_desktop_client::numbers;
 use jetkvm_desktop_client::reach::Reach;
 use jetkvm_desktop_client::session::{
     Acquaintance, CallError, Cipher, ConnectError, Destination, EncodedFrame, Expected,
@@ -120,6 +121,7 @@ fn session(scene: &mut Scene, viewer: &mut Option<Viewer>) -> Result<(), Verdict
     scene.show(second)?;
     viewer.wait_for_picture(second)?;
     viewer.wait_for_offers()?;
+    viewer.wait_for_numbers()?;
     scene.wait_for_input()?;
     use_input(scene, viewer)?;
     exchange(scene, viewer)
@@ -504,6 +506,37 @@ impl Viewer {
             match offered.await {
                 Ok(_) => Ok(()),
                 Err(_) => Err(Failed("the session ended before the keys".into())),
+            }
+        })
+    }
+
+    /// Checks the rate and CPU usage together while both are current.
+    fn wait_for_numbers(&self) -> Result<(), Verdict> {
+        let state = self.session.device_state();
+        let mut told = self.session.load();
+        self.wait_for("the rate of the monitor and the load", async {
+            let readings = numbers::follow(&self.session);
+            tokio::pin!(readings);
+            loop {
+                tokio::select! {
+                    done = &mut readings => {
+                        done.map_err(|err| Failed(err.to_string()))?;
+                        tracing::info!("this OS Services tells no numbers");
+                        return Ok(());
+                    }
+                    changed = told.changed() => changed.map_err(|err| Failed(err.to_string()))?,
+                }
+                let rate = state.borrow().video.frame_rate();
+                let load = told
+                    .borrow_and_update()
+                    .and_then(|load| load.at(Instant::now()));
+                if let (Some(rate), Some(load)) = (rate, load) {
+                    tracing::info!(rate, load, "OS Services tells its numbers");
+                    if !(0.0..=1.0).contains(&load) {
+                        return Err(Failed(format!("the load is no share: {load:?}")));
+                    }
+                    return Ok(());
+                }
             }
         })
     }

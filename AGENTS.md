@@ -69,7 +69,7 @@ does and fails on a link to a page that does not exist.
 
 - `cargo run --example probe -p jetkvm-desktop-client -- <address>` connects, records a few
   seconds of video, counts the audio packets beside it without playing them, and prints the
-  device's video state.
+  device's video state, and the refresh rate and the load of a computer.
 - `cargo run --example guest -p jetkvm-desktop-client -- <address>` exercises OS Services end to
   end.
   It replaces the target's clipboard for a moment, runs a command in a terminal, and saves a test

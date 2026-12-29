@@ -56,6 +56,8 @@ pub enum State {
     ThroughJetkvm,
     /// The same with an OS Services that does not say how long it encodes.
     OlderService,
+    /// Directly connected to such an OS Services, which does not say how busy the computer is either.
+    OlderServiceDirect,
     /// The pictures come more than a second late.
     Late,
     /// The JetKVM captures the picture from HDMI, and is too hot.
@@ -65,12 +67,13 @@ pub enum State {
 }
 
 /// The states besides the normal one that the first tab is drawn in.
-const TROUBLES: [(&str, State); 11] = [
+const TROUBLES: [(&str, State); 12] = [
     ("far", State::Far),
     ("slow-target", State::Slow(Part::Encode)),
     ("bad-target", State::Bad(Part::Encode)),
     ("through-jetkvm", State::ThroughJetkvm),
     ("older-service", State::OlderService),
+    ("older-service-direct", State::OlderServiceDirect),
     ("slow-network", State::Slow(Part::Network)),
     ("bad-network", State::Bad(Part::Network)),
     ("overheating", State::Overheating),
@@ -89,17 +92,17 @@ fn tv(name: &str) -> Tv {
 /// Half a minute of measurements from `start` on, the last half of them in `state`.
 fn history(state: State, start: Instant) -> History {
     let mut history = History::default();
+    let known = !matches!(
+        state,
+        State::OlderService | State::OlderServiceDirect | State::Overheating
+    );
+    let tells_load = tells_load(state);
     for second in 1..=36_u32 {
         let age = 36 - second;
         // Something moves on the target's screen now and then.
         let busy = ((f64::from(age) * 0.53).sin() * (f64::from(age) * 0.19).cos()).max(0.0);
         // What each end has to do besides.
         let working = (f64::from(age) * 0.47 + 2.0 * (f64::from(age) * 0.29).sin()).sin();
-        let through_jetkvm = matches!(
-            state,
-            State::ThroughJetkvm | State::OlderService | State::Overheating
-        );
-        let known = !matches!(state, State::OlderService | State::Overheating);
         let state = if age < 16 { state } else { State::Normal };
         let strain = |part| match state {
             State::Slow(slow) if slow == part => 0.4,
@@ -126,10 +129,10 @@ fn history(state: State, start: Instant) -> History {
             temperature: Some(52.0 + busy + hot * 31.0),
             memory: Some(56.0),
             cpu: Some(5.0 + 3.0 * busy + slow_client * 60.0),
+            target_load: tells_load
+                .then_some(14.0 + 4.0 * working + 12.0 * busy + slow_target * 66.0),
             dropped: Some(slow_client * 24.0),
             shown: Some(60.0 - 14.0 * slow_network - 26.0 * slow_client - 32.0 * slow_target),
-            // Only a JetKVM tells the rate.
-            sent: through_jetkvm.then_some(60.0),
         };
         let values = if state == State::Disconnected {
             Values::default()
@@ -139,6 +142,11 @@ fn history(state: State, start: Instant) -> History {
         history.push(start + Duration::from_secs(second.into()), values);
     }
     history
+}
+
+/// Whether the computer says how busy it is in `state`, which takes a direct connection.
+fn tells_load(state: State) -> bool {
+    state != State::OlderServiceDirect && !matches!(path(state).jetkvm, Some(Jetkvm::OnTheWay(_)))
 }
 
 /// Connected over a tailnet and the internet, with a picture.
@@ -163,7 +171,12 @@ fn path(state: State) -> Way {
         State::Overheating => (HDMI, SHOWN),
         State::Disconnected => (UNKNOWN, Link::Disconnected),
         State::WithoutJetkvm => (None, SHOWN),
-        State::Normal | State::Far | State::Slow(_) | State::Bad(_) | State::Late => (READY, SHOWN),
+        State::Normal
+        | State::OlderServiceDirect
+        | State::Far
+        | State::Slow(_)
+        | State::Bad(_)
+        | State::Late => (READY, SHOWN),
     };
     Way { jetkvm, link }
 }
@@ -219,6 +232,7 @@ pub(super) fn paths(start: Instant) -> Vec<(&'static str, Snapshot)> {
             snapshot.stream = Stream::Picture(Picture {
                 name: "1080p via HDMI".into(),
                 format: "1920 × 1080, 60 Hz, H.264".into(),
+                rate: Some("60".into()),
             });
         }
         (what, snapshot)
@@ -296,10 +310,15 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
                     _ => "4K direct",
                 }
                 .into(),
-                format: if state == State::WithoutJetkvm {
-                    "3840 × 2160, H.265".into()
-                } else {
-                    "3840 × 2160, 60 Hz, H.265".into()
+                format: match state {
+                    State::OlderServiceDirect | State::WithoutJetkvm => "3840 × 2160, H.265",
+                    _ => "3840 × 2160, 60 Hz, H.265",
+                }
+                .into(),
+                // The screen of the one without a JetKVM changes its rate by itself.
+                rate: match state {
+                    State::OlderServiceDirect | State::WithoutJetkvm => None,
+                    _ => Some("60".into()),
                 },
             })
         } else {
@@ -335,6 +354,7 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         decoder: Some("vulkan"),
         address: "192.168.1.50".into(),
         has_jetkvm: state != State::WithoutJetkvm,
+        tells_load: tells_load(state),
         path: path(state),
         ways: None,
         device_problem: None,
@@ -525,7 +545,8 @@ fn draw_the_side_window() -> eyre::Result<()> {
     std::fs::create_dir_all(&directory)?;
     let gpu = Gpu::new(wgpu::Features::empty())?;
     let start = Instant::now();
-    let tab = |x| pos2(x, f32::from(HEADER) + 22.0);
+    let below_header = |x, y| pos2(x, f32::from(HEADER) + y);
+    let tab = |x| below_header(x, 22.0);
     let (power, settings) = (tab(156.0), tab(250.0));
     let normal = snapshot(State::Normal, start);
     let on_tv = |change: fn(&mut TvStatus)| {
@@ -585,6 +606,7 @@ fn draw_the_side_window() -> eyre::Result<()> {
         for (what, state) in TROUBLES {
             write(what, &[], &snapshot(state, start))?;
         }
+        write("computer-load", &[below_header(106.0, 474.0)], &normal)?;
         write("power", &[power], &normal)?;
         write("settings", &[settings], &normal)?;
         let taken = without_direct(&normal, "Another client took over the device.");

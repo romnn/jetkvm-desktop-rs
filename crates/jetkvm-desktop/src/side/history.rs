@@ -39,12 +39,12 @@ pub enum Metric {
     Memory,
     /// This process's share of the computer's processor time, in %.
     Cpu,
+    /// The share of all processor cores of the target in use, in %.
+    TargetLoad,
     /// The frames received and never shown, per second.
     Dropped,
     /// The frames shown per second.
     Shown,
-    /// The frames the target's picture has per second.
-    Sent,
 }
 
 /// One measurement of every metric, `None` where there was nothing to measure.
@@ -63,9 +63,9 @@ pub struct Values {
     pub temperature: Option<f64>,
     pub memory: Option<f64>,
     pub cpu: Option<f64>,
+    pub target_load: Option<f64>,
     pub dropped: Option<f64>,
     pub shown: Option<f64>,
-    pub sent: Option<f64>,
 }
 
 impl Values {
@@ -80,9 +80,9 @@ impl Values {
             Metric::Temperature => self.temperature,
             Metric::Memory => self.memory,
             Metric::Cpu => self.cpu,
+            Metric::TargetLoad => self.target_load,
             Metric::Dropped => self.dropped,
             Metric::Shown => self.shown,
-            Metric::Sent => self.sent,
         }
     }
 }

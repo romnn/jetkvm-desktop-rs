@@ -15,7 +15,7 @@ use super::diagram::{self, Diagram, Scene};
 use super::graph;
 use super::history::{History, Metric, Values};
 use super::path::{Cable, Encoder, Flow, Jetkvm, Link, Path};
-use super::snapshot::{Snapshot, Stream};
+use super::snapshot::{Picture, Snapshot, Stream};
 use super::theme::{Face, Palette, ink_on, mix};
 use super::view::{MARGIN, SMALL, TEXT, write, write_dotted, write_job, write_number};
 use crate::audio::microphone::Light;
@@ -75,17 +75,25 @@ enum Owner {
     Viewer,
 }
 
-/// The sections of the tab, those of the computer and the JetKVM only where these have numbers.
-const SECTIONS: [Section; 4] = [
-    Section {
-        owner: Owner::Computer,
-        metrics: &[Metric::Part(Part::Encode)],
-    },
-    Section {
-        owner: Owner::Device,
-        metrics: &[Metric::Load, Metric::Temperature, Metric::Memory],
-    },
-    Section {
+fn sections(snapshot: &Snapshot) -> Vec<Section> {
+    let mut sections = Vec::with_capacity(4);
+    if snapshot.path.encoder() == Some(Encoder::Computer) {
+        sections.push(Section {
+            owner: Owner::Computer,
+            metrics: if snapshot.tells_load {
+                &[Metric::Part(Part::Encode), Metric::TargetLoad]
+            } else {
+                &[Metric::Part(Part::Encode)]
+            },
+        });
+    }
+    if snapshot.has_jetkvm {
+        sections.push(Section {
+            owner: Owner::Device,
+            metrics: &[Metric::Load, Metric::Temperature, Metric::Memory],
+        });
+    }
+    sections.push(Section {
         owner: Owner::Network,
         metrics: &[
             Metric::Bitrate,
@@ -93,12 +101,13 @@ const SECTIONS: [Section; 4] = [
             Metric::Jitter,
             Metric::Loss,
         ],
-    },
-    Section {
+    });
+    sections.push(Section {
         owner: Owner::Viewer,
         metrics: &[Metric::Part(Part::Decode), Metric::Cpu, Metric::Dropped],
-    },
-];
+    });
+    sections
+}
 
 /// How a metric is written and graphed.
 struct Scale {
@@ -148,8 +157,12 @@ fn scale(metric: Metric) -> Scale {
         },
         Metric::Memory => scale("Memory", "%", 90.0),
         Metric::Cpu => scale("CPU", "%", 50.0),
+        Metric::TargetLoad => Scale {
+            top: 100.0,
+            ..scale("CPU", "%", 90.0)
+        },
         Metric::Dropped => scale("Dropped", "/s", 1.0),
-        Metric::Shown | Metric::Sent => scale("Frames", " fps", f64::INFINITY),
+        Metric::Shown => scale("Frames", " fps", f64::INFINITY),
     }
 }
 
@@ -191,6 +204,11 @@ struct Frame<'a> {
 }
 
 impl Metrics {
+    /// A session can change while another tab is open.
+    pub fn clear_counters(&mut self) {
+        self.numbers.clear();
+    }
+
     /// Draws the tab, at least as tall as the `visible` part of the window.
     pub fn show(
         &mut self,
@@ -208,12 +226,7 @@ impl Metrics {
             live: snapshot.history.live(),
             shown: snapshot.history.shown(now),
         };
-        let has = |section: &&Section| match section.owner {
-            Owner::Computer => snapshot.path.encoder() == Some(Encoder::Computer),
-            Owner::Device => snapshot.has_jetkvm,
-            Owner::Network | Owner::Viewer => true,
-        };
-        let sections: Vec<_> = SECTIONS.iter().filter(has).collect();
+        let sections = sections(snapshot);
         let count: f32 = sections.iter().map(|_| 1.0).sum();
         let least = HERO
             + PATH
@@ -285,17 +298,21 @@ impl Metrics {
                 Owner::Network => "Network",
                 Owner::Viewer => diagram::HERE,
             };
-            self.section(&mut frame, rect, section, name, color, problem);
+            self.section(&mut frame, rect, &section, name, color, problem);
         }
     }
 
     /// Moves each number towards its goal and schedules the next step.
-    fn measure(&mut self, frame: &Frame<'_>, sections: &[&Section]) {
+    fn measure(&mut self, frame: &Frame<'_>, sections: &[Section]) {
         let Frame { history, now, .. } = *frame;
         let counts_encode = frame.live.is_some_and(|latency| latency.encode.is_some());
-        // Neither counts on from the other, which would show the one under the other's name.
-        self.numbers.remove(&Number::Latency {
-            counts_encode: !counts_encode,
+        // A number that returns starts at its new value, even if it has the same name.
+        self.numbers.retain(|number, _| match number {
+            Number::Latency { counts_encode: was } => *was == counts_encode,
+            Number::Average(_) | Number::Live(Metric::Shown) => true,
+            Number::Live(metric) => sections
+                .iter()
+                .any(|section| section.metrics.contains(metric)),
         });
         let mut update = |number| {
             let counter = self.numbers.entry(number).or_default();
@@ -324,7 +341,6 @@ impl Metrics {
             }
         }
         update(Number::Live(Metric::Shown));
-        update(Number::Live(Metric::Sent));
         update(Number::Latency { counts_encode });
         for &part in Part::VARIANTS {
             update(Number::Average(part));
@@ -382,7 +398,7 @@ impl Metrics {
                     };
                     line(below, text, color);
                 }
-                self.frames(ui, pos2(right, below), palette);
+                self.frames(ui, pos2(right, below), picture, palette);
             }
             Stream::Absent(absence) => {
                 let ink = match snapshot.path.link {
@@ -464,18 +480,17 @@ impl Metrics {
         );
     }
 
-    /// The frames shown, of those the target's picture has where that is known, right-aligned at
-    /// `position`.
-    fn frames(&self, ui: &Ui, position: egui::Pos2, palette: &Palette) {
+    /// Shows the measured frame rate beside the screen's refresh rate, right-aligned at `position`.
+    /// A change of display mode takes effect at once.
+    fn frames(&self, ui: &Ui, position: egui::Pos2, picture: &Picture, palette: &Palette) {
         let mut job = LayoutJob::default();
         let number = Face::Number.format(TEXT, palette.quiet);
         let word = Face::Regular.format(TEXT, palette.quiet);
         let (shown, _) = self.text(Number::Live(Metric::Shown), "");
         job.append(&shown, 0.0, number.clone());
-        let sent = self.numbers.get(&Number::Live(Metric::Sent));
-        if let Some(sent) = sent.and_then(Counter::text) {
+        if let Some(rate) = &picture.rate {
             job.append(" of ", 0.0, word.clone());
-            job.append(&sent, 0.0, number);
+            job.append(rate, 0.0, number);
         }
         job.append(" fps", 0.0, word);
         let galley = ui.painter().layout_job(job);
@@ -612,7 +627,10 @@ impl Metrics {
             let number = self.numbers.get(&Number::Live(metric));
             bad.map(Metric::Part) == Some(metric) || worries(metric, number.and_then(Counter::goal))
         };
-        let mut chosen = self.picked.get(&section.owner).copied().or_else(|| {
+        let picked = self.picked.get(&section.owner).copied();
+        // The new session may lack the metric picked in the previous one.
+        let picked = picked.filter(|metric| section.metrics.contains(metric));
+        let mut chosen = picked.or_else(|| {
             section
                 .metrics
                 .iter()
@@ -660,6 +678,8 @@ impl Metrics {
             );
         }
         let graph = Rect::from_min_max(pos2(rect.left(), rect.top() + SECTION), rect.max);
+        // A missing encode time leaves the CPU graph available.
+        let problem = problem.filter(|_| chosen != Some(Metric::TargetLoad));
         if let Some(problem) = problem {
             let font = Face::Regular.format(SMALL, palette.ink).font_id;
             let width = rect.width() - 2.0 * MARGIN;

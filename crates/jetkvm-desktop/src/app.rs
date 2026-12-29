@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_client::hid::{ClientMessage, Modifiers, MouseButtons};
+use jetkvm_desktop_client::numbers::Load;
 use jetkvm_desktop_client::pairing::PublicKey;
 use jetkvm_desktop_client::pointer;
 use jetkvm_desktop_client::power::{Action as PowerAction, Offer};
@@ -679,16 +680,22 @@ impl App {
                     .and_then(SystemState::memory)
                     .map(|memory| memory.share() * 100.0),
                 cpu: measurement.cpu.map(|share| share * 100.0),
+                target_load: self
+                    .target_load()
+                    .and_then(|load| load.at(measurement.taken))
+                    .map(|share| share * 100.0),
                 dropped: [rates.dropped, rates.skipped, rates.replaced]
                     .into_iter()
                     .sum(),
                 shown: rates.shown.filter(|_| self.video_state.ready),
-                sent: self
-                    .video_state
-                    .frame_rate()
-                    .filter(|_| self.video_state.ready),
             },
         );
+    }
+
+    /// Returns how busy the target last said it is, which only a computer with a new enough OS
+    /// Services says.
+    fn target_load(&self) -> Option<Load> {
+        *self.session.as_ref()?.load().borrow()
     }
 
     /// Returns the picture that the viewer shows, or why it shows none.
@@ -780,6 +787,7 @@ impl App {
                 Ok(report) => Stream::Picture(Picture::of(path, &report, &self.video_state)),
                 Err(absence) => Stream::Absent(absence),
             },
+            tells_load: self.target_load().is_some(),
             machine: self.machine.controls(),
             services: self
                 .session
