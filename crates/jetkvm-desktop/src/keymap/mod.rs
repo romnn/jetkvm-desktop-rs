@@ -1,10 +1,10 @@
-//! Maps winit's physical keys to USB HID keyboard usages.
+//! Maps winit keys to USB keyboard and consumer usages.
 //!
 //! Physical keys name positions on the keyboard, not characters, so the target's own
 //! keyboard layout decides what each key types, as with a real USB keyboard.
 
-use jetkvm_desktop_client::hid::KeyUsage;
-use winit::keyboard::KeyCode;
+use jetkvm_desktop_client::hid::{KeyUsage, MediaKey};
+use winit::keyboard::{Key, KeyCode, NamedKey};
 
 cfg_select! {
     target_os = "macos" => {
@@ -39,6 +39,61 @@ cfg_select! {
 ///
 /// winit reports Command as Super.
 pub const COMMAND_IS_CONTROL: bool = cfg!(target_os = "macos");
+
+/// The two USB pages have overlapping usage numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Usage {
+    Keyboard(KeyUsage),
+    Consumer(MediaKey),
+}
+
+impl From<KeyUsage> for Usage {
+    fn from(key: KeyUsage) -> Self {
+        Self::Keyboard(key)
+    }
+}
+
+impl Usage {
+    pub fn of(code: KeyCode) -> Option<Self> {
+        Some(match code {
+            KeyCode::MediaPlayPause => Self::Consumer(MediaKey::PlayPause),
+            KeyCode::MediaStop => Self::Consumer(MediaKey::Stop),
+            KeyCode::MediaTrackNext => Self::Consumer(MediaKey::NextTrack),
+            KeyCode::MediaTrackPrevious => Self::Consumer(MediaKey::PreviousTrack),
+            _ => Self::Keyboard(usage(code)?),
+        })
+    }
+
+    /// A receiver that takes ordinary keys can still lack the consumer report.
+    pub fn supported(self, media_keys: bool) -> bool {
+        media_keys || matches!(self, Self::Keyboard(_))
+    }
+}
+
+/// winit has no physical key code for brightness and sometimes reports a media key only by name.
+pub fn resolve(code: Option<KeyCode>, logical: &Key) -> Option<(Option<KeyCode>, Usage)> {
+    if let Some(code) = code
+        && let Some(key) = Usage::of(code)
+    {
+        return Some((Some(code), key));
+    }
+    let Key::Named(name) = logical else {
+        return None;
+    };
+    let code = match name {
+        NamedKey::BrightnessUp => return Some((None, Usage::Consumer(MediaKey::BrightnessUp))),
+        NamedKey::BrightnessDown => return Some((None, Usage::Consumer(MediaKey::BrightnessDown))),
+        NamedKey::MediaPlayPause => KeyCode::MediaPlayPause,
+        NamedKey::MediaStop => KeyCode::MediaStop,
+        NamedKey::MediaTrackNext => KeyCode::MediaTrackNext,
+        NamedKey::MediaTrackPrevious => KeyCode::MediaTrackPrevious,
+        NamedKey::AudioVolumeUp => KeyCode::AudioVolumeUp,
+        NamedKey::AudioVolumeDown => KeyCode::AudioVolumeDown,
+        NamedKey::AudioVolumeMute => KeyCode::AudioVolumeMute,
+        _ => return None,
+    };
+    Some((Some(code), Usage::of(code)?))
+}
 
 /// Returns the HID usage (page 7) of `key`, or `None` for keys a USB keyboard lacks.
 ///
@@ -195,6 +250,50 @@ pub fn usage(key: KeyCode) -> Option<KeyUsage> {
 mod tests {
     use super::*;
     use googletest::prelude::*;
+
+    #[gtest]
+    fn only_a_receiver_with_consumer_reports_accepts_consumer_usages() -> googletest::Result<()> {
+        for (code, name, expected) in [
+            (Some(KeyCode::MediaPlayPause), NamedKey::MediaPlay, 0xCD),
+            (None, NamedKey::MediaPlayPause, 0xCD),
+            (Some(KeyCode::MediaStop), NamedKey::MediaStop, 0xB7),
+            (
+                Some(KeyCode::MediaTrackNext),
+                NamedKey::MediaTrackNext,
+                0xB5,
+            ),
+            (
+                Some(KeyCode::MediaTrackPrevious),
+                NamedKey::MediaTrackPrevious,
+                0xB6,
+            ),
+            (None, NamedKey::BrightnessUp, 0x6F),
+            (None, NamedKey::BrightnessDown, 0x70),
+        ] {
+            let (_, key) = resolve(code, &Key::Named(name)).or_fail()?;
+            let Usage::Consumer(media) = key else {
+                return fail!("expected consumer usage for {name:?}");
+            };
+            expect_that!(
+                jetkvm_desktop_client::hid::ClientMessage::TapMediaKey(media).encode(),
+                eq(&[0x81, 0, expected])
+            );
+            expect_that!(key.supported(false), eq(false));
+            expect_that!(key.supported(true), eq(true));
+        }
+        for (code, expected) in [
+            (KeyCode::AudioVolumeMute, 0x7F),
+            (KeyCode::AudioVolumeUp, 0x80),
+            (KeyCode::AudioVolumeDown, 0x81),
+        ] {
+            let key = Usage::of(code).or_fail()?;
+            expect_that!(key, eq(Usage::Keyboard(KeyUsage(expected))));
+            expect_that!(key.supported(false), eq(true));
+        }
+        expect_that!(resolve(None, &Key::Named(NamedKey::MediaPlay)), none());
+        expect_that!(resolve(None, &Key::Named(NamedKey::MediaPause)), none());
+        Ok(())
+    }
 
     /// Spot checks across the table's ranges, against the USB HID usage tables.
     #[test]

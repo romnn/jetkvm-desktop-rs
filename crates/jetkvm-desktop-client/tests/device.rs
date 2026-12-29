@@ -15,7 +15,7 @@ use jetkvm_desktop_client::guest::{
     ClipboardStatus, FileDropError, FileOutcome, Progress, Terminal, TerminalOutput, clipboard_get,
     clipboard_set, drop_file,
 };
-use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage};
+use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage, MediaKey};
 use jetkvm_desktop_client::microphone::{self, Offer, Voice, VoiceCodec, VoicePacket};
 use jetkvm_desktop_client::numbers;
 use jetkvm_desktop_client::pairing::KeyPair;
@@ -697,6 +697,32 @@ async fn the_look_of_the_pointer_is_followed() -> googletest::Result<()> {
     );
     assert_that!((drawn?, asked?), eq((true, false)));
     assert_that!(*pointer.borrow(), eq(&shape));
+    Ok(())
+}
+
+#[gtest]
+#[tokio::test]
+async fn a_consumer_key_is_one_tap_between_keyboard_reports() -> googletest::Result<()> {
+    let mut device = Device::start(computer()).await?;
+    let (client, mut viewer) = session(&mut device).await?;
+    client.key(0x80, true);
+    client
+        .session
+        .send_hid(ClientMessage::TapMediaKey(MediaKey::PlayPause));
+    client.key(0x80, false);
+    for expected in [
+        HidInput::Key {
+            key: 0x80,
+            pressed: true,
+        },
+        HidInput::MediaKey { usage: 0xCD },
+        HidInput::Key {
+            key: 0x80,
+            pressed: false,
+        },
+    ] {
+        assert_that!(input(&mut viewer).await?, eq(&expected));
+    }
     Ok(())
 }
 

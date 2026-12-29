@@ -598,6 +598,7 @@ impl InputState {
                 self.pointer = Some((*x, *y, *buttons));
             }
             ClientMessage::Handshake
+            | ClientMessage::TapMediaKey(_)
             | ClientMessage::KeypressKeepAlive
             | ClientMessage::Wheel { .. }
             | ClientMessage::Scroll { .. }

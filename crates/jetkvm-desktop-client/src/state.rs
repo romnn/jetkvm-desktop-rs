@@ -106,7 +106,7 @@ pub struct VideoState {
     pub guest_power: Option<GuestPower>,
     /// What the target accepts as files, while OS Services offers it.
     pub guest_file: Option<GuestFile>,
-    /// The operating system of a directly connected computer, even without clipboard sharing.
+    /// The target's operating system, from the system report or the older clipboard report.
     pub guest_system: GuestOs,
     /// Which input OS Services takes from a viewer connected straight to it, which is none until it
     /// says so; `None` from a JetKVM too, which always takes all.
@@ -193,6 +193,9 @@ pub struct GuestInput {
     /// Whether it scrolls by less than a notch, as a
     /// [`Scroll`](crate::hid::ClientMessage::Scroll) says.
     pub fine_wheel: bool,
+    /// Whether it accepts taps from the USB consumer page.
+    #[serde(skip)]
+    pub media_keys: bool,
 }
 
 impl VideoState {
@@ -214,7 +217,14 @@ impl VideoState {
     ///
     /// Returns the parse error when the payload is not an object of the expected shape.
     pub fn parse(params: Value) -> Result<Self, serde_json::Error> {
-        serde_json::from_value(params)
+        let mut video: Self = serde_json::from_value(params)?;
+        // The standalone system field first appeared with consumer key reports.
+        if video.guest_system == GuestOs::Unknown {
+            video.guest_system = video.guest_clipboard.unwrap_or_default().os;
+        } else if let Some(input) = &mut video.guest_input {
+            input.media_keys = input.keyboard;
+        }
+        Ok(video)
     }
 }
 
@@ -239,14 +249,20 @@ mod tests {
     }
 
     #[gtest]
-    fn a_computer_can_name_its_system_without_a_clipboard() -> googletest::Result<()> {
-        for (name, system) in [
-            ("macos", GuestOs::MacOs),
-            ("windows", GuestOs::Windows),
-            ("other", GuestOs::Unknown),
+    fn only_a_keyboard_with_a_system_report_takes_media_keys() -> googletest::Result<()> {
+        for (name, keyboard, system, media_keys) in [
+            ("macos", true, GuestOs::MacOs, true),
+            ("windows", false, GuestOs::Windows, false),
+            ("other", true, GuestOs::Unknown, false),
         ] {
-            let video = VideoState::parse(json!({"guestSystem": name}))?;
+            let video = VideoState::parse(json!({
+                "guestSystem": name, "guestInput": {"keyboard": keyboard}
+            }))?;
             expect_that!(video.guest_system, eq(system));
+            expect_that!(
+                video.guest_input,
+                some(field!(GuestInput.media_keys, eq(media_keys)))
+            );
         }
         Ok(())
     }
@@ -268,6 +284,7 @@ mod tests {
         });
         let state = VideoState::parse(report)?;
         assert_that!(state.width, eq(3840));
+        assert_that!(state.guest_system, eq(GuestOs::Linux));
         assert_that!(
             state.guest_clipboard,
             some(field!(GuestClipboard.primary, eq(true)))
@@ -326,6 +343,22 @@ mod tests {
         assert_that!(state.apply("usbState", json!("configured"))?, eq(false));
         assert_that!(state.apply("dcState", json!("on")), err(anything()));
         assert_that!(state, eq(&expected));
+        Ok(())
+    }
+
+    #[gtest]
+    fn an_older_keyboard_reports_its_system_through_the_clipboard() -> googletest::Result<()> {
+        let state = VideoState::parse(json!({
+            "guestInput": {"keyboard": true}, "guestClipboard": {"os": "linux"}
+        }))?;
+        expect_that!(state.guest_system, eq(GuestOs::Linux));
+        expect_that!(
+            state.guest_input,
+            some(eq(GuestInput {
+                keyboard: true,
+                ..GuestInput::default()
+            }))
+        );
         Ok(())
     }
 

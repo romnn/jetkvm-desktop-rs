@@ -20,6 +20,7 @@ const TYPE_KEYPRESS_KEEP_ALIVE: u8 = 0x09;
 const TYPE_TYPE_TEXT: u8 = 0x0A;
 /// Only OS Services itself takes it, once it said so.
 const TYPE_SCROLL_REPORT: u8 = 0x80;
+const TYPE_MEDIA_KEY: u8 = 0x81;
 const TYPE_KEYBOARD_LED_STATE: u8 = 0x32;
 const TYPE_KEYDOWN_STATE: u8 = 0x33;
 const TYPE_KEYBOARD_MACRO_STATE: u8 = 0x34;
@@ -27,6 +28,24 @@ const TYPE_KEYBOARD_MACRO_STATE: u8 = 0x34;
 /// A USB HID keyboard usage from usage page 7, such as `0x04` for the A key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct KeyUsage(pub u8);
+
+/// USB consumer page usages that OS Services accepts as taps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u16)]
+pub enum MediaKey {
+    /// Increase display brightness.
+    BrightnessUp = 0x6F,
+    /// Decrease display brightness.
+    BrightnessDown = 0x70,
+    /// Skip to the next track.
+    NextTrack = 0xB5,
+    /// Return to the previous track.
+    PreviousTrack = 0xB6,
+    /// Stop playback.
+    Stop = 0xB7,
+    /// Toggle playback.
+    PlayPause = 0xCD,
+}
 
 /// The modifier byte of a keyboard report: one bit per modifier key.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -141,6 +160,9 @@ pub enum ClientMessage {
         /// Whether the key goes down rather than up.
         pressed: bool,
     },
+    /// Presses and releases a consumer key in one report on a direct connection.
+    /// Older versions of OS Services ignore it.
+    TapMediaKey(MediaKey),
     /// Keeps the held keys down: the device releases a key it hears nothing about for 100 ms.
     KeypressKeepAlive,
     /// Moves the absolute pointer and sets the buttons.
@@ -194,6 +216,10 @@ impl ClientMessage {
             }
             Self::Keypress { key, pressed } => {
                 vec![TYPE_KEYPRESS_REPORT, key.0, u8::from(*pressed)]
+            }
+            Self::TapMediaKey(key) => {
+                let [high, low] = (*key as u16).to_be_bytes();
+                vec![TYPE_MEDIA_KEY, high, low]
             }
             Self::KeypressKeepAlive => vec![TYPE_KEYPRESS_KEEP_ALIVE],
             Self::Pointer { x, y, buttons } => {

@@ -157,7 +157,7 @@ mod tests {
         let answers = Answers::default();
         let mut keys = Keys::default();
         let press = stroke(SuperLeft, Pressed);
-        let key = press.key;
+        let key = crate::keymap::usage(SuperLeft).unwrap();
         assert!(keys.take(key, Pressed, false));
         assert!(keys.wait_for_super(press, || answers.allows_super_tap()));
         let report = |pressed| ClientMessage::Keypress { key, pressed };

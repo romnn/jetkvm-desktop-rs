@@ -62,9 +62,13 @@ impl KeyboardId {
             }
             _ => &[],
         };
-        Shortcuts {
-            keyboard: self,
-            choices,
+        if choices.is_empty() {
+            Shortcuts::default()
+        } else {
+            Shortcuts {
+                keyboard: self,
+                choices,
+            }
         }
     }
 }
@@ -115,6 +119,10 @@ mod tests {
             ..VideoState::default()
         };
         expect_that!(names(&video), is_empty());
+        expect_that!(
+            keyboard.offers(Some(Kind::Computer), &video),
+            eq(Shortcuts::default())
+        );
         video.guest_input = Some(GuestInput {
             keyboard: true,
             ..GuestInput::default()

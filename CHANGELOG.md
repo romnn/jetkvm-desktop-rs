@@ -58,6 +58,7 @@
 - **Full screen** hides the desktop bars and dock. Use the side window or the viewer's top edge on Linux and Windows, or the green button or **View** menu on macOS. Ctrl+Escape leaves full screen. Switching in or out ends a drag in place.
 - **Full screen bars** show the computer's name and latency where the picture leaves room and update with the video. Choose one of six themes or turn them off in Settings or with `full-screen-bars`.
 - **Settings → Keyboard** and the **Keyboard** menu on macOS send shortcuts with one click, including Ctrl+Alt+Delete through a JetKVM.
+- **Media and brightness keys** now reach a directly connected computer with OS Services newer than 1.0.0 when the desktop passes them to the viewer. On Windows, playback keys stay local if the connection cannot send them.
 - **Send all keys** requests desktop shortcuts in full screen or, when switched on, in a window too. List shortcuts such as `Alt+D` in `keep-shortcuts` to keep them here.
 - On Linux, full screen and **Send all keys** forward Super and Alt+Tab when the desktop allows it. Super+L locks this computer even with Alt and Super swapped. On Wayland, a Super tap can work before **Lock This Computer** enables shortcut capture, and switching computers keeps the lock request. On X11 the viewer needs lock and sleep notifications and releases the keyboard after 50 seconds without input.
 - On Windows, held keys survive switching to full screen and keys stay in order with mouse presses and releases.
