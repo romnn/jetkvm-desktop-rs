@@ -6,6 +6,7 @@ inconclusive, and leaves what explains that in a folder under `target/e2e`.
 """
 
 import hashlib
+import json
 import os
 import shlex
 import signal

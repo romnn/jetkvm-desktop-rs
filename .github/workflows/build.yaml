@@ -26,10 +26,9 @@ jobs:
             - uses: jdx/mise-action@v5
               with:
                   auto_update: true
-                  install: false
+                  install_args: task
                   cache: true
                   env: false
-            - run: mise install task
             # The cooldown job fetches every target into the snapshot container's Cargo home.
             - uses: actions/cache/restore@v6
               with:

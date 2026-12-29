@@ -33,19 +33,18 @@ jobs:
             - uses: jdx/mise-action@v5
               with:
                   auto_update: true
-                  install: false
+                  install_args: task
                   cache: true
                   env: false
-            - run: mise install task
+            - name: Name the runner image
+              run: echo "RUNNER_IMAGE=$ImageOS" >> "$GITHUB_ENV"
             - uses: actions/cache@v6
               with:
                   path: .ffmpeg
-                  key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/jetkvm-desktop-ffmpeg-sys/build-ffmpeg.sh') }}
+                  key: ffmpeg-${{ env.RUNNER_IMAGE }}-${{ runner.arch }}-${{ hashFiles('crates/jetkvm-desktop-ffmpeg-sys/build-ffmpeg.sh') }}
             - name: Install system libraries
               run: task deps:linux
             - uses: dtolnay/rust-toolchain@stable
-            - name: Name the runner image
-              run: echo "RUNNER_IMAGE=$ImageOS" >> "$GITHUB_ENV"
             - uses: Swatinem/rust-cache@v2
               with:
                   # Only the native tests save this cache, as they build the full feature matrix.
@@ -74,7 +73,8 @@ jobs:
               with:
                   name: programs
                   path: target/e2e-bin
-                  retention-days: 7
+                  # A session can be rerun on its own for 30 days.
+                  retention-days: 30
 
     session:
         needs: programs
@@ -95,10 +95,9 @@ jobs:
             - uses: jdx/mise-action@v5
               with:
                   auto_update: true
-                  install: false
+                  install_args: task
                   cache: true
                   env: false
-            - run: mise install task
             - uses: actions/download-artifact@v8
               with:
                   name: programs

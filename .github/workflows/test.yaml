@@ -70,30 +70,27 @@ jobs:
             - uses: jdx/mise-action@v5
               with:
                   auto_update: true
-                  install: false
+                  install_args: >-
+                      task aqua:nextest-rs/nextest/cargo-nextest
+                      github:romnn/cargo-feature-combinations
                   cache: true
-                  cache_key: "{{default}}-${{ github.job }}"
                   env: false
-            - run: >-
-                  mise install task aqua:nextest-rs/nextest/cargo-nextest
-                  github:romnn/cargo-feature-combinations
-            # The static FFmpeg, rebuilt only when its recipe changes.
+            # A new image can change the compiler, libclang or system headers without triggering
+            # a rebuild of FFmpeg or the Rust bindings.
+            - name: Name the runner image
+              shell: bash
+              run: echo "RUNNER_IMAGE=$ImageOS" >> "$GITHUB_ENV"
             - uses: actions/cache@v6
               if: runner.os != 'macOS'
               with:
                   path: .ffmpeg
-                  key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/jetkvm-desktop-ffmpeg-sys/build-ffmpeg.sh') }}
+                  key: ffmpeg-${{ env.RUNNER_IMAGE }}-${{ runner.arch }}-${{ hashFiles('crates/jetkvm-desktop-ffmpeg-sys/build-ffmpeg.sh') }}
             - name: Install system libraries
               if: runner.os == 'Linux'
               run: task deps:linux
             - uses: dtolnay/rust-toolchain@master
               with:
                   toolchain: ${{ runner.os == 'Windows' && 'stable-x86_64-pc-windows-gnu' || 'stable' }}
-            # The cache holds bindings generated with the image's libclang and system headers, which
-            # their build scripts never regenerate, so every runner image gets its own cache.
-            - name: Name the runner image
-              shell: bash
-              run: echo "RUNNER_IMAGE=$ImageOS" >> "$GITHUB_ENV"
             - uses: Swatinem/rust-cache@v2
               with:
                   # The E2E programs use the same dependencies as the Linux tests.
@@ -114,15 +111,16 @@ jobs:
             - uses: jdx/mise-action@v5
               with:
                   auto_update: true
-                  install: false
+                  install_args: task
                   cache: true
                   env: false
-            - run: mise install task
+            - name: Name the runner image
+              run: echo "RUNNER_IMAGE=$ImageOS" >> "$GITHUB_ENV"
             # Shared with the other jobs, since Cargo builds the static FFmpeg for Miri too.
             - uses: actions/cache@v6
               with:
                   path: .ffmpeg
-                  key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/jetkvm-desktop-ffmpeg-sys/build-ffmpeg.sh') }}
+                  key: ffmpeg-${{ env.RUNNER_IMAGE }}-${{ runner.arch }}-${{ hashFiles('crates/jetkvm-desktop-ffmpeg-sys/build-ffmpeg.sh') }}
             - name: Install system libraries
               run: task deps:linux
             # The cooldown job fetches the whole lockfile, including Miri's dependencies.

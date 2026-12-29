@@ -76,12 +76,7 @@ tasks:
     # All desktops in one workflow run the same pair of executables.
     e2e:build:
         cmds:
-            - >-
-                cargo build --locked --package jetkvm-desktop --bin jetkvm-desktop --example session ||
-                { echo "inconclusive: the viewer or the check does not build" >&2; exit 3; }
-            - mkdir -p target/e2e-bin
-            - strip -o target/e2e-bin/jetkvm-desktop target/debug/jetkvm-desktop
-            - strip -o target/e2e-bin/session target/debug/examples/session
+            - python3 e2e/build.py
 
     e2e:run:
         cmds:
