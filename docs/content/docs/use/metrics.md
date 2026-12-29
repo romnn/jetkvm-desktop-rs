@@ -80,7 +80,8 @@ If any of the three readings lacks an encode time, the viewer leaves encoding ou
 - **Where the picture comes from,** with its size: `4K direct`, `4K via OS Services` for one that OS Services captures and the JetKVM passes on, or `4K via HDMI`.
   While the JetKVM changes from one to the other, it says `4K via JetKVM`.
 - **The pictures a second,** such as `60 of 60 fps`: those that your window showed, of those that the other computer's screen has.
-  OS Services takes at most 60 a second, so `60 of 144 fps` is normal for a screen with 144 Hz.
+  Over a direct connection with [high refresh rate support]({{< ref "/docs/settings/picture.md#more-than-60-pictures-a-second" >}}), OS Services can send more than 60 pictures a second.
+  A still screen sends fewer pictures, so the first number can be lower even when both displays are fast.
   The second number is missing, as in `60 fps`, for a screen that changes its refresh rate by itself, such as one with ProMotion, and over a direct connection to version 1.0.0 of OS Services.
   Under X11 with a graphics card of NVIDIA, it is the rate that is set, also while G-SYNC changes it.
 

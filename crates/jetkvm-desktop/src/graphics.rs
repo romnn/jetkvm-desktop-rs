@@ -397,12 +397,15 @@ pub fn surface_size(device: &wgpu::Device, size: PhysicalSize<u32>) -> Option<Ph
 
 /// Returns the display's refresh interval, assuming 60 Hz when the system gives no rate.
 pub fn refresh(window: &Window) -> Duration {
-    let rate = window
+    Duration::from_secs(1000) / refresh_millihertz(window).unwrap_or(60_000)
+}
+
+/// Returns the current monitor's rate in millihertz if the system knows it.
+pub fn refresh_millihertz(window: &Window) -> Option<u32> {
+    window
         .current_monitor()
         .and_then(|monitor| monitor.refresh_rate_millihertz())
         .filter(|rate| *rate > 0)
-        .unwrap_or(60_000);
-    Duration::from_secs(1000) / rate
 }
 
 /// Whether the window must wait for the compositor to request each frame.

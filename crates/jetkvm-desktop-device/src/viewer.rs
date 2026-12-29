@@ -30,6 +30,13 @@ pub enum Event {
     Input(HidInput),
     /// It called a method.
     Call(Call),
+    /// It sent a notification, which has no request ID and takes no answer.
+    Notification {
+        /// The method it named.
+        method: String,
+        /// The parameters of the notification.
+        params: Value,
+    },
     /// It asked for a keyframe.
     KeyframeRequest,
     /// It sent a bit of its microphone.
@@ -40,6 +47,26 @@ pub enum Event {
     TerminalText(Vec<u8>),
     /// It sent this on the channel of a file: the number of the transfer, then bytes of the file.
     FileData(Vec<u8>),
+}
+
+impl Event {
+    pub(crate) fn from_rpc(
+        message: &[u8],
+        commands: &mpsc::UnboundedSender<Command>,
+    ) -> Option<Self> {
+        let mut message: Value = serde_json::from_slice(message).ok()?;
+        let method = message.get("method")?.as_str()?.to_owned();
+        let params = message.get_mut("params").map(Value::take)?;
+        Some(match message.get_mut("id").map(Value::take) {
+            Some(id) => Self::Call(Call {
+                method,
+                params,
+                id: Some(id),
+                commands: commands.clone(),
+            }),
+            None => Self::Notification { method, params },
+        })
+    }
 }
 
 /// A picture for the viewer, in H.265.
@@ -158,20 +185,6 @@ pub struct Call {
 }
 
 impl Call {
-    /// Reads a call, or returns `None` for a message that is none.
-    pub(crate) fn decode(
-        message: &[u8],
-        commands: &mpsc::UnboundedSender<Command>,
-    ) -> Option<Self> {
-        let mut message: Value = serde_json::from_slice(message).ok()?;
-        Some(Self {
-            method: message.get("method")?.as_str()?.into(),
-            params: message.get_mut("params").map(Value::take)?,
-            id: Some(message.get_mut("id")?.take()),
-            commands: commands.clone(),
-        })
-    }
-
     /// Returns the method that is called.
     #[must_use]
     pub fn method(&self) -> &str {

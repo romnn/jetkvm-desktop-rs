@@ -23,7 +23,7 @@ use jetkvm_desktop_client::pointer::{self, Look, Shape};
 use jetkvm_desktop_client::rpc::RpcError;
 use jetkvm_desktop_client::session::{
     Acquaintance, Audio, CallError, Cipher, CloseReason, ConnectError, Destination, EncodedFrame,
-    Session, SessionEvent, SessionOptions, VideoCodecs,
+    FrameStats, Session, SessionEvent, SessionOptions, SubmittedFrames, VideoCodecs,
 };
 use jetkvm_desktop_client::state::GuestInput;
 use jetkvm_desktop_device::{
@@ -594,6 +594,58 @@ async fn the_state_of_the_video_is_followed() -> googletest::Result<()> {
     let state = within(state.wait_for(|state| state.video.ready)).await??;
     assert_that!(state.video.source, eq("guest"));
     assert_that!(state.video.height, eq(1080));
+    assert_that!(state.video.guest_frame_stats, eq(false));
+    Ok(())
+}
+
+/// Only the newest report waiting for RPC goes out, with no request ID.
+#[gtest]
+#[tokio::test]
+async fn frame_reports_replace_one_another_until_sent() -> googletest::Result<()> {
+    let mut device = Device::start(computer()).await?;
+    let (client, mut viewer) = session(&mut device).await?;
+    let mut state = client.session.device_state();
+    viewer.notify(
+        "videoInputState",
+        &json!({"ready": true, "fps": 144, "guestFrameStats": true}),
+    );
+    within(state.wait_for(|state| state.video.guest_frame_stats)).await??;
+    let report = FrameStats {
+        hz: 120,
+        submitted: Some(SubmittedFrames {
+            first_rtp: u32::MAX,
+            last_rtp: 1499,
+            frames: 2,
+            work_us: 3200,
+        }),
+        misses: 5,
+    };
+    client
+        .session
+        .report_frame_stats(FrameStats { hz: 144, ..report });
+    client.session.report_frame_stats(report);
+    assert_that!(
+        within(viewer.next()).await?,
+        some(matches_pattern!(Event::Notification {
+            method: eq("guestFrameStats"),
+            params: eq(&json!({
+                "hz": 120, "firstRtp": u32::MAX, "lastRtp": 1499,
+                "frames": 2, "workUs": 3200, "misses": 5
+            }))
+        }))
+    );
+    client.session.report_frame_stats(FrameStats {
+        hz: 0,
+        submitted: None,
+        ..report
+    });
+    assert_that!(
+        within(viewer.next()).await?,
+        some(matches_pattern!(Event::Notification {
+            method: eq("guestFrameStats"),
+            params: eq(&json!({"hz": 0, "frames": 0, "workUs": 0, "misses": 5}))
+        }))
+    );
     Ok(())
 }
 
@@ -1036,9 +1088,13 @@ async fn a_picture_says_that_one_before_it_is_missing() -> googletest::Result<()
     let (client, viewer) = session(&mut device).await?;
     // Slices of several packets, whose content the client does not look at.
     let slice = |content| Arc::from([&[0, 0, 0, 1, 0x26, 1, 0xaf][..], &[content; 5000]].concat());
-    for (picture, loses_last_packet) in [(0x11, false), (0x22, true), (0x33, false)] {
+    for (time_90khz, picture, loses_last_packet) in [
+        (u64::from(u32::MAX) - 1499, 0x11, false),
+        (u64::from(u32::MAX) + 1, 0x22, true),
+        (u64::from(u32::MAX) + 1501, 0x33, false),
+    ] {
         viewer.send_video(VideoFrame {
-            time_90khz: u64::from(picture) * 1500,
+            time_90khz,
             data: slice(picture),
             loses_last_packet,
         });
@@ -1047,7 +1103,10 @@ async fn a_picture_says_that_one_before_it_is_missing() -> googletest::Result<()
         [(); 2].map(|()| client.video.recv_timeout(STEP_LIMIT))
     })
     .await?;
-    for (received, picture, after_loss) in [(first?, 0x11, false), (last?, 0x33, true)] {
+    let (first, last) = (first?, last?);
+    expect_that!(first.rtp_time, eq(u32::MAX - 1499));
+    expect_that!(last.rtp_time, eq(1500));
+    for (received, picture, after_loss) in [(first, 0x11, false), (last, 0x33, true)] {
         expect_that!(received.data == slice(picture), eq(true));
         expect_that!(received.after_loss, eq(after_loss));
     }

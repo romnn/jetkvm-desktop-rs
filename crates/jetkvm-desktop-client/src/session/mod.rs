@@ -12,6 +12,7 @@ pub mod channel;
 mod cipher;
 mod computer;
 mod dtls;
+mod frame_stats;
 mod input;
 mod intake;
 mod statistics;
@@ -19,6 +20,7 @@ mod statistics;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 
@@ -75,6 +77,7 @@ pub use self::computer::{
     Acquaintance, Destination, Expected, PairError, PairOptions, PairedAt, pair,
 };
 use self::computer::{Known, Service};
+pub use self::frame_stats::{FrameStats, SubmittedFrames};
 pub use self::input::Paste;
 use self::input::{HidQueue, KEEP_ALIVE_INTERVAL};
 use self::intake::Arrivals;
@@ -155,6 +158,9 @@ const UDP_BUFFER_BYTES: usize = 65_536;
 
 /// How often a session that collects [`Statistics`] reports them.
 const STATISTICS_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Lets several short frame reports go out while SCTP delays their acknowledgments.
+const FRAME_STATS_WINDOW_BYTES: usize = 512;
 
 /// How many later audio packets str0m waits for before it gives a missing one up.
 ///
@@ -273,6 +279,8 @@ pub struct EncodedFrame {
     pub received: Instant,
     /// When str0m handed it over complete and the session queued it for the decoder.
     pub handed_over: Instant,
+    /// The wrapping RTP timestamp of its packets, in the 90 kHz video clock.
+    pub rtp_time: u32,
     /// How the rest of its packets arrived, while the [`LATENCY_LOG`] is on.
     pub intake: Option<Intake>,
 }
@@ -282,7 +290,6 @@ impl EncodedFrame {
     /// away.
     fn log_dropped(&self) {
         let Some(Intake {
-            rtp_time,
             last_read,
             packets,
             contiguous,
@@ -294,7 +301,7 @@ impl EncodedFrame {
             |time: Instant| time.saturating_duration_since(self.received).as_secs_f64() * 1000.0;
         tracing::debug!(
             target: LATENCY_LOG,
-            rtp_time,
+            rtp_time = self.rtp_time,
             keyframe = self.keyframe,
             contiguous,
             packets,
@@ -562,6 +569,8 @@ pub struct Session {
     hid: Arc<HidQueue>,
     /// The newest statistics, while the session collects them.
     statistics: watch::Receiver<Option<Statistics>>,
+    video_queue_drops: Arc<AtomicU64>,
+    frame_stats: watch::Sender<FrameStats>,
     device_state: watch::Sender<DeviceState>,
     pointer: watch::Sender<pointer::Look>,
     audio_report: watch::Sender<crate::audio::Report>,
@@ -702,6 +711,8 @@ impl Session {
         let keyframe = Arc::new(Notify::new());
         let hid = Arc::new(HidQueue::new(kind));
         let (published, statistics_cell) = watch::channel(None);
+        let (frame_stats, pending_frame_stats) = watch::channel(FrameStats::default());
+        let video_queue_drops = Arc::new(AtomicU64::new(0));
         let device_state = watch::Sender::new(DeviceState::default());
         let pointer = watch::Sender::default();
         let audio_report = watch::Sender::default();
@@ -730,6 +741,8 @@ impl Session {
             voice_time: VoiceTime::new(),
             voice_encoder: None,
             statistics: options.statistics.then(|| Collector::new(published)),
+            video_queue_drops: Arc::clone(&video_queue_drops),
+            frame_stats: (kind == Kind::Computer).then_some(pending_frame_stats),
             device_state: device_state.clone(),
             pointer: pointer.clone(),
             audio_report: audio_report.clone(),
@@ -754,6 +767,8 @@ impl Session {
                 requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
                 hid,
                 statistics: statistics_cell,
+                video_queue_drops,
+                frame_stats,
                 device_state,
                 pointer,
                 audio_report,
@@ -899,6 +914,19 @@ impl Session {
         self.statistics.clone()
     }
 
+    /// Returns how many complete access units this session dropped at the full decoder queue.
+    #[must_use]
+    pub fn video_queue_drops(&self) -> u64 {
+        self.video_queue_drops.load(Ordering::Relaxed)
+    }
+
+    /// Publishes an observation after the directly connected service advertises `guestFrameStats`.
+    ///
+    /// Only the latest report waits to go out, and there is no reply.
+    pub fn report_frame_stats(&self, stats: FrameStats) {
+        let _ = self.frame_stats.send(stats);
+    }
+
     /// Returns the cell of what the device last reported, which marks only changes, and starts
     /// with what it reported before as one.
     ///
@@ -993,6 +1021,8 @@ impl Session {
             requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
             hid: Arc::new(HidQueue::new(Kind::JetKvm)),
             statistics,
+            video_queue_drops: Arc::default(),
+            frame_stats: watch::Sender::default(),
             device_state: watch::Sender::default(),
             pointer: watch::Sender::default(),
             audio_report: watch::Sender::default(),
@@ -1153,6 +1183,8 @@ struct Peer {
     voice_encoder: Option<VoiceEncoder>,
     /// What the session collects for its [`Statistics`], while it does.
     statistics: Option<Collector>,
+    video_queue_drops: Arc<AtomicU64>,
+    frame_stats: Option<watch::Receiver<FrameStats>>,
     /// What the device last reported.
     device_state: watch::Sender<DeviceState>,
     pointer: watch::Sender<pointer::Look>,
@@ -1221,6 +1253,7 @@ impl Peer {
         let reason = self.with_advice(reason);
         // Drop queued actions such as power calls before flushing the releases.
         self.calls.fail_unsent();
+        self.frame_stats = None;
         // The device may close these channels itself while the held keys are released.
         for (_, opened) in self.opened.drain() {
             opened.end(ChannelEnd::SessionEnded(reason.clone()));
@@ -1262,6 +1295,8 @@ impl Peer {
         keep_alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let hid = Arc::clone(&self.hid);
         let keyframe = Arc::clone(&self.keyframe);
+        // Only this reader advances for wake-ups, so a report can still wait for SCTP space.
+        let mut frame_stats = self.frame_stats.clone();
         loop {
             let deadline = match self.drain(udp) {
                 Ok(deadline) => deadline,
@@ -1334,6 +1369,13 @@ impl Peer {
                     self.send_keyframe_request();
                     Ok(())
                 }
+                changed = async {
+                    if let Some(stats) = &mut frame_stats {
+                        stats.changed().await.map_err(|_| CloseReason::Closed)
+                    } else {
+                        std::future::pending().await
+                    }
+                } => changed,
                 // Admitted reports go out with the next flush, which follows this.
                 () = hid.admitted() => hid
                     .check()
@@ -1504,7 +1546,7 @@ impl Peer {
             }
             Event::MediaIngressStats(media) if Some(media.mid) == self.video_mid => {
                 if let Some(statistics) = &mut self.statistics {
-                    statistics.on_video(&media);
+                    statistics.on_video(&media, self.video_queue_drops.load(Ordering::Relaxed));
                 }
             }
             Event::ChannelClose(id) => {
@@ -1561,13 +1603,12 @@ impl Peer {
         // str0m's network time is when the session read the unit's first packet.
         let received = media.network_time;
         let handed_over = Instant::now();
+        // The low 32 bits of str0m's extended media time are the packets' RTP timestamp.
+        // spellcheck:ignore-next-line
+        let rtp_time = u32::try_from(media.time.numer() & u64::from(u32::MAX)).unwrap_or(0);
         let intake = self.latency_log.then(|| {
-            // The low 32 bits of str0m's extended media time are the packets' RTP timestamp.
-            // spellcheck:ignore-next-line
-            let rtp_time = u32::try_from(media.time.numer() & u64::from(u32::MAX)).unwrap_or(0);
             let arrival = self.arrivals.take(rtp_time);
             Intake {
-                rtp_time,
                 last_read: arrival.map_or(received, |arrival| arrival.last),
                 packets: arrival.map_or(0, |arrival| arrival.packets),
                 contiguous: media.contiguous,
@@ -1580,6 +1621,7 @@ impl Peer {
             after_loss: self.lost,
             received,
             handed_over,
+            rtp_time,
             intake,
         };
         if let Some(statistics) = &mut self.statistics {
@@ -1592,9 +1634,7 @@ impl Peer {
                 tracing::debug!("decoder behind; dropped a frame");
                 frame.log_dropped();
                 self.lost = true;
-                if let Some(statistics) = &mut self.statistics {
-                    statistics.dropped += 1;
-                }
+                self.video_queue_drops.fetch_add(1, Ordering::Relaxed);
             }
             // A decoder that went away takes no more video, which the session does not
             // need to act on: its owner is closing it.
@@ -1939,6 +1979,20 @@ impl Peer {
                 .calls
                 .flush(|request| channel.write(false, request))
                 .map_err(CloseReason::lost)?;
+            // Past the small send window only the latest report waits for space.
+            if let Some(stats) = &mut self.frame_stats
+                && stats.has_changed().unwrap_or(false)
+                && channel.buffered_amount() < FRAME_STATS_WINDOW_BYTES
+            {
+                let report = *stats.borrow_and_update();
+                let sent = channel
+                    .write(false, report.encode().as_bytes())
+                    .map_err(CloseReason::lost)?;
+                if !sent {
+                    stats.mark_changed();
+                }
+                wrote |= sent;
+            }
         }
 
         // Bulk channels take only what leaves the control reserve free, which is worth

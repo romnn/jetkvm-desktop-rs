@@ -84,6 +84,12 @@ They come from the other computer, and **Video** in the settings says what arriv
 - **Directly,** OS Services captures [the display there]({{< ref "/docs/use/keyboard-and-mouse.md#several-monitors" >}}), and [its graphics card]({{< ref "/docs/getting-started/encoders.md" >}}) encodes the video.
 - **Through a JetKVM,** the picture is the one from HDMI, or [the one from OS Services]({{< ref "/docs/behind-jetkvm" >}}).
 
+### More than 60 pictures a second
+
+On a direct connection, a current viewer and OS Services with high refresh rate support can go above 60 pictures a second when both displays have fixed refresh rates above 60 Hz.
+OS Services chooses the rate based on both displays and what capture, encoding, the network and the viewer can keep up with, up to 144 pictures a second.
+The [pictures a second in Metrics]({{< ref "/docs/use/metrics.md#to-the-right-of-the-latency" >}}) show what your viewer actually drew.
+
 ### A lower rate for a slow path
 
 This is for a JetKVM with OS Services behind it.
