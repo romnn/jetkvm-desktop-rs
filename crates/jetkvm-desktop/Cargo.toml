@@ -66,8 +66,8 @@ embed-manifest = "1.5.1"
 
 [dev-dependencies]
 googletest = "0.14.4"
-jetkvm-desktop-device = { path = "../jetkvm-desktop-device" }
-jetkvm-desktop-offscreen = { path = "../jetkvm-desktop-offscreen" }
+jetkvm-desktop-device.workspace = true
+jetkvm-desktop-offscreen.workspace = true
 tokio = { version = "1.54.1", features = ["test-util"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

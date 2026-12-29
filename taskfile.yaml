@@ -70,6 +70,21 @@ tasks:
     e2e:
         desc: "run a whole session with OS Services in a virtual machine: `SERVICE=<AppImage> task e2e`"
         cmds:
+            - task: e2e:build
+            - task: e2e:run
+
+    # All desktops in one workflow run the same pair of executables.
+    e2e:build:
+        cmds:
+            - >-
+                cargo build --locked --package jetkvm-desktop --bin jetkvm-desktop --example session ||
+                { echo "inconclusive: the viewer or the check does not build" >&2; exit 3; }
+            - mkdir -p target/e2e-bin
+            - strip -o target/e2e-bin/jetkvm-desktop target/debug/jetkvm-desktop
+            - strip -o target/e2e-bin/session target/debug/examples/session
+
+    e2e:run:
+        cmds:
             - python3 e2e/run.py
 
     stand-in:
@@ -234,7 +249,9 @@ tasks:
                   GORELEASER_ARGS: "build --snapshot --clean"
                   # The snapshot only proves that every target compiles and links, so it builds
                   # without the optimizations `task release` keeps.
+                  # The workspace mount holds the Cargo downloads restored by the build job.
                   DOCKER_ENV: >-
+                      -e CARGO_HOME=/workspace/target/cargo
                       -e CARGO_PROFILE_RELEASE_OPT_LEVEL=0 -e CARGO_PROFILE_RELEASE_LTO=off -e
                       CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256
 

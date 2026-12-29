@@ -35,8 +35,10 @@ rustup toolchain install stable --profile minimal --no-self-update
 rustup default stable
 
 # The image ships zig and cargo-zigbuild, but not goreleaser.
-curl -sSfL "https://github.com/goreleaser/goreleaser/releases/download/v$GORELEASER_VERSION/goreleaser_Linux_$arch.tar.gz" |
-    tar -xz -C /usr/local/bin goreleaser
+mkdir -p target
+curl -sSfL --retry 5 -o target/goreleaser.tar.gz \
+    "https://github.com/goreleaser/goreleaser/releases/download/v$GORELEASER_VERSION/goreleaser_Linux_$arch.tar.gz"
+tar -xzf target/goreleaser.tar.gz -C /usr/local/bin goreleaser
 
 # The bind-mounted repository belongs to another uid.
 git config --global --add safe.directory "$PWD"

@@ -30,6 +30,14 @@ jobs:
                   cache: true
                   env: false
             - run: mise install task
+            # The cooldown job fetches every target into the snapshot container's Cargo home.
+            - uses: actions/cache/restore@v6
+              with:
+                  path: |
+                      target/cargo/registry/index
+                      target/cargo/registry/cache
+                      target/cargo/git/db
+                  key: cargo-fetch-${{ hashFiles('Cargo.lock') }}
             # The static FFmpeg of each target, rebuilt when its recipe changes, or the taskfile, which
             # names the image that compiles it.
             - uses: actions/cache@v6

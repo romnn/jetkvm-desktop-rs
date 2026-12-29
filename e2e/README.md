@@ -11,7 +11,9 @@ merge.
 It needs KVM, QEMU (`qemu-system-x86` and `qemu-utils`) and 3 GB of memory, on an x86-64 Linux whose glibc
 is not newer than that of Ubuntu 24.04.
 It opens no window and touches nothing of the desktop it is started from.
-`run.py` starts it all, and the check itself is `crates/jetkvm-desktop/examples/session.rs`.
+`task e2e:build` builds the viewer and the check in `crates/jetkvm-desktop/examples/session.rs`.
+`task e2e:run` runs them in the guest.
+On GitHub each desktop gets the same two programs and the same build of OS Services.
 The two sides know each other by their keys from the start, as if a script had written those into their
 settings.
 

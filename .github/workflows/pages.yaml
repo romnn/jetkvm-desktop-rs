@@ -43,6 +43,7 @@ jobs:
                   auto_update: true
                   install: false
                   cache: true
+                  cache_key: "{{default}}-${{ github.job }}"
                   env: false
             - run: mise install task go hugo "github:romnn/illumine"
             - name: Configure Pages

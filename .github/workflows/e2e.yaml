@@ -20,25 +20,15 @@ env:
     MISE_GITHUB_TOKEN: ${{ github.token }}
     MISE_AUTO_INSTALL: "0"
     MISE_HTTP_RETRIES: "12"
-    JETKVM_DESKTOP_FFMPEG_CACHE: ${{ github.workspace }}/.ffmpeg
 
 jobs:
-    session:
+    programs:
         # The check runs in the image's Ubuntu 24.04, so it is built on no newer one.
         runs-on: ubuntu-24.04
-        timeout-minutes: 60
-        strategy:
-            # What one desktop shows does not depend on the others, nor does its image.
-            fail-fast: false
-            matrix:
-                desktop: [sway, xorg, gnome]
-                check: [session]
-                include:
-                    # Which viewers get in does not depend on the desktop.
-                    - desktop: sway
-                      check: pairing
+        timeout-minutes: 45
+        env:
+            JETKVM_DESKTOP_FFMPEG_CACHE: ${{ github.workspace }}/.ffmpeg
         steps:
-            # Up to QEMU, the setup is that of the test workflow, which says why it is as it is.
             - uses: actions/checkout@v7
             - uses: jdx/mise-action@v5
               with:
@@ -58,18 +48,12 @@ jobs:
               run: echo "RUNNER_IMAGE=$ImageOS" >> "$GITHUB_ENV"
             - uses: Swatinem/rust-cache@v2
               with:
-                  key: ${{ env.RUNNER_IMAGE }}
-                  cache-on-failure: true
-                  # GitHub keeps 10 GB, so the copies of a few pull requests would push main's out.
-                  save-if: ${{ github.ref == 'refs/heads/main' }}
-            - name: Install QEMU
-              run: |
-                  sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils
-                  # Where there is no such device, the run itself says so.
-                  sudo chmod o+rw /dev/kvm || true
-            # Until OS Services has a release to name here.
-            # A build there has this file as soon as the tests passed on Linux, also while it still waits for
-            # its other systems, or when one of them failed.
+                  # Only the native tests save this cache, as they build the full feature matrix.
+                  shared-key: ${{ env.RUNNER_IMAGE }}-test
+                  save-if: false
+            - run: task e2e:build
+            # Each desktop must see the same build, even if a newer one finishes during this run.
+            # OS Services uploads its AppImage as soon as the Linux tests pass, even if another OS fails.
             - name: Get the newest build of OS Services
               env:
                   GH_TOKEN: ${{ github.token }}
@@ -80,20 +64,60 @@ jobs:
                       if gh run download "$build" --repo romnn/os-services --name linux-x86_64 --dir os-services
                       then
                           echo "from https://github.com/romnn/os-services/actions/runs/$build"
-                          echo "SERVICE=$(realpath os-services/*.AppImage)" >> "$GITHUB_ENV"
+                          mv os-services/*.AppImage target/e2e-bin/os-services.AppImage
                           exit
                       fi
                   done
                   echo "::error::none of the newest builds of OS Services has a program for Linux"
                   exit 1
+            - uses: actions/upload-artifact@v7
+              with:
+                  name: programs
+                  path: target/e2e-bin
+                  retention-days: 7
+
+    session:
+        needs: programs
+        runs-on: ubuntu-24.04
+        timeout-minutes: 60
+        strategy:
+            # What one desktop shows does not depend on the others, nor does its image.
+            fail-fast: false
+            matrix:
+                desktop: [sway, xorg, gnome]
+                check: [session]
+                include:
+                    # Which viewers get in does not depend on the desktop.
+                    - desktop: sway
+                      check: pairing
+        steps:
+            - uses: actions/checkout@v7
+            - uses: jdx/mise-action@v5
+              with:
+                  auto_update: true
+                  install: false
+                  cache: true
+                  env: false
+            - run: mise install task
+            - uses: actions/download-artifact@v8
+              with:
+                  name: programs
+                  path: target/e2e-bin
+            - name: Install QEMU
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils
+                  # Where there is no such device, the run itself says so.
+                  sudo chmod o+rw /dev/kvm || true
             # Saved only when the desktop's sessions passed, so that no image stays on which none can.
             - uses: actions/cache@v6
               with:
                   path: ~/.cache/jetkvm-desktop-e2e
                   key: e2e-image-${{ matrix.desktop }}-${{ hashFiles('e2e/image.sh', format('e2e/desktops/{0}.packages', matrix.desktop)) }}
             - name: Run the check
-              run: task e2e
+              run: task e2e:run
               env:
+                  SERVICE: target/e2e-bin/os-services.AppImage
                   DESKTOP: ${{ matrix.desktop }}
                   CHECK: ${{ matrix.check }}
             - uses: actions/upload-artifact@v7

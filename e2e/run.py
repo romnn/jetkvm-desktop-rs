@@ -6,7 +6,6 @@ inconclusive, and leaves what explains that in a folder under `target/e2e`.
 """
 
 import hashlib
-import json
 import os
 import shlex
 import signal
@@ -30,7 +29,7 @@ PASSED, FAILED, INCONCLUSIVE = 0, 2, 3
 NAMES = {PASSED: "passed", FAILED: "failed", INCONCLUSIVE: "inconclusive"}
 
 INSTALL = (
-    "cd /opt/e2e && chmod +x os-services.AppImage"
+    "cd /opt/e2e && chmod +x jetkvm-desktop session os-services.AppImage"
     " && runuser -u test -- ./os-services.AppImage --appimage-extract > /dev/null"
     " && for access in --install-linux-access --install-linux-input-access; do"
     " runuser -u test -- sudo ./squashfs-root/AppRun $access || exit; done"
@@ -57,24 +56,6 @@ def image():
     return file
 
 
-def built_programs():
-    """Builds the viewer and `session` before the guest starts, as the two would slow each other down."""
-    done = subprocess.run(
-        [
-            *("cargo", "build", "--package", "jetkvm-desktop"),
-            *("--bin", "jetkvm-desktop", "--example", "session"),
-            *("--message-format", "json-render-diagnostics"),
-        ],
-        cwd=HERE.parent,
-        stdout=subprocess.PIPE,
-        text=True,
-    )
-    if done.returncode != 0:
-        raise Inconclusive("the viewer or the check does not build")
-    built = [json.loads(line).get("executable") for line in done.stdout.splitlines()]
-    return [Path(program) for program in built if program]
-
-
 def run(folder):
     """Returns the verdict of one run and the reason for it, and leaves the evidence in `folder`."""
     service = os.environ.get("SERVICE", "")
@@ -86,11 +67,11 @@ def run(folder):
         raise Inconclusive(f"no virtual machine starts here: {error}") from None
     if CHECK not in CHECKS:
         raise Inconclusive(f"CHECK has to be one of {', '.join(CHECKS)}, not {CHECK!r}")
-    disk, programs = image(), built_programs()
+    disk = image()
     with Guest(disk, folder) as guest:
         try:
             guest.start()
-            install(guest, service, programs)
+            install(guest, service)
             done = CHECKS[CHECK](guest)
         except Exception:
             guest.collect()
@@ -111,15 +92,12 @@ def run(folder):
         return verdict, reason
 
 
-def install(guest, service, programs):
+def install(guest, service):
     guest.copy(HERE / "programs.sh", HERE / "scene.py", HERE / "pairing.py", "guest:/opt/e2e/")
     guest.copy(HERE / f"desktops/{DESKTOP}.sh", "guest:/opt/e2e/desktop.sh")
     guest.copy(service, "guest:/opt/e2e/os-services.AppImage")
-    for program in programs:
-        # Without what a debugger needs, which is most of it.
-        stripped = Path(guest.scratch.name, program.name)
-        subprocess.run(["strip", "-o", stripped, program], check=True)
-        guest.copy(stripped, "guest:/opt/e2e/")
+    programs = HERE.parent / "target/e2e-bin"
+    guest.copy(programs / "jetkvm-desktop", programs / "session", "guest:/opt/e2e/")
     # Comes before the sign-in, as the rights count from the next one on.
     guest.ssh(INSTALL)
 

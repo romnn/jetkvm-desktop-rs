@@ -40,8 +40,8 @@ jobs:
                 os: >-
                     ${{ fromJSON(
                     (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
-                    && '["ubuntu-latest", "macos-latest", "macos-26-intel"]'
-                    || '["ubuntu-latest", "macos-latest"]') }}
+                    && '["ubuntu-24.04", "macos-latest", "macos-26-intel"]'
+                    || '["ubuntu-24.04", "macos-latest"]') }}
                 shell: [bash]
                 include:
                     # Windows builds with Rust's GNU toolchain in MSYS2, whose shell runs the FFmpeg
@@ -72,6 +72,7 @@ jobs:
                   auto_update: true
                   install: false
                   cache: true
+                  cache_key: "{{default}}-${{ github.job }}"
                   env: false
             - run: >-
                   mise install task aqua:nextest-rs/nextest/cargo-nextest
@@ -95,7 +96,8 @@ jobs:
               run: echo "RUNNER_IMAGE=$ImageOS" >> "$GITHUB_ENV"
             - uses: Swatinem/rust-cache@v2
               with:
-                  key: ${{ env.RUNNER_IMAGE }}
+                  # The E2E programs use the same dependencies as the Linux tests.
+                  shared-key: ${{ env.RUNNER_IMAGE }}-test
                   cache-on-failure: true
                   # GitHub keeps 10 GB, so the copies of a few pull requests would push main's out.
                   save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -105,7 +107,7 @@ jobs:
               run: task test:doc
 
     miri:
-        runs-on: ubuntu-latest
+        runs-on: ubuntu-24.04
         timeout-minutes: 30
         steps:
             - uses: actions/checkout@v7
@@ -123,5 +125,15 @@ jobs:
                   key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/jetkvm-desktop-ffmpeg-sys/build-ffmpeg.sh') }}
             - name: Install system libraries
               run: task deps:linux
+            # The cooldown job fetches the whole lockfile, including Miri's dependencies.
+            - uses: actions/cache/restore@v6
+              with:
+                  path: |
+                      target/cargo/registry/index
+                      target/cargo/registry/cache
+                      target/cargo/git/db
+                  key: cargo-fetch-${{ hashFiles('Cargo.lock') }}
             - name: Miri
               run: task test:miri
+              env:
+                  CARGO_HOME: ${{ github.workspace }}/target/cargo
