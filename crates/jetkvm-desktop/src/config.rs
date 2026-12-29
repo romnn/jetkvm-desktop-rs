@@ -346,11 +346,24 @@ impl Machine<'_> {
     }
 }
 
-/// What a text stands for.
-struct Found {
-    target: Target,
-    /// The address that the text is, unless a connection is called so.
-    address: Option<DeviceAddress>,
+/// What a text stands for: a machine, or of one with a JetKVM its computer alone, and how the text names it.
+///
+/// Whoever goes on from a text reads the rest here, and looks nothing up again.
+struct Found<'a> {
+    machine: Machine<'a>,
+    named: Named,
+}
+
+/// How a text names a machine.
+enum Named {
+    /// By the name of its connection.
+    Connection,
+    /// By the address of its JetKVM.
+    JetKvm,
+    /// By the name that a code paired its computer under.
+    Paired,
+    /// By these addresses of its computer, or by the one that nothing knows.
+    At(Vec<DeviceAddress>),
 }
 
 impl Target {
@@ -507,96 +520,124 @@ impl Config {
     /// Fails when `text` names several machines, when it names none and is no address, or when nobody can
     /// tell which computer it leads to.
     pub fn find(&self, text: &str) -> eyre::Result<Target> {
-        let found = self.look_up(text, &self.folder.paired())?;
-        Ok(found.target)
+        let read = self.folder.paired();
+        let found = self.look_up(text, &read)?;
+        Ok(found.machine.target)
     }
 
-    fn look_up(&self, text: &str, read: &Read) -> eyre::Result<Found> {
+    fn look_up<'a>(&self, text: &str, read: &'a Read) -> eyre::Result<Found<'a>> {
         // Every text that names a machine passes here, so the space around one counts nowhere.
         let text = text.trim();
-        let target = match self.named(text, read).as_slice() {
-            [] => self.unknown(text, read)?,
-            [only] => only.clone(),
-            several => eyre::bail!(self.ambiguous(text, several, read)),
+        let address = text.parse::<DeviceAddress>();
+        let named = self.named(text, address.as_ref().ok(), read);
+        let found = match <[Found; 1]>::try_from(named) {
+            Ok([only]) => only,
+            Err(none) if none.is_empty() => {
+                let address = match (address, read) {
+                    (Ok(address), _) => address,
+                    // It may be the name of a computer in the list, which cannot be read.
+                    (Err(_), Err(broken)) => eyre::bail!("{broken:#}"),
+                    (Err(err), Ok(_)) => {
+                        return Err(err).wrap_err_with(|| {
+                            format!(
+                                "{text:?} is no connection in the settings and no device address"
+                            )
+                        });
+                    }
+                };
+                let main = Goal {
+                    addresses: vec![address.clone()],
+                    whom: Whom::Anybody,
+                };
+                Found {
+                    machine: Machine {
+                        target: self.target(text.to_owned(), main),
+                        paired: Vec::new(),
+                    },
+                    named: Named::At(vec![address]),
+                }
+            }
+            Err(several) => {
+                let several = several.into_iter().map(|found| found.machine.target);
+                let several: Vec<_> = several.collect();
+                eyre::bail!(self.ambiguous(text, &several, read))
+            }
         };
-        if let Whom::Unclear(reason) = &target.route.main.whom {
+        if let Whom::Unclear(reason) = &found.machine.target.route.main.whom {
             eyre::bail!("{reason}");
         }
-        let is_name = self.contents.connections.contains_key(text);
-        let address = text.parse::<DeviceAddress>().ok();
-        Ok(Found {
-            target,
-            address: address.filter(|_| !is_name),
-        })
+        Ok(found)
     }
 
     /// Returns what `text` names: the connection called so and nothing else, or else every machine that has
-    /// it as an address, or whose computer a code paired under that name.
+    /// the `address` that it is, or whose computer a code paired under that name.
     ///
     /// The computer beside a JetKVM comes alone where the JetKVM is not meant, with the settings of its
     /// connection.
-    fn named(&self, text: &str, read: &Read) -> Vec<Target> {
+    fn named<'a>(
+        &self,
+        text: &str,
+        address: Option<&DeviceAddress>,
+        read: &'a Read,
+    ) -> Vec<Found<'a>> {
         if let Some((name, connection)) = self.contents.connections.get_key_value(text) {
-            return vec![self.connection(name, connection, read).target];
+            let machine = self.connection(name, connection, read);
+            let named = Named::Connection;
+            return vec![Found { machine, named }];
         }
-        let address = text.parse::<DeviceAddress>().ok();
-        let is_at = |goal: &Goal| address.as_ref().is_some_and(|address| goal.is_at(address));
         let machines = self.machines(read).into_iter();
-        let meant = machines.filter_map(|Machine { target, paired }| {
-            if is_at(&target.route.main) {
-                return Some(target);
+        let found = machines.filter_map(|Machine { target, paired }| {
+            let main = &target.route.main;
+            if main.whom == Whom::JetKvm && address.is_some_and(|at| main.is_at(at)) {
+                let machine = Machine { target, paired };
+                let named = Named::JetKvm;
+                return Some(Found { machine, named });
             }
+            let target = target.computer_alone()?;
+            let own = target.route.main.addresses.iter();
+            let at = own.filter(|own| address.is_some_and(|at| at.leads_to(own)));
+            let at: Vec<_> = at.cloned().collect();
             let is_called = paired.iter().any(|paired| paired.name.as_str() == text);
-            let alone = target.computer_alone();
-            alone.filter(|alone| is_called || is_at(&alone.route.main))
+            let named = match at.as_slice() {
+                [] if is_called => Named::Paired,
+                [] => return None,
+                _ => Named::At(at),
+            };
+            let machine = Machine { target, paired };
+            Some(Found { machine, named })
         });
-        meant.collect()
+        found.collect()
     }
 
-    /// Returns the target of an address that nothing knows.
-    fn unknown(&self, text: &str, read: &Read) -> eyre::Result<Target> {
-        let address = match (text.parse::<DeviceAddress>(), read) {
-            (Ok(address), _) => address,
-            // It may be the name of a computer in the list, which cannot be read.
-            (Err(_), Err(broken)) => eyre::bail!("{broken:#}"),
-            (Err(err), Ok(_)) => {
-                return Err(err).wrap_err_with(|| {
-                    format!("{text:?} is no connection in the settings and no device address")
-                });
+    /// Returns what starts `target` alone, or what has to be done before anything does.
+    fn way(&self, target: &Target, read: &Read) -> String {
+        let Route { name, main, .. } = &target.route;
+        match (&target.place.connection, &main.whom) {
+            (Some(connection), Whom::Unclear(reason)) => {
+                return format!("first settle the connection `{connection}`: {reason}");
             }
-        };
-        let main = Goal {
-            addresses: vec![address],
-            whom: Whom::Anybody,
-        };
-        Ok(self.target(text.to_owned(), main))
+            (Some(connection), _) => return format!("start the connection `{connection}`"),
+            (None, _) => {}
+        }
+        let addresses = main.addresses.iter().map(ToString::to_string);
+        let mut texts = std::iter::once(name.clone()).chain(addresses);
+        let alone = texts.find(|text| {
+            let address = text.parse::<DeviceAddress>().ok();
+            let named = self.named(text, address.as_ref(), read);
+            matches!(named.as_slice(), [only] if only.machine.target.route.main.whom == main.whom)
+        });
+        match alone {
+            Some(text) => format!("start the paired computer `{text}`"),
+            None => format!(
+                "give the paired computer {name:?} a connection with its `key` in the settings"
+            ),
+        }
     }
 
     /// Returns what to say about a `text` that names `several` machines: each of them, with what starts it
     /// alone.
     fn ambiguous(&self, text: &str, several: &[Target], read: &Read) -> String {
-        let ways = several.iter().map(|target| {
-            let Route { name, main, .. } = &target.route;
-            match (&target.place.connection, &main.whom) {
-                (Some(connection), Whom::Unclear(reason)) => {
-                    return format!("first settle the connection `{connection}`: {reason}");
-                }
-                (Some(connection), _) => return format!("start the connection `{connection}`"),
-                (None, _) => {}
-            }
-            let addresses = main.addresses.iter().map(ToString::to_string);
-            let mut texts = std::iter::once(name.clone()).chain(addresses);
-            let alone = texts.find(|text| {
-                let named = self.named(text, read);
-                matches!(named.as_slice(), [only] if only.route.main.whom == main.whom)
-            });
-            match alone {
-                Some(text) => format!("start the paired computer `{text}`"),
-                None => format!(
-                    "give the paired computer {name:?} a connection with its `key` in the settings"
-                ),
-            }
-        });
+        let ways = several.iter().map(|target| self.way(target, read));
         let ways: Vec<_> = ways.collect();
         let ways = ways.join(", or ");
         format!("{text:?} names more than one machine: {ways}")
@@ -604,32 +645,48 @@ impl Config {
 
     /// Returns the computer to pair with that `text` names.
     ///
+    /// The name of a connection means every address of its computer, and an address that one alone.
+    ///
     /// # Errors
     ///
-    /// Fails as [`Self::find`] does, or when nobody can tell which computer it is.
+    /// Fails as [`Self::find`] does, when nobody can tell which computer it is, or when the text does not
+    /// say where the code goes.
     pub fn partner(&self, text: &str) -> eyre::Result<Partner> {
         let read = self.folder.paired();
-        let Found { target, address } = self.look_up(text, &read)?;
-        let Goal {
-            mut addresses,
-            whom,
-        } = target.route.to_computer().clone();
-        // The code goes to the address that was typed, and to no other one of that computer.
-        if let Some(typed) = &address
-            && addresses.iter().any(|own| typed.leads_to(own))
-        {
-            addresses.retain(|own| typed.leads_to(own));
-        }
+        let Found { machine, named } = self.look_up(text, &read)?;
+        let Route { name, .. } = &machine.target.route;
+        let Goal { addresses, whom } = machine.target.route.to_computer();
+        let addresses = match (named, whom) {
+            (Named::JetKvm, _) => eyre::bail!(
+                "that is the JetKVM of `{name}`: give the name of the connection, or the address of its \
+                 computer"
+            ),
+            (_, Whom::JetKvm) => eyre::bail!(
+                "`{name}` is only a JetKVM: give the address of the computer to pair with"
+            ),
+            (Named::Connection | Named::Paired, _) => addresses.clone(),
+            (Named::At(at), _) => match <[DeviceAddress; 1]>::try_from(at) {
+                Ok(one) => one.into(),
+                Err(several) => {
+                    let several = several.iter().map(ToString::to_string);
+                    let several: Vec<_> = several.collect();
+                    eyre::bail!(
+                        "`{name}` is at {} there: give the one where the code goes, with its port",
+                        several.join(" and ")
+                    )
+                }
+            },
+        };
         let before = match whom {
             Whom::Unclear(reason) => eyre::bail!("{reason}"),
             // That this viewer knows the computer does not mean that the computer knows this viewer.
             Whom::Computer(Some(KnownKey {
                 key,
                 by: KnownBy::Settings { .. },
-            })) => Before::Same(key),
-            // Another computer goes only from where the code goes, and keeps its key everywhere else.
+            })) => Before::Same(*key),
+            // Only a pairing of this machine goes, and only from where the code goes.
             _ => {
-                let mut paired = read.as_deref().unwrap_or_default().iter();
+                let mut paired = machine.paired.iter();
                 let there =
                     paired.find(|paired| addresses.iter().any(|address| paired.is_at(address)));
                 there.map_or(Before::Nothing, |paired| Before::Replaced(paired.key))
@@ -644,11 +701,27 @@ impl Config {
     ///
     /// # Errors
     ///
-    /// Fails when the address is that of several machines, or of another one than `target` has for its
-    /// computer.
+    /// Fails when `target` is a computer itself, or when the address is that of several machines, or of
+    /// another one than `target` has for its computer.
     pub fn beside(&self, mut target: Target, direct: DeviceAddress) -> eyre::Result<Target> {
         let direct = direct.of_os_services();
         let read = self.folder.paired();
+        let main = &mut target.route.main;
+        let is_known = match &main.whom {
+            Whom::JetKvm => true,
+            // Only an address that nothing knows is a JetKVM because a computer is named beside it.
+            Whom::Anybody => {
+                let addresses = std::mem::take(&mut main.addresses).into_iter();
+                main.addresses = addresses.map(DeviceAddress::of_jetkvm).collect();
+                main.whom = Whom::JetKvm;
+                false
+            }
+            Whom::Computer(_) | Whom::Unclear(_) => eyre::bail!(
+                "`{}` is a computer, and --direct is for the computer beside a JetKVM: leave it out, or \
+                 give the JetKVM first",
+                target.route.name
+            ),
+        };
         let own = target.route.direct.take();
         // The computer of the connection that the address is given with comes first.
         let there = if own.as_ref().is_some_and(|own| own.is_at(&direct)) {
@@ -660,56 +733,40 @@ impl Config {
                 .filter(|computer| computer.route.main.is_at(&direct))
                 .collect()
         };
-        let is_connection = target.place.connection.is_some();
         let has_key = own.as_ref().is_some_and(|own| own.whom.key().is_some());
-        let (mut machine, whom) = match <[Target; 1]>::try_from(there) {
-            // A machine of the list gets the JetKVM of an address that is none.
-            Ok([mut other]) if !is_connection => {
+        let whom = match <[Target; 1]>::try_from(there) {
+            // A machine of the list gets the JetKVM that nothing knew.
+            Ok([mut other]) if !is_known => {
                 let computer = std::mem::replace(&mut other.route.main, target.route.main);
-                (other, computer.whom)
+                target = other;
+                computer.whom
             }
             Ok([other]) if other.place.connection.is_some() || has_key => {
-                let what = match other.place.connection {
-                    Some(_) => "connection",
-                    None => "paired computer",
-                };
+                let name = &target.route.name;
+                let other = self.way(&other, &read);
                 eyre::bail!(
-                    "{direct} is the {what} `{}`, and not the computer of `{}`: start one of them \
-                     without --direct",
-                    other.route.name,
-                    target.route.name
+                    "{direct} does not belong to `{name}`: {other}, or start `{name}` without --direct"
                 )
             }
-            Ok([other]) => (target, other.route.main.whom),
+            Ok([other]) => other.route.main.whom,
             Err(none) if none.is_empty() => {
-                if !is_connection {
+                if !is_known {
                     // Its name so far is the address of the JetKVM, which is not what is paired.
                     target.route.name = direct.to_string();
                 }
-                let whom = match (own, &read) {
+                match (own, &read) {
                     (Some(own), _) => own.whom,
                     (None, Ok(_)) => Whom::Computer(None),
                     (None, Err(broken)) => unreadable(broken),
-                };
-                (target, whom)
+                }
             }
             Err(several) => eyre::bail!(self.ambiguous(&direct.to_string(), &several, &read)),
         };
-        let Route {
-            main,
-            direct: beside,
-            ..
-        } = &mut machine.route;
-        let addresses = std::mem::take(&mut main.addresses).into_iter();
-        *main = Goal {
-            addresses: addresses.map(DeviceAddress::of_jetkvm).collect(),
-            whom: Whom::JetKvm,
-        };
-        *beside = Some(Goal {
+        target.route.direct = Some(Goal {
             addresses: vec![direct],
             whom,
         });
-        Ok(machine)
+        Ok(target)
     }
 
     /// Returns the target of a JetKVM that the search found at this address.
@@ -722,20 +779,21 @@ impl Config {
         self.target(name, main)
     }
 
-    /// Returns the target of a computer that a code has just paired.
+    /// Returns the machine that a computer is which a code has just paired.
     ///
     /// # Errors
     ///
-    /// Fails when several connections have that computer, which it names.
+    /// Fails when several connections have that computer, which it names, or when the list does not have it.
     pub fn just_paired(&self, computer: &PairedComputer) -> eyre::Result<Target> {
         let read = self.folder.paired();
         let machines = self.machines(&read).into_iter();
         let machines = machines.filter(|machine| machine.has(&computer.key));
         let machines: Vec<_> = machines.map(|machine| machine.target).collect();
-        match machines.as_slice() {
-            [] => Ok(self.computer(computer)),
-            [only] => Ok(only.clone()),
-            several => eyre::bail!(self.ambiguous(computer.name.as_str(), several, &read)),
+        match (machines.as_slice(), &read) {
+            ([only], _) => Ok(only.clone()),
+            ([], Err(broken)) => eyre::bail!("{broken:#}"),
+            ([], Ok(_)) => eyre::bail!("{} is not paired any more", computer.name),
+            (several, _) => eyre::bail!(self.ambiguous(computer.name.as_str(), several, &read)),
         }
     }
 
@@ -1449,6 +1507,9 @@ mod tests {
             key = "{studio}"
             [connections.den]
             address = "192.0.2.60"
+            [connections.spare]
+            direct = "192.0.2.40"
+            key = "{studio}"
         "#};
         let config = Config::for_test(&text, data.path())?;
         let paired = PairedComputer {
@@ -1500,55 +1561,109 @@ mod tests {
             expect_that!(settings.cipher, eq(cipher), "{case}");
         }
 
-        let refused: [(&str, &str, &str); 2] = [
+        let without = "start `rack` without --direct";
+        let refused: [(&str, &str, [&str; 2]); 5] = [
             // Another computer than the one whose key the connection has
-            ("rack", "192.0.2.32", "`couch`"),
-            // Another connection
-            ("rack", "office", "`office`"),
+            (
+                "rack",
+                "192.0.2.32",
+                ["start the paired computer `couch`", without],
+            ),
+            // Another connection, also where it has the same computer
+            ("rack", "office", ["start the connection `office`", without]),
+            (
+                "rack",
+                "192.0.2.40",
+                ["start the connection `spare`", without],
+            ),
+            // What is a computer itself has no computer beside it, and keeps its key.
+            ("studio", "192.0.2.32", ["`rack` is a computer", "--direct"]),
+            (
+                "office",
+                "192.0.2.70",
+                ["`office` is a computer", "--direct"],
+            ),
         ];
-        for (address, direct, other) in refused {
+        for (address, direct, parts) in refused {
             let beside = config.beside(config.find(address)?, direct.parse()?);
-            let both = all![contains_substring(other), contains_substring("`rack`")];
             let refused = beside.map_err(|err| err.to_string());
-            expect_that!(refused.err(), some(both), "{address} --direct {direct}");
+            for part in parts {
+                let case = format!("{address} --direct {direct}");
+                expect_that!(refused, err(contains_substring(part)), "{case}");
+            }
         }
         Ok(())
     }
 
-    /// A code goes to the address that was typed, and takes the place of the key that was proven there alone.
+    /// A code goes to the one address that was typed, or to the computer of the machine that was named, and
+    /// takes the place of a key of that machine alone, where that was proven.
     #[gtest]
     fn a_code_replaces_only_the_key_at_its_address() -> eyre::Result<()> {
         let data = tempfile::tempdir()?;
-        let (desk, tower) = (KeyPair::generate().public(), KeyPair::generate().public());
+        let key = || KeyPair::generate().public();
+        let (desk, tower, lamp) = (key(), key(), key());
         let text = formatdoc! {r#"
             [connections.office]
             direct = ["192.0.2.30", "192.0.2.31"]
             [connections.work]
             direct = "192.0.2.40"
             key = "{tower}"
+            [connections.rack]
+            address = "192.0.2.50"
+            direct = ["192.0.2.52:80", "192.0.2.52:8080"]
+            [connections.closet]
+            address = "192.0.2.62:8080"
         "#};
         let config = Config::for_test(&text, data.path())?;
-        let paired = PairedComputer {
-            name: Name::new("desk")?,
-            key: desk,
-            addresses: vec!["192.0.2.30".parse()?],
-        };
-        config.folder.save(paired, None)?;
+        // The last one had the address of the JetKVM `closet` once.
+        for (name, key, address) in [
+            ("desk", desk, "192.0.2.30"),
+            ("lamp", lamp, "192.0.2.62:8080"),
+        ] {
+            let paired = PairedComputer {
+                name: Name::new(name)?,
+                key,
+                addresses: vec![address.parse()?],
+            };
+            config.folder.save(paired, None)?;
+        }
+        config.folder.remember(&lamp, &"192.0.2.63".parse()?)?;
+
+        let office = ["192.0.2.30", "192.0.2.31"].as_slice();
         for (text, addresses, before) in [
             // Another computer may be at the other address of the connection.
             ("192.0.2.31", ["192.0.2.31"].as_slice(), Before::Nothing),
             ("192.0.2.30", &["192.0.2.30"], Before::Replaced(desk)),
-            (
-                "office",
-                &["192.0.2.30", "192.0.2.31"],
-                Before::Replaced(desk),
-            ),
+            // The name of a connection, and the one that its computer was paired under
+            ("office", office, Before::Replaced(desk)),
+            ("desk", office, Before::Replaced(desk)),
             ("work", &["192.0.2.40"], Before::Same(tower)),
+            (
+                "rack",
+                &["192.0.2.52:80", "192.0.2.52:8080"],
+                Before::Nothing,
+            ),
+            ("192.0.2.52:8080", &["192.0.2.52:8080"], Before::Nothing),
             ("192.0.2.77:8080", &["192.0.2.77:8080"], Before::Nothing),
         ] {
             let Goal { addresses, .. } = computer(addresses, None)?;
             let partner = Partner { addresses, before };
             expect_that!(config.partner(text)?, eq(&partner), "{text}");
+        }
+
+        let refused: [(&str, &[&str]); 3] = [
+            // The address of a JetKVM says nothing of where its computer is.
+            ("192.0.2.50", &["JetKVM of `rack`"]),
+            // Two ports of one host
+            ("192.0.2.52", &["192.0.2.52:80 and 192.0.2.52:8080", "port"]),
+            // A JetKVM alone has no pairing, whoever was paired at its address.
+            ("closet", &["`closet` is only a JetKVM"]),
+        ];
+        for (text, parts) in refused {
+            let refused = config.partner(text).map_err(|err| err.to_string());
+            for part in parts {
+                expect_that!(refused, err(contains_substring(*part)), "{text}");
+            }
         }
         Ok(())
     }
@@ -1593,6 +1708,10 @@ mod tests {
         let both = config.just_paired(&pair("desk", desk, "192.0.2.30")?);
         let names = all![contains_substring("`fast`"), contains_substring("`sharp`")];
         expect_that!(both.map_err(|err| err.to_string()).err(), some(names));
+        // Nothing where another viewer has forgotten it meanwhile
+        config.folder.forget(&couch.key)?;
+        let gone = config.just_paired(&couch).map_err(|err| err.to_string());
+        expect_that!(gone, err(contains_substring("not paired any more")));
         Ok(())
     }
 

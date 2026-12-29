@@ -17,7 +17,8 @@
   Until now, all three got only the settings for every connection.
   `--direct` with the address of a connection in your settings takes its settings too, and keeps the `key` of
   the connection that it is given with.
-  `machine pair` with an address sends the code to that address alone.
+  `--direct` now needs a JetKVM before it, and no longer takes a computer in that place.
+  `machine pair` with the address of a computer sends the code to that address alone.
 - **The pointer no longer lags behind the mouse** in a direct connection to a Mac: only your own one is left,
   in the shape that it has on the Mac.
   It takes a newer OS Services than 1.0.0 there; an older one works as before.

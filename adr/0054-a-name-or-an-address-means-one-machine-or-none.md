@@ -45,6 +45,11 @@ Where it could mean two, nothing starts, and the viewer says what starts each of
   proved its key, after those in the settings.
 - **Who belongs to whom is decided once,** as the list is made, and the entry keeps it.
   No question works it out again.
+- **The lookup hands on the entry itself,** with its paired computers, and how the text named it: by the
+  name of its connection, by the address of its JetKVM, by the name that its computer was paired under, or
+  by these addresses of its computer.
+  Whatever goes on from a text reads the rest there: nothing parses the text again, and nothing searches the
+  pairings again.
 - **A connection that could be two computers is unresolved** (ADR 38).
   It has both of them, neither is an entry of its own, and whatever names one of them gets the message that
   `key` decides.
@@ -85,6 +90,9 @@ The first session by the name of the connection ends it, as the computer proves 
 Each of them gets a whole entry, with its settings and the place where they are saved, or an error.
 
 - **`--direct` joins two entries.**
+  It stands beside a JetKVM that the list has, or beside an address that nothing knows, which is a JetKVM
+  from then on.
+  Beside a text that names a computer itself it is refused, so that this computer keeps its key.
   The computer of the connection that it is given with comes first (ADR 38).
   Otherwise the address is looked up in the list:
   - An entry there gives its name, its settings and its key to an address of a JetKVM that nothing knows.
@@ -93,13 +101,20 @@ Each of them gets a whole entry, with its settings and the place where they are 
     A known key is never dropped because an address was given.
   - Where nothing is known there, the computer of the connection is expected at the new address, or else any
     that the viewer knows.
-- **A code replaces only the key that was proven where the code goes.**
-  `machine pair` with an address sends the code to that address alone, and with the name of a connection to
-  every address of its computer.
-- **What a code has just paired** is the one entry that has its key.
-  Where several connections have it, the window stays at the list and names them.
-- **What is wrong with a text is readable as a whole** in the window, in as many lines as it takes, as it
-  names every machine that the text could mean.
+- **A code replaces only a pairing of the entry that the text named,** and only where the code goes.
+  - With the name of a connection, or the name that a computer was paired under, the code goes to every
+    address of that computer.
+    A connection that is only a JetKVM has no computer and no pairing, whoever was paired at its address.
+  - With an address, it goes to that one address of a computer.
+    The address of a JetKVM says nothing of where its computer is, and a host at which the computer has
+    two ports does not say which one, so both are refused with what to give instead.
+- **A computer that the search found and a code has just paired** is the one entry that has its key.
+  Where several connections have it, or the list does not have it any more, the window stays at the list
+  and says so.
+  A row that the user chose to pair stays that row.
+- **What is wrong with a text scrolls with the list,** in as many lines as it takes, as it names every
+  machine that the text could mean.
+  The field for the text stays where it is.
 
 ## What was thought of
 
@@ -139,6 +154,9 @@ Each of them gets a whole entry, with its settings and the place where they are 
 - The paired computers of an unresolved connection are not in the list until `key` says which one it is.
 - `--direct` with an address that is known to be another machine ends with an error, where the JetKVM went on
   alone before.
+- `--direct` after the name or the address of a computer ends with an error too, where it took that address
+  for a JetKVM before.
+  Where a JetKVM and a computer share a host, the port of the JetKVM says which one is meant.
 
 ## References
 

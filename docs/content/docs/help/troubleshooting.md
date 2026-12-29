@@ -59,8 +59,11 @@ It may be an address that two connections in your settings have, or the address 
 The message says what starts each of them alone.
 The exact name of a connection always means that connection, and where the message says that one has to be settled first, it says how.
 
-With `--direct`, the viewer says "… is the connection office, and not the computer of rack" when the address belongs to another connection, or to another computer than the one whose `key` the connection has.
-Start one of them by its name then, without `--direct`.
+With `--direct`, the viewer says "… does not belong to rack" when the address belongs to another connection, or to another computer than the one whose `key` the connection has.
+It also says what starts each of the two.
+
+"… is a computer, and --direct is for the computer beside a JetKVM" means that the first address is no JetKVM.
+Give the JetKVM first, or leave out `--direct`.
 
 ### "Nothing called … was found"
 

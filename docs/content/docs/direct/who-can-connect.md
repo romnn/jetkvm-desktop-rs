@@ -72,7 +72,7 @@ The picture appears, and next time one click connects.
   ```
 
   It prints `paired with office`, or else why not, such as `the code is wrong`.
-  With an address in the place of the name, the code goes to that address alone.
+  With the address of the computer in the place of the name, the code goes to that address alone.
   If the `key` of `office` is in [your settings]({{< ref "/docs/settings/reference.md#in-the-settings-file" >}}), it pairs only with the computer that has that key.
 
 - **For several computers of your own,** you can write the keys into the settings, and [need no code]({{< ref "/docs/direct/without-codes.md" >}}).
