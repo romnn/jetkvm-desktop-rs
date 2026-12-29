@@ -46,10 +46,10 @@ Entering or leaving full screen ends a drag at the last position sent to the oth
 
 To leave full screen with the keyboard, press <kbd>Ctrl</kbd>+<kbd>Escape</kbd>.
 The viewer keeps Escape here and releases any Control it already sent.
-If Windows on your own computer opens Start instead, use **Exit Full Screen** at the top edge.
+This leaves the [Send all keys](#send-all-keys) setting for the window as it was.
 
 On a Mac, press <kbd>Control</kbd> and <kbd>Escape</kbd> together, even though <kbd>Command</kbd> usually sends Ctrl.
-The viewer waits up to 200 ms for Escape before sending a held Control as the other computer's Windows or Command key.
+By default the viewer waits up to 200 ms for Escape before sending a held Control as the other computer's Windows or Command key.
 If you hold Control longer before pressing Escape, the Start menu may open on the other computer.
 
 The side window stays open behind the picture, or beside it on another monitor.
@@ -98,7 +98,7 @@ Both go to the other computer while the viewer has the focus.
 
 - **The viewer sends which key you press, not the letter on it,** so the other computer's keyboard layout decides what it types.
   Directly, that is the layout of the whole desktop, and one that is set for one keyboard only does not apply.
-- **Shortcuts that your own system takes,** such as <kbd>Alt</kbd>+<kbd>Tab</kbd> on many desktops, stay on your computer.
+- **Full screen** also sends [desktop shortcuts](#send-all-keys) that the system lets the viewer take.
 
 Over a direct connection, the other computer may need one more step for them:
 
@@ -108,6 +108,80 @@ Over a direct connection, the other computer may need one more step for them:
 | Linux with Wayland | [one more command]({{< ref "/docs/direct/linux.md" >}}) |
 | Windows | nothing, but [not everything takes them]({{< ref "/docs/direct/windows.md#what-does-not-work" >}}) |
 | Mac | [a permission]({{< ref "/docs/direct/mac.md" >}}) |
+
+### Send all keys
+
+Full screen asks for desktop shortcuts such as <kbd>Alt</kbd>+<kbd>Tab</kbd> or <kbd>Command</kbd>+<kbd>Tab</kbd>.
+To send them in a window too, turn on **Settings → Window → Send all keys** in the side window.
+The mouse stays free, so you can click another window to give it the keyboard.
+Your shortcuts work here again when the picture loses focus, the viewer asks a question or the connection breaks.
+
+- **Windows** keeps the Windows key and its shortcuts, including <kbd>Windows</kbd>+<kbd>L</kbd> to lock, and <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Delete</kbd>.
+  A key held while you enter or leave full screen stays with the computer that took the press.
+  Shortcuts keep their key order even while you move the mouse.
+  If you press <kbd>Escape</kbd> to cancel a drag, the viewer sends it before the button release.
+- **macOS** keeps Lock Screen, Spotlight, Mission Control, screenshots and other shortcuts it takes first.
+  If you [keep a Command shortcut here](#shortcuts-to-keep-here), macOS also keeps switching and hiding apps.
+- **Linux** sends <kbd>Alt</kbd>+<kbd>Tab</kbd> and a tap on <kbd>Super</kbd> to the other computer when the desktop gives the viewer its shortcuts.
+  The tap opens the overview there.
+  **<kbd>Super</kbd>+<kbd>L</kbd> always stays here** to lock this computer.
+  This follows your local keyboard layout even if you swapped Alt and Super.
+  If the viewer receives the shortcut, it asks logind to lock your session.
+  If the lock fails or takes more than three seconds, **Screen lock unconfirmed** appears even without video.
+  Leave the viewer and lock this computer from the desktop if you see that warning.
+  - **On Wayland**, a tap on <kbd>Super</kbd> works straight away if the desktop passes it through.
+    To send shortcuts the desktop normally takes, choose **Settings → Window → Lock This Computer** in the side window.
+    This locks the local screen if the desktop accepts the request.
+    Unlock it to continue.
+    Until the desktop confirms a lock, it keeps its shortcuts even in full screen.
+    You can switch computers while you wait and still see a warning if the lock fails.
+    The confirmation lasts until you quit.
+    If a later lock fails, the desktop keeps its shortcuts until you try again and the lock succeeds.
+    The desktop can still ask permission, refuse, reserve some shortcuts or take them back.
+    If it does not support handing over shortcuts, the button is absent.
+  - **On Sway**, configure a `lock` handler in `swayidle` and a locker that reports the lock to logind.
+    A binding such as `bindsym --inhibited Mod4+l exec swaylock` also keeps Super+L working while an app takes shortcuts.
+  - **X11** gives the viewer the keyboard while the pointer is over the window.
+    The viewer takes it only while it can hear lock and sleep requests from logind and delay sleep for the screen to lock.
+    It gives the keyboard back when you move the pointer out, after 50 seconds without input, or when the viewer closes.
+
+**On X11, GNOME needs the keyboard to lock the screen.**
+You can lock this computer with <kbd>Super</kbd>+<kbd>L</kbd>, the desktop menu or `loginctl lock-session`.
+Before sleep the viewer gives GNOME time to lock.
+This computer can stay unlocked if the viewer hangs, if you set automatic locking to less than 50 seconds, or if a program asks GNOME to lock directly.
+
+The volume and mute keys go to the other computer if your system gives them to the viewer.
+Play, pause, next track and brightness cannot be sent.
+
+### Shortcuts to keep here
+
+If you use the same shortcut for dictation on both computers, you can keep it on this one.
+Put the shortcut in [the settings file]({{< ref "/docs/settings/file.md" >}}) above the connections, or under just one of them.
+
+```toml
+keep-shortcuts = ["Alt+D", "Ctrl+Shift+Space"]
+```
+
+The list applies on every system, even in a plain window.
+A list for one connection replaces the general list, so `[]` clears it for that computer.
+
+With `Alt+D` in the list, the viewer waits to see what follows Alt.
+It sends neither key for Alt+D and both for Alt+E.
+If your desktop takes D, the viewer sees only Alt go down and up.
+For that reason the viewer normally keeps a lone Alt, Super or modifier from your list here too.
+On Linux the viewer also sends a Super tap while it has the desktop’s shortcuts.
+On Wayland it can send the tap even before it asks for those shortcuts.
+If the desktop takes the other key of a shortcut and leaves the viewer focused, that can look like a tap and open the overview on the other computer.
+A click or scroll with Alt held still gets Alt first.
+
+- Name one key, such as `D`, `Tab`, `F5`, `VolumeUp`, `VolumeDown` or `Mute`, with any combination of `Ctrl`, `Alt`, `Shift` and `Super`.
+  `Win` and `Cmd` also mean `Super`.
+- Letters follow your own keyboard layout. Other keys go by position.
+  Use the exact modifiers. For instance, keeping `Alt+D` still sends `Alt+Shift+D`.
+- On Linux, keeping a shortcut here stops the viewer from sending it.
+  While the viewer has the keyboard, the desktop may still be unable to act on it.
+- A program that listens to every key can hear a shortcut even when the viewer gets it too.
+  If it runs on both computers, list its shortcut here or give it a different shortcut on each computer.
 
 ### The pointer
 

@@ -1,7 +1,7 @@
 //! The windows: the viewer draws the newest frame and forwards keyboard and mouse input to
 //! the target, and [`crate::side`] shows the metrics, the power controls and the settings.
 //!
-//! The viewer takes Ctrl+Escape to leave full screen and sends other keys on unless a prompt has focus.
+//! The picture gets the keyboard except for local shortcuts and Ctrl+Escape to leave full screen.
 //! The target hears of the release of each key whose press it got, as long as the session lasts.
 
 use std::net::IpAddr;
@@ -41,9 +41,10 @@ use crate::cursor::Cursor;
 use crate::displays::Displays;
 use crate::drawing::Ended;
 use crate::graphics::{Canvas, Device, Devices};
+use crate::guard::Guard;
 use crate::guest::{self, ClipboardSync, FileDrop, Problem, Refusal, Services, Transfer};
 use crate::hud::Hud;
-use crate::input::{Keys, Scroll, code_and_usage};
+use crate::input::{Keys, Scroll, Stroke, mouse_button};
 use crate::keymap;
 use crate::machine::{Direct, Machine, Offer};
 use crate::measure::{self, Counts, Meter, Timing, milliseconds};
@@ -57,6 +58,7 @@ use crate::question::{Dialog, Gate, Outcome, Password, Question, Work};
 use crate::reach::Drag;
 use crate::route::Whom;
 use crate::shape::Shape;
+use crate::shortcut::Shortcut;
 use crate::side::SideWindow;
 use crate::side::history::{History, Values};
 use crate::side::path::{Cable, Flow, Jetkvm, Link, Path, Standby};
@@ -83,6 +85,9 @@ pub struct Resources {
     pub devices: Rc<Devices>,
     pub clipboard: LocalClipboard,
     pub writer: Writer,
+    /// All viewers in this app use the same local login session.
+    #[cfg(target_os = "linux")]
+    pub screen_lock: Rc<crate::guard::ScreenLock>,
 }
 
 /// The viewer of one computer, from the user's choice of it until they leave.
@@ -152,6 +157,10 @@ pub struct App {
     drag: Drag,
     scroll: Scroll,
     keys: Keys,
+    send_all_keys: bool,
+    #[cfg(target_os = "linux")]
+    screen_lock: Rc<crate::guard::ScreenLock>,
+    keep_shortcuts: Vec<Shortcut>,
     /// This computer's clipboard, and what shares it with the target.
     local_clipboard: LocalClipboard,
     /// Shares it from [`Self::activate`] on.
@@ -203,6 +212,7 @@ pub struct App {
 
 /// What exists only while the window does.
 struct View {
+    guard: Guard,
     window: Arc<Window>,
     shape: Shape,
     /// Creates the surface again when it is lost.
@@ -495,6 +505,8 @@ impl App {
             side_window,
             tv,
             share_clipboard_passwords,
+            send_all_keys,
+            keep_shortcuts,
         } = preferences;
         let mut streaming = Tv::new(proxy.clone());
         if tv {
@@ -504,10 +516,16 @@ impl App {
             devices,
             clipboard: local_clipboard,
             writer,
+            #[cfg(target_os = "linux")]
+            screen_lock,
         } = resources;
         Self {
+            #[cfg(target_os = "linux")]
+            screen_lock,
             machine: Machine::default(),
             keys: Keys::default(),
+            send_all_keys,
+            keep_shortcuts,
             clipboard: None,
             shares_secrets: share_clipboard_passwords,
             local_clipboard,
@@ -943,6 +961,12 @@ impl App {
                 .filter(|view| !graphics::is_on_wayland(&view.window))
                 .map(|_| self.side_on_top),
             is_full: self.is_full(),
+            send_all_keys: self.send_all_keys,
+            #[cfg(target_os = "linux")]
+            needs_lock: self
+                .view
+                .as_ref()
+                .is_some_and(|view| self.screen_lock.needed(&view.guard)),
             tv_on: self.tv.is_switched_on(),
             tv: self.tv.state().clone(),
             tvs_unforgotten: self.tv.unforgotten().map(ToOwned::to_owned),
@@ -1230,9 +1254,13 @@ impl App {
         self.input_ready && self.is_active() && !self.is_asking()
     }
 
+    fn wants_shortcuts(&self, is_full: bool) -> bool {
+        (is_full || self.send_all_keys) && self.takes_input() && self.is_focused()
+    }
+
     fn send(&mut self, message: ClientMessage) {
         if let Some(session) = self.session.as_ref().filter(|_| self.takes_input()) {
-            for report in self.keys.reports(message) {
+            for report in self.keys.reports(message, &self.keep_shortcuts) {
                 session.send_hid(report);
             }
         }
@@ -1399,6 +1427,20 @@ impl App {
         let Some(view) = &mut self.view else {
             return;
         };
+        #[cfg(target_os = "linux")]
+        if let Some(event) = event
+            && (is_input(event)
+                || matches!(
+                    event,
+                    WindowEvent::KeyboardInput {
+                        is_synthetic: false,
+                        ..
+                    }
+                )
+                || matches!(event, WindowEvent::CursorMoved { position, .. } if view.facts.pointer != Some(*position)))
+        {
+            view.guard.input();
+        }
         if !view.facts.follow_viewer(is_full, event) {
             return;
         }
@@ -1422,52 +1464,101 @@ impl App {
 
     /// Forwards a key to its owner and returns whether a prompt can see it.
     fn on_key(&mut self, event: &KeyEvent, synthetic: bool, is_full: bool) -> bool {
-        if synthetic || !self.is_active() {
+        let Some(view) = &self.view else {
+            return false;
+        };
+        if synthetic || !view.is_active {
             self.keys.inherit_event(event);
             return false;
         }
-        let panel = self
-            .view
-            .as_ref()
-            .is_some_and(|view| view.egui.egui_wants_keyboard_input());
-        let Some((code, key)) = code_and_usage(event) else {
+        #[cfg(target_os = "linux")]
+        if event.state.is_pressed() && !event.repeat {
+            self.keys.cancel_super_tap();
+        }
+        let panel = view.egui.egui_wants_keyboard_input();
+        let Some(stroke) = Stroke::of(event, view.facts.modifiers) else {
             return panel;
         };
-        if !self.keys.take(key, event.state, event.repeat) {
+        #[cfg(target_os = "macos")]
+        let Some(stroke) = view.guard.destination(stroke) else {
+            return false;
+        };
+        self.on_stroke(stroke, event.repeat, panel, is_full)
+    }
+
+    #[cfg(windows)]
+    fn deliver_captured(&mut self, before: Option<&WindowEvent>) {
+        while let Some(stroke) = self.view.as_ref().and_then(|view| view.guard.next(before)) {
+            if self.is_focused() && self.takes_input() {
+                self.on_stroke(stroke, false, false, self.is_full());
+            } else {
+                self.keys.inherit(stroke.key, stroke.state);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn lock_screen(&mut self) {
+        if let Some(view) = &mut self.view {
+            self.screen_lock.request(&mut view.guard);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn lock_finished(&mut self, confirmed: bool) {
+        if !confirmed {
+            self.notices.report(Message::LOCK_UNCONFIRMED);
+        }
+        self.show_news();
+    }
+
+    fn on_stroke(&mut self, stroke: Stroke, repeat: bool, panel: bool, is_full: bool) -> bool {
+        let key = stroke.key;
+        if !self.keys.take(key, stroke.state, repeat) {
             return false;
         }
-        if is_full && let Some(controls) = self.keys.take_exit(key, event.state, event.repeat) {
-            for key in controls {
-                self.send(ClientMessage::Keypress {
-                    key,
-                    pressed: false,
-                });
+        if is_full && let Some(releases) = self.keys.take_exit(stroke, repeat, &self.keep_shortcuts)
+        {
+            for release in releases {
+                self.send(release);
             }
             if let Some(view) = &self.view {
                 self.fill_screen(false, &view.window);
             }
             return false;
         }
-        // The target repeats held keys itself and gets its releases even if a prompt has opened.
-        if !event.repeat && (!panel || event.state == ElementState::Released) {
-            let session = self.session.as_ref().filter(|_| self.takes_input());
-            let defer_control = is_full && keymap::COMMAND_IS_CONTROL;
-            for &pressed in self
-                .keys
-                .send(code, key, event.state, session.is_some(), defer_control)
-            {
-                let Some(session) = session else { break };
-                for control in self.keys.controls_for_key() {
-                    session.send_hid(control);
-                }
-                if pressed
-                    && let Some(shortcut) = self.keys.paste(code, &event.logical_key)
+        #[cfg(target_os = "linux")]
+        if !repeat && self.keys.take_lock(stroke) {
+            self.lock_screen();
+            return false;
+        }
+        if repeat || panel && stroke.state.is_pressed() {
+            return panel;
+        }
+        #[cfg(target_os = "linux")]
+        if self.wants_shortcuts(is_full)
+            && self.keys.wait_for_super(stroke, || {
+                self.view
+                    .as_mut()
+                    .is_some_and(|view| view.guard.allows_super_tap())
+            })
+        {
+            return false;
+        }
+        let takes_input = self.takes_input();
+        let defer_control = is_full && keymap::COMMAND_IS_CONTROL;
+        let reports = self
+            .keys
+            .route(stroke, &self.keep_shortcuts, takes_input, defer_control);
+        if let Some(session) = self.session.as_ref().filter(|_| takes_input) {
+            for report in reports {
+                if let Some(shortcut) = self.keys.paste(stroke, &report)
                     && let Some(clipboard) = &self.clipboard
                     && clipboard.paste(key, shortcut, &mut self.tasks)
                 {
                     continue;
                 }
-                session.send_hid(ClientMessage::Keypress { key, pressed });
+                session.send_hid(report);
             }
         }
         panel
@@ -1485,13 +1576,8 @@ impl App {
     }
 
     fn on_mouse_button(&mut self, state: ElementState, button: MouseButton) {
-        let bit = match button {
-            MouseButton::Left => MouseButtons::PRIMARY,
-            MouseButton::Right => MouseButtons::SECONDARY,
-            MouseButton::Middle => MouseButtons::MIDDLE,
-            MouseButton::Back => MouseButtons::BACK,
-            MouseButton::Forward => MouseButtons::FORWARD,
-            MouseButton::Other(_) => return,
+        let Some(bit) = mouse_button(button) else {
+            return;
         };
         let pressed = state == ElementState::Pressed;
         // A press beside the picture, or without one, does nothing; a release always counts when that
@@ -1763,7 +1849,7 @@ impl App {
 
     /// Shows what was left unfinished even while this computer is still connecting.
     pub fn report(&mut self, message: String) {
-        self.notices.report(message);
+        self.notices.report(Message::left(message));
     }
 
     /// Takes the `status` of the connection on `way`, and asks what that asks.
@@ -1873,6 +1959,15 @@ impl App {
                 self.keep_side_on_top();
                 self.save(Settings {
                     always_on_top: Some(on_top),
+                    ..Settings::default()
+                });
+            }
+            #[cfg(target_os = "linux")]
+            Action::LockScreen => self.lock_screen(),
+            Action::SendAllKeys(on) => {
+                self.send_all_keys = on;
+                self.save(Settings {
+                    send_all_keys: Some(on),
                     ..Settings::default()
                 });
             }
@@ -2042,7 +2137,7 @@ struct Look {
 
 impl View {
     /// Creates what draws into the window.
-    fn new(window: Arc<Window>, shape: Shape, facts: Facts, canvas: Canvas) -> Self {
+    fn new(window: Arc<Window>, shape: Shape, facts: Facts, canvas: Canvas, guard: Guard) -> Self {
         let Canvas {
             surface,
             config,
@@ -2078,6 +2173,7 @@ impl View {
             instance,
             facts,
             surface,
+            guard,
             is_active: false,
             device,
             queue,
@@ -2396,10 +2492,23 @@ impl App {
 
     /// Does what is due once all that has happened by now is taken in, and returns where the user wants to go.
     pub fn on_idle(&mut self, event_loop: &ActiveEventLoop) -> Option<Go> {
-        self.follow_window(self.is_full(), None);
+        #[cfg(windows)]
+        self.deliver_captured(None);
+        let is_full = self.is_full();
+        self.follow_window(is_full, None);
+        let on = self.wants_shortcuts(is_full);
+        if let Some(view) = &mut self.view {
+            #[cfg(target_os = "linux")]
+            view.guard
+                .set(on, view.facts.is_pointed_at, &self.screen_lock);
+            #[cfg(target_os = "macos")]
+            view.guard.set(on, is_full);
+            #[cfg(windows)]
+            view.guard.set(on, is_full, &self.keys);
+        }
         // Give Escape and releases already in this batch their turn before sending a hold.
         if let Some(session) = self.session.as_ref().filter(|_| self.takes_input()) {
-            for report in self.keys.controls_due(self.round) {
+            for report in self.keys.controls_due(self.round, &self.keep_shortcuts) {
                 session.send_hid(report);
             }
         }
@@ -2428,7 +2537,14 @@ impl App {
         let session = self.session.as_ref();
         let confirm_at = session.and_then(|session| session.confirm_keys(self.round));
         let control_at = self.keys.control_at().filter(|_| self.takes_input());
-        let due = [self.redraw_at, self.pass_at(), confirm_at, control_at];
+        let due = [
+            self.redraw_at,
+            self.pass_at(),
+            confirm_at,
+            control_at,
+            #[cfg(target_os = "linux")]
+            self.view.as_ref().and_then(|view| view.guard.idle_at()),
+        ];
         due.into_iter().flatten().min()
     }
 
@@ -2479,7 +2595,11 @@ impl App {
             let connections = connection::run(options, video_context, self.proxy.clone());
             self.tasks.spawn_to_its_end(connections);
         }
-        let mut view = View::new(window, shape, facts, canvas);
+        #[cfg(any(windows, target_os = "macos"))]
+        let guard = Guard::new(&window, &self.keep_shortcuts, &self.proxy);
+        #[cfg(target_os = "linux")]
+        let guard = Guard::new(event_loop, &window, &mut self.tasks, &self.proxy);
+        let mut view = View::new(window, shape, facts, canvas, guard);
         view.shaders = view.video.create_ahead(self.scaling);
         view.request_redraw();
         self.view = Some(view);
@@ -2553,6 +2673,10 @@ impl App {
                 self.audio = audio;
                 self.displays = displays;
             }
+            #[cfg(target_os = "linux")]
+            UserEvent::ShortcutsReady => return,
+            #[cfg(windows)]
+            UserEvent::Captured => return self.deliver_captured(None),
             UserEvent::CapsLock => return self.on_caps_lock(),
             UserEvent::Read(number, config) => self.on_read(number, config),
             UserEvent::InputReady => {
@@ -2569,9 +2693,8 @@ impl App {
                 }
             }
             UserEvent::Status(way, status) => self.on_status(way, status),
-            // The dialog takes it as it is drawn.
-            UserEvent::PairingEnded => {}
-            UserEvent::Audio => {}
+            // The dialog takes the end of a pairing as it is drawn.
+            UserEvent::PairingEnded | UserEvent::Audio => {}
             #[cfg(target_os = "linux")]
             UserEvent::Drop(news) => self.on_drop(news),
             UserEvent::Clipboard(problem) => self.on_clipboard(problem),
@@ -2660,6 +2783,8 @@ impl App {
             }
             return None;
         }
+        #[cfg(windows)]
+        self.deliver_captured(Some(&event));
         let is_full = self.is_full();
         self.follow_window(is_full, Some(&event));
         // egui answers every redraw with a request for the next, so the redraws stay the app's.

@@ -99,7 +99,7 @@ To start muted and still be able to turn on **Audio**, use `audio = false`.
 
 ## What the side window saves
 
-It saves the mute setting (`audio`), the scaling, the TV and always on top.
+It saves the mute setting (`audio`), the scaling, the TV, **Always on top** and **Send all keys**.
 These choices apply to the connection, or to every connection if this one has no entry in the file.
 
 Everything else in the file, including `allow-sound` and `allow-microphone`, stays as you wrote it.

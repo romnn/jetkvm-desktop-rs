@@ -2,6 +2,7 @@
 
 use winit::dpi::PhysicalPosition;
 use winit::event::{DeviceId, WindowEvent};
+use winit::keyboard::ModifiersState;
 use winit::window::{Theme, Window};
 
 /// The facts of a window that the system tells only as they change.
@@ -9,6 +10,8 @@ use winit::window::{Theme, Window};
 pub struct Facts {
     /// Whether it has the keyboard focus.
     pub is_focused: bool,
+    /// Modifiers that count for the next key, including Sticky Keys.
+    pub modifiers: ModifiersState,
     /// Whether nothing of it is on the screen, where the system says so.
     pub is_occluded: bool,
     /// Where the pointer was last, as Windows does not say so again when it comes back to the same place.
@@ -35,7 +38,13 @@ impl Facts {
 
     pub fn take(&mut self, event: &WindowEvent) {
         match event {
-            WindowEvent::Focused(is_focused) => self.is_focused = *is_focused,
+            WindowEvent::Focused(is_focused) => {
+                self.is_focused = *is_focused;
+                if !is_focused {
+                    self.modifiers = ModifiersState::empty();
+                }
+            }
+            WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::Occluded(is_occluded) => self.is_occluded = *is_occluded,
             WindowEvent::CursorMoved { position, .. } => self.pointer = Some(*position),
             WindowEvent::CursorEntered { .. } => self.is_pointed_at = true,
@@ -123,6 +132,7 @@ mod tests {
         }
         let all = Facts {
             is_focused: true,
+            modifiers: ModifiersState::empty(),
             is_occluded: true,
             pointer: Some(position),
             is_pointed_at: true,

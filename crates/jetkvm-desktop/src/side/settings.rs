@@ -125,19 +125,49 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
     files(ui, snapshot, palette, actions);
     television(ui, snapshot, palette, actions);
 
-    if let Some(on) = snapshot.on_top {
-        let row = Row {
-            name: "Always on top",
-            value: Value::Switch {
-                id: Id::unique("on top"),
-                on,
-                action: Some(Action::KeepOnTop(!on)),
-            },
-        };
-        group(ui, "Window", vec![row], palette, actions);
-    }
+    window(ui, snapshot, palette, actions);
     connection(ui, snapshot, palette, actions);
     ui.add_space(INSET);
+}
+
+fn window(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut Vec<Action>) {
+    let on = snapshot.send_all_keys;
+    let mut rows = vec![Row {
+        name: "Send all keys",
+        value: Value::Switch {
+            id: Id::unique("send all keys"),
+            on,
+            action: Some(Action::SendAllKeys(!on)),
+        },
+    }];
+    rows.extend(snapshot.on_top.map(|on| Row {
+        name: "Always on top",
+        value: Value::Switch {
+            id: Id::unique("on top"),
+            on,
+            action: Some(Action::KeepOnTop(!on)),
+        },
+    }));
+    #[cfg(target_os = "linux")]
+    if snapshot.needs_lock {
+        rows.push(Row {
+            name: "Wayland",
+            value: Value::Button {
+                id: Id::unique("lock this computer"),
+                label: "Lock This Computer",
+                action: Action::LockScreen,
+            },
+        });
+    }
+    group(ui, "Window", rows, palette, actions);
+    #[cfg(target_os = "linux")]
+    if snapshot.needs_lock {
+        note(
+            ui,
+            "To send desktop shortcuts, use Lock This Computer once, then unlock your screen.",
+            palette,
+        );
+    }
 }
 
 /// Says what does not work.
