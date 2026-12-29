@@ -1,0 +1,63 @@
+# A tailnet of its own, with a computer named `office` in it that the viewer pairs with and shows.
+name: jetkvm-desktop-tailnet
+
+x-member: &member
+    build: { context: ., target: tailnet }
+    cap_add: [NET_ADMIN]
+    devices: [/dev/net/tun]
+    environment: { HEADSCALE_UNIX_SOCKET: /shared/headscale.sock }
+
+services:
+    # Headscale in the place of Tailscale's own server.
+    control:
+        image: headscale/headscale:0.29.9@sha256:283bc78297214ae91da36c90ac0ee71c81a98afc2d47e0f4bd1eecde049ae1c8
+        command: serve
+        environment:
+            HEADSCALE_SERVER_URL: http://control:8080
+            HEADSCALE_LISTEN_ADDR: 0.0.0.0:8080
+            HEADSCALE_UNIX_SOCKET: /shared/headscale.sock
+            HEADSCALE_NOISE_PRIVATE_KEY_PATH: /tmp/noise.key
+            HEADSCALE_DATABASE_TYPE: sqlite
+            HEADSCALE_DATABASE_SQLITE_PATH: /tmp/db.sqlite
+            HEADSCALE_PREFIXES_V4: 100.64.0.0/10
+            HEADSCALE_DNS_MAGIC_DNS: "false"
+            HEADSCALE_DNS_OVERRIDE_LOCAL_DNS: "false"
+            HEADSCALE_DISABLE_CHECK_UPDATES: "true"
+            # It does not start without a relay, though the two computers reach each other without one.
+            HEADSCALE_DERP_URLS: ""
+            HEADSCALE_DERP_SERVER_ENABLED: "true"
+            HEADSCALE_DERP_SERVER_REGION_ID: 999
+            HEADSCALE_DERP_SERVER_PRIVATE_KEY_PATH: /tmp/derp.key
+            HEADSCALE_DERP_SERVER_STUN_LISTEN_ADDR: 0.0.0.0:3478
+        volumes: [shared:/shared]
+        healthcheck: { test: [CMD, headscale, health], interval: 1s, retries: 60 }
+
+    computer:
+        <<: *member
+        depends_on: { control: { condition: service_healthy } }
+        volumes: [shared:/shared, ./join.sh:/join.sh:ro, ../../target/debug/jetkvm-desktop-device:/device:ro]
+        command: sh -ec '/join.sh office; /device /clip.h265 60 "$$(tailscale ip -4):8080" computer | tee /shared/computer.log'
+        healthcheck: { test: [CMD, grep, code, /shared/computer.log], interval: 1s, retries: 60 }
+
+    trial:
+        <<: *member
+        depends_on: { computer: { condition: service_healthy } }
+        volumes:
+            - shared:/shared
+            - ./join.sh:/join.sh:ro
+            - ./screen.sh:/screen.sh:ro
+            - ../../target/debug/jetkvm-desktop:/viewer:ro
+        command:
+            - sh
+            - -ec
+            - |
+                /join.sh viewer
+                code=$$(sed -n 's/^the code to pair with is //p' /shared/computer.log)
+                office=$$(tailscale ip -4 office)
+                tailscale ping --c 60 "$$office"
+                /viewer machine pair "$$office" "$$code"
+                exec /screen.sh 800x450+0+75 /viewer --no-audio --software-decoding "$$office"
+
+volumes: { shared: {} }
+
+networks: { default: { internal: true } }

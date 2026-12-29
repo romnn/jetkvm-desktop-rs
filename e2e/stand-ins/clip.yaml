@@ -1,0 +1,15 @@
+# The `clip` example of `jetkvm-desktop-cast`, which plays the test clip on `TV`, or on whichever TV asks for
+# it when that is empty, and types the PIN 1234 when it is asked for one.
+services:
+    clip:
+        build: { context: ., target: base }
+        volumes: [../../target/debug/examples/clip:/clip:ro]
+        environment: { TV: "", RUST_LOG: "info,jetkvm_desktop_cast=debug" }
+        # The search for TVs needs a route that leads out of the network, as every home has one.
+        cap_add: [NET_ADMIN]
+        command:
+            - sh
+            - -ec
+            - |
+                ip route add default dev eth0
+                while sleep 1; do echo 1234; done | /clip "$$CLIP" /tmp/pairings $$TV

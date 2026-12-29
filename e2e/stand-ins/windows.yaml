@@ -1,0 +1,63 @@
+# A computer with Windows Server 2025, whose screen the viewer shows through OS Services.
+#
+# `SERVICE` names the setup of OS Services.
+# Windows comes from Microsoft at the first start, and nobody may pass on what that installs.
+name: jetkvm-desktop-windows
+
+x-windows: &windows
+    image: dockurr/windows:6.06@sha256:16fd7c39a3e48bb946d29c59dc6015942e5b900a1fa5d7e5552053bfc48ee2ea
+    # A tenth of what others get when the processor is busy.
+    cpu_shares: 100
+    cap_add: [NET_ADMIN]
+    devices: [/dev/kvm, /dev/net/tun]
+    entrypoint: [tini, --, sh, -c]
+    environment: &environment { VERSION: "2025", RAM_SIZE: 4G, CPU_CORES: 4 }
+
+services:
+    install:
+        <<: *windows
+        # The way out to Microsoft.
+        networks: [internet]
+        volumes:
+            - &disk "${XDG_CACHE_HOME:-$HOME/.cache}/jetkvm-desktop-e2e/windows-2025:/storage"
+            - ./windows/install.bat:/oem/install.bat:ro
+        command: ["[ -e /storage/installed ] || { /run/entry.sh && touch /storage/installed; }"]
+
+    windows:
+        <<: *windows
+        depends_on: { install: { condition: service_completed_successfully } }
+        volumes:
+            - *disk
+            - shared:/data
+            - ./windows/start.ps1:/data/start.ps1:ro
+            - "${SERVICE:?has to name the setup of OS Services for Windows}:/data/setup.exe:ro"
+        # Ubuntu's AppArmor goes by the path of a program, also in a rootless container, and lets the one that
+        # shares files read only what a computer usually shares.
+        command: [mv /usr/sbin/smbd /usr/local/bin/ && exec /run/entry.sh]
+        # Windows forgets everything at its end.
+        environment: { <<: *environment, ARGUMENTS: -snapshot }
+        # Until OS Services shows its code.
+        healthcheck: { test: [CMD, test, -s, /data/code], interval: 2s, retries: 300 }
+
+    trial:
+        build: { context: ., target: viewer }
+        depends_on: { windows: { condition: service_healthy } }
+        # OS Services lets in only those of its own network, which is the one in that container.
+        network_mode: service:windows
+        volumes:
+            - shared:/shared
+            - ./screen.sh:/screen.sh:ro
+            - ../../target/debug/jetkvm-desktop:/viewer:ro
+        command:
+            - sh
+            - -ec
+            - |
+                windows=$$(ip -4 neighbour show dev docker | cut -d ' ' -f 1)
+                /viewer machine pair "$$windows" "$$(head -c 8 /shared/code)"
+                ffmpeg -loglevel error -i /clip.h264 -frames:v 1 /clip.png
+                mv /clip.png /shared/
+                exec /screen.sh 800x500+0+50 /viewer --no-audio --software-decoding "$$windows"
+
+volumes: { shared: {} }
+
+networks: { default: { internal: true }, internet: {} }

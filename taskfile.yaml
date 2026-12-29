@@ -72,6 +72,24 @@ tasks:
         cmds:
             - python3 e2e/run.py
 
+    stand-in:
+        desc: "try the programs against a stand-in for a TV, a tailnet or Windows, such as `task stand-in -- moonlight`"
+        vars:
+            COMPOSE: docker compose --file e2e/stand-ins/{{.CLI_ARGS}}.yaml
+            EVIDENCE: target/stand-ins/{{.CLI_ARGS}}
+        cmds:
+            # UxPlay insists on FairPlay, which no release has (ADR 24).
+            - >-
+                cargo build --package jetkvm-desktop --package jetkvm-desktop-cast --package jetkvm-desktop-device
+                --bins --example clip {{if eq .CLI_ARGS "airplay"}}--features jetkvm-desktop-cast/fairplay{{end}}
+            - mkdir -p {{.EVIDENCE}}
+            - "{{.COMPOSE}} build"
+            # The last of these comes first.
+            - defer: "{{.COMPOSE}} down --volumes --remove-orphans"
+            - defer: "{{.COMPOSE}} cp --all trial:/evidence/. {{.EVIDENCE}}"
+            - defer: "{{.COMPOSE}} logs --no-color > {{.EVIDENCE}}/others.log"
+            - "{{.COMPOSE}} run trial"
+
     lint:
         desc: "lint the workspace with clippy, ast-grep and depfence"
         cmds:

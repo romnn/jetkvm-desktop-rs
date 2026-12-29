@@ -96,6 +96,10 @@ and says whether it passed, failed or was inconclusive
 ([ADR 34](adr/0034-whole-sessions-run-in-a-virtual-machine.md)); [`e2e/README.md`](e2e/README.md) says how to
 read its evidence and how to write a further check.
 
+`task stand-in -- moonlight` plays a clip on a TV that is a container, and says whether it got there.
+`airplay`, `tailnet` and `windows` in its place try the other ways
+([`e2e/README.md`](e2e/README.md#stand-ins-for-tvs-a-tailnet-and-windows)).
+
 To try only the stream to a TV, run
 `cargo run --release --example clip -p jetkvm-desktop-cast -- <clip> <folder> [name of a TV]`, which
 keeps its pairings in the folder and asks for a PIN when a TV shows one.

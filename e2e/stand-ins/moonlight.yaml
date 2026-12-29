@@ -1,0 +1,26 @@
+# A TV with the Moonlight app, which pairs and plays the clip in H.265.
+name: jetkvm-desktop-moonlight
+
+services:
+    clip:
+        extends: { file: clip.yaml, service: clip }
+        environment: { CLIP: /clip.h265 }
+
+    trial:
+        build: { context: ., target: moonlight }
+        depends_on: [clip]
+        volumes: [./screen.sh:/screen.sh:ro]
+        environment: { SDL_AUDIODRIVER: dummy }
+        command:
+            - /screen.sh
+            - 1280x720+0+0
+            - sh
+            - -c
+            # `pair` never ends by itself, and is refused now and then although the PIN is right.
+            - |
+                until timeout 10 moonlight pair clip --pin 1234; moonlight list clip; do :; done
+                exec moonlight stream clip "JetKVM clip" --720 --fps 60 --video-codec HEVC \
+                    --display-mode windowed --performance-overlay
+
+# Reaches nothing else, and passes on multicast, which a bridge without a way out does not.
+networks: { default: { driver: macvlan, internal: true } }

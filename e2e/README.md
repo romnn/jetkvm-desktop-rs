@@ -56,6 +56,49 @@ The `.sh` names the type of its session, starts the desktop with `programs.sh` i
 A step of the desktop that goes wrong there says what and ends with 3, and what `session` ends with stays as
 it is.
 
+## Stand-ins for TVs, a tailnet and Windows
+
+What the viewer meets outside a virtual machine has a stand-in of its own in `stand-ins`:
+
+```sh
+task stand-in -- moonlight
+```
+
+This builds the programs and a container for each computer, says `ready` once the other side runs, and then
+`passed` or `failed`, where the task ends with an error.
+Nothing of it stays but the images of the containers, for the next time, and what explains the run in
+`target/stand-ins/<name>`: `screen.png` is the screen at the end, `program.log` what the program on it said, and
+`others.log` what the other computers did.
+
+| Name | What it stands in for | What a good result shows |
+| --- | --- | --- |
+| `moonlight` | a TV with the Moonlight app, which is Moonlight for Linux | the test clip on the TV after pairing with a PIN, with no frame dropped by the network connection |
+| `airplay` | a TV with AirPlay that insists on FairPlay, which is [UxPlay](https://github.com/FDH2/UxPlay) | the test clip on the TV, which the search found |
+| `tailnet` | Tailscale's server, which is [Headscale](https://headscale.net), and a computer named `office` in its tailnet | the viewer with the picture of `office`, and `Tailscale · local` above the way there |
+| `windows` | a computer with Windows Server 2025, on which OS Services is installed as people do it | the viewer with the picture that covers the screen of Windows |
+
+- **They need Docker** with Compose, on an x86-64 Linux whose glibc is not newer than that of Ubuntu 26.04.
+  Rootless Docker does.
+  `windows` needs KVM and 4 GB of memory too.
+- **They reach nothing** while they run: their network has no way out, their screens and sound are their own, and
+  the tailnet needs no account.
+  Only the first run fetches something, by its checksum, and Windows from Microsoft.
+- **`airplay` tries only the way with FairPlay,** for which it builds the viewer's crate with the `fairplay`
+  feature that no release has.
+  Unlike an Apple TV, UxPlay takes no stream without it.
+- **Google Cast has none yet,** as Chromium's own receiver has to be compiled first.
+- **`windows` takes the setup of OS Services** in `SERVICE`:
+
+  ```sh
+  SERVICE=~/Downloads/os-services_1.0.0_windows_amd64_setup.exe task stand-in -- windows
+  ```
+
+  The first time, it gets Windows, 8 GB, and installs it into `~/.cache/jetkvm-desktop-e2e/windows-2025`,
+  which takes another 10 GB and half an hour.
+  Each run begins with that and forgets what it changed.
+  It is an evaluation copy, which nobody may pass on.
+  Once it has expired, delete the folder.
+
 ## Rules for a check
 
 1. The exit code is the verdict: 0 for passed, 2 for failed, 3 for inconclusive.
