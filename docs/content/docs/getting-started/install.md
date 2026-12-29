@@ -52,7 +52,7 @@ The graphics card also decodes the video where it can.
   ```
 
   Homebrew does this for you.
-- **The first connection** to a computer or a JetKVM on your local network needs [the Local Network permission]({{< ref "/docs/jetkvm/connect.md#local-network-on-macos" >}}).
+- **For a computer or a JetKVM on your local network,** the viewer needs [the Local Network permission]({{< ref "/docs/jetkvm/connect.md#local-network-on-macos" >}}), unless you start it in Apple's Terminal.
 
 ## Windows
 
@@ -85,6 +85,18 @@ pacman -S make diffutils mingw-w64-x86_64-gcc mingw-w64-x86_64-clang
 # The shell does not look where Rust is
 export PATH="$PATH:$(cygpath -u "$USERPROFILE")/.cargo/bin"
 rustup default stable-x86_64-pc-windows-gnu
+```
+
+On a computer with an ARM processor, this builds the viewer for x86-64, and Windows has to translate it as it runs.
+[The release](#install-the-viewer) has one for ARM.
+To build that one yourself, open the **CLANGARM64** shell of MSYS2 instead, which nobody has tried yet:
+
+```sh
+pacman -S make diffutils mingw-w64-clang-aarch64-clang
+
+# The shell does not look where Rust is
+export PATH="$PATH:$(cygpath -u "$USERPROFILE")/.cargo/bin"
+rustup default stable-aarch64-pc-windows-gnullvm
 ```
 
 Then build and install the viewer, which takes a few minutes:

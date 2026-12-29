@@ -65,7 +65,8 @@ When the other computer is a Mac too, <kbd>Control</kbd>+<kbd>C</kbd> does.
 ### To a Mac
 
 Over a direct connection, the Windows key is <kbd>Command</kbd>, and <kbd>Alt</kbd> is <kbd>Option</kbd>.
-Caps Lock counts only for what the viewer types, and the viewer sends no <kbd>Fn</kbd> key.
+Caps Lock is at first as on the Mac, and then counts only for what the viewer types.
+The viewer sends no <kbd>Fn</kbd> key, and <kbd>F21</kbd> to <kbd>F24</kbd> and the Japanese keys Henkan and Muhenkan do nothing on a Mac.
 
 ### When the connection ends
 

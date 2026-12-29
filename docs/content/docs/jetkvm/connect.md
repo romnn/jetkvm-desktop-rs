@@ -91,9 +91,15 @@ With [both ways]({{< ref "/docs/jetkvm/both.md" >}}), the viewer uses the direct
 
 ## Local Network on macOS
 
-macOS lets a program reach your local network only with a permission.
-It belongs to the app that you start the viewer in, such as your terminal, under **System Settings → Privacy & Security → Local Network**.
-If macOS asks whether your terminal may find devices on your local network, allow it.
+From version 15 on, macOS lets an app reach your local network only with a permission.
+Whether the viewer needs it depends on where you start it:
+
+- **In Terminal, the one that comes with macOS, or over SSH,** it needs none.
+- **In another app,** such as iTerm or an editor with a terminal, that app needs it.
+  If macOS asks whether the app may find devices on your local network, allow it.
+  You can change that under **System Settings → Privacy & Security → Local Network**.
+
+Without the permission:
 
 - **If connecting fails with "No route to host" in tmux,** start the viewer outside tmux.
   A tmux server that was started outside your terminal cannot get the permission.
