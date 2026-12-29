@@ -416,6 +416,7 @@ impl App {
         let powering = self.hardware.as_mut();
         let powering = powering.and_then(|hardware| newest(&mut hardware.state));
         let any = shown.is_some() || powering.is_some();
+        let had_picture = self.shown().is_some();
         if let Some(DeviceState {
             video, video_rate, ..
         }) = shown
@@ -432,7 +433,7 @@ impl App {
             self.video_state = video;
             self.video_rate = video_rate;
             let cable = Cable::of(&self.video_state);
-            self.notices.use_cable(cable, Instant::now());
+            self.notices.use_cable(cable, had_picture, Instant::now());
             if let Some(input) = self.guest_input() {
                 let message = guest::input_problem(input).map(|problem| problem.message);
                 self.notices.use_input(message, Instant::now());

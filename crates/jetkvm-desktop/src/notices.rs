@@ -213,6 +213,13 @@ impl Message {
         }
     }
 
+    /// Whether it tells of the way that the picture takes, which the side window shows all the time.
+    fn is_of_the_way(&self) -> bool {
+        let ways = [Way::Direct, Way::JetKvm].map(Self::connected);
+        let cables = [Cable::Hdmi, Cable::Usb].map(Self::comes_over);
+        ways.contains(self) || cables.contains(self)
+    }
+
     fn characters(&self) -> usize {
         let lines = [Some(self.line.as_ref()), self.quiet];
         lines
@@ -255,6 +262,8 @@ pub struct Notices {
     way: Option<Way>,
     /// Where the JetKVM has the picture of this session from.
     cable: Option<Cable>,
+    /// Whether the user has seen a picture of this session.
+    is_seen: bool,
     /// Whether it was said that the computer is not paired.
     said_not_paired: bool,
     input: Option<Message>,
@@ -316,13 +325,15 @@ struct Label {
 impl Notices {
     /// Says `message` at `now`, in the place of the one that shows.
     ///
-    /// The same one said again does not stay for longer.
+    /// The same one said again does not stay for longer, and one of the way that the picture takes is left
+    /// out where one of anything else shows.
     pub fn say(&mut self, message: Message, now: Instant) {
         let over = match &self.banner {
             None => None,
             Some(banner) => match banner.stage {
                 Stage::Shown { words, .. } if now >= words.gone => None,
                 _ if banner.message == message => return,
+                _ if message.is_of_the_way() && !banner.message.is_of_the_way() => return,
                 Stage::Shown { last, .. } => Some(last),
                 Stage::Waiting { over } => over,
             },
@@ -350,7 +361,10 @@ impl Notices {
     ///
     /// The first way of all needs no word, as the picture comes with it.
     pub fn use_way(&mut self, way: Way, now: Instant) {
-        self.cable = None;
+        self.is_seen = false;
+        if let Some(cable) = self.cable.take() {
+            self.withdraw(&Message::comes_over(cable), now);
+        }
         let before = self.way.replace(way);
         if before.is_some_and(|before| before != way) {
             self.say(Message::connected(way), now);
@@ -361,12 +375,14 @@ impl Notices {
     /// over the other one before.
     ///
     /// While it changes from one to the other, or to the same one again, it names none.
-    pub fn use_cable(&mut self, cable: Option<Cable>, now: Instant) {
+    /// Nothing changes for the user before a picture `is_shown`, and a change itself can pause it.
+    pub fn use_cable(&mut self, cable: Option<Cable>, is_shown: bool, now: Instant) {
+        self.is_seen |= is_shown;
         let Some(cable) = cable else {
             return;
         };
         let before = self.cable.replace(cable);
-        if before.is_some_and(|before| before != cable) {
+        if self.is_seen && before.is_some_and(|before| before != cable) {
             self.say(Message::comes_over(cable), now);
         }
     }
@@ -918,21 +934,23 @@ mod tests {
         let (hdmi, usb) = (Some(Cable::Hdmi), Some(Cable::Usb));
         let mut window = Window::new();
         window.notices.use_way(Way::JetKvm, window.at(0));
-        for (at, cable, said) in [
-            // Before the first report, and with it
-            (0, None, None),
-            (100, hdmi, None),
+        for (at, cable, is_shown, said) in [
+            // Before the first report, and then before the first picture
+            (0, None, false, None),
+            (50, usb, false, None),
+            (100, hdmi, false, None),
             // On the way to the other one, and back
-            (200, None, None),
-            (300, hdmi, None),
-            (400, None, None),
-            (500, usb, usb),
-            (600, usb, usb),
-            (700, None, usb),
-            (800, hdmi, hdmi),
-            (900, usb, usb),
+            (200, None, true, None),
+            (300, hdmi, false, None),
+            (400, None, true, None),
+            // The picture pauses while it changes.
+            (500, usb, false, usb),
+            (600, usb, true, usb),
+            (700, None, true, usb),
+            (800, hdmi, true, hdmi),
+            (900, usb, true, usb),
         ] {
-            window.notices.use_cable(cable, window.at(at));
+            window.notices.use_cable(cable, is_shown, window.at(at));
             window.draw(at);
             let said = said.map(Message::comes_over);
             expect_that!(window.message(), eq(&said), "at {at}");
@@ -940,10 +958,56 @@ mod tests {
         // 0.3 + 1 + 0.06 × 34 s, and 0.4 s to go
         expect_that!(window.draw(4640), eq(NOTHING));
 
-        // The next session begins with the other one.
-        window.notices.use_way(Way::JetKvm, window.at(5000));
-        window.notices.use_cable(hdmi, window.at(5100));
+        // The session ends before its last message had a place, and the next one begins with the other
+        // source.
+        window.free = false;
+        window.notices.use_cable(hdmi, true, window.at(5000));
+        window.draw(5000);
+        expect_that!(
+            window.message(),
+            some(eq(&Message::comes_over(Cable::Hdmi)))
+        );
+        window.notices.use_way(Way::JetKvm, window.at(5100));
+        window.notices.use_cable(usb, false, window.at(5200));
+        window.free = true;
+        expect_that!(window.draw(5300), eq(NOTHING));
         expect_that!(window.message(), none());
+    }
+
+    /// What the side window shows anyway takes the place of its own kind only.
+    #[gtest]
+    fn the_way_of_the_picture_pushes_nothing_out() {
+        let mut window = Window::new();
+        window.notices.use_way(Way::Direct, window.at(0));
+        window.say(0, Message::FILE_NOT_SENT);
+        window.draw(0);
+        window.notices.use_way(Way::JetKvm, window.at(100));
+        for cable in [Cable::Hdmi, Cable::Usb] {
+            window.notices.use_cable(Some(cable), true, window.at(200));
+            window.draw(200);
+            expect_that!(window.message(), some(eq(&Message::FILE_NOT_SENT)));
+        }
+
+        // What was left out does not come later, and the next change is said again.
+        expect_that!(window.draw(20_000), eq(NOTHING));
+        for (way, said) in [
+            (Way::Direct, Message::connected(Way::Direct)),
+            (Way::JetKvm, Message::connected(Way::JetKvm)),
+        ] {
+            window.notices.use_way(way, window.at(20_100));
+            window.draw(20_100);
+            expect_that!(window.message(), some(eq(&said)));
+        }
+        for cable in [Cable::Usb, Cable::Hdmi] {
+            window
+                .notices
+                .use_cable(Some(cable), true, window.at(20_200));
+        }
+        let said = Message::comes_over(Cable::Hdmi);
+        expect_that!(window.message(), some(eq(&said)));
+        // Anything else takes the place of both.
+        window.say(20_300, Message::FILE_NOT_SENT);
+        expect_that!(window.message(), some(eq(&Message::FILE_NOT_SENT)));
     }
 
     /// Every new attempt meets the same computer, and says nothing more of it.
