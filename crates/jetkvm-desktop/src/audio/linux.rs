@@ -3,9 +3,8 @@
 //!
 //! The client speaks the protocol itself, so it links no audio library, and plays through
 //! the sound server instead of taking the hardware from it.
-//! The default sink qualifies only as an ALSA card of this computer that is on PCI, also behind
-//! a driver on the platform bus, or on a USB device whose identity sysfs gives, and the stream is
-//! pinned to that sink and checked after it opens.
+//! JetKVM sound needs a local PCI card, a known board output or an identified USB device.
+//! The stream is pinned to that sink and checked after it opens.
 //! The sound server may run on another computer, behind a forwarded socket, so its card
 //! numbers count only when the card's long name matches this computer's card of that number.
 //! The kernel writes the bus address into that name, but for a card behind a driver on the platform bus, whose
@@ -350,7 +349,11 @@ fn hardware(properties: &Props, is_hardware: bool) -> Hardware {
         card: property(c"alsa.card"),
         card_name: property(c"alsa.long_card_name"),
         bus: property(c"device.bus"),
-        is_hardware: is_hardware && property(c"media.class") != Some("Audio/Source/Virtual"),
+        is_hardware: is_hardware
+            && !matches!(
+                property(c"media.class"),
+                Some("Audio/Source/Virtual" | "Audio/Sink/Virtual")
+            ),
     };
     // Without the card list, no card counts as this computer's.
     let cards = std::fs::read_to_string("/proc/asound/cards").unwrap_or_default();
@@ -369,9 +372,7 @@ struct Described<'a> {
     is_hardware: bool,
 }
 
-/// Decides what sound hardware of this computer an `endpoint` is: a card that `cards`, this
-/// computer's `/proc/asound/cards`, lists under the same number and long name, and whose device
-/// under `sysfs` is on PCI or on a USB device, which identifies it.
+/// Matches the server's card to `/proc/asound/cards` before looking up its device in sysfs.
 fn classify(endpoint: Described<'_>, sysfs: &Path, cards: &str) -> Hardware {
     let Described {
         card,
@@ -394,6 +395,9 @@ fn classify(endpoint: Described<'_>, sysfs: &Path, cards: &str) -> Hardware {
             ))
         };
     };
+    if !is_hardware {
+        return unidentified("the sound server reports a virtual or network device".into());
+    }
     if card_name.is_none() || local_long_name(cards, card) != card_name {
         return unidentified(format!(
             "its sound card {card} is not this computer's, so the sound server may run on \
@@ -430,14 +434,38 @@ fn classify(endpoint: Described<'_>, sysfs: &Path, cards: &str) -> Hardware {
     let on_pci = |directory: &Path| subsystem(directory).as_deref() == Some("pci");
     match subsystem(&device).as_deref() {
         Some("pci") => Hardware::LocalNotUsb,
-        // The signal processor of a laptop is a device on PCI, and its card one of the platform bus below that.
-        // Other cards on that bus stay silent: some are virtual, such as a loopback card, and that of a board
-        // can also play to a USB device.
+        // A laptop's signal processor sits on PCI and its card on the platform bus below it.
         Some("platform") if device.ancestors().any(on_pci) => Hardware::LocalNotUsb,
+        Some("platform") if matches!(bus, None | Some("platform")) && board_output(&device) => {
+            Hardware::LocalNotUsb
+        }
         Some(other) => Hardware::Other(format!("its sound card is on the {other} bus")),
         None => unidentified(format!(
             "sysfs does not say which bus its sound card {card} is on"
         )),
+    }
+}
+
+/// A platform card can also be a loopback or a processor that sends sound over USB.
+/// Only the card's own device tree node can identify a fixed output on the board.
+fn board_output(device: &Path) -> bool {
+    let node = device.join("of_node");
+    let Ok(types) = std::fs::read(node.join("compatible")) else {
+        return false;
+    };
+    // The first string identifies the hardware more precisely than the alternatives after it.
+    match CStr::from_bytes_until_nul(&types).map(CStr::to_bytes) {
+        Ok(
+            b"brcm,bcm2835-audio"
+            | b"brcm,bcm2835-hdmi"
+            | b"brcm,bcm2711-hdmi0"
+            | b"brcm,bcm2711-hdmi1"
+            | b"brcm,bcm2712-hdmi0"
+            | b"brcm,bcm2712-hdmi1",
+        ) => true,
+        Ok(b"simple-audio-card") => std::fs::read(node.join("simple-audio-card,format"))
+            .is_ok_and(|format| format == b"i2s\0"),
+        _ => false,
     }
 }
 
@@ -582,9 +610,8 @@ mod tests {
         Ok(root)
     }
 
-    /// A card on PCI is hardware off USB, also behind a driver, and a card on USB is the USB device its
-    /// interface belongs to; one of a board, a loopback card, one on another bus, one missing from sysfs, or
-    /// no card at all is neither.
+    /// A USB interface identifies its owner even below a PCI controller or a hub.
+    /// The platform bus and the card's name alone say nothing about where the sound goes.
     #[test]
     fn cards_on_pci_or_usb_are_this_computers_hardware() -> eyre::Result<()> {
         let root = sysfs()?;
@@ -641,6 +668,57 @@ mod tests {
             classify(local("3"), sysfs, CARDS),
             matches_pattern!(Hardware::Unidentified(contains_substring("which bus")))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_board_output_needs_a_known_link_to_the_hardware() -> eyre::Result<()> {
+        let root = sysfs()?;
+        let sysfs = root.path();
+        let node = sysfs.join("devices/platform/hdmi-sound/of_node");
+        std::fs::create_dir(&node)?;
+        let compatible = node.join("compatible");
+        let board = local("5");
+        let identify = |endpoint| classify(endpoint, sysfs, CARDS);
+
+        for unknown in [
+            "brcm,bcm2711-hdmi0",
+            "brcm,bcm2711-hdmi00\0",
+            "acme,dsp\0brcm,bcm2711-hdmi0\0",
+            "simple-audio-card\0",
+        ] {
+            std::fs::write(&compatible, unknown)?;
+            assert_that!(identify(board), matches_pattern!(Hardware::Other(_)));
+        }
+        std::fs::write(&compatible, b"simple-audio-card\0")?;
+        std::fs::write(node.join("simple-audio-card,format"), b"i2s\0")?;
+        assert_that!(identify(board), eq(&Hardware::LocalNotUsb));
+        std::fs::write(&compatible, b"brcm,bcm2712-hdmi1\0")?;
+        assert_that!(
+            identify(Described {
+                bus: Some("platform"),
+                ..board
+            }),
+            eq(&Hardware::LocalNotUsb)
+        );
+
+        // A virtual sink can inherit a card's properties, and a remote server can reuse its number.
+        for suspect in [
+            Described {
+                is_hardware: false,
+                ..board
+            },
+            Described {
+                card_name: Some("Other card"),
+                ..board
+            },
+            Described {
+                bus: Some("usb"),
+                ..board
+            },
+        ] {
+            assert_that!(identify(suspect), not(eq(&Hardware::LocalNotUsb)));
+        }
         Ok(())
     }
 

@@ -1,6 +1,6 @@
 # 18. Audio plays on this computer's sound hardware, unless it is a JetKVM's
 
-**Status:** proposed · **Date:** 2026-12-21
+**Status:** proposed, partly superseded by [ADR 75](0075-identifying-the-device-behind-an-audio-controller.md) · **Date:** 2026-12-21
 
 Supersedes rule 1 of [ADR 13](0013-audio-plays-only-where-it-cannot-loop.md), which played only on
 PCI and High Definition Audio hardware.

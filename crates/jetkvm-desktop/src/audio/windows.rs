@@ -1,13 +1,6 @@
 //! Audio output and the microphone on Windows, through WASAPI.
 //!
-//! The default endpoint qualifies only when the device it belongs to is a codec on the
-//! computer's High Definition Audio link, onboard or the GPU's HDMI and DisplayPort, or a USB
-//! device, whose instance ID starts with `USB\` and names its vendor and product IDs.
-//! The instance ID of such a codec starts with `HDAUDIO\`, or with `INTELAUDIO\FUNC_` where Intel's
-//! Smart Sound drives the link.
-//! Its other devices are on other links, USB and Bluetooth among them, and do not qualify.
-//! The stream is opened on that endpoint itself, so a later change of the default cannot
-//! move it.
+//! The endpoint stays pinned to the device whose instance ID we checked.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,27 +12,19 @@ use cpal::{
     SizedSample, StreamConfig, SupportedBufferSize, SupportedStreamConfig,
 };
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_Get_Device_IDW, CM_Get_Parent, CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CR_SUCCESS,
-    MAX_DEVICE_ID_LEN,
+    CM_GETIDLIST_FILTER_ENUMERATOR, CM_GETIDLIST_FILTER_PRESENT, CM_Get_DevNode_PropertyW,
+    CM_Get_Device_ID_List_SizeW, CM_Get_Device_ID_ListW, CM_Get_Device_IDW, CM_Get_Parent,
+    CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CR_SUCCESS, MAX_DEVICE_ID_LEN,
 };
-use windows::core::PCWSTR;
+use windows::Win32::Devices::Properties::{
+    DEVPKEY_Device_ContainerId, DEVPROP_TYPE_GUID, DEVPROPTYPE,
+};
+use windows::core::{GUID, PCWSTR, w};
 
+use super::instance;
 use super::microphone::{Input, Sink};
 use super::playout::Feed;
-use super::safety::{Descriptor, Endpoint, Hardware, SafeEndpoint, UsbIds, usb_id};
-
-/// The instance ID prefixes of codecs on the computer's own High Definition Audio link.
-///
-/// A codec has several functions, whose number `FUNC_` begins with.
-const LOCAL_NOT_USB: [&str; 2] = [r"HDAUDIO\", r"INTELAUDIO\FUNC_"];
-
-/// The instance ID prefix of Intel's Smart Sound devices, and what those have in it that are on USB; the
-/// others are the computer's own, such as the microphones of a laptop.
-const SMART_SOUND: &str = r"INTELAUDIO\";
-const SMART_SOUND_USB: &str = "LINKTYPE_06";
-
-/// The instance ID prefix of USB devices and their interfaces.
-const USB: &str = r"USB\";
+use super::safety::{Endpoint, Hardware, SafeEndpoint, UsbIds};
 
 /// The period the output is asked for, 10 ms, within what it supports.
 const PERIOD: Duration = Duration::from_millis(10);
@@ -121,10 +106,8 @@ impl System {
             .ok_or_eyre("the default device went away")?;
         let rate = config(&device)?.sample_rate();
         let name = device.description()?.name().to_owned();
-        let hardware = match parent_instance(id.id()) {
-            Some(parent) => classify(&parent),
-            None => Hardware::Unidentified("its device could not be found".into()),
-        };
+        let hardware = hardware(id.id())
+            .unwrap_or_else(|| Hardware::Unidentified("its device could not be found".into()));
         Ok(Endpoint {
             key: device,
             name,
@@ -240,67 +223,12 @@ where
     )
 }
 
-/// Decides what sound hardware of this computer an endpoint of the device with instance ID
-/// `parent` is.
-fn classify(parent: &str) -> Hardware {
-    let upper = parent.to_ascii_uppercase();
-    if LOCAL_NOT_USB.iter().any(|link| upper.starts_with(link)) {
-        return Hardware::LocalNotUsb;
-    }
-    if let Some(device) = upper.strip_prefix(USB) {
-        // Windows keeps no manufacturer string of a USB device.
-        return usb_ids(device).map_or_else(
-            || Hardware::Unidentified(format!("its USB device {parent} names no IDs")),
-            |ids| {
-                Hardware::LocalUsb(Descriptor {
-                    ids,
-                    manufacturer: None,
-                })
-            },
-        );
-    }
-    if upper.starts_with(SMART_SOUND) && upper.contains(SMART_SOUND_USB) {
-        return Hardware::Unidentified(format!(
-            "Intel's driver for USB audio, {parent}, does not say which device it is"
-        ));
-    }
-    Hardware::Other(format!(
-        "it belongs to {parent}, neither the computer's audio controller nor USB"
-    ))
-}
-
-/// Reads the vendor and product IDs that lead the device part of a USB instance ID after its
-/// `USB\`, such as `VID_1D6B&PID_0104&MI_03\7&2A1B&0&0003`.
-fn usb_ids(device: &str) -> Option<UsbIds> {
-    let (device, _) = device.split_once('\\')?;
-    let mut parts = device.split('&');
-    let id = |part: Option<&str>, prefix: &str| usb_id(part?.strip_prefix(prefix)?);
-    Some(UsbIds {
-        vendor: id(parts.next(), "VID_")?,
-        product: id(parts.next(), "PID_")?,
-    })
-}
-
-/// Returns the instance ID of the device the endpoint `endpoint` belongs to: the parent of
-/// its software device, `SWD\MMDEVAPI\` and the endpoint's ID.
-fn parent_instance(endpoint: &str) -> Option<String> {
-    let instance: Vec<u16> = format!(r"SWD\MMDEVAPI\{endpoint}")
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let mut node = 0;
-    // SAFETY: `instance` is a NUL-terminated wide string that outlives the call, and `node`
-    // is valid for the write.
-    let located = unsafe {
-        CM_Locate_DevNodeW(
-            &raw mut node,
-            PCWSTR(instance.as_ptr()),
-            CM_LOCATE_DEVNODE_NORMAL,
-        )
-    };
+/// The endpoint's parent is the audio device or, for USB offload, its controller.
+fn hardware(endpoint: &str) -> Option<Hardware> {
+    let node = locate(&format!(r"SWD\MMDEVAPI\{endpoint}"))?;
     let mut parent = 0;
-    // SAFETY: `parent` is valid for the write.
-    if located != CR_SUCCESS || unsafe { CM_Get_Parent(&raw mut parent, node, 0) } != CR_SUCCESS {
+    // SAFETY: the parent node is valid for the write.
+    if unsafe { CM_Get_Parent(&raw mut parent, node, 0) } != CR_SUCCESS {
         return None;
     }
     let mut buffer = [0_u16; MAX_DEVICE_ID_LEN as usize + 1];
@@ -309,64 +237,65 @@ fn parent_instance(endpoint: &str) -> Option<String> {
         return None;
     }
     let length = buffer.iter().position(|&unit| unit == 0)?;
-    String::from_utf16(buffer.get(..length)?).ok()
+    let parent = String::from_utf16(buffer.get(..length)?).ok()?;
+    Some(instance::classify(&parent, || usb_device(node)))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use googletest::prelude::*;
+fn locate(instance: &str) -> Option<u32> {
+    let wide: Vec<u16> = instance.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut node = 0;
+    // SAFETY: the wide string is NUL-terminated and lives through the call that writes the node.
+    let located = unsafe {
+        CM_Locate_DevNodeW(
+            &raw mut node,
+            PCWSTR(wide.as_ptr()),
+            CM_LOCATE_DEVNODE_NORMAL,
+        )
+    };
+    (located == CR_SUCCESS).then_some(node)
+}
 
-    /// Endpoints of High Definition Audio codecs are hardware off USB, also behind Intel Smart Sound, and
-    /// those of USB devices are those devices; others of Intel Smart Sound, Bluetooth and software ones,
-    /// and USB ones without IDs, are neither.
-    #[test]
-    fn audio_controller_and_usb_endpoints_are_this_computers_hardware() {
-        for codec in [
-            r"HDAUDIO\FUNC_01&VEN_10EC&DEV_0256&SUBSYS_1028097D&REV_1000\4&1f4d&0&0001",
-            r"INTELAUDIO\FUNC_01&VEN_10EC&DEV_0257&SUBSYS_17AA22F1&REV_1000\5&2b5a&0&0001",
-        ] {
-            assert_that!(classify(codec), eq(&Hardware::LocalNotUsb));
-        }
-        let usb = |vendor, product| {
-            Hardware::LocalUsb(Descriptor {
-                ids: UsbIds { vendor, product },
-                manufacturer: None,
-            })
-        };
+/// Windows groups the functions of one physical device in a container.
+fn container(node: u32) -> Option<u128> {
+    let key = DEVPKEY_Device_ContainerId;
+    let mut id = GUID::zeroed();
+    let mut kind = DEVPROPTYPE::default();
+    let size = u32::try_from(size_of::<GUID>()).ok()?;
+    let mut bytes = size;
+    // SAFETY: the buffer holds exactly the advertised number of bytes and every GUID bit pattern is valid.
+    let result = unsafe {
+        CM_Get_DevNode_PropertyW(
+            node,
+            &raw const key,
+            &raw mut kind,
+            Some((&raw mut id).cast()),
+            &raw mut bytes,
+            0,
+        )
+    };
+    (result == CR_SUCCESS && kind == DEVPROP_TYPE_GUID && bytes == size).then(|| id.to_u128())
+}
 
-        // An interface of a composite device, and a device with a single function
-        assert_that!(
-            classify(r"USB\VID_1D6B&PID_0104&MI_03\7&2a1b&0&0003"),
-            eq(&usb(0x1d6b, 0x0104))
-        );
-        assert_that!(
-            classify(r"usb\vid_2717&pid_5086\20190808"),
-            eq(&usb(0x2717, 0x5086))
-        );
-
-        // A laptop's own microphones, a headset and a virtual device
-        for parent in [
-            r"INTELAUDIO\CTLR_DEV_51C8&LINKTYPE_02&DEVTYPE_00&VEN_8086&DEV_AE20\5&2b5a&0&0000",
-            r"BTHHFENUM\{0000111e-0000-1000-8000-00805f9b34fb}",
-            r"ROOT\MEDIA\0000",
-        ] {
-            assert_that!(
-                classify(parent),
-                matches_pattern!(Hardware::Other(anything()))
-            );
-        }
-
-        for parent in [
-            r"INTELAUDIO\CTLR_DEV_51C8&LINKTYPE_06&DEVTYPE_06&VEN_8086&DEV_AE50\5&2b5a&0&0600",
-            r"USB\ROOT_HUB30\4&1b8d&0&0",
-            r"USB\VID_1D6B&PID_+104\1",
-            r"USB\VID_1D6B&PID_0104",
-        ] {
-            assert_that!(
-                classify(parent),
-                matches_pattern!(Hardware::Unidentified(anything()))
-            );
-        }
+/// Look up the endpoint's own container even when Intel's controller is its parent.
+fn usb_device(endpoint: u32) -> Option<UsbIds> {
+    let owner = container(endpoint)?;
+    let flags = CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT;
+    let mut length = 0;
+    // SAFETY: the filter is a terminated string and the length is writable.
+    if unsafe { CM_Get_Device_ID_List_SizeW(&raw mut length, w!("USB"), flags) } != CR_SUCCESS {
+        return None;
     }
+    let mut list = vec![0_u16; usize::try_from(length).ok()?];
+    // SAFETY: the binding passes the slice's length and the same terminated filter.
+    if unsafe { CM_Get_Device_ID_ListW(w!("USB"), &mut list, flags) } != CR_SUCCESS {
+        return None;
+    }
+    let devices = list
+        .split(|&unit| unit == 0)
+        .take_while(|id| !id.is_empty())
+        .map(|id| {
+            let instance = String::from_utf16(id).ok()?;
+            Some((container(locate(&instance)?)?, instance))
+        });
+    instance::usb_in_container(owner, devices)
 }
