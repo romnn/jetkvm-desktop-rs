@@ -33,6 +33,7 @@ mod prompts;
 mod question;
 mod reach;
 mod route;
+mod shape;
 mod side;
 mod stages;
 mod tasks;

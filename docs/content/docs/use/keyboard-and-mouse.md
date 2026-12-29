@@ -12,6 +12,25 @@ The viewer shows nothing over the picture for long.
 When something changes, such as the connection, it says so in the middle for a few seconds, and the picture behind the words is blurred meanwhile.
 What lasts is in the side window.
 
+## Resize the viewer
+
+On macOS, Windows and supported X11 desktops, the viewer adjusts its height to the first picture unless you've already resized it.
+If the picture changes shape, as when the other screen rotates, the viewer adjusts its height once more.
+It keeps the window's width and grows at most to the bottom of the screen.
+On Windows, the first screen edge or taskbar across the window's width limits how far it grows.
+If the window already crosses that edge, it shrinks only when the new picture needs less height.
+
+When you maximize or tile a window, the desktop chooses its size.
+
+On macOS and Windows, drag any edge or corner and the window keeps the picture's shape.
+On Windows you can drag across monitors or let part of the window hang off the screen if your desktop allows it.
+
+On X11, the window manager can keep the picture's shape as you drag.
+If the picture is too tall for the space below the window's top edge, you can resize freely.
+
+On Wayland you can resize the window freely, even before the first picture arrives.
+Any space beside or above and below the picture stays black.
+
 ## Full screen
 
 The picture fills the whole screen that the window is on, without a bar, a dock or a taskbar.
