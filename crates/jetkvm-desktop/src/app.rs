@@ -635,7 +635,7 @@ impl App {
         self.history.push(now, Values::default());
     }
 
-    fn change_audio(&mut self, change: Change) {
+    pub fn change_audio(&mut self, event_loop: &ActiveEventLoop, change: Change) {
         // The session or its controls may have changed since the user clicked.
         if !self.audio_controls().offers(change) {
             return;
@@ -648,6 +648,11 @@ impl App {
                 self.save(edits);
             }
             Change::Record(_) => {
+                // A start from the Mac menu also needs the window with the recording light.
+                self.open_side(event_loop);
+                if !self.has_side() {
+                    return;
+                }
                 self.microphone.turn_on(&mut self.tasks);
                 if self.microphone.light() == Light::On {
                     self.notices
@@ -656,9 +661,9 @@ impl App {
             }
             Change::Stop(_) => self.end_microphone(),
         }
+        self.show_news();
     }
 
-    /// Turns the microphone off with the side window, whose switch is the way to do that.
     fn end_microphone(&mut self) {
         self.microphone.turn_off();
         if let Some(view) = &mut self.view {
@@ -899,6 +904,12 @@ impl App {
         self.statistics.as_ref()?.borrow().as_ref()?.remote
     }
 
+    pub fn microphone_control(&self) -> controls::Control {
+        self.microphone
+            .view()
+            .control(self.playback, &self.video_state)
+    }
+
     fn audio_controls(&self) -> controls::Controls {
         controls::Controls::new(
             self.playback,
@@ -1006,16 +1017,14 @@ impl App {
 
     /// Brings the side window to the front, opening it if needed.
     pub fn show_side(&mut self, event_loop: &ActiveEventLoop) {
-        if self.side.is_none() {
-            self.open_side(event_loop);
-        }
+        self.open_side(event_loop);
         if let (Some(side), Some(view)) = (&self.side, &self.view) {
             side.focus(&view.window);
         }
     }
 
     fn open_side(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(view) = &self.view else {
+        let (None, Some(view)) = (&self.side, &self.view) else {
             return;
         };
         let opened = SideWindow::open(
@@ -2005,7 +2014,10 @@ impl App {
                         .save_display(&self.target.route.keyring, computer, display);
                 }
             }
-            Action::Audio(change) => self.change_audio(change),
+            Action::Audio(change) => {
+                self.change_audio(event_loop, change);
+                return None;
+            }
             #[cfg(target_os = "linux")]
             Action::LockScreen => self.lock_screen(),
             Action::FillScreen(fills) => {
@@ -2040,6 +2052,7 @@ impl App {
                 }
             }
         }
+        self.show_news();
         None
     }
 
@@ -2650,9 +2663,7 @@ impl App {
         if let UserEvent::Side(window, action) = event {
             // What the user did just before closing the window is not carried out after it.
             self.side.as_ref().filter(|side| side.id() == window)?;
-            let go = self.act_on_side(event_loop, action);
-            self.show_news();
-            return go;
+            return self.act_on_side(event_loop, action);
         }
         self.take(event);
         None

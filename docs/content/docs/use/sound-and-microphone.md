@@ -6,6 +6,10 @@ description: "Hear what the other computer plays, and let programs there hear yo
 
 # Sound and microphone
 
+In **Metrics**, click the microphone or speaker beside the latency to turn it on or off.
+A slash means off.
+A faint button without a slash means you cannot switch it.
+
 To rule out sound or your microphone for one connection or all of them, set [`allow-sound` or `allow-microphone`]({{< ref "/docs/settings/file.md#sound-and-microphone" >}}) to `false`.
 
 A gray switch in **Settings** stays off.
@@ -18,7 +22,7 @@ At the other computer's sign-in screen, both stay off.
 The viewer plays what the other computer plays, on the default output of your computer.
 It plays about 12 dB quieter than there, so you may have to turn your computer up.
 
-- **To mute it,** use **Audio** in the settings of the side window.
+- **To mute it,** click the speaker in **Metrics** or switch off **Audio** in **Settings**.
   You can mute the viewer before the other computer starts sending sound.
 - **To leave out the sound and the microphone,** start the viewer with `--no-audio`.
 - **It stays on the output that was the default** when the connection started.
@@ -81,14 +85,18 @@ It does not play on every output of your computer: if you hear nothing, see [No 
 
 ## Microphone
 
-Turn on **Microphone** in the settings of the side window, and programs on the other computer hear you, as in a call.
+Turn on the microphone in **Metrics** or **Settings** to let programs on the other computer hear you.
+On a Mac you can also choose **View → Microphone**.
+A check mark means it is on.
+Turning it on opens **Controls** if it was closed.
 
 - **It is off at first** in every connection, even after a reconnect or when the JetKVM takes over.
   It never turns itself on.
-- **While it is on,** the side window says **Microphone on** under **Metrics**.
+- **While it is on,** the microphone in **Metrics** is red.
   The viewer says it only for a few seconds, as it goes on and off.
-- **To turn it off,** use the switch, or close the side window.
+- **To turn it off,** click the microphone again or close the side window.
   The viewer stops sending your voice immediately and shows **Turning off** in **Settings** until the recording ends.
+  The microphone stays red until then.
 
 > [!WARNING]
 > On Linux, a program that goes on recording after you turn it off can get that computer's own microphone.

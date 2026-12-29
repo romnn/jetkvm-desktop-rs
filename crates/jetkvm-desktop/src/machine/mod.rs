@@ -23,6 +23,7 @@ use jetkvm_desktop_client::power::{
 };
 use jetkvm_desktop_client::session::{CallError, Session};
 
+use crate::audio::controls::Change;
 use crate::computers::Go;
 use crate::notices::Message;
 use crate::tasks::Tasks;
@@ -40,6 +41,7 @@ pub enum Picked {
     Go(Go),
     Offer(Offer),
     SideWindow,
+    Audio(Change),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

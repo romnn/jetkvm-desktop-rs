@@ -15,11 +15,12 @@ use super::diagram::{self, Diagram, Scene};
 use super::graph;
 use super::history::{History, Metric, Values};
 use super::path::{Cable, Encoder, Flow, Jetkvm, Link, Path};
-use super::snapshot::{Picture, Snapshot, Stream};
-use super::theme::{Face, Palette, ink_on, mix};
+use super::snapshot::{Action, Picture, Snapshot, Stream};
+use super::theme::{self, Face, Palette, ink_on, mix};
 use super::view::{
-    MARGIN, SMALL, TEXT, announce, read, write, write_dotted, write_job, write_number,
+    MARGIN, SMALL, TEXT, announce, focus_ring, read, write, write_dotted, write_job, write_number,
 };
+use crate::audio::controls::Control;
 use crate::audio::microphone::Light;
 use crate::measure::{Latency, Part};
 use crate::verdict::{self, Verdict};
@@ -200,6 +201,7 @@ impl Metrics {
         snapshot: &Snapshot,
         palette: &Palette,
         now: Instant,
+        actions: &mut Vec<Action>,
     ) {
         let mut frame = Frame {
             ui,
@@ -231,7 +233,7 @@ impl Metrics {
         };
 
         self.measure(&frame, &sections);
-        self.hero(&frame, row(HERO), snapshot);
+        self.hero(&frame, row(HERO), snapshot, actions);
         let path = row(PATH);
         let path = Rect::from_min_size(
             path.min + vec2(MARGIN, 26.0),
@@ -333,9 +335,10 @@ impl Metrics {
     }
 
     /// The latency in large, what the viewer shows, and whether all is well.
-    fn hero(&self, frame: &Frame<'_>, rect: Rect, snapshot: &Snapshot) {
+    fn hero(&self, frame: &Frame<'_>, rect: Rect, snapshot: &Snapshot, actions: &mut Vec<Action>) {
         let Frame { ui, palette, .. } = frame;
-        let (left, right) = (rect.left() + MARGIN, rect.right() - MARGIN);
+        let rect = rect.shrink2(vec2(MARGIN, 0.0));
+        let (left, right) = (rect.left(), rect.right());
         let line = |y: f32, text: &str, color: Color32| {
             write(
                 ui,
@@ -352,6 +355,7 @@ impl Metrics {
             Some(_) | None => "Latency",
         };
         line(rect.top() + 8.0, name, palette.quiet);
+        let edge = audio_buttons(frame, pos2(right, rect.top() + 8.0), snapshot, actions);
         let below = rect.top() + 92.0;
         match &snapshot.stream {
             Stream::Picture(picture) => {
@@ -364,7 +368,7 @@ impl Metrics {
                     TEXT,
                     palette.quiet,
                 );
-                self.latency(frame, pos2(left, rect.top()), snapshot.path, name);
+                self.latency(frame, rect, edge, snapshot.path, name);
                 let verdict = if frame.history.hot {
                     Some(("High JetKVM temperature", palette.trouble_ink))
                 } else {
@@ -390,15 +394,19 @@ impl Metrics {
                     } => palette.trouble_ink,
                     _ => palette.ink,
                 };
-                write(
-                    ui,
-                    pos2(left - 1.0, rect.top() + 62.0),
-                    Align2::LEFT_CENTER,
-                    absence.headline,
-                    Face::Medium,
-                    34.0,
-                    ink,
-                );
+                let headline = |size| {
+                    let job = LayoutJob::single_section(
+                        absence.headline.to_owned(),
+                        Face::Medium.format(size, ink),
+                    );
+                    ui.painter().layout_job(job)
+                };
+                let mut title = headline(34.0);
+                if title.size().x > edge - left {
+                    title = headline(34.0 * (edge - left) / title.size().x);
+                }
+                let at = pos2(left - 1.0, rect.top() + 62.0 - title.size().y / 2.0);
+                ui.painter().galley(at, title, ink);
                 let mut job = LayoutJob::single_section(
                     absence.text.clone(),
                     Face::Regular.format(TEXT, palette.ink),
@@ -409,25 +417,11 @@ impl Metrics {
                 ui.painter().galley(pos2(left, below), galley, palette.ink);
             }
         }
-        // Below the name of the picture, also while there is none, as the microphone can record then.
-        let microphone = match snapshot.audio.light {
-            Light::Off => return,
-            Light::On => "Microphone on",
-            Light::Stopping => "Microphone stopping",
-        };
-        let place = write_dotted(
-            ui,
-            pos2(right, rect.top() + 28.5),
-            Align2::RIGHT_TOP,
-            microphone,
-            TEXT,
-            [palette.trouble, palette.quiet],
-        );
-        read(ui, place, "microphone light", || microphone);
     }
 
-    /// The latency in large with its unit, and which part of the way is not in it, below `top_left`.
-    fn latency(&self, frame: &Frame<'_>, top_left: Pos2, path: Path, name: &str) {
+    /// The latency in large with its unit and the part of the way it leaves out.
+    fn latency(&self, frame: &Frame<'_>, rect: Rect, edge: f32, path: Path, name: &str) {
+        let top_left = rect.left_top();
         let Frame { ui, palette, .. } = frame;
         let counts_encode = frame.live.map(|latency| latency.encode.is_some());
         let number = Number::Latency {
@@ -452,21 +446,26 @@ impl Metrics {
             22.0,
             palette.quiet,
         );
-        let [note, qualification] = left_out(counts_encode, path);
+        let [label, qualification] = left_out(counts_encode, path);
         if let Some(latency) = frame.live {
             read(ui, digits.union(unit), "latency", || {
                 format!("{name}, {:.0} milliseconds{qualification}", latency.sum())
             });
         }
-        write(
-            ui,
-            pos2(unit.right() + 6.0, top_left.y + 82.0),
-            Align2::LEFT_BOTTOM,
-            note,
-            Face::Regular,
-            TEXT,
-            palette.quiet,
-        );
+        if !label.is_empty() {
+            let job = LayoutJob::single_section(
+                label.to_owned(),
+                Face::Regular.format(TEXT, palette.quiet),
+            );
+            let label = ui.painter().layout_job(job);
+            // A long label fits below the picture name, above the buttons.
+            let at = if unit.right() + 6.0 + label.size().x <= edge {
+                pos2(unit.right() + 6.0, top_left.y + 82.0 - label.size().y)
+            } else {
+                pos2(rect.right() - label.size().x, top_left.y + 25.0)
+            };
+            ui.painter().galley(at, label, palette.quiet);
+        }
     }
 
     /// Shows the measured frame rate beside the screen's refresh rate, right-aligned at `position`.
@@ -739,6 +738,107 @@ impl Metrics {
     }
 }
 
+/// Draws the switches and returns the right edge available to the headline.
+fn audio_buttons(
+    frame: &Frame<'_>,
+    top_right: Pos2,
+    snapshot: &Snapshot,
+    actions: &mut Vec<Action>,
+) -> f32 {
+    const SIZE: f32 = 34.0;
+    const GAP: f32 = 8.0;
+    let Frame { ui, palette, .. } = frame;
+    let audio = &snapshot.audio;
+    let sound = Rect::from_min_size(top_right + vec2(-SIZE, 36.0), vec2(SIZE, SIZE));
+    let microphone = sound.translate(vec2(-SIZE - GAP, 0.0));
+    let icon = |rect: Rect, glyph, ink| {
+        write(
+            ui,
+            rect.center(),
+            Align2::CENTER_CENTER,
+            glyph,
+            Face::Icon,
+            19.0,
+            ink,
+        );
+    };
+    if !matches!(snapshot.path.link, Link::Connected { .. }) {
+        // The device can still be closing after the session is gone.
+        if let Some(status) = audio.light.text() {
+            icon(sound, theme::MICROPHONE, palette.trouble);
+            read(ui, sound, "microphone light", || status);
+            return sound.left() - GAP;
+        }
+        return top_right.x;
+    }
+
+    let mut button = |rect, name, control: Control, plain, crossed, light| {
+        let change = control.change();
+        let enabled = change.is_some();
+        let sense = if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        // A press belongs to the action and session shown when it began.
+        let response = ui.interact(rect, Id::unique((name, change)), sense);
+        let on = control.is_on();
+        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, on, name));
+        if light == Light::Stopping {
+            ui.ctx().accesskit_node_builder(response.id, |node| {
+                node.set_description("Recording is stopping");
+            });
+        }
+        if response.clicked() {
+            actions.extend(change.map(Action::Audio));
+        }
+        let animate = |part, active| {
+            ui.ctx()
+                .animate_bool_with_time(Id::unique((name, part)), active, 0.15)
+        };
+        let hover = animate("hover", enabled && response.hovered());
+        let on = animate("on", on);
+        let red = light != Light::Off;
+        let lit = animate("recording", red);
+        let raised = mix(palette.raised, palette.hovered, hover);
+        let tint = mix(palette.surface, palette.trouble, 0.16 + 0.08 * hover);
+        let ink = mix(palette.quiet, palette.ink, on);
+        let (fill, ink) = if enabled || red {
+            (mix(raised, tint, lit), mix(ink, palette.trouble, lit))
+        } else {
+            let faint = |color| mix(palette.surface, color, 0.35);
+            (faint(palette.raised), faint(palette.quiet))
+        };
+        let glyph = if matches!(control, Control::Off(_)) {
+            crossed
+        } else {
+            plain
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(10), fill);
+        if response.has_focus() {
+            focus_ring(ui, rect, 10, palette);
+        }
+        icon(rect, glyph, ink);
+    };
+    button(
+        microphone,
+        "Microphone",
+        audio.microphone,
+        theme::MICROPHONE,
+        theme::MICROPHONE_OFF,
+        audio.light,
+    );
+    button(
+        sound,
+        "Sound",
+        audio.sound,
+        theme::SPEAKER,
+        theme::SPEAKER_OFF,
+        Light::Off,
+    );
+    microphone.left() - GAP
+}
+
 /// What the latency leaves out, in print and in speech.
 fn left_out(counts_encode: Option<bool>, path: Path) -> [&'static str; 2] {
     // It passes the picture on, and does not say how long that takes.
@@ -872,6 +972,45 @@ fn eased_top(ui: &Ui, graph: impl std::hash::Hash + std::fmt::Debug, highest: f6
 mod tests {
     use super::*;
     use googletest::prelude::*;
+
+    #[gtest]
+    fn a_reader_hears_each_audio_button_once() -> googletest::Result<()> {
+        use crate::audio::controls::By;
+        use crate::audio::microphone::{MicrophoneId, Switch};
+        use crate::side::preview::{self, State};
+        use crate::side::view::View;
+        use egui::accesskit::{Action as Request, Role, Toggled};
+
+        let context = egui::Context::default();
+        theme::dress(&context);
+        context.enable_accesskit();
+        let now = Instant::now();
+        let mut snapshot = preview::snapshot(State::Normal, now);
+        snapshot.audio.light = Light::On;
+        snapshot.audio.microphone =
+            Control::microphone(Switch::Offered(MicrophoneId::default()), Light::On);
+        snapshot.audio.sound = Control::Denied(By::Viewer);
+        let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+            View::new().show(ui, &snapshot, now);
+        });
+        output.textures_delta.clear();
+        let tree = output.platform_output.accesskit_update.or_fail()?;
+        for (name, on, enabled) in [("Microphone", true, true), ("Sound", false, false)] {
+            let mut matching = tree.nodes.iter().filter(|(_, node)| {
+                node.label()
+                    .or(node.value())
+                    .is_some_and(|text| text.starts_with(name))
+            });
+            let (_, button) = matching.next().or_fail()?;
+            expect_that!(matching.next(), none());
+            expect_that!(button.role(), eq(Role::Button));
+            expect_that!(button.label(), some(eq(name)));
+            expect_that!(button.toggled(), some(eq(Toggled::from(on))));
+            expect_that!(button.is_disabled(), eq(!enabled));
+            expect_that!(button.supports_action(Request::Click), eq(enabled));
+        }
+        Ok(())
+    }
 
     /// The bar is split by length, and a part too short for its number takes what that needs from the
     /// others, also where that makes a second one too short.

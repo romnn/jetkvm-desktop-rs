@@ -704,17 +704,51 @@ mod tests {
         expect_that!(drawn.answers(), elements_are![eq(&(3, true))]);
     }
 
+    #[test]
+    fn metrics_only_offer_the_changes_of_this_connection() {
+        let mut drawn = Drawn::new();
+        let mut snapshot = preview::snapshot(preview::State::Normal, Instant::now());
+        let mic = pos2(231.0, f32::from(HEADER) + 106.0);
+        let sound = mic + egui::vec2(42.0, 0.0);
+        let mut click = |snapshot: &Snapshot, at| {
+            drawn.inbox.put_snapshot(snapshot.clone());
+            drawn.actions();
+            drawn.input(vec![
+                Event::PointerMoved(at),
+                button(at, true),
+                button(at, false),
+            ]);
+            match drawn.actions().as_slice() {
+                [Action::Audio(change)] => Some(*change),
+                [] => None,
+                other => panic!("unexpected actions: {other:?}"),
+            }
+        };
+        let id = MicrophoneId::default();
+        assert_eq!(click(&snapshot, mic), Some(Change::Record(id)));
+        assert_eq!(click(&snapshot, sound), Some(Change::Mute(true)));
+
+        snapshot.audio.microphone = Control::On(Change::Stop(id));
+        snapshot.audio.light = Light::On;
+        snapshot.audio.sound = Control::Off(Change::Mute(false));
+        assert_eq!(click(&snapshot, mic), Some(Change::Stop(id)));
+        assert_eq!(click(&snapshot, sound), Some(Change::Mute(false)));
+
+        snapshot.audio.microphone = Control::Denied(By::Computer);
+        snapshot.audio.light = Light::Off;
+        snapshot.audio.sound = Control::Denied(By::Viewer);
+        assert_eq!(click(&snapshot, mic), None);
+        assert_eq!(click(&snapshot, sound), None);
+    }
+
     #[gtest]
     fn disabled_audio_switches_take_no_clicks() -> googletest::Result<()> {
         let mut drawn = Drawn::new();
         drawn.show_settings();
         let sound = drawn.place_of(egui::Id::unique("Audio")).or_fail()?;
+        let change = Change::Record(MicrophoneId::default());
         let mic = drawn
-            .place_of(egui::Id::unique((
-                "microphone",
-                MicrophoneId::default(),
-                false,
-            )))
+            .place_of(egui::Id::unique(("Microphone", Some(change))))
             .or_fail()?;
 
         let mut snapshot = preview::snapshot(preview::State::Normal, Instant::now());
@@ -733,22 +767,22 @@ mod tests {
         Ok(())
     }
 
-    /// A press on the switch of a session that is gone turns on no other session's microphone, and one that
-    /// was to turn it off never turns it on after it ended by itself.
-    /// Neither does it where the click comes just before the change is there to see.
+    /// A press made before the session or the microphone changes cannot start a recording afterwards.
     #[gtest]
     fn a_click_never_turns_on_what_it_was_not_made_for() {
-        let clicked = |before: (u64, Light), straddles: bool| {
+        let clicked = |before: (u64, Light), straddles: bool, settings: bool| {
             let mut drawn = Drawn::new();
             let (id, light) = before;
             drawn.offer_microphone(id, light);
-            drawn.show_settings();
+            if settings {
+                drawn.show_settings();
+            } else {
+                assert_that!(drawn.actions(), is_empty());
+            }
             let place = |drawn: &Drawn, id, light| {
-                let id = egui::Id::unique(("microphone", MicrophoneId(id), light == Light::On));
-                let Some(place) = drawn.place_of(id) else {
-                    panic!("the settings have a switch for the microphone");
-                };
-                place
+                let control = Control::microphone(Switch::Offered(MicrophoneId(id)), light);
+                let widget = egui::Id::unique(("Microphone", control.change()));
+                drawn.place_of(widget).expect("a microphone switch")
             };
             let switch = place(&drawn, id, light);
             drawn.input(vec![Event::PointerMoved(switch), button(switch, true)]);
@@ -774,9 +808,14 @@ mod tests {
         };
         for before in [(1, Light::Off), (1, Light::On), (2, Light::On)] {
             for straddles in [true, false] {
-                let switched =
-                    matches_pattern!(Action::Audio(eq(&Change::Record(MicrophoneId(2)))));
-                expect_that!(clicked(before, straddles), elements_are![switched]);
+                for settings in [false, true] {
+                    let switched =
+                        matches_pattern!(Action::Audio(eq(&Change::Record(MicrophoneId(2)))));
+                    expect_that!(
+                        clicked(before, straddles, settings),
+                        elements_are![switched]
+                    );
+                }
             }
         }
     }

@@ -21,7 +21,7 @@ use super::path::{Cable, Flow, Jetkvm, Link, Path as Way, Standby};
 use super::snapshot::{Absence, Picture, Snapshot, Stream, WayState, Ways};
 use super::theme;
 use super::view::View;
-use crate::audio::controls::{self, Change, Control};
+use crate::audio::controls::{self, By, Change, Control};
 use crate::audio::microphone::{Light, MicrophoneId, Switch};
 use crate::computers::Computers;
 use crate::guest::{Delivery, Services, TOO_LONG_THERE, Transfer, input_problem};
@@ -585,6 +585,42 @@ fn below_header(x: f32, y: f32) -> Pos2 {
     pos2(x, f32::from(HEADER) + y)
 }
 
+fn draw_audio(
+    normal: &Snapshot,
+    start: Instant,
+    settings: Pos2,
+    write: impl Fn(&str, &[Pos2], &Snapshot) -> eyre::Result<()>,
+) -> eyre::Result<()> {
+    let records = "This computer records Built-in Audio Analog Stereo and sends it to the target.";
+    let records = without_tv(normal, Light::On, Some(records));
+    let ending = without_tv(normal, Light::Stopping, None);
+    let mut muted = normal.clone();
+    muted.audio.sound = Control::Off(Change::Mute(false));
+    let mut denied = normal.clone();
+    denied.audio.microphone = Control::Denied(By::Viewer);
+    denied.audio.sound = Control::Denied(By::Computer);
+    let mut blocked = without_tv(
+        normal,
+        Light::Off,
+        Some("The JetKVM's USB microphone is off. It can be turned on in its web interface."),
+    );
+    blocked.audio.microphone = Control::Unavailable;
+    write("microphone", &[], &records)?;
+    write("muted", &[], &muted)?;
+    write("audio-denied", &[], &denied)?;
+    write("settings-audio-denied", &[settings], &denied)?;
+    write("microphone-blocked", &[], &blocked)?;
+    write("settings-microphone", &[settings], &records)?;
+    write("settings-microphone-ending", &[settings], &ending)?;
+    write("microphone-ending", &[], &ending)?;
+    for (what, state) in [("late", State::Late), ("disconnected", State::Disconnected)] {
+        let shown = without_tv(&snapshot(state, start), Light::Stopping, None);
+        write(&format!("microphone-{what}"), &[], &shown)?;
+    }
+    write("settings-microphone-blocked", &[settings], &blocked)?;
+    Ok(())
+}
+
 /// Writes every state and tab, light and dark, to `target/side-window`.
 #[test]
 #[ignore = "draws on a GPU, for a person to look at"]
@@ -628,15 +664,6 @@ fn draw_the_side_window() -> eyre::Result<()> {
     let mut computer = snapshot(State::WithoutJetkvm, start);
     computer.tv = tv::State::Off;
     computer.tv_on = false;
-    let records = "This computer records Built-in Audio Analog Stereo and sends it to the target.";
-    let records = without_tv(&normal, Light::On, Some(records));
-    let ending = without_tv(&normal, Light::Stopping, None);
-    let mut blocked = without_tv(
-        &normal,
-        Light::Off,
-        Some("The JetKVM's USB microphone is off. It can be turned on in its web interface."),
-    );
-    blocked.audio.microphone = Control::Unavailable;
     for (theme, name) in [(egui::Theme::Light, "light"), (egui::Theme::Dark, "dark")] {
         let write_at = |size, what: &str, clicks: &[Pos2], snapshot: &Snapshot| {
             let file = directory.join(format!("{name}-{what}.png"));
@@ -649,6 +676,7 @@ fn draw_the_side_window() -> eyre::Result<()> {
             write_at(SIZE, what, clicks, snapshot)
         };
         write("normal", &[], &normal)?;
+        draw_audio(&normal, start, settings, write)?;
         write_at(LEAST_SIZE, "smallest", &[], &normal)?;
         for (what, state) in TROUBLES {
             write(what, &[], &snapshot(state, start))?;
@@ -673,16 +701,7 @@ fn draw_the_side_window() -> eyre::Result<()> {
         write("settings-playing", &[settings], &plays)?;
         write("settings-failed", &[settings], &fails)?;
         write_at(LEAST_SIZE, "settings-unsaved", &[settings], &unsaved)?;
-        write("microphone", &[], &records)?;
-        write("settings-microphone", &[settings], &records)?;
-        write("settings-microphone-ending", &[settings], &ending)?;
-        write("microphone-ending", &[], &ending)?;
-        for (what, state) in [("late", State::Late), ("disconnected", State::Disconnected)] {
-            let shown = without_tv(&snapshot(state, start), Light::Stopping, None);
-            write(&format!("microphone-{what}"), &[], &shown)?;
-        }
         write("settings-files", &[settings], &with_files(&normal))?;
-        write("settings-microphone-blocked", &[settings], &blocked)?;
         write("confirmation", &[], &with_question(&computer))?;
         write("without-jetkvm", &[], &computer)?;
         write("settings-without-jetkvm", &[tab(215.0)], &computer)?;
