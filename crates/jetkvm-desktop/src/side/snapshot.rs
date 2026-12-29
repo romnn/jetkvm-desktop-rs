@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use jetkvm_desktop_cast::{PinRequest, Tv};
+use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::display::GuestDisplay;
 use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_client::session::VideoCodec;
@@ -52,7 +53,14 @@ pub struct Snapshot {
     pub scaling: Scaling,
     /// The backend that decodes, once it decoded a picture.
     pub decoder: Option<&'static str>,
-    /// The device's address.
+    /// The next launch uses these choices unless the command line sets them.
+    pub software_decoding: Option<bool>,
+    pub open_at_launch: bool,
+    pub mqtt_broker: Option<String>,
+    /// Only a saved JetKVM has an editable address.
+    pub saved_address: Option<String>,
+    pub uses_password_file: bool,
+    /// The device's address in the running session.
     pub address: String,
     /// Whether the target has a JetKVM, which powers it and has numbers of its own.
     pub has_jetkvm: bool,
@@ -155,6 +163,19 @@ pub fn may_wake(source: &VideoState) -> bool {
     }
 }
 
+/// A choice that the viewer saves in the settings file.
+#[derive(Debug, Clone)]
+pub enum Setting {
+    Scaling(Scaling),
+    SendAllKeys(bool),
+    AlwaysOnTop(bool),
+    OpenAtLaunch(bool),
+    SoftwareDecoding(bool),
+    Address(DeviceAddress),
+    MqttBroker(String),
+    Tv(bool),
+}
+
 /// What the user did in the side window.
 #[derive(Debug, Clone)]
 pub enum Action {
@@ -162,12 +183,10 @@ pub enum Action {
     Go(Go),
     Paste(u64),
     StopPaste(u64),
-    Scale(Scaling),
+    Change(Setting),
     SetVideoRate(VideoRate),
     ShowDisplay(ChosenDisplay),
     Audio(controls::Change),
-    KeepOnTop(bool),
-    SendAllKeys(bool),
     #[cfg(target_os = "linux")]
     LockScreen,
     /// Fills the screen with the viewer, or gives it back its window.
@@ -176,7 +195,6 @@ pub enum Action {
     Prefer(Preference),
     /// Has the connection on this way, which gave up, try again.
     Reconnect(Way),
-    StreamToTvs(bool),
     /// Enters the PIN the TV of this request shows.
     EnterPin {
         request: PinRequest,

@@ -30,7 +30,6 @@ use parking_lot::Mutex;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{MouseButton, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
-use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId, WindowLevel};
 
 use self::computers::HEADER;
@@ -203,15 +202,9 @@ impl SideWindow {
             | WindowEvent::HoveredFile(_)
             | WindowEvent::HoveredFileCancelled
             | WindowEvent::DroppedFile(_) => return,
-            // The window has no use for the other buttons and keys, some of which make
-            // egui-winit wait for the clipboard to paste it.
             WindowEvent::MouseInput { button, .. } if *button != MouseButton::Left => return,
             // A key held down counts once, as a digit of a PIN does.
-            WindowEvent::KeyboardInput { event, .. }
-                if event.repeat || !operates(&event.logical_key) =>
-            {
-                return;
-            }
+            WindowEvent::KeyboardInput { event, .. } if event.repeat => return,
             _ => {}
         }
         if self
@@ -234,26 +227,10 @@ impl SideWindow {
 /// Its context does no more than that, so the thread that draws, which locks its own for a whole frame, never
 /// holds up this one.
 fn input_of(window: &Window, facts: Facts) -> egui_winit::State {
-    native::egui_input(egui::Context::default(), window, facts, window.theme())
-}
-
-/// Whether `key` moves between the window's controls or uses one, such as a menu or the field for a TV's
-/// PIN.
-fn operates(key: &Key) -> bool {
-    match key {
-        Key::Named(key) => matches!(
-            key,
-            NamedKey::Tab
-                | NamedKey::Enter
-                | NamedKey::Space
-                | NamedKey::Escape
-                | NamedKey::Backspace
-                | NamedKey::ArrowUp
-                | NamedKey::ArrowDown
-        ),
-        Key::Character(text) => text.chars().all(|character| character.is_ascii_digit()),
-        Key::Unidentified(_) | Key::Dead(_) => false,
-    }
+    let mut input = native::egui_input(egui::Context::default(), window, facts, window.theme());
+    // Reading the clipboard here can stall the viewer's event loop.
+    input.set_clipboard_shortcuts(false);
+    input
 }
 
 /// Where the side window stands to the right of the `viewer`, if the platform tells where that

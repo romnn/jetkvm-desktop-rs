@@ -8,6 +8,7 @@
 //! Only plain MQTT is supported, so a login travels in cleartext.
 
 use std::hash::{BuildHasher as _, Hasher as _};
+use std::net::Ipv6Addr;
 use std::time::{Duration, Instant};
 
 use rumqttc::{
@@ -17,6 +18,7 @@ use rumqttc::{
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::watch;
+use url::Host;
 
 use crate::session::{CallError, Session};
 
@@ -210,22 +212,29 @@ impl SystemState {
 impl Broker {
     /// Returns the broker the user names as `host[:port]`, to log in to with `login`.
     ///
+    /// An IPv6 address needs brackets only when it names a port.
+    ///
     /// # Errors
     ///
-    /// Returns a message when the port is not a number from 1 to 65535.
+    /// Returns a message for an invalid host or a port outside 1 to 65535.
     pub fn named(address: &str, login: Option<Login>) -> Result<Self, String> {
-        let (host, port) = match address.rsplit_once(':') {
-            Some((host, port)) => (
-                host,
-                port.parse::<u16>()
-                    .ok()
-                    .filter(|port| *port > 0)
-                    .ok_or_else(|| format!("the broker's port {port} is not a valid port"))?,
-            ),
-            None => (address, DEFAULT_PORT),
+        // rumqttc joins the host and port with a colon, so it needs brackets even at the default port.
+        let (host, port) = if let Ok(ip) = address.parse::<Ipv6Addr>() {
+            (Host::Ipv6(ip), DEFAULT_PORT)
+        } else if let Ok(host) = Host::parse(address) {
+            (host, DEFAULT_PORT)
+        } else {
+            let (host, port) = address.rsplit_once(':').ok_or("invalid broker host")?;
+            let host = Host::parse(host).map_err(|err| format!("invalid broker host: {err}"))?;
+            let port = port
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port > 0)
+                .ok_or_else(|| format!("the broker's port {port} is not a valid port"))?;
+            (host, port)
         };
         Ok(Self::Named {
-            host: host.to_owned(),
+            host: host.to_string(),
             port,
             login,
         })
@@ -529,15 +538,34 @@ mod tests {
 
     /// A named broker takes `host[:port]`, with the default MQTT port when none is given.
     #[test]
-    fn parses_a_named_broker() {
-        let port = |address: &str| match Broker::named(address, None) {
-            Ok(Broker::Named { port, .. }) => Some(port),
-            _ => None,
-        };
-        assert_that!(port("broker.local"), some(eq(1883)));
-        assert_that!(port("broker.local:8883"), some(eq(8883)));
-        assert_that!(port("broker.local:0"), none());
-        assert_that!(port("broker.local:mqtt"), none());
+    fn parses_a_named_broker() -> googletest::Result<()> {
+        for (address, expected_host, expected_port) in [
+            ("broker.example", "broker.example", 1883),
+            ("broker.example:8883", "broker.example", 8883),
+            ("2001:db8::1", "[2001:db8::1]", 1883),
+            ("[2001:db8::1]", "[2001:db8::1]", 1883),
+            ("[2001:db8::1]:8883", "[2001:db8::1]", 8883),
+        ] {
+            let Ok(Broker::Named { host, port, .. }) = Broker::named(address, None) else {
+                return fail!("expected a named broker for {address}");
+            };
+            assert_that!(host, eq(expected_host));
+            assert_that!(port, eq(expected_port));
+        }
+        for address in [
+            "",
+            ":1883",
+            "broker.example:0",
+            "broker.example:mqtt",
+            "broker.example/path",
+            "user@broker.example",
+            "not a host",
+            "[::1]:65536",
+            "malformed::1",
+        ] {
+            assert_that!(Broker::named(address, None).is_err(), eq(true), "{address}");
+        }
+        Ok(())
     }
 
     /// The settings a device with MQTT off reports, as firmware 0.5.12 writes them.

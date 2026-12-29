@@ -2,11 +2,13 @@
 
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Ui, pos2, vec2};
 use jetkvm_desktop_cast::{Failure, PinRequest, Playing, Stage, Status};
+use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::display::GuestDisplay;
 use jetkvm_desktop_client::guest::{Progress, VideoRate};
+use jetkvm_desktop_client::system_state::Broker;
 use jetkvm_desktop_video::Scaling;
 
-use super::snapshot::{Action, Snapshot, Stream};
+use super::snapshot::{Action, Setting, Snapshot, Stream};
 use super::theme::{self, Face, Palette, mix};
 use super::view::{INSET, TEXT, list, menu, read, write, write_short};
 use crate::NAME;
@@ -29,6 +31,7 @@ struct Row<'a> {
 
 enum Value<'a> {
     Text(&'a str),
+    Field(Field, &'a str),
     Switch {
         id: Id,
         on: bool,
@@ -110,7 +113,7 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
                 .map(|&scaling| Choice {
                     name: capitalized(scaling.name()),
                     current: scaling == snapshot.scaling,
-                    action: Action::Scale(scaling),
+                    action: Action::Change(Setting::Scaling(scaling)),
                 })
                 .collect(),
         ),
@@ -120,7 +123,17 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
         name: "Decoder",
         value: Value::Text(&decoder),
     });
+    if let Some(on) = snapshot.software_decoding {
+        stream.push(toggle("Software decoding", on, Setting::SoftwareDecoding));
+    }
     group(ui, "Stream", stream, palette, actions);
+    if snapshot.software_decoding.is_some() {
+        note(
+            ui,
+            "Software decoding applies the next time you open the viewer.",
+            palette,
+        );
+    }
     problems(ui, snapshot, palette);
     files(ui, snapshot, palette, actions);
     television(ui, snapshot, palette, actions);
@@ -131,23 +144,21 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
 }
 
 fn window(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut Vec<Action>) {
-    let on = snapshot.send_all_keys;
-    let mut rows = vec![Row {
-        name: "Send all keys",
-        value: Value::Switch {
-            id: Id::unique("send all keys"),
-            on,
-            action: Some(Action::SendAllKeys(!on)),
-        },
-    }];
-    rows.extend(snapshot.on_top.map(|on| Row {
-        name: "Always on top",
-        value: Value::Switch {
-            id: Id::unique("on top"),
-            on,
-            action: Some(Action::KeepOnTop(!on)),
-        },
-    }));
+    let mut rows = vec![
+        toggle(
+            "Open at launch",
+            snapshot.open_at_launch,
+            Setting::OpenAtLaunch,
+        ),
+        toggle(
+            "Send all keys",
+            snapshot.send_all_keys,
+            Setting::SendAllKeys,
+        ),
+    ];
+    if let Some(on) = snapshot.on_top {
+        rows.push(toggle("Always on top", on, Setting::AlwaysOnTop));
+    }
     #[cfg(target_os = "linux")]
     if snapshot.needs_lock {
         rows.push(Row {
@@ -193,6 +204,17 @@ fn problems(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette) {
     ];
     for text in notes.into_iter().flatten() {
         note(ui, text, palette);
+    }
+}
+
+fn toggle(name: &'static str, on: bool, setting: fn(bool) -> Setting) -> Row<'static> {
+    Row {
+        name,
+        value: Value::Switch {
+            id: Id::unique(name),
+            on,
+            action: Some(Action::Change(setting(!on))),
+        },
     }
 }
 
@@ -315,9 +337,28 @@ fn connection(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut
     }
     rows.push(Row {
         name: "Address",
-        value: Value::Text(&snapshot.address),
+        value: match &snapshot.saved_address {
+            Some(address) => Value::Field(Field::Address, address),
+            None => Value::Text(&snapshot.address),
+        },
     });
+    if let Some(broker) = &snapshot.mqtt_broker {
+        rows.push(Row {
+            name: "MQTT broker",
+            value: Value::Field(Field::Broker, broker),
+        });
+    }
     group(ui, "Connection", rows, palette, actions);
+    if snapshot.saved_address.is_some() || snapshot.mqtt_broker.is_some() {
+        note(ui, "Press Enter to save for the next launch.", palette);
+    }
+    if snapshot.uses_password_file {
+        note(
+            ui,
+            "The viewer will send the saved password to the new address.",
+            palette,
+        );
+    }
     for (name, problem) in problems {
         note(ui, &format!("{name}: {problem}"), palette);
     }
@@ -325,14 +366,7 @@ fn connection(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut
 
 /// Shows the switch for streaming to TVs, the TVs there are, and what one needs from the user.
 fn television(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut Vec<Action>) {
-    let mut rows = vec![Row {
-        name: "Stream to a TV",
-        value: Value::Switch {
-            id: Id::unique("stream to tv"),
-            on: snapshot.tv_on,
-            action: Some(Action::StreamToTvs(!snapshot.tv_on)),
-        },
-    }];
+    let mut rows = vec![toggle("Stream to a TV", snapshot.tv_on, Setting::Tv)];
     let hint = match &snapshot.tv {
         tv::State::Off => None,
         tv::State::Failed(reason) => Some(reason.clone()),
@@ -497,15 +531,23 @@ fn group(
         match value {
             Value::Text(text) => {
                 read(ui, row, (title, index), || format!("{name}, {text}"));
-                write(
+                write_short(
                     ui,
                     row.right_center(),
                     Align2::RIGHT_CENTER,
                     text,
-                    Face::Regular,
-                    TEXT,
+                    row.right() - label.right() - 8.0,
                     palette.quiet,
                 );
+            }
+            Value::Field(field, current) => {
+                let mut rect = row;
+                rect.min.x = label.right() + 12.0;
+                match field.edit(ui, rect, name, current, palette) {
+                    Ok(Some(setting)) => actions.push(Action::Change(setting)),
+                    Ok(None) => {}
+                    Err(reason) => note(ui, reason, palette),
+                }
             }
             Value::Switch { id, on, action } => {
                 actions.extend(switch(ui, row, id, name, on, action, palette));
@@ -531,7 +573,7 @@ fn group(
                 }
             }
             Value::Pin(request) => {
-                if let Some(pin) = pin(ui, row, request, palette) {
+                if let Some(pin) = pin(ui, row, name, request, palette) {
                     actions.push(Action::EnterPin { request, pin });
                 }
             }
@@ -553,6 +595,109 @@ fn button(ui: &Ui, row: Rect, id: Id, label: &str, palette: &Palette) -> egui::R
     response
 }
 
+#[derive(Debug, Clone, Copy, Hash)]
+enum Field {
+    Address,
+    Broker,
+}
+
+#[derive(Clone, Default)]
+struct Draft {
+    text: String,
+    problem: Option<&'static str>,
+}
+
+impl Field {
+    fn parse(self, text: &str) -> Result<Setting, &'static str> {
+        let text = text.trim();
+        match self {
+            Self::Address => text
+                .parse::<DeviceAddress>()
+                .map(|address| Setting::Address(address.of_jetkvm()))
+                .map_err(|_| "Enter a JetKVM host or IP address, with an optional port."),
+            Self::Broker => {
+                if !text.is_empty() && Broker::named(text, None).is_err() {
+                    return Err(
+                        "Enter a broker host and optional port, or clear the field to use the default.",
+                    );
+                }
+                Ok(Setting::MqttBroker(text.to_owned()))
+            }
+        }
+    }
+
+    fn edit(
+        self,
+        ui: &mut Ui,
+        row: Rect,
+        name: &str,
+        current: &str,
+        palette: &Palette,
+    ) -> Result<Option<Setting>, &'static str> {
+        let id = Id::unique(("setting", self, current));
+        let focused = ui.memory(|memory| memory.has_focus(id));
+        let mut draft = ui
+            .data_mut(|data| data.remove_temp::<Draft>(id))
+            .filter(|_| focused)
+            .unwrap_or_else(|| Draft {
+                text: current.to_owned(),
+                problem: None,
+            });
+        let hint = match self {
+            Self::Address => "Host or IP address",
+            Self::Broker => "Default",
+        };
+        let field = egui::TextEdit::singleline(&mut draft.text)
+            .id(id)
+            .frame(egui::Frame::NONE)
+            .font(egui::FontId::proportional(TEXT))
+            .text_color(palette.ink)
+            .hint_text(hint)
+            .align(Align2::RIGHT_CENTER);
+        let response = input(ui, row, name, field, palette);
+        if response.changed() {
+            draft.problem = None;
+        }
+        let entered = focused
+            && response.lost_focus()
+            && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        if entered && draft.text != current {
+            match self.parse(&draft.text) {
+                Ok(setting) => return Ok(Some(setting)),
+                Err(reason) => {
+                    response.request_focus();
+                    draft.problem = Some(reason);
+                }
+            }
+        }
+        let problem = draft.problem;
+        if ui.memory(|memory| memory.has_focus(id)) {
+            ui.data_mut(|data| data.insert_temp(id, draft));
+        }
+        problem.map_or(Ok(None), Err)
+    }
+}
+
+/// The rows lie where the layout has already been.
+fn input(
+    ui: &mut Ui,
+    row: Rect,
+    name: &str,
+    field: egui::TextEdit<'_>,
+    palette: &Palette,
+) -> egui::Response {
+    let rect = Rect::from_center_size(row.center(), vec2(row.width(), 26.0));
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(6),
+        mix(palette.raised, palette.ink, 0.08),
+    );
+    let response = ui.place(rect.shrink2(vec2(6.0, 4.0)), field);
+    ui.ctx()
+        .accesskit_node_builder(response.id, |node| node.set_label(name));
+    response
+}
+
 /// The digits the user has typed of a PIN, and the request they are for.
 #[derive(Clone)]
 struct Typed {
@@ -562,19 +707,19 @@ struct Typed {
 
 /// Draws a field for the PIN of `request` at the right edge of `row`, which takes the keyboard
 /// as it appears; returns the PIN once it is complete.
-fn pin(ui: &mut Ui, row: Rect, request: PinRequest, palette: &Palette) -> Option<String> {
+fn pin(
+    ui: &mut Ui,
+    row: Rect,
+    name: &str,
+    request: PinRequest,
+    palette: &Palette,
+) -> Option<String> {
     let id = Id::unique(PIN);
     // What was typed for another request is not this one's.
     let typed = ui.data(|data| data.get_temp::<Typed>(id));
     let typed = typed.filter(|typed| typed.request == request);
     let appeared = typed.is_none();
     let mut digits = typed.map(|typed| typed.digits).unwrap_or_default();
-    let rect = Align2::RIGHT_CENTER.anchor_size(row.right_center(), vec2(64.0, 26.0));
-    ui.painter().rect_filled(
-        rect,
-        CornerRadius::same(6),
-        mix(palette.raised, palette.ink, 0.08),
-    );
     let field = egui::TextEdit::singleline(&mut digits)
         .password(true)
         .id(id)
@@ -582,11 +727,8 @@ fn pin(ui: &mut Ui, row: Rect, request: PinRequest, palette: &Palette) -> Option
         .font(egui::FontId::monospace(TEXT))
         .text_color(palette.ink)
         .align(egui::Align2::CENTER_CENTER);
-    // A part of its own, as the rows lie where the layout has already been.
-    let inside = egui::UiBuilder::new().max_rect(rect.shrink2(vec2(6.0, 4.0)));
-    let response = ui.new_child(inside).add(field);
-    ui.ctx()
-        .accesskit_node_builder(id, |node| node.set_label("PIN on the TV"));
+    let rect = Align2::RIGHT_CENTER.anchor_size(row.right_center(), vec2(64.0, 26.0));
+    let response = input(ui, rect, name, field, palette);
     if appeared {
         response.request_focus();
     }
@@ -739,6 +881,7 @@ fn note(ui: &mut Ui, text: &str, palette: &Palette) {
 mod tests {
     use super::*;
     use crate::side::preview;
+    use color_eyre::eyre;
     use googletest::prelude::*;
     use std::time::Instant;
 
@@ -777,6 +920,57 @@ mod tests {
         let context = egui::Context::default();
         theme::dress(&context);
         context
+    }
+
+    #[gtest]
+    fn only_a_valid_address_can_replace_the_jetkvm() -> eyre::Result<()> {
+        let expected = "device.example:8080".parse::<DeviceAddress>()?.of_jetkvm();
+        expect_that!(
+            Field::Address.parse(" http://device.example:8080/ "),
+            ok(matches_pattern!(Setting::Address(eq(&expected))))
+        );
+        for text in ["", "not a host", "device.example:0", "user@device.example"] {
+            expect_that!(Field::Address.parse(text), err(anything()));
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn enter_saves_a_broker_and_escape_discards_the_draft() {
+        use crate::picker::preview::{Pages, press};
+        use egui::{Event, Key};
+
+        let pages = Pages::new();
+        let row = Rect::from_min_size(pos2(10.0, 10.0), vec2(160.0, 38.0));
+        let palette = Palette::of(egui::Theme::Light);
+        let edit = |ui: &mut Ui| {
+            Field::Broker
+                .edit(ui, row, "MQTT broker", "", &palette)
+                .transpose()
+        };
+        let type_text = |text: &str| Event::Text(text.to_owned());
+        expect_that!(pages.click(row.center(), edit), none());
+        expect_that!(
+            pages.show(vec![type_text("broker.example:0")], edit),
+            none()
+        );
+        expect_that!(
+            pages.show(vec![press(Key::Enter)], edit),
+            some(err(anything()))
+        );
+        expect_that!(pages.show(vec![], edit), some(err(anything())));
+        expect_that!(pages.show(vec![press(Key::Escape)], edit), none());
+        expect_that!(pages.click(row.center(), edit), none());
+        expect_that!(
+            pages.show(vec![type_text("broker.example:1883")], edit),
+            none()
+        );
+        expect_that!(
+            pages.show(vec![press(Key::Enter)], edit),
+            some(ok(matches_pattern!(Setting::MqttBroker(eq(
+                "broker.example:1883"
+            )))))
+        );
     }
 
     /// The field for a TV's PIN takes the keyboard by itself, and hands over four digits.

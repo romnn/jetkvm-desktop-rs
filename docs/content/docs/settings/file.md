@@ -99,8 +99,25 @@ To start muted and still be able to turn on **Audio**, use `audio = false`.
 
 ## What the side window saves
 
-It saves the mute setting (`audio`), the scaling, the TV, **Always on top** and **Send all keys**.
-These choices apply to the connection, or to every connection if this one has no entry in the file.
+**Settings** saves your choices for this connection, or for every connection if this one is missing from the file.
+The mute setting (`audio`), scaling, the TV, **Always on top** and **Send all keys** change right away.
+
+These choices take effect the next time you open the viewer.
+
+- **Stream → Software decoding** uses [the processor to decode the video]({{< ref "/docs/settings/picture.md#a-broken-decoder" >}}).
+  **Decoder** still shows what is decoding now.
+- **Window → Open at launch** opens Controls alongside the viewer.
+  You can always [bring it back]({{< ref "/docs/use/keyboard-and-mouse.md#the-side-window" >}}).
+- **Connection → Address** changes the address of a saved JetKVM.
+  Check the new address carefully if the connection has a `password-file`.
+  The viewer will use that password there.
+  Direct connections and unsaved addresses are read-only.
+- **Connection → MQTT broker** sets the host and optional port for [the JetKVM's readings]({{< ref "/docs/use/metrics.md#numbers-of-the-jetkvm" >}}).
+  For IPv6, use the address alone for port 1883 or put it in brackets to specify a port, as in `[2001:db8::1]:1884`.
+  Clear the field to use the broker for every connection, or the JetKVM's own if there is none.
+
+Press <kbd>Enter</kbd> to save a field or <kbd>Escape</kbd> to cancel.
+The software decoding switch and broker field are hidden when the command line or environment sets them.
 
 Everything else in the file, including `allow-sound` and `allow-microphone`, stays as you wrote it.
 A file that is read-only is not changed, and the settings say so.

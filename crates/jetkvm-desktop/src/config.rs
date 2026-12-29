@@ -23,7 +23,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::block_in_place;
 use tokio::time::{Duration, Instant, timeout_at};
 use toml_edit::de::{Error, from_document};
-use toml_edit::{Document, DocumentMut, Item, Table, TableLike};
+use toml_edit::{Document, DocumentMut, Item, RawString, Table};
 
 use crate::connection::brief;
 use crate::pairing::{
@@ -77,6 +77,11 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// Whether to open the Controls window when the viewer starts.
+    pub fn open_at_launch(&self) -> bool {
+        self.side_window.unwrap_or(true)
+    }
+
     /// Fills what is not set here from `other`.
     pub fn or(self, other: Self) -> Self {
         Self {
@@ -445,6 +450,13 @@ struct Entry {
 }
 
 impl Entry {
+    fn jetkvm_mut(&mut self) -> Option<&mut DeviceAddress> {
+        match &mut self.leads_to {
+            LeadsTo::JetKvm { address, .. } => Some(address),
+            LeadsTo::Computer(_) => None,
+        }
+    }
+
     /// Returns it as it is among these `connections`, if it still is.
     fn among<'a>(&self, connections: &'a BTreeMap<String, Connection>) -> Option<&'a Connection> {
         let same = connections.get(&self.name);
@@ -478,6 +490,12 @@ impl Target {
             }
         }
         self
+    }
+
+    /// Only a saved JetKVM has an `address` to change.
+    pub fn saved_address(&self) -> Option<&DeviceAddress> {
+        let saved = self.place.connection.as_ref()?.leads_to.jetkvm()?;
+        self.jetkvm()?.contains(saved).then_some(saved)
     }
 
     /// Returns the address of its JetKVM, if it goes through one.
@@ -619,6 +637,16 @@ impl Config {
             paired: folder.paired(),
             folder,
         }
+    }
+
+    pub fn command_line(&self) -> &Settings {
+        &self.command_line
+    }
+
+    /// Clearing a connection's broker restores the one for every connection.
+    pub fn inherited_broker(&self, target: &Target) -> Option<String> {
+        target.connection()?;
+        self.contents.settings.mqtt_broker.clone()
     }
 
     /// Reads the file `named`, or else the one in the working directory, or else the user's own,
@@ -1268,10 +1296,17 @@ pub struct Writer {
     pending: watch::Sender<()>,
 }
 
+/// A change of address belongs only to a saved connection.
+#[derive(Default)]
+pub struct Edits {
+    pub settings: Settings,
+    pub address: Option<DeviceAddress>,
+}
+
 enum Change {
     Settings {
         place: Place,
-        settings: Settings,
+        edits: Edits,
         window: WindowProxy,
     },
     Display {
@@ -1283,7 +1318,7 @@ enum Change {
 
 struct Unsaved {
     place: Place,
-    settings: Settings,
+    edits: Edits,
     reason: String,
 }
 
@@ -1298,15 +1333,10 @@ impl Writer {
     }
 
     /// Queues a change for the place it belonged to when the user made it.
-    pub fn save(
-        &self,
-        place: &Place,
-        settings: Settings,
-        window: &WindowProxy,
-    ) -> Result<(), String> {
+    pub fn save(&self, place: &Place, edits: Edits, window: &WindowProxy) -> Result<(), String> {
         let change = Change::Settings {
             place: place.clone(),
-            settings,
+            edits,
             window: window.clone(),
         };
         self.changes
@@ -1336,14 +1366,16 @@ impl Writer {
     async fn write(mut queue: mpsc::Receiver<(Change, watch::Receiver<()>)>) {
         let mut viewer: Option<WindowProxy> = None;
         let mut unsaved: Vec<Unsaved> = Vec::new();
+        // The live route stays put while later saves follow the address we wrote.
+        let mut moved: Option<(Place, DeviceAddress)> = None;
         // Keep the receiver until the write and any reply to the window are finished.
         while let Some((change, _pending)) = queue.recv().await {
-            let (place, mut settings, window) = match change {
+            let (place, mut edits, window) = match change {
                 Change::Settings {
                     place,
-                    settings,
+                    edits,
                     window,
-                } => (place, settings, window),
+                } => (place, edits, window),
                 Change::Display {
                     keyring,
                     computer,
@@ -1358,20 +1390,34 @@ impl Writer {
             if viewer.as_ref().is_none_or(|last| !last.same(&window)) {
                 viewer = Some(window.clone());
                 unsaved.clear();
+                moved = None;
             }
             // Only another change in the same place can retry what failed.
             if let Some(at) = unsaved.iter().position(|failed| failed.place == place) {
-                settings = settings.or(unsaved.swap_remove(at).settings);
+                let previous = unsaved.swap_remove(at).edits;
+                edits.settings = edits.settings.or(previous.settings);
+                edits.address = edits.address.or(previous.address);
             }
-            if let Err(err) = block_in_place(|| place.save(&settings)) {
+            let mut destination = place.clone();
+            if let Some((original, address)) = &moved
+                && original == &place
+                && let Some(saved) = destination.connection.as_mut().and_then(Entry::jetkvm_mut)
+            {
+                saved.clone_from(address);
+            }
+            if let Err(err) =
+                block_in_place(|| destination.save(&edits.settings, edits.address.as_ref()))
+            {
                 let path = place.path.display();
                 tracing::warn!(%path, "saving the settings failed: {err:#}");
                 let reason = format!("{path}: {err}");
                 unsaved.push(Unsaved {
                     place,
-                    settings,
+                    edits,
                     reason,
                 });
+            } else if let Some(address) = edits.address {
+                moved = Some((place, address));
             }
             let saved = unsaved
                 .last()
@@ -1382,9 +1428,9 @@ impl Writer {
 }
 
 impl Place {
-    /// Writes what `change` sets into the file as it is now, which the user may have edited
-    /// since it was read.
-    fn save(&self, change: &Settings) -> eyre::Result<()> {
+    /// The user may have edited the file since we read it.
+    /// Write only the changed values, after checking the connection still leads to the same machines.
+    fn save(&self, change: &Settings, address: Option<&DeviceAddress>) -> eyre::Result<()> {
         // Behind a link, this is the file it points to.
         let existing = match self.path.canonicalize() {
             Ok(path) => Some(path),
@@ -1400,21 +1446,37 @@ impl Place {
             None => String::new(),
         };
         let mut document: DocumentMut = text.parse().wrap_err("the file has a mistake")?;
-        let table: &mut dyn TableLike = match &self.connection {
+        let destination = match &self.connection {
             Some(entry) => {
                 let now = Contents::parse(&text).wrap_err("the file has a mistake")?;
                 entry
                     .among(&now.connections)
                     .and(document.get_mut("connections"))
                     .and_then(|connections| connections.get_mut(&entry.name))
-                    .and_then(Item::as_table_like_mut)
                     .ok_or_eyre("the connection is no longer there, or leads to something else")?
             }
-            None => document.as_table_mut(),
+            None => document.as_item_mut(),
         };
-        for (key, item) in toml_edit::ser::to_document(change)?.iter() {
-            let mut item = item.clone();
-            match table.get_mut(key) {
+        let mut changes = toml_edit::ser::to_document(change)?;
+        if let Some(address) = address {
+            eyre::ensure!(
+                self.connection
+                    .as_ref()
+                    .and_then(|entry| entry.leads_to.jetkvm())
+                    .is_some(),
+                "there is no saved JetKVM address"
+            );
+            changes.insert("address", toml_edit::value(address.to_string()));
+        }
+        if change.mqtt_broker.as_deref() == Some("") {
+            changes.remove("mqtt-broker");
+            clear_broker(destination);
+        }
+        let table = destination
+            .as_table_like_mut()
+            .ok_or_eyre("expected a table of settings")?;
+        for (key, mut item) in changes.into_table() {
+            match table.get_mut(&key) {
                 Some(old) => {
                     // The spaces and the comment around a value belong to it.
                     if let (Some(old), Some(new)) = (old.as_value(), item.as_value_mut()) {
@@ -1423,7 +1485,7 @@ impl Place {
                     *old = item;
                 }
                 None => {
-                    table.insert(key, item);
+                    table.insert(&key, item);
                 }
             }
         }
@@ -1452,6 +1514,65 @@ impl Place {
             file.persist_noclobber(&path).map_err(|err| err.error)?;
         }
         Ok(())
+    }
+}
+
+/// The key owns the comments above it and the value owns the comment on its line.
+fn clear_broker(destination: &mut Item) {
+    fn text(raw: Option<&RawString>) -> &str {
+        raw.and_then(RawString::as_str).unwrap_or_default()
+    }
+
+    let Some(table) = destination.as_table_like_mut() else {
+        return;
+    };
+    let Some((position, (key, broker))) = table
+        .iter_mut()
+        .enumerate()
+        .find(|(_, (key, _))| key.get() == "mqtt-broker")
+    else {
+        return;
+    };
+    let prefix = text(key.leaf_decor().prefix());
+    let suffix = text(broker.as_value().and_then(|value| value.decor().suffix()));
+    let mut comments = prefix.trim_end_matches([' ', '\t']).to_owned();
+    if suffix.contains('#') {
+        comments.push_str(suffix.trim_start().trim_end_matches(['\r', '\n']));
+        comments.push('\n');
+    }
+    table.remove("mqtt-broker");
+
+    // Leave the comments before the next setting, or at the end of this table.
+    if comments.is_empty() {
+        return;
+    }
+    if let Some((mut next, _)) = table
+        .iter_mut()
+        .skip(position)
+        .find(|(_, item)| item.is_value())
+    {
+        let decor = next.leaf_decor_mut();
+        comments.push_str(text(decor.prefix()));
+        decor.set_prefix(comments);
+        return;
+    }
+    if let Some(inline) = destination.as_inline_table_mut() {
+        comments.push_str(text(Some(inline.trailing())));
+        inline.set_trailing(comments);
+    } else if let Some(table) = destination.as_table_mut() {
+        let previous = table
+            .iter_mut()
+            .filter_map(|(_, item)| item.as_value_mut())
+            .last();
+        if let Some(previous) = previous {
+            let decor = previous.decor_mut();
+            let after = text(decor.suffix());
+            let lines = comments.strip_suffix('\n').unwrap_or(&comments);
+            decor.set_suffix(format!("{after}\n{lines}"));
+        } else {
+            // The broker was the only global setting.
+            table.decor_mut().set_prefix(comments);
+        }
     }
 }
 
@@ -2522,8 +2643,8 @@ mod tests {
             scaling: Some(scaling),
             ..Settings::default()
         };
-        office.place.save(&scaled(Scaling::Lanczos))?;
-        typed.place.save(&scaled(Scaling::Bilinear))?;
+        office.place.save(&scaled(Scaling::Lanczos), None)?;
+        typed.place.save(&scaled(Scaling::Bilinear), None)?;
 
         let now = config.read_again()?;
         let homelab = now.find("homelab")?;
@@ -2597,7 +2718,7 @@ mod tests {
             let now = config.read_again()?;
             for target in [&whole, &alone] {
                 expect_that!(now.renew(target).is_none(), eq(true), "{text}");
-                let saved = target.place.save(&target.settings);
+                let saved = target.place.save(&target.settings, None);
                 expect_that!(saved.is_err(), eq(true), "{text}");
             }
             expect_that!(std::fs::read_to_string(&path)?, eq(&text));
@@ -2614,16 +2735,22 @@ mod tests {
             [connections.desk]
             direct = "192.0.2.1"
             key = "{key}"
+            side-window = false
         "#};
         std::fs::write(&path, text)?;
         let data = Folder::for_test(folder.path());
         let config = Config::read(Some(path), data, Settings::default())?;
         let mut target = config.find("192.0.2.2")?;
+        expect_that!(target.settings.open_at_launch(), eq(true));
         config.proved(&mut target, key);
-        target.place.save(&Settings {
-            scaling: Some(Scaling::Area),
-            ..Settings::default()
-        })?;
+        expect_that!(target.settings.open_at_launch(), eq(false));
+        target.place.save(
+            &Settings {
+                scaling: Some(Scaling::Area),
+                ..Settings::default()
+            },
+            None,
+        )?;
 
         let now = config.read_again()?;
         expect_that!(now.find("desk")?.settings.scaling, some(eq(Scaling::Area)));
@@ -2777,10 +2904,13 @@ mod tests {
             path: path.clone(),
             connection: None,
         }
-        .save(&Settings {
-            audio: Some(false),
-            ..Settings::default()
-        })?;
+        .save(
+            &Settings {
+                audio: Some(false),
+                ..Settings::default()
+            },
+            None,
+        )?;
         let after = format!("{before}audio = false\n");
         expect_that!(
             std::fs::read_to_string(&path)?,
@@ -2817,7 +2947,7 @@ mod tests {
         // An address that nothing knows has no connection.
         let save = |connection: Option<&str>, change| {
             let target = config.find(connection.unwrap_or("192.0.2.77"))?;
-            target.place.save(&change)
+            target.place.save(&change, None)
         };
 
         save(
@@ -2873,6 +3003,151 @@ mod tests {
         Ok(())
     }
 
+    #[gtest]
+    fn clearing_the_broker_keeps_the_comments_in_place() -> eyre::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("config.toml");
+        let before = indoc! {r#"
+            # Shared settings
+            mqtt-broker = "shared.example"  # Default for every connection
+
+            [connections.desk]
+            address = "device.example" # Device
+            # Readings
+            mqtt-broker = "desk.example" # Local override
+            # End
+
+            [connections.other]
+            # Readings
+            mqtt-broker = "other.example"
+            # Device
+            address = "other.example"
+
+            [connections]
+            spare = {
+                address = "spare.example",
+                # Spare
+                mqtt-broker = "shared.example"
+            }
+        "#};
+        std::fs::write(&path, before)?;
+        let config = Config::read(
+            Some(path.clone()),
+            Folder::for_test(folder.path()),
+            Settings::default(),
+        )?;
+        let clear = Settings {
+            mqtt_broker: Some(String::new()),
+            ..Settings::default()
+        };
+        for name in ["192.0.2.77", "desk", "other", "spare"] {
+            config.find(name)?.place.save(&clear, None)?;
+        }
+        let after = indoc! {r#"
+            # Shared settings
+            # Default for every connection
+
+            [connections.desk]
+            address = "device.example" # Device
+            # Readings
+            # Local override
+            # End
+
+            [connections.other]
+            # Readings
+            # Device
+            address = "other.example"
+
+            [connections]
+            spare = {
+                address = "spare.example"
+                # Spare
+            }
+        "#};
+        expect_that!(std::fs::read_to_string(path)?, eq(after));
+        Ok(())
+    }
+
+    #[gtest]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn later_saves_follow_only_an_address_the_viewer_wrote() -> eyre::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("config.toml");
+        let text = indoc! {r#"
+            mqtt-broker = "shared.example"
+
+            [connections.desk]
+            address = "first.example" # keep this
+            direct = ["one.example", "two.example"]
+            mqtt-broker = "other.example"
+        "#};
+        std::fs::write(&path, text)?;
+        let data = Folder::for_test(folder.path());
+        let config = Config::read(Some(path.clone()), data, Settings::default())?;
+        let target = config.find("desk")?;
+        expect_that!(target.saved_address().is_some(), eq(true));
+        for name in ["one.example", "unknown.example"] {
+            expect_that!(config.find(name)?.saved_address(), none());
+        }
+
+        let writer = Writer::new(&tokio::runtime::Handle::current());
+        let (events, mut told) = mpsc::unbounded_channel();
+        let window = WindowProxy::new(move |event| events.send(event).map_err(|_| WindowGone));
+        let save = |edits| {
+            writer
+                .save(&target.place, edits, &window)
+                .map_err(eyre::Report::msg)
+        };
+        save(Edits {
+            address: Some("second.example".parse::<DeviceAddress>()?.of_jetkvm()),
+            ..Edits::default()
+        })?;
+        save(Edits {
+            settings: Settings {
+                software_decoding: Some(true),
+                side_window: Some(false),
+                mqtt_broker: Some(String::new()),
+                ..Settings::default()
+            },
+            address: None,
+        })?;
+        writer.settled().await;
+        for _ in 0..2 {
+            expect_that!(
+                told.try_recv(),
+                ok(matches_pattern!(UserEvent::SettingsSaved(ok(eq(&())))))
+            );
+        }
+        let saved = std::fs::read_to_string(&path)?;
+        expect_that!(
+            saved,
+            contains_substring(r#"address = "second.example" # keep this"#)
+        );
+        let next = config.read_again()?.find("desk")?;
+        expect_that!(next.route.address(), eq("second.example"));
+        expect_that!(
+            next.settings.mqtt_broker,
+            eq(&config.inherited_broker(&target))
+        );
+        expect_that!(next.settings.software_decoding, some(eq(true)));
+        expect_that!(next.settings.side_window, some(eq(false)));
+        expect_that!(next.route.direct, eq(&target.route.direct));
+
+        // Even a return to the original address is somebody else's edit.
+        std::fs::write(&path, text)?;
+        save(Edits {
+            address: Some("third.example".parse::<DeviceAddress>()?.of_jetkvm()),
+            ..Edits::default()
+        })?;
+        writer.settled().await;
+        expect_that!(
+            told.try_recv(),
+            ok(matches_pattern!(UserEvent::SettingsSaved(err(anything()))))
+        );
+        expect_that!(std::fs::read_to_string(path)?, eq(text));
+        Ok(())
+    }
+
     /// A file the user made read-only stays as it is, although its folder takes another in its place.
     #[gtest]
     fn a_read_only_file_stays_as_it_is() -> eyre::Result<()> {
@@ -2886,10 +3161,13 @@ mod tests {
             path: path.clone(),
             connection: None,
         };
-        let saved = place.save(&Settings {
-            audio: Some(false),
-            ..Settings::default()
-        });
+        let saved = place.save(
+            &Settings {
+                audio: Some(false),
+                ..Settings::default()
+            },
+            None,
+        );
         expect_that!(saved.is_err(), eq(true));
         expect_that!(std::fs::read_to_string(&path)?, eq("audio = true\n"));
         Ok(())
@@ -2907,10 +3185,13 @@ mod tests {
             path: path.clone(),
             connection: None,
         };
-        let saved = place.save(&Settings {
-            audio: Some(false),
-            ..Settings::default()
-        });
+        let saved = place.save(
+            &Settings {
+                audio: Some(false),
+                ..Settings::default()
+            },
+            None,
+        );
         expect_that!(saved.is_err(), eq(true));
         expect_that!(std::fs::read_link(&path)?, eq(&elsewhere));
         Ok(())
@@ -2930,9 +3211,13 @@ mod tests {
         let writer = Writer::new(&tokio::runtime::Handle::current());
         let (events, mut told) = mpsc::unbounded_channel();
         let window = WindowProxy::new(move |event| events.send(event).map_err(|_| WindowGone));
-        let save = |change| {
+        let save = |settings| {
+            let edits = Edits {
+                settings,
+                address: None,
+            };
             writer
-                .save(&place, change, &window)
+                .save(&place, edits, &window)
                 .map_err(eyre::Report::msg)
         };
 
@@ -2985,13 +3270,14 @@ mod tests {
         let first = WindowProxy::new(move |event| events.send(event).map_err(|_| WindowGone));
         let next = WindowProxy::new(|_| Ok(()));
         let audio = |place, enabled, window| {
-            let change = Settings {
-                audio: Some(enabled),
-                ..Settings::default()
+            let edits = Edits {
+                settings: Settings {
+                    audio: Some(enabled),
+                    ..Settings::default()
+                },
+                address: None,
             };
-            writer
-                .save(place, change, window)
-                .map_err(eyre::Report::msg)
+            writer.save(place, edits, window).map_err(eyre::Report::msg)
         };
 
         // This connection has disappeared, but the file can still take a global change.
@@ -3045,10 +3331,13 @@ mod tests {
             path: path.clone(),
             connection: None,
         };
-        place.save(&Settings {
-            audio: Some(false),
-            ..Settings::default()
-        })?;
+        place.save(
+            &Settings {
+                audio: Some(false),
+                ..Settings::default()
+            },
+            None,
+        )?;
         expect_that!(std::fs::read_to_string(&path)?, eq("audio = false\n"));
         Ok(())
     }
