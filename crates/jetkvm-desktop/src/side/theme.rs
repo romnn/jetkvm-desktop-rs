@@ -14,6 +14,10 @@ pub const FORCE_OFF: &str = "\u{e2e0}";
 pub const CHOICES: &str = "\u{e140}";
 pub const FULL_SCREEN: &str = "\u{e1d0}";
 pub const EXIT_FULL_SCREEN: &str = "\u{e1ce}";
+pub const MICROPHONE: &str = "\u{e326}";
+pub const MICROPHONE_OFF: &str = "\u{e328}";
+pub const SPEAKER: &str = "\u{e44a}";
+pub const SPEAKER_OFF: &str = "\u{e45a}";
 
 /// The colors of one theme.
 ///

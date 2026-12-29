@@ -7,7 +7,9 @@ description: "What each number in the side window means, when it turns red, what
 # Latency and metrics
 
 **Metrics** in the side window says how late the picture is, and why.
-The graphs show the last 30 seconds, and red means that something is wrong.
+The graphs show the last 30 seconds.
+Red marks trouble in the measurements.
+A red [microphone]({{< ref "/docs/use/sound-and-microphone.md#microphone" >}}) means the viewer may be recording.
 
 ## The latency
 

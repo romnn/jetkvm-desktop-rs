@@ -82,11 +82,11 @@ struct Offer {
 pub struct MicrophoneId(pub u64);
 
 /// The microphone as the windows show it.
-#[derive(Debug, Clone, Default)]
-pub struct MicrophoneView {
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MicrophoneView<'a> {
     pub light: Light,
     pub switch: Switch,
-    pub note: Option<String>,
+    pub note: Option<&'a str>,
 }
 
 /// What the side window offers for the session.
@@ -102,6 +102,7 @@ pub enum Switch {
 
 /// Whether the device may be recording, and whether the user wants it to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(test, derive(strum::EnumIter))]
 pub enum Light {
     #[default]
     Off,
@@ -262,13 +263,13 @@ impl Microphone {
     }
 
     /// Returns the microphone as the side window shows it.
-    pub fn view(&self) -> MicrophoneView {
+    pub fn view(&self) -> MicrophoneView<'_> {
         let offer = self.offer.as_ref();
-        let reason = offer.and_then(|offer| offer.reason.as_ref());
+        let reason = offer.and_then(|offer| offer.reason.as_deref());
         MicrophoneView {
             light: self.light(),
             switch: offer.map(|offer| offer.switch).unwrap_or_default(),
-            note: self.note.as_ref().or(reason).cloned(),
+            note: self.note.as_deref().or(reason),
         }
     }
 }

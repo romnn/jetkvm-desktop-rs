@@ -6,7 +6,7 @@ use super::microphone::{Light, MicrophoneId, MicrophoneView, Switch};
 use super::{AudioStatus, Output};
 use crate::Playback;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Change {
     Mute(bool),
     Record(MicrophoneId),
@@ -46,25 +46,22 @@ impl Controls {
         video: &VideoState,
         status: Option<&AudioStatus>,
         muted: bool,
-        voice: MicrophoneView,
+        voice: MicrophoneView<'_>,
     ) -> Self {
-        let denied = |local, remote| match (local, remote) {
-            (false, _) => Some(By::Viewer),
-            (_, Some(false)) if video.before_sign_in => Some(By::SignIn),
-            (_, Some(false)) => Some(By::Computer),
-            _ => None,
-        };
-        let sound_denied = denied(playback.allow_sound, video.guest_sound_allowed);
-        let voice_denied = denied(playback.allow_microphone, video.guest_microphone_allowed);
+        let sound_denied = denied(
+            playback.allow_sound,
+            video.guest_sound_allowed,
+            video.before_sign_in,
+        );
         let (sound, sound_note) = match (sound_denied, status) {
             (Some(by), _) => (Control::Denied(by), None),
             (None, None) => (Control::Missing, None),
             (None, Some(status)) => status.control(muted),
         };
-        let (microphone, microphone_note) = if let Some(by) = voice_denied {
-            (Control::Denied(by), None)
-        } else {
-            (Control::microphone(voice.switch, voice.light), voice.note)
+        let microphone = voice.control(playback, video);
+        let microphone_note = match microphone {
+            Control::Denied(_) => None,
+            _ => voice.note.map(str::to_owned),
         };
         Self {
             sound,
@@ -97,6 +94,28 @@ impl Controls {
     }
 }
 
+fn denied(local: bool, remote: Option<bool>, before_sign_in: bool) -> Option<By> {
+    match (local, remote) {
+        (false, _) => Some(By::Viewer),
+        (_, Some(false)) if before_sign_in => Some(By::SignIn),
+        (_, Some(false)) => Some(By::Computer),
+        _ => None,
+    }
+}
+
+impl MicrophoneView<'_> {
+    pub fn control(&self, playback: Playback, video: &VideoState) -> Control {
+        match denied(
+            playback.allow_microphone,
+            video.guest_microphone_allowed,
+            video.before_sign_in,
+        ) {
+            Some(by) => Control::Denied(by),
+            None => Control::microphone(self.switch, self.light),
+        }
+    }
+}
+
 impl By {
     fn place(self) -> &'static str {
         match self {
@@ -116,6 +135,10 @@ impl Control {
             (Switch::Offered(id), Light::On) => Self::On(Change::Stop(id)),
             (Switch::Offered(id), Light::Off) => Self::Off(Change::Record(id)),
         }
+    }
+
+    pub fn is_on(self) -> bool {
+        matches!(self, Self::On(_))
     }
 
     pub fn change(self) -> Option<Change> {
@@ -194,7 +217,7 @@ mod tests {
             ..MicrophoneView::default()
         };
         let controls = |settings, video: &VideoState| {
-            Controls::new(settings, video, Some(&status), true, voice.clone())
+            Controls::new(settings, video, Some(&status), true, voice)
         };
         let mut video = VideoState::default();
         let allowed = controls(playback, &video);

@@ -20,6 +20,7 @@
   `--direct` now needs a JetKVM before it, and no longer takes a computer in that place.
   `machine pair` with the address of a computer sends the code to that address alone.
 - Set `allow-sound = false` or `allow-microphone = false` for one connection or all of them. The side window explains why a switch is gray.
+- Switch the microphone and sound in **Metrics**, or use **View → Microphone** on macOS. A red microphone means the viewer may be recording.
 - You can mute **Audio** before sound arrives, and **Microphone** shows **Turning off** until recording ends.
 - **Sound moves to the viewer** when connected directly to OS Services newer than 1.0.0 on macOS 15 or later with audio recording permission, or on Linux with PipeWire and WirePlumber 0.5 or later. Set `keep-speakers-on = true` there to keep both outputs on.
 - **The pointer no longer lags behind the mouse** in a direct connection to a Mac: only your own one is left,

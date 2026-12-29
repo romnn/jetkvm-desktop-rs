@@ -228,16 +228,15 @@ fn audio_switch(name: &'static str, control: Control) -> Option<Row<'static>> {
             value: Value::Text("Turning off"),
         });
     }
-    let on = matches!(control, Control::On(_));
     let change = control.change();
     // A press on an old microphone switch cannot carry over to another session or turn it back on.
     let id = match change {
-        Some(Change::Record(id) | Change::Stop(id)) => Id::unique(("microphone", id, on)),
+        Some(Change::Record(_) | Change::Stop(_)) => Id::unique((name, change)),
         _ => Id::unique(name),
     };
     let value = Value::Switch {
         id,
-        on,
+        on: control.is_on(),
         action: change.map(Action::Audio),
     };
     Some(Row { name, value })

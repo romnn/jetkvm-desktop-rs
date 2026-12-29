@@ -5,6 +5,7 @@ use std::sync::Arc;
 use winit::event_loop::EventLoopBuilder;
 
 use super::{Machine, Picked};
+use crate::audio::controls::Control;
 use crate::computers::Computers;
 use crate::stages::Envelope;
 
@@ -31,6 +32,7 @@ impl Menu {
         _computers: &Arc<Computers>,
         _machine: &Machine,
         _has_side_window: bool,
+        _microphone: Control,
     ) {
     }
 

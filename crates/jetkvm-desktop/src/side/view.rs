@@ -102,9 +102,10 @@ impl View {
                 .auto_shrink(false)
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .show(ui, |ui| match self.tab {
-                    Tab::Metrics => self
-                        .metrics
-                        .show(ui, page.height(), snapshot, &palette, now),
+                    Tab::Metrics => {
+                        self.metrics
+                            .show(ui, page.height(), snapshot, &palette, now, &mut actions);
+                    }
                     Tab::Power => power::show(ui, snapshot, &palette, &mut actions),
                     Tab::Settings => settings::show(ui, snapshot, &palette, &mut actions),
                 });
@@ -386,7 +387,7 @@ pub fn fade(color: Color32, enabled: bool) -> Color32 {
     }
 }
 
-fn focus_ring(ui: &Ui, rect: Rect, radius: u8, palette: &Palette) {
+pub(super) fn focus_ring(ui: &Ui, rect: Rect, radius: u8, palette: &Palette) {
     ui.painter().rect_stroke(
         rect.expand(2.0),
         CornerRadius::same(radius + 2),
@@ -850,30 +851,32 @@ mod tests {
         );
     }
 
-    /// The first tab, and no other, says for as long as it is so that the microphone may record, whatever
-    /// the stream does.
-    #[gtest]
-    fn the_microphone_shows_on_the_first_tab() {
+    #[test]
+    fn metrics_keep_the_recording_light_until_the_device_closes() {
+        use crate::audio::controls::Control;
+        use crate::audio::microphone::{MicrophoneId, Switch};
+        use crate::side::theme::MICROPHONE;
+        use strum::IntoEnumIterator as _;
+
         let start = Instant::now();
-        let texts = |state, light, tab| {
-            let mut snapshot = preview::snapshot(state, start);
-            snapshot.audio.light = light;
-            texts_of(&snapshot, tab, start)
-        };
+        let red = Palette::of(egui::Context::default().theme()).trouble;
         for state in [State::Normal, State::Disconnected] {
-            for (light, words) in [
-                (Light::On, "Microphone on"),
-                (Light::Stopping, "Microphone stopping"),
-            ] {
-                let said = |light, tab| {
-                    let texts = texts(state, light, tab);
-                    texts.iter().filter(|text| *text == words).count()
+            let mut snapshot = preview::snapshot(state, start);
+            for light in Light::iter() {
+                snapshot.audio.light = light;
+                let switch = if state == State::Disconnected {
+                    Switch::Missing
+                } else {
+                    Switch::Offered(MicrophoneId::default())
                 };
-                expect_that!(said(light, Tab::Metrics), eq(1), "{light:?}");
-                expect_that!(said(Light::Off, Tab::Metrics), eq(0), "{light:?}");
-                for tab in [Tab::Power, Tab::Settings] {
-                    expect_that!(said(light, tab), eq(0), "{light:?} on {tab:?}");
-                }
+                snapshot.audio.microphone = Control::microphone(switch, light);
+                let shapes = shapes_in(&mut View::new(), &snapshot, start);
+                let lit = shapes.iter().any(|shape| {
+                    matches!(&shape.shape, Shape::Text(text)
+                    if text.galley.text() == MICROPHONE
+                    && text.galley.job.sections.iter().any(|section| section.format.color == red))
+                });
+                assert_eq!(lit, light != Light::Off, "{state:?} {light:?}");
             }
         }
     }

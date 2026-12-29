@@ -472,6 +472,9 @@ impl Stages<'_> {
         match (picked, &mut self.stage) {
             (Some(Picked::Go(go)), _) => self.go(event_loop, go),
             (Some(Picked::Offer(offer)), Stage::View(viewer)) => viewer.app.ask(event_loop, offer),
+            (Some(Picked::Audio(change)), Stage::View(viewer)) => {
+                viewer.app.change_audio(event_loop, change);
+            }
             (Some(Picked::SideWindow), Stage::View(viewer)) => viewer.app.show_side(event_loop),
             _ => {}
         }
@@ -678,8 +681,12 @@ impl ApplicationHandler<Envelope> for Stages<'_> {
             Stage::View(viewer) => {
                 let app = &viewer.app;
                 self.active.set(app.is_active().then_some(viewer.id));
-                self.menu
-                    .show_viewer(app.computers(), app.machine(), app.has_side());
+                self.menu.show_viewer(
+                    app.computers(),
+                    app.machine(),
+                    app.has_side(),
+                    app.microphone_control(),
+                );
             }
             Stage::Leaving(_) | Stage::Over => {}
         }

@@ -1,4 +1,4 @@
-//! The macOS menu bar offers computers, power actions, the side window and full screen.
+//! The macOS menu bar offers computers, power actions and the View menu.
 
 use std::sync::Arc;
 
@@ -12,6 +12,7 @@ use winit::platform::macos::EventLoopBuilderExtMacOS as _;
 
 use super::{Direct, HardwareOffer, Machine, Offer, Picked};
 use crate::NAME;
+use crate::audio::controls::Control;
 use crate::computers::{ADD, Computers, DISCONNECT, Go, Known};
 use crate::config::Identity;
 use crate::stages::Envelope;
@@ -38,7 +39,10 @@ pub struct Menu {
     /// Whether a viewer is open, and whether with its side window, as the items show it.
     viewer: Option<(bool, bool)>,
     power: Submenu,
+    view: Submenu,
     side_window: CheckMenuItem,
+    microphone: CheckMenuItem,
+    microphone_control: Control,
     quit: MenuItem,
     /// The session's offers, which keep their items while the session lasts.
     items: Vec<Item>,
@@ -71,6 +75,7 @@ impl Menu {
         let power = Submenu::new("Power", false);
         let view = Submenu::new("View", true);
         let side_window = CheckMenuItem::new(crate::side::TITLE, false, false, None);
+        let microphone = CheckMenuItem::new("Microphone", false, false, None);
         // The predefined item ends the process without the app closing its windows first.
         let command_q = Accelerator::new(Modifiers::META, Code::KeyQ);
         let quit = MenuItem::new(format!("Quit {NAME}"), true, Some(command_q));
@@ -89,6 +94,7 @@ impl Menu {
             .and_then(|()| {
                 view.append_items(&[
                     &side_window,
+                    &microphone,
                     &PredefinedMenuItem::separator(),
                     // AppKit gives it the name of what it does now.
                     &PredefinedMenuItem::fullscreen(Some("Enter Full Screen")),
@@ -107,7 +113,10 @@ impl Menu {
             disconnect: MenuItem::new(DISCONNECT, false, None),
             viewer: None,
             power,
+            view,
             side_window,
+            microphone,
+            microphone_control: Control::Missing,
             quit,
             items: Vec::new(),
             enabled: true,
@@ -137,21 +146,45 @@ impl Menu {
     pub fn show_list(&mut self, computers: &Arc<Computers>) {
         self.set_computers(computers);
         self.set_viewer(false, false);
+        self.set_microphone(Control::Missing);
         self.set_offers(None, &[]);
     }
 
-    /// Shows the `computers`, what can be done with the `machine` of the viewer, and whether that has its side
-    /// window open.
+    /// Shows the computers, power actions and controls available to this viewer.
     pub fn show_viewer(
         &mut self,
         computers: &Arc<Computers>,
         machine: &Machine,
         has_side_window: bool,
+        microphone: Control,
     ) {
         self.set_computers(computers);
         self.set_viewer(true, has_side_window);
+        self.set_microphone(microphone);
         self.set_offers(machine.direct, machine.hardware_offers());
         self.set_enabled(machine.enabled());
+    }
+
+    fn set_microphone(&mut self, control: Control) {
+        if self.microphone_control == control {
+            return;
+        }
+        // Give each action a new item ID so a queued click cannot start another session's microphone.
+        let item = CheckMenuItem::new(
+            "Microphone",
+            control.change().is_some(),
+            control.is_on(),
+            None,
+        );
+        if let Err(err) = self.view.insert(&item, 1) {
+            tracing::warn!(%err, "adding the microphone menu item failed");
+            return;
+        }
+        if let Err(err) = self.view.remove(&self.microphone) {
+            tracing::warn!(%err, "removing the microphone menu item failed");
+        }
+        self.microphone = item;
+        self.microphone_control = control;
     }
 
     fn set_viewer(&mut self, is_open: bool, has_side_window: bool) {
@@ -249,6 +282,11 @@ impl Menu {
     /// Returns what the clicked item asks for, while the menu still has it.
     pub fn picked(&mut self, pick: MenuPick) -> Option<Picked> {
         let MenuPick(id) = pick;
+        if self.microphone.id() == &id {
+            // Undo muda's automatic check until the viewer accepts the change.
+            self.microphone.set_checked(self.microphone_control.is_on());
+            return self.microphone_control.change().map(Picked::Audio);
+        }
         let mut listed = self.listed.iter();
         if let Some(Listed { identity, .. }) = listed.find(|listed| listed.id == id) {
             // muda moves the check mark by itself, which follows the connection instead.
