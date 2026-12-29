@@ -4,6 +4,7 @@
 //! The picture gets the keyboard except for local shortcuts and Ctrl+Escape to leave full screen.
 //! The target hears of the release of each key whose press it got, as long as the session lasts.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -25,7 +26,7 @@ use jetkvm_desktop_client::system_state::{self, Broker, Feed, SystemState};
 use jetkvm_desktop_video::{GraphicsDevice, Scaling, TooLarge, VideoRenderer, Viewport};
 use tokio::sync::watch;
 use winit::dpi::{LogicalPosition, PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{DropEvent, ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::KeyCode;
 use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
@@ -42,7 +43,7 @@ use crate::displays::Displays;
 use crate::drawing::Ended;
 use crate::graphics::{Canvas, Device, Devices};
 use crate::guard::Guard;
-use crate::guest::{self, ClipboardSync, FileDrop, Problem, Refusal, Services, Transfer};
+use crate::guest::{self, ClipboardSync, FileDrop, Problem, Services, Transfer};
 use crate::hud::Hud;
 use crate::input::{Keys, Scroll, Stroke, mouse_button};
 use crate::keymap;
@@ -175,11 +176,10 @@ pub struct App {
     /// Takes the settings the user changed, to save them.
     writer: Writer,
     saving: Saving,
-    /// Who takes the files that are dropped on the window under Wayland.
-    #[cfg(target_os = "linux")]
-    files: Option<crate::wayland_drops::Taker>,
-    /// The drop that the window is being told about, one file after the other.
-    dropped: Option<FileDrop<Session>>,
+    /// The session and its decision for each list still on its way from X11 or Wayland.
+    pending_drops: HashMap<u32, FileDrop<Session>>,
+    /// Windows and macOS deliver one file at a time in the same event batch.
+    dropped: Option<Result<FileDrop<Session>, &'static str>>,
     /// The files that were dropped last, and those before that were still on their way.
     transfers: Vec<Transfer>,
     paste: guest::Paste,
@@ -299,6 +299,12 @@ impl Windows {
         }
     }
 
+    pub fn is_viewer(&self, id: WindowId) -> bool {
+        self.viewer
+            .as_ref()
+            .is_some_and(|viewer| viewer.window.id() == id)
+    }
+
     /// Clears the old picture only if the next computer will use this window.
     pub fn hand_over(&mut self) {
         if let Some(viewer) = &mut self.viewer {
@@ -316,9 +322,9 @@ impl Windows {
         }
     }
 
-    /// Takes an event of the window with this `id`, of which only what it tells of the window counts, and
-    /// returns whether the user closed the viewer's.
-    pub fn on_event(&mut self, id: WindowId, event: &WindowEvent) -> bool {
+    /// Keeps the window up to date during a switch and reports drops that nobody could take.
+    /// Returns whether the user closed the viewer.
+    pub fn on_event(&mut self, id: WindowId, event: &WindowEvent, left: &mut Unfinished) -> bool {
         let closes = matches!(event, WindowEvent::CloseRequested);
         if let Side::Open(side) = &mut self.side
             && side.id() == id
@@ -341,6 +347,7 @@ impl Windows {
             .follow_viewer(viewer.window.fullscreen().is_some(), Some(event));
         match event {
             WindowEvent::RedrawRequested => viewer.clear(),
+            WindowEvent::DroppedFile(_) => left.dropped = true,
             WindowEvent::Occluded(false) | WindowEvent::Resized(_) => viewer.request_clear(),
             WindowEvent::Focused(false) => self.keys = Keys::default(),
             WindowEvent::KeyboardInput { event, .. } => self.keys.inherit_event(event),
@@ -555,8 +562,6 @@ impl App {
             clipboard_problem: None,
             writer,
             saving: Saving::default(),
-            #[cfg(target_os = "linux")]
-            files: None,
             microphone: Microphone::new(proxy.clone()),
             inquiry: Inquiry::new(proxy.clone()),
             tasks,
@@ -599,6 +604,7 @@ impl App {
             tv: streaming,
             drag: Drag::default(),
             scroll: Scroll::default(),
+            pending_drops: HashMap::new(),
             dropped: None,
             transfers: Vec::new(),
             paste: guest::Paste::default(),
@@ -1160,10 +1166,12 @@ impl App {
         &self.target
     }
 
-    /// Lets the files that are dropped on the viewer's window come here, once it is active.
+    /// Listen from the moment the window opens so even an early drop gets an answer.
     #[cfg(target_os = "linux")]
-    pub fn take_files(&mut self, taker: &crate::wayland_drops::Taker) {
-        self.files = Some(taker.clone());
+    pub fn take_files(&self, taker: &crate::wayland_drops::Taker) {
+        if let Some(view) = &self.view {
+            taker.set(&view.window, self.proxy.clone());
+        }
     }
 
     /// Begins to be the one that the user means, as they can see from now on.
@@ -1176,10 +1184,6 @@ impl App {
         };
         view.is_active = true;
         view.window.set_title(self.computers.title());
-        #[cfg(target_os = "linux")]
-        if let Some(files) = &self.files {
-            files.set(&view.window, self.proxy.clone());
-        }
         self.keys.begin();
         self.clipboard = Some(ClipboardSync::new(
             &mut self.tasks,
@@ -1218,7 +1222,8 @@ impl App {
         let unfinished = Unfinished {
             name: self.computers.title().to_owned(),
             previous: self.notices.unseen(),
-            dropped: self.dropped.is_some_and(|drop| drop.to.is_ok()),
+            dropped: self.dropped.is_some(),
+            pending_drops: self.pending_drops.into_keys().collect(),
             saving: self.saving,
             transfers: self.transfers,
             paste: self.paste.active(),
@@ -1389,58 +1394,50 @@ impl App {
         )
     }
 
-    /// Begins a drop, for which it counts what the viewer does now.
-    fn begin_drop(&self) -> FileDrop<Session> {
-        FileDrop::new(self.session.as_ref(), &self.video_state, self.is_asking())
-    }
-
-    /// Takes what Wayland tells of a drop.
-    #[cfg(target_os = "linux")]
-    fn on_drop(&mut self, news: crate::wayland_drops::News) {
-        match news {
-            crate::wayland_drops::News::Began => {
-                self.dropped = Some(self.begin_drop());
+    pub fn on_drop(&mut self, event: DropEvent) {
+        if !self.is_active() {
+            if matches!(event, DropEvent::Began(_)) {
+                self.report(guest::DROPPED.into());
             }
-            crate::wayland_drops::News::Files(paths) => {
-                let Some(FileDrop { to, .. }) = self.dropped.take() else {
-                    return;
-                };
-                match paths {
-                    Ok(paths) if !paths.is_empty() => self.on_dropped_files(FileDrop { to, paths }),
-                    Ok(_) => {}
-                    Err(err) => {
-                        tracing::warn!(%err, "taking the dropped files failed");
-                        self.report(format!(
-                            "{}: Could not read the list of dropped files. No files were sent.",
-                            self.computers.title()
-                        ));
-                    }
-                }
-            }
+            return;
+        }
+        let asking = self.is_asking();
+        if let Some(result) = guest::receive_drop(&mut self.pending_drops, event, || {
+            FileDrop::new(self.session.as_ref(), &self.video_state, asking)
+        }) {
+            self.on_dropped_files(result);
         }
     }
 
+    fn on_dropped_files(&mut self, result: Result<FileDrop<Session>, &'static str>) {
+        match result {
+            Ok(drop) => self.send_files(drop),
+            Err(reason) => self.report(format!("{}: {reason}", self.computers.title())),
+        }
+        self.show_news();
+    }
+
     /// Sends the files of one drop to the target, and lists what becomes of each until the next drop.
-    fn on_dropped_files(&mut self, FileDrop { to, paths }: FileDrop<Session>) {
+    fn send_files(&mut self, dropped: FileDrop<Session>) {
         self.notices.finish_drop(&mut self.transfers);
-        for path in paths {
-            let id = self.next_transfer;
-            self.next_transfer += 1;
-            self.transfers.push(match &to {
-                Ok(session) => guest::start_transfer(
+        let message = dropped.start(
+            &mut self.transfers,
+            &mut self.next_transfer,
+            |id, path, session| {
+                guest::start_transfer(
                     id,
                     path,
                     &self.transfer_turns,
                     session,
                     &mut self.tasks,
                     &self.proxy,
-                ),
-                Err(Refusal { reason, .. }) => Transfer::refused(id, &path, reason.clone()),
-            });
-        }
-        match to {
-            Ok(_) => self.notices.say(Message::SENDING, Instant::now()),
-            Err(refusal) => self.notices.delivery(refusal.message, Instant::now()),
+                )
+            },
+        );
+        let now = Instant::now();
+        match message {
+            Some(message) => self.notices.delivery(message, now),
+            None => self.notices.say(Message::SENDING, now),
         }
     }
 
@@ -2521,7 +2518,6 @@ fn is_input(event: &WindowEvent) -> bool {
             | WindowEvent::MouseWheel { .. }
             | WindowEvent::Touch(_)
             | WindowEvent::HoveredFile(_)
-            | WindowEvent::DroppedFile(_)
     )
 }
 
@@ -2593,13 +2589,9 @@ impl App {
                 session.send_hid(report);
             }
         }
-        // By now, winit has told about every file of a drop.
-        if let Some(dropped) = self.dropped.take_if(|dropped| !dropped.paths.is_empty()) {
+        // Windows and macOS have now reported every file in this batch.
+        if let Some(dropped) = self.dropped.take() {
             self.on_dropped_files(dropped);
-            self.update_side();
-            if let Some(view) = &mut self.view {
-                view.request_redraw();
-            }
         }
         // All that has happened by now goes into one pass.
         let pass_at = self.pass_at().filter(|due| *due <= Instant::now());
@@ -2777,7 +2769,7 @@ impl App {
             // The dialog takes the end of a pairing as it is drawn.
             UserEvent::PairingEnded | UserEvent::Audio => {}
             #[cfg(target_os = "linux")]
-            UserEvent::Drop(news) => self.on_drop(news),
+            UserEvent::Drop(news) => return self.on_drop(news),
             UserEvent::Clipboard(problem) => self.on_clipboard(problem),
             UserEvent::NotPasted(message) => self.notices.say(message, Instant::now()),
             UserEvent::Microphone(news) => {
@@ -2844,6 +2836,12 @@ impl App {
         }
     }
 
+    pub fn is_viewer(&self, id: WindowId) -> bool {
+        self.view
+            .as_ref()
+            .is_some_and(|view| view.window.id() == id)
+    }
+
     /// Takes an event of one of the windows, and returns where the user wants to go.
     pub fn window_event(
         &mut self,
@@ -2851,7 +2849,7 @@ impl App {
         id: WindowId,
         event: WindowEvent,
     ) -> Option<Go> {
-        if self.view.as_ref().is_none_or(|view| view.window.id() != id) {
+        if !self.is_viewer(id) {
             // A window that is closing takes no more events.
             let side = self.side.as_mut().filter(|side| side.id() == id)?;
             if matches!(event, WindowEvent::CloseRequested) {
@@ -2922,8 +2920,11 @@ impl App {
                 self.share_clipboard();
             }
             WindowEvent::DroppedFile(path) => {
-                let drop = self.dropped.take().unwrap_or_else(|| self.begin_drop());
-                self.dropped.insert(drop).paths.push(path);
+                let active = view.is_active;
+                let asking = self.is_asking();
+                guest::receive_file(&mut self.dropped, path, active, || {
+                    FileDrop::new(self.session.as_ref(), &self.video_state, asking)
+                });
             }
             WindowEvent::CursorMoved { .. } => {
                 self.cursor.on_move();

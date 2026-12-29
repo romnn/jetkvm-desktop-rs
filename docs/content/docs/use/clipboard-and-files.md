@@ -96,7 +96,11 @@ This allows every paired viewer to get files and folders still on the clipboard,
 This works through a JetKVM too, and needs no `allow-file-copy`.
 Drop files on the viewer, and they are saved in the other computer's Downloads folder.
 The viewer says briefly when they are on their way, and when they arrived or did not.
-On Wayland, if the viewer cannot read the list of dropped files, it tells you that none were sent.
+On Linux, if the viewer cannot read a local path for one item, it marks that item **Not sent** and sends the other files.
+If the viewer cannot read the whole list within five seconds, it tells you that no files were sent.
+If you switch computers before the list arrives, the viewer cancels the drop and tells you in the next window.
+Wait for the new computer to appear before dropping files on it.
+If you drop them too early, the viewer refuses the whole drop and tells you once.
 
 **Settings** in the side window lists them under **Files**, with how far each one is, where it was saved, or why it was not sent.
 **Unconfirmed** means that the viewer lost the answer and the file may already be there.

@@ -61,6 +61,7 @@
 - On Windows, held keys survive switching to full screen and keys stay in order with mouse presses and releases.
 - **On macOS, Windows and supported X11 desktops,** the viewer adjusts its height when the picture changes shape. On Windows, the viewer won't shrink just because it spans two monitors. Drag an edge or corner to keep the picture's shape, even past the screen edge.
 - **One clipboard for both computers.** A paste waits for the last text you copied. Ordinary copies are silent. Sending a marked password requires your permission and a paste shortcut for a known operating system.
+- The viewer warns you once if you drop files before the new computer appears. On Linux, it lists unreadable items under **Settings → Files** and warns you if the list fails to arrive within five seconds or you switch computers first.
 - **Bring back files and folders** over a direct connection with **Paste here** under **Settings → Files** after copying them on the other computer. It needs `allow-file-copy = true` in OS Services newer than 1.0.0.
 - **Power** lets you restart, put to sleep or shut down a directly connected Linux computer with `allow-terminal` enabled, and wake it on the local network. JetKVM controls and confirmations show the device address.
 - [Sign in after a Linux restart](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/sign-in-screen/) explains how to let a paired viewer reach the sign-in screen with OS Services newer than 1.0.0.

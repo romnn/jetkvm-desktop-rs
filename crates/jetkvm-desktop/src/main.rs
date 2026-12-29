@@ -235,7 +235,7 @@ pub enum UserEvent {
     Status(Way, Status),
     /// Files are dropped on the viewer under Wayland.
     #[cfg(target_os = "linux")]
-    Drop(wayland_drops::News),
+    Drop(winit::event::DropEvent),
     /// A file drop progressed or ended.
     Transfer(TransferUpdate),
     /// A paste from the computer progressed or ended.

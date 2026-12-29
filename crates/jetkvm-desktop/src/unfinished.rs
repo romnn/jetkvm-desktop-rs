@@ -1,5 +1,9 @@
 //! What a viewer had begun as the user left its computer.
 
+use std::collections::HashSet;
+
+use winit::event::DropEvent;
+
 use crate::UserEvent;
 use crate::config::Saving;
 use crate::guest::{self, Delivery, Transfer};
@@ -12,8 +16,10 @@ use crate::machine::Sent;
 pub struct Unfinished {
     /// What an earlier viewer left us to say before we could present anything.
     pub previous: Option<String>,
-    /// An accepted drop whose files never started.
+    /// A drop that could not be sent.
     pub dropped: bool,
+    /// Only the IDs survive the switch so no session stays open for a late reply.
+    pub pending_drops: HashSet<u32>,
     /// What the computer is called.
     pub name: String,
     /// The last drop can still get answers while the viewer closes.
@@ -46,14 +52,25 @@ impl Missed {
 }
 
 impl Unfinished {
+    /// An empty list cancels only its own warning, even if another drop has overtaken it.
+    pub fn on_drop(&mut self, event: DropEvent) {
+        match event {
+            DropEvent::Began(id) => {
+                self.pending_drops.insert(id);
+            }
+            DropEvent::Files(id, entries) => {
+                if self.pending_drops.remove(&id) && !entries.is_some_and(|list| list.is_empty()) {
+                    self.dropped = true;
+                }
+            }
+        }
+    }
+
     /// Takes the last news of the viewer.
     pub fn take(&mut self, event: UserEvent) {
         match event {
             #[cfg(target_os = "linux")]
-            UserEvent::Drop(crate::wayland_drops::News::Files(Ok(paths))) if paths.is_empty() => {
-                // A browser link can offer a list without a single local file.
-                self.dropped = false;
-            }
+            UserEvent::Drop(event) => self.on_drop(event),
             UserEvent::Paste(update)
                 if self.paste == Some(update.id)
                     && matches!(update.outcome, Some(Delivery::Saved(_))) =>
@@ -78,6 +95,7 @@ impl Unfinished {
         let Self {
             previous,
             dropped,
+            pending_drops,
             name,
             transfers,
             paste,
@@ -97,8 +115,8 @@ impl Unfinished {
         if missed.paste_failed {
             said.push("Files were not saved on this computer.".into());
         }
-        if dropped {
-            said.push("The dropped files were not sent.".into());
+        if dropped || !pending_drops.is_empty() {
+            said.push(guest::DROPPED.into());
         }
         missed.count(&transfers);
         match missed.failed {
@@ -215,24 +233,39 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
     #[gtest]
     fn only_a_successfully_read_empty_drop_is_silent() {
-        use crate::wayland_drops::News;
-
         let report = |result| {
             let mut left = Unfinished {
-                dropped: true,
                 name: "desk".into(),
                 ..Unfinished::default()
             };
-            left.take(UserEvent::Drop(News::Files(result)));
+            left.on_drop(DropEvent::Began(1));
+            left.on_drop(DropEvent::Files(1, result));
             left.message()
         };
-        expect_that!(report(Ok(Vec::new())), none());
-        let failure = color_eyre::eyre::eyre!("timed out");
+        expect_that!(report(Some(Vec::new())), none());
         expect_that!(
-            report(Err(failure)),
+            report(Some(vec![Err(b"/plain".to_vec())])),
+            some(eq("desk: The dropped files were not sent."))
+        );
+        expect_that!(
+            report(None),
+            some(eq("desk: The dropped files were not sent."))
+        );
+    }
+
+    #[gtest]
+    fn an_empty_list_clears_only_its_own_drop() {
+        let mut left = Unfinished {
+            name: "desk".into(),
+            pending_drops: HashSet::from([1]),
+            ..Unfinished::default()
+        };
+        left.on_drop(DropEvent::Began(2));
+        left.on_drop(DropEvent::Files(2, Some(Vec::new())));
+        expect_that!(
+            left.message(),
             some(eq("desk: The dropped files were not sent."))
         );
     }
