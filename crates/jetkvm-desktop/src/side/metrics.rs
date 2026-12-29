@@ -403,7 +403,7 @@ impl Metrics {
             }
         }
         // Below the name of the picture, also while there is none, as the microphone can record then.
-        let microphone = match snapshot.microphone.light {
+        let microphone = match snapshot.audio.light {
             Light::Off => return,
             Light::On => "Microphone on",
             Light::Stopping => "Microphone stopping",

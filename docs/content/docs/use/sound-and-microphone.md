@@ -6,12 +6,20 @@ description: "Hear what the other computer plays, and let programs there hear yo
 
 # Sound and microphone
 
+To rule out sound or your microphone for one connection or all of them, set [`allow-sound` or `allow-microphone`]({{< ref "/docs/settings/file.md#sound-and-microphone" >}}) to `false`.
+
+A gray switch in **Settings** stays off.
+The line below the switches tells you whether the viewer or [OS Services on the other computer]({{< ref "/docs/settings/os-services.md#allow-sound" >}}) rules it out.
+OS Services newer than 1.0.0 reports these settings on a direct connection.
+At the other computer's sign-in screen, both stay off.
+
 ## Sound
 
 The viewer plays what the other computer plays, on the default output of your computer.
 It plays about 12 dB quieter than there, so you may have to turn your computer up.
 
 - **To mute it,** use **Audio** in the settings of the side window.
+  You can mute the viewer before the other computer starts sending sound.
 - **To leave out the sound and the microphone,** start the viewer with `--no-audio`.
 - **It stays on the output that was the default** when the connection started.
   After you choose another default, connect again.
@@ -80,6 +88,7 @@ Turn on **Microphone** in the settings of the side window, and programs on the o
 - **While it is on,** the side window says **Microphone on** under **Metrics**.
   The viewer says it only for a few seconds, as it goes on and off.
 - **To turn it off,** use the switch, or close the side window.
+  The viewer stops sending your voice immediately and shows **Turning off** in **Settings** until the recording ends.
 
 > [!WARNING]
 > On Linux, a program that goes on recording after you turn it off can get that computer's own microphone.
@@ -99,7 +108,7 @@ On a Mac, the program hears silence instead, and on Windows too, after what is s
   On Linux, older versions keep trying to restore the microphone while the viewer keeps recording.
 - **Through a JetKVM:** yes, once its USB microphone is on.
   Turn that on under **Audio & Camera** on the JetKVM's web page.
-  Until then, the settings say **Off in the JetKVM**.
+  Until then, the switch is gray and the settings say that the USB microphone is off.
   Nobody has tried this with a real JetKVM yet.
 
 ### Directly to Linux

@@ -23,8 +23,8 @@ use jetkvm_desktop_client::pairing::{Name, PublicKey};
 use jetkvm_desktop_client::pointer;
 use jetkvm_desktop_client::power::{Power, Reading};
 use jetkvm_desktop_client::session::{
-    Acquaintance, CallError, Cipher, CloseReason, ConnectError, EncodedFrame, Expected, Session,
-    SessionEvent, SessionOptions, VideoCodecs,
+    Acquaintance, Audio, CallError, Cipher, CloseReason, ConnectError, EncodedFrame, Expected,
+    Session, SessionEvent, SessionOptions, VideoCodecs,
 };
 use jetkvm_desktop_client::state::DeviceState;
 use jetkvm_desktop_client::system_state::{self, Broker, Feed};
@@ -206,6 +206,7 @@ pub struct Options {
     pub broker: Broker,
     /// Whether the user muted the target's audio, or `None` not to ask for any.
     pub audio: Option<Arc<AtomicBool>>,
+    pub microphone: bool,
     /// What streaming to TVs needs of the sessions.
     pub tv: crate::tv::Link,
 }
@@ -220,6 +221,7 @@ pub async fn run(options: Options, video_context: VideoContext, window: WindowPr
         cipher,
         broker,
         audio,
+        microphone,
         tv,
     } = options;
     // One decoder thread serves every attempt on a way, so a decoder stuck in a driver call never
@@ -264,6 +266,7 @@ pub async fn run(options: Options, video_context: VideoContext, window: WindowPr
         device_state_waiting: Arc::default(),
         broker,
         audio: player.is_some(),
+        microphone,
         outlet: tv.outlet,
         reports,
         in_use: in_use.subscribe(),
@@ -303,6 +306,7 @@ struct Shared {
     device_state_waiting: Arc<AtomicBool>,
     broker: Broker,
     audio: bool,
+    microphone: bool,
     outlet: Arc<Outlet>,
     /// Where the [`Switch`] hears of the sessions.
     reports: mpsc::UnboundedSender<News>,
@@ -694,7 +698,13 @@ impl Link<'_> {
     ) -> Result<Ended, Failure> {
         let destination = goal.destination().map_err(Failure::Files)?;
         let (video_sender, video) = std::sync::mpsc::sync_channel(VIDEO_QUEUE);
-        let (audio_sender, packets) = self.shared.audio.then(crate::audio::packets).unzip();
+        let (sound, packets) = self.shared.audio.then(crate::audio::packets).unzip();
+        let audio = match (sound, self.shared.microphone) {
+            (Some(sender), true) => Some(Audio::Both(sender)),
+            (Some(sender), false) => Some(Audio::Sound(sender)),
+            (None, true) => Some(Audio::Microphone),
+            (None, false) => None,
+        };
         let only_h264 = *self.needs_h264.borrow_and_update();
         let tap = Arc::new(SessionTap::new(Arc::clone(&self.shared.outlet)));
         let mut options = SessionOptions {
@@ -717,7 +727,7 @@ impl Link<'_> {
             self.display(key);
         }
         let keyring = &self.shared.keyring;
-        let connects = keyring.connect(&mut options, video_sender, audio_sender);
+        let connects = keyring.connect(&mut options, video_sender, audio);
         let connects = Self::while_wanted(self.way, self.preference.clone(), connects);
         let Some(connected) = connects.await else {
             return Ok(Ended::AGAIN);
@@ -739,16 +749,24 @@ impl Link<'_> {
         // Their answers would say nothing about it when it is gone for a while.
         let addresses = &mut self.goal.addresses;
         addresses.retain(|address| !session.passed_over().contains(address));
-        let (audio_settings, settings) = oneshot::channel();
+        let (audio_settings, sound) = packets
+            .map(|packets| {
+                let (sender, settings) = oneshot::channel();
+                (
+                    sender,
+                    Sound {
+                        packets,
+                        settings,
+                        shared: Arc::default(),
+                    },
+                )
+            })
+            .unzip();
         let output = Arc::new(DecoderOutput::default());
         let media = Media {
             video,
             output: Arc::clone(&output),
-            sound: packets.map(|packets| Sound {
-                packets,
-                settings,
-                shared: Arc::default(),
-            }),
+            sound,
             tap,
             displays: session
                 .computer()
@@ -812,13 +830,12 @@ impl Link<'_> {
         session: &Session,
         mut events: mpsc::UnboundedReceiver<SessionEvent>,
         media: Media,
-        audio_settings: oneshot::Sender<DeviceSettings>,
+        mut unread_audio_settings: Option<oneshot::Sender<DeviceSettings>>,
         only_h264: bool,
     ) -> Ended {
         let shared = self.shared;
         let way = self.way;
         let unwanted = |preference: &Preference| !way.is_wanted(*preference);
-        let mut unread_audio_settings = shared.audio.then_some(audio_settings);
         let displays = media.displays.requests();
         let mut media = Some(media);
         let mut useful_since: Option<Instant> = None;
@@ -1537,6 +1554,7 @@ mod tests {
                 cipher: Cipher::default(),
                 broker: Broker::Device,
                 audio: None,
+                microphone: false,
                 tv: crate::tv::Link {
                     outlet: Arc::clone(&outlet),
                     needs_h264: needs_h264.subscribe(),

@@ -6,10 +6,10 @@ use std::sync::mpsc::SyncSender;
 
 use color_eyre::eyre;
 use jetkvm_desktop_client::address::DeviceAddress;
-use jetkvm_desktop_client::audio::EncodedAudio;
 use jetkvm_desktop_client::pairing::{KeyPair, Name, PublicKey};
 use jetkvm_desktop_client::session::{
-    self, ConnectError, EncodedFrame, Expected, PairedAt, Session, SessionEvent, SessionOptions,
+    self, Audio, ConnectError, EncodedFrame, Expected, PairedAt, Session, SessionEvent,
+    SessionOptions,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -75,7 +75,7 @@ impl Keyring {
         &self,
         options: &mut SessionOptions,
         video: SyncSender<EncodedFrame>,
-        audio: Option<SyncSender<EncodedAudio>>,
+        audio: Option<Audio>,
     ) -> Result<(Session, mpsc::UnboundedReceiver<SessionEvent>), Failure> {
         let expected = options.destination.expected;
         let mut broken = None;

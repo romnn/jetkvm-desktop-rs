@@ -74,12 +74,35 @@ The first of these that has it:
 2. The connection
 3. The settings for every connection
 
+## Sound and microphone
+
+Both are allowed by default.
+To rule out your microphone everywhere and also leave out sound for one connection, use these settings.
+
+```toml {title="~/.config/jetkvm-desktop/config.toml"}
+allow-microphone = false
+
+[connections.office]
+direct = "office"
+allow-sound = false
+```
+
+- **`allow-microphone = false`** keeps the viewer from offering your microphone, asking for permission or recording.
+- **`allow-sound = false`** keeps the viewer from asking for sound or opening an output, even when streaming to a TV.
+
+Both settings apply directly and through a JetKVM.
+Put either one above the first connection for all computers, or under a connection to override it there.
+For one run, `--no-audio` sets both to `false` even if the file says `true`.
+
+To start muted and still be able to turn on **Audio**, use `audio = false`.
+[Muting]({{< ref "/docs/use/sound-and-microphone.md#directly" >}}) still lets the viewer receive sound.
+
 ## What the side window saves
 
-It saves the sound, the scaling, the TV and always on top.
-They are saved for the connection, or if that is not in the file, for every connection.
+It saves the mute setting (`audio`), the scaling, the TV and always on top.
+These choices apply to the connection, or to every connection if this one has no entry in the file.
 
-Everything else in the file stays as you wrote it.
+Everything else in the file, including `allow-sound` and `allow-microphone`, stays as you wrote it.
 A file that is read-only is not changed, and the settings say so.
 
 ## Another file

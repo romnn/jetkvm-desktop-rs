@@ -92,6 +92,12 @@ pub struct VideoState {
     pub os_services: Option<OsServices>,
     /// What the target's clipboard allows, while OS Services offers it.
     pub guest_clipboard: Option<GuestClipboard>,
+    /// Whether the computer is still at the sign-in screen.
+    pub before_sign_in: bool,
+    /// Whether OS Services allows sound on a direct connection, if it reports that setting.
+    pub guest_sound_allowed: Option<bool>,
+    /// Whether OS Services allows the viewer's microphone on a direct connection.
+    pub guest_microphone_allowed: Option<bool>,
     /// Whether a JetKVM offers a terminal on the target.
     pub guest_terminal: bool,
     /// Whether OS Services itself offers a terminal, whose output waits for the viewer's credit.
@@ -216,6 +222,19 @@ mod tests {
     use crate::power::DcState;
     use googletest::prelude::*;
     use serde_json::json;
+
+    #[test]
+    fn only_an_explicit_refusal_rules_out_audio() -> googletest::Result<()> {
+        let mut state = DeviceState::default();
+        let report = json!({"guestSoundAllowed": false, "guestMicrophoneAllowed": true});
+        state.apply("videoInputState", report)?;
+        assert_that!(state.video.guest_sound_allowed, some(eq(false)));
+        assert_that!(state.video.guest_microphone_allowed, some(eq(true)));
+        state.apply("videoInputState", json!({}))?;
+        assert_that!(state.video.guest_sound_allowed, none());
+        assert_that!(state.video.guest_microphone_allowed, none());
+        Ok(())
+    }
 
     /// A state reported by a device whose target runs OS Services 0.4.6.
     #[test]

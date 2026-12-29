@@ -16,7 +16,9 @@ OS Services on the other computer has [a few of its own]({{< ref "/docs/settings
 | Key | Default | What it does |
 |---|---|---|
 | `scaling` | `"bilinear"` | [how the picture is fitted to the window]({{< ref "/docs/settings/picture.md#scaling" >}}) |
-| `audio` | `true` | `false` starts muted |
+| `audio` | `true` | `false` starts muted and you can unmute in the side window |
+| `allow-sound` | `true` | `false` keeps the viewer from requesting sound, opening an output or sending sound to a TV |
+| `allow-microphone` | `true` | `false` keeps the viewer from offering your microphone, asking permission to record or opening the microphone |
 | `always-on-top` | `false` | keeps the side window on top, but not under Wayland, and not over a picture in full screen |
 | `side-window` | `true` | opens the side window at the start |
 | `tv` | `false` | lets [a TV]({{< ref "/docs/use/tv.md" >}}) play the stream |
@@ -61,7 +63,7 @@ jetkvm-desktop [OPTIONS] [ADDRESS]
 | `-c`, `--config <FILE>` | reads the settings [from this file]({{< ref "/docs/settings/file.md#another-file" >}}) |
 | `--direct <ADDRESS>` | [connects directly too]({{< ref "/docs/jetkvm/both.md" >}}) |
 | `--scaling <SCALING>` | [fits the picture to the window]({{< ref "/docs/settings/picture.md#scaling" >}}) in this way |
-| `--no-audio` | leaves out the sound and the microphone |
+| `--no-audio` | sets [`allow-sound` and `allow-microphone`]({{< ref "/docs/settings/file.md#sound-and-microphone" >}}) to `false` for this run |
 | `--software-decoding` | decodes the video on the CPU, [around a broken decoder]({{< ref "/docs/settings/picture.md#a-broken-decoder" >}}) |
 | `--cipher <CIPHER>` | takes no weaker [encryption](#encryption) than `aes128-cm`, `aes128-gcm` or `aes256-gcm` |
 | `--mqtt-broker <HOST[:PORT]>` | [reads the JetKVM's temperature]({{< ref "/docs/use/metrics.md#numbers-of-the-jetkvm" >}}) there |

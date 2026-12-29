@@ -8,6 +8,7 @@
 //! See [ADR 13](../../../../adr/0013-audio-plays-only-where-it-cannot-loop.md).
 
 pub mod codec;
+pub mod controls;
 pub mod microphone;
 mod player;
 mod playout;
@@ -124,24 +125,6 @@ pub struct AudioStatus {
     /// The codec the device sends, once audio arrived.
     pub codec: Option<AudioCodec>,
     pub output: Output,
-}
-
-impl AudioStatus {
-    /// Why the target's audio is not heard, unless it plays or is about to.
-    pub fn problem(&self) -> Option<String> {
-        if self.enabled == Some(false) && self.codec.is_none() {
-            return Some(
-                "The target sends no audio. A JetKVM does once that is on in its web interface, \
-                 under Audio & Camera."
-                    .into(),
-            );
-        }
-        match &self.output {
-            Output::Off(reason) => Some(format!("Audio is off for this connection: {reason}.")),
-            Output::Silent(reason) => Some(format!("Audio is silent: {reason}.")),
-            Output::Waiting | Output::Playing { .. } => None,
-        }
-    }
 }
 
 /// Creates the queue of one session's packets.
@@ -279,7 +262,7 @@ mod tests {
     use googletest::prelude::*;
     use jetkvm_desktop_client::pairing::KeyPair;
     use jetkvm_desktop_client::session::{
-        Acquaintance, Cipher, Destination, SessionOptions, VideoCodecs,
+        Acquaintance, Audio, Cipher, Destination, SessionOptions, VideoCodecs,
     };
     use jetkvm_desktop_device::{Computer, Device, DeviceOptions, Event};
     use serde_json::json;
@@ -362,7 +345,9 @@ mod tests {
         };
         let (frames, _) = std::sync::mpsc::sync_channel(1);
         let (sender, _) = packets();
-        let (session, _events) = Session::connect(&mut options, frames, Some(sender)).await?;
+        let (session, _events) =
+            Session::connect(&mut options, frames, Some(Audio::Sound(sender))).await?;
+        assert_that!(session.open_voice(), none());
         Ok((device, session))
     }
 

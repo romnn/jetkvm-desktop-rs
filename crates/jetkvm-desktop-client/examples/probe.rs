@@ -17,7 +17,7 @@ use futures_util::FutureExt as _;
 use jetkvm_desktop_client::audio::EncodedAudio;
 use jetkvm_desktop_client::numbers;
 use jetkvm_desktop_client::session::{
-    Cipher, Destination, EncodedFrame, Session, SessionEvent, SessionOptions, VideoCodecs,
+    Audio, Cipher, Destination, EncodedFrame, Session, SessionEvent, SessionOptions, VideoCodecs,
 };
 use serde_json::json;
 
@@ -56,7 +56,7 @@ async fn main() -> eyre::Result<()> {
     };
     let started = Instant::now();
     let (session, mut events) =
-        Session::connect(&mut options, video_sender, Some(audio_sender)).await?;
+        Session::connect(&mut options, video_sender, Some(Audio::Sound(audio_sender))).await?;
     println!("answer applied after {:?}", started.elapsed());
 
     // Record video on a plain thread, as a decoder would.

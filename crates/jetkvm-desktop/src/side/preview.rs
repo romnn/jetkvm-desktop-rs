@@ -21,8 +21,8 @@ use super::path::{Cable, Flow, Jetkvm, Link, Path as Way, Standby};
 use super::snapshot::{Absence, Picture, Snapshot, Stream, WayState, Ways};
 use super::theme;
 use super::view::View;
-use crate::audio::microphone::{Light, MicrophoneId, MicrophoneView, Switch};
-use crate::audio::{AudioStatus, Output};
+use crate::audio::controls::{self, Change, Control};
+use crate::audio::microphone::{Light, MicrophoneId, Switch};
 use crate::computers::Computers;
 use crate::guest::{Delivery, Services, TOO_LONG_THERE, Transfer, input_problem};
 use crate::machine::{Controls, Direct, Machine, Offer};
@@ -346,15 +346,12 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         paste_offer: None,
         paste: None,
         video_rate: (state != State::WithoutJetkvm).then_some(VideoRate::Automatic),
-        audio: Some(AudioStatus {
-            enabled: Some(true),
-            codec: None,
-            output: Output::Waiting,
-        }),
-        muted: false,
-        microphone: MicrophoneView {
-            switch: Switch::Offered(MicrophoneId::default()),
-            ..MicrophoneView::default()
+        audio: controls::Controls {
+            sound: Control::On(Change::Mute(true)),
+            microphone: Control::Off(Change::Record(MicrophoneId::default())),
+            light: Light::Off,
+            sound_note: None,
+            microphone_note: None,
         },
         scaling: Scaling::Bilinear,
         decoder: Some("vulkan"),
@@ -480,8 +477,10 @@ fn without_tv(normal: &Snapshot, light: Light, note: Option<&str>) -> Snapshot {
     let mut snapshot = normal.clone();
     snapshot.tv = tv::State::Off;
     snapshot.tv_on = false;
-    snapshot.microphone.light = light;
-    snapshot.microphone.note = note.map(Into::into);
+    snapshot.audio.light = light;
+    snapshot.audio.microphone =
+        Control::microphone(Switch::Offered(MicrophoneId::default()), light);
+    snapshot.audio.microphone_note = note.map(Into::into);
     snapshot
 }
 
@@ -617,7 +616,7 @@ fn draw_the_side_window() -> eyre::Result<()> {
         Light::Off,
         Some("The JetKVM's USB microphone is off. It can be turned on in its web interface."),
     );
-    blocked.microphone.switch = Switch::Blocked;
+    blocked.audio.microphone = Control::Unavailable;
     for (theme, name) in [(egui::Theme::Light, "light"), (egui::Theme::Dark, "dark")] {
         let write_at = |size, what: &str, clicks: &[Pos2], snapshot: &Snapshot| {
             let file = directory.join(format!("{name}-{what}.png"));

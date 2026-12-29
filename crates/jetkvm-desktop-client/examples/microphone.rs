@@ -19,7 +19,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use color_eyre::eyre::{self, OptionExt as _};
 use jetkvm_desktop_client::microphone::{self, Offer, Voice, VoicePacket};
-use jetkvm_desktop_client::session::{Cipher, Destination, Session, SessionOptions, VideoCodecs};
+use jetkvm_desktop_client::session::{
+    Audio, Cipher, Destination, Session, SessionOptions, VideoCodecs,
+};
 
 #[tokio::main]
 async fn main() -> eyre::Result<()> {
@@ -27,9 +29,7 @@ async fn main() -> eyre::Result<()> {
     let address = std::env::args().nth(1);
     let address = address.ok_or_eyre("usage: microphone <address>")?.parse()?;
 
-    // Neither the video nor the sound is needed; a closed receiver makes the session discard them.
     let (video, _) = std::sync::mpsc::sync_channel(1);
-    let (audio, _) = std::sync::mpsc::sync_channel(1);
     let mut options = SessionOptions {
         cipher: Cipher::default(),
         destination: Destination::any(address),
@@ -43,7 +43,7 @@ async fn main() -> eyre::Result<()> {
         statistics: false,
         tap: None,
     };
-    let (session, _events) = Session::connect(&mut options, video, Some(audio)).await?;
+    let (session, _events) = Session::connect(&mut options, video, Some(Audio::Microphone)).await?;
     println!("ready");
 
     let (sender, mut lines) = tokio::sync::mpsc::unbounded_channel();

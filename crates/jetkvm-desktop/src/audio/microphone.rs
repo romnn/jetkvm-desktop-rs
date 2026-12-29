@@ -170,13 +170,8 @@ impl Microphone {
         self.note = None;
     }
 
-    /// Turns it on for the session whose switch has this `id`.
-    pub fn turn_on(&mut self, id: MicrophoneId, tasks: &mut Tasks) {
-        if self.offer.as_ref().is_some_and(|offer| offer.id == id) {
-            self.start(tasks, system::permission(), open);
-        } else {
-            tracing::debug!(?id, "the switch of a session that is gone");
-        }
+    pub fn turn_on(&mut self, tasks: &mut Tasks) {
+        self.start(tasks, system::permission(), open);
     }
 
     /// Starts the job, unless one still runs, for the device that `open` opens once there is
@@ -625,7 +620,7 @@ mod tests {
     use googletest::prelude::*;
     use jetkvm_desktop_client::pairing::KeyPair;
     use jetkvm_desktop_client::session::{
-        Acquaintance, Cipher, Destination, SessionOptions, VideoCodecs,
+        Acquaintance, Audio, Cipher, Destination, SessionOptions, VideoCodecs,
     };
     use jetkvm_desktop_device::{Computer, Device, DeviceOptions, Event, Viewer};
     use serde_json::json;
@@ -731,8 +726,8 @@ mod tests {
                 tap: None,
             };
             let (frames, _) = std::sync::mpsc::sync_channel(1);
-            let (sound, _) = std::sync::mpsc::sync_channel(1);
-            let (session, _) = Session::connect(&mut options, frames, Some(sound)).await?;
+            let (session, _) =
+                Session::connect(&mut options, frames, Some(Audio::Microphone)).await?;
             let viewer = device.accept().await.ok_or_eyre("nobody came")?;
 
             let (steps, reached) = mpsc::unbounded_channel();

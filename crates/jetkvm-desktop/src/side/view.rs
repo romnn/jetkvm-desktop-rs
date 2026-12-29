@@ -550,6 +550,39 @@ mod tests {
         );
     }
 
+    #[gtest]
+    fn denied_switches_stay_in_settings_with_one_explanation() {
+        use crate::audio::controls::{By, Control};
+        let now = Instant::now();
+        let mut snapshot = preview::snapshot(State::WithoutJetkvm, now);
+        snapshot.audio.sound = Control::Denied(By::Computer);
+        snapshot.audio.microphone = Control::Denied(By::Computer);
+        let texts = texts_of(&snapshot, Tab::Settings, now);
+        for label in [
+            "Audio",
+            "Microphone",
+            "Sound and microphone off in OS Services.",
+        ] {
+            expect_that!(texts, contains(eq(label)).times(eq(1)));
+        }
+    }
+
+    #[gtest]
+    fn settings_show_when_the_microphone_is_still_closing() {
+        use crate::audio::controls::Control;
+        use crate::audio::microphone::{MicrophoneId, Switch};
+        let now = Instant::now();
+        let mut snapshot = preview::snapshot(State::Normal, now);
+        let switch = Switch::Offered(MicrophoneId::default());
+        snapshot.audio.light = Light::Stopping;
+        snapshot.audio.microphone = Control::microphone(switch, Light::Stopping);
+        expect_that!(snapshot.audio.microphone.change(), none());
+        expect_that!(
+            texts_of(&snapshot, Tab::Settings, now),
+            contains(eq("Turning off"))
+        );
+    }
+
     /// The first tab, and no other, says for as long as it is so that the microphone may record, whatever
     /// the stream does.
     #[gtest]
@@ -557,7 +590,7 @@ mod tests {
         let start = Instant::now();
         let texts = |state, light, tab| {
             let mut snapshot = preview::snapshot(state, start);
-            snapshot.microphone.light = light;
+            snapshot.audio.light = light;
             texts_of(&snapshot, tab, start)
         };
         for state in [State::Normal, State::Disconnected] {

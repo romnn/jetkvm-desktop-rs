@@ -1,0 +1,225 @@
+//! What the viewer can switch for this connection, and what each click would do.
+
+use jetkvm_desktop_client::state::VideoState;
+
+use super::microphone::{Light, MicrophoneId, MicrophoneView, Switch};
+use super::{AudioStatus, Output};
+use crate::Playback;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    Mute(bool),
+    Record(MicrophoneId),
+    Stop(MicrophoneId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Control {
+    On(Change),
+    Off(Change),
+    Stopping,
+    Denied(By),
+    Unavailable,
+    Missing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum By {
+    Viewer,
+    Computer,
+    SignIn,
+}
+
+#[derive(Debug, Clone)]
+pub struct Controls {
+    pub sound: Control,
+    pub microphone: Control,
+    /// The device can still be closing after the session and its switch are gone.
+    pub light: Light,
+    pub sound_note: Option<String>,
+    pub microphone_note: Option<String>,
+}
+
+impl Controls {
+    pub fn new(
+        playback: Playback,
+        video: &VideoState,
+        status: Option<&AudioStatus>,
+        muted: bool,
+        voice: MicrophoneView,
+    ) -> Self {
+        let denied = |local, remote| match (local, remote) {
+            (false, _) => Some(By::Viewer),
+            (_, Some(false)) if video.before_sign_in => Some(By::SignIn),
+            (_, Some(false)) => Some(By::Computer),
+            _ => None,
+        };
+        let sound_denied = denied(playback.allow_sound, video.guest_sound_allowed);
+        let voice_denied = denied(playback.allow_microphone, video.guest_microphone_allowed);
+        let (sound, sound_note) = match (sound_denied, status) {
+            (Some(by), _) => (Control::Denied(by), None),
+            (None, None) => (Control::Missing, None),
+            (None, Some(status)) => status.control(muted),
+        };
+        let (microphone, microphone_note) = if let Some(by) = voice_denied {
+            (Control::Denied(by), None)
+        } else {
+            (Control::microphone(voice.switch, voice.light), voice.note)
+        };
+        Self {
+            sound,
+            microphone,
+            light: voice.light,
+            sound_note,
+            microphone_note,
+        }
+    }
+
+    pub fn offers(&self, change: Change) -> bool {
+        self.sound.change() == Some(change) || self.microphone.change() == Some(change)
+    }
+
+    pub fn restriction(&self) -> Option<String> {
+        use Control::Denied;
+        let (what, by) = match (self.sound, self.microphone) {
+            (Denied(By::Viewer), Denied(voice)) if voice != By::Viewer => {
+                return Some(format!("Sound off here, microphone {}.", voice.place()));
+            }
+            (Denied(sound), Denied(By::Viewer)) if sound != By::Viewer => {
+                return Some(format!("Microphone off here, sound {}.", sound.place()));
+            }
+            (Denied(by), Denied(_)) => ("Sound and microphone", by),
+            (Denied(by), _) => ("Sound", by),
+            (_, Denied(by)) => ("Microphone", by),
+            _ => return None,
+        };
+        Some(format!("{what} off {}.", by.place()))
+    }
+}
+
+impl By {
+    fn place(self) -> &'static str {
+        match self {
+            Self::Viewer => "in this viewer",
+            Self::Computer => "in OS Services",
+            Self::SignIn => "until sign-in",
+        }
+    }
+}
+
+impl Control {
+    pub fn microphone(switch: Switch, light: Light) -> Self {
+        match (switch, light) {
+            (Switch::Missing, _) => Self::Missing,
+            (Switch::Blocked, _) => Self::Unavailable,
+            (Switch::Offered(_), Light::Stopping) => Self::Stopping,
+            (Switch::Offered(id), Light::On) => Self::On(Change::Stop(id)),
+            (Switch::Offered(id), Light::Off) => Self::Off(Change::Record(id)),
+        }
+    }
+
+    pub fn change(self) -> Option<Change> {
+        match self {
+            Self::On(change) | Self::Off(change) => Some(change),
+            Self::Stopping | Self::Denied(_) | Self::Unavailable | Self::Missing => None,
+        }
+    }
+}
+
+impl AudioStatus {
+    fn control(&self, muted: bool) -> (Control, Option<String>) {
+        let note = match &self.output {
+            Output::Off(reason) => {
+                return (
+                    Control::Unavailable,
+                    Some(format!("Audio is off for this connection: {reason}.")),
+                );
+            }
+            Output::Silent(reason) => Some(format!("Audio is silent: {reason}.")),
+            // The target may start sending later, so the user can mute it now.
+            Output::Waiting if self.enabled == Some(false) && self.codec.is_none() => Some(
+                "The target sends no audio. On a JetKVM, check Audio & Camera in the web interface."
+                    .into(),
+            ),
+            Output::Waiting | Output::Playing { .. } => None,
+        };
+        let switch = if muted {
+            Control::Off(Change::Mute(false))
+        } else {
+            Control::On(Change::Mute(true))
+        };
+        (switch, note)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jetkvm_desktop_client::audio::AudioCodec;
+    use jetkvm_desktop_video::Acceleration;
+
+    #[test]
+    fn sound_can_be_muted_before_the_target_starts_sending() {
+        let mut status = AudioStatus {
+            enabled: Some(false),
+            codec: None,
+            output: Output::Waiting,
+        };
+        let (sound, note) = status.control(false);
+        assert_eq!(sound, Control::On(Change::Mute(true)));
+        assert!(note.is_some());
+        let muted = Control::Off(Change::Mute(false));
+        assert_eq!(status.control(true), (muted, note));
+
+        status.codec = Some(AudioCodec::Opus);
+        assert_eq!(status.control(true), (muted, None));
+    }
+
+    #[test]
+    fn the_switches_explain_which_computer_refuses_each_direction() {
+        let playback = Playback {
+            acceleration: Acceleration::Hardware,
+            allow_sound: true,
+            allow_microphone: true,
+            tearing: true,
+        };
+        let status = AudioStatus {
+            enabled: Some(true),
+            codec: None,
+            output: Output::Waiting,
+        };
+        let id = MicrophoneId(3);
+        let voice = MicrophoneView {
+            switch: Switch::Offered(id),
+            ..MicrophoneView::default()
+        };
+        let controls = |settings, video: &VideoState| {
+            Controls::new(settings, video, Some(&status), true, voice.clone())
+        };
+        let mut video = VideoState::default();
+        let allowed = controls(playback, &video);
+        assert_eq!(allowed.sound, Control::Off(Change::Mute(false)));
+        assert_eq!(allowed.microphone, Control::Off(Change::Record(id)));
+        assert_eq!(allowed.restriction(), None);
+
+        video.guest_sound_allowed = Some(false);
+        let local = Playback {
+            allow_microphone: false,
+            ..playback
+        };
+        let mixed = controls(local, &video);
+        assert_eq!(mixed.sound, Control::Denied(By::Computer));
+        assert_eq!(mixed.microphone, Control::Denied(By::Viewer));
+        assert!(!mixed.offers(Change::Mute(false)));
+        assert!(!mixed.offers(Change::Record(id)));
+        assert_eq!(mixed.sound_note, None);
+
+        video.guest_microphone_allowed = Some(false);
+        video.before_sign_in = true;
+        let denied = Controls::new(playback, &video, None, false, MicrophoneView::default());
+        assert_eq!(
+            denied.restriction().as_deref(),
+            Some("Sound and microphone off until sign-in.")
+        );
+    }
+}

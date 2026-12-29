@@ -198,6 +198,17 @@ pub struct VideoCodecs {
     pub h264: bool,
 }
 
+/// What the viewer offers on the session's single audio line.
+#[derive(Debug, Clone)]
+pub enum Audio {
+    /// Receive sound for the player and any TV.
+    Sound(SyncSender<EncodedAudio>),
+    /// Send only the user's voice.
+    Microphone,
+    /// Receive sound and offer the microphone.
+    Both(SyncSender<EncodedAudio>),
+}
+
 /// What [`Session::connect`] needs to reach a device.
 #[derive(Debug, Clone)]
 pub struct SessionOptions {
@@ -615,10 +626,8 @@ impl Session {
     /// Encoded video goes to `video` without ever blocking: when the queue is full, the
     /// session drops the frame and marks the next one it delivers as following a loss.
     ///
-    /// With `audio`, the offer asks the device for its audio, which goes to `audio` without
-    /// ever blocking either: when the queue is full, the session drops the newest packet.
-    /// The same line of the offer takes the user's voice to the device.
-    /// Without `audio`, the offer has neither.
+    /// The offer includes only the directions in `audio`, or no audio line at all for `None`.
+    /// When the player's queue is full, the session drops the newest packet without blocking.
     ///
     /// What the attempt learns and uses up stays in the `options`, also after a failure: where any known
     /// computer would do, they expect the one that it was about from then on, they say where that has proved
@@ -631,7 +640,7 @@ impl Session {
     pub async fn connect(
         options: &mut SessionOptions,
         video: SyncSender<EncodedFrame>,
-        audio: Option<SyncSender<EncodedAudio>>,
+        audio: Option<Audio>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<SessionEvent>), ConnectError> {
         let consent = options.acquaintance.take_over.take();
         let (joined, expected, proved_at, passed_over) = {
@@ -660,7 +669,7 @@ impl Session {
             channels,
         } = joined?;
 
-        let voice_codec = voice_codec(&rtc, audio.as_ref());
+        let voice_codec = audio.microphone.and_then(|mid| voice_codec(&rtc, mid));
         let (commands, command_receiver) = mpsc::unbounded_channel();
         let (events, event_receiver) = mpsc::unbounded_channel();
         let keyframe = Arc::new(Notify::new());
@@ -959,7 +968,13 @@ struct Channels {
     hid: ChannelId,
 }
 
-/// The audio line of the offer and where its packets go.
+/// Only the directions the viewer offered can carry packets, whatever the device answers.
+#[derive(Default)]
+struct AudioTracks {
+    sound: Option<AudioStream>,
+    microphone: Option<Mid>,
+}
+
 struct AudioStream {
     mid: Mid,
     packets: SyncSender<EncodedAudio>,
@@ -977,7 +992,7 @@ struct AudioStream {
 /// What the offer asks for, and what the answer completes.
 struct Offer {
     video_mid: Option<Mid>,
-    audio: Option<AudioStream>,
+    audio: AudioTracks,
     channels: Channels,
     sdp: SdpOffer,
     pending: SdpPendingOffer,
@@ -993,8 +1008,8 @@ async fn packet_arrived(voice: Option<Voice>) {
 
 /// Returns the codec for the user's voice, if the answer took one of ours and listens on the audio
 /// line.
-fn voice_codec(rtc: &Rtc, audio: Option<&AudioStream>) -> Option<VoiceCodec> {
-    let line = rtc.media(audio?.mid)?;
+fn voice_codec(rtc: &Rtc, mid: Mid) -> Option<VoiceCodec> {
+    let line = rtc.media(mid)?;
     let listens = line.direction().is_sending() && !line.disabled();
     let codecs = [VoiceCodec::Opus, VoiceCodec::G722].into_iter();
     codecs
@@ -1011,23 +1026,29 @@ fn voice_payload_type(codec: VoiceCodec) -> Pt {
 
 /// Adds the media lines and the control channels to `rtc`, the video line only when it
 /// `takes_video` and the audio line only with `audio`, and creates the offer.
-fn create_offer(
-    rtc: &mut Rtc,
-    takes_video: bool,
-    audio: Option<SyncSender<EncodedAudio>>,
-) -> Option<Offer> {
+fn create_offer(rtc: &mut Rtc, takes_video: bool, audio: Option<Audio>) -> Option<Offer> {
     let mut change = rtc.sdp_api();
     let video_mid = takes_video
         .then(|| change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None));
-    let audio = audio.map(|packets| AudioStream {
-        mid: change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None),
-        packets,
-        lost: false,
-        dropped: 0,
-        reported: 0,
-        reported_at: Instant::now(),
-        tapped: false,
-    });
+    let mut tracks = AudioTracks::default();
+    if let Some(audio) = audio {
+        let (direction, packets) = match audio {
+            Audio::Sound(packets) => (Direction::RecvOnly, Some(packets)),
+            Audio::Microphone => (Direction::SendOnly, None),
+            Audio::Both(packets) => (Direction::SendRecv, Some(packets)),
+        };
+        let mid = change.add_media(MediaKind::Audio, direction, None, None, None);
+        tracks.microphone = direction.is_sending().then_some(mid);
+        tracks.sound = packets.map(|packets| AudioStream {
+            mid,
+            packets,
+            lost: false,
+            dropped: 0,
+            reported: 0,
+            reported_at: Instant::now(),
+            tapped: false,
+        });
+    }
     let channels = Channels {
         rpc: change.add_channel("rpc".into()),
         hid: change.add_channel_with_config(ChannelConfig {
@@ -1040,7 +1061,7 @@ fn create_offer(
     let (sdp, pending) = change.apply()?;
     Some(Offer {
         video_mid,
-        audio,
+        audio: tracks,
         channels,
         sdp,
         pending,
@@ -1087,7 +1108,7 @@ struct Peer {
     video: SyncSender<EncodedFrame>,
     /// Whether frames were lost since the last one the decoder took.
     lost: bool,
-    audio: Option<AudioStream>,
+    audio: AudioTracks,
     voice: Option<Carried>,
     voice_time: VoiceTime,
     /// In step with the decoder that the device has now, missing before the first packet for it.
@@ -1142,11 +1163,11 @@ impl Peer {
         udp: UdpSocket,
         mut commands: mpsc::UnboundedReceiver<Command>,
     ) {
-        if let Some(media) = self
+        let audio = self
             .audio
-            .as_ref()
-            .and_then(|audio| self.rtc.media(audio.mid))
-        {
+            .microphone
+            .or_else(|| self.audio.sound.as_ref().map(|sound| sound.mid));
+        if let Some(media) = audio.and_then(|mid| self.rtc.media(mid)) {
             tracing::info!(
                 payload_types = ?media.remote_pts(),
                 disabled = media.disabled(),
@@ -1531,7 +1552,12 @@ impl Peer {
     }
 
     fn on_audio(&mut self, media: MediaData) {
-        let Some(audio) = self.audio.as_mut().filter(|audio| audio.mid == media.mid) else {
+        let Some(audio) = self
+            .audio
+            .sound
+            .as_mut()
+            .filter(|audio| audio.mid == media.mid)
+        else {
             return;
         };
         // The position counts the codec's samples, which for G.722 are 16 kHz while its RTP
@@ -1619,8 +1645,7 @@ impl Peer {
             VoiceCodec::Opus => Frequency::FORTY_EIGHT_KHZ,
         };
         let time = MediaTime::new(self.voice_time.place(packet.recorded, codec), rate);
-        let mid = self.audio.as_ref().map(|audio| audio.mid);
-        let writer = mid.and_then(|mid| self.rtc.writer(mid));
+        let writer = self.audio.microphone.and_then(|mid| self.rtc.writer(mid));
         writer
             .ok_or("the session has no line for it")?
             .write(voice_payload_type(codec), Instant::now(), time, data)
@@ -2118,7 +2143,7 @@ impl<'a> Candidates<'a> {
         &mut self,
         options: &SessionOptions,
         mut consent: Option<Occupied>,
-        audio: Option<&SyncSender<EncodedAudio>>,
+        audio: Option<&Audio>,
     ) -> Result<Joined, ConnectError> {
         loop {
             let opened = self.next().await?;
@@ -2176,7 +2201,7 @@ struct Joined {
     udp: UdpSocket,
     local_address: SocketAddr,
     video_mid: Option<Mid>,
-    audio: Option<AudioStream>,
+    audio: AudioTracks,
     channels: Channels,
 }
 
@@ -2187,7 +2212,7 @@ async fn join(
     known: Option<Known<'_>>,
     options: &SessionOptions,
     consent: &mut Option<Occupied>,
-    audio: Option<SyncSender<EncodedAudio>>,
+    audio: Option<Audio>,
 ) -> Result<Joined, ConnectError> {
     let Opened {
         mut socket,
@@ -2646,6 +2671,7 @@ mod tests {
     async fn offer_to(
         jetkvm: Option<&str>,
         video_from_computer: bool,
+        audio: Option<Audio>,
     ) -> googletest::Result<Offered> {
         let key = Arc::new(KeyPair::generate());
         let acquaintance = Acquaintance {
@@ -2692,17 +2718,42 @@ mod tests {
         };
         let (video, _frames) = std::sync::mpsc::sync_channel(1);
         let (session, offered): (_, googletest::Result<_>) =
-            tokio::join!(Session::connect(&mut options, video, None), device);
+            tokio::join!(Session::connect(&mut options, video, audio), device);
         // The stand-in hangs up on the offer, which is all it is there for.
         assert_that!(session.err(), some(anything()));
         offered
+    }
+
+    #[gtest]
+    #[tokio::test]
+    async fn only_the_requested_audio_directions_are_offered() -> googletest::Result<()> {
+        for jetkvm in [None, Some("0.5.12")] {
+            let (sound, _) = std::sync::mpsc::sync_channel(1);
+            for (audio, expected) in [
+                (None, None),
+                (Some(Audio::Sound(sound.clone())), Some(Direction::RecvOnly)),
+                (Some(Audio::Microphone), Some(Direction::SendOnly)),
+                (Some(Audio::Both(sound)), Some(Direction::SendRecv)),
+            ] {
+                let Offered { sdp, .. } = offer_to(jetkvm, true, audio).await?;
+                let offer = SdpOffer::from_sdp_string(&sdp)?;
+                let mut directions = Vec::new();
+                for line in &offer.media_lines {
+                    if line.typ.is_media() && MediaKind::from(line.typ.clone()).is_audio() {
+                        directions.push(line.direction());
+                    }
+                }
+                expect_that!(directions, eq(expected.as_slice()), "{sdp}");
+            }
+        }
+        Ok(())
     }
 
     /// Media is offered at the address signaling reached the device from, also when the device's
     /// name lists one first that nothing listens at, as `localhost` can with `::1`.
     #[tokio::test]
     async fn media_follows_signaling() -> googletest::Result<()> {
-        let Offered { sdp, client } = offer_to(Some("0.0.0"), true).await?;
+        let Offered { sdp, client } = offer_to(Some("0.0.0"), true, None).await?;
         let candidate = sdp
             .lines()
             .find_map(|line| line.strip_prefix("a=candidate:"));
@@ -2722,7 +2773,7 @@ mod tests {
             (None, false, false),
             (None, true, true),
         ] {
-            let Offered { sdp, .. } = offer_to(jetkvm, video_from_computer).await?;
+            let Offered { sdp, .. } = offer_to(jetkvm, video_from_computer, None).await?;
             expect_that!(sdp.contains("m=video "), eq(has_video), "{jetkvm:?}");
         }
         Ok(())
@@ -2733,7 +2784,7 @@ mod tests {
     #[tokio::test]
     async fn a_computer_is_offered_h264_for_4k() -> googletest::Result<()> {
         for (jetkvm, high, others) in [(Some("0.5.12"), "64001f", true), (None, "640034", false)] {
-            let Offered { sdp, .. } = offer_to(jetkvm, true).await?;
+            let Offered { sdp, .. } = offer_to(jetkvm, true, None).await?;
             let has = |profile| sdp.contains(&format!("profile-level-id={profile}"));
             expect_that!(has(high), eq(true), "{sdp}");
             expect_that!(has("42e01f"), eq(others), "{sdp}");

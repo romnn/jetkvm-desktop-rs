@@ -31,6 +31,7 @@ use winit::keyboard::KeyCode;
 use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 use crate::audio::SessionAudio;
+use crate::audio::controls::{self, Change};
 use crate::audio::microphone::{Light, Microphone};
 use crate::clipboard::{Asked, LocalClipboard};
 use crate::computers::{Computers, Go};
@@ -604,6 +605,30 @@ impl App {
         self.history.push(now, Values::default());
     }
 
+    fn change_audio(&mut self, change: Change) {
+        // The session or its controls may have changed since the user clicked.
+        if !self.audio_controls().offers(change) {
+            return;
+        }
+        match change {
+            Change::Mute(muted) => {
+                self.muted.store(muted, Ordering::Relaxed);
+                self.save(Settings {
+                    audio: Some(!muted),
+                    ..Settings::default()
+                });
+            }
+            Change::Record(_) => {
+                self.microphone.turn_on(&mut self.tasks);
+                if self.microphone.light() == Light::On {
+                    self.notices
+                        .withdraw(&Message::MICROPHONE_STOPPED, Instant::now());
+                }
+            }
+            Change::Stop(_) => self.end_microphone(),
+        }
+    }
+
     /// Turns the microphone off with the side window, whose switch is the way to do that.
     fn end_microphone(&mut self) {
         self.microphone.turn_off();
@@ -845,6 +870,16 @@ impl App {
         self.statistics.as_ref()?.borrow().as_ref()?.remote
     }
 
+    fn audio_controls(&self) -> controls::Controls {
+        controls::Controls::new(
+            self.playback,
+            &self.video_state,
+            self.audio.status().as_ref(),
+            self.muted.load(Ordering::Relaxed),
+            self.microphone.view(),
+        )
+    }
+
     /// Returns everything the side window shows, as of now.
     fn snapshot(&self) -> Snapshot {
         let path = self.path();
@@ -875,9 +910,7 @@ impl App {
             video_rate: self.video_rate.clone(),
             displays: self.video_state.guest_displays.clone(),
             missing_display: self.displays.missing(&self.video_state.guest_displays),
-            audio: self.audio.status(),
-            muted: self.muted.load(Ordering::Relaxed),
-            microphone: self.microphone.view(),
+            audio: self.audio_controls(),
             scaling: self.scaling,
             decoder: self.shown().and_then(|picture| picture.backend),
             address,
@@ -1076,11 +1109,11 @@ impl App {
         self.offer_microphone();
     }
 
-    /// Offers the microphone to the session, if there is one.
+    /// Only ask about the microphone if the active session can carry our voice.
     fn offer_microphone(&mut self) {
-        if let Some(session) = self.session.as_ref()
-            && self.playback.audio
-            && self.view.as_ref().is_some_and(|view| view.is_active)
+        if self.is_active()
+            && let Some(session) = &self.session
+            && session.voice_codec().is_some()
         {
             self.microphone.offer(session.clone(), &mut self.tasks);
         }
@@ -1822,21 +1855,7 @@ impl App {
                         .save_display(&self.target.route.keyring, computer, display);
                 }
             }
-            Action::SetMuted(muted) => {
-                self.muted.store(muted, Ordering::Relaxed);
-                self.save(Settings {
-                    audio: Some(!muted),
-                    ..Settings::default()
-                });
-            }
-            Action::TurnMicrophoneOn(id) => {
-                self.microphone.turn_on(id, &mut self.tasks);
-                if self.microphone.light() == Light::On {
-                    self.notices
-                        .withdraw(&Message::MICROPHONE_STOPPED, Instant::now());
-                }
-            }
-            Action::TurnMicrophoneOff => self.end_microphone(),
+            Action::Audio(change) => self.change_audio(change),
             Action::KeepOnTop(on_top) => {
                 self.side_on_top = on_top;
                 self.keep_side_on_top();
@@ -2440,7 +2459,8 @@ impl App {
                 preference: self.preference.subscribe(),
                 cipher: self.cipher,
                 broker,
-                audio: self.playback.audio.then(|| Arc::clone(&self.muted)),
+                audio: self.playback.allow_sound.then(|| Arc::clone(&self.muted)),
+                microphone: self.playback.allow_microphone,
                 tv: self.tv.link(),
             };
             let video_context = canvas.device.graphics.video.clone();
