@@ -159,7 +159,8 @@ This installs them there:
 
 - **After an update of PipeWire,** repeat steps 2 and 4.
 - **For other speakers or another microphone,** name them [in the settings of OS Services]({{< ref "/docs/settings/os-services.md#audio" >}}) and repeat steps 3 and 4.
-- **A call that goes on after you disconnect** records silence until the program opens the microphone again.
+- **A call that goes on after you disconnect** hears the room there again at once.
+  So end or mute the call before you leave, if it must not.
 
 > [!NOTE]
 > This was tested with PipeWire 0.3.65, 1.0.5 and 1.6.2, but not with real speakers and microphones yet.

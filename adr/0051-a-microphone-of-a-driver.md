@@ -17,10 +17,10 @@ macOS and Windows take one only from a driver that an administrator installs
   The service plays it only into an output that it knows for certain to be the one of the driver: by its exact
   name, and once more after it was opened.
   Where the system does not say what an output is, the service plays nothing and says so.
-- **It never sends a program to the computer's own microphone.**
-  It changes no default, and the microphone of the driver is there all the time, silent while no viewer
-  speaks, so that a program keeps the one that the user chose.
-  On Linux it comes and goes with the viewer, as ADR 31 says; there, a program can fall back.
+- **It never makes a program change its microphone.**
+  It changes no default, and the microphone of the driver is there all the time, so that a program keeps the one
+  that the user chose.
+  What it gives while no viewer uses the computer, [ADR 50](0050-sound-and-microphone-belong-to-whoever-uses-the-computer.md) says.
 - **What a viewer said is gone when it leaves.**
   "Off" is one thing, which everything that still has some of the voice asks: the network, the thread that
   plays, and on the Mac the call in which the sound system takes it.
