@@ -195,7 +195,7 @@ This computer can stay unlocked if the viewer hangs, if you set automatic lockin
 
 ### Media and brightness keys
 
-The viewer sends these keys whenever your desktop gives them to it, even in a window with **Send all keys** off.
+The viewer sends supported keys whenever your desktop gives them to it, even in a window with **Send all keys** off.
 Your system can still keep some keys for itself.
 
 - **Volume and mute** work both directly and through a JetKVM.
@@ -206,7 +206,7 @@ Your system can still keep some keys for itself.
   Hold the key to send more steps.
 
 JetKVM firmware has no report for playback or brightness keys.
-On Windows, **Send all keys** and full screen leave playback keys with Windows when the connection has no report for them.
+On Windows, **Send all keys** and full screen leave unsupported playback keys with Windows, including **Stop** when the other computer is a Mac.
 
 ### Shortcuts to keep here
 

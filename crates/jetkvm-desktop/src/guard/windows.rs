@@ -10,6 +10,7 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 
 use jetkvm_desktop_client::hid::MouseButtons;
+use jetkvm_desktop_client::state::GuestOs;
 use parking_lot::Mutex;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -81,8 +82,8 @@ impl Guard {
         }
     }
 
-    pub fn set_media_keys(&self, media_keys: bool) {
-        self.capture.lock().media_keys = media_keys;
+    pub fn set_media_key_system(&self, media_key_system: Option<GuestOs>) {
+        self.capture.lock().media_key_system = media_key_system;
     }
 
     /// A redraw can interrupt the message loop with earlier input still queued.
