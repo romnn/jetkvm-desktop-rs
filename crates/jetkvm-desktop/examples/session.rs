@@ -413,7 +413,7 @@ struct Viewer {
     asked: Instant,
     /// How many access units arrived.
     units: u64,
-    /// The positions of the mouse that reach what the newest one shows.
+    /// The positions of the mouse that reach what the newest picture shows.
     reach: Reach,
     /// The newest picture, as it was drawn.
     picture: Option<Target>,
@@ -562,9 +562,10 @@ impl Viewer {
     ///
     /// Drawing each picture would take a busy computer longer than new ones take to come.
     fn shows(&mut self, number: u8, unit: EncodedFrame) -> Result<bool, Verdict> {
+        let mut reaches = Vec::new();
         for unit in std::iter::once(unit).chain(self.video.try_iter().take(QUEUE)) {
             self.units += 1;
-            self.reach = Message::of(unit.codec, &unit.data).reach;
+            reaches.push((self.units, Message::of(unit.codec, &unit.data).reach));
             let decoded = self.decoder.decode(AccessUnit {
                 codec: match unit.codec {
                     VideoCodec::H264 => Codec::H264,
@@ -587,6 +588,14 @@ impl Viewer {
             Ok(None) => return Ok(false),
             Err(err) => return Err(Failed(format!("a picture does not decode: {err}"))),
         };
+        let mut origin = reaches
+            .into_iter()
+            .filter(|(tag, _)| frame.tag() == Some(*tag));
+        let Some((_, reach)) = origin.next() else {
+            let reason = "the decoder does not say which unit a picture came from";
+            return Err(Inconclusive(reason.into()));
+        };
+        self.reach = reach;
 
         let Gpu { device, queue, .. } = &self.gpu;
         let size = frame.size();

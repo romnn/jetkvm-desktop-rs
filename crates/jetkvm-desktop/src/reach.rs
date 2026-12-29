@@ -18,6 +18,11 @@ impl Drag {
         self.0 = (buttons != MouseButtons::default()).then_some(reach);
         reach
     }
+
+    /// Whether a button is held since a picture that did not have the reach `shown`.
+    pub fn is_from_another(&self, shown: Reach) -> bool {
+        self.0.is_some_and(|reach| reach != shown)
+    }
 }
 
 #[cfg(test)]
@@ -87,8 +92,11 @@ mod tests {
         let mut drag = Drag::default();
         expect_that!(drag.reach(none, left), eq(left));
         expect_that!(drag.reach(held, left), eq(left));
+        expect_that!(drag.is_from_another(left), eq(false));
         expect_that!(drag.reach(held, right), eq(left));
+        expect_that!(drag.is_from_another(right), eq(true));
         expect_that!(drag.reach(none, right), eq(left));
+        expect_that!(drag.is_from_another(right), eq(false));
         expect_that!(drag.reach(none, right), eq(right));
         Ok(())
     }

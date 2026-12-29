@@ -368,7 +368,7 @@ mod tests {
             codec: Some(VideoCodec::H265),
             backend: None,
             size: FrameSize { width, height },
-            reach: Reach::ALL,
+            reach: Some(Reach::ALL),
         }
     }
 

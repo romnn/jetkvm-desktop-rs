@@ -3,7 +3,7 @@
 //! Usage: `cargo run --example input -- <address>`
 //!
 //! - `move <x> <y>` moves the pointer, from `0 0` in the top left corner of the picture to `1 1`.
-//! - `click` clicks with the primary button where the pointer was moved to.
+//! - `click` clicks with the primary button at that place of the picture.
 //! - `press <usage>...` presses these keys one after the other and then releases them.
 //!   The numbers are their USB usages, so `press 227 6` is Command+C.
 //!
@@ -15,7 +15,7 @@
 mod common;
 
 use color_eyre::eyre::{self, OptionExt as _};
-use jetkvm_desktop_client::hid::{AbsoluteCoordinate, ClientMessage, KeyUsage, MouseButtons};
+use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage, MouseButtons};
 use jetkvm_desktop_client::message::Message;
 use jetkvm_desktop_client::reach::Reach;
 use jetkvm_desktop_client::session::{
@@ -70,13 +70,13 @@ async fn main() -> eyre::Result<()> {
     println!("ready");
 
     let mut lines = lines();
-    let mut pointer = (AbsoluteCoordinate::FIRST, AbsoluteCoordinate::FIRST);
+    let mut pointer = (0.0, 0.0);
     loop {
         tokio::select! {
             () = session.closed() => eyre::bail!("the session ended"),
             line = lines.recv() => {
                 let Some(line) = line else { break };
-                let reach = reach.borrow().unwrap_or(Reach::ALL);
+                let reach = reach.borrow().ok_or_eyre("no picture came")?;
                 for message in messages(&line, reach, &mut pointer)? {
                     session.send_hid(message);
                 }
@@ -121,13 +121,14 @@ fn lines() -> mpsc::UnboundedReceiver<String> {
 fn messages(
     line: &str,
     reach: Reach,
-    pointer: &mut (AbsoluteCoordinate, AbsoluteCoordinate),
+    pointer: &mut (f64, f64),
 ) -> eyre::Result<Vec<ClientMessage>> {
     let words: Vec<&str> = line.split_whitespace().collect();
     if let ["move", x, y] = words[..] {
-        *pointer = reach.position(x.parse()?, y.parse()?);
+        *pointer = (x.parse()?, y.parse()?);
     }
     let (x, y) = *pointer;
+    let (x, y) = reach.position(x, y);
     let point = |buttons| ClientMessage::Pointer { x, y, buttons };
     Ok(match &words[..] {
         ["move", _, _] => vec![point(MouseButtons::default())],

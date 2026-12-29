@@ -73,6 +73,6 @@ OS Services can: it knows when the screen showed a picture and when it hands tha
 
 ## References
 
-- `crates/jetkvm-desktop/src/message.rs`, `crates/jetkvm-desktop/src/measure.rs`,
+- `crates/jetkvm-desktop-client/src/message.rs`, `crates/jetkvm-desktop/src/measure.rs`,
   `crates/jetkvm-desktop/src/side/history.rs`, `crates/jetkvm-desktop/src/side/metrics.rs`
 - `src/video/message.rs` and `PROTOCOL.md` of [OS Services](https://github.com/romnn/os-services)

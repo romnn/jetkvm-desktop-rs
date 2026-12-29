@@ -34,11 +34,15 @@ OS Services entered such a click on the new display, where nobody had aimed.
 - **When there is no picture any more, what is held is let go at once.**
   A drag ends with a position of its own, and the pointer must not go there with the button down while nobody sees
   it.
-- **The wheel turns only after the pointer has been moved onto the display.**
+  OS Services does this when its display goes dark, and the viewer when its picture goes.
+  The viewer also ends a drag from an old picture before it sends a press on a new one.
+- **OS Services turns the wheel only after the pointer has been moved onto the display.**
   Its reports name no position, and the pointer can still be on another display.
   The same holds for a press when the system refused the move before it.
-- **A picture whose decoder does not say where it came from takes the positions of the one before it.**
-  Taken for a newer one, a click on it could land on a display that the user does not see yet.
+- **A picture whose decoder does not say where it came from leaves the positions as they are,** those of the picture
+  that was on screen before it.
+  The viewer also takes it so when the decoder hands a picture out later than the ones after it.
+  A click that does not fit is refused by OS Services.
 
 ## Other ways
 
@@ -51,7 +55,7 @@ OS Services entered such a click on the new display, where nobody had aimed.
 ## What is not known, and the limits
 
 - **Version 1.0.0 takes all positions for a picture without its origin.**
-  The mouse would then be wrong for the whole session.
+  The mouse is wrong while such a picture is on screen.
   This needs a decoder that holds pictures back or loses their time stamps.
   VideoToolbox returns the picture of the unit that it was given, by the way it is called.
   FFmpeg hands the time stamp through, and holds back only what the stream asks for.

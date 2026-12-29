@@ -60,8 +60,21 @@ pub struct PictureReport {
     /// The backend that decoded it.
     pub backend: Option<&'static str>,
     pub size: FrameSize,
-    /// The positions of the device's mouse that reach the display it shows.
-    pub reach: Reach,
+    /// The positions of the device's mouse that reach the display it shows, unless the hardware did not
+    /// say which unit it came from.
+    pub reach: Option<Reach>,
+}
+
+impl PictureReport {
+    /// Returns what counts once this picture is on screen after the one `before`, whose reach stays while
+    /// that of this one is unknown.
+    pub fn after(self, before: Option<Self>) -> Self {
+        let known = before.and_then(|before| before.reach);
+        Self {
+            reach: self.reach.or(known),
+            ..self
+        }
+    }
 }
 
 /// What the decoder thread shares with the render thread for one connection attempt.
@@ -485,7 +498,6 @@ fn decode(attempt: DecoderAttempt, video_context: &VideoContext, window: &Window
     let mut queued: Vec<EncodedFrame> = Vec::with_capacity(VIDEO_QUEUE);
     // The units of one pass the decoder took, by tag.
     let mut pass: Vec<(u64, Unit)> = Vec::new();
-    let mut last_reach = LastReach::default();
     // The device's first keyframe is too old to decode by now if the attempt had to wait.
     let mut asks = KeyframeAsks::new(if started.elapsed() > MAX_UNIT_WAIT {
         session.request_keyframe();
@@ -564,8 +576,7 @@ fn decode(attempt: DecoderAttempt, video_context: &VideoContext, window: &Window
             settle(&mut pass, None, &output);
             return true;
         }
-        if !pass.is_empty() && !hand_out(&mut decoder, &mut pass, &mut last_reach, &output, window)
-        {
+        if !pass.is_empty() && !hand_out(&mut decoder, &mut pass, &output, window) {
             return false;
         }
         // Decoding, and handing the picture out, may leave the decoder waiting for a
@@ -624,11 +635,9 @@ impl KeyframeAsks {
 fn hand_out(
     decoder: &mut Decoder,
     pass: &mut Vec<(u64, Unit)>,
-    last_reach: &mut LastReach,
     output: &DecoderOutput,
     window: &WindowProxy,
 ) -> bool {
-    let unnamed = last_reach.before(pass);
     match decoder.take_picture() {
         Ok(Some(frame)) => {
             // Settling logs the superseded units, which the hand-out time leaves out.
@@ -640,7 +649,7 @@ fn hand_out(
                     codec: unit.as_ref().map(|unit| unit.codec),
                     backend: decoder.backend(),
                     size: frame.size(),
-                    reach: unit.as_ref().map_or(unnamed, |unit| unit.message.reach),
+                    reach: unit.as_ref().map(|unit| unit.message.reach),
                 },
                 unit,
                 frame,
@@ -675,23 +684,6 @@ fn hand_out(
         }
     }
     true
-}
-
-/// The reach that the last pass of units ended with.
-#[derive(Default)]
-struct LastReach(Option<Reach>);
-
-impl LastReach {
-    /// Returns the reach for a picture of `pass` whose decoder does not say which unit it came from,
-    /// which can be one from before.
-    ///
-    /// Taken for a newer one, a click on it would land on a display that the user does not see yet.
-    fn before(&mut self, pass: &[(u64, Unit)]) -> Reach {
-        let newest = pass.last().map(|(_, unit)| unit.message.reach);
-        let last = self.0;
-        self.0 = newest.or(last);
-        last.or(newest).unwrap_or(Reach::ALL)
-    }
 }
 
 /// Empties `pass`, ending the lines of its units but the one tagged `picture`, whose
@@ -832,32 +824,32 @@ mod tests {
         );
     }
 
-    /// A picture that no unit claims keeps the positions of the units before it, also right after
-    /// another display took over.
+    /// A picture whose decoder does not say where it came from is not known to show another display than
+    /// the one before it.
+    /// That is another thing than a picture whose message names the whole desktop.
     #[gtest]
-    fn a_picture_of_an_unknown_unit_has_the_reach_from_before() -> googletest::Result<()> {
-        let now = Instant::now();
-        let pass = |last: u8| -> googletest::Result<Vec<(u64, Unit)>> {
-            let reach = Reach::named([0, 0, last, 0xff, 0, 0, last, 0xff]).or_fail()?;
-            let message = Message {
-                reach,
-                encode: None,
-            };
-            let unit = Unit {
-                received: now,
-                handed_over: now,
-                codec: VideoCodec::H265,
-                message,
-                times: None,
-            };
-            Ok(vec![(0, unit)])
+    fn an_unknown_origin_leaves_the_reach_of_the_picture_shown() -> googletest::Result<()> {
+        let left = Reach::named([0, 0, 0x3f, 0xff, 0, 0, 0x7f, 0xff]).or_fail()?;
+        let picture = |reach| PictureReport {
+            codec: None,
+            backend: None,
+            size: FrameSize {
+                width: 1920,
+                height: 1080,
+            },
+            reach,
         };
-        let [first, second] = [pass(0x3f)?, pass(0x7f)?];
-        let reach = |pass: &[(u64, Unit)]| pass.first().map(|(_, unit)| unit.message.reach);
-        let mut last = LastReach::default();
-        expect_that!(Some(last.before(&first)), eq(reach(&first)));
-        expect_that!(Some(last.before(&second)), eq(reach(&first)));
-        expect_that!(Some(last.before(&second)), eq(reach(&second)));
+        for (before, new, shown) in [
+            (None, None, None),
+            (None, Some(left), Some(left)),
+            (Some(left), None, Some(left)),
+            (Some(left), Some(Reach::ALL), Some(Reach::ALL)),
+            (Some(Reach::ALL), None, Some(Reach::ALL)),
+        ] {
+            let after = picture(new).after(Some(picture(before)));
+            expect_that!(after, eq(picture(shown)));
+        }
+        expect_that!(picture(None).after(None), eq(picture(None)));
         Ok(())
     }
 
