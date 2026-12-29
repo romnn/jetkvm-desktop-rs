@@ -14,7 +14,6 @@ publish = false
 fairplay = ["jetkvm-desktop-cast/fairplay"]
 
 [dependencies]
-arboard = "3.7.0"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 color-eyre = "0.6.5"
 cpu-time = "1.0.0"
@@ -36,6 +35,7 @@ gethostname = "1.1.0"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 indoc = "2.0.8"
 jetkvm-desktop-client.workspace = true
+jetkvm-desktop-clipboard.workspace = true
 jetkvm-desktop-cast.workspace = true
 jetkvm-desktop-video.workspace = true
 libc = "0.2"
@@ -77,8 +77,6 @@ pulseaudio = "0.3.2"
 socket2 = "0.6.7"
 url = "2.5.9"
 wayland-client = { version = "0.31.15", features = ["system"] }
-wl-clipboard-rs = "0.9.5"
-x11rb = { version = "0.13.2", features = ["xfixes"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"
@@ -92,7 +90,6 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
   "NSEvent",
   "NSMenu",
   "NSMenuItem",
-  "NSPasteboard",
   "NSResponder",
 ] }
 objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = [
@@ -129,7 +126,6 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
 ] }
 
 [target.'cfg(windows)'.dependencies]
-clipboard-win = "5.5.0"
 cpal = "0.18.2"
 crossterm_winapi = "0.9.1"
 windows = { version = "0.62.2", features = [

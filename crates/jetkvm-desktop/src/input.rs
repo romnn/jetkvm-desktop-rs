@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage, MouseButtons};
 use winit::event::{ElementState, KeyEvent, MouseScrollDelta};
-use winit::keyboard::KeyCode;
+use winit::keyboard::{Key, KeyCode, NamedKey};
 
 use crate::keymap;
 
@@ -17,6 +17,14 @@ const EXIT_CHORD: Duration = Duration::from_millis(200);
 pub fn code_and_usage(event: &KeyEvent) -> Option<(KeyCode, KeyUsage)> {
     let code = keymap::code(event.physical_key)?;
     Some((code, keymap::usage(code)?))
+}
+
+/// The shortcut as it reaches the target, after the host key mapping.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PasteShortcut {
+    ControlV,
+    CommandV,
+    ShiftInsert,
 }
 
 /// The keys held in a window and who took each press.
@@ -111,6 +119,29 @@ impl Keys {
         }
     }
 
+    /// Only an unambiguous shortcut can authorize sending a marked password.
+    pub fn paste(&self, code: KeyCode, typed: &Key) -> Option<PasteShortcut> {
+        // A Mac viewer swaps Control and Command when it maps keys to USB usages.
+        let holds = |left, right| {
+            [left, right]
+                .into_iter()
+                .any(|usage| self.held.get(usage) == Some(&Held::There))
+        };
+        let control = holds(0xE0, 0xE4);
+        let shift = holds(0xE1, 0xE5);
+        let alt = holds(0xE2, 0xE6);
+        let command = holds(0xE3, 0xE7);
+        let insert = code == KeyCode::Insert
+            || (code == KeyCode::Numpad0 && *typed == Key::Named(NamedKey::Insert));
+        let v = matches!(typed.as_ref(), Key::Character("v" | "V"));
+        match (control, shift, alt, command) {
+            (true, false, false, false) if v => Some(PasteShortcut::ControlV),
+            (false, false, false, true) if v => Some(PasteShortcut::CommandV),
+            (false, true, false, false) if insert => Some(PasteShortcut::ShiftInsert),
+            _ => None,
+        }
+    }
+
     /// Takes Ctrl+Escape until release and returns the Control keys to release on the target.
     pub fn take_exit(
         &mut self,
@@ -195,6 +226,11 @@ impl Keys {
             _ => false,
         };
         self.press_controls(move |_| needs_control).chain([message])
+    }
+
+    /// A deferred Control must reach the target before we decide which shortcut follows it.
+    pub fn controls_for_key(&mut self) -> impl Iterator<Item = ClientMessage> {
+        self.press_controls(|_| true)
     }
 
     /// Returns when a held Control key first needs a report without further input.
@@ -594,6 +630,108 @@ mod tests {
         for (takes_input, is_sent) in [(true, false), (false, false), (true, cfg!(windows))] {
             expect_that!(release(takes_input), eq(is_sent));
         }
+    }
+
+    #[gtest]
+    fn a_quick_paste_in_full_screen_includes_control() -> googletest::Result<()> {
+        let mut keys = Keys::default();
+        let code = KeyCode::ControlLeft;
+        let control = keymap::usage(code).or_fail()?;
+        expect_that!(
+            keys.send(code, control, ElementState::Pressed, true, true),
+            is_empty()
+        );
+        expect_that!(
+            keys.controls_for_key().collect::<Vec<_>>(),
+            eq(&[ClientMessage::Keypress {
+                key: control,
+                pressed: true
+            }])
+        );
+        let shortcut = if keymap::COMMAND_IS_CONTROL {
+            PasteShortcut::CommandV
+        } else {
+            PasteShortcut::ControlV
+        };
+        expect_that!(
+            keys.paste(KeyCode::KeyV, &Key::Character("v".into())),
+            some(eq(shortcut))
+        );
+        Ok(())
+    }
+
+    /// Extra modifiers, a different letter at the V position and a keypad digit grant no permission.
+    #[gtest]
+    fn the_shortcuts_that_paste_are_known() -> googletest::Result<()> {
+        let typed = |text: &str| Key::Character(text.into());
+        for (held, code, text, is_paste) in [
+            (KeyCode::ControlLeft, KeyCode::KeyV, "v", true),
+            (KeyCode::SuperRight, KeyCode::KeyV, "v", true),
+            (KeyCode::ShiftRight, KeyCode::Insert, "", true),
+            // Dvorak moves V and a Russian layout changes its letter.
+            (KeyCode::ControlLeft, KeyCode::Period, "v", true),
+            (KeyCode::ControlLeft, KeyCode::KeyV, "м", false),
+            (KeyCode::ShiftRight, KeyCode::Numpad0, "0", false),
+            (KeyCode::ShiftLeft, KeyCode::KeyV, "V", false),
+            (KeyCode::ControlLeft, KeyCode::KeyC, "c", false),
+            (KeyCode::ControlLeft, KeyCode::Insert, "", false),
+        ] {
+            let mut keys = Keys::default();
+            let key = keymap::usage(held).or_fail()?;
+            keys.take(key, ElementState::Pressed, false);
+            expect_that!(keys.paste(code, &typed(text)).is_some(), eq(false));
+            keys.send(held, key, ElementState::Pressed, true, false);
+            expect_that!(
+                keys.paste(code, &typed(text)).is_some(),
+                eq(is_paste),
+                "{held:?} {code:?}"
+            );
+            keys.leave();
+            expect_that!(keys.paste(code, &typed(text)).is_some(), eq(false));
+        }
+        for (usage, shortcut) in [
+            (0xE0, PasteShortcut::ControlV),
+            (0xE7, PasteShortcut::CommandV),
+        ] {
+            let mut keys = Keys::default();
+            keys.send(
+                KeyCode::ControlLeft,
+                KeyUsage(usage),
+                ElementState::Pressed,
+                true,
+                false,
+            );
+            expect_that!(keys.paste(KeyCode::KeyV, &typed("v")), some(eq(shortcut)));
+        }
+        // Each of these makes Ctrl+V another shortcut.
+        // ast-grep-ignore: no-hand-listed-enum-variants
+        for extra in [KeyCode::AltLeft, KeyCode::ShiftRight, KeyCode::SuperRight] {
+            let mut keys = Keys::default();
+            for held in [KeyCode::ControlLeft, extra] {
+                keys.send(
+                    held,
+                    keymap::usage(held).or_fail()?,
+                    ElementState::Pressed,
+                    true,
+                    false,
+                );
+            }
+            expect_that!(keys.paste(KeyCode::KeyV, &typed("v")), none());
+        }
+        let mut keys = Keys::default();
+        let shift = KeyCode::ShiftLeft;
+        keys.send(
+            shift,
+            keymap::usage(shift).or_fail()?,
+            ElementState::Pressed,
+            true,
+            false,
+        );
+        expect_that!(
+            keys.paste(KeyCode::Numpad0, &Key::Named(NamedKey::Insert)),
+            some(eq(PasteShortcut::ShiftInsert))
+        );
+        Ok(())
     }
 
     fn wheel(x: f32, y: f32) -> MouseScrollDelta {

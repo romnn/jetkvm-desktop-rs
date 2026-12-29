@@ -114,6 +114,8 @@ pub struct VideoState {
 pub struct OsServices {
     /// Whether OS Services is switched on in the device's settings.
     pub enabled: bool,
+    /// Whether the device has clipboard sharing enabled, when reported.
+    pub clipboard: Option<bool>,
     /// Whether the target's service is connected.
     pub connected: bool,
     /// Whether the target's user still has to allow this device, by `fingerprint`.
@@ -132,14 +134,34 @@ pub struct Sender {
     pub version: String,
 }
 
+/// Which paste shortcuts the target understands.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GuestOs {
+    /// Windows uses the ordinary clipboard for Shift+Insert.
+    Windows,
+    /// A Mac pastes with Command+V.
+    MacOs,
+    /// A Linux terminal can paste the primary selection.
+    Linux,
+    /// Older senders can omit the operating system.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
 /// What the target's clipboard allows.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct GuestClipboard {
+    /// The system that receives the keystrokes.
+    pub os: GuestOs,
     /// Whether the clipboard can be read.
     pub read: bool,
     /// Whether the clipboard can be written.
     pub write: bool,
+    /// Whether every write also sets the primary selection.
+    pub primary: bool,
 }
 
 /// Which file transfers the target allows.
@@ -212,6 +234,23 @@ mod tests {
         });
         let state = VideoState::parse(report)?;
         assert_that!(state.width, eq(3840));
+        assert_that!(
+            state.guest_clipboard,
+            some(field!(GuestClipboard.primary, eq(true)))
+        );
+        assert_that!(
+            state.guest_clipboard,
+            some(field!(GuestClipboard.os, eq(GuestOs::Linux)))
+        );
+        let old = VideoState::parse(json!({"guestClipboard": {"read":true, "write":true}}))?;
+        assert_that!(
+            old.guest_clipboard,
+            some(field!(GuestClipboard.primary, eq(false)))
+        );
+        assert_that!(
+            old.guest_clipboard,
+            some(field!(GuestClipboard.os, eq(GuestOs::Unknown)))
+        );
         assert_that!(state.guest_terminal, eq(true));
         assert_that!(state.guest_file, some(field!(GuestFile.receive, eq(true))));
         assert_that!(

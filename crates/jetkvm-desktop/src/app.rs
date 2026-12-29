@@ -154,7 +154,7 @@ pub struct App {
     local_clipboard: LocalClipboard,
     /// Shares it from [`Self::activate`] on.
     clipboard: Option<ClipboardSync>,
-    /// Whether the target gets secrets too.
+    /// Whether a paste shortcut can send a marked password.
     shares_secrets: bool,
     /// Keeps what the user copies for a question from every target, while the viewer asks one.
     asked: Option<Asked>,
@@ -863,6 +863,7 @@ impl App {
             clipboard_problem: self
                 .clipboard_problem
                 .as_ref()
+                .or_else(|| guest::clipboard_problem(&self.video_state))
                 .map(|problem| problem.reason),
             input_problem: self.input_problem().map(|problem| problem.reason),
             paste: self.paste.state.clone(),
@@ -1252,9 +1253,8 @@ impl App {
         } else {
             self.asked = None;
         }
-        let allows = self.video_state.guest_clipboard;
         if let Some(clipboard) = &self.clipboard {
-            clipboard.update(self.is_focused(), self.session.as_ref(), allows);
+            clipboard.update(self.is_focused(), self.session.as_ref(), &self.video_state);
         }
     }
 
@@ -1402,16 +1402,24 @@ impl App {
         }
         // The target repeats held keys itself and gets its releases even if a prompt has opened.
         if !event.repeat && (!panel || event.state == ElementState::Released) {
-            let takes_input = self.session.is_some() && self.takes_input();
+            let session = self.session.as_ref().filter(|_| self.takes_input());
             let defer_control = is_full && keymap::COMMAND_IS_CONTROL;
-            for pressed in self
+            for &pressed in self
                 .keys
-                .send(code, key, event.state, takes_input, defer_control)
+                .send(code, key, event.state, session.is_some(), defer_control)
             {
-                self.send(ClientMessage::Keypress {
-                    key,
-                    pressed: *pressed,
-                });
+                let Some(session) = session else { break };
+                for control in self.keys.controls_for_key() {
+                    session.send_hid(control);
+                }
+                if pressed
+                    && let Some(shortcut) = self.keys.paste(code, &event.logical_key)
+                    && let Some(clipboard) = &self.clipboard
+                    && clipboard.paste(key, shortcut, &mut self.tasks)
+                {
+                    continue;
+                }
+                session.send_hid(ClientMessage::Keypress { key, pressed });
             }
         }
         panel
@@ -2520,6 +2528,7 @@ impl App {
             #[cfg(target_os = "linux")]
             UserEvent::Drop(news) => self.on_drop(news),
             UserEvent::Clipboard(problem) => self.on_clipboard(problem),
+            UserEvent::NotPasted(message) => self.notices.say(message, Instant::now()),
             UserEvent::Microphone(news) => {
                 if self.microphone.hear(news) {
                     self.notices

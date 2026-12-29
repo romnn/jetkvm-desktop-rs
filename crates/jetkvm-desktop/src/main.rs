@@ -210,6 +210,8 @@ pub enum UserEvent {
     Audio,
     /// Why the text copied last was not shared with the target, or that one is again.
     Clipboard(Option<Problem>),
+    /// A paste was left out, for which the viewer says this.
+    NotPasted(notices::Message),
     /// The job of the app's microphone, or the device that is asked about one, has something to tell.
     Microphone(audio::microphone::News),
     /// The current session has new statistics, which it holds.
@@ -481,7 +483,7 @@ pub struct Preferences {
     pub side_window: bool,
     /// Whether TVs can play the stream, until the user changes it.
     pub tv: bool,
-    /// Whether the target gets a password that is copied here, too.
+    /// Whether a paste shortcut can send a marked password to the target.
     pub share_clipboard_passwords: bool,
 }
 

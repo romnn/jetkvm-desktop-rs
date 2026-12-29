@@ -7,6 +7,8 @@ It has these crates, each named with the `jetkvm-desktop` prefix:
   OS Services channels.
 - `crates/jetkvm-desktop-pairing`: how the viewer and OS Services know each other, with both roles, as
   OS Services builds this crate too.
+- `crates/jetkvm-desktop-clipboard`: what the clipboard of a desktop holds, with the marks of a secret, and
+  setting it, as OS Services builds this crate too.
 - `crates/jetkvm-desktop-video`: hardware decoding per platform, and drawing frames with wgpu.
 - `crates/jetkvm-desktop-cast`: streaming to a TV, through Moonlight, AirPlay or Google Cast.
 - `crates/jetkvm-desktop-ffmpeg-sys`: the static FFmpeg that the Linux and Windows decoder links,

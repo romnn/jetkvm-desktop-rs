@@ -281,7 +281,9 @@ For a microphone without a switch, see [where there is one]({{< ref "/docs/use/s
 ## The clipboard or a file does not arrive
 
 - **"Copied text not shared":** it is longer than about 64 KB.
-- **"Copied password not shared":** your password manager marked it as secret, and [a setting]({{< ref "/docs/use/clipboard-and-files.md#what-is-not-shared" >}}) sends it too.
+- **"Copied password not shared":** your password manager marked it as secret, and [a setting]({{< ref "/docs/use/clipboard-and-files.md#what-is-not-shared" >}}) allows you to paste it with the keyboard.
+- **"Not pasted":** the viewer left a paste out that would have pasted [something older]({{< ref "/docs/use/clipboard-and-files.md#when-a-paste-is-left-out" >}}).
+- **"The clipboard is not shared":** GNOME has no clipboard for programs without a window unless Xwayland is installed, [on either computer]({{< ref "/docs/use/clipboard-and-files.md#what-to-know" >}}).
 - If **Paste here** is missing, check the [connection, versions and file permission]({{< ref "/docs/use/clipboard-and-files.md#get-files-and-folders" >}}).
 - If **"Files not saved"** appears, look under **Settings → Files**. [Copy a smaller selection]({{< ref "/docs/use/clipboard-and-files.md#get-files-and-folders" >}}) without links and try again.
 - **"File not sent":** **Files** in the settings of the side window says why.

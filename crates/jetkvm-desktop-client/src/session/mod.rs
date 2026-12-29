@@ -50,7 +50,7 @@ use crate::audio::{AudioCodec, EncodedAudio};
 use crate::auth::{self, Login, LoginError};
 use crate::discovery::{Kind, NotFound, locate};
 use crate::guest::VideoRate;
-use crate::hid::{ClientMessage, DeviceMessage};
+use crate::hid::{ClientMessage, DeviceMessage, KeyUsage};
 use crate::http;
 pub use crate::http::ResolveError;
 use crate::microphone::{Carried, Voice, VoiceCodec, VoiceEncoder, VoicePacket, VoiceTime};
@@ -75,6 +75,7 @@ pub use self::computer::{
     Acquaintance, Destination, Expected, PairError, PairOptions, PairedAt, pair,
 };
 use self::computer::{Known, Service};
+pub use self::input::Paste;
 use self::input::{HidQueue, KEEP_ALIVE_INTERVAL};
 use self::intake::Arrivals;
 pub use self::intake::{Intake, LATENCY_LOG};
@@ -759,6 +760,14 @@ impl Session {
     /// [`CloseReason::Disconnected`] rather than queue reports without bound.
     pub fn send_hid(&self, message: ClientMessage) {
         self.hid.admit(message);
+    }
+
+    /// Queues the press of the paste key, which waits for [`Paste::go`] with all that follows it.
+    ///
+    /// The target must acknowledge the text first because input travels on a separate channel.
+    #[must_use]
+    pub fn paste(&self, key: KeyUsage) -> Paste {
+        self.hid.paste(key)
     }
 
     /// Says that every key release up to `seen` was sent, and returns when to say so again, if a key

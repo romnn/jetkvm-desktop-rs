@@ -2324,10 +2324,8 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 name = "jetkvm-desktop"
 version = "1.0.0"
 dependencies = [
- "arboard",
  "block2 0.6.2",
  "clap",
- "clipboard-win",
  "color-eyre",
  "cpal",
  "cpu-time",
@@ -2347,6 +2345,7 @@ dependencies = [
  "indoc",
  "jetkvm-desktop-cast",
  "jetkvm-desktop-client",
+ "jetkvm-desktop-clipboard",
  "jetkvm-desktop-device",
  "jetkvm-desktop-offscreen",
  "jetkvm-desktop-video",
@@ -2384,8 +2383,6 @@ dependencies = [
  "wgpu",
  "windows",
  "winit",
- "wl-clipboard-rs",
- "x11rb",
  "zeroize",
 ]
 
@@ -2456,6 +2453,22 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "xattr",
+]
+
+[[package]]
+name = "jetkvm-desktop-clipboard"
+version = "1.0.0"
+dependencies = [
+ "arboard",
+ "clipboard-win",
+ "googletest",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "rustix 1.1.6",
+ "thiserror 2.0.21",
+ "wayland-client",
+ "wl-clipboard-rs",
+ "x11rb",
 ]
 
 [[package]]

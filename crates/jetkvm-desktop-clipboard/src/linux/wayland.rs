@@ -1,0 +1,203 @@
+//! Wayland's `data-control`, which lets a program without a window at the clipboard.
+
+use std::io::{ErrorKind, Read};
+use std::time::Instant;
+
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use wayland_client::protocol::{wl_registry, wl_seat};
+use wayland_client::{Connection, Dispatch, QueueHandle};
+use wl_clipboard_rs::paste::{ClipboardType, Seat};
+use wl_clipboard_rs::watch::{ClipboardEvent, Offer, Watcher};
+
+use super::{MARK, PATIENCE, Watch, desktop};
+use crate::{Error, Held, LARGEST_TEXT, classify};
+
+/// The types of a plain text, the best first.
+const PLAIN: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
+
+/// Takes one offer, which has the types and gives the content, so nothing can change in between.
+pub fn read(selection: ClipboardType, secrets: bool) -> Result<Held, Error> {
+    let mut watcher = watcher(selection)?;
+    // Its first event is what the clipboard holds now, and there is no waiting for another.
+    watcher.cancel_handle().cancel();
+    let event = watcher.next_event().map_err(desktop)?;
+    let Some(ClipboardEvent::Changed {
+        mime_types: types,
+        mut offer,
+        ..
+    }) = event
+    else {
+        return Ok(Held::Nothing);
+    };
+    let is_marked = types.iter().any(|offered| offered == MARK);
+    if is_marked && !secrets {
+        return Ok(Held::Secret(None));
+    }
+    let find = |wanted: &str| {
+        let mut types = types.iter();
+        types.find(|offered| offered.eq_ignore_ascii_case(wanted))
+    };
+    let plain = PLAIN.into_iter().find_map(find);
+    let plain = plain.map(|plain| text(&mut offer, plain)).transpose()?;
+    Ok(classify(plain, is_marked))
+}
+
+pub fn watch(tell: impl Fn() + Send + 'static) -> Result<Watch, Error> {
+    let mut watcher = watcher(ClipboardType::Regular)?;
+    Ok(Box::new(move || {
+        while let Ok(Some(_)) = watcher.next_event() {
+            tell();
+        }
+    }))
+}
+
+/// Watches the clipboard of one seat, always the same one.
+fn watcher(selection: ClipboardType) -> Result<Watcher, Error> {
+    let seats = seats()?;
+    let seat = match seats.chosen() {
+        Some(name) => Seat::Specific(name),
+        None => Seat::Unspecified,
+    };
+    Watcher::new(selection.into(), seat).map_err(desktop)
+}
+
+fn text(offer: &mut Offer<'_>, format: &str) -> Result<String, Error> {
+    let mut pipe = offer.receive(format).map_err(desktop)?;
+    let bytes = read_from(&mut pipe, LARGEST_TEXT)?;
+    // One byte more than fits tells that it is too long, whichever character that cuts.
+    if bytes.len() > LARGEST_TEXT {
+        return Ok(String::from_utf8_lossy(&bytes).into_owned());
+    }
+    String::from_utf8(bytes).map_err(|_| Error::Damaged)
+}
+
+/// Reads up to `most` bytes, and one more if there are, as a program can write without end.
+fn read_from(pipe: &mut (impl Read + std::os::fd::AsFd), most: usize) -> Result<Vec<u8>, Error> {
+    let deadline = Instant::now() + PATIENCE;
+    let mut bytes = Vec::new();
+    let mut part = vec![0; 64 << 10];
+    while bytes.len() <= most {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let left = Timespec::try_from(left).map_err(desktop)?;
+        let ready = match poll(&mut [PollFd::new(pipe, PollFlags::IN)], Some(&left)) {
+            Err(rustix::io::Errno::INTR) => continue,
+            ready => ready.map_err(desktop)?,
+        };
+        if ready == 0 {
+            return Err(Error::Silent);
+        }
+        let read = match pipe.read(&mut part) {
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            read => read.map_err(desktop)?,
+        };
+        if read == 0 {
+            return Ok(bytes);
+        }
+        bytes.extend(part.iter().take(read));
+    }
+    bytes.truncate(most + 1);
+    Ok(bytes)
+}
+
+/// The compositor's seats: how many there are, and the names of those that sent one.
+#[derive(Default)]
+struct Seats {
+    count: usize,
+    names: Vec<String>,
+}
+
+impl Seats {
+    /// When several seats are available, choose the first by name so every read uses the same one.
+    fn chosen(&self) -> Option<&str> {
+        let several = self.count > 1;
+        self.names
+            .iter()
+            .min()
+            .filter(|_| several)
+            .map(String::as_str)
+    }
+}
+
+fn seats() -> Result<Seats, Error> {
+    let connection = Connection::connect_to_env().map_err(desktop)?;
+    let mut queue = connection.new_event_queue();
+    connection.display().get_registry(&queue.handle(), ());
+    let mut seats = Seats::default();
+    // The first round trip lists the globals, the second the seats' names.
+    queue.roundtrip(&mut seats).map_err(desktop)?;
+    queue.roundtrip(&mut seats).map_err(desktop)?;
+    Ok(seats)
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for Seats {
+    fn event(
+        seats: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        (): &(),
+        _: &Connection,
+        queue: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+            && interface == "wl_seat"
+        {
+            seats.count += 1;
+            // Seats have a name from version 2 on.
+            if version >= 2 {
+                registry.bind::<wl_seat::WlSeat, _, _>(name, 2, queue, ());
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for Seats {
+    fn event(
+        seats: &mut Self,
+        _: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Name { name } = event {
+            seats.names.push(name);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+    use std::io::Write as _;
+
+    /// A program that writes without end, or never, does not hold the read up.
+    #[gtest]
+    fn a_read_ends_whatever_the_program_does() {
+        let (mut reader, mut writer) = std::io::pipe().unwrap();
+        let endless = std::thread::spawn(move || while writer.write_all(&[b'a'; 4096]).is_ok() {});
+        expect_that!(read_from(&mut reader, 10_000).unwrap().len(), eq(10_001));
+        drop(reader);
+        endless.join().unwrap();
+
+        let (mut reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"text").unwrap();
+        drop(writer);
+        expect_that!(read_from(&mut reader, 10).unwrap(), eq(b"text"));
+    }
+
+    /// Where a computer has several seats, every read is of the same one.
+    #[gtest]
+    fn several_seats_use_the_first_name() {
+        let chosen = |count, names: &[&str]| {
+            let names = names.iter().map(|&name| name.to_owned()).collect();
+            Seats { count, names }.chosen().map(str::to_owned)
+        };
+        expect_that!(chosen(1, &["seat0"]), none());
+        expect_that!(chosen(2, &["seat1", "seat0"]), some(eq("seat0")));
+    }
+}
