@@ -22,8 +22,8 @@
   USB, over the local network or over Tailscale, there also whether through the internet or a relay.
 - **The language keys of a Japanese or Korean keyboard** go to the other computer from a Mac too, such as Eisū and
   Kana, and from Linux also where a keyboard has Katakana, Hiragana or Zenkaku/Hankaku as keys of their own.
-- On a Mac, the hint about the local network fits into the side window, and no longer sends whoever uses Terminal to
-  a permission that it does not need.
+- On a Mac, the hint about the local network fits into the side window, and no longer sends whoever uses Terminal or SSH
+  to a permission that they do not need.
 
 ## v1.0.0
 

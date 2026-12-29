@@ -17,8 +17,8 @@ const VIDEO_CLOCK_HZ: f64 = 90_000.0;
 /// What may bring the session to the local network, for the user to read.
 ///
 /// The side window has room for two lines.
-const LOCAL_NETWORK_HINT: &str = "No video came through the local network. Allow your app for it in \
-    macOS, unless it is Terminal.";
+const LOCAL_NETWORK_HINT: &str = "No video came through the local network. Allow your app in macOS, \
+    except for Terminal and SSH.";
 
 /// The session's statistics as of its newest report.
 #[derive(Debug, Clone, Copy, PartialEq)]

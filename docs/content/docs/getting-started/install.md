@@ -52,7 +52,7 @@ The graphics card also decodes the video where it can.
   ```
 
   Homebrew does this for you.
-- **For a computer or a JetKVM on your local network,** the viewer needs [the Local Network permission]({{< ref "/docs/jetkvm/connect.md#local-network-on-macos" >}}), unless you start it in Apple's Terminal.
+- **For a computer or a JetKVM on your local network,** the viewer needs [the Local Network permission]({{< ref "/docs/jetkvm/connect.md#local-network-on-macos" >}}) from macOS 15 on, unless you start it in Apple's Terminal or over SSH.
 
 ## Windows
 
@@ -76,7 +76,7 @@ sudo apt install build-essential curl python3 xz-utils pkg-config libclang-dev
 xcode-select --install
 ```
 
-**On Windows,** install [MSYS2](https://www.msys2.org/), and open its **MINGW64** shell.
+**On Windows with an Intel or AMD processor,** install [MSYS2](https://www.msys2.org/), and open its **MINGW64** shell.
 The viewer builds with Rust's GNU toolchain there, not with the one for Visual Studio, and only in a path without spaces.
 
 ```sh
@@ -87,9 +87,8 @@ export PATH="$PATH:$(cygpath -u "$USERPROFILE")/.cargo/bin"
 rustup default stable-x86_64-pc-windows-gnu
 ```
 
-On a computer with an ARM processor, this builds the viewer for x86-64, and Windows has to translate it as it runs.
-[The release](#install-the-viewer) has one for ARM.
-To build that one yourself, open the **CLANGARM64** shell of MSYS2 instead, which nobody has tried yet:
+**On Windows 11 with an ARM processor,** open the **CLANGARM64** shell of MSYS2 instead.
+Nobody has tried this yet, and [the release](#install-the-viewer) has a viewer for ARM too.
 
 ```sh
 pacman -S make diffutils mingw-w64-clang-aarch64-clang

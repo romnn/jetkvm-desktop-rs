@@ -30,6 +30,8 @@ mod tests {
             // Ro and Yen
             (89, 0x87),
             (124, 0x89),
+            // The comma of the number pad
+            (121, 0x85),
             // Katakana and Hiragana, each alone and both in one
             (90, 0x92),
             (91, 0x93),

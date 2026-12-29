@@ -102,7 +102,6 @@ Whether the viewer needs it depends on where you start it:
 Without the permission:
 
 - **If connecting fails with "No route to host" in tmux,** start the viewer outside tmux.
-  A tmux server that was started outside your terminal cannot get the permission.
 - **If the picture is slow at the JetKVM's Tailscale address,** or one in another VPN, although you are in the same local network, the permission may be missing.
   The video then goes through the VPN, and **Metrics** in the side window says so.
   Allow the app, then connect again.
