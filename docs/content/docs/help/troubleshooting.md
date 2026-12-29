@@ -50,10 +50,13 @@ The addresses in `direct` of this connection belong to two computers that you pa
 Write [the `key`]({{< ref "/docs/direct/without-codes.md#the-keys" >}}) of the right one into the connection, and start the viewer anew.
 A JetKVM in the same connection works meanwhile.
 
-### "The connections … both have the address …"
+### "… names more than one machine"
 
-You gave an address that two connections in your settings have, also if the viewer says that they "have different keys" for it.
-Start one of them by its name.
+What you gave can mean two of the machines that the viewer knows, and it does not guess which one you mean.
+It may be an address that two connections in your settings have, or the address of a connection and the name of another computer that you paired.
+
+The message says what starts each of them alone, and the name of a connection always works.
+For an address that you gave with `--direct`, start the connection by its name instead.
 
 ### "Nothing called … was found"
 

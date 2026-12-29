@@ -527,7 +527,8 @@ mod tests {
         Ok(())
     }
 
-    /// The cipher on the command line counts before that of a connection, for the window and for every command.
+    /// The cipher on the command line counts before that of a connection, for the window and for every command,
+    /// also where the address of the computer beside its JetKVM names the connection.
     #[gtest]
     fn the_cipher_goes_with_every_command() -> eyre::Result<()> {
         let folder = tempfile::tempdir()?;
@@ -535,23 +536,27 @@ mod tests {
         let text = indoc! {r#"
             [connections.office]
             address = "jetkvm"
+            direct = "studio"
             cipher = "aes128-gcm"
         "#};
         std::fs::write(&path, text)?;
         let strongest = ["--cipher", "aes256-gcm"].as_slice();
-        let terminal = ["machine", "terminal", "office"].as_slice();
-        for (arguments, cipher) in [
-            (terminal.to_vec(), Cipher::Aes128Gcm),
-            ([strongest, terminal].concat(), Cipher::Aes256Gcm),
-            ([terminal, strongest].concat(), Cipher::Aes256Gcm),
-            ([strongest, &["office"]].concat(), Cipher::Aes256Gcm),
-        ] {
-            let options = [&["jetkvm-desktop"], arguments.as_slice()].concat();
-            let options = Options::try_parse_from(options)?;
-            let data = Folder::for_test(folder.path());
-            let config = Config::read(Some(path.clone()), data, &options.settings())?;
-            let settings = config.find("office")?.settings;
-            expect_that!(settings.cipher, some(eq(cipher)), "{arguments:?}");
+        for named in ["office", "studio"] {
+            let terminal = ["machine", "terminal", named];
+            let terminal = terminal.as_slice();
+            for (arguments, cipher) in [
+                (terminal.to_vec(), Cipher::Aes128Gcm),
+                ([strongest, terminal].concat(), Cipher::Aes256Gcm),
+                ([terminal, strongest].concat(), Cipher::Aes256Gcm),
+                ([strongest, &[named]].concat(), Cipher::Aes256Gcm),
+            ] {
+                let options = [&["jetkvm-desktop"], arguments.as_slice()].concat();
+                let options = Options::try_parse_from(options)?;
+                let data = Folder::for_test(folder.path());
+                let config = Config::read(Some(path.clone()), data, &options.settings())?;
+                let settings = config.find(named)?.settings;
+                expect_that!(settings.cipher, some(eq(cipher)), "{arguments:?}");
+            }
         }
         Ok(())
     }

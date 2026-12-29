@@ -9,9 +9,13 @@
   not come about.
   `--cipher` now works with the `machine` commands as well.
   Without either, nothing changes.
-- **The address of a connection always starts with its settings,** also when a computer that you paired has the
-  same name, or when it is the one in `direct` beside a JetKVM.
-  Until now, both got only the settings for every connection.
+- **Breaking: a name or an address that can mean two machines starts neither.**
+  The viewer says what starts each of them, where it took the first one without a word, which could be another
+  computer or other settings than you meant.
+  The name of a connection always works.
+  A computer now starts with the settings of its connection however you name it: by the address in `direct`
+  beside a JetKVM, by the name under which you paired it, or by the address where you paired it.
+  Until now, all three got only the settings for every connection.
 - **The pointer no longer lags behind the mouse** in a direct connection to a Mac: only your own one is left,
   in the shape that it has on the Mac.
   It takes a newer OS Services than 1.0.0 there; an older one works as before.
