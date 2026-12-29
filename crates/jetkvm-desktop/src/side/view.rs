@@ -122,6 +122,13 @@ impl View {
         actions
     }
 
+    fn select(&mut self, tab: Tab) {
+        if self.tab == Tab::Metrics && tab != Tab::Metrics {
+            self.metrics.clear_counters();
+        }
+        self.tab = tab;
+    }
+
     fn tabs(&mut self, ui: &Ui, rect: Rect, has_jetkvm: bool, palette: &Palette) {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(9), palette.raised);
@@ -129,7 +136,7 @@ impl View {
             (TABS.as_slice(), 3.0)
         } else {
             if self.tab == Tab::Power {
-                self.tab = Tab::Metrics;
+                self.select(Tab::Metrics);
             }
             (TABS_WITHOUT_JETKVM.as_slice(), 2.0)
         };
@@ -143,7 +150,7 @@ impl View {
             left += width;
             let response = ui.interact(button, Id::unique(("tab", name)), Sense::click());
             if response.clicked() {
-                self.tab = tab;
+                self.select(tab);
             }
             let color = if self.tab == tab {
                 ui.painter()
@@ -522,6 +529,7 @@ mod tests {
             (State::WithoutJetkvm, true, true, ""),
             (State::ThroughJetkvm, true, true, "+ JetKVM"),
             (State::OlderService, false, true, "+ encode + JetKVM"),
+            (State::OlderServiceDirect, false, true, "+ encode"),
             (State::Overheating, false, false, "+ encode"),
         ] {
             let snapshot = preview::snapshot(state, start);
@@ -659,6 +667,57 @@ mod tests {
                 .any(|text| text.starts_with("OS Services does not say"));
             expect_that!(unknown, eq(omitted));
         }
+    }
+
+    /// The remote CPU and screen refresh rate can each be missing independently.
+    #[gtest]
+    fn only_what_the_computer_tells_is_there() {
+        let start = Instant::now();
+        let now = start + preview::HISTORY;
+        for (state, loads, rate) in [
+            (State::Normal, 2, "60 of 60 fps"),
+            (State::WithoutJetkvm, 2, "60 fps"),
+            (State::ThroughJetkvm, 1, "60 of 60 fps"),
+            (State::OlderServiceDirect, 1, "60 fps"),
+        ] {
+            let texts = texts_of(&preview::snapshot(state, start), Tab::Metrics, now);
+            let said = texts.iter().filter(|text| *text == "CPU").count();
+            expect_that!(said, eq(loads), "{state:?}");
+            expect_that!(texts, contains(eq(rate)), "{state:?}");
+        }
+    }
+
+    /// A new session shows its first CPU reading without counting down from the previous one.
+    #[gtest]
+    fn the_load_starts_afresh_after_reconnecting() {
+        let start = Instant::now();
+        let mut view = View::new();
+        let mut snapshot = preview::snapshot(State::Normal, start);
+        snapshot.history = History::default();
+        let record = |snapshot: &mut Snapshot, load: Option<f64>| {
+            snapshot.tells_load = load.is_some();
+            snapshot.history.push(
+                start,
+                Values {
+                    target_load: load,
+                    ..Values::default()
+                },
+            );
+        };
+        let mut show = |snapshot: &Snapshot| texts_in(&mut view, snapshot, start);
+        record(&mut snapshot, Some(97.0));
+        expect_that!(show(&snapshot), contains(eq("97%")));
+        record(&mut snapshot, None);
+        expect_that!(show(&snapshot), not(contains(eq("97%"))));
+        record(&mut snapshot, Some(7.0));
+        expect_that!(show(&snapshot), contains(eq("7%")));
+
+        // Metrics never draws the next gap.
+        view.select(Tab::Settings);
+        record(&mut snapshot, None);
+        record(&mut snapshot, Some(81.0));
+        view.select(Tab::Metrics);
+        expect_that!(texts_in(&mut view, &snapshot, start), contains(eq("81%")));
     }
 
     /// Once the time to encode is not known any more, the number without it stands there at once, and does

@@ -55,6 +55,8 @@ pub struct Snapshot {
     pub has_jetkvm: bool,
     /// The two ways to the target, where there are two.
     pub ways: Option<Ways>,
+    /// Whether the computer says how busy it is.
+    pub tells_load: bool,
     /// The way its picture takes.
     pub path: Path,
     /// Why the JetKVM's own numbers are missing, if they are.
@@ -105,6 +107,8 @@ pub struct Picture {
     pub name: String,
     /// Its size, rate and codec.
     pub format: String,
+    /// The screen's refresh rate in Hz, which can exceed the capture rate.
+    pub rate: Option<String>,
 }
 
 /// Why there is no picture.
@@ -327,9 +331,10 @@ impl Picture {
             2160 => "4K".to_owned(),
             height => format!("{height}p"),
         };
-        let rate = source
-            .frame_rate()
-            .map_or_else(String::new, |rate| format!(", {rate:.0} Hz"));
+        let rate = source.frame_rate().map(|rate| format!("{rate:.0}"));
+        let hertz = rate
+            .as_ref()
+            .map_or_else(String::new, |rate| format!(", {rate} Hz"));
         let codec = report.codec.map_or("", |codec| match codec {
             VideoCodec::H264 => ", H.264",
             VideoCodec::H265 => ", H.265",
@@ -341,7 +346,8 @@ impl Picture {
                 Some(Jetkvm::OnTheWay(Some(Cable::Usb))) => format!("{size} via OS Services"),
                 Some(Jetkvm::OnTheWay(None)) => format!("{size} via JetKVM"),
             },
-            format: format!("{width} × {height}{rate}{codec}"),
+            format: format!("{width} × {height}{hertz}{codec}"),
+            rate,
         }
     }
 }
@@ -436,13 +442,14 @@ mod tests {
                 eq(&Picture {
                     name: name.into(),
                     format: "3840 × 2160, 60 Hz, H.265".into(),
+                    rate: Some("60".into()),
                 })
             );
         }
     }
 
-    /// OS Services itself does not say how many pictures a second its screen has, and the format then
-    /// does without.
+    /// OS Services 1.0.0 itself does not say how many pictures a second its screen has, nor does a later
+    /// one of a screen without a rate of its own, and the format then does without.
     #[gtest]
     fn a_picture_without_a_rate_names_none() {
         let guest = VideoState {
@@ -451,6 +458,7 @@ mod tests {
         };
         let picture = Picture::of(path(None), &report(1920, 1080), &guest);
         expect_that!(picture.format, eq("1920 × 1080, H.265"));
+        expect_that!(picture.rate, none());
     }
 
     /// What the user chose and what is in use win over how the connection is doing, and a way

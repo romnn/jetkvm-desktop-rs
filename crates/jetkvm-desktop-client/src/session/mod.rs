@@ -54,6 +54,7 @@ use crate::hid::{ClientMessage, DeviceMessage};
 use crate::http;
 pub use crate::http::ResolveError;
 use crate::microphone::{Carried, Voice, VoiceCodec, VoiceEncoder, VoicePacket, VoiceTime};
+use crate::numbers::Load;
 use crate::pointer;
 use crate::rpc::{Incoming, RpcError};
 use crate::signaling::{self, DeviceSignal};
@@ -549,6 +550,7 @@ pub struct Session {
     statistics: watch::Receiver<Option<Statistics>>,
     device_state: watch::Sender<DeviceState>,
     pointer: watch::Sender<pointer::Look>,
+    load: watch::Sender<Option<Load>>,
 }
 
 /// Two handles are equal when they are of the same session.
@@ -712,6 +714,7 @@ impl Session {
                 statistics: statistics_cell,
                 device_state,
                 pointer,
+                load: watch::Sender::default(),
             },
             event_receiver,
         ))
@@ -866,6 +869,16 @@ impl Session {
         self.pointer.send_replace(pointer::Look::Unknown);
     }
 
+    pub(crate) fn record_load(&self, load: Load) {
+        self.load.send_replace(Some(load));
+    }
+
+    /// Returns the last reading from [`numbers::follow`](crate::numbers::follow).
+    #[must_use]
+    pub fn load(&self) -> watch::Receiver<Option<Load>> {
+        self.load.subscribe()
+    }
+
     /// Takes the rate of the target's video as the session starts, unless the device reported a
     /// newer one first.
     pub(crate) fn set_first_video_rate(&self, rate: VideoRate) {
@@ -924,6 +937,7 @@ impl Session {
             statistics,
             device_state: watch::Sender::default(),
             pointer: watch::Sender::default(),
+            load: watch::Sender::default(),
         }
     }
 }

@@ -16,6 +16,7 @@ use jetkvm_desktop_client::audio;
 use jetkvm_desktop_client::auth::{self, Login, LoginError, Refusal};
 use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::guest;
+use jetkvm_desktop_client::numbers;
 use jetkvm_desktop_client::pairing::viewer::Occupied;
 use jetkvm_desktop_client::pairing::{Name, PublicKey};
 use jetkvm_desktop_client::pointer;
@@ -957,8 +958,17 @@ async fn announce_news(shared: &Shared, session: &Session) {
         announce_device_state(shared, session),
         announce_statistics(&shared.window, session),
         draw_pointer(shared, session),
-        announce_pointer(&shared.window, session)
+        announce_pointer(&shared.window, session),
+        ask_for_numbers(session)
     );
+}
+
+/// The window reads the load as it measures the session.
+async fn ask_for_numbers(session: &Session) {
+    match numbers::follow(session).await {
+        Ok(()) | Err(CallError::SessionClosed) => {}
+        Err(err) => tracing::warn!(%err, "could not read the computer's load"),
+    }
 }
 
 /// Has a computer leave its pointer out of the picture, so that the one of the user's own desktop is
@@ -2940,6 +2950,27 @@ mod tests {
             (matches!(event, UserEvent::Pointer) && is_hidden).then_some(())
         };
         app.next(hidden).await
+    }
+
+    /// The computer is asked for its numbers as soon as it is connected, and the window finds the newest.
+    #[gtest]
+    #[tokio::test]
+    async fn a_computer_tells_how_busy_it_is() -> googletest::Result<()> {
+        let (_jetkvm, mut app, _direct, mut viewer) = beside_a_jetkvm().await?;
+        let call = loop {
+            match within(viewer.next()).await?.or_fail()? {
+                Event::Call(call) if call.method() == "guestNumbers" => break call,
+                _ => {}
+            }
+        };
+        viewer.notify("videoInputState", &report(true, true));
+        let session = answering(&mut viewer, &mut 0, app.session(Way::Direct)).await?;
+        let mut told = session.load();
+        call.succeed(&json!({"load": 0.25}));
+        within(told.changed()).await??;
+        let load = told.borrow_and_update().or_fail()?;
+        expect_that!(load.at(Instant::now()), some(eq(0.25)));
+        Ok(())
     }
 
     /// Once OS Services had no picture, however shortly, one that was decoded before does not put the

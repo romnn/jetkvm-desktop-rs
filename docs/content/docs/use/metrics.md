@@ -77,7 +77,10 @@ If any of the three readings lacks an encode time, the viewer leaves encoding ou
 
 - **Where the picture comes from,** with its size: `4K direct`, `4K via OS Services` for one that OS Services captures and the JetKVM passes on, or `4K via HDMI`.
   While the JetKVM changes from one to the other, it says `4K via JetKVM`.
-- **The pictures a second,** such as `60 of 60 fps`: those that your window showed, of those that the other computer's picture has.
+- **The pictures a second,** such as `60 of 60 fps`: those that your window showed, of those that the other computer's screen has.
+  OS Services takes at most 60 a second, so `60 of 144 fps` is normal for a screen with 144 Hz.
+  The second number is missing, as in `60 fps`, for a screen that changes its refresh rate by itself, such as one with ProMotion, and over a direct connection to version 1.0.0 of OS Services.
+  Under X11 with a graphics card of NVIDIA, it is the rate that is set, also while G-SYNC changes it.
 
 ## The way of the picture
 
@@ -118,6 +121,12 @@ Encode and decode have no limit of their own, as [the whole latency](#the-latenc
 | Number | What it is | When red |
 |---|---|---|
 | Encode | the encode part of the latency | while [**Slow encoder** is red](#when-latency-turns-red) |
+| CPU | the share of all its processor cores in use by all programs | over 90% |
+
+**CPU** appears only over a direct connection to OS Services newer than 1.0.0.
+It is missing when OS Services cannot measure the whole computer, as on Windows with more than one processor group.
+A reading expires three seconds after the viewer asks for it, including the time the answer spends on the network.
+Without a fresh reading the number disappears and the graph has a gap.
 
 **Network:**
 
@@ -146,6 +155,8 @@ Encode and decode have no limit of their own, as [the whole latency](#the-latenc
 
 ## When the other computer is slow
 
+- **Look at its CPU.**
+  When that is red, its programs leave little for the picture, so close what you do not need there.
 - **Look at which encoder it uses.**
   [The log]({{< ref "/docs/run/logs.md" >}}) of OS Services there names it in the line that starts with `direct: capturing`.
   With `openh264`, the processor encodes, which takes long on a large screen.
