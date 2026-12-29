@@ -51,6 +51,7 @@ pub struct Snapshot {
     pub missing_display: Option<String>,
     pub audio: controls::Controls,
     pub scaling: Scaling,
+    pub full_screen_bars: crate::bars::Theme,
     /// The backend that decodes, once it decoded a picture.
     pub decoder: Option<&'static str>,
     /// The next launch uses these choices unless the command line sets them.
@@ -167,6 +168,7 @@ pub fn may_wake(source: &VideoState) -> bool {
 #[derive(Debug, Clone)]
 pub enum Setting {
     Scaling(Scaling),
+    FullScreenBars(crate::bars::Theme),
     SendAllKeys(bool),
     AlwaysOnTop(bool),
     OpenAtLaunch(bool),

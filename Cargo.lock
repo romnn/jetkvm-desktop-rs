@@ -2732,6 +2732,7 @@ dependencies = [
  "strum",
  "tempfile",
  "thiserror 2.0.21",
+ "tiny-skia",
  "tokio",
  "toml_edit",
  "tracing",

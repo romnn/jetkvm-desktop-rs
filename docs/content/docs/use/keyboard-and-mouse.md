@@ -39,7 +39,7 @@ Any space beside or above and below the picture stays black.
 
 ## Full screen
 
-The picture fills the whole screen that the window is on, without a bar, a dock or a taskbar.
+The viewer fills the screen that the window is on and hides the desktop bars and dock.
 
 - **On Linux and Windows,** click the button beside the computer's name in the side window.
   Or move the pointer to the top edge of the viewer, and click <kbd>Full Screen</kbd>.
@@ -64,7 +64,26 @@ On Sway, leave full screen to reach [the side window](#the-side-window).
 With two monitors, two viewers can each fill one, and the mouse moves from one to the other.
 A click gives the keyboard to the viewer that you click.
 
-If the other computer's screen has another shape than yours, the rest stays black.
+### The bars beside the picture
+
+When the picture leaves enough room in full screen, the viewer shows the computer's name and the [latency]({{< ref "/docs/use/metrics.md" >}}) in the black space beside or below it.
+For the first five seconds, the bar shows how to leave full screen.
+The bars dim while you work and brighten when you move the pointer over either one.
+The bars update with each picture, or on their own once the picture has stood still for a second.
+A slow connection gets the same warning as in **Metrics**.
+Only **Metrics** announces the warning to a screen reader.
+
+Choose **Settings → Window → Full screen bars** in the side window, or set `full-screen-bars` in the [settings file]({{< ref "/docs/settings/file.md" >}}).
+
+| Theme | What you see |
+|---|---|
+| `"quiet"` (default) | The name and latency in a corner |
+| `"alert"` | Only trouble and the microphone when it is on |
+| `"sentence"` | The latency in words |
+| `"widget"` | A card with latency and frames per second |
+| `"path"` | How long encoding, the network and decoding take |
+| `"terminal"` | The numbers in green, including packet loss |
+| `"off"` | Black bars |
 
 ## The side window
 

@@ -34,6 +34,7 @@ use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 use crate::audio::SessionAudio;
 use crate::audio::controls::{self, Change};
 use crate::audio::microphone::{Light, Microphone};
+use crate::bars;
 use crate::clipboard::{Asked, LocalClipboard};
 use crate::computers::{Computers, Go};
 use crate::config::{Config, Edits, Identity, Reader, Saving, Target, Writer};
@@ -200,6 +201,7 @@ pub struct App {
     muted: Arc<AtomicBool>,
     /// How the video is scaled to the window.
     scaling: Scaling,
+    full_screen_bars: bars::Theme,
     /// The weakest encryption that a session takes.
     cipher: Cipher,
     /// What the current session's audio player reports.
@@ -238,6 +240,8 @@ struct View {
     egui_input: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
     passes: Passes,
+    bars: bars::Layer,
+    hint_until: Option<Instant>,
     /// Creates the pipelines of `video` ahead.
     shaders: Option<JoinHandle<()>>,
 }
@@ -483,16 +487,24 @@ impl Drag {
 #[derive(Default)]
 struct Stats {
     shown: u64,
+    last_picture: Option<Instant>,
     /// When the current second started, and how many frames were shown by then.
     window_start: Option<Instant>,
     shown_before_window: u64,
 }
 
 impl Stats {
+    /// Let pictures carry bar changes until a whole second of measurement passes without one.
+    fn still_at(&self, now: Instant) -> Instant {
+        self.last_picture
+            .map_or(now, |last| last + Duration::from_secs(1))
+    }
+
     /// Counts a frame presented at `presented`, with its timing when the decoder said which
     /// access unit its picture came from.
     fn record(&mut self, timing: Option<Timing>, presented: Instant) {
         self.shown += 1;
+        self.last_picture = Some(presented);
         let start = *self.window_start.get_or_insert(presented);
         let elapsed = presented.duration_since(start);
         if elapsed >= Duration::from_secs(1) {
@@ -530,6 +542,7 @@ impl App {
             playback,
             muted,
             scaling,
+            full_screen_bars,
             cipher,
             always_on_top,
             tv,
@@ -616,6 +629,7 @@ impl App {
             playback,
             muted: Arc::new(AtomicBool::new(muted)),
             scaling,
+            full_screen_bars,
             cipher,
             audio: Arc::default(),
             displays: Displays::default(),
@@ -630,7 +644,7 @@ impl App {
         self.pointer_look = None;
         self.cursor.take(&pointer::Look::Unknown);
         self.way = None;
-        self.input_ready = false;
+        self.set_input_ready(false);
         self.keys.end_session();
         self.drag = Drag::default();
         self.scroll.reset();
@@ -981,6 +995,7 @@ impl App {
             missing_display: self.displays.missing(&self.video_state.guest_displays),
             audio: self.audio_controls(),
             scaling: self.scaling,
+            full_screen_bars: self.full_screen_bars,
             decoder: self.shown().and_then(|picture| picture.backend),
             software_decoding: command
                 .software_decoding
@@ -1033,8 +1048,49 @@ impl App {
         }
     }
 
-    /// Brings the side window up to date, if it is open.
+    fn bar_facts(&self) -> Option<bars::Facts> {
+        let picture = self.shown()?;
+        let jetkvm = match self.path().jetkvm {
+            Some(Jetkvm::OnTheWay(Some(Cable::Hdmi))) => bars::Jetkvm::Encodes,
+            Some(Jetkvm::OnTheWay(_)) => bars::Jetkvm::Passes,
+            Some(Jetkvm::Beside(_)) | None => bars::Jetkvm::Aside,
+        };
+        let latest = self.history.latest()?;
+        let numbers = if matches!(
+            self.statuses.of(self.shown_way()),
+            Status::Connected { failure: Some(_) }
+        ) {
+            Err(bars::Stopped::Reconnecting)
+        } else if let Some(last) = self.stats.last_picture
+            && last.elapsed() >= Duration::from_secs(3)
+        {
+            Err(bars::Stopped::Silent(last.elapsed().as_secs()))
+        } else {
+            Ok(bars::Numbers {
+                latency: self.history.live()?,
+                frames: latest.shown?,
+                loss: latest.loss,
+                rate: latest.bitrate,
+            })
+        };
+        Some(bars::Facts {
+            name: self.computers.title().to_owned(),
+            jetkvm,
+            size: [picture.size.width, picture.size.height],
+            numbers,
+            verdict: self.history.verdict(),
+            microphone: self.microphone.light() != Light::Off,
+        })
+    }
+
+    /// Brings both views of the connection up to date, even with the side window closed.
     fn update_side(&mut self) {
+        if self.full_screen_bars != bars::Theme::Off && self.is_full() {
+            let facts = self.bar_facts();
+            if let Some(view) = &mut self.view {
+                view.bars.tell(facts);
+            }
+        }
         let sees_network = self.side.as_deref().is_some_and(SideWindow::shows_metrics);
         let address = self.remote().filter(|_| sees_network);
         self.inquiry.follow(address, &mut self.tasks);
@@ -1299,6 +1355,13 @@ impl App {
         self.dialog.is_some() || self.asks_password().is_some()
     }
 
+    fn set_input_ready(&mut self, ready: bool) {
+        self.input_ready = ready;
+        if ready {
+            self.keys.begin();
+        }
+    }
+
     fn takes_input(&self) -> bool {
         self.input_ready && self.is_active() && !self.is_asking()
     }
@@ -1480,6 +1543,7 @@ impl App {
         if !view.facts.follow_viewer(is_full, event) {
             return;
         }
+        view.hint_until = None;
         self.release_buttons();
         self.offers_buttons = false;
         if is_full {
@@ -1693,6 +1757,7 @@ impl App {
         // Acquire the surface before taking the frame, so waiting for the surface cannot
         // age a frame already chosen.
         let surface_texture = view.acquire()?;
+        view.bars.present(&view.egui);
         // The GPU has had time to finish meanwhile, which this asks anew for a frame that arrived since
         // the check above.
         // One that still has to wait asks for a redraw of its own.
@@ -1901,6 +1966,10 @@ impl App {
                 self.scaling = scaling;
                 settings.scaling = Some(scaling);
             }
+            Setting::FullScreenBars(theme) => {
+                self.full_screen_bars = theme;
+                settings.full_screen_bars = Some(theme);
+            }
             Setting::SendAllKeys(on) => {
                 self.send_all_keys = on;
                 settings.send_all_keys = Some(on);
@@ -2085,6 +2154,30 @@ impl App {
         None
     }
 
+    fn bar_display(&self, is_full: bool) -> Option<bars::Display> {
+        let theme = self.full_screen_bars;
+        if !is_full || theme == bars::Theme::Off || self.shown().is_none() {
+            return None;
+        }
+        let view = self.view.as_ref()?;
+        view.facts.drawable_size()?;
+        let scale = view.egui.pixels_per_point();
+        let viewport = view.viewport()?;
+        let pointer = view.facts.pointer.filter(|_| view.facts.is_pointed_at);
+        let place = bars::Place {
+            screen: crate::hud::video_rect(view.area(), scale),
+            picture: crate::hud::video_rect(viewport, scale),
+            is_looked_at: self.drag.buttons() == MouseButtons::default()
+                && pointer.is_some_and(|point| !viewport.contains(point.x, point.y)),
+        };
+        place.fits(theme).then_some(bars::Display {
+            place,
+            scale,
+            theme,
+            hint: view.hint_until.is_some(),
+        })
+    }
+
     /// Shows what the viewer has besides the picture as of `now`, and the HUD over it; returns what
     /// the user chose there.
     fn panels(&mut self, context: &egui::Context, now: Instant) -> Option<Choice> {
@@ -2115,9 +2208,20 @@ impl App {
         } else {
             middle_is_free = true;
         }
+        let is_full = self.is_full();
+        if middle_is_free
+            && let Some(mut display) = self.bar_display(is_full)
+            && let Some(view) = &mut self.view
+        {
+            if self.notices.take_full_screen_hint() {
+                view.hint_until = Some(now + Duration::from_secs(5));
+                display.hint = true;
+            }
+            view.bars.show(context, display);
+        }
         // On macOS, the menu bar comes at the edge, also in full screen.
         if !cfg!(target_os = "macos") {
-            let (has_side, is_full) = (self.side.is_some(), self.is_full());
+            let has_side = self.side.is_some();
             let offered = &mut self.offers_buttons;
             let clicked = prompts::top_buttons(context, offered, has_side, is_full);
             choice = clicked.map(Choice::AtTop).or(choice);
@@ -2257,6 +2361,8 @@ impl View {
             egui_input,
             egui_renderer,
             passes: Passes::default(),
+            bars: bars::Layer::default(),
+            hint_until: None,
             shaders: None,
         }
     }
@@ -2582,6 +2688,13 @@ impl App {
             view.guard.set(on, is_full);
             #[cfg(windows)]
             view.guard.set(on, is_full, &self.keys);
+            view.hint_until.take_if(|until| *until <= self.round);
+        }
+        let display = self
+            .bar_display(is_full)
+            .filter(|_| !self.is_asking() && self.presented().is_ok());
+        if let Some(view) = &mut self.view {
+            view.bars.prepare(display, &mut self.tasks, &self.proxy);
         }
         // Give Escape and releases already in this batch their turn before sending a hold.
         if let Some(session) = self.session.as_ref().filter(|_| self.takes_input()) {
@@ -2619,6 +2732,8 @@ impl App {
             control_at,
             #[cfg(target_os = "linux")]
             self.view.as_ref().and_then(|view| view.guard.idle_at()),
+            self.view.as_ref().and_then(|view| view.bars.wake_at()),
+            self.view.as_ref().and_then(|view| view.hint_until),
         ];
         due.into_iter().flatten().min()
     }
@@ -2701,11 +2816,21 @@ impl App {
         None
     }
 
+    fn take_bars(&mut self, ready: bars::Ready) {
+        if let Some(view) = &mut self.view
+            && view.bars.take(ready)
+            && view.facts.drawable_size().is_some()
+        {
+            let due = self.stats.still_at(Instant::now());
+            self.redraw_at = Some(self.redraw_at.map_or(due, |before| before.min(due)));
+        }
+    }
+
     fn take(&mut self, event: UserEvent) {
         match event {
             UserEvent::FrameReady => return self.draw_waiting_picture(),
             UserEvent::Pointer => return self.follow_pointer(),
-            // Only the HUD and the side window show it, neither of which redraws the viewer.
+            UserEvent::Bars(ready) => return self.take_bars(*ready),
             UserEvent::Statistics => return self.take_statistics(),
             // The list hears of these, and `user_event` has the last.
             UserEvent::Search(_)
@@ -2736,10 +2861,7 @@ impl App {
                 self.session = Some(session);
                 self.offer_microphone();
                 self.follow_pointer();
-                self.input_ready = input_ready;
-                if input_ready {
-                    self.keys.begin();
-                }
+                self.set_input_ready(input_ready);
                 // A wake-up still queued from the last session stands in for this one's first.
                 self.take_device_state();
                 self.output = output;
@@ -2752,10 +2874,7 @@ impl App {
             UserEvent::Captured => return self.deliver_captured(None),
             UserEvent::CapsLock => return self.on_caps_lock(),
             UserEvent::Read(number, config) => self.on_read(number, config),
-            UserEvent::InputReady => {
-                self.input_ready = true;
-                self.keys.begin();
-            }
+            UserEvent::InputReady => self.set_input_ready(true),
             UserEvent::SessionEnded => self.forget_session(),
             UserEvent::DeviceState(waiting) => {
                 // Swapped before the state is read, so a report that found the flag still set is
@@ -2956,6 +3075,21 @@ mod tests {
     use super::*;
     use googletest::prelude::*;
     use winit::event::DeviceId;
+
+    /// Even a slow, uneven stream brings the bars along before they ask for their own redraw.
+    #[gtest]
+    fn only_a_still_picture_needs_a_redraw_for_the_bars() {
+        let mut stats = Stats::default();
+        let mut now = Instant::now();
+        for gap in [40, 40, 84, 125, 500] {
+            stats.record(None, now);
+            let due = stats.still_at(now);
+            now += Duration::from_millis(gap);
+            expect_that!(due, gt(now));
+        }
+        let later = now + Duration::from_secs(1);
+        expect_that!(stats.still_at(later), le(later));
+    }
 
     /// The desktop can resize, move the pointer and report the release before the next idle event.
     #[gtest]

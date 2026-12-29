@@ -501,6 +501,13 @@ impl Notices {
         self.banner = Some(Banner { message, stage });
     }
 
+    /// The hint has room beside the picture, so it needs no banner over it.
+    pub fn take_full_screen_hint(&mut self) -> bool {
+        self.banner
+            .take_if(|banner| banner.message == Message::FULL_SCREEN)
+            .is_some()
+    }
+
     /// Takes `message` back at `now`, as what it says is over.
     pub fn withdraw(&mut self, message: &Message, now: Instant) {
         let banner = self.banner.as_mut();

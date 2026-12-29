@@ -47,6 +47,8 @@ const OWN_FILE: &str = "jetkvm-desktop/config.toml";
 pub struct Settings {
     /// How the video is scaled to the window.
     pub scaling: Option<Scaling>,
+    /// What to show beside the picture in full screen.
+    pub full_screen_bars: Option<crate::bars::Theme>,
     /// Whether the viewer starts unmuted.
     pub audio: Option<bool>,
     /// Whether to receive sound, including for a TV.
@@ -86,6 +88,7 @@ impl Settings {
     pub fn or(self, other: Self) -> Self {
         Self {
             scaling: self.scaling.or(other.scaling),
+            full_screen_bars: self.full_screen_bars.or(other.full_screen_bars),
             audio: self.audio.or(other.audio),
             allow_sound: self.allow_sound.or(other.allow_sound),
             allow_microphone: self.allow_microphone.or(other.allow_microphone),
@@ -2665,6 +2668,45 @@ mod tests {
         // A broken file cannot confirm a choice from an earlier reading.
         std::fs::write(&path, "[")?;
         expect_that!(now.read_again().is_err(), eq(true));
+        Ok(())
+    }
+
+    /// The theme follows the connection across a switch, including one that turns the bars off.
+    #[gtest]
+    fn full_screen_bars_follow_the_computer() -> eyre::Result<()> {
+        use crate::bars::Theme;
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("config.toml");
+        std::fs::write(
+            &path,
+            formatdoc! {r#"
+            full-screen-bars = "path"
+            {FILE}
+        "#},
+        )?;
+        let config = Config::read(
+            Some(path),
+            Folder::for_test(folder.path()),
+            Settings::default(),
+        )?;
+        let office = config.find("office")?;
+        expect_that!(office.settings.full_screen_bars, some(eq(Theme::Path)));
+        office.place.save(
+            &Settings {
+                full_screen_bars: Some(Theme::Off),
+                ..Settings::default()
+            },
+            None,
+        )?;
+        let now = config.read_again()?;
+        expect_that!(
+            now.find("office")?.settings.full_screen_bars,
+            some(eq(Theme::Off))
+        );
+        expect_that!(
+            now.find("homelab")?.settings.full_screen_bars,
+            some(eq(Theme::Path))
+        );
         Ok(())
     }
 
