@@ -67,7 +67,9 @@ On a Mac, the program hears silence instead, and on Windows too, after what is s
   [Linux](#directly-to-linux) needs nothing more on most desktops.
   [A Mac](#directly-to-a-mac) and [Windows](#directly-to-windows) need a driver, which you install once.
   If something is missing, the settings say what to do.
-  If the microphone stops working for five seconds, the viewer stops recording and says why.
+  If the microphone stops working for five seconds, OS Services newer than 1.0.0 tells the viewer.
+  The viewer then stops recording and says why.
+  On Linux, older versions keep trying to restore the microphone while the viewer keeps recording.
 - **Through a JetKVM:** yes, once its USB microphone is on.
   Turn that on under **Audio & Camera** on the JetKVM's web page.
   Until then, the settings say **Off in the JetKVM**.

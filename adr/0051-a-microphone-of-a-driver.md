@@ -32,7 +32,9 @@ macOS and Windows take one only from a driver that an administrator installs
   - On Windows, VB-CABLE has some of it already, which nobody can take back: about 150 ms.
 - **The viewer hears when programs lose it.**
   The service tries for 5 seconds to have the microphone back, as a sound system can start anew.
-  Then it ends it and says why, and the viewer stops recording: nobody speaks to a computer that does not listen.
+  If the viewer asked for `guestMicrophoneEnded` with `notifyEnded`, the service then ends the microphone
+  and says why, and the viewer stops recording.
+  For older viewers the service keeps trying, as they would go on recording.
 - **macOS gets a driver of our own.**
   It is a plug-in of the sound system, outside of the kernel, made with
   [libASPL](https://github.com/gavv/libASPL) (MIT).
