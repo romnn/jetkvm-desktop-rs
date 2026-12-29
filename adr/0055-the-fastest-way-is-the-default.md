@@ -48,9 +48,10 @@ There, whoever works on the other computer should feel no difference to the one 
 - On a Mac, OS Services still encodes with the slow rate control and has no setting for it
   ([os-services#128](https://github.com/romnn/os-services/issues/128)).
 - **Each system keeps the encryption that it has:** Windows its own, Linux and macOS OpenSSL.
-  They were compared on GitHub's computers in December 2026
+  Windows, and Linux on ARM, were compared on GitHub's computers in December 2026
   ([os-services#125](https://github.com/romnn/os-services/issues/125)), with a picture of 60,000 bytes and a keyframe
-  of 1.1 MB in packets of 1,120 bytes, encrypted with AES-128-GCM and sent.
+  of 1.1 MB in packets of 1,120 bytes, encrypted with AES-128-GCM and sent over the loopback.
+  macOS and Linux on x86-64 were not measured again.
   Another one had to save 0.1 ms for a picture, 1 ms for a keyframe or 1 % of a processor core at 50 Mbit/s, and
   none came near that:
 
@@ -64,8 +65,11 @@ There, whoever works on the other computer should feel no difference to the one 
   | Linux on ARM: OpenSSL | 0.410 ms | 8.10 ms |
   | Linux on ARM: AWS-LC | 0.395 ms | 7.92 ms |
 
-  The encryption alone takes 0.02 ms of a picture, so most of this is the sending, packet by packet.
-- **AES-128-GCM is the default cipher on every processor.**
-  One without instructions for AES, as on some ARM boards, takes 0.36 ms to encrypt a picture and not 0.02.
-  The ciphers that SRTP has are all AES, so there is no better one for it.
+  The encryption alone takes 0.02 ms of a picture.
+- **A direct connection encrypts with AES-128-GCM by default, on every processor.**
+  One without instructions for AES, such as that of a Raspberry Pi 4, has no such fast way.
+  With these instructions switched off, a fast server processor took 0.36 ms for a picture and not 0.02, and a small
+  board takes longer, which nobody has measured.
+  Of the ciphers that str0m has for SRTP, AES-128-CM would take about a fifth less there, by calculation.
+  That is not worth a second choice until somebody has tried such a board.
 - There is no feature for pure Rust today.
