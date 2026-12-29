@@ -2145,6 +2145,8 @@ impl App {
                 }
             }
         }
+        #[cfg(target_os = "macos")]
+        self.present_camera_bars();
         if !self.is_active() {
             self.activate();
         }
@@ -2489,11 +2491,26 @@ impl App {
         let scale = view.egui.pixels_per_point();
         let viewport = view.viewport()?;
         let pointer = view.facts.pointer.filter(|_| view.facts.is_pointed_at);
+        let is_looked_at = self.drag.buttons() == MouseButtons::default()
+            && pointer.is_some_and(|point| !viewport.contains(point.x, point.y));
         let place = bars::Place {
             screen: crate::hud::video_rect(view.area(), scale),
             picture: crate::hud::video_rect(viewport, scale),
-            is_looked_at: self.drag.buttons() == MouseButtons::default()
-                && pointer.is_some_and(|point| !viewport.contains(point.x, point.y)),
+            camera: None,
+            is_looked_at,
+        };
+        #[cfg(target_os = "macos")]
+        let (place, scale) = if let Some((areas, scale, hovered)) = view.bars.camera.place()
+            && bars::camera_fits(theme, areas)
+        {
+            let place = bars::Place {
+                camera: Some(areas),
+                is_looked_at: hovered && self.drag.buttons() == MouseButtons::default(),
+                ..place
+            };
+            (place, scale)
+        } else {
+            (place, scale)
         };
         place.fits(theme).then_some(bars::Display {
             place,
@@ -2501,6 +2518,22 @@ impl App {
             theme,
             hint: view.hint_until.is_some(),
         })
+    }
+
+    /// Shows what the last pass drew for the areas beside the camera, in the window of their own there.
+    #[cfg(target_os = "macos")]
+    fn present_camera_bars(&mut self) {
+        let display = self.visible_bars(self.is_full());
+        if let Some(view) = &mut self.view
+            && let Some(paint) = view.bars.take_camera()
+        {
+            view.bars.present_camera(paint, display);
+        }
+    }
+
+    fn visible_bars(&self, is_full: bool) -> Option<bars::Display> {
+        self.bar_display(is_full)
+            .filter(|_| !self.is_asking() && self.presented().is_ok())
     }
 
     /// Shows what the viewer has besides the picture as of `now`, and the HUD over it; returns what
@@ -3025,14 +3058,16 @@ impl App {
             view.guard
                 .set(on, view.facts.is_pointed_at, &self.screen_lock);
             #[cfg(target_os = "macos")]
-            view.guard.set(on, is_full);
+            {
+                view.guard.set(on, is_full);
+                let uses_bars = is_full && self.full_screen_bars != bars::Theme::Off;
+                view.bars.camera.follow(uses_bars.then_some(&*view.window));
+            }
             #[cfg(windows)]
             view.guard.set(on, is_full, &self.keys);
             view.hint_until.take_if(|until| *until <= self.round);
         }
-        let display = self
-            .bar_display(is_full)
-            .filter(|_| !self.is_asking() && self.presented().is_ok());
+        let display = self.visible_bars(is_full);
         if let Some(view) = &mut self.view {
             view.bars.prepare(display, &mut self.tasks, &self.proxy);
         }

@@ -10,6 +10,10 @@ mod sheet;
 mod table;
 mod themes;
 
+#[cfg(any(target_os = "macos", test))]
+mod camera;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(test)]
 mod preview;
 
@@ -67,6 +71,8 @@ pub struct Place {
     pub screen: Rect,
     /// The picture in it.
     pub picture: Rect,
+    /// The two areas beside the camera, in screen coordinates, when they can hold the bars.
+    pub camera: Option<[Rect; 2]>,
     /// Whether everything is bright, as the mouse is over a bar.
     pub is_looked_at: bool,
 }
@@ -90,8 +96,7 @@ pub struct Bars {
 /// What is laid out, and what for.
 struct Layout {
     theme: Theme,
-    shape: Shape,
-    area: Rect,
+    region: Region,
     facts: Facts,
     lengths: [f32; 3],
     pixels_per_point: f32,
@@ -178,7 +183,7 @@ impl Bars {
         now: Instant,
         hint: bool,
     ) -> Vec<(Mark, Color32)> {
-        let Some((area, shape)) = area(self.theme, place) else {
+        let Some(region) = region(self.theme, place) else {
             self.layout = None;
             return Vec::new();
         };
@@ -187,11 +192,11 @@ impl Bars {
             self.layout = None;
             self.light.aim([1.0, 0.0], now, AT_ONCE);
             let painter = context.layer_painter(LayerId::background());
-            keys = themes::hint(&painter, area, shape, self.theme);
+            keys = themes::hint(&painter, region, self.theme);
             &keys
         } else {
             self.shine(place.is_looked_at, now);
-            self.lay_out(context, area, shape, now);
+            self.lay_out(context, region, now);
             let Some(layout) = &self.layout else {
                 return Vec::new();
             };
@@ -227,7 +232,7 @@ impl Bars {
     }
 
     /// Lays the bars out, unless they are as they were.
-    fn lay_out(&mut self, context: &Context, area: Rect, shape: Shape, now: Instant) {
+    fn lay_out(&mut self, context: &Context, region: Region, now: Instant) {
         let Some(facts) = &self.facts else {
             return;
         };
@@ -236,8 +241,7 @@ impl Bars {
         let glyphs = context.fonts(glyphs_used);
         if let Some(layout) = &mut self.layout
             && layout.theme == self.theme
-            && layout.shape == shape
-            && layout.area == area
+            && layout.region == region
             && layout.pixels_per_point.to_bits() == pixels_per_point.to_bits()
             && layout.lengths.map(f32::to_bits) == lengths.map(f32::to_bits)
             && layout.glyphs <= glyphs
@@ -247,12 +251,14 @@ impl Bars {
             return;
         }
         let painter = context.layer_painter(LayerId::background());
+        let [area, right] = region.clips();
         let scene = Scene {
             painter: &painter,
             facts,
             lengths,
-            shape,
+            shape: region.shape(),
             area,
+            right_of_camera: matches!(region, Region::BesideCamera(_)).then_some(right),
         };
         let marks = match self.theme {
             Theme::Quiet => scene.quiet(),
@@ -265,8 +271,7 @@ impl Bars {
         };
         self.layout = Some(Layout {
             theme: self.theme,
-            shape,
-            area,
+            region,
             facts: facts.clone(),
             lengths,
             pixels_per_point,
@@ -280,8 +285,8 @@ impl Bars {
         let Some(layout) = &self.layout else {
             return false;
         };
-        let lengths =
-            self.theme == Theme::Widget || self.theme == Theme::Path && layout.shape.lies();
+        let lengths = self.theme == Theme::Widget
+            || self.theme == Theme::Path && layout.region.shape().lies();
         self.light.moves(now)
             || matches!(self.theme, Theme::Widget | Theme::Path) && self.alarms.moves(now)
             || lengths && self.lengths.moves(now)
@@ -295,7 +300,7 @@ impl Bars {
 
 impl Place {
     pub fn fits(&self, theme: Theme) -> bool {
-        area(theme, self).is_some()
+        region(theme, self).is_some()
     }
 
     fn edge(&self, context: &Context) {
@@ -321,8 +326,47 @@ impl Place {
     }
 }
 
-/// Returns the bar that `theme` is in and its form, if one has the room.
-fn area(theme: Theme, place: &Place) -> Option<(Rect, Shape)> {
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Region {
+    BesidePicture(Rect, Shape),
+    BesideCamera([Rect; 2]),
+}
+
+impl Region {
+    fn shape(self) -> Shape {
+        match self {
+            Self::BesidePicture(_, shape) => shape,
+            Self::BesideCamera(_) => Shape::Low,
+        }
+    }
+
+    fn clips(self) -> [Rect; 2] {
+        match self {
+            Self::BesidePicture(rect, _) => [rect, Rect::NOTHING],
+            Self::BesideCamera(areas) => areas,
+        }
+    }
+}
+
+/// Returns whether the two areas beside the camera can hold `theme`.
+pub fn camera_fits(theme: Theme, areas: [Rect; 2]) -> bool {
+    match theme {
+        Theme::Off => false,
+        Theme::Terminal => themes::terminal_fits_camera(areas),
+        _ => true,
+    }
+}
+
+/// Returns the first place that has room for the theme.
+fn region(theme: Theme, place: &Place) -> Option<Region> {
+    if theme == Theme::Off {
+        return None;
+    }
+    if let Some(areas) = place.camera
+        && camera_fits(theme, areas)
+    {
+        return Some(Region::BesideCamera(areas));
+    }
     let Place {
         screen, picture, ..
     } = *place;
@@ -347,7 +391,7 @@ fn area(theme: Theme, place: &Place) -> Option<(Rect, Shape)> {
     } else {
         thick_shape
     };
-    (theme != Theme::Off && thickness >= least).then_some((area, shape))
+    (thickness >= least).then_some(Region::BesidePicture(area, shape))
 }
 
 /// The color of everything at one moment.
@@ -643,7 +687,10 @@ mod tests {
                             ..state.facts()
                         };
                         let said = screen.show(facts);
-                        let bar = screen.bars.layout.as_ref().map(|layout| layout.area);
+                        let bar = screen.bars.layout.as_ref().map(|layout| {
+                            let [bar, _] = layout.region.clips();
+                            bar
+                        });
                         for Said { text, place } in said {
                             let has_room = bar.is_some_and(|bar| {
                                 bar.shrink2(egui::vec2(9.5, 4.0)).contains_rect(place)

@@ -67,6 +67,7 @@ A click gives the keyboard to the viewer that you click.
 ### The bars beside the picture
 
 When the picture leaves enough room in full screen, the viewer shows the computer's name and the [latency]({{< ref "/docs/use/metrics.md" >}}) in the black space beside or below it.
+On a MacBook display with a camera cutout, the bars use the strip beside the camera even when the picture fills the area below.
 For the first five seconds, the bar shows how to leave full screen.
 The bars dim while you work and brighten when you move the pointer over either one.
 The bars update with each picture, or on their own once the picture has stood still for a second.

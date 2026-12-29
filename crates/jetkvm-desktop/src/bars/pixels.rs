@@ -7,24 +7,29 @@ use tiny_skia::{FillRule, Paint, PathBuilder, PixmapMut, Stroke, Transform};
 
 use super::sheet::{Form, Mark};
 
-/// Returns just the pixels the marks occupy, clipped to the bar.
+/// Returns just the pixels the marks inside `bar` occupy, clipped to `bar`.
 pub fn draw(
     marks: &[(Mark, Color32)],
     atlas: &ColorImage,
     bar: Rect,
     scale: f32,
 ) -> Option<(Rect, ColorImage)> {
-    let bounds = marks.iter().fold(Rect::NOTHING, |bounds, (mark, _)| {
-        let local = match &mark.form {
-            Form::Text(galley) => galley.mesh_bounds,
-            Form::Fill(size, _) | Form::Outline(size, _) => Rect::from_min_size(Pos2::ZERO, *size),
-            Form::Line { points, width, .. } => Rect::from_points(points).expand(width * 0.5),
-        };
-        bounds.union(local.translate(mark.at))
-    });
-    let bounds = bounds.expand(1.0) * scale;
-    let pixels =
-        Rect::from_min_max(bounds.min.floor(), bounds.max.ceil()).intersect((bar * scale).round());
+    let clip = (bar * scale).round();
+    let mut drawn = Vec::new();
+    let mut occupied = Rect::NOTHING;
+    for entry @ (mark, _) in marks {
+        let area = bounds(mark);
+        if !area.is_positive() {
+            continue;
+        }
+        let area = area.expand(1.0) * scale;
+        let area = Rect::from_min_max(area.min.floor(), area.max.ceil());
+        if area.intersect(clip).is_positive() {
+            occupied = occupied.union(area);
+            drawn.push(entry);
+        }
+    }
+    let pixels = occupied.intersect(clip);
     if !pixels.is_positive() {
         return None;
     }
@@ -35,7 +40,7 @@ pub fn draw(
     )]
     let [width, height] = [pixels.width() as u32, pixels.height() as u32];
     let mut image = ColorImage::filled([width as usize, height as usize], Color32::BLACK);
-    for (mark, color) in marks {
+    for (mark, color) in drawn {
         let at = mark.at * scale - pixels.min.to_vec2();
         if let Form::Text(galley) = &mark.form {
             text(&mut image, atlas, galley, at.round(), *color);
@@ -46,6 +51,15 @@ pub fn draw(
         }
     }
     Some((pixels / scale, image))
+}
+
+pub(super) fn bounds(mark: &Mark) -> Rect {
+    let local = match &mark.form {
+        Form::Text(galley) => galley.mesh_bounds,
+        Form::Fill(size, _) | Form::Outline(size, _) => Rect::from_min_size(Pos2::ZERO, *size),
+        Form::Line { points, width, .. } => Rect::from_points(points).expand(width * 0.5),
+    };
+    local.translate(mark.at)
 }
 
 fn path(canvas: &mut PixmapMut<'_>, form: &Form, transform: Transform, color: Color32) {

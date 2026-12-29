@@ -4,13 +4,15 @@
 //! Warnings come after the numbers in a horizontal bar and above them in a vertical one.
 //! What says that the picture stopped stands where the numbers were.
 
+use std::sync::LazyLock;
+
 use egui::{CornerRadius, Painter, Rect, Vec2, pos2, vec2};
 use strum::VariantArray as _;
 
-use super::Theme;
 use super::facts::{Facts, Jetkvm, Numbers, Stopped};
 use super::sheet::{Align, Ink, Mark, Pen, Piece, Slot, frame, icon, microphone};
 use super::table::{self, Type, path, quiet, sentence, terminal, widget};
+use super::{Region, Theme};
 use crate::measure::Part;
 use crate::side::theme::Face;
 use crate::verdict::{self, Verdict};
@@ -41,10 +43,13 @@ pub struct Scene<'a> {
     pub lengths: [f32; 3],
     pub shape: Shape,
     pub area: Rect,
+    pub right_of_camera: Option<Rect>,
 }
 
 /// The first five seconds in full screen belong to the way out.
-pub fn hint(painter: &Painter, area: Rect, shape: Shape, theme: Theme) -> Vec<Mark> {
+pub fn hint(painter: &Painter, region: Region, theme: Theme) -> Vec<Mark> {
+    let shape = region.shape();
+    let [area, _] = region.clips();
     let pen = Pen::new(painter, Face::Tabular, table::SLIM);
     let keys = ["Ctrl", "Esc"].map(|key| {
         let text = pen.write(key, Ink::Strong).padded(6.0, 0.0, 6.0, 0.0);
@@ -61,6 +66,14 @@ pub fn hint(painter: &Painter, area: Rect, shape: Shape, theme: Theme) -> Vec<Ma
     let words = pen.write("leaves full screen", Ink::Quiet);
     if shape.lies() {
         let row = Piece::row(8.0, [keys, words]);
+        if let Region::BesideCamera(areas) = region {
+            let pieces = if matches!(theme, Theme::Widget | Theme::Path) {
+                [Piece::default(), row]
+            } else {
+                [row, Piece::default()]
+            };
+            return at_the_camera(areas, pieces);
+        }
         let mut room = area.shrink2(vec2(table::SIDE, 0.0));
         return match theme {
             Theme::Widget | Theme::Path => row.placed(room, Align::End, Align::Middle),
@@ -93,7 +106,26 @@ fn whole(value: f64) -> String {
     format!("{value:.0}")
 }
 
+fn at_the_camera(areas: [Rect; 2], pieces: [Piece; 2]) -> Vec<Mark> {
+    pieces
+        .into_iter()
+        .zip(areas)
+        .zip([Align::Start, Align::End])
+        .flat_map(|((piece, area), across)| {
+            piece.placed(area.shrink2(vec2(table::SIDE, 0.0)), across, Align::Middle)
+        })
+        .collect()
+}
+
 impl Scene<'_> {
+    fn horizontal(&self, gap: f32, across: Align, [left, right]: [Piece; 2]) -> Vec<Mark> {
+        if let Some(right_area) = self.right_of_camera {
+            at_the_camera([self.area, right_area], [left, right])
+        } else {
+            self.lies(Piece::row(gap, [left, right]), across)
+        }
+    }
+
     fn pen(&self, size: Type) -> Pen<'_> {
         Pen::new(self.painter, Face::Tabular, size)
     }
@@ -241,10 +273,13 @@ impl Scene<'_> {
         let stopped = self.stopped(self.trouble());
         let numbers = |align, digits| self.latency(pen, Ink::Quiet, digits, align);
         if self.shape.lies() {
-            let before = Piece::row(
-                quiet::BEFORE_NUMBER,
-                [name, numbers(Align::End, table::THREE_DIGITS)],
-            );
+            let latency = numbers(Align::End, table::THREE_DIGITS);
+            if let Some(right_area) = self.right_of_camera {
+                let left = Piece::row(quiet::GAP, [name, self.jetkvm(pen), self.microphone()]);
+                let right = Piece::row(quiet::GAP, [stopped, slow, latency]);
+                return at_the_camera([self.area, right_area], [left, right]);
+            }
+            let before = Piece::row(quiet::BEFORE_NUMBER, [name, latency]);
             let row = [before, stopped, self.jetkvm(pen), self.microphone(), slow];
             return self.corner(Piece::row(quiet::GAP, row));
         }
@@ -270,8 +305,12 @@ impl Scene<'_> {
         let latency = bad(self.latency(pen, Ink::Quiet, 0.0, Align::Start));
         let stopped = self.stopped(self.trouble());
         if self.shape.lies() {
-            let row = [self.microphone(), stopped, slow, latency];
-            self.corner(Piece::row(quiet::GAP, row))
+            let warning = Piece::row(quiet::GAP, [self.microphone(), stopped, slow]);
+            if self.shape == Shape::Tall {
+                self.corner(Piece::row(quiet::GAP, [warning, latency]))
+            } else {
+                self.horizontal(quiet::GAP, Align::Start, [warning, latency])
+            }
         } else {
             let numbers = Piece::column(quiet::BELOW_TROUBLE, [slow, latency]);
             self.stands(Piece::column(0.0, [self.microphone(), stopped, numbers]))
@@ -362,8 +401,8 @@ impl Scene<'_> {
         if self.shape.lies() {
             let space = pen.write("a a", Ink::Quiet).size.x - pen.write("aa", Ink::Quiet).size.x;
             let first = Piece::row(space, [name, first]);
-            let row = [first, microphone, slow];
-            return self.lies(Piece::row(sentence::GAP, row), Align::Start);
+            let status = Piece::row(sentence::GAP, [microphone, slow]);
+            return self.horizontal(sentence::GAP, Align::Start, [first, status]);
         }
         let first = Piece::column(0.0, [name, first]);
         let column = Piece::column(sentence::BETWEEN, [slow, microphone, first]);
@@ -399,25 +438,42 @@ impl Scene<'_> {
         } else {
             self.stopped(pen)
         };
-        let row = [
-            self.microphone(),
-            self.name(pen.faced(Face::TabularMedium), Ink::Strong, table::NAME),
-            self.jetkvm(pen),
-            numbers.at_least(widget::PILL_NUMBERS, Align::Start),
-        ];
-        let inside = Piece::row(widget::PILL_GAP, row);
-        let size = vec2(
-            inside.size.x + 2.0 * widget::PILL_PADDING,
-            widget::PILL_HEIGHT,
+        let who = Piece::row(
+            widget::PILL_GAP,
+            [
+                self.microphone(),
+                self.name(pen.faced(Face::TabularMedium), Ink::Strong, table::NAME),
+                self.jetkvm(pen),
+            ],
         );
+        let numbers = numbers.at_least(widget::PILL_NUMBERS, Align::Start);
+        let (left, inside, height) = if self.right_of_camera.is_some() {
+            (
+                who,
+                numbers,
+                widget::PILL_HEIGHT.min(self.area.height() - 2.0),
+            )
+        } else {
+            (
+                Piece::default(),
+                Piece::row(widget::PILL_GAP, [who, numbers]),
+                widget::PILL_HEIGHT,
+            )
+        };
+        let size = vec2(inside.size.x + 2.0 * widget::PILL_PADDING, height);
         let top = 0.5 * (size.y - inside.size.y);
         let inside = inside.padded(widget::PILL_PADDING, top, widget::PILL_PADDING, top);
-        let pill = Piece::fill(size, corner_radius(widget::PILL_RADIUS), Ink::Card).with(inside);
+        let pill = Piece::fill(
+            size,
+            corner_radius(widget::PILL_RADIUS.min(height * 0.5)),
+            Ink::Card,
+        )
+        .with(inside);
         // What is slow has its room beside the pill from the start.
         let room = Piece::space(vec2(widget::PILL_TROUBLE, pen.size.line));
         let slow = room.with(self.slow(pen, Ink::Strong));
-        let row = Piece::row(widget::PILL_TROUBLE_GAP, [pill, slow]);
-        self.lies(row, Align::End)
+        let right = Piece::row(widget::PILL_TROUBLE_GAP, [pill, slow]);
+        self.horizontal(0.0, Align::End, [left, right])
     }
 
     fn standing_card(&self) -> Vec<Mark> {
@@ -625,16 +681,24 @@ impl Scene<'_> {
             size: vec2(path::NUMBERS, numbers.size.y),
             ..numbers
         };
-        let row = [
-            self.slow(pen, Ink::Strong),
-            self.microphone(),
-            self.name(pen, Ink::Quiet, table::NAME),
-            monitor(ink(Part::Encode)),
-            self.way(),
-            laptop(ink(Part::Decode)),
-            numbers,
-        ];
-        self.lies(Piece::row(path::GAP, row), Align::End)
+        let who = Piece::row(
+            path::GAP,
+            [
+                self.slow(pen, Ink::Strong),
+                self.microphone(),
+                self.name(pen, Ink::Quiet, table::NAME),
+            ],
+        );
+        let path = Piece::row(
+            path::GAP,
+            [
+                monitor(ink(Part::Encode)),
+                self.way(),
+                laptop(ink(Part::Decode)),
+                numbers,
+            ],
+        );
+        self.horizontal(path::GAP, Align::End, [who, path])
     }
 
     /// The line from one computer to the other, each part of it as long as it takes.
@@ -798,15 +862,37 @@ impl Scene<'_> {
             terminal::TEXT
         });
         let pen = pen.faced(Face::Number);
-        let way = match self.facts.jetkvm {
+        let name = |room| self.name(pen, Ink::Value, room);
+        if self.shape == Shape::Low {
+            let gap = if self.right_of_camera.is_some() {
+                table::NUMBERS
+            } else {
+                terminal::GAP
+            };
+            let [timing, right] = self.terminal_low(pen, gap);
+            let room = if self.right_of_camera.is_some() {
+                self.room()
+                    .min(self.area.width() - 2.0 * table::SIDE - gap - timing.size.x)
+            } else {
+                self.room()
+            };
+            let left = Piece::row(gap, [name(room), timing]);
+            return self.horizontal(gap, Align::Start, [left, right]);
+        }
+        let way = pen.write(self.terminal_way(), Ink::Value);
+        let wrong = self.terminal_wrong(pen);
+        self.terminal_blocks(pen, [name(self.room()), way], self.rows(), wrong)
+    }
+
+    fn terminal_way(&self) -> &'static str {
+        match self.facts.jetkvm {
             Jetkvm::Aside => "direct",
             Jetkvm::Passes | Jetkvm::Encodes => "JetKVM",
-        };
-        let who = [
-            self.name(pen, Ink::Value, self.room()),
-            pen.write(way, Ink::Value),
-        ];
-        let wrong = if self.numbers().is_some() {
+        }
+    }
+
+    fn terminal_wrong(&self, pen: Pen<'_>) -> Piece {
+        if self.numbers().is_some() {
             let pen = match self.shape {
                 Shape::Slim => pen.sized(table::SLIM_TROUBLE),
                 _ => pen,
@@ -814,23 +900,26 @@ impl Scene<'_> {
             self.slow(pen, Ink::Value)
         } else {
             self.stopped_terminal(pen)
-        };
-        let rows = self.rows();
-        if self.shape == Shape::Low {
-            // A value has room for the longest one that is usual, so that what follows stays in its place.
-            let digit = pen.write("0", Ink::Value).size.x;
-            let rows = rows.into_iter().map(|row| {
-                let value = pen.write(&row.value, row.ink);
-                let row_of = [
-                    pen.write(row.label, row.label_ink),
-                    value.at_least(row.room * digit, Align::Start),
-                ];
-                Piece::row(terminal::VALUE_GAP, row_of).in_slot_if(row.slot)
-            });
-            let row = who.into_iter().chain(rows).chain([wrong]);
-            return self.lies(Piece::row(terminal::GAP, row), Align::Start);
         }
-        self.terminal_blocks(pen, who, rows, wrong)
+    }
+
+    /// Returns the fixed timing group and the right-hand group of a horizontal terminal bar.
+    fn terminal_low(&self, pen: Pen<'_>, gap: f32) -> [Piece; 2] {
+        // A value has room for the longest one that is usual, so that what follows stays in its place.
+        let digit = pen.write("0", Ink::Value).size.x;
+        let mut rows = self.rows().into_iter().map(|row| {
+            let value = pen.write(&row.value, row.ink);
+            let row_of = [
+                pen.write(row.label, row.label_ink),
+                value.at_least(row.room * digit, Align::Start),
+            ];
+            Piece::row(terminal::VALUE_GAP, row_of).in_slot_if(row.slot)
+        });
+        let way = pen.write(self.terminal_way(), Ink::Value);
+        let timing = rows.by_ref().take(1 + Part::VARIANTS.len());
+        let timing = Piece::row(gap, std::iter::once(way).chain(timing));
+        let right = Piece::row(gap, rows.chain([self.terminal_wrong(pen)]));
+        [timing, right]
     }
 
     fn terminal_blocks(
@@ -1071,4 +1160,62 @@ fn laptop(ink: Ink) -> Piece {
     let screen = frame(50.0, 70.0, 206.0, 180.0);
     let keys = frame(14.0, 180.0, 242.0, 208.0);
     icon(path::ICON, 256.0, vec![(screen, true), (keys, true)], ink)
+}
+
+/// Returns whether the two camera rectangles can hold Terminal's left and right groups.
+pub fn terminal_fits_camera(areas: [Rect; 2]) -> bool {
+    static WIDTHS: LazyLock<[f32; 2]> = LazyLock::new(measure_terminal_camera);
+    let [left, right] = areas;
+    let [need_left, need_right] = *WIDTHS;
+    left.width() >= need_left && right.width() >= need_right
+}
+
+/// Measures the minimum width of each camera rectangle that holds Terminal without clipping.
+fn measure_terminal_camera() -> [f32; 2] {
+    let context = egui::Context::default();
+    crate::side::theme::dress(&context);
+    let painter = context.layer_painter(egui::LayerId::background());
+    let measure = |facts: &Facts| {
+        let scene = Scene {
+            painter: &painter,
+            facts,
+            lengths: [0.0; 3],
+            shape: Shape::Low,
+            area: Rect::NOTHING,
+            right_of_camera: Some(Rect::NOTHING),
+        };
+        let pen = scene.pen(terminal::TEXT).faced(Face::Number);
+        let [timing, right] = scene.terminal_low(pen, table::NUMBERS);
+        // Leave room for at least a short truncated computer name beside the timing group.
+        let min_name = pen.write("00000", Ink::Value).size.x;
+        [min_name + table::NUMBERS + timing.size.x, right.size.x]
+    };
+    // Measure the widest usual left group: JetKVM with unknown encode time ("over 100 ms").
+    let [left, _] = measure(&Facts {
+        name: String::new(),
+        jetkvm: Jetkvm::Encodes,
+        size: [1920, 1080],
+        numbers: Ok(Numbers {
+            latency: crate::measure::Latency {
+                encode: None,
+                network: 92.0,
+                decode: 8.0,
+            },
+            frames: 60.0,
+            loss: Some(0.0),
+            rate: Some(14.0),
+        }),
+        verdict: Verdict::Good,
+        microphone: false,
+    });
+    // Measure the widest usual right group: microphone on with a stopped picture.
+    let [_, right] = measure(&Facts {
+        name: String::new(),
+        jetkvm: Jetkvm::Aside,
+        size: [1920, 1080],
+        numbers: Err(Stopped::Silent(99)),
+        verdict: Verdict::Good,
+        microphone: true,
+    });
+    [left, right].map(|width| width + 2.0 * table::SIDE)
 }

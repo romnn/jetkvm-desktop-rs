@@ -10,6 +10,8 @@ use jetkvm_desktop_offscreen::{Gpu, Target};
 use jetkvm_desktop_video::{FrameSize, Viewport};
 use strum::VariantArray as _;
 
+use super::camera;
+use super::layer::{Drawing, Paint};
 use super::{Display, Facts, Jetkvm, Layer, Numbers, Place, Stopped, Theme};
 use crate::measure::{Latency, Part};
 use crate::side::{hero, theme};
@@ -128,6 +130,7 @@ impl Free {
         Place {
             screen,
             picture,
+            camera: None,
             is_looked_at: false,
         }
     }
@@ -140,7 +143,7 @@ pub fn themes() -> impl Iterator<Item = Theme> {
         .filter(|theme| *theme != Theme::Off)
 }
 
-/// Writes every theme on a 16:9 screen with a 4:3 and an ultrawide picture to `target/bars`.
+/// Writes every theme beside a 4:3 and an ultrawide picture and beside a camera to `target/bars`.
 #[test]
 #[ignore = "draws on a GPU, for a person to look at"]
 fn draw_the_bars() -> eyre::Result<()> {
@@ -148,18 +151,35 @@ fn draw_the_bars() -> eyre::Result<()> {
     std::fs::create_dir_all(&directory)?;
     let gpu = Gpu::new(wgpu::Features::empty())?;
     let format = wgpu::TextureFormat::Rgba8Unorm;
-    let target = Target::new(&gpu, 1920, 1080, format);
     let mut renderer = Renderer::new(&gpu.device, format, egui_wgpu::RendererOptions::default());
     let context = Context::default();
     theme::dress(&context);
-    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
     let mut tasks = Tasks::new(runtime.handle().clone());
     let (sender, events) = std::sync::mpsc::sync_channel(1);
     let window = WindowProxy::new(move |event| sender.send(event).map_err(|_| WindowGone));
-    for (aspect, width, height) in [("4x3", 1440, 1080), ("21x9", 3440, 1440)] {
-        let viewport = Viewport::fit(FrameSize { width, height }, screen.width(), screen.height());
-        let picture = crate::hud::video_rect(viewport, 1.0);
+    for (aspect, width, height) in [
+        ("4x3", 1440, 1080),
+        ("21x9", 3440, 1440),
+        ("camera", 1512, 945),
+    ] {
+        let (screen, picture, camera, size) = if aspect == "camera" {
+            let (screen, viewer, auxiliary) = camera::preview_areas();
+            let areas = camera::areas(screen, viewer, 37.0, auxiliary, 1.0);
+            (screen, viewer, areas, [1512, 982])
+        } else {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+            let viewport =
+                Viewport::fit(FrameSize { width, height }, screen.width(), screen.height());
+            (
+                screen,
+                crate::hud::video_rect(viewport, 1.0),
+                None,
+                [1920, 1080],
+            )
+        };
+        let [columns, rows] = size;
+        let target = Target::new(&gpu, columns, rows, format);
         for theme in themes() {
             for (state, light, is_looked_at) in
                 [(State::Well, "rest", false), (State::Bad, "bright", true)]
@@ -168,6 +188,7 @@ fn draw_the_bars() -> eyre::Result<()> {
                 let place = Place {
                     screen,
                     picture,
+                    camera,
                     is_looked_at,
                 };
                 let display = Display {
@@ -187,6 +208,7 @@ fn draw_the_bars() -> eyre::Result<()> {
                 };
                 let changed = layer.take(*ready);
                 assert_eq!(changed, theme != Theme::Alert || state == State::Bad);
+                let camera_images = camera_textures(&context, &mut layer);
                 layer.present(&context);
                 // Presenting another picture with the same measurements starts no job.
                 layer.tell(Some(facts));
@@ -199,6 +221,10 @@ fn draw_the_bars() -> eyre::Result<()> {
                     ui.painter().rect_filled(screen, 0, Color32::BLACK);
                     hero::DARK.show(ui, picture);
                     layer.show(ui.ctx(), display);
+                    for (rect, texture) in camera_images.iter().flatten() {
+                        let uv = Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0));
+                        ui.painter().image(texture.id(), *rect, uv, Color32::WHITE);
+                    }
                 });
                 for (id, deltas) in &output.textures_delta.set {
                     for delta in deltas {
@@ -206,27 +232,54 @@ fn draw_the_bars() -> eyre::Result<()> {
                     }
                 }
                 output.textures_delta.clear();
-                let jobs = context.tessellate(output.shapes, output.pixels_per_point);
-                let size = ScreenDescriptor {
-                    size_in_pixels: [1920, 1080],
-                    pixels_per_point: 1.0,
-                };
-                let mut encoder = gpu
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-                let commands =
-                    renderer.update_buffers(&gpu.device, &gpu.queue, &mut encoder, &jobs, &size);
-                gpu.queue.submit(commands);
-                renderer.render(
-                    &mut target.pass(&mut encoder, None).forget_lifetime(),
-                    &jobs,
-                    &size,
-                );
                 let name: &str = theme.into();
                 let file = directory.join(format!("{}-{aspect}-{light}.png", name.to_lowercase()));
-                target.save(&gpu, encoder, &file)?;
+                let size = ScreenDescriptor {
+                    size_in_pixels: size,
+                    pixels_per_point: 1.0,
+                };
+                let jobs = context.tessellate(output.shapes, output.pixels_per_point);
+                save(&gpu, &target, &mut renderer, &jobs, &size, &file)?;
             }
         }
     }
     Ok(())
+}
+
+fn camera_textures(
+    context: &Context,
+    layer: &mut Layer,
+) -> [Option<(Rect, egui::TextureHandle)>; 2] {
+    let Some(Paint { display, images }) = &mut layer.pending else {
+        return [None, None];
+    };
+    if display.camera().is_none() {
+        return [None, None];
+    }
+    images.each_mut().map(|drawing| {
+        let Drawing { rect, pixels } = drawing.take()?;
+        let texture = context.load_texture("camera bar", pixels, egui::TextureOptions::NEAREST);
+        Some((rect, texture))
+    })
+}
+
+fn save(
+    gpu: &Gpu,
+    target: &Target,
+    renderer: &mut Renderer,
+    jobs: &[egui::ClippedPrimitive],
+    size: &ScreenDescriptor,
+    file: &Path,
+) -> Result<(), jetkvm_desktop_offscreen::Error> {
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    let commands = renderer.update_buffers(&gpu.device, &gpu.queue, &mut encoder, jobs, size);
+    gpu.queue.submit(commands);
+    renderer.render(
+        &mut target.pass(&mut encoder, None).forget_lifetime(),
+        jobs,
+        size,
+    );
+    target.save(gpu, encoder, file)
 }
