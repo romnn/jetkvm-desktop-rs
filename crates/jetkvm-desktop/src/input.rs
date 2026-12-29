@@ -1010,9 +1010,11 @@ pub(crate) mod tests {
         }
     }
 
+    /// These two systems take it before any program does.
+    #[cfg(any(windows, target_os = "macos"))]
     #[gtest]
     fn the_lock_shortcut_stays_local_without_a_setting() {
-        let (modifiers, key) = if cfg!(any(windows, target_os = "linux")) {
+        let (modifiers, key) = if cfg!(windows) {
             (ModifiersState::SUPER, KeyCode::KeyL)
         } else {
             (
