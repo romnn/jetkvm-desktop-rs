@@ -20,7 +20,7 @@ use super::theme::{Face, Palette, mix};
 use super::view::{TEXT, View, write};
 
 /// The picture's size, in points.
-const SIZE: [u16; 2] = [1184, 888];
+const SIZE: [u16; 2] = [1328, 1032];
 
 const RADIUS: u8 = 12;
 const TITLE_BAR: f32 = 34.0;
@@ -29,8 +29,8 @@ const TITLE_BAR: f32 = 34.0;
 const BAR: f32 = 30.0;
 
 /// The size of the target's text, and the height of a line of it.
-const PRINT: f32 = 15.0;
-const LINE: f32 = 26.0;
+const PRINT: f32 = 18.0;
+const LINE: f32 = 31.0;
 
 const PROMPT: &str = "admin@office:~$";
 
@@ -103,7 +103,7 @@ impl Desktop {
             print(ui, at, Face::Medium, text, Color32::WHITE);
         }
 
-        let terminal = Rect::from_min_size(screen.min + vec2(172.0, 142.0), vec2(496.0, 326.0));
+        let terminal = Rect::from_min_size(screen.min + vec2(200.0, 190.0), vec2(584.0, 376.0));
         let page = self.window(ui, terminal, "Terminal");
         let mut at = page.min + vec2(24.0, 6.0);
         let mut end = at.x;
@@ -116,11 +116,11 @@ impl Desktop {
             let x = print(ui, at, Face::Number, prompt, self.prompt);
             end = print(ui, pos2(x, at.y), Face::Number, text, self.ink);
         }
-        let cursor = Rect::from_center_size(pos2(end + 13.0, at.y), vec2(8.0, 17.0));
+        let cursor = Rect::from_center_size(pos2(end + 13.0, at.y), vec2(9.5, 20.0));
         ui.painter().rect_filled(cursor, 0, self.ink);
 
         // The mouse pointer
-        let tip = screen.min + vec2(738.0, 372.0);
+        let tip = screen.min + vec2(860.0, 520.0);
         let corners = [
             vec2(0.0, 0.0),
             vec2(0.0, 18.0),
@@ -248,8 +248,8 @@ fn draw_the_hero() -> eyre::Result<()> {
     let gpu = Gpu::new(wgpu::Features::empty())?;
     let start = Instant::now();
     let snapshot = snapshot(State::Normal, start);
-    let viewer = Rect::from_min_size(pos2(16.0, 12.0), vec2(1040.0, 585.0 + TITLE_BAR));
-    let side = Rect::from_min_size(pos2(856.0, 36.0), vec2(312.0, 824.0));
+    let viewer = Rect::from_min_size(pos2(16.0, 118.0), vec2(1200.0, 750.0 + TITLE_BAR));
+    let side = Rect::from_min_size(pos2(1000.0, 16.0), vec2(312.0, 988.0));
     for (theme, desktop, name) in [
         (Theme::Light, LIGHT, "hero-light.png"),
         (Theme::Dark, DARK, "hero.png"),
