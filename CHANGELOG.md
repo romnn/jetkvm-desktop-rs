@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **An older version can read the settings of a newer one.** It ignores the keys that it does not know and names them in its log, instead of not starting. ([#312](https://github.com/romnn/jetkvm-desktop-rs/pull/312))
 - **Music and films sound as they do there** over a direct connection: at full volume instead of 12 dB quieter, and in twice the quality with OS Services newer than 1.0.0. Through a JetKVM the sound stays quieter. A viewer that shows the computer it runs on now plays nothing. ([#306](https://github.com/romnn/jetkvm-desktop-rs/pull/306))
 - **Breaking: the viewer takes no weaker encryption than the `cipher` you choose.**
   `aes256-gcm`, the strongest, now also counts for a direct connection, and for your input, the clipboard, files

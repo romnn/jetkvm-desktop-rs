@@ -61,6 +61,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 wgpu = "30"
 winit = "0.30.13"
 zeroize = "1.9.2"
+serde_ignored = "0.1.14"
 
 [lints]
 workspace = true

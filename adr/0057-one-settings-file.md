@@ -25,8 +25,9 @@ Many people keep such files with a dotfile manager, on several computers and som
   So it is `reachable-from-local-network`, as `local-network` could also mean to show the others there.
   It is `share-clipboard-passwords`, as `share-passwords` could mean those of a login, and `allow-terminal`, as
   `terminal` does not say whose.
-- **A key that nobody knows is an error,** which names the line.
-  A typo would otherwise be a setting that silently does nothing.
+- **A key that this version does not know is ignored and named in the log,** so one file works across
+  versions, as with dotfiles shared between computers.
+  A value that cannot be read is an error, which names the line.
 - **No secret is in the file,** so it can be public.
   `password-file` names another file, and a public key stands in the line itself, as it is short.
 - **The settings of OS Services follow the same rules,** except that no program ever writes them.
