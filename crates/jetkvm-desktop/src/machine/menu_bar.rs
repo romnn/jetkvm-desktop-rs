@@ -1,4 +1,4 @@
-//! The macOS menu bar offers computers, power actions and the View menu.
+//! The macOS menu bar offers computers, power actions, keyboard shortcuts and the View menu.
 
 use std::sync::Arc;
 
@@ -15,6 +15,7 @@ use crate::NAME;
 use crate::audio::controls::Control;
 use crate::computers::{ADD, Computers, DISCONNECT, Go, Known};
 use crate::config::Identity;
+use crate::press::{Press, Shortcuts};
 use crate::stages::Envelope;
 
 /// A click on an item of the menu bar.
@@ -39,6 +40,8 @@ pub struct Menu {
     /// Whether a viewer is open, and whether with its side window, as the items show it.
     viewer: Option<(bool, bool)>,
     power: Submenu,
+    keyboard: Submenu,
+    presses: Vec<(Press, MenuId)>,
     view: Submenu,
     side_window: CheckMenuItem,
     microphone: CheckMenuItem,
@@ -73,6 +76,7 @@ impl Menu {
         let app = Submenu::new(NAME, true);
         let computers = Submenu::new("Computers", true);
         let power = Submenu::new("Power", false);
+        let keyboard = Submenu::new("Keyboard", false);
         let view = Submenu::new("View", true);
         let side_window = CheckMenuItem::new(crate::side::TITLE, false, false, None);
         let microphone = CheckMenuItem::new("Microphone", false, false, None);
@@ -100,7 +104,7 @@ impl Menu {
                     &PredefinedMenuItem::fullscreen(Some("Enter Full Screen")),
                 ])
             })
-            .and_then(|()| bar.append_items(&[&app, &computers, &power, &view]));
+            .and_then(|()| bar.append_items(&[&app, &computers, &power, &keyboard, &view]));
         if let Err(err) = built {
             tracing::error!(%err, "building the menu bar failed");
         }
@@ -113,6 +117,8 @@ impl Menu {
             disconnect: MenuItem::new(DISCONNECT, false, None),
             viewer: None,
             power,
+            keyboard,
+            presses: Vec::new(),
             view,
             side_window,
             microphone,
@@ -148,6 +154,7 @@ impl Menu {
         self.set_viewer(false, false);
         self.set_microphone(Control::Missing);
         self.set_offers(None, &[]);
+        self.set_shortcuts(Shortcuts::default());
     }
 
     /// Shows the computers, power actions and controls available to this viewer.
@@ -157,12 +164,36 @@ impl Menu {
         machine: &Machine,
         has_side_window: bool,
         microphone: Control,
+        shortcuts: Shortcuts,
     ) {
         self.set_computers(computers);
         self.set_viewer(true, has_side_window);
         self.set_microphone(microphone);
+        self.set_shortcuts(shortcuts);
         self.set_offers(machine.direct, machine.hardware_offers());
         self.set_enabled(machine.enabled());
+    }
+
+    fn set_shortcuts(&mut self, shortcuts: Shortcuts) {
+        if self
+            .presses
+            .iter()
+            .map(|&(press, _)| press)
+            .eq(shortcuts.presses())
+        {
+            return;
+        }
+        while self.keyboard.remove_at(0).is_some() {}
+        self.presses.clear();
+        for press in shortcuts.presses() {
+            let item = MenuItem::new(press.name, true, None);
+            if let Err(err) = self.keyboard.append(&item) {
+                tracing::warn!(%err, "adding a keyboard shortcut failed");
+            } else {
+                self.presses.push((press, item.id().clone()));
+            }
+        }
+        self.keyboard.set_enabled(!self.presses.is_empty());
     }
 
     fn set_microphone(&mut self, control: Control) {
@@ -306,6 +337,9 @@ impl Menu {
                 self.viewer = None;
             }
             return Some(picked);
+        }
+        if let Some((press, _)) = self.presses.iter().find(|(_, item)| *item == id) {
+            return Some(Picked::Press(*press));
         }
         let item = self.items.iter().find(|item| item.item.id() == &id)?;
         Some(Picked::Offer(item.offer.clone()))

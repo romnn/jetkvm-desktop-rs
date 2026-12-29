@@ -26,6 +26,7 @@ use jetkvm_desktop_client::session::{CallError, Session};
 use crate::audio::controls::Change;
 use crate::computers::Go;
 use crate::notices::Message;
+use crate::press::Press;
 use crate::tasks::Tasks;
 use crate::{Hardware, UserEvent, WindowProxy};
 
@@ -42,6 +43,7 @@ pub enum Picked {
     Offer(Offer),
     SideWindow,
     Audio(Change),
+    Press(Press),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

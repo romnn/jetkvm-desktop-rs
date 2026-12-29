@@ -106,6 +106,8 @@ pub struct VideoState {
     pub guest_power: Option<GuestPower>,
     /// What the target accepts as files, while OS Services offers it.
     pub guest_file: Option<GuestFile>,
+    /// The operating system of a directly connected computer, even without clipboard sharing.
+    pub guest_system: GuestOs,
     /// Which input OS Services takes from a viewer connected straight to it, which is none until it
     /// says so; `None` from a JetKVM too, which always takes all.
     pub guest_input: Option<GuestInput>,
@@ -140,7 +142,7 @@ pub struct Sender {
     pub version: String,
 }
 
-/// Which paste shortcuts the target understands.
+/// Which shortcuts the target understands.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GuestOs {
@@ -233,6 +235,19 @@ mod tests {
         state.apply("videoInputState", json!({}))?;
         assert_that!(state.video.guest_sound_allowed, none());
         assert_that!(state.video.guest_microphone_allowed, none());
+        Ok(())
+    }
+
+    #[gtest]
+    fn a_computer_can_name_its_system_without_a_clipboard() -> googletest::Result<()> {
+        for (name, system) in [
+            ("macos", GuestOs::MacOs),
+            ("windows", GuestOs::Windows),
+            ("other", GuestOs::Unknown),
+        ] {
+            let video = VideoState::parse(json!({"guestSystem": name}))?;
+            expect_that!(video.guest_system, eq(system));
+        }
         Ok(())
     }
 

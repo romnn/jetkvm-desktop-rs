@@ -7,6 +7,7 @@ use winit::event_loop::EventLoopBuilder;
 use super::{Machine, Picked};
 use crate::audio::controls::Control;
 use crate::computers::Computers;
+use crate::press::Shortcuts;
 use crate::stages::Envelope;
 
 /// A click on the menu bar, which does not exist here.
@@ -33,6 +34,7 @@ impl Menu {
         _machine: &Machine,
         _has_side_window: bool,
         _microphone: Control,
+        _shortcuts: Shortcuts,
     ) {
     }
 

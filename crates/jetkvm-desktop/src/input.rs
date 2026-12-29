@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage, MouseButtons};
+use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage, Modifiers, MouseButtons};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey};
 
@@ -211,6 +211,15 @@ impl Keys {
             if *held != Held::Here {
                 *held = Held::Elsewhere;
             }
+        }
+    }
+
+    /// Discards waiting modifiers and leaves repeats and releases with the old press.
+    pub fn release(&mut self) -> ClientMessage {
+        self.end_session();
+        ClientMessage::KeyboardReport {
+            modifiers: Modifiers::default(),
+            keys: Vec::new(),
         }
     }
 
@@ -486,7 +495,7 @@ impl Keys {
         &mut self,
         message: ClientMessage,
         kept: &[Shortcut],
-    ) -> impl Iterator<Item = ClientMessage> {
+    ) -> impl Iterator<Item = ClientMessage> + use<> {
         let needs_modifiers = match message {
             ClientMessage::Pointer { buttons, .. } => buttons != MouseButtons::default(),
             ClientMessage::Keypress { pressed: true, .. }

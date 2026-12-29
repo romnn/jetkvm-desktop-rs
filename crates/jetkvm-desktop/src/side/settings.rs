@@ -136,6 +136,21 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
         );
     }
     problems(ui, snapshot, palette);
+    let shortcuts: Vec<_> = snapshot
+        .shortcuts
+        .presses()
+        .map(|press| Row {
+            name: press.name,
+            value: Value::Button {
+                id: Id::unique(press),
+                label: "Send",
+                action: Action::Press(press),
+            },
+        })
+        .collect();
+    if !shortcuts.is_empty() {
+        group(ui, "Keyboard", shortcuts, palette, actions);
+    }
     files(ui, snapshot, palette, actions);
     television(ui, snapshot, palette, actions);
 
@@ -573,6 +588,7 @@ fn group(
                 ui.ctx().accesskit_node_builder(id, |node| {
                     node.set_role(egui::Role::Button);
                     node.set_label(match action {
+                        Action::Press(_) => format!("Send {name}"),
                         Action::Paste(_) => label.to_owned(),
                         Action::StopPaste(_) => "Stop receiving files".to_owned(),
                         Action::PlayOnTv(_) => format!("Play on {name}"),

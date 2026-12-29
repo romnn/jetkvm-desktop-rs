@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::guest::VideoRate;
-use jetkvm_desktop_client::hid::{AbsoluteCoordinate, ClientMessage, Modifiers, MouseButtons};
+use jetkvm_desktop_client::hid::{AbsoluteCoordinate, ClientMessage, MouseButtons};
 use jetkvm_desktop_client::numbers::Load;
 use jetkvm_desktop_client::pairing::PublicKey;
 use jetkvm_desktop_client::pointer;
@@ -55,6 +55,7 @@ use crate::network::Inquiry;
 use crate::notices::{Message, Notices};
 use crate::passes::Passes;
 use crate::pipeline::{DecoderOutput, Fate, PictureReport, ReadyFrame};
+use crate::press::{KeyboardId, Press, Shortcuts};
 use crate::prompts::AtTop;
 use crate::question::{Dialog, Gate, Outcome, Password, Question, Work};
 use crate::reach::Drag;
@@ -115,6 +116,7 @@ pub struct App {
     /// Its session.
     session: Option<Session>,
     input_ready: bool,
+    keyboard: KeyboardId,
     /// What the current session's decoder hands over.
     output: Arc<DecoderOutput>,
     /// Whether the target is known to have a JetKVM.
@@ -593,6 +595,7 @@ impl App {
             way: None,
             session: None,
             input_ready: false,
+            keyboard: KeyboardId::default(),
             output: Arc::default(),
             hardware: None,
             view: None,
@@ -988,6 +991,7 @@ impl App {
                 .map(|problem| problem.reason),
             input_problem: self.input_problem().map(|problem| problem.reason),
             paste: self.paste.state.clone(),
+            shortcuts: self.shortcuts(),
             paste_offer: self.paste_offer(),
             transfers: self.transfers.clone(),
             video_rate: self.video_rate.clone(),
@@ -1380,12 +1384,23 @@ impl App {
 
     /// Releases every key and button on the target, for example when the window loses focus.
     fn release_all(&mut self) {
-        self.keys.end_session();
-        self.send(ClientMessage::KeyboardReport {
-            modifiers: Modifiers::default(),
-            keys: Vec::new(),
-        });
+        let release = self.keys.release();
+        self.send(release);
         self.release_buttons();
+    }
+
+    pub fn shortcuts(&self) -> Shortcuts {
+        let session = self.session.as_ref().filter(|_| self.takes_input());
+        self.keyboard
+            .offers(session.map(Session::kind), &self.video_state)
+    }
+
+    pub fn press(&mut self, press: Press) {
+        if self.shortcuts().presses().any(|offered| offered == press) {
+            for message in press.messages(&mut self.keys) {
+                self.send(message);
+            }
+        }
     }
 
     fn release_buttons(&mut self) {
@@ -2089,6 +2104,7 @@ impl App {
                 }
             }
             Action::Go(go) => return Some(go),
+            Action::Press(press) => self.press(press),
             Action::Paste(id) => {
                 if self.paste_offer() == Some(id)
                     && let Some(session) = &self.session
@@ -2859,6 +2875,7 @@ impl App {
                 self.statistics = Some(session.statistics());
                 self.pointer_look = Some(session.pointer());
                 self.session = Some(session);
+                self.keyboard = KeyboardId::next();
                 self.offer_microphone();
                 self.follow_pointer();
                 self.set_input_ready(input_ready);
