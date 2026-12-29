@@ -71,6 +71,10 @@ pub struct SideWindow {
     window: Arc<Window>,
     input: egui_winit::State,
     inbox: Arc<Inbox>,
+    /// Whether it has its Metrics tab open, with which it begins.
+    is_on_metrics: bool,
+    /// Whether nothing of it is on the screen, where the platform says so.
+    is_occluded: bool,
 }
 
 impl SideWindow {
@@ -136,6 +140,8 @@ impl SideWindow {
             window,
             input,
             inbox,
+            is_on_metrics: true,
+            is_occluded: false,
         };
         side.hand_over_input();
         Ok(side)
@@ -143,6 +149,15 @@ impl SideWindow {
 
     pub fn id(&self) -> WindowId {
         self.window.id()
+    }
+
+    pub fn look_at_metrics(&mut self, is_on_metrics: bool) {
+        self.is_on_metrics = is_on_metrics;
+    }
+
+    /// Whether the user can see the Metrics tab.
+    pub fn shows_metrics(&self) -> bool {
+        self.is_on_metrics && !self.is_occluded && self.window.is_minimized() != Some(true)
     }
 
     pub fn show(&self, snapshot: Snapshot) {
@@ -175,6 +190,7 @@ impl SideWindow {
     pub fn on_event(&mut self, event: &WindowEvent) {
         match event {
             WindowEvent::Resized(size) => self.inbox.put_size(*size),
+            WindowEvent::Occluded(is_occluded) => self.is_occluded = *is_occluded,
             WindowEvent::RedrawRequested => {
                 if self.inbox.take_redraw() {
                     self.window.request_redraw();

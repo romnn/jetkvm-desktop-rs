@@ -123,6 +123,9 @@ async fn send(
             return;
         }
     }
+    if picture.keyframe {
+        report.started(picture.received);
+    }
     tracing::trace!(
         datagrams = count,
         keyframe = picture.keyframe,

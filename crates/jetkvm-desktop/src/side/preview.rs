@@ -14,7 +14,7 @@ use jetkvm_desktop_offscreen::{Gpu, Target};
 use jetkvm_desktop_video::Scaling;
 
 use super::history::{History, Values};
-use super::path::{Flow, Path as Way, Source, Standby};
+use super::path::{Cable, Flow, Jetkvm, Link, Path as Way, Standby};
 use super::snapshot::{Absence, Picture, Snapshot, Stream, WayState, Ways};
 use super::theme;
 use super::view::View;
@@ -126,158 +126,129 @@ fn history(state: State, start: Instant) -> History {
     history
 }
 
-/// The way the picture takes in `state`, in a tailnet over the internet.
+/// Connected over a tailnet and the internet, with a picture.
+const SHOWN: Link = connected(Some(Road::Internet), Flow::Shown);
+const HDMI: Option<Jetkvm> = Some(Jetkvm::OnTheWay(Some(Cable::Hdmi)));
+const USB: Option<Jetkvm> = Some(Jetkvm::OnTheWay(Some(Cable::Usb)));
+const UNKNOWN: Option<Jetkvm> = Some(Jetkvm::OnTheWay(None));
+const READY: Option<Jetkvm> = Some(Jetkvm::Beside(Standby::Ready));
+
+const fn connected(road: Option<Road>, picture: Flow) -> Link {
+    Link::Connected {
+        network: Some(Network::Tailscale(road)),
+        picture,
+        tv: false,
+    }
+}
+
+/// The way the picture takes in `state`.
 fn path(state: State) -> Way {
-    const NETWORK: Option<Network> = Some(Network::Tailscale(Some(Road::Internet)));
-    const PICTURE: Flow = Flow::Shown { on_tv: false };
-    let through = |source| Way::ThroughJetkvm {
-        network: NETWORK,
-        source,
-    };
-    match state {
-        State::ThroughJetkvm | State::OlderService => through(Source::Usb(PICTURE)),
-        State::Overheating => through(Source::Hdmi(PICTURE)),
-        State::Disconnected => Way::Disconnected {
-            through_jetkvm: true,
-        },
+    let (jetkvm, link) = match state {
+        State::ThroughJetkvm | State::OlderService => (USB, SHOWN),
+        State::Overheating => (HDMI, SHOWN),
+        State::Disconnected => (UNKNOWN, Link::Disconnected),
+        State::WithoutJetkvm => (None, SHOWN),
         State::Normal
         | State::SlowTarget
         | State::SlowNetwork
         | State::Late
-        | State::SlowClient
-        | State::WithoutJetkvm => Way::Direct {
-            network: NETWORK,
-            picture: PICTURE,
-            jetkvm: (state != State::WithoutJetkvm).then_some(Standby::Ready),
-        },
-    }
+        | State::SlowClient => (READY, SHOWN),
+    };
+    Way { jetkvm, link }
 }
 
 /// Every other way that the diagram has a drawing for, with the state that has its measurements.
-pub fn paths() -> Vec<(&'static str, State, Way)> {
+fn paths(start: Instant) -> Vec<(&'static str, Snapshot)> {
     use State::{Disconnected, Normal, OlderService, SlowNetwork, ThroughJetkvm, WithoutJetkvm};
-    let shown = Flow::Shown { on_tv: false };
-    let on_tv = Flow::Shown { on_tv: true };
-    let local = Some(Network::Local);
-    let tailnet = |road| Some(Network::Tailscale(road));
-    let internet = tailnet(Some(Road::Internet));
-    let relay = tailnet(Some(Road::Relay));
-    let direct = |network, picture, jetkvm| Way::Direct {
-        network,
-        picture,
-        jetkvm,
+    let over = |network, tv| Link::Connected {
+        network: Some(network),
+        picture: Flow::Shown,
+        tv,
     };
-    let through = |network, source| Way::ThroughJetkvm { network, source };
-    let ready = Some(Standby::Ready);
-    vec![
-        ("direct-local", WithoutJetkvm, direct(local, shown, None)),
+    let (local, internet) = (Network::Local, Network::Tailscale(Some(Road::Internet)));
+    let beside = |standby| Some(Jetkvm::Beside(standby));
+    let shown = [
+        ("direct-local", WithoutJetkvm, None, over(local, false)),
         (
             "direct-unknown",
             WithoutJetkvm,
-            direct(tailnet(None), shown, None),
+            None,
+            connected(None, Flow::Shown),
         ),
         (
             "direct-other",
             WithoutJetkvm,
-            direct(Some(Network::Other), shown, None),
+            None,
+            over(Network::Other, false),
         ),
-        ("direct-relay", SlowNetwork, direct(relay, shown, ready)),
+        (
+            "direct-relay",
+            SlowNetwork,
+            READY,
+            connected(Some(Road::Relay), Flow::Shown),
+        ),
         (
             "direct-tailnet-local",
             Normal,
-            direct(tailnet(Some(Road::Local)), shown, ready),
+            READY,
+            connected(Some(Road::Local), Flow::Shown),
         ),
-        (
-            "direct-offline",
-            Normal,
-            direct(internet, shown, Some(Standby::Offline)),
-        ),
-        (
-            "direct-not-ready",
-            Normal,
-            direct(internet, shown, Some(Standby::NotReady)),
-        ),
-        ("direct-tv", WithoutJetkvm, direct(internet, on_tv, None)),
-        ("standby-tv", Normal, direct(internet, on_tv, ready)),
-        ("hdmi", OlderService, through(internet, Source::Hdmi(shown))),
-        (
-            "hdmi-tv",
-            OlderService,
-            through(internet, Source::Hdmi(on_tv)),
-        ),
-        ("usb-tv", ThroughJetkvm, through(local, Source::Usb(on_tv))),
-        (
-            "connecting",
-            Disconnected,
-            Way::Connecting {
-                through_jetkvm: false,
-            },
-        ),
-        (
-            "connecting-jetkvm",
-            Disconnected,
-            Way::Connecting {
-                through_jetkvm: true,
-            },
-        ),
-        (
-            "disconnected-direct",
-            Disconnected,
-            Way::Disconnected {
-                through_jetkvm: false,
-            },
-        ),
-        (
-            "no-signal",
-            Disconnected,
-            through(internet, Source::NoSignal),
-        ),
-        (
-            "screen-off",
-            Disconnected,
-            direct(internet, Flow::Missing, ready),
-        ),
-        (
-            "waiting",
-            Disconnected,
-            through(internet, Source::Unknown(Flow::Waiting)),
-        ),
-    ]
-}
-
-/// The window with this `path`.
-pub fn snapshot_of(state: State, path: Way, start: Instant) -> Snapshot {
-    let absence = |headline, text: &str| {
-        Stream::Absent(Absence {
-            headline,
-            text: text.into(),
-        })
-    };
-    let mut snapshot = snapshot(state, start);
-    snapshot.path = path;
-    match path {
-        Way::Connecting { .. } => {
-            snapshot.stream = absence("Connecting", "Waiting for an answer.");
-        }
-        Way::ThroughJetkvm {
-            source: Source::NoSignal,
-            ..
-        } => snapshot.stream = absence("No signal", "A key or a mouse move may wake it."),
-        _ if path.picture() == Some(Flow::Missing) => {
-            snapshot.stream = absence("No picture", "The screen is off.");
-        }
-        _ if path.picture() == Some(Flow::Waiting) => {
-            snapshot.stream = absence("Connected", "Waiting for a picture.");
-        }
-        _ if path.jetkvm_encodes() => {
+        ("direct-offline", Normal, beside(Standby::Offline), SHOWN),
+        ("direct-not-ready", Normal, beside(Standby::NotReady), SHOWN),
+        ("direct-tv", WithoutJetkvm, None, over(internet, true)),
+        ("standby-tv", Normal, READY, over(internet, true)),
+        ("hdmi", OlderService, HDMI, SHOWN),
+        ("hdmi-tv", OlderService, HDMI, over(internet, true)),
+        ("usb-tv", ThroughJetkvm, USB, over(local, true)),
+    ];
+    let shown = shown.map(|(what, state, jetkvm, link)| {
+        let mut snapshot = snapshot(state, start);
+        snapshot.path = Way { jetkvm, link };
+        if jetkvm == HDMI {
             snapshot.stream = Stream::Picture(Picture {
                 name: "1080p via HDMI".into(),
                 format: "1920 × 1080, 60 Hz, H.264".into(),
             });
         }
-        _ => {}
-    }
-    snapshot
+        (what, snapshot)
+    });
+    let missing = connected(Some(Road::Internet), Flow::Missing);
+    let waiting = connected(Some(Road::Internet), Flow::Waiting);
+    let connecting = ("Connecting", "Waiting for an answer.");
+    let ended = ("Disconnected", "Another client took over the device.");
+    let absent = [
+        ("connecting", None, Link::Connecting, connecting),
+        ("connecting-jetkvm", UNKNOWN, Link::Connecting, connecting),
+        ("disconnected-direct", None, Link::Disconnected, ended),
+        (
+            "no-signal",
+            HDMI,
+            missing,
+            ("No signal", "A key or a mouse move may wake it."),
+        ),
+        (
+            "screen-off",
+            READY,
+            missing,
+            ("No picture", "The screen is off."),
+        ),
+        (
+            "waiting",
+            UNKNOWN,
+            waiting,
+            ("Connected", "Waiting for a picture."),
+        ),
+    ];
+    let absent = absent.map(|(what, jetkvm, link, (headline, text))| {
+        let mut snapshot = snapshot(Disconnected, start);
+        snapshot.path = Way { jetkvm, link };
+        snapshot.stream = Stream::Absent(Absence {
+            headline,
+            text: text.into(),
+        });
+        (what, snapshot)
+    });
+    shown.into_iter().chain(absent).collect()
 }
 
 pub fn snapshot(state: State, start: Instant) -> Snapshot {
@@ -354,6 +325,7 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
             playing: Some(Playing {
                 tv: tv("Living Room"),
                 stage: Stage::Connecting,
+                from: None,
                 needs_h264: false,
             }),
             failure: None,
@@ -639,8 +611,8 @@ fn draw_the_paths() -> eyre::Result<()> {
                 view.show(ui, snapshot, start + elapsed);
             })
         };
-        for (what, state, path) in paths() {
-            write(SIZE, what, &snapshot_of(state, path, start))?;
+        for (what, snapshot) in &paths(start) {
+            write(SIZE, what, snapshot)?;
         }
         write(LEAST_SIZE, "long-name", &long)?;
     }

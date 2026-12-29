@@ -210,6 +210,8 @@ pub enum UserEvent {
     Microphone(audio::microphone::News),
     /// The current session has new statistics, which it holds.
     Statistics,
+    /// There is another answer to which network leads to the current session.
+    Network,
     /// The current session takes input from now on.
     InputReady,
     /// The current session ended, and none is in use.

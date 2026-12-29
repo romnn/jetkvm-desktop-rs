@@ -154,6 +154,8 @@ pub struct Playing {
     pub tv: Tv,
     /// Whether it plays already.
     pub stage: Stage,
+    /// When the picture arrived that it started at last, or `None` before the first.
+    pub from: Option<Instant>,
     /// Whether it plays H.264 only and was fed something else, which has to change until it is
     /// done.
     pub needs_h264: bool,

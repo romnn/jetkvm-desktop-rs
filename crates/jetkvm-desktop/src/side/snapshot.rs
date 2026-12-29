@@ -10,7 +10,7 @@ use jetkvm_desktop_client::system_state::Feed;
 use jetkvm_desktop_video::{FrameSize, Scaling, TooLarge};
 
 use super::history::History;
-use super::path::Path;
+use super::path::{Cable, Jetkvm, Path};
 use crate::audio::AudioStatus;
 use crate::audio::microphone::{MicrophoneId, MicrophoneView};
 use crate::connection::{Status, Why};
@@ -208,11 +208,11 @@ impl WayState {
             Status::Connecting { failure: None } => state("Connecting"),
             Status::Connected { failure: None } => state("Waiting for a picture"),
             Status::Connecting {
-                failure: Some(reason),
-            } => with_problem("Reconnecting", reason),
+                failure: Some(setback),
+            } => with_problem("Reconnecting", &setback.reason),
             Status::Connected {
-                failure: Some(reason),
-            } => with_problem("Waiting for a picture", reason),
+                failure: Some(setback),
+            } => with_problem("Waiting for a picture", &setback.reason),
             Status::Asking(_) => state("Waiting for you"),
             Status::Stopped { why, reconnect } => {
                 let stopped = match why {
@@ -248,11 +248,11 @@ impl WayState {
 }
 
 impl Stream {
-    /// Tells what the viewer shows from the `way` in use and its connection's `status`, what the
-    /// device reports of its video in `source`, and what came of the newest `picture` in this
-    /// session, if any.
+    /// Tells what the viewer shows from the `path` of the picture, the `status` of the connection that it
+    /// speaks of, what the device reports of its video in `source`, and what came of the newest `picture` in
+    /// this session, if any.
     pub fn of(
-        way: Way,
+        path: Path,
         status: &Status,
         source: &VideoState,
         picture: Option<&Result<PictureReport, TooLarge>>,
@@ -267,8 +267,8 @@ impl Stream {
         match status {
             Status::Connecting { failure: None } => absent("Connecting", "Waiting for an answer."),
             Status::Connecting {
-                failure: Some(reason),
-            } => after_failure(reason),
+                failure: Some(setback),
+            } => after_failure(&setback.reason),
             Status::Asking(_) => absent("Connecting", "Waiting for your answer."),
             Status::Stopped { why, .. } => match why {
                 Why::Failed(reason) => absent("Disconnected", &sentence(reason)),
@@ -286,13 +286,13 @@ impl Stream {
             Status::PasswordRequired { .. } => absent("Locked", "The JetKVM requires a password."),
             Status::Connected { failure } => match (Absence::of(source), picture, failure) {
                 (Some(absence), _, _) => Self::Absent(absence),
-                (None, Some(Ok(picture)), _) => Self::Picture(Picture::of(way, picture, source)),
+                (None, Some(Ok(picture)), _) => Self::Picture(Picture::of(path, picture, source)),
                 (None, Some(Err(too_large)), _) => {
                     let reason = sentence(&too_large.to_string());
                     let text = format!("{reason} Choose a lower resolution on the target.");
                     absent("No picture", &text)
                 }
-                (None, None, Some(reason)) => after_failure(reason),
+                (None, None, Some(setback)) => after_failure(&setback.reason),
                 (None, None, None) => absent("Connected", "Waiting for a picture."),
             },
         }
@@ -300,9 +300,8 @@ impl Stream {
 }
 
 impl Picture {
-    fn of(way: Way, report: &PictureReport, source: &VideoState) -> Self {
+    fn of(path: Path, report: &PictureReport, source: &VideoState) -> Self {
         let FrameSize { width, height } = report.size;
-        let from_hdmi = source.source != "guest";
         let size = match height {
             2160 => "4K".to_owned(),
             height => format!("{height}p"),
@@ -315,10 +314,11 @@ impl Picture {
             VideoCodec::H265 => ", H.265",
         });
         Self {
-            name: match way {
-                Way::Direct => format!("{size} direct"),
-                Way::JetKvm if from_hdmi => format!("{size} via HDMI"),
-                Way::JetKvm => format!("{size} via OS Services"),
+            name: match path.jetkvm {
+                None | Some(Jetkvm::Beside(_)) => format!("{size} direct"),
+                Some(Jetkvm::OnTheWay(Some(Cable::Hdmi))) => format!("{size} via HDMI"),
+                Some(Jetkvm::OnTheWay(Some(Cable::Usb))) => format!("{size} via OS Services"),
+                Some(Jetkvm::OnTheWay(None)) => format!("{size} via JetKVM"),
             },
             format: format!("{width} × {height}{rate}{codec}"),
         }
@@ -356,6 +356,7 @@ pub fn capitalized(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::path::{Flow, Link, Standby};
     use super::*;
     use crate::reach::Reach;
     use googletest::prelude::*;
@@ -383,33 +384,39 @@ mod tests {
         }
     }
 
-    /// The picture is named by its size and who captures it.
+    /// Returns the path to the viewer with this `jetkvm`.
+    fn path(jetkvm: Option<Jetkvm>) -> Path {
+        Path {
+            jetkvm,
+            link: Link::Connected {
+                network: None,
+                picture: Flow::Shown,
+                tv: false,
+            },
+        }
+    }
+
+    /// The picture is named by its size and the way it takes.
     #[gtest]
-    fn a_picture_names_its_source() {
-        let hdmi = source("physical", None);
-        expect_that!(
-            Stream::of(
-                Way::JetKvm,
-                &CONNECTED,
-                &hdmi,
-                Some(&Ok(report(1920, 1080)))
+    fn a_picture_names_its_way() {
+        for (jetkvm, name) in [
+            (None, "4K direct"),
+            (Some(Jetkvm::Beside(Standby::Ready)), "4K direct"),
+            (Some(Jetkvm::OnTheWay(Some(Cable::Hdmi))), "4K via HDMI"),
+            (
+                Some(Jetkvm::OnTheWay(Some(Cable::Usb))),
+                "4K via OS Services",
             ),
-            eq(&Stream::Picture(Picture {
-                name: "1080p via HDMI".into(),
-                format: "1920 × 1080, 60 Hz, H.265".into(),
-            }))
-        );
-        let guest = source("guest", None);
-        for (way, name) in [
-            (Way::JetKvm, "4K via OS Services"),
-            (Way::Direct, "4K direct"),
+            (Some(Jetkvm::OnTheWay(None)), "4K via JetKVM"),
         ] {
+            let picture = Ok(report(3840, 2160));
+            let video = source("physical", None);
             expect_that!(
-                Stream::of(way, &CONNECTED, &guest, Some(&Ok(report(3840, 2160)))),
-                matches_pattern!(Stream::Picture(matches_pattern!(Picture {
-                    name: eq(name),
-                    ..
-                })))
+                Stream::of(path(jetkvm), &CONNECTED, &video, Some(&picture)),
+                eq(&Stream::Picture(Picture {
+                    name: name.into(),
+                    format: "3840 × 2160, 60 Hz, H.265".into(),
+                }))
             );
         }
     }
@@ -422,7 +429,7 @@ mod tests {
             fps: 0.0,
             ..source("guest", None)
         };
-        let picture = Picture::of(Way::JetKvm, &report(1920, 1080), &guest);
+        let picture = Picture::of(path(None), &report(1920, 1080), &guest);
         expect_that!(picture.format, eq("1920 × 1080, H.265"));
     }
 
@@ -432,7 +439,7 @@ mod tests {
     fn a_way_says_whether_it_is_ready() {
         use Preference::{Automatic, JetKvm};
         let refused = Status::Connecting {
-            failure: Some("connection refused".into()),
+            failure: Some("connection refused".to_owned().into()),
         };
         let locked = Status::PasswordRequired {
             reason: Some("wrong password".into()),
@@ -525,7 +532,7 @@ mod tests {
     fn what_went_wrong_wins_over_the_last_picture() {
         let last = Ok(report(1920, 1080));
         let headline = |status: &Status, source: &VideoState, picture| match Stream::of(
-            Way::JetKvm,
+            path(Some(Jetkvm::OnTheWay(None))),
             status,
             source,
             picture,

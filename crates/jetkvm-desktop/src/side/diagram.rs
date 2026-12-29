@@ -3,7 +3,6 @@
 //! Each state has a layout of its own, and what changes moves from one to the next.
 //! The picture takes the way with the thick line, and a way with a thin one stands by.
 
-use std::net::{IpAddr, SocketAddr};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,9 +12,8 @@ use egui::text::{LayoutJob, TextWrapping};
 use egui::{Color32, Galley, Id, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
 use jetkvm_desktop_client::network::{Network, Road};
 
-use strum::{EnumIter, IntoEnumIterator as _};
-
-use super::path::{Flow, Path, Place, Source, Standby};
+use super::history::Metric;
+use super::path::{Cable, Encoder, Flow, Jetkvm, Link, Path, Standby};
 use super::theme::{Face, Palette};
 use super::view::SMALL;
 
@@ -153,21 +151,15 @@ fn color_of(role: Role, health: Health, palette: &Palette) -> Color32 {
     }
 }
 
-/// What does not keep up, or is too hot.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Troubles {
-    pub encoder: bool,
-    pub network: bool,
-    pub decoder: bool,
-    pub jetkvm: bool,
-}
-
 /// What the diagram shows.
 pub struct Scene<'a> {
     pub path: Path,
     /// What the computer is called.
     pub computer: &'a str,
-    pub troubles: Troubles,
+    /// The part of the latency that is in trouble, if one is.
+    pub trouble: Option<Metric>,
+    /// Whether the JetKVM is too hot.
+    pub is_hot: bool,
     pub palette: &'a Palette,
 }
 
@@ -182,7 +174,7 @@ enum Line {
     Lost,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Device {
     Computer,
     Jetkvm,
@@ -211,18 +203,18 @@ impl Places {
     ///
     /// The two computers stand at the edges, so that mostly what is between them changes.
     fn of(path: Path, stretch: f32) -> Self {
-        let on_tv = path.is_on_tv();
-        let (computer, jetkvm, viewer, tv) = match (path.jetkvm(), on_tv) {
-            (Some(Place::OnTheWay), true) => {
+        let on_tv = matches!(path.link, Link::Connected { tv: true, .. });
+        let (computer, jetkvm, viewer, tv) = match (path.jetkvm, on_tv) {
+            (Some(Jetkvm::OnTheWay(_)), true) => {
                 ((19.0, 30.0), Some((78.0, 30.0)), (209.0, 30.0), 257.0)
             }
-            (Some(Place::OnTheWay), false) => {
+            (Some(Jetkvm::OnTheWay(_)), false) => {
                 ((25.0, 30.0), Some((98.0, 30.0)), (245.0, 30.0), 0.0)
             }
-            (Some(Place::Beside(_)), true) => {
+            (Some(Jetkvm::Beside(_)), true) => {
                 ((25.0, 20.0), Some((109.0, 48.0)), (185.0, 20.0), 255.0)
             }
-            (Some(Place::Beside(_)), false) => {
+            (Some(Jetkvm::Beside(_)), false) => {
                 ((25.0, 20.0), Some((135.0, 48.0)), (245.0, 20.0), 0.0)
             }
             (None, true) => ((25.0, 30.0), None, (185.0, 30.0), 255.0),
@@ -235,15 +227,6 @@ impl Places {
             jetkvm: jetkvm.map(place),
             viewer: place(viewer),
             tv: on_tv.then(|| place((tv, row))),
-        }
-    }
-
-    fn of_device(&self, device: Device) -> Option<Pos2> {
-        match device {
-            Device::Computer => Some(self.computer),
-            Device::Jetkvm => self.jetkvm,
-            Device::Viewer => Some(self.viewer),
-            Device::Tv => self.tv,
         }
     }
 }
@@ -328,8 +311,9 @@ fn corner_of_viewer(middle: Pos2) -> Pos2 {
     middle + ICON * vec2(-0.47, 0.26)
 }
 
-#[derive(Default)]
+/// A device, as it is drawn.
 struct Figure {
+    device: Device,
     x: Motion<1>,
     y: Motion<1>,
     shown: Motion<1>,
@@ -340,7 +324,7 @@ struct Figure {
 
 /// A line of the way in use.
 #[derive(Default)]
-struct Link {
+struct Wire {
     /// How much there is of it as a whole line, as dashes, and of the cross on it and the point of a relay.
     look: Motion<4>,
     color: Motion<3>,
@@ -356,17 +340,14 @@ struct Word {
 }
 
 /// What the diagram remembers between frames.
-#[derive(Default)]
 pub struct Diagram {
     /// Whether the JetKVM was on the way in the last frame, or `None` before the first.
     was_through: Option<bool>,
-    computer: Figure,
-    jetkvm: Figure,
-    viewer: Figure,
-    tv: Figure,
-    cable: Link,
-    network: Link,
-    onward: Link,
+    /// The computer, its JetKVM, this one and the TV.
+    figures: [Figure; 4],
+    cable: Wire,
+    network: Wire,
+    onward: Wire,
     /// How much there is of the way that stands by, as a line and as dots.
     aside: Motion<2>,
     /// Where the cable ends, and where the line of the network begins.
@@ -375,13 +356,30 @@ pub struct Diagram {
     words: Vec<Word>,
 }
 
+impl Default for Diagram {
+    fn default() -> Self {
+        let devices = [Device::Computer, Device::Jetkvm, Device::Viewer, Device::Tv];
+        Self {
+            was_through: None,
+            figures: devices.map(Figure::of),
+            cable: Wire::default(),
+            network: Wire::default(),
+            onward: Wire::default(),
+            aside: Motion::default(),
+            cable_end: Motion::default(),
+            network_start: Motion::default(),
+            words: Vec::new(),
+        }
+    }
+}
+
 impl Diagram {
     /// Draws the `scene` in `rect` as of `now`, and asks for another frame while anything moves.
     pub fn show(&mut self, ui: &Ui, rect: Rect, scene: &Scene<'_>, now: Instant) {
-        let path = scene.path;
         let response = ui.interact(rect, Id::unique("path"), Sense::hover());
         response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::Role::Image, true, path.tell(scene.computer))
+            let told = scene.path.tell(scene.computer);
+            egui::WidgetInfo::labeled(egui::Role::Image, true, told)
         });
         self.head_for(ui, rect.width(), scene, now);
         self.draw(ui.painter(), rect.min, scene.palette, now);
@@ -392,24 +390,22 @@ impl Diagram {
 
     /// Gives everything the goal that it has in `scene`.
     fn head_for(&mut self, ui: &Ui, width: f32, scene: &Scene<'_>, now: Instant) {
-        let Scene {
-            path,
-            troubles,
-            palette,
-            ..
-        } = *scene;
+        let Scene { path, palette, .. } = *scene;
         let places = Places::of(path, width / WIDTH);
-        let is_through = path.jetkvm() == Some(Place::OnTheWay);
+        let is_through = matches!(path.jetkvm, Some(Jetkvm::OnTheWay(_)));
         // The first frame shows where everything is, and nothing moves there.
         let is_first = self.was_through.is_none();
         let timing = |timing| if is_first { AT_ONCE } else { timing };
-        let steps = self.was_through != Some(is_through) && self.jetkvm.is_there(now);
+        let [_, jetkvm, ..] = &self.figures;
+        let steps = self.was_through != Some(is_through) && jetkvm.is_there(now);
         self.was_through = Some(is_through);
 
         // The devices
-        for device in Device::iter() {
-            let figure = self.figure_mut(device);
-            let Some(place) = places.of_device(device) else {
+        let (computer, viewer) = (Some(places.computer), Some(places.viewer));
+        let stands = [computer, places.jetkvm, viewer, places.tv];
+        for (figure, place) in self.figures.iter_mut().zip(stands) {
+            let device = figure.device;
+            let Some(place) = place else {
                 figure.shown.aim([0.0], now, timing(LEAVE));
                 continue;
             };
@@ -421,7 +417,7 @@ impl Diagram {
                 (false, _) => MOVE,
             };
             let stands_by = device == Device::Jetkvm && !is_through;
-            let color = color_of(role(device, path), health(device, path, troubles), palette);
+            let color = color_of(role(device, path), health(device, scene), palette);
             figure.x.aim([place.x], now, timing(travel(MOVE)));
             figure.y.aim([place.y], now, timing(travel(rise)));
             figure.shown.aim([1.0], now, timing(ARRIVE));
@@ -432,41 +428,42 @@ impl Diagram {
 
         // What is between them
         let color = |health| parts(color_of(Role::Neither, health, palette));
-        let link = |link: &mut Link, line, relayed, troubled, when| {
-            let turn = if link.is_there(now) { MOVE } else { AT_ONCE };
-            link.look.aim(look(line, relayed), now, timing(when));
+        let aim = |wire: &mut Wire, line, relayed, troubled, when| {
+            let turn = if wire.is_there(now) { MOVE } else { AT_ONCE };
+            wire.look.aim(look(line, relayed), now, timing(when));
             let health = match line {
                 Line::Works if troubled => Health::Troubled,
                 Line::Works => Health::Well,
                 Line::Silent | Line::Open | Line::Lost => Health::Cut,
             };
-            link.color.aim(color(health), now, timing(turn));
+            wire.color.aim(color(health), now, timing(turn));
         };
-        let relayed = path.network() == Some(Network::Tailscale(Some(Road::Relay)));
+        let (network_name, on_tv) = match path.link {
+            Link::Connected { network, tv, .. } => (network, tv),
+            Link::Connecting | Link::Disconnected => (None, false),
+        };
+        let relayed = network_name == Some(Network::Tailscale(Some(Road::Relay)));
         let (cable, network) = lines(path);
-        link(
-            &mut self.network,
-            network,
-            relayed,
-            troubles.network && path.is_shown(),
-            MOVE,
-        );
+        let slow = scene.trouble == Some(Metric::Network) && path.is_shown();
+        aim(&mut self.network, network, relayed, slow, MOVE);
         if is_through {
-            link(&mut self.cable, cable, false, false, LEAVE);
+            aim(&mut self.cable, cable, false, false, LEAVE);
         } else {
             self.cable.look.aim([0.0; 4], now, timing(VANISH));
         }
-        if path.is_on_tv() {
-            link(&mut self.onward, Line::Works, false, false, ARRIVE);
+        if on_tv {
+            aim(&mut self.onward, Line::Works, false, false, ARRIVE);
         } else {
             self.onward.look.aim([0.0; 4], now, timing(LEAVE));
         }
-        let (aside, appears) = match path.jetkvm() {
-            Some(Place::Beside(Standby::Ready)) => ([1.0, 0.0], if steps { TRAIL } else { ARRIVE }),
-            Some(Place::Beside(Standby::NotReady | Standby::Offline)) => {
+        let (aside, appears) = match path.jetkvm {
+            Some(Jetkvm::Beside(Standby::Ready)) => {
+                ([1.0, 0.0], if steps { TRAIL } else { ARRIVE })
+            }
+            Some(Jetkvm::Beside(Standby::NotReady | Standby::Offline)) => {
                 ([0.0, 1.0], if steps { TRAIL } else { ARRIVE })
             }
-            Some(Place::OnTheWay) | None => ([0.0, 0.0], LEAVE),
+            Some(Jetkvm::OnTheWay(_)) | None => ([0.0, 0.0], LEAVE),
         };
         self.aside.aim(aside, now, timing(appears));
 
@@ -534,11 +531,8 @@ impl Diagram {
     }
 
     fn draw(&self, painter: &Painter, origin: Pos2, palette: &Palette, now: Instant) {
-        let middle_of = |device| self.figure(device).middle(origin, now);
-        let computer = middle_of(Device::Computer);
-        let jetkvm = middle_of(Device::Jetkvm);
-        let viewer = middle_of(Device::Viewer);
-        let tv = middle_of(Device::Tv);
+        let middles = self.figures.each_ref();
+        let [computer, jetkvm, viewer, tv] = middles.map(|figure| figure.middle(origin, now));
 
         // The way that stands by, from the computer and to this one
         let reach = vec2(Device::Jetkvm.reach(), 0.0);
@@ -572,20 +566,21 @@ impl Diagram {
         let free = network.start() - GAP;
         let cable = *whole_cable.start()..=whole_cable.end().min(free).max(*whole_cable.start());
         let onward = viewer.x + Device::Viewer.reach()..=tv.x - Device::Tv.reach();
-        for (link, along, y) in [
+        for (wire, along, y) in [
             (&self.cable, &cable, computer.y),
             (&self.network, &network, computer.y),
             (&self.onward, &onward, viewer.y),
         ] {
-            link.draw(painter, along, y, palette, now);
+            wire.draw(painter, along, y, palette, now);
         }
 
-        for device in Device::iter() {
-            let figure = self.figure(device);
+        for figure in &self.figures {
             let ([shown], [width]) = (figure.shown.at(now), figure.width.at(now));
             if shown > 0.0 {
                 let color = whole(figure.color.at(now)).gamma_multiply(shown);
-                device.draw(painter, middle_of(device), width, color);
+                figure
+                    .device
+                    .draw(painter, figure.middle(origin, now), width, color);
             }
         }
 
@@ -610,10 +605,10 @@ impl Diagram {
     }
 
     fn moves(&self, now: Instant) -> bool {
-        Device::iter().any(|device| self.figure(device).moves(now))
+        self.figures.iter().any(|figure| figure.moves(now))
             || [&self.cable, &self.network, &self.onward]
                 .iter()
-                .any(|link| link.look.moves(now) || link.color.moves(now))
+                .any(|wire| wire.look.moves(now) || wire.color.moves(now))
             || self.aside.moves(now)
             || self.cable_end.moves(now)
             || self.network_start.moves(now)
@@ -621,27 +616,20 @@ impl Diagram {
                 word.middle.moves(now) || word.baseline.moves(now) || word.shown.moves(now)
             })
     }
-
-    fn figure(&self, device: Device) -> &Figure {
-        match device {
-            Device::Computer => &self.computer,
-            Device::Jetkvm => &self.jetkvm,
-            Device::Viewer => &self.viewer,
-            Device::Tv => &self.tv,
-        }
-    }
-
-    fn figure_mut(&mut self, device: Device) -> &mut Figure {
-        match device {
-            Device::Computer => &mut self.computer,
-            Device::Jetkvm => &mut self.jetkvm,
-            Device::Viewer => &mut self.viewer,
-            Device::Tv => &mut self.tv,
-        }
-    }
 }
 
 impl Figure {
+    fn of(device: Device) -> Self {
+        Self {
+            device,
+            x: Motion::default(),
+            y: Motion::default(),
+            shown: Motion::default(),
+            width: Motion::default(),
+            color: Motion::default(),
+        }
+    }
+
     fn is_there(&self, now: Instant) -> bool {
         let [shown] = self.shown.at(now);
         shown > 0.01
@@ -660,7 +648,7 @@ impl Figure {
     }
 }
 
-impl Link {
+impl Wire {
     fn is_there(&self, now: Instant) -> bool {
         let [solid, dashes, ..] = self.look.at(now);
         solid + dashes > 0.01
@@ -722,8 +710,7 @@ fn names(ui: &Ui, width: f32, scene: &Scene<'_>, places: &Places) -> Vec<Name> {
     const ASCENT: f32 = 11.0;
 
     let path = scene.path;
-    let place = path.jetkvm();
-    let is_through = place == Some(Place::OnTheWay);
+    let is_through = matches!(path.jetkvm, Some(Jetkvm::OnTheWay(_)));
     let mut names = Vec::new();
     // Four devices in a row need the width of the bar, which is a little wider than the text above it.
     let over = if is_through && places.tv.is_some() {
@@ -769,31 +756,30 @@ fn names(ui: &Ui, width: f32, scene: &Scene<'_>, places: &Places) -> Vec<Name> {
         }
         (None, _) => places.viewer.x - 40.0,
     };
-    below(
-        Device::Computer,
-        places.computer,
-        host(scene.computer),
-        room,
-    );
+    below(Device::Computer, places.computer, scene.computer, room);
     below(Device::Viewer, places.viewer, HERE, 80.0);
-    if let Some(jetkvm) = places.jetkvm {
-        let text = match place {
-            Some(Place::Beside(Standby::Ready)) => "JetKVM standby",
-            Some(Place::Beside(Standby::NotReady)) => "JetKVM not ready",
-            Some(Place::Beside(Standby::Offline)) => "JetKVM offline",
-            Some(Place::OnTheWay) | None => "JetKVM",
+    if let (Some(jetkvm), Some(place)) = (path.jetkvm, places.jetkvm) {
+        let text = match jetkvm {
+            Jetkvm::Beside(Standby::Ready) => "JetKVM standby",
+            Jetkvm::Beside(Standby::NotReady) => "JetKVM not ready",
+            Jetkvm::Beside(Standby::Offline) => "JetKVM offline",
+            Jetkvm::OnTheWay(_) => "JetKVM",
         };
-        below(Device::Jetkvm, jetkvm, text, 120.0);
+        below(Device::Jetkvm, place, text, 120.0);
     }
     if let Some(tv) = places.tv {
         below(Device::Tv, tv, "TV", 30.0);
     }
 
-    let cable = match path {
-        Path::ThroughJetkvm { source, .. } => source.cable(),
-        _ => None,
+    let Link::Connected { network, .. } = path.link else {
+        return names;
     };
-    let network = path.network().map(|network| match network {
+    let cable = match path.jetkvm {
+        Some(Jetkvm::OnTheWay(Some(Cable::Hdmi))) => Some("HDMI"),
+        Some(Jetkvm::OnTheWay(Some(Cable::Usb))) => Some("USB"),
+        Some(Jetkvm::OnTheWay(None) | Jetkvm::Beside(_)) | None => None,
+    };
+    let network = network.map(|network| match network {
         Network::Local => "Local network",
         Network::Tailscale(None) => "Tailscale",
         Network::Tailscale(Some(Road::Local)) => "Tailscale · local",
@@ -832,25 +818,19 @@ fn ascent(galley: &Galley) -> f32 {
     first.unwrap_or_default()
 }
 
-/// The first part of a name in the DNS, which is enough where the whole one has no room.
-fn host(name: &str) -> &str {
-    let is_address = name.parse::<IpAddr>().is_ok() || name.parse::<SocketAddr>().is_ok();
-    match name.split_once('.') {
-        Some((host, _)) if !is_address && !host.is_empty() && !name.contains(' ') => host,
-        _ => name,
-    }
-}
-
 /// Returns the lines of the cable, if there is one, and of the network.
 fn lines(path: Path) -> (Line, Line) {
-    match path {
-        Path::Connecting { .. } => (Line::Open, Line::Open),
-        Path::Disconnected { .. } => (Line::Open, Line::Lost),
-        Path::ThroughJetkvm {
-            source: Source::NoSignal,
-            ..
-        } => (Line::Silent, Line::Works),
-        Path::Direct { .. } | Path::ThroughJetkvm { .. } => (Line::Works, Line::Works),
+    match (path.link, path.jetkvm) {
+        (Link::Connecting, _) => (Line::Open, Line::Open),
+        (Link::Disconnected, _) => (Line::Open, Line::Lost),
+        (
+            Link::Connected {
+                picture: Flow::Missing,
+                ..
+            },
+            Some(Jetkvm::OnTheWay(Some(Cable::Hdmi))),
+        ) => (Line::Silent, Line::Works),
+        (Link::Connected { .. }, _) => (Line::Works, Line::Works),
     }
 }
 
@@ -866,32 +846,36 @@ fn look(line: Line, relayed: bool) -> [f32; 4] {
 }
 
 fn role(device: Device, path: Path) -> Role {
-    let is_shown = path.is_shown();
-    match device {
-        Device::Computer if is_shown && path.computer_encodes() => Role::Encodes,
-        Device::Jetkvm if is_shown && path.jetkvm_encodes() => Role::Encodes,
-        Device::Viewer if is_shown => Role::Decodes,
-        Device::Computer | Device::Jetkvm | Device::Viewer | Device::Tv => Role::Neither,
+    let encodes = match device {
+        Device::Computer => Encoder::Computer,
+        Device::Jetkvm => Encoder::Jetkvm,
+        Device::Viewer if path.is_shown() => return Role::Decodes,
+        Device::Viewer | Device::Tv => return Role::Neither,
+    };
+    if path.is_shown() && path.encoder() == Some(encodes) {
+        Role::Encodes
+    } else {
+        Role::Neither
     }
 }
 
-fn health(device: Device, path: Path, troubles: Troubles) -> Health {
-    let is_connected = path.picture().is_some();
-    let (is_cut, is_troubled) = match device {
-        Device::Computer => (
-            matches!(path.picture(), None | Some(Flow::Missing)),
-            path.is_shown() && troubles.encoder,
-        ),
-        Device::Jetkvm => (
-            !is_connected
-                || matches!(
-                    path.jetkvm(),
-                    Some(Place::Beside(Standby::NotReady | Standby::Offline))
-                ),
-            troubles.jetkvm,
-        ),
-        Device::Viewer => (false, path.is_shown() && troubles.decoder),
-        Device::Tv => (false, false),
+fn health(device: Device, scene: &Scene<'_>) -> Health {
+    let path = scene.path;
+    let fails = |part| path.is_shown() && scene.trouble == Some(part);
+    let (is_cut, is_troubled) = match (device, path.link) {
+        (Device::Viewer, _) => (false, fails(Metric::Decode)),
+        (Device::Tv, _) => (false, false),
+        (_, Link::Connecting | Link::Disconnected) => (true, false),
+        (Device::Computer, Link::Connected { picture, .. }) => {
+            (picture == Flow::Missing, fails(Metric::Encode))
+        }
+        (Device::Jetkvm, Link::Connected { .. }) => {
+            let is_ready = !matches!(
+                path.jetkvm,
+                Some(Jetkvm::Beside(Standby::NotReady | Standby::Offline))
+            );
+            (!is_ready, scene.is_hot)
+        }
     };
     if is_cut {
         Health::Cut
@@ -947,95 +931,68 @@ mod tests {
     /// latency, unless that is in trouble.
     #[gtest]
     fn a_device_has_the_color_of_what_it_does() {
-        use Device::{Computer, Jetkvm, Viewer};
         use Health::{Cut, Troubled, Well};
         use Role::{Decodes, Encodes, Neither};
-        let shown = Flow::Shown { on_tv: false };
-        let through = |source| Path::ThroughJetkvm {
-            network: None,
-            source,
-        };
-        let direct = |picture, standby| Path::Direct {
+        const HDMI: Option<Jetkvm> = Some(Jetkvm::OnTheWay(Some(Cable::Hdmi)));
+        const USB: Option<Jetkvm> = Some(Jetkvm::OnTheWay(Some(Cable::Usb)));
+        const UNKNOWN: Option<Jetkvm> = Some(Jetkvm::OnTheWay(None));
+        const STANDBY: Option<Jetkvm> = Some(Jetkvm::Beside(Standby::Ready));
+        const OFFLINE: Option<Jetkvm> = Some(Jetkvm::Beside(Standby::Offline));
+        let connected = |picture| Link::Connected {
             network: None,
             picture,
-            jetkvm: Some(standby),
+            tv: false,
         };
-        let slow = Troubles {
-            encoder: true,
-            decoder: true,
-            ..Troubles::default()
-        };
-        let hot = Troubles {
-            jetkvm: true,
-            ..Troubles::default()
-        };
-        let calm = Troubles::default();
-        let ended = Path::Disconnected {
-            through_jetkvm: true,
-        };
-        for (path, troubles, computer, jetkvm, viewer) in [
+        let shown = connected(Flow::Shown);
+        let missing = connected(Flow::Missing);
+        let (idle, well, slow) = ((Neither, Cut), (Neither, Well), Some(Metric::Encode));
+        let palette = Palette::of(egui::Theme::Light);
+        for (jetkvm, link, trouble, is_hot, expected) in [
             (
-                direct(shown, Standby::Ready),
-                calm,
-                (Encodes, Well),
-                (Neither, Well),
-                (Decodes, Well),
+                STANDBY,
+                shown,
+                None,
+                false,
+                [(Encodes, Well), well, (Decodes, Well)],
             ),
             (
-                direct(shown, Standby::Offline),
+                OFFLINE,
+                shown,
                 slow,
-                (Encodes, Troubled),
-                (Neither, Cut),
-                (Decodes, Troubled),
+                false,
+                [(Encodes, Troubled), idle, (Decodes, Well)],
+            ),
+            (STANDBY, missing, slow, false, [idle, well, well]),
+            (
+                HDMI,
+                shown,
+                None,
+                true,
+                [well, (Encodes, Troubled), (Decodes, Well)],
             ),
             (
-                direct(Flow::Missing, Standby::Ready),
-                slow,
-                (Neither, Cut),
-                (Neither, Well),
-                (Neither, Well),
+                USB,
+                shown,
+                Some(Metric::Decode),
+                false,
+                [(Encodes, Well), well, (Decodes, Troubled)],
             ),
-            (
-                through(Source::Hdmi(shown)),
-                hot,
-                (Neither, Well),
-                (Encodes, Troubled),
-                (Decodes, Well),
-            ),
-            (
-                through(Source::Usb(shown)),
-                calm,
-                (Encodes, Well),
-                (Neither, Well),
-                (Decodes, Well),
-            ),
-            (
-                through(Source::NoSignal),
-                calm,
-                (Neither, Cut),
-                (Neither, Well),
-                (Neither, Well),
-            ),
-            (ended, hot, (Neither, Cut), (Neither, Cut), (Neither, Well)),
+            // The one that encodes is not known.
+            (UNKNOWN, shown, None, false, [well, well, (Decodes, Well)]),
+            (HDMI, missing, None, false, [idle, well, well]),
+            (UNKNOWN, Link::Disconnected, None, true, [idle, idle, well]),
         ] {
-            for (device, expected) in [(Computer, computer), (Jetkvm, jetkvm), (Viewer, viewer)] {
-                let found = (role(device, path), health(device, path, troubles));
-                expect_that!(found, eq(expected), "{device:?} in {path:?}");
-            }
-        }
-    }
-
-    #[gtest]
-    fn only_a_name_of_the_dns_is_cut_at_its_dot() {
-        for (name, short) in [
-            ("office.example.internal", "office"),
-            ("office", "office"),
-            ("192.0.2.21", "192.0.2.21"),
-            ("192.0.2.21:8080", "192.0.2.21:8080"),
-            ("2001:db8::1", "2001:db8::1"),
-            ("PC v2.0 upstairs", "PC v2.0 upstairs"),
-        ] {
-            expect_that!(host(name), eq(short));
+            let path = Path { jetkvm, link };
+            let scene = Scene {
+                path,
+                computer: "office",
+                trouble,
+                is_hot,
+                palette: &palette,
+            };
+            let found = [Device::Computer, Device::Jetkvm, Device::Viewer]
+                .map(|device| (role(device, path), health(device, &scene)));
+            expect_that!(found, eq(expected), "{path:?}");
         }
     }
 }

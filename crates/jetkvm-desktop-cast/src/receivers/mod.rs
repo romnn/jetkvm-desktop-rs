@@ -202,6 +202,7 @@ impl Receivers {
         let playing = Playing {
             tv: receiver.tv.clone(),
             stage: Stage::Connecting,
+            from: None,
             needs_h264: false,
         };
         report.change(|status| {

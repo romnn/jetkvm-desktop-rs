@@ -10,10 +10,10 @@ use egui::{
 };
 
 use super::counter::Counter;
-use super::diagram::{self, Diagram, Scene, Troubles};
+use super::diagram::{self, Diagram, Scene};
 use super::graph;
 use super::history::{CALM, History, LAG, Metric, SPAN, Values};
-use super::path::Path;
+use super::path::{Cable, Encoder, Jetkvm, Path};
 use super::snapshot::{Snapshot, Stream};
 use super::theme::{Face, Palette, ink_on, mix};
 use super::view::{MARGIN, SMALL, TEXT, write, write_dotted, write_job, write_number};
@@ -236,7 +236,7 @@ impl Metrics {
             shown: snapshot.history.latency(now, LAG..=LAG + SPAN),
         };
         let has = |section: &&Section| match section.owner {
-            Owner::Computer => snapshot.path.computer_encodes(),
+            Owner::Computer => snapshot.path.encoder() == Some(Encoder::Computer),
             Owner::Device => snapshot.has_jetkvm,
             Owner::Network | Owner::Viewer => true,
         };
@@ -268,16 +268,11 @@ impl Metrics {
             path.min + vec2(MARGIN, 26.0),
             vec2(width - 2.0 * MARGIN, diagram::HEIGHT),
         );
-        let culprit = trouble.as_ref().and_then(|trouble| trouble.part);
         let scene = Scene {
             path: snapshot.path,
             computer: &snapshot.computer,
-            troubles: Troubles {
-                encoder: culprit == Some(Metric::Encode),
-                network: culprit == Some(Metric::Network),
-                decoder: culprit == Some(Metric::Decode),
-                jetkvm: trouble.as_ref().is_some_and(|trouble| trouble.is_hot),
-            },
+            trouble: trouble.as_ref().and_then(|trouble| trouble.part),
+            is_hot: trouble.as_ref().is_some_and(|trouble| trouble.is_hot),
             palette,
         };
         self.diagram.show(frame.ui, path, &scene, now);
@@ -286,7 +281,8 @@ impl Metrics {
         row(LATENCY_MARGIN);
         latency_graph(&frame, row(LATENCY_MIN_HEIGHT + 5.0 * share), &parts);
         row(LATENCY_MARGIN);
-        let jetkvm_works = snapshot.path.is_shown() && snapshot.path.jetkvm_encodes();
+        let encoder = snapshot.path.encoder();
+        let jetkvm_works = snapshot.path.is_shown() && encoder == Some(Encoder::Jetkvm);
         let encode_unknown = frame.live.is_some_and(|latency| latency.encode.is_none());
         for section in sections {
             let rect = row(SECTION + GRAPH_MIN_HEIGHT + share);
@@ -709,7 +705,9 @@ struct Trouble {
 
 /// What the latency leaves out, while there is one.
 fn left_out(counts_encode: Option<bool>, path: Path) -> &'static str {
-    match (counts_encode, path.is_passed_on()) {
+    // It passes the picture on, and does not say how long that takes.
+    let is_passed_on = path.jetkvm == Some(Jetkvm::OnTheWay(Some(Cable::Usb)));
+    match (counts_encode, is_passed_on) {
         (Some(true), true) => "+ JetKVM",
         (Some(false), true) => "+ encode + JetKVM",
         (Some(false), false) => "+ encode",

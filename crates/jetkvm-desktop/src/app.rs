@@ -5,6 +5,7 @@
 //! Every key release reaches the target regardless, so a key pressed before the focus
 //! moved is never left held there.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -12,7 +13,6 @@ use std::time::{Duration, Instant};
 use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_client::hid::{ClientMessage, Modifiers, MouseButtons};
-use jetkvm_desktop_client::network::Network;
 use jetkvm_desktop_client::pointer;
 use jetkvm_desktop_client::power::{Action as PowerAction, Offer};
 use jetkvm_desktop_client::session::{Cipher, Session, Statistics};
@@ -41,15 +41,15 @@ use crate::input::ScrollAccumulator;
 use crate::keymap;
 use crate::machine::{Machine, Picked};
 use crate::measure::{self, Counts, Meter, Timing, milliseconds};
-use crate::network;
+use crate::network::Inquiry;
 use crate::notices::{Message, Notices};
 use crate::passes::Passes;
 use crate::pipeline::{DecoderOutput, Fate, PictureReport, ReadyFrame};
 use crate::question::{Dialog, Gate, Outcome, Password, Question, Work};
 use crate::reach::{Drag, Reach};
-use crate::route::Route;
+use crate::route::{Route, Whom};
 use crate::side::history::{History, Values};
-use crate::side::path::{Known, Path};
+use crate::side::path::{Cable, Flow, Jetkvm, Link, Path, Standby};
 use crate::side::snapshot::{
     Absence, Action, Snapshot, Stream, WayState, Ways, device_problem, may_wake,
 };
@@ -107,10 +107,8 @@ pub struct App {
     cursor: Cursor,
     /// The current session's statistics.
     statistics: Option<watch::Receiver<Option<Statistics>>>,
-    /// The network it goes over, once that is known.
-    network: Option<watch::Receiver<Option<Network>>>,
-    /// Whether the side window shows its Metrics tab.
-    metrics_seen: watch::Sender<bool>,
+    /// Asks for the network that the session goes over.
+    inquiry: Inquiry,
     /// What the device last reported of its video, as the window took it from there.
     video_state: VideoState,
     /// The rate of the target's video, as the device last reported it.
@@ -293,10 +291,11 @@ impl App {
             changes,
             settings_unsaved: None,
             microphone: Microphone::new(proxy.clone().into(), runtime.clone()),
+            inquiry: Inquiry::new(runtime.clone(), proxy.clone().into()),
             runtime,
             instance,
             proxy,
-            has_jetkvm: route.direct.is_some(),
+            has_jetkvm: route.direct.is_some() || route.main.whom == Whom::JetKvm,
             route,
             preference: watch::Sender::default(),
             statuses: ByWay {
@@ -317,8 +316,6 @@ impl App {
             pointer_look: None,
             cursor: Cursor::default(),
             statistics: None,
-            network: None,
-            metrics_seen: watch::Sender::default(),
             video_state: VideoState::default(),
             video_rate: None,
             stats: Stats::default(),
@@ -362,7 +359,6 @@ impl App {
         self.scroll.reset();
         self.device_state = None;
         self.statistics = None;
-        self.network = None;
         self.video_state = VideoState::default();
         self.video_rate = None;
         self.picture = None;
@@ -432,6 +428,10 @@ impl App {
             }
             if measure::ends(&self.video_state, &video) {
                 self.measure_anew();
+                if video.ready && self.tv.state().plays_from().is_some() {
+                    // The one that the new pictures began with may have come before this report.
+                    self.request_keyframe();
+                }
             }
             self.video_state = video;
             self.video_rate = video_rate;
@@ -517,7 +517,7 @@ impl App {
     /// Returns what the viewer shows, or why it shows nothing.
     fn stream(&self) -> Stream {
         Stream::of(
-            self.shown_way(),
+            self.path(),
             self.statuses.of(self.shown_way()),
             &self.video_state,
             self.picture.as_ref(),
@@ -555,27 +555,50 @@ impl App {
         })
     }
 
-    /// Returns the way the picture takes that the viewer shows as `stream`.
-    fn path(&self, stream: &Stream) -> Path {
-        let way = self.shown_way();
-        Path::of(&Known {
-            way,
-            status: self.statuses.of(way),
-            jetkvm: self.has_jetkvm.then_some(&self.statuses.jetkvm),
-            source: &self.video_state,
-            stream,
-            network: self.network.as_ref().and_then(|network| *network.borrow()),
-            on_tv: self.tv.state().plays(),
-        })
+    /// Returns the way the picture takes, over the session in use.
+    fn path(&self) -> Path {
+        let Some(way) = self.way else {
+            let direct = self.route.direct.as_ref().map(|_| Way::Direct);
+            let ways = direct.into_iter().chain([Way::JetKvm]);
+            let wanted = ways.filter(|way| way.is_wanted(*self.preference.borrow()));
+            let statuses = wanted.map(|way| self.statuses.of(way));
+            return Path::without_session(self.has_jetkvm, statuses);
+        };
+        let jetkvm = self.has_jetkvm.then(|| match way {
+            Way::Direct => Jetkvm::Beside(Standby::of(&self.statuses.jetkvm)),
+            Way::JetKvm => Jetkvm::OnTheWay(Cable::of(&self.video_state, self.meter.has_shown())),
+        });
+        let link = Link::Connected {
+            network: self
+                .remote()
+                .and_then(|address| self.inquiry.answer(address)),
+            picture: if self.shown().is_some() {
+                Flow::Shown
+            } else if Absence::of(&self.video_state).is_some() {
+                Flow::Missing
+            } else {
+                Flow::Waiting
+            },
+            tv: self
+                .tv
+                .state()
+                .plays_from()
+                .is_some_and(|from| self.meter.measures(from)),
+        };
+        Path { jetkvm, link }
+    }
+
+    /// Returns the address that the session in use runs to, once it has found one.
+    fn remote(&self) -> Option<IpAddr> {
+        self.statistics.as_ref()?.borrow().as_ref()?.remote
     }
 
     /// Returns everything the side window shows, as of now.
     fn snapshot(&self) -> Snapshot {
-        let stream = self.stream();
         Snapshot {
             history: self.history.clone(),
-            path: self.path(&stream),
-            stream,
+            path: self.path(),
+            stream: self.stream(),
             computer: self.route.name.clone(),
             machine: self.machine.controls(),
             services: self
@@ -629,7 +652,9 @@ impl App {
     }
 
     /// Brings the side window up to date, if it is open.
-    fn update_side(&self) {
+    fn update_side(&mut self) {
+        let sees_network = matches!(&self.side, Side::Open(side) if side.shows_metrics());
+        self.inquiry.follow(self.remote().filter(|_| sees_network));
         if let Side::Open(side) = &self.side {
             side.show(self.snapshot());
         }
@@ -665,8 +690,6 @@ impl App {
         match opened {
             Ok(side) => {
                 side.keep_on_top(self.side_on_top);
-                // It opens with this tab.
-                self.metrics_seen.send_replace(true);
                 if focus {
                     side.focus();
                 }
@@ -684,7 +707,6 @@ impl App {
     fn close_side(&mut self, next: Next) {
         self.machine.cancel();
         self.end_microphone();
-        self.metrics_seen.send_replace(false);
         self.side = match std::mem::take(&mut self.side) {
             Side::Closed => Side::Closed,
             Side::Open(side) => {
@@ -693,6 +715,7 @@ impl App {
             }
             Side::Closing { side, .. } => Side::Closing { side, next },
         };
+        self.update_side();
     }
 
     /// Quits once the side window's thread has let go of its surface, which lives on the
@@ -715,7 +738,6 @@ impl App {
     /// Carries on after the side window's thread ended, because it `failed` or as told.
     fn side_ended(&mut self, event_loop: &ActiveEventLoop, failed: bool) {
         self.end_microphone();
-        self.metrics_seen.send_replace(false);
         let next = match std::mem::take(&mut self.side) {
             // It lost its surface, which only a new window gets back.
             Side::Open(_) if !failed => Next::Open,
@@ -1091,8 +1113,9 @@ impl App {
                     submitted: presented.saturating_duration_since(unit.received),
                 });
                 self.stats.record(timing, presented);
-                if let Some(timing) = timing {
-                    self.meter.record(timing);
+                // The first one tells where the pictures come from.
+                if timing.is_some_and(|timing| self.meter.record(timing)) {
+                    self.update_side();
                 }
                 if let Some(unit) = unit {
                     unit.log(Fate::Presented {
@@ -1283,8 +1306,10 @@ impl App {
     /// Carries out what the user did in the side window.
     fn act_on_side(&mut self, event_loop: &ActiveEventLoop, action: Action) {
         match action {
-            Action::LookAtMetrics(seen) => {
-                self.metrics_seen.send_replace(seen);
+            Action::LookAtMetrics(looks) => {
+                if let Side::Open(side) = &mut self.side {
+                    side.look_at_metrics(looks);
+                }
             }
             Action::Scale(scaling) => {
                 self.scaling = scaling;
@@ -1979,6 +2004,7 @@ impl App {
             UserEvent::Statistics => return self.take_statistics(),
             // The window that asked for the machine is gone.
             UserEvent::Search(_) | UserEvent::Forgotten => return,
+            UserEvent::Network => return self.update_side(),
             UserEvent::Session {
                 way,
                 session,
@@ -1992,11 +2018,6 @@ impl App {
                 self.has_jetkvm = way == Way::Direct || session.kind() == Kind::JetKvm;
                 self.device_state = Some(session.device_state());
                 self.statistics = Some(session.statistics());
-                self.network = Some(network::follow(
-                    &self.runtime,
-                    session.statistics(),
-                    self.metrics_seen.subscribe(),
-                ));
                 if self.playback.audio {
                     self.microphone.offer(session.clone());
                 }
@@ -2093,6 +2114,9 @@ impl App {
                     self.close_side(Next::Nothing);
                 } else {
                     side.on_event(&event);
+                    if matches!(event, WindowEvent::Occluded(_)) {
+                        self.update_side();
+                    }
                 }
             }
             return;

@@ -1,10 +1,16 @@
 //! Which network a session's packets go over, as far as this computer can tell.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::Duration;
 
 use if_addrs::IfAddr;
+use tokio::runtime::Handle;
+use tokio::sync::oneshot;
 
 use crate::discovery::{Peer, Tailnet};
+
+/// How long Tailscale's program has to answer.
+const PATIENCE: Duration = Duration::from_secs(2);
 
 /// The network between this computer and the other end of a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,55 +34,78 @@ pub enum Road {
     Relay,
 }
 
-impl Network {
-    /// Returns the network that leads to `address`, without the way that Tailscale takes in it.
-    #[must_use]
-    pub fn to(address: IpAddr) -> Self {
-        let address = address.to_canonical();
-        if is_of_tailscale(address) {
-            Self::Tailscale(None)
-        } else if address.is_loopback() || is_near(address) {
-            Self::Local
-        } else {
-            Self::Other
-        }
+/// Finds out which network leads to `address`.
+///
+/// Reading the list of a large tailnet takes a while, so all of it is done apart from the threads of the
+/// runtime, which may receive video.
+/// Dropping the future ends the program that it asks.
+pub async fn find(address: IpAddr) -> Option<Network> {
+    apart(network_to(address.to_canonical())).await
+}
+
+/// Runs `work` on a thread of its own until it is done or this future is dropped.
+async fn apart<T: Send + 'static>(work: impl Future<Output = T> + Send + 'static) -> Option<T> {
+    let (_wanted, unwanted) = oneshot::channel::<()>();
+    let runtime = Handle::current();
+    let done = tokio::task::spawn_blocking(move || {
+        runtime.block_on(async {
+            tokio::select! {
+                _ = unwanted => None,
+                done = work => Some(done),
+            }
+        })
+    });
+    done.await.ok().flatten()
+}
+
+async fn network_to(address: IpAddr) -> Network {
+    let is_near = is_near();
+    if is_near(address) {
+        return Network::Local;
+    }
+    if !is_of_tailscale(address) {
+        return Network::Other;
+    }
+    let tailnet = tokio::time::timeout(PATIENCE, Tailnet::list()).await;
+    match tailnet.ok().flatten() {
+        Some(tailnet) => network_in(&tailnet, address, is_near),
+        None => Network::Tailscale(None),
     }
 }
 
-/// Asks Tailscale's program for the way to the computer that has `address` in the tailnet.
+/// Returns the network to `address`, which `tailnet` may have.
 ///
-/// `None` says that nobody knows, as when that program is not there, does not answer in time, or has
-/// sent nothing to that computer for minutes.
-pub async fn road(address: IpAddr) -> Option<Road> {
-    let tailnet = Tailnet::list().await?;
-    let peer = tailnet.peer_at(address.to_canonical())?;
-    road_of(peer, is_near)
+/// Others give out addresses of the same range too, such as another VPN.
+fn network_in(tailnet: &Tailnet, address: IpAddr, is_near: impl Fn(IpAddr) -> bool) -> Network {
+    tailnet.peer_at(address).map_or(Network::Other, |peer| {
+        Network::Tailscale(road_to(peer, is_near))
+    })
 }
 
-/// Returns the way to `peer`, where `is_near` tells whether this computer is in the network of an
-/// address.
-fn road_of(peer: &Peer, is_near: impl Fn(IpAddr) -> bool) -> Option<Road> {
+fn road_to(peer: &Peer, is_near: impl Fn(IpAddr) -> bool) -> Option<Road> {
     // Tailscale chooses a way only for a computer that it sends something to.
     if !peer.active {
         return None;
     }
-    if let Some(address) = peer.current_address() {
-        return match address.ip().to_canonical() {
-            IpAddr::V4(address) if is_private(address) => Some(Road::Local),
-            // A provider shares one of these among its customers, on either side of whose router it can be.
-            IpAddr::V4(address) if is_shared(address) => None,
-            IpAddr::V4(_) => Some(Road::Internet),
-            IpAddr::V6(address) if is_private_v6(address) => Some(Road::Local),
-            // Two computers in one network have public addresses too.
-            address @ IpAddr::V6(_) => is_near(address).then_some(Road::Local),
-        };
+    if peer.current_address.is_empty() {
+        // Every computer has a relay to fall back on, which is in use while there is no address.
+        let is_relayed = !peer.relay.is_empty() || !peer.forwarder.is_empty();
+        return is_relayed.then_some(Road::Relay);
     }
-    // Every computer has a relay to fall back on, which is in use while there is no address.
-    let relayed = !peer.relay.is_empty() || !peer.forwarder.is_empty();
-    relayed.then_some(Road::Relay)
+    let address: SocketAddr = peer.current_address.parse().ok()?;
+    match address.ip().to_canonical() {
+        address if is_near(address) => Some(Road::Local),
+        // The others can be behind a router here, or in this network under a prefix of its own.
+        IpAddr::V4(address)
+            if !address.is_private() && !address.is_link_local() && !is_shared(address) =>
+        {
+            Some(Road::Internet)
+        }
+        _ => None,
+    }
 }
 
-/// Whether `address` is one of those that Tailscale gives to computers.
+/// Whether `address` is in the ranges from which Tailscale takes those of its computers.
 fn is_of_tailscale(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(address) => is_shared(address),
@@ -84,29 +113,24 @@ fn is_of_tailscale(address: IpAddr) -> bool {
     }
 }
 
-/// Whether `address` is in 100.64.0.0/10.
+/// Whether `address` is in 100.64.0.0/10, which providers also share among their customers.
 fn is_shared(address: Ipv4Addr) -> bool {
     let [first, second, ..] = address.octets();
     first == 100 && second & 0xc0 == 64
 }
 
-fn is_private(address: Ipv4Addr) -> bool {
-    address.is_private() || address.is_link_local() || address.is_loopback()
-}
-
-fn is_private_v6(address: Ipv6Addr) -> bool {
-    address.is_unique_local() || address.is_unicast_link_local() || address.is_loopback()
-}
-
-/// Whether this computer has an address in the same network as `address`, other than through a tunnel.
-fn is_near(address: IpAddr) -> bool {
-    let interfaces = if_addrs::get_if_addrs()
+/// Returns what tells whether this computer is in the same network as an address, other than through a
+/// tunnel.
+fn is_near() -> impl Fn(IpAddr) -> bool {
+    let mut interfaces = if_addrs::get_if_addrs()
         .inspect_err(|err| tracing::warn!(%err, "the network interfaces could not be listed"))
         .unwrap_or_default();
-    interfaces
-        .iter()
-        .filter(|interface| interface.is_oper_up() && !interface.is_p2p())
-        .any(|interface| shares_network(&interface.addr, address))
+    interfaces.retain(|interface| interface.is_oper_up() && !interface.is_p2p());
+    move |address| {
+        interfaces
+            .iter()
+            .any(|interface| shares_network(&interface.addr, address))
+    }
 }
 
 fn shares_network(own: &IfAddr, address: IpAddr) -> bool {
@@ -155,32 +179,31 @@ mod tests {
     /// sends something and has no address to send it to.
     #[gtest]
     fn the_way_through_a_tailnet_is_what_its_address_proves() -> googletest::Result<()> {
-        let office: IpAddr = "100.64.0.7".parse()?;
-        // This computer is in one network with a public address.
-        let is_near = |address: IpAddr| address.to_string().starts_with("2001:db8:1::");
+        // This computer is in these two networks.
+        let is_near = |address: IpAddr| {
+            let address = address.to_string();
+            address.starts_with("192.168.1.") || address.starts_with("2001:db8:1::")
+        };
         for (more, road) in [
             (
                 json!({ "CurAddr": "192.168.1.20:41641" }),
                 Some(Road::Local),
             ),
-            (json!({ "CurAddr": "169.254.3.4:41641" }), Some(Road::Local)),
-            (json!({ "CurAddr": "[fe80::1]:41641" }), Some(Road::Local)),
             (
-                json!({ "CurAddr": "[fd12:3456::1]:41641" }),
+                json!({ "CurAddr": "[2001:db8:1::5]:41641" }),
                 Some(Road::Local),
             ),
             (
                 json!({ "CurAddr": "203.0.113.9:41641" }),
                 Some(Road::Internet),
             ),
-            // It can be on either side of the provider's router.
+            // Behind a router here, or a provider's on either side of its router
+            (json!({ "CurAddr": "192.168.2.20:41641" }), None),
             (json!({ "CurAddr": "100.70.0.1:41641" }), None),
-            // Public addresses of version 6, in this computer's network and in another one
-            (
-                json!({ "CurAddr": "[2001:db8:1::5]:41641" }),
-                Some(Road::Local),
-            ),
+            // Two networks of one house have public addresses of version 6 too.
             (json!({ "CurAddr": "[2001:db8:2::5]:41641" }), None),
+            // One that this program cannot read is an address all the same.
+            (json!({ "CurAddr": "[fe80::1%eth0]:41641" }), None),
             // Through a relay of Tailscale, and through one of the user's own
             (json!({}), Some(Road::Relay)),
             (
@@ -191,47 +214,80 @@ mod tests {
             (json!({ "Active": false }), None),
             (json!({ "Relay": "" }), None),
         ] {
-            let tailnet = tailnet(&more)?;
-            let peer = tailnet.peer_at(office).or_fail()?;
-            expect_that!(road_of(peer, is_near), eq(road), "{more}");
+            let network = network_in(&tailnet(&more)?, "100.64.0.7".parse()?, is_near);
+            expect_that!(network, eq(Network::Tailscale(road)), "{more}");
         }
         Ok(())
     }
 
     /// What is behind a computer of the tailnet, as its router or its way to the internet, is not that
-    /// computer.
+    /// computer, and neither is one of another VPN that uses the same addresses.
     #[gtest]
-    fn only_its_own_addresses_lead_to_a_computer() -> googletest::Result<()> {
+    fn only_a_computer_of_the_tailnet_is_reached_over_tailscale() -> googletest::Result<()> {
         let more = json!({ "PrimaryRoutes": ["192.0.2.0/24"], "ExitNode": true });
         let tailnet = tailnet(&more)?;
-        for (address, found) in [
+        for (address, is_of_it) in [
             ("100.64.0.7", true),
             ("fd7a:115c:a1e0::7", true),
             ("100.64.0.8", false),
             ("192.0.2.5", false),
         ] {
-            let peer = tailnet.peer_at(address.parse()?);
-            expect_that!(peer.is_some(), eq(found), "{address}");
+            let network = network_in(&tailnet, address.parse()?, |_| false);
+            let expected = if is_of_it {
+                Network::Tailscale(Some(Road::Relay))
+            } else {
+                Network::Other
+            };
+            expect_that!(network, eq(expected), "{address}");
         }
         Ok(())
     }
 
-    /// Tailscale's addresses are known by their range, and this computer is always near itself.
+    /// This computer is always near itself, and nobody has the addresses for documentation.
     #[gtest]
-    fn an_address_tells_its_network() -> googletest::Result<()> {
+    #[tokio::test]
+    async fn an_address_tells_its_network() -> googletest::Result<()> {
         for (address, network) in [
-            ("100.64.0.7", Network::Tailscale(None)),
-            ("100.127.255.254", Network::Tailscale(None)),
-            ("fd7a:115c:a1e0::7", Network::Tailscale(None)),
-            ("::ffff:100.64.0.7", Network::Tailscale(None)),
             ("127.0.0.1", Network::Local),
-            ("::1", Network::Local),
-            // Nobody has these, which are for documentation.
+            ("::ffff:127.0.0.1", Network::Local),
             ("192.0.2.5", Network::Other),
             ("2001:db8::5", Network::Other),
         ] {
-            expect_that!(Network::to(address.parse()?), eq(network), "{address}");
+            let found = find(address.parse()?).await;
+            expect_that!(found, some(eq(network)), "{address}");
         }
+        Ok(())
+    }
+
+    /// Work that takes long holds up nothing else on the only thread of a runtime, and ends as soon as
+    /// nobody waits for it.
+    #[gtest]
+    #[tokio::test]
+    async fn slow_work_is_done_apart() -> googletest::Result<()> {
+        let (begun, has_begun) = oneshot::channel();
+        let (go_on, waits) = std::sync::mpsc::channel();
+        let work = apart(async move {
+            begun.send(()).ok();
+            waits.recv().is_ok()
+        });
+        let beside = async {
+            has_begun.await?;
+            go_on.send(())?;
+            Ok(())
+        };
+        let (done, beside): (_, googletest::Result<()>) = tokio::join!(work, beside);
+        beside?;
+        expect_that!(done, some(eq(true)));
+
+        let (running, ended) = oneshot::channel::<()>();
+        let mut work = Box::pin(apart(async move {
+            let _running = running;
+            std::future::pending::<()>().await;
+        }));
+        let waited = tokio::time::timeout(Duration::from_millis(50), &mut work).await;
+        expect_that!(waited, err(anything()));
+        drop(work);
+        expect_that!(ended.await, err(anything()));
         Ok(())
     }
 

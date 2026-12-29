@@ -13,7 +13,7 @@ use color_eyre::eyre;
 use jetkvm_desktop_client::address::Endpoint;
 use jetkvm_desktop_client::audio;
 use jetkvm_desktop_client::auth::{self, Login, LoginError, Refusal};
-use jetkvm_desktop_client::discovery::Kind;
+use jetkvm_desktop_client::discovery::{Kind, NotFound};
 use jetkvm_desktop_client::guest;
 use jetkvm_desktop_client::pairing::viewer::Occupied;
 use jetkvm_desktop_client::pairing::{Name, PublicKey};
@@ -61,9 +61,9 @@ const fn stable_session(way: Way) -> Duration {
 #[derive(Debug)]
 pub enum Status {
     /// Connecting, or waiting to do so again after `failure`.
-    Connecting { failure: Option<String> },
+    Connecting { failure: Option<Setback> },
     /// Connected, after `failure` until a picture shows that this time it works.
-    Connected { failure: Option<String> },
+    Connected { failure: Option<Setback> },
     /// Waits for the user before it goes on.
     Asking(Pending),
     /// Not reconnecting until the user asks for it.
@@ -77,6 +77,23 @@ pub enum Status {
         reason: Option<String>,
         password: Answer<String>,
     },
+}
+
+/// Why an attempt to connect failed, after which the connection tries again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Setback {
+    pub reason: String,
+    /// Whether nothing answered at the address.
+    pub is_unanswered: bool,
+}
+
+impl From<String> for Setback {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            is_unanswered: false,
+        }
+    }
 }
 
 /// What a connection asks the user, until they answer or the connection ends it with its next status.
@@ -130,7 +147,7 @@ pub type Answer<T> = Option<oneshot::Sender<T>>;
 /// What follows a connection attempt, once the user has decided what there was to decide.
 enum Next {
     /// Connect again after the backoff.
-    Retry(String),
+    Retry(Setback),
     /// Connect again only when the user wants it.
     Stop(Why),
     /// Connect again at once, as this side closed the session.
@@ -308,7 +325,7 @@ struct Link<'a> {
     preference: watch::Receiver<Preference>,
     needs_h264: watch::Receiver<bool>,
     /// Why the last attempt failed, which the window shows until there is something better.
-    failure: Option<String>,
+    failure: Option<Setback>,
     /// The file with the device's password, until the device refuses that.
     password_file: Option<PasswordFile>,
     shared: &'a Shared,
@@ -479,7 +496,7 @@ impl Link<'_> {
             match self.log_in(device).await {
                 Ok(new) => *login = new,
                 Err(err) => {
-                    let next = Next::Retry(error_chain(err.as_ref()));
+                    let next = Next::Retry(error_chain(err.as_ref()).into());
                     return Ended {
                         stable: false,
                         next: Ok(next),
@@ -526,7 +543,13 @@ impl Link<'_> {
             | ConnectError::NoJetKvm
             | ConnectError::NoKey
             | ConnectError::NoAddress => Ok(Next::Stop(Why::Failed(text))),
-            _ => Ok(Next::Retry(text)),
+            err => Ok(Next::Retry(Setback {
+                reason: text,
+                is_unanswered: matches!(
+                    err,
+                    ConnectError::Connect(_) | ConnectError::NotFound(NotFound::Silent { .. })
+                ),
+            })),
         }
     }
 
@@ -767,7 +790,7 @@ impl Link<'_> {
                 // A locked desktop recovers without a change of its permissions, so the next session
                 // stands by for that.
                 Some(reason) = finished(&mut goes_dark) => {
-                    given_up = Some(Next::Retry(reason));
+                    given_up = Some(Next::Retry(reason.into()));
                     session.close();
                     continue;
                 }
@@ -861,7 +884,7 @@ fn next_after(reason: &CloseReason, given_up: Option<Next>) -> Result<Next, Find
         CloseReason::Disconnected(_)
         | CloseReason::Failed(_)
         | CloseReason::SessionExpired
-        | CloseReason::NoCode => Next::Retry(text),
+        | CloseReason::NoCode => Next::Retry(text.into()),
         CloseReason::TakenOver { by } => Next::Stop(Why::TakenOver { by: by.clone() }),
         CloseReason::NotKnown => return Err(Finding::NotPaired { forgotten: true }),
         CloseReason::Closed => given_up.unwrap_or(Next::Again),
@@ -994,6 +1017,7 @@ async fn works(standby: Standby, window: &WindowProxy) -> Standby {
         }
         if failure.is_some() && failure != told {
             told.clone_from(&failure);
+            let failure = failure.map(Setback::from);
             window.tell(UserEvent::Status(
                 Way::Direct,
                 Status::Connected { failure },
@@ -1750,7 +1774,7 @@ mod tests {
     /// A client that took the device over keeps it, also where this side gave the session up just then.
     #[gtest]
     fn giving_up_hides_no_other_end() {
-        let given_up = || Some(Next::Retry("the computer is locked".into()));
+        let given_up = || Some(Next::Retry("the computer is locked".to_owned().into()));
         let after = |reason| next_after(&reason, given_up());
         expect_that!(
             matches!(
@@ -2269,14 +2293,17 @@ mod tests {
 
         device.stop().await;
         // Each failure shows until the next attempt has ended, so the third is that of an attempt.
+        let mut last = None;
         for _ in 0..3 {
             let failed = app.next(|event| match event {
-                UserEvent::Status(_, Status::Asking(_) | Status::Stopped { .. }) => Some(false),
-                UserEvent::Status(_, Status::Connecting { failure: Some(_) }) => Some(true),
+                UserEvent::Status(_, Status::Asking(_) | Status::Stopped { .. }) => Some(None),
+                UserEvent::Status(_, Status::Connecting { failure }) => failure.map(Some),
                 _ => None,
             });
-            expect_that!(failed.await?, eq(true));
+            last = failed.await?;
+            expect_that!(last, some(anything()));
         }
+        expect_true!(last.is_some_and(|setback| setback.is_unanswered));
         let mut device = start(at, Arc::clone(&KEY)).await?;
         within(device.accept()).await?.or_fail()?;
         Ok(())
@@ -2476,7 +2503,7 @@ mod tests {
             let (Status::Connecting { failure } | Status::Connected { failure }) = status else {
                 return fail!("expected another attempt and got {status:?}");
             };
-            shown.push(failure);
+            shown.push(failure.map(|setback| setback.reason));
         }
         expect_that!(shown[..2], each(none()));
         expect_that!(shown[2..], each(some(eq("the screen cannot be captured"))));
@@ -2574,7 +2601,9 @@ mod tests {
         app.session(Way::JetKvm).await?;
         app.decoder_panics.store(true, Ordering::Relaxed);
         let failure = app.next(|event| match event {
-            UserEvent::Status(_, Status::Connecting { failure }) => Some(failure),
+            UserEvent::Status(_, Status::Connecting { failure }) => {
+                Some(failure.map(|setback| setback.reason))
+            }
             _ => None,
         });
         let failure = answering(&mut viewer, &mut 0, failure).await?;
@@ -2729,9 +2758,9 @@ mod tests {
         awake["error"] = json!("looked at");
         viewer.notify("videoInputState", &awake);
         app.next(|event| match event {
-            UserEvent::Status(Way::Direct, Status::Connected { failure }) => {
-                (failure.as_deref() == Some("looked at")).then_some(())
-            }
+            UserEvent::Status(Way::Direct, Status::Connected { failure }) => failure
+                .is_some_and(|setback| setback.reason == "looked at")
+                .then_some(()),
             UserEvent::Session { way, .. } => {
                 expect_that!(way, eq(Way::JetKvm), "the picture from before counts");
                 None
