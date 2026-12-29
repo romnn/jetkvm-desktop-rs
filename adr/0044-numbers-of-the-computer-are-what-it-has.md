@@ -1,6 +1,6 @@
 # 44. The numbers of the computer are what it has
 
-**Status:** proposed, partly superseded by [ADR 62](0062-the-viewer-dates-cpu-readings.md) · **Date:** 2026-12-29
+**Status:** proposed, partly superseded by [ADR 74](0074-the-viewer-dates-cpu-readings.md) · **Date:** 2026-12-29
 
 ## Context
 

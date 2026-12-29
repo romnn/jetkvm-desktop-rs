@@ -11,7 +11,7 @@ This page sets up OS Services, the service, on a Mac with macOS 12.3 or later, s
 **The Mac** is the computer that you want to see, and **your computer** is the one that you sit at.
 
 The service starts when you sign in at the Mac, so nobody can connect before that.
-The Mac also has to be awake, and needs a display.
+The Mac has to be awake and needs a display for the picture.
 
 ## Before you start
 
@@ -47,7 +47,7 @@ Do steps 1 to 4 on the Mac.
    macOS may say that the app added items that run in the background.
    You need the code that the command shows only after step 4.
 
-3. macOS asks for two permissions, or three from macOS 15 on.
+3. macOS asks for two permissions and, from macOS 15 on, can ask for a third.
    In **System Settings → Privacy & Security**, turn on **IP-KVM OS Services** in these lists.
 
    - **Screen & System Audio Recording,** or up to macOS 13 **Screen Recording,** lets the viewer see the screen and, from macOS 13 on, hear the sound.
@@ -55,6 +55,7 @@ Do steps 1 to 4 on the Mac.
    - **System Audio Recording Only** is a second list under **Screen & System Audio Recording** from macOS 15 on.
      It lets the Mac silence its own speakers [while you listen]({{< ref "/docs/use/sound-and-microphone.md#directly" >}}).
      Without it, the speakers stay on and everything else works.
+     If you grant it later, [restart the service]({{< ref "/docs/run/start.md#restart" >}}).
 
    [macOS 27 has other names](#the-second-permission-on-macos-27) for the second one.
 
@@ -111,12 +112,15 @@ ipkvm-os-services --pair
 - **The picture** is as sharp as macOS draws the desktop, also on a Retina display.
 - **Without the first permission,** a viewer gets neither picture nor sound.
   Without the second one, it cannot type or click, but it still sees the screen, exchanges clipboard text and sends files.
-- **After updating OS Services,** macOS 15 or later also asks for **System Audio Recording Only** the first time the service starts with this feature.
+- **After updating OS Services,** macOS 15 or later can ask for **System Audio Recording Only** the first time the service starts.
+  It skips this request if you set [`keep-speakers-on = true`]({{< ref "/docs/settings/os-services.md#keep-speakers-on" >}}).
 - **From macOS 15 on,** macOS asks again from time to time whether the app may go on recording the screen.
   Until someone allows that at the Mac, a viewer may get no picture.
 - **If the service does not start after you sign in,** turn the app on in **System Settings → General → Login Items & Extensions**.
 - **To keep the Mac awake,** look for **Prevent automatic sleeping** in its energy or battery settings.
-- **A Mac without a display** has neither picture nor sound.
-  [An HDMI plug that stands in for a display]({{< ref "/docs/direct/no-monitor.md" >}}) helps.
+- **If the display sleeps or you unplug it,** OS Services newer than 1.0.0 keeps the connection open.
+  You can still use the clipboard, transfer files and use an open terminal.
+  The picture returns with the display.
+  [A plug that stands in for a display]({{< ref "/docs/direct/no-monitor.md" >}}) helps if there is no monitor.
 - **A Mac with an Intel processor** has not been tried yet.
   Homebrew warns that it no longer supports such a Mac, but installs the service.

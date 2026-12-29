@@ -14,8 +14,9 @@ The JetKVM's processor and its 100 Mbit/s Ethernet limit that path, and its extr
 [A fork of OS Services](https://github.com/romnn/os-services) takes viewers directly, over a tailnet,
 and speaks the JetKVM's protocol with them.
 
-Direct is the faster way, but it exists only while the target's desktop runs.
-The JetKVM's way always exists, from the BIOS on, and only the JetKVM powers the target.
+Direct is the faster way and normally starts with the desktop.
+On Linux it can also show the [sign-in screen](0045-the-sign-in-screen-of-a-linux-computer-comes-from-the-users-own-service.md).
+The JetKVM can show the target from the BIOS on.
 
 ## Decision
 
@@ -68,6 +69,13 @@ input, clipboard and files.
   changes.
   Neither is a screen that sleeps, where the mouse has none: what OS Services says about the mouse counts
   only while it shows a picture.
+- **On Windows, OS Services reports no input while a program running as an administrator is in front.**
+  Windows can ignore input to every window while reporting success.
+  Before sending input and at least every 250 ms, OS Services checks the foreground window.
+  When it changes, OS Services compares the program's integrity level with its own.
+  It leaves the choice of foreground window to the person at the computer.
+  A click on an administrator's window in the background also does nothing, but other windows still take input,
+  so the viewer gets no warning then.
 - **OS Services that has no picture and takes no keyboard does not wait for the user.**
   So it is while the computer is locked, while Windows asks for permission, or while another user has the
   screen: no key on the direct way helps there, unlike at a screen that sleeps, but one of the JetKVM's
@@ -97,7 +105,7 @@ miss a change that is over before they look.
   So the app gives it up once nothing at all has arrived for that long, whatever the round trip takes.
   WebRTC's own checks could be sent more often instead, but str0m has one interval for these and for
   connecting, and a slow path would then never get connected.
-  OS Services lets go of the keys by itself after 250 ms, and of the mouse buttons after 4 s.
+  OS Services releases ordinary keys after 250 ms and modifiers and mouse buttons after 4 s.
 - Another client that takes the JetKVM over stops only that way; the direct one goes on, without power
   control and sound.
 - Going back to the direct way interrupts the sound for a moment, as the JetKVM is connected to anew.

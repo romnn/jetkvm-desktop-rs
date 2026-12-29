@@ -53,9 +53,9 @@ Unless you choose, that is the direct one whenever it works.
 The JetKVM takes over:
 
 - when the direct connection breaks, or nothing has come over it for two seconds
-- as long as OS Services does not run there, as in the BIOS and before you sign in
+- while OS Services is not running, as in the BIOS
 - while Windows is locked or asks whether an app may make changes, or another user has the screen
-- when OS Services has not taken your keyboard and mouse for two seconds
+- when OS Services shows a picture but cannot take your keyboard or mouse for two seconds, as when the foreground window on Windows [runs as an administrator]({{< ref "/docs/direct/windows.md#programs-that-run-as-an-administrator" >}})
 - when another viewer takes over the direct connection
 
 In the last two cases, the direct connection waits until you press <kbd>Reconnect</kbd> in the settings.
@@ -72,8 +72,8 @@ Each change cancels file transfers and turns the microphone off, and the viewer 
 - **Direct** and **JetKVM** say how each connection is doing, and what is wrong with it.
   If somebody else had the direct one when the viewer last tried, it says who, such as **Direct: laptop was connected**, and <kbd>Reconnect</kbd> asks whether to take over.
 
-The JetKVM does not take over for a Windows program that runs as an administrator, which you see but cannot use directly.
-Choose **JetKVM** under **Preferred** for that.
+OS Services 1.0.0 on Windows cannot tell the viewer when an administrator's program is in front.
+Choose **JetKVM** under **Preferred** to control it, then **Direct** to switch back.
 
 ## A JetKVM with a password
 

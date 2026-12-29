@@ -49,9 +49,11 @@ The other computer needs:
 Do steps 1 to 5 on the other computer.
 This is the way with [Homebrew](https://docs.brew.sh/Homebrew-on-Linux), and there is one [without it](#without-homebrew).
 
-**With NVIDIA's own driver and X11,** leave out steps 2 to 4.
-The service needs no rights and no restart there, only the encoder of the driver, NVENC.
-A display at [another graphics card]({{< ref "/docs/getting-started/encoders.md#nvidia-on-linux" >}}) of the computer still needs steps 2 and 4.
+**On X11,** OS Services newer than 1.0.0 gets the picture and sends input through the X server.
+Skip steps 2 to 4.
+With 1.0.0, you still need steps 2 and 4 unless NVIDIA's own driver runs both the X server and the display you want to see.
+
+[Access before sign-in]({{< ref "/docs/direct/sign-in-screen.md" >}}) needs both permissions even on a computer with an X11 desktop.
 
 1. Install the service:
 
@@ -124,21 +126,27 @@ ipkvm-os-services --pair
 ## Without Homebrew
 
 Download the file that ends in `linux_amd64.AppImage`, or in `linux_arm64.AppImage` for ARM, from the [latest release](https://github.com/romnn/os-services/releases/latest).
-In the folder with the file, these commands take the place of steps 1 to 3 and 5 above, which say what they allow.
-
-The first two start the service if the desktop runs, and show a code then.
-**With NVIDIA's own driver and X11,** stop after those two, and go on with step 6.
+In the folder with the file, install the service and have it start each time you sign in.
+If the desktop is running, the service starts now and shows a pairing code.
 
 ```sh
-# Installs it for you, and starts it now and each time you sign in
 chmod +x os-services_*.AppImage
 ./os-services_*.AppImage --install-service --serve
+```
 
-# Lets it see the screen
+**On X11,** go straight to [step 6](#set-it-up) if OS Services is newer than 1.0.0 or NVIDIA's own X server drives the display.
+
+Otherwise, grant [screen capture access](#set-it-up).
+You need it on Wayland with any version and on X11 with 1.0.0 for displays driven by Intel or AMD graphics.
+
+```sh
 sudo ~/.local/share/ipkvm-os-services/app/AppRun --install-linux-capture-access
 sudo usermod -aG ipkvm-capture "$USER"
+```
 
-# Only for a Wayland desktop: lets it use the keyboard and the mouse
+**Only on Wayland,** also grant [keyboard and mouse access](#set-it-up).
+
+```sh
 sudo ~/.local/share/ipkvm-os-services/app/AppRun --install-linux-input-access
 ```
 
@@ -156,11 +164,14 @@ If it did not start, see [what it needs]({{< ref "/docs/getting-started/other-co
 
 ## What to know on Linux
 
+**While you are connected directly to the desktop,** OS Services newer than 1.0.0 asks Linux to keep the screen on and the computer awake.
+You can still lock it or put it to sleep yourself.
+
 **When the screen sleeps,** as after a time without input or when you lock it, the viewer stays connected and says that there is no picture.
 A key or a mouse move wakes the screen, as at the computer itself.
 
 **A viewer sees and controls only your own desktop.**
-While another user has the screen, as after **Switch User**:
+With the usual desktop startup, this is what happens when another user takes the screen with **Switch User**.
 
 - The viewer has no picture and says so.
   The picture comes back with your desktop.
@@ -168,7 +179,10 @@ While another user has the screen, as after **Switch User**:
   One that also reaches a JetKVM can switch to it.
 - If the viewer keeps the direct connection, your clipboard, files, your sound and a shell go on.
 
-The viewer still sees the sign-in screen, because some desktops lock the screen with that.
+Some desktops lock by switching to a separate sign-in screen.
+An X11 desktop cannot show that screen.
+With [access before sign-in]({{< ref "/docs/direct/sign-in-screen.md" >}}), the service restarts when the desktop changes and waits for other users to sign out.
 
-This needs systemd-logind: without it, a viewer sees and controls whatever the screen shows.
+OS Services uses systemd-logind to tell who has the screen.
+Without it, a viewer can see and control whatever the screen shows.
 On a computer that several people use at the same time, each at a seat of their own, the service looks only at who has the first seat.

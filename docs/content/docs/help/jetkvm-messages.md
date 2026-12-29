@@ -134,11 +134,9 @@ If the app is already in the list, remove it and add it again.
 <details>
 <summary>{{< def "encoder-closed" >}}video not available: the hardware H.264 encoder does not open now{{< /def >}}</summary>
 
-**Cause:** Windows or macOS: the hardware encoder worked before, but now it does not open, for example while its driver is updated.
-The service tries again at least every 30 seconds.
+**Cause:** An older version of OS Services on Windows or macOS cannot reopen the hardware encoder.
 
-**Fix:** If video does not come back, restart the computer.
-If the encoder still does not open then, the CPU encodes the video.
+**Fix:** [Update OS Services]({{< ref "/docs/run/update.md#behind-a-jetkvm" >}}) so another encoder or the processor can take over.
 
 </details>
 
@@ -203,7 +201,7 @@ The lines before this one in the log have the reason.
 
 **Fix:** Restart the computer if the driver was updated.
 If that does not help, install the encoder library of the driver: `libnvidia-encode1` on Debian, and on Ubuntu `libnvidia-encode-` with the version of your driver, such as `libnvidia-encode-580`.
-On another graphics card, and in a Wayland session, the CPU encodes the video instead.
+With [OS Services newer than 1.0.0]({{< ref "/docs/run/update.md#behind-a-jetkvm" >}}), the processor can encode the X11 picture until NVENC is available.
 
 </details>
 

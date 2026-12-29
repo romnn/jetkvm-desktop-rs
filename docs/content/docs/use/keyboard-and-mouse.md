@@ -136,46 +136,57 @@ These keys do nothing on a Mac, which has no codes for them:
 
 ### When the connection ends
 
-Over a direct connection, the other computer releases every key and button that you hold: at once when the viewer leaves, and after about 4 seconds when nothing comes from it any more.
+Over a direct connection, the other computer releases held keys and buttons when the viewer leaves.
+If the viewer falls silent, OS Services releases ordinary keys after a quarter of a second and modifiers and mouse buttons after four seconds.
 
 Two cases differ:
 
 - **While a Windows program that runs as an administrator is in front,** Windows does not allow that.
   They are released once another window is in front.
-- **If OS Services itself is killed,** a Wayland desktop releases them.
-  An X server and Windows keep them held until someone presses the same key.
+- **If OS Services crashes,** Wayland releases them at once.
+  On Windows and X11 with OS Services 1.0.0, a key or button can stay down until someone presses and releases it.
+  With newer versions, the installed service releases them when it restarts, normally after two seconds.
+  On X11, keys and buttons held at the computer stay down.
 
 ## Several monitors
 
 **Directly,** you see one of them, and the pointer stays on it.
-To see another one, choose it under **Display** in the settings of the side window.
+On Windows, macOS and Linux with Wayland, choose another one under **Display** in the settings of the side window.
 The viewer remembers your choice for each computer, even if it reconnects right away.
 Choosing a display ends a drag and ignores clicks until the first picture appears.
 The keyboard still works.
 
-If the monitor is disconnected or cannot be shown, you see another display and the settings say why.
+If the monitor you chose is disconnected or cannot be shown, OS Services tries another active display if there is one.
+The settings say why the display changed.
 To keep that display when the missing monitor returns, choose it under **Display**.
 
 That takes an OS Services on the other computer that is newer than 1.0.0.
-With an older one, there is no such row.
+With an older one or on X11, there is no such row.
 There, and until you choose, you see:
 
 - **On Windows and a Mac,** the main one.
   When another one becomes that, for example after you unplug a dock, the picture and the mouse follow.
 - **On Linux with Wayland,** the first one by its name, such as `DP-1` before `HDMI-A-1`.
-- **On Linux with X11,** the one at the top left, or the primary one with NVIDIA's own driver.
+  The mouse does nothing on a rotated display.
+- **On X11 with OS Services newer than 1.0.0,** the primary display if it is on, otherwise the first active one.
+  The picture stays on that monitor when you rearrange the desktop, and the mouse follows rotation and scaling.
+- **On X11 with OS Services 1.0.0,** usually the display at the top left.
+  The mouse does nothing on a rotated display.
+  NVIDIA's own X server is the exception.
+  There, OS Services prefers the primary display and the mouse works even when the display is rotated.
 
 [The log]({{< ref "/docs/run/logs.md" >}}) on the other computer names it, as in `direct: capturing card0-DP-1 at 2560x1440`.
-On Linux, the mouse does nothing while that display is rotated, except with NVIDIA's own driver under X11.
 
 **Through a JetKVM,** you see what it gets over HDMI.
 With [OS Services behind it]({{< ref "/docs/behind-jetkvm" >}}), you choose the display and its size on the JetKVM's web page.
 Where the mouse goes then depends on the other computer:
 
 - **On Windows and a Mac,** the mouse of a JetKVM works on the main display only.
-  When you choose another one, the mouse does nothing, and the settings of the side window say why.
+  When you choose another one with OS Services newer than 1.0.0, the viewer blocks clicks and the settings say why.
+  With version 1.0.0, clicks can land on the main display.
   Make that display the main one, or connect directly.
-- **On Linux,** it stays on the display that you see, with [this fork of OS Services](https://github.com/romnn/os-services) and Wayland, or X11 on NVIDIA graphics.
+- **On Linux,** it stays on the display that you see with [this fork of OS Services](https://github.com/romnn/os-services) on Wayland or X11.
+  On X11 with version 1.0.0, this requires NVIDIA's own driver.
 
 ## A screen that sleeps
 

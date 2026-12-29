@@ -62,6 +62,8 @@ If you let viewers through the firewall for the local network, [take that back](
    ```
 
    With Homebrew, the program is `ipkvm-os-services`.
+   If you enabled [access before sign-in]({{< ref "/docs/direct/sign-in-screen.md" >}}), removing the direct service also asks for administrator rights to revoke that access.
+   Restart the computer to close any remaining access to the graphics card.
 
 2. Delete the program, and its key and the paired viewers with it:
 

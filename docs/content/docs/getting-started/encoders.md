@@ -26,7 +26,8 @@ If none of them opens, as in most virtual machines, the processor encodes the vi
 That takes about one core at 1920x1080 while the screen moves, and up to two on a larger screen.
 When the processor is too slow for a direct connection, there are fewer pictures, and none waits in a queue.
 
-Only [NVIDIA's own driver with X11](#nvidia-on-linux) always needs the encoder of the card.
+On Windows and macOS, OS Services checks each hardware encoder at the size of the picture it has to send.
+If an encoder fails while you are connected, it tries the others before switching to the processor.
 
 ## Intel and AMD on Linux
 
@@ -59,11 +60,9 @@ On Fedora, these help:
 With NVIDIA's own driver, the service sends video in Wayland and X11 sessions.
 
 **In an X11 session,** it copies the picture from the X server and does not use the capture helper.
-Only NVENC can encode this copy, so without NVENC there is no video.
+If NVENC is missing or busy, OS Services newer than 1.0.0 uses the processor to encode H.264 and tries NVENC again while you watch.
 
-A display that another graphics card of the computer drives, such as a laptop panel at an Intel one, still needs the helper.
-
-The graphics card that shows the display also encodes the video.
+**In a Wayland session,** the graphics card that shows the display also encodes the video when it can.
 If `CUDA_VISIBLE_DEVICES` is set and leaves out that card, start the service without the variable.
 
 ## ARM processors

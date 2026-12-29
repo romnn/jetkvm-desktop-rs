@@ -17,8 +17,9 @@ The other computer runs OS Services, a small program, and the viewer reaches it 
 - **It is the fast way,** as no device in between has to pass the picture on.
 - **The other computer** has Linux, macOS or Windows 11.
 - **You pair the two once,** with a code, and nobody else gets in.
-- **You have to be signed in there.**
-  So there is no picture of the BIOS, or right after a restart.
+- **The service normally starts when you sign in.**
+  On Linux you can also [reach the sign-in screen]({{< ref "/docs/direct/sign-in-screen.md" >}}) after a restart.
+  A direct connection cannot show the BIOS.
 
 [Install the viewer]({{< ref "/docs/getting-started/install.md" >}}), then set up the other computer:
 

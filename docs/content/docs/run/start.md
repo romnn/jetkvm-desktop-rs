@@ -14,6 +14,7 @@ Neither ends with the other.
 - **The one for a JetKVM** starts with `--install-service`.
 
 Each starts now, and again each time you sign in.
+On Linux the direct service can also [start before sign-in]({{< ref "/docs/direct/sign-in-screen.md" >}}).
 
 With `--serve`, only [viewers that you paired]({{< ref "/docs/direct/who-can-connect.md" >}}) can connect.
 
@@ -57,7 +58,8 @@ A service that you started in a terminal ends with Ctrl+C there.
 
 ## Stop
 
-It then starts again when you next sign in.
+Normally it starts again when you next sign in.
+A Linux service set to start before sign-in starts again at the next boot.
 To end that too, [remove the service]({{< ref "/docs/run/remove.md" >}}).
 
 **On Linux:**

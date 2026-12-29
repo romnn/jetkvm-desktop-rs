@@ -52,6 +52,7 @@
 - **One clipboard for both computers.** A paste waits for the last text you copied. Ordinary copies are silent. Sending a marked password requires your permission and a paste shortcut for a known operating system.
 - **Bring back files and folders** over a direct connection with **Paste here** under **Settings → Files** after copying them on the other computer. It needs `allow-file-copy = true` in OS Services newer than 1.0.0.
 - **Power** lets you restart, put to sleep or shut down a directly connected Linux computer with `allow-terminal` enabled, and wake it on the local network. JetKVM controls and confirmations show the device address.
+- [Sign in after a Linux restart](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/sign-in-screen/) explains how to let a paired viewer reach the sign-in screen with OS Services newer than 1.0.0.
 - **The window's title names the computer,** and the side window is called **Controls** instead of
   Statistics.
 - `jetkvm-desktop machine terminal` through a JetKVM says which two settings to look at when there is no

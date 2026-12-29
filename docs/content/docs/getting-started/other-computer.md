@@ -20,12 +20,11 @@ This page is about OS Services, a small program on the other computer that sends
 | macOS 12.3 or later | Apple silicon or Intel | The Mac's own, or else the processor |
 | Windows 11 | x64 or ARM | Intel, AMD or NVIDIA graphics, or else the processor |
 
-- **On Linux with NVIDIA's own driver and X11,** only the encoder of the card, NVENC, can encode the picture.
-  [Graphics cards and encoders]({{< ref "/docs/getting-started/encoders.md" >}}) has the details.
+- **[Graphics cards and encoders]({{< ref "/docs/getting-started/encoders.md" >}})** explains when the processor takes over.
 - **Nobody has tried some of these computers yet,** such as those with an ARM processor.
   [Not tried yet]({{< ref "/docs/help/not-tried.md" >}}) lists them.
 
-The computer needs a display, or [something that stands in for one]({{< ref "/docs/direct/no-monitor.md" >}}).
+For a picture the computer needs a display, or [something that stands in for one]({{< ref "/docs/direct/no-monitor.md" >}}).
 
 ## JetKVM
 
@@ -50,7 +49,7 @@ If OS Services does not start, or shows an error, check that the computer has wh
   ```
 
 - **For the video, Linux 5.7 or newer,** or an older kernel to which its maker added `DRM_IOCTL_MODE_GETFB2`.
-  An X11 session on NVIDIA's own driver does not need this.
+  X11 desktop capture with OS Services newer than 1.0.0 does not need this.
 - **FUSE, only to open the AppImage.**
   If it reports a FUSE error, run it with `--appimage-extract-and-run` as the first option, or install the program `fusermount3` (the package `fuse3` on Debian and Ubuntu).
   The installed service does not use FUSE.
