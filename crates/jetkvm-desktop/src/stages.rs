@@ -16,7 +16,7 @@ use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, timeout_at};
 use winit::application::ApplicationHandler;
-use winit::event::{StartCause, WindowEvent};
+use winit::event::{DropEvent, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::WindowId;
 
@@ -319,10 +319,6 @@ impl Stages<'_> {
             }
         };
         self.active.set(None);
-        #[cfg(target_os = "linux")]
-        if let Some(files) = &self.files {
-            files.clear();
-        }
         let Left {
             target,
             mut windows,
@@ -430,7 +426,13 @@ impl Stages<'_> {
     /// Opens the window of the stage, unless it is open.
     fn open(&mut self, event_loop: &ActiveEventLoop, last: Windows) -> eyre::Result<()> {
         match &mut self.stage {
-            Stage::List(stage) => stage.picker.open(event_loop)?,
+            Stage::List(stage) => {
+                #[cfg(target_os = "linux")]
+                if let Some(files) = &self.files {
+                    files.clear();
+                }
+                stage.picker.open(event_loop)?;
+            }
             Stage::View(viewer) => {
                 viewer.app.open(event_loop, last)?;
                 #[cfg(target_os = "linux")]
@@ -644,6 +646,16 @@ impl ApplicationHandler<Envelope> for Stages<'_> {
         }
     }
 
+    fn file_drop(&mut self, _: &ActiveEventLoop, id: WindowId, event: DropEvent) {
+        match &mut self.stage {
+            Stage::View(viewer) if viewer.app.is_viewer(id) => viewer.app.on_drop(event),
+            Stage::Leaving(leaving) if leaving.windows.is_viewer(id) => {
+                leaving.unfinished.on_drop(event);
+            }
+            _ => {}
+        }
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let list = self.stage.list().filter(|list| list.picker.is(id));
         if let Some(List { picker, .. }) = list {
@@ -654,7 +666,9 @@ impl ApplicationHandler<Envelope> for Stages<'_> {
                 self.go(event_loop, go);
             }
         } else if let Stage::Leaving(leaving) = &mut self.stage
-            && leaving.windows.on_event(id, &event)
+            && leaving
+                .windows
+                .on_event(id, &event, &mut leaving.unfinished)
         {
             self.quit();
         }

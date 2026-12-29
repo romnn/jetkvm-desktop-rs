@@ -77,7 +77,7 @@ dimpl = { git = "https://github.com/romnn/dimpl", rev = "8527a98032b76c3ccc6f455
 str0m = { git = "https://github.com/romnn/str0m", rev = "235f7b07094c16ef3d2c4184ffc2fadcd7e0c351" }
 str0m-aws-lc-rs = { git = "https://github.com/romnn/str0m", rev = "235f7b07094c16ef3d2c4184ffc2fadcd7e0c351" }
 str0m-proto = { git = "https://github.com/romnn/str0m", rev = "235f7b07094c16ef3d2c4184ffc2fadcd7e0c351" }
-winit = { git = "https://github.com/romnn/winit", rev = "b37acbb637234c44e28c3d5c3abff74bd8259e3f" }
+winit = { git = "https://github.com/romnn/winit", rev = "c295cec7ad7b4718c1466297216b48f0426121bc" }
 
 # The resampler runs its filter for every output sample: optimized, the tests that replay minutes of
 # audio through it take seconds instead of more than a minute.

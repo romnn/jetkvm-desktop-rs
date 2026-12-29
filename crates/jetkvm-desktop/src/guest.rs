@@ -3,16 +3,19 @@
 //! Text goes to the target while the viewer has focus and comes back when it loses focus.
 //! Files move only when the user drops them on the viewer or chooses Paste here.
 
+use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use fluent_uri::Uri;
 use jetkvm_desktop_client::guest::{self, ClipboardStatus, FileDropError, Progress, VideoRate};
 use jetkvm_desktop_client::hid::KeyUsage;
 use jetkvm_desktop_client::session::{CallError, Session};
 use jetkvm_desktop_client::state::{GuestClipboard, GuestInput, GuestOs, VideoState};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use winit::event::{DropEntry, DropEvent};
 
 use crate::clipboard::{Held, Questions, Share, Snapshot, System};
 use crate::input::PasteShortcut;
@@ -75,22 +78,59 @@ fn takes_files(state: &VideoState) -> Result<(), String> {
     Err(problem.unwrap_or_else(|| "OS Services on the target takes no files".into()))
 }
 
+pub const DROPPED: &str = "The dropped files were not sent.";
+
+/// The first file decides the whole batch, even if the viewer becomes active before the last one.
+pub fn receive_file<T>(
+    batch: &mut Option<Result<FileDrop<T>, &'static str>>,
+    path: PathBuf,
+    active: bool,
+    begin: impl FnOnce() -> FileDrop<T>,
+) {
+    if let Ok(drop) = batch.get_or_insert_with(|| active.then(begin).ok_or(DROPPED)) {
+        drop.entries.push(Ok(path));
+    }
+}
+
+/// Only the viewer that saw the drop can finish it, even when another now owns the window.
+pub fn receive_drop<T>(
+    pending: &mut HashMap<u32, FileDrop<T>>,
+    event: DropEvent,
+    begin: impl FnOnce() -> FileDrop<T>,
+) -> Option<Result<FileDrop<T>, &'static str>> {
+    match event {
+        DropEvent::Began(id) => {
+            pending.insert(id, begin());
+            None
+        }
+        DropEvent::Files(id, entries) => {
+            let mut drop = pending.remove(&id)?;
+            let Some(entries) = entries else {
+                return Some(Err(
+                    "Could not read the list of dropped files. No files were sent.",
+                ));
+            };
+            drop.entries = entries;
+            (!drop.entries.is_empty()).then_some(Ok(drop))
+        }
+    }
+}
+
 /// Files that are dropped together, for the target `T` that took them as they were dropped.
 ///
 /// The user can answer a question or lose the connection before all of them are known, which changes
 /// nothing for them.
 #[derive(Debug)]
 pub struct FileDrop<T> {
-    pub to: Result<T, Refusal>,
-    pub paths: Vec<PathBuf>,
+    to: Result<T, Refusal>,
+    entries: Vec<DropEntry>,
 }
 
 /// Why no files are taken.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Refusal {
-    pub reason: String,
-    /// What the viewer says.
-    pub message: Message,
+struct Refusal {
+    reason: String,
+    message: Message,
 }
 
 impl<T: Clone> FileDrop<T> {
@@ -114,7 +154,32 @@ impl<T: Clone> FileDrop<T> {
         };
         Self {
             to,
-            paths: Vec::new(),
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl<T> FileDrop<T> {
+    /// Reports a drop immediately if no transfer will bring an answer later.
+    pub fn start(
+        self,
+        transfers: &mut Vec<Transfer>,
+        next_id: &mut u64,
+        mut send: impl FnMut(u64, PathBuf, &T) -> Transfer,
+    ) -> Option<Message> {
+        let first = transfers.len();
+        for entry in self.entries {
+            let id = *next_id;
+            *next_id += 1;
+            transfers.push(match (entry, &self.to) {
+                (Err(bytes), _) => Transfer::rejected(id, &bytes),
+                (Ok(path), Err(refusal)) => Transfer::refused(id, &path, refusal.reason.clone()),
+                (Ok(path), Ok(target)) => send(id, path, target),
+            });
+        }
+        match self.to {
+            Ok(_) => outcome(transfers.get(first..)?),
+            Err(refusal) => Some(refusal.message),
         }
     }
 }
@@ -972,11 +1037,36 @@ pub struct TransferUpdate {
 }
 
 impl Transfer {
-    /// Returns one of the file at `path` that ended for this `reason` before it began.
+    fn rejected(id: u64, bytes: &[u8]) -> Self {
+        // Keep credentials and query strings out of the side window.
+        let entry = String::from_utf8_lossy(bytes);
+        let path = if let Ok(uri) = Uri::parse(entry.as_ref()) {
+            uri.path().decode().to_string_lossy()
+        } else {
+            let path = entry.split(['?', '#']).next().unwrap_or_default();
+            path.rsplit('@').next().unwrap_or_default().into()
+        };
+        let name = path
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or("Dropped item");
+        Self::failed(
+            id,
+            name.to_owned(),
+            "Could not read a local file path".into(),
+        )
+    }
+
     pub fn refused(id: u64, path: &Path, reason: String) -> Self {
+        Self::failed(id, file_name(path), reason)
+    }
+
+    fn failed(id: u64, name: String, reason: String) -> Self {
         Self {
             id,
-            name: file_name(path),
+            name,
             progress: Progress::default(),
             outcome: Some(Delivery::Failed(reason)),
         }
@@ -1311,6 +1401,121 @@ mod tests {
             assert_that!(self.local.get(), some(eq(local)));
             assert_that!(self.target.get(), some(eq(target)));
         }
+    }
+
+    #[gtest]
+    fn a_drop_before_activation_gets_one_refusal_for_the_entire_batch() -> googletest::Result<()> {
+        let mut batch = None;
+        let begin = || FileDrop::new(Some(&()), &VideoState::default(), false);
+        for active in [false, false, true] {
+            receive_file(&mut batch, "file".into(), active, begin);
+        }
+        expect_that!(batch.take(), some(err(eq(&DROPPED))));
+
+        receive_file(&mut batch, "first".into(), true, begin);
+        receive_file(&mut batch, "second".into(), true, begin);
+        let drop = batch.or_fail()?.or_fail()?;
+        assert_eq!(drop.entries, [Ok("first".into()), Ok("second".into())]);
+        Ok(())
+    }
+
+    #[gtest]
+    fn late_file_lists_belong_to_the_viewer_and_session_at_the_drop() -> googletest::Result<()> {
+        let takes = VideoState {
+            guest_file: Some(GuestFile {
+                receive: true,
+                send: false,
+            }),
+            ..VideoState::default()
+        };
+        let mut pending = HashMap::new();
+        let receive = |pending: &mut HashMap<_, _>, event, session| {
+            receive_drop(pending, event, || {
+                FileDrop::new(Some(&session), &takes, false)
+            })
+        };
+        let files = |id| DropEvent::Files(id, Some(vec![Ok("file".into())]));
+        assert!(receive(&mut pending, DropEvent::Began(1), 10).is_none());
+        assert!(receive(&mut pending, DropEvent::Began(2), 20).is_none());
+        let second = receive(&mut pending, files(2), 30).or_fail()?.or_fail()?;
+        expect_that!(second.to, ok(eq(&20)));
+
+        // The outgoing viewer reports the first drop and takes its destination with it.
+        assert!(!pending.is_empty());
+        let mut next = HashMap::new();
+        assert!(receive(&mut next, DropEvent::Began(3), 40).is_none());
+        assert!(receive(&mut next, files(1), 40).is_none());
+        let third = receive(&mut next, files(3), 50).or_fail()?.or_fail()?;
+        expect_that!(third.to, ok(eq(&40)));
+        assert!(next.is_empty());
+        Ok(())
+    }
+
+    #[gtest]
+    fn an_unreadable_selection_is_reported_once_and_an_empty_one_is_silent() {
+        let mut pending = HashMap::new();
+        let mut receive = |event| {
+            receive_drop(&mut pending, event, || {
+                FileDrop::new(Some(&()), &VideoState::default(), false)
+            })
+        };
+        assert!(receive(DropEvent::Began(1)).is_none());
+        assert!(matches!(receive(DropEvent::Files(1, None)), Some(Err(_))));
+        assert!(receive(DropEvent::Files(1, None)).is_none());
+        assert!(receive(DropEvent::Began(2)).is_none());
+        assert!(receive(DropEvent::Files(2, Some(Vec::new()))).is_none());
+    }
+
+    /// A rejected entry has a name for the user but never reaches the sender.
+    #[gtest]
+    fn rejected_entries_count_with_the_files_that_are_sent() {
+        let mut transfers = Vec::new();
+        let mut next = 0;
+        let mut sent = Vec::new();
+        let mut send = |id, path: PathBuf, (): &()| {
+            let name = file_name(&path);
+            sent.push(path);
+            Transfer {
+                id,
+                name,
+                progress: Progress::default(),
+                outcome: None,
+            }
+        };
+        let mixed = FileDrop {
+            to: Ok(()),
+            entries: vec![
+                Err(b"trash:///first%20file?private".to_vec()),
+                Ok("second".into()),
+                Err(b"/third".to_vec()),
+            ],
+        };
+        expect_that!(mixed.start(&mut transfers, &mut next, &mut send), none());
+        let names = transfers
+            .iter()
+            .map(|file| file.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["first file", "second", "third"]);
+
+        // A second drop gets its own answer even while the first one is still sending.
+        let rejected = FileDrop {
+            to: Ok(()),
+            entries: vec![Err(b"file://remote/fourth".to_vec())],
+        };
+        expect_that!(
+            rejected.start(&mut transfers, &mut next, &mut send),
+            some(eq(&Message::FILE_FAILED))
+        );
+        expect_that!(sent, elements_are![eq("second")]);
+        let saved = TransferUpdate {
+            id: 1,
+            progress: Progress::default(),
+            outcome: Some(Delivery::Saved("second".into())),
+        };
+        expect_that!(
+            update(&mut transfers, saved),
+            some(eq(&Message::SOME_FAILED))
+        );
     }
 
     /// Files that are dropped together get one word at their end, which tells whether all, some or none

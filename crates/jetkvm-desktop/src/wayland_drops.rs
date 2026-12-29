@@ -10,7 +10,6 @@
 
 use std::convert::Infallible;
 use std::os::fd::AsFd as _;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -20,7 +19,6 @@ use parking_lot::Mutex;
 use tokio::io::AsyncReadExt as _;
 use tokio::net::unix::pipe;
 use tokio::runtime::Handle;
-use url::Url;
 use wayland_client::backend::Backend;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_data_device::{self, WlDataDevice};
@@ -31,7 +29,9 @@ use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::{
     Connection, Dispatch, Proxy as _, QueueHandle, WEnum, delegate_noop, event_created_child,
 };
+use winit::event::DropEvent;
 use winit::event_loop::{ActiveEventLoop, OwnedDisplayHandle};
+use winit::platform::x11::uri_list_entries;
 use winit::raw_window_handle::{
     HasDisplayHandle as _, HasWindowHandle as _, RawDisplayHandle, RawWindowHandle,
 };
@@ -47,15 +47,6 @@ const LIST_PATIENCE: Duration = Duration::from_secs(5);
 
 /// How large that list may be, which is enough for ten thousand files.
 const LIST_LIMIT: u64 = 1 << 20;
-
-/// News of a drop on the viewer.
-#[derive(Debug)]
-pub enum News {
-    /// The user has dropped something that offers files.
-    Began,
-    /// These are the files, once the app that they come from has told.
-    Files(eyre::Result<Vec<PathBuf>>),
-}
 
 /// The one viewer that takes files, which can change while the thread waits for them.
 #[derive(Clone, Default)]
@@ -131,8 +122,8 @@ struct Drag {
     offer: WlDataOffer,
     /// The number of the event that brought it.
     serial: u32,
-    /// The viewer that it came in over, which hears of it to the end, if it has files.
-    viewer: Option<WindowProxy>,
+    /// The viewer can change between entering its window and releasing the files.
+    surface: Option<usize>,
     /// Whether the desktop settled on a copy, without which `finish` is an error that ends the
     /// whole app.
     copies: bool,
@@ -144,7 +135,7 @@ impl Drag {
     /// Mutter, GNOME's compositor, applies a late answer of the window that the drag was over before
     /// to the whole drag, so the viewer's answer is repeated.
     fn accept(&self) {
-        if self.viewer.is_none() {
+        if self.surface.is_none() {
             return;
         }
         self.offer.accept(self.serial, Some(FILE_LIST.into()));
@@ -187,43 +178,39 @@ impl Drops {
     /// Takes the files of a drag that was dropped on `viewer`.
     fn take(&self, drag: &Drag, viewer: &WindowProxy, connection: &Connection) {
         // What the viewer does as they are dropped counts, and the list may take a while.
-        viewer.tell(UserEvent::Drop(News::Began));
-        let list = self.runtime.block_on(read_list(&drag.offer, connection));
-        // The other window may have answered during the read.
-        drag.accept();
-        drag.offer.finish();
-        let paths = list.map(|list| files(&list).collect());
-        viewer.tell(UserEvent::Drop(News::Files(paths)));
+        viewer.tell(UserEvent::Drop(DropEvent::Began(drag.serial)));
+        // Mutter can drop files that only the previous window accepted.
+        // Only a negotiated copy allows us to finish the offer.
+        let entries = if drag.copies {
+            let list = self.runtime.block_on(read_list(&drag.offer, connection));
+            // The other window may have answered during the read.
+            drag.accept();
+            drag.offer.finish();
+            match list {
+                Ok(list) => Some(uri_list_entries(&list)),
+                Err(err) => {
+                    tracing::warn!(%err, "taking the dropped files failed");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        viewer.tell(UserEvent::Drop(DropEvent::Files(drag.serial, entries)));
     }
 }
 
 /// Reads the list of files in `offer`, which ends once the other app has written it.
-async fn read_list(offer: &WlDataOffer, connection: &Connection) -> eyre::Result<String> {
+async fn read_list(offer: &WlDataOffer, connection: &Connection) -> eyre::Result<Vec<u8>> {
     let (reader, writer) = std::io::pipe()?;
     offer.receive(FILE_LIST.into(), writer.as_fd());
     drop(writer);
     connection.flush()?;
-    let mut list = String::new();
+    let mut list = Vec::new();
     let mut reader = pipe::Receiver::from_owned_fd(reader.into())?.take(LIST_LIMIT);
-    tokio::time::timeout(LIST_PATIENCE, reader.read_to_string(&mut list)).await??;
+    tokio::time::timeout(LIST_PATIENCE, reader.read_to_end(&mut list)).await??;
     eyre::ensure!(reader.limit() > 0, "the list of files is too long");
     Ok(list)
-}
-
-/// Returns the local files in a `text/uri-list`, which has one address to a line.
-fn files(list: &str) -> impl Iterator<Item = PathBuf> {
-    list.lines()
-        .filter(|line| !line.starts_with('#'))
-        .filter_map(|address| {
-            let url = Url::parse(address)
-                .ok()
-                .filter(|url| url.scheme() == "file");
-            let path = url.and_then(|url| url.to_file_path().ok());
-            if path.is_none() {
-                tracing::warn!("only local files can be dropped");
-            }
-            path
-        })
 }
 
 impl Dispatch<WlDataDevice, ()> for Drops {
@@ -246,14 +233,14 @@ impl Dispatch<WlDataDevice, ()> for Drops {
                 id: Some(offer),
                 ..
             } => {
-                let viewer = drops.viewer.at(surface.id().as_ptr().addr());
+                let surface = surface.id().as_ptr().addr();
                 let has_files = offer
                     .data()
                     .is_some_and(|HasFiles(files)| files.load(Ordering::Relaxed));
                 let drag = Drag {
                     offer,
                     serial,
-                    viewer: viewer.filter(|_| has_files),
+                    surface: (has_files && drops.viewer.at(surface).is_some()).then_some(surface),
                     copies: false,
                 };
                 drag.accept();
@@ -271,11 +258,9 @@ impl Dispatch<WlDataDevice, ()> for Drops {
             }
             wl_data_device::Event::Drop => {
                 if let Some(drag) = drops.drag.take() {
-                    // Mutter can drop files that only the window before accepted.
-                    if let Some(viewer) = &drag.viewer
-                        && drag.copies
+                    if let Some(viewer) = drag.surface.and_then(|surface| drops.viewer.at(surface))
                     {
-                        drops.take(&drag, viewer, connection);
+                        drops.take(&drag, &viewer, connection);
                     }
                     drag.offer.destroy();
                 }
@@ -326,21 +311,3 @@ impl Dispatch<WlRegistry, GlobalListContents> for Drops {
 
 delegate_noop!(Drops: ignore WlSeat);
 delegate_noop!(Drops: WlDataDeviceManager);
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use googletest::prelude::*;
-
-    /// A file manager's list gives the paths of its files, whatever they are called.
-    #[test]
-    fn a_list_gives_the_paths_of_its_files() {
-        let list = "# copied\r\nfile:///home/me/a%20b.txt\r\nfile://localhost/tmp/%C3%BCber\r\n\
-                    trash:///c.txt\r\nfile://elsewhere/d.txt\r\n/tmp/no-address\r\n\
-                    file:///tmp/folder/\r\n";
-        assert_that!(
-            files(list).collect::<Vec<_>>(),
-            elements_are![eq("/home/me/a b.txt"), eq("/tmp/über"), eq("/tmp/folder")]
-        );
-    }
-}

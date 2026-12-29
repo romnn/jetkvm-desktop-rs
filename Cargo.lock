@@ -757,6 +757,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "borrow-or-share"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc0b364ead1874514c8c2855ab558056ebfeb775653e7ae45ff72f28f8f3166c"
+
+[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1908,6 +1914,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fluent-uri"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc74ac4d8359ae70623506d512209619e5cf8f347124910440dbc221714b328e"
+dependencies = [
+ "borrow-or-share",
+ "ref-cast",
+ "serde",
+]
+
+[[package]]
 name = "flume"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2678,6 +2695,7 @@ dependencies = [
  "embed-manifest",
  "embed_plist",
  "etcetera",
+ "fluent-uri",
  "futures-util",
  "gethostname",
  "googletest",
@@ -2718,7 +2736,6 @@ dependencies = [
  "toml_edit",
  "tracing",
  "tracing-subscriber",
- "url",
  "wayland-client",
  "wayland-protocols",
  "wgpu",
@@ -4515,6 +4532,26 @@ checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
 dependencies = [
  "libredox",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "ref-cast"
+version = "1.0.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e440fb4e4b4147295338efb76001ab9e4efc0e5839df2c47fc5ac2381d365c3"
+dependencies = [
+ "ref-cast-impl",
+]
+
+[[package]]
+name = "ref-cast-impl"
+version = "1.0.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92ecd8964f8453721699a1ed72037b0db49ce2f5a5138486ee89bed6f67cdf3a"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -6550,7 +6587,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "winit"
 version = "0.30.13"
-source = "git+https://github.com/romnn/winit?rev=b37acbb637234c44e28c3d5c3abff74bd8259e3f#b37acbb637234c44e28c3d5c3abff74bd8259e3f"
+source = "git+https://github.com/romnn/winit?rev=c295cec7ad7b4718c1466297216b48f0426121bc#c295cec7ad7b4718c1466297216b48f0426121bc"
 dependencies = [
  "ahash",
  "android-activity",
@@ -6565,6 +6602,7 @@ dependencies = [
  "core-graphics",
  "cursor-icon",
  "dpi",
+ "fluent-uri",
  "js-sys",
  "libc",
  "memmap2",
@@ -6574,7 +6612,6 @@ dependencies = [
  "objc2-foundation 0.2.2",
  "objc2-ui-kit 0.2.2",
  "orbclient",
- "percent-encoding",
  "pin-project",
  "raw-window-handle",
  "redox_syscall 0.4.1",
