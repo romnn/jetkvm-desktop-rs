@@ -362,6 +362,7 @@ impl App {
         self.video_state = VideoState::default();
         self.video_rate = None;
         self.picture = None;
+        self.notices.end_session();
         self.measure_anew();
         // The ended session's decoder and pictures are its connection's to retire; the window
         // draws from them no more.
@@ -416,11 +417,13 @@ impl App {
         let powering = self.hardware.as_mut();
         let powering = powering.and_then(|hardware| newest(&mut hardware.state));
         let any = shown.is_some() || powering.is_some();
-        let had_picture = self.shown().is_some();
         if let Some(DeviceState {
             video, video_rate, ..
         }) = shown
         {
+            let is_shown = self.shown().is_some();
+            self.notices
+                .use_video(is_shown, &self.video_state, &video, Instant::now());
             if Absence::of(&video).is_some() {
                 self.picture = None;
             } else if Absence::of(&self.video_state).is_some() {
@@ -432,8 +435,6 @@ impl App {
             }
             self.video_state = video;
             self.video_rate = video_rate;
-            let cable = Cable::of(&self.video_state);
-            self.notices.use_cable(cable, had_picture, Instant::now());
             if let Some(input) = self.guest_input() {
                 let message = guest::input_problem(input).map(|problem| problem.message);
                 self.notices.use_input(message, Instant::now());
