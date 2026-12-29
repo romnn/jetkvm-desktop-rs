@@ -41,10 +41,9 @@ jobs:
             - uses: jdx/mise-action@v5
               with:
                   auto_update: true
-                  install: false
+                  install_args: task go hugo github:romnn/illumine
                   cache: true
                   env: false
-            - run: mise install task go hugo "github:romnn/illumine"
             - name: Configure Pages
               id: pages
               uses: actions/configure-pages@v6

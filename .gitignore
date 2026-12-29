@@ -1,5 +1,6 @@
 .DS_Store
 /target/
+/.ffmpeg/
 /.task/
 .cooldown.lock
 goreleaser-dist/

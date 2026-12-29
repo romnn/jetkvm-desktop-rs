@@ -20,25 +20,30 @@ env:
 
 jobs:
     lint:
-        runs-on: ubuntu-latest
+        runs-on: ubuntu-24.04
         timeout-minutes: 60
         steps:
             - uses: actions/checkout@v7
             - uses: jdx/mise-action@v5
               with:
                   auto_update: true
-                  install: false
+                  install_args: >-
+                      task zig github:romnn/cargo-feature-combinations
+                      aqua:rustsec/rustsec/cargo-audit github:est31/cargo-udeps
+                      github:rust-cross/cargo-zigbuild ast-grep github:romnn/depfence
                   cache: true
                   env: false
-            - run:
-                  mise install task zig github:romnn/cargo-feature-combinations
-                  aqua:rustsec/rustsec/cargo-audit github:est31/cargo-udeps
-                  github:rust-cross/cargo-zigbuild ast-grep github:romnn/depfence
-            # The static FFmpeg, rebuilt only when its recipe changes.
+            # A new image can change the compiler, libclang or system headers without triggering
+            # a rebuild of FFmpeg or the Rust bindings.
+            - name: Name the runner image
+              shell: bash
+              run: echo "RUNNER_IMAGE=$ImageOS" >> "$GITHUB_ENV"
+            # Lint also builds for Windows with Zig.
+            # A native job can fill a shared key first and leave that build out on every run.
             - uses: actions/cache@v6
               with:
                   path: .ffmpeg
-                  key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/jetkvm-desktop-ffmpeg-sys/build-ffmpeg.sh') }}
+                  key: ffmpeg-lint-${{ env.RUNNER_IMAGE }}-${{ runner.arch }}-${{ hashFiles('crates/jetkvm-desktop-ffmpeg-sys/build-ffmpeg.sh', 'mise.lock') }}
             - name: Install system libraries
               run: task deps:linux
             # That of 28 December 2026 does not build asn1-rs 0.7.2, which the feature `fairplay` needs.
@@ -50,11 +55,6 @@ jobs:
               uses: dtolnay/rust-toolchain@stable
               with:
                   components: clippy
-            # The cache holds bindings generated with the image's libclang and system headers, which
-            # their build scripts never regenerate, so every runner image gets its own cache.
-            - name: Name the runner image
-              shell: bash
-              run: echo "RUNNER_IMAGE=$ImageOS" >> "$GITHUB_ENV"
             - uses: Swatinem/rust-cache@v2
               with:
                   key: ${{ env.RUNNER_IMAGE }}
@@ -81,27 +81,35 @@ jobs:
             - uses: jdx/mise-action@v5
               with:
                   auto_update: true
-                  install: false
+                  install_args: task typos
                   cache: true
                   env: false
-            - run: mise install task typos
             - name: Spellcheck
               run: task spellcheck
 
     cooldown:
         runs-on: ubuntu-24.04
         timeout-minutes: 15
+        env:
+            # Miri and the snapshot container restore the downloads from this workspace path.
+            CARGO_HOME: ${{ github.workspace }}/target/cargo
         steps:
             - uses: actions/checkout@v7
             - uses: jdx/mise-action@v5
               with:
                   auto_update: true
-                  install: false
+                  install_args: task github:romnn/cooldown
                   cache: true
                   env: false
-            - run: mise install task github:romnn/cooldown
             - name: Install Rust stable
               uses: dtolnay/rust-toolchain@stable
+            - uses: actions/cache@v6
+              with:
+                  path: |
+                      target/cargo/registry/index
+                      target/cargo/registry/cache
+                      target/cargo/git/db
+                  key: cargo-fetch-${{ hashFiles('Cargo.lock') }}
             # cooldown reads the graph with `cargo metadata --locked --offline`, which needs the
             # registry index and crates a fresh runner lacks.
             - name: Fetch dependencies
