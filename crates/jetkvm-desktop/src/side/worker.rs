@@ -13,7 +13,6 @@ use super::snapshot::{Action, Snapshot};
 use super::theme;
 use super::view::View;
 use crate::audio::controls::Control;
-#[cfg(target_os = "linux")]
 use crate::clipboard::{LocalClipboard, Pastes};
 use crate::drawing::{self, Frame, Gate};
 use crate::machine::QuestionId;
@@ -179,7 +178,6 @@ pub struct Artist {
     /// The one of the viewer that has the window now.
     inbox: Arc<Mutex<Arc<Inbox>>>,
     scene: Scene,
-    #[cfg(target_os = "linux")]
     clipboard: Option<LocalClipboard>,
 }
 
@@ -187,7 +185,6 @@ pub struct Artist {
 struct Scene {
     inbox: Arc<Inbox>,
     context: egui::Context,
-    #[cfg(target_os = "linux")]
     pastes: Pastes,
     view: View,
     started: Instant,
@@ -205,15 +202,11 @@ struct Drawn {
 }
 
 impl Artist {
-    pub fn new(
-        inbox: Arc<Mutex<Arc<Inbox>>>,
-        #[cfg(target_os = "linux")] clipboard: Option<LocalClipboard>,
-    ) -> Self {
+    pub fn new(inbox: Arc<Mutex<Arc<Inbox>>>, clipboard: Option<LocalClipboard>) -> Self {
         let scene = Scene::new(Arc::clone(&inbox.lock()));
         Self {
             inbox,
             scene,
-            #[cfg(target_os = "linux")]
             clipboard,
         }
     }
@@ -226,7 +219,6 @@ impl Scene {
         Self {
             inbox,
             context,
-            #[cfg(target_os = "linux")]
             pastes: Pastes::default(),
             view: View::new(),
             started: Instant::now(),
@@ -257,7 +249,6 @@ impl drawing::Artist for Artist {
         let Scene {
             inbox,
             context,
-            #[cfg(target_os = "linux")]
             pastes,
             view,
             started,
@@ -279,7 +270,6 @@ impl drawing::Artist for Artist {
             }
         }
         input.time = Some(started.elapsed().as_secs_f64());
-        #[cfg(target_os = "linux")]
         if let Some(clipboard) = &self.clipboard {
             let gate = Arc::clone(&inbox.gate);
             clipboard.paste_fields(pastes, context, &mut input, move || gate.wake());
@@ -288,7 +278,6 @@ impl drawing::Artist for Artist {
         let mut output = context.run_ui(input, |ui| {
             actions = view.show(ui, &snapshot, Instant::now());
         });
-        #[cfg(target_os = "linux")]
         if let Some(clipboard) = &self.clipboard {
             clipboard.copy_field(&mut output.platform_output);
         }
@@ -378,11 +367,7 @@ mod tests {
         use crate::drawing::Artist as _;
 
         let inbox = Arc::new(new_inbox());
-        let mut artist = Artist::new(
-            Arc::new(Mutex::new(Arc::clone(&inbox))),
-            #[cfg(target_os = "linux")]
-            None,
-        );
+        let mut artist = Artist::new(Arc::new(Mutex::new(Arc::clone(&inbox))), None);
         inbox.gate.put_size(None);
         inbox.read(true);
         artist.read();
@@ -402,11 +387,7 @@ mod tests {
         use egui::accesskit::{self, Live, Role, Toggled};
 
         let inbox = Arc::new(new_inbox());
-        let mut artist = Artist::new(
-            Arc::new(Mutex::new(Arc::clone(&inbox))),
-            #[cfg(target_os = "linux")]
-            None,
-        );
+        let mut artist = Artist::new(Arc::new(Mutex::new(Arc::clone(&inbox))), None);
         let mut draw = |events| {
             inbox.put_input(RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(

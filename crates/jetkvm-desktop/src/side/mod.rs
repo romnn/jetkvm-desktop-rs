@@ -36,7 +36,6 @@ use self::computers::HEADER;
 use self::snapshot::Snapshot;
 use self::worker::{Artist, Inbox};
 use crate::WindowProxy;
-#[cfg(target_os = "linux")]
 use crate::clipboard::LocalClipboard;
 use crate::drawing::{Drawing, Gate};
 use crate::graphics::{self, Devices, Role};
@@ -77,7 +76,7 @@ impl SideWindow {
         viewer: &Window,
         proxy: &WindowProxy,
         snapshot: Snapshot,
-        #[cfg(target_os = "linux")] clipboard: LocalClipboard,
+        clipboard: LocalClipboard,
     ) -> eyre::Result<Self> {
         let mut attributes = Window::default_attributes()
             .with_title(TITLE)
@@ -94,11 +93,7 @@ impl SideWindow {
         let inbox = Inbox::new(snapshot, proxy.clone(), window.id(), Arc::clone(&gate));
         let inbox = Arc::new(Mutex::new(Arc::new(inbox)));
         let input = input_of(&window, facts);
-        let artist = Artist::new(
-            Arc::clone(&inbox),
-            #[cfg(target_os = "linux")]
-            Some(clipboard),
-        );
+        let artist = Artist::new(Arc::clone(&inbox), Some(clipboard));
         let mut side = Self {
             access,
             drawing: devices.draw(Role::Side, window, gate, artist)?,

@@ -11,7 +11,6 @@ use tokio::sync::{Mutex, oneshot, watch};
 use tokio::task::block_in_place;
 use tokio::time::{Instant, timeout_at};
 
-#[cfg(target_os = "linux")]
 pub use fields::Pastes;
 
 /// Retry a busy clipboard, but leave a different copy for the next read.
@@ -62,8 +61,6 @@ pub struct LocalClipboard<S = Backend> {
     version: Arc<dyn Fn() -> Version + Send + Sync>,
     notes: watch::Sender<Notes>,
     runtime: Handle,
-    #[cfg(target_os = "linux")]
-    window: Option<window::Clipboard>,
 }
 
 /// The clipboard, and the content on it that stays here.
@@ -106,10 +103,7 @@ impl LocalClipboard {
     ) -> Self {
         #[cfg(target_os = "linux")]
         if let Some(window) = window {
-            return Self {
-                window: Some(window.clone()),
-                ..Self::with(Backend::Window(window), runtime)
-            };
+            return Self::with(Backend::Window(window), runtime);
         }
         Self::with(Backend::Desktop(Desktop::default()), runtime)
     }
@@ -131,8 +125,6 @@ impl<S> Clone for LocalClipboard<S> {
             version: Arc::clone(&self.version),
             notes: self.notes.clone(),
             runtime: self.runtime.clone(),
-            #[cfg(target_os = "linux")]
-            window: self.window.clone(),
         }
     }
 }
@@ -148,8 +140,6 @@ impl<S: System> LocalClipboard<S> {
             kept: Arc::new(Mutex::new(kept)),
             notes: watch::Sender::default(),
             runtime,
-            #[cfg(target_os = "linux")]
-            window: None,
         }
     }
 
@@ -426,16 +416,16 @@ impl From<Read> for Held {
 /// A window keeps each paste and the keys behind it until the clipboard owner answers.
 pub struct Fields {
     pub input: egui_winit::State,
-    #[cfg(target_os = "linux")]
-    pastes: fields::Pastes,
+    pastes: Pastes,
 }
 
 impl Fields {
-    pub fn new(input: egui_winit::State) -> Self {
+    pub fn new(mut input: egui_winit::State) -> Self {
+        // It would wait for the clipboard owner on the thread that draws the picture.
+        input.set_clipboard_shortcuts(false);
         Self {
             input,
-            #[cfg(target_os = "linux")]
-            pastes: fields::Pastes::default(),
+            pastes: Pastes::default(),
         }
     }
 
@@ -446,43 +436,29 @@ impl Fields {
         event: &winit::event::WindowEvent,
         proxy: &crate::WindowProxy,
     ) -> bool {
-        cfg_select! {
-            target_os = "linux" => {
-                if let Some(device) = &clipboard.window {
-                    self.input.set_clipboard_shortcuts(false);
-                    let start = self.input.egui_input().events.len();
-                    let response = self.input.on_window_event(window, event);
-                    let context = self.input.egui_ctx().clone();
-                    let events = &mut self.input.egui_input_mut().events;
-                    self.pastes.translate(&context, events, start, |send| {
-                        let proxy = proxy.clone();
-                        clipboard.paste(device, send, move || proxy.tell(crate::UserEvent::Redraw));
-                    });
-                    return response.repaint;
-                }
-            }
-            _ => { let _ = (clipboard, proxy); }
-        }
-        self.input.on_window_event(window, event).repaint
+        let start = self.input.egui_input().events.len();
+        let response = self.input.on_window_event(window, event);
+        let context = self.input.egui_ctx().clone();
+        let events = &mut self.input.egui_input_mut().events;
+        self.pastes.translate(&context, events, start, |send| {
+            let proxy = proxy.clone();
+            clipboard.paste(send, move || proxy.tell(crate::UserEvent::Redraw));
+        });
+        response.repaint
     }
 
     pub fn take(&mut self, window: &winit::window::Window) -> egui::RawInput {
-        #[cfg(target_os = "linux")]
-        {
-            let context = self.input.egui_ctx().clone();
-            self.pastes.deliver(&context, self.input.egui_input_mut());
-        }
+        let context = self.input.egui_ctx().clone();
+        self.pastes.deliver(&context, self.input.egui_input_mut());
         self.input.take_egui_input(window)
     }
 }
 
-#[cfg(target_os = "linux")]
 mod fields {
     use std::collections::VecDeque;
 
-    use super::LocalClipboard;
+    use super::{Held, LocalClipboard, System as _};
     use egui::{Event, Key, accesskit};
-    use jetkvm_desktop_clipboard::{Held, window};
     use tokio::sync::oneshot;
 
     #[derive(Default)]
@@ -636,48 +612,42 @@ mod fields {
             input: &mut egui::RawInput,
             wake: impl FnOnce() + Clone + Send + 'static,
         ) {
-            if let Some(window) = &self.window {
-                pastes.translate(context, &mut input.events, 0, |send| {
-                    self.paste(window, send, wake.clone());
-                });
-                pastes.deliver(context, input);
-            }
+            pastes.translate(context, &mut input.events, 0, |send| {
+                self.paste(send, wake.clone());
+            });
+            pastes.deliver(context, input);
         }
 
         /// A paste into the viewer itself can include a marked password.
         pub(super) fn paste(
             &self,
-            window: &window::Clipboard,
             send: oneshot::Sender<String>,
             wake: impl FnOnce() + Send + 'static,
         ) {
-            let window = window.clone();
-            let version = window.version();
-            self.runtime.spawn_blocking(move || {
-                let held = window.read(true);
-                {
-                    let send = send;
-                    if let Ok(Held::Text(text) | Held::Secret(Some(text))) = held
-                        && version == window.version()
-                    {
+            let clipboard = self.clone();
+            self.runtime.spawn(async move {
+                let held = clipboard.kept.lock().await.system.read(true).await;
+                match held {
+                    Ok(Held::Text(text) | Held::Secret(text)) => {
                         let _ = send.send(text.replace("\r\n", "\n"));
                     }
+                    _ => drop(send),
                 }
                 wake();
             });
         }
 
         pub fn copy_field(&self, output: &mut egui::PlatformOutput) {
-            let Some(window) = &self.window else { return };
             output.commands.retain(|command| {
                 let egui::OutputCommand::CopyText(text) = command else {
                     return true;
                 };
-                let window = window.clone();
-                let version = window.version();
+                let clipboard = self.clone();
                 let text = text.clone();
-                self.runtime.spawn_blocking(move || {
-                    if let Err(err) = window.copy(&text, version) {
+                self.runtime.spawn(async move {
+                    let mut kept = clipboard.kept.lock().await;
+                    let version = (clipboard.version)();
+                    if let Err(err) = kept.system.put(&text, version) {
                         tracing::debug!(%err, "copying from a field failed");
                     }
                 });

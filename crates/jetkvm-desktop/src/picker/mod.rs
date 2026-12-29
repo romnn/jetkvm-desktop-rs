@@ -551,7 +551,6 @@ impl Picker {
                 picked = self.view.show(ui, &computers).or(picked.take());
             }
         });
-        #[cfg(target_os = "linux")]
         self.clipboard.copy_field(&mut output.platform_output);
         let mut platform = std::mem::take(&mut output.platform_output);
         if let Some(tree) = platform.accesskit_update.take() {
