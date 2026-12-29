@@ -39,7 +39,7 @@ use crate::cursor::Cursor;
 use crate::graphics::Drawing;
 use crate::guest::{self, ClipboardSync, FileDrop, Problem, Refusal, Services, Transfer};
 use crate::hud::Hud;
-use crate::input::ScrollAccumulator;
+use crate::input::Scroll;
 use crate::keymap;
 use crate::machine::{Machine, Picked};
 use crate::measure::{self, Counts, Meter, Timing, milliseconds};
@@ -132,7 +132,7 @@ pub struct App {
     leads_to_list: bool,
     tv: Tv,
     pointer: Pointer,
-    scroll: ScrollAccumulator,
+    scroll: Scroll,
     /// Whether the viewer has the keyboard focus.
     focused: bool,
     clipboard: ClipboardSync,
@@ -332,7 +332,7 @@ impl App {
             leads_to_list: false,
             tv: streaming,
             pointer: Pointer::default(),
-            scroll: ScrollAccumulator::default(),
+            scroll: Scroll::default(),
             dropped: None,
             transfers: Vec::new(),
             next_transfer: 0,
@@ -1016,27 +1016,13 @@ impl App {
         }
     }
 
-    fn on_wheel(&mut self, delta: MouseScrollDelta) {
-        let (Some(view), Some(_)) = (&self.view, self.shown()) else {
+    fn on_wheel(&mut self, delta: MouseScrollDelta, scale_factor: f64) {
+        if self.shown().is_none() {
             return;
-        };
-        let notches = match delta {
-            MouseScrollDelta::LineDelta(x, y)
-                if cfg!(windows) || graphics::is_on_wayland(&view.window) =>
-            {
-                self.scroll.add_wheel(x, y)
-            }
-            MouseScrollDelta::LineDelta(x, y) => self.scroll.add_lines(x, y),
-            MouseScrollDelta::PixelDelta(position) => {
-                let position = position.to_logical(view.window.scale_factor());
-                self.scroll.add_pixels(position.x, position.y)
-            }
-        };
-        if notches.vertical != 0 || notches.horizontal != 0 {
-            self.send(ClientMessage::Wheel {
-                vertical: notches.vertical,
-                horizontal: notches.horizontal,
-            });
+        }
+        let fine = self.guest_input().is_some_and(|input| input.fine_wheel);
+        for report in self.scroll.add(delta, scale_factor, fine) {
+            self.send(report);
         }
     }
 
@@ -2200,7 +2186,8 @@ impl App {
                 self.on_mouse_button(state, button);
             }
             WindowEvent::MouseWheel { delta, .. } if !over_panel && self.focused => {
-                self.on_wheel(delta);
+                let scale_factor = view.window.scale_factor();
+                self.on_wheel(delta, scale_factor);
             }
             _ => {}
         }

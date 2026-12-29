@@ -41,6 +41,13 @@ pub enum HidInput {
         /// Right is positive.
         horizontal: i8,
     },
+    /// A scroll in parts of a notch, which has 120; only a computer takes it.
+    Scroll {
+        /// Up is positive.
+        vertical: i16,
+        /// Right is positive.
+        horizontal: i16,
+    },
     /// Text to type.
     Text {
         /// The delay between two characters.
@@ -67,6 +74,10 @@ impl HidInput {
             [0x04, vertical, horizontal] => Self::Wheel {
                 vertical: i8::from_be_bytes([vertical]),
                 horizontal: i8::from_be_bytes([horizontal]),
+            },
+            [0x80, v0, v1, h0, h1] => Self::Scroll {
+                vertical: i16::from_be_bytes([v0, v1]),
+                horizontal: i16::from_be_bytes([h0, h1]),
             },
             [0x05, key, pressed @ (0 | 1)] => Self::Key {
                 key,

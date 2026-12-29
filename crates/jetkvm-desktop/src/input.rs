@@ -1,154 +1,290 @@
-//! Turns local scroll input into whole wheel notches.
+//! Turns local scroll input into reports for the target.
 
-/// Wayland and Windows report wheel movement in parts of a notch, 120 to each.
-const UNITS_PER_NOTCH: f64 = 120.0;
+use jetkvm_desktop_client::hid::ClientMessage;
+use winit::event::MouseScrollDelta;
 
-/// The trackpad distance, in logical pixels, that equals one wheel notch.
+/// The parts of a wheel's notch, as the systems and the reports count them.
+const NOTCH: f64 = 120.0;
+
+/// The parts of a notch that scroll as far as one logical pixel of a touchpad.
 ///
-/// A wheel notch scrolls about three lines on a typical desktop, which is roughly this far
-/// on a trackpad.
-const PIXELS_PER_NOTCH: f64 = 40.0;
+/// A notch scrolls about three lines on a typical desktop, which is roughly 40 pixels on a
+/// touchpad.
+const PIXEL: f64 = 3.0;
 
-/// Wheel notches to send, as signed HID values: positive scrolls up and right.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Notches {
-    pub vertical: i8,
-    pub horizontal: i8,
-}
-
-/// Collects scroll input until it adds up to whole notches.
-///
-/// A trackpad reports many small deltas per gesture.
-/// Keep fractions of a wheel unit for those so a slow swipe travels as far as a fast one.
+/// The signed distance still too small for a report, in parts of a notch.
 #[derive(Debug, Default)]
-pub struct ScrollAccumulator {
+pub struct Scroll {
     vertical: f64,
     horizontal: f64,
 }
 
-impl ScrollAccumulator {
-    /// Adds a precise scroll of `x` by `y` logical pixels and returns the whole notches it
-    /// completes.
+impl Scroll {
+    /// Returns every complete step of this scroll, keeping the rest for the next one.
     ///
-    /// The signs follow winit: positive `y` moves the content down, which is scrolling up.
-    pub fn add_pixels(&mut self, x: f64, y: f64) -> Notches {
-        let units = UNITS_PER_NOTCH / PIXELS_PER_NOTCH;
-        self.add(-x * units, y * units)
+    /// Only a target that is `fine` takes less than a notch.
+    pub fn add(
+        &mut self,
+        delta: MouseScrollDelta,
+        scale_factor: f64,
+        fine: bool,
+    ) -> impl Iterator<Item = ClientMessage> + use<> {
+        // The reports count to the right, and winit to the left.
+        let (right, up) = match delta {
+            // A Mac smooths wheel notches itself, so keep them apart from touchpad motion.
+            MouseScrollDelta::LineDelta(x, y) if x.fract() == 0.0 && y.fract() == 0.0 => {
+                return reports(f64::from(y), -f64::from(x), false);
+            }
+            MouseScrollDelta::LineDelta(x, y) => (-wheel_parts(x), wheel_parts(y)),
+            MouseScrollDelta::PixelDelta(position) => {
+                let parts = PIXEL / scale_factor;
+                (-position.x * parts, position.y * parts)
+            }
+        };
+        let step = if fine { 1.0 } else { NOTCH };
+        self.vertical += up;
+        self.horizontal += right;
+        let steps = reports(self.vertical / step, self.horizontal / step, fine);
+        self.vertical %= step;
+        self.horizontal %= step;
+        steps
     }
 
-    /// Keeps the full precision of line deltas from X11 and macOS.
-    pub fn add_lines(&mut self, x: f32, y: f32) -> Notches {
-        self.add(
-            -f64::from(x) * UNITS_PER_NOTCH,
-            f64::from(y) * UNITS_PER_NOTCH,
-        )
-    }
-
-    /// Recovers the integer wheel units before the rounding errors in winit's lines can add up.
-    pub fn add_wheel(&mut self, x: f32, y: f32) -> Notches {
-        let units = |lines| (f64::from(lines) * UNITS_PER_NOTCH).round();
-        self.add(-units(x), units(y))
-    }
-
-    /// Forgets partial notches, for example when the pointer leaves the picture.
+    /// Forgets what waits, for example when the pointer leaves the picture.
     pub fn reset(&mut self) {
         *self = Self::default();
     }
+}
 
-    fn add(&mut self, horizontal: f64, vertical: f64) -> Notches {
-        Notches {
-            vertical: take_whole(&mut self.vertical, vertical),
-            horizontal: take_whole(&mut self.horizontal, horizontal),
-        }
+/// Recovers integer wheel parts only when they give back the original winit value.
+fn wheel_parts(lines: f32) -> f64 {
+    let parts = f64::from(lines) * NOTCH;
+    let nearest = parts.round();
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "compare at winit's precision"
+    )]
+    let recovered = (nearest / NOTCH) as f32;
+    if recovered.to_bits() == lines.to_bits() {
+        nearest
+    } else {
+        parts
     }
 }
 
-/// Adds wheel units and takes out as many whole notches as fit in a report.
-fn take_whole(pending: &mut f64, delta: f64) -> i8 {
-    // A reversal starts counting afresh instead of first paying back the other direction.
-    if pending.signum() != delta.signum() && delta != 0.0 {
-        *pending = 0.0;
-    }
-    *pending += delta;
-    let whole = (*pending / UNITS_PER_NOTCH)
-        .trunc()
-        .clamp(f64::from(i8::MIN), f64::from(i8::MAX));
-    *pending -= whole * UNITS_PER_NOTCH;
+/// Splits a large turn across as many reports as it needs.
+fn reports(up: f64, right: f64, fine: bool) -> impl Iterator<Item = ClientMessage> {
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "the value is a whole number clamped to the i8 range"
+        reason = "only complete steps go out"
     )]
-    let notches = whole as i8;
-    notches
+    let (mut up, mut right) = (up as i32, right as i32);
+    let (min, max) = if fine {
+        (i32::from(i16::MIN), i32::from(i16::MAX))
+    } else {
+        (i32::from(i8::MIN), i32::from(i8::MAX))
+    };
+    std::iter::from_fn(move || {
+        if up == 0 && right == 0 {
+            return None;
+        }
+        let vertical = up.clamp(min, max);
+        let horizontal = right.clamp(min, max);
+        up -= vertical;
+        right -= horizontal;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "clamped to the report range"
+        )]
+        let report = if fine {
+            ClientMessage::Scroll {
+                vertical: vertical as i16,
+                horizontal: horizontal as i16,
+            }
+        } else {
+            ClientMessage::Wheel {
+                vertical: vertical as i8,
+                horizontal: horizontal as i8,
+            }
+        };
+        Some(report)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use googletest::prelude::*;
+    use winit::dpi::PhysicalPosition;
 
-    /// Many small trackpad deltas add up to the notches their total distance is worth.
-    #[test]
-    fn small_deltas_accumulate_into_notches() {
-        let mut scroll = ScrollAccumulator::default();
-        let sent: i32 = (0..20)
-            .map(|_| i32::from(scroll.add_pixels(0.0, 6.0).vertical))
-            .sum();
-        // 20 deltas of 6 pixels are 120 pixels, three notches up.
-        assert_that!(sent, eq(3));
+    fn wheel(x: f32, y: f32) -> MouseScrollDelta {
+        MouseScrollDelta::LineDelta(x, y)
     }
 
-    /// Turning back discards the partial notch of the old direction.
-    #[test]
-    fn a_reversal_starts_afresh() {
-        let mut scroll = ScrollAccumulator::default();
-        assert_that!(scroll.add_pixels(0.0, 30.0).vertical, eq(0));
-        assert_that!(scroll.add_pixels(0.0, -40.0).vertical, eq(-1));
+    fn touchpad(x: f64, y: f64) -> MouseScrollDelta {
+        MouseScrollDelta::PixelDelta(PhysicalPosition::new(x, y))
     }
 
-    #[test]
-    fn unequal_wheel_steps_complete_a_notch_before_reversing() {
-        let mut scroll = ScrollAccumulator::default();
-        let small = 20.0 / 120.0;
-        let large = 100.0 / 120.0;
-        assert_that!(scroll.add_wheel(small, large), eq(Notches::default()));
-        assert_that!(
-            scroll.add_wheel(large, small),
-            eq(Notches {
-                vertical: 1,
-                horizontal: -1
-            })
+    /// Counts parts of a notch up and to the right.
+    fn distance(reports: impl Iterator<Item = ClientMessage>) -> (i32, i32) {
+        let (mut up, mut right) = (0, 0);
+        for report in reports {
+            match report {
+                ClientMessage::Wheel {
+                    vertical,
+                    horizontal,
+                } => {
+                    up += i32::from(vertical) * 120;
+                    right += i32::from(horizontal) * 120;
+                }
+                ClientMessage::Scroll {
+                    vertical,
+                    horizontal,
+                } => {
+                    up += i32::from(vertical);
+                    right += i32::from(horizontal);
+                }
+                _ => add_failure!("unexpected report {report:?}"),
+            }
+        }
+        (up, right)
+    }
+
+    /// The error stays below one step and the total travel never exceeds the hand's.
+    #[gtest]
+    fn a_target_scrolls_as_far_as_the_hand() {
+        for (fine, step) in [(false, 120.0), (true, 1.0)] {
+            let mut scroll = Scroll::default();
+            let (mut up, mut right) = (0.0, 0.0);
+            let (mut travel, mut sent) = (0.0, 0);
+            for (x, y) in [
+                (0.0, 40.0),
+                (0.0, -39.0),
+                (0.0, 6.25),
+                (0.0, 35.0),
+                (3.0, -20.5),
+                (-90.0, 0.25),
+                (0.0, 400.0),
+                (12.0, -399.0),
+                (0.0, -0.125),
+                (200.0, -80.0),
+            ] {
+                let (vertical, horizontal) = distance(scroll.add(touchpad(x, y), 1.0, fine));
+                up += y * 3.0 - f64::from(vertical);
+                right -= x * 3.0 + f64::from(horizontal);
+                travel += (x.abs() + y.abs()) * 3.0;
+                sent += vertical.abs() + horizontal.abs();
+                expect_that!(f64::from(sent), le(travel));
+                expect_that!(up.abs(), lt(step));
+                expect_that!(right.abs(), lt(step));
+            }
+        }
+    }
+
+    #[gtest]
+    fn a_dense_screen_scrolls_no_further() {
+        let mut scroll = Scroll::default();
+        expect_that!(
+            distance(scroll.add(touchpad(-8.0, 20.0), 2.0, true)),
+            eq((30, 12))
         );
-        assert_that!(scroll.add_wheel(-large, -small), eq(Notches::default()));
-        assert_that!(
-            scroll.add_wheel(-small, -large),
-            eq(Notches {
-                vertical: -1,
-                horizontal: 1
-            })
-        );
     }
 
-    /// Even movements smaller than one wheel unit count on a continuous axis.
-    #[test]
-    fn continuous_lines_keep_fractions_of_a_wheel_unit() {
-        let mut scroll = ScrollAccumulator::default();
-        let sent: i32 = (0..256)
-            .map(|_| i32::from(scroll.add_lines(0.0, 1.0 / 256.0).vertical))
-            .sum();
-        assert_that!(sent, eq(1));
-    }
-
-    /// Wheel lines pass through one to one, and horizontal scrolling flips to HID's sign.
-    #[test]
-    fn lines_map_one_to_one() {
-        let mut scroll = ScrollAccumulator::default();
-        assert_that!(
-            scroll.add_lines(1.0, -2.0),
-            eq(Notches {
+    #[gtest]
+    fn wheel_notches_leave_the_touchpad_remainder_alone() {
+        for (fine, pixels) in [(false, 10.0), (true, 0.25)] {
+            let mut scroll = Scroll::default();
+            expect_that!(
+                scroll.add(touchpad(-pixels, pixels), 1.0, fine).next(),
+                none()
+            );
+            let turned = ClientMessage::Wheel {
                 vertical: -2,
-                horizontal: -1
-            })
+                horizontal: -1,
+            };
+            expect_that!(
+                scroll.add(wheel(1.0, -2.0), 1.0, fine).collect::<Vec<_>>(),
+                eq(&[turned])
+            );
+            let rest = 40.0 - pixels;
+            expect_that!(
+                distance(scroll.add(touchpad(-rest, rest), 1.0, fine)),
+                eq((120, 120))
+            );
+        }
+    }
+
+    #[gtest]
+    fn a_wheel_turns_by_parts_of_a_notch() {
+        for parts in 1_u8..120 {
+            let first = f32::from(parts) / 120.0;
+            let rest = f32::from(120 - parts) / 120.0;
+            let mut scroll = Scroll::default();
+            let report = ClientMessage::Scroll {
+                vertical: i16::from(parts),
+                horizontal: 0,
+            };
+            expect_that!(
+                scroll.add(wheel(0.0, first), 1.0, true).next(),
+                some(eq(&report))
+            );
+            expect_that!(scroll.add(wheel(0.0, first), 1.0, false).next(), none());
+            expect_that!(
+                distance(scroll.add(wheel(0.0, rest), 1.0, false)),
+                eq((120, 0))
+            );
+        }
+    }
+
+    #[gtest]
+    fn fractional_wheel_turns_do_not_drift() {
+        for (fine, step) in [(false, NOTCH), (true, 1.0)] {
+            let mut scroll = Scroll::default();
+            let (mut turned, mut sent) = (0.0, 0);
+            for lines in [0.02_f32, -0.02] {
+                for _ in 0..3000 {
+                    let (up, _) = distance(scroll.add(wheel(0.0, lines), 1.0, fine));
+                    turned += f64::from(lines) * NOTCH;
+                    sent += up;
+                    assert_that!((turned - f64::from(sent)).abs(), lt(step));
+                }
+            }
+        }
+    }
+
+    #[gtest]
+    fn a_large_turn_goes_out_in_full_at_once() {
+        let mut scroll = Scroll::default();
+        for fine in [false, true] {
+            let reports = scroll.add(wheel(128.0, 128.0), 1.0, fine);
+            expect_that!(
+                reports.collect::<Vec<_>>(),
+                eq(&[
+                    ClientMessage::Wheel {
+                        vertical: 127,
+                        horizontal: -128
+                    },
+                    ClientMessage::Wheel {
+                        vertical: 1,
+                        horizontal: 0
+                    },
+                ])
+            );
+        }
+        let reports = scroll.add(touchpad(11_000.0, 11_000.0), 1.0, true);
+        expect_that!(
+            reports.collect::<Vec<_>>(),
+            eq(&[
+                ClientMessage::Scroll {
+                    vertical: 32767,
+                    horizontal: -32768
+                },
+                ClientMessage::Scroll {
+                    vertical: 233,
+                    horizontal: -232
+                },
+            ])
         );
+        expect_that!(scroll.add(touchpad(0.0, 0.0), 1.0, true).next(), none());
     }
 }

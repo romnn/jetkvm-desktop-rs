@@ -92,7 +92,7 @@ async fn main() -> eyre::Result<()> {
                 Some(Event::Ready) => {
                     if let Some(viewer) = &viewer {
                         // As the direct way, it is only used while it takes all input.
-                        let input = json!({"keyboard": true, "mouse": true});
+                        let input = json!({"keyboard": true, "mouse": true, "fineWheel": true});
                         let state = json!({"ready": true, "fps": rate, "guestInput": input});
                         viewer.notify("videoInputState", &state);
                     }

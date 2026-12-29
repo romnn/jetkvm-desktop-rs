@@ -23,7 +23,14 @@
   in the shape that it has on the Mac.
   It takes a newer OS Services than 1.0.0 there; an older one works as before.
 - On a Retina display, the pointer over the picture is as sharp as elsewhere.
-- On Wayland and Windows, a high-resolution mouse wheel no longer loses a notch when you turn it back.
+- **Scrolling glides on a computer that is connected directly,** with a touchpad and with a wheel that turns
+  in fine steps, also under Wayland, and the momentum that your system gives a touchpad comes along.
+  It takes a newer OS Services than 1.0.0 there; an older one, a JetKVM, and a Linux desktop on X11 scroll in
+  whole steps as before.
+- Scrolling no longer pauses and jumps on long-distance connections, and waiting scrolls still add up.
+- With X11, a wheel that reports its steps as buttons no longer scrolls twice as far.
+- On Windows, a touch that the system takes back, as for a gesture of its own, no longer leaves a finger down in
+  the side window.
 - The picture no longer stutters while the mouse moves, which on X11 with an NVIDIA card showed only every fourth one.
 - **Starts on more computers with Linux:** where Vulkan cannot draw into the window, or only with the processor,
   the viewer tries OpenGL on the graphics card and says what it needs if neither driver works.

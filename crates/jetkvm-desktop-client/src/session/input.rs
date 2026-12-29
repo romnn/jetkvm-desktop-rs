@@ -65,8 +65,8 @@ struct Waiting {
     open: bool,
     /// Whether a report found the queue full, which ends the session.
     overflowed: bool,
-    /// The buttons the last pointer report admitted leaves held.
-    buttons: MouseButtons,
+    /// What the reports SCTP has taken leave held on the target.
+    delivered: InputState,
     /// The ordinary keys the app holds after the reports admitted, and when it pressed each.
     keys: HashMap<KeyUsage, Instant>,
     /// Up to when the app last said that it sent every key release.
@@ -87,6 +87,15 @@ struct Queued {
     motion: bool,
 }
 
+impl Queued {
+    fn is_scroll(&self) -> bool {
+        matches!(
+            self.message,
+            ClientMessage::Wheel { .. } | ClientMessage::Scroll { .. }
+        )
+    }
+}
+
 impl Waiting {
     /// Queues or merges the `message` made at `now`, or refuses it when the queue is full; returns
     /// whether the session's task has something new to act on.
@@ -96,10 +105,23 @@ impl Waiting {
             return false;
         }
         let motion = match &message {
-            ClientMessage::Pointer { buttons, .. } => {
-                let motion = *buttons == self.buttons;
-                self.buttons = *buttons;
-                motion
+            ClientMessage::Pointer { x, y, buttons } => {
+                let previous = self
+                    .reports
+                    .iter()
+                    .rev()
+                    .find_map(|q| match q.message {
+                        ClientMessage::Pointer { x, y, buttons } => Some((x, y, buttons)),
+                        _ => None,
+                    })
+                    .or(self.delivered.pointer);
+                // macOS repeats the position with each scroll, even while the last one waits.
+                if self.reports.back().is_some_and(Queued::is_scroll)
+                    && previous == Some((*x, *y, *buttons))
+                {
+                    return false;
+                }
+                previous.map(|(_, _, held)| held).unwrap_or_default() == *buttons
             }
             _ => false,
         };
@@ -108,23 +130,19 @@ impl Waiting {
         true
     }
 
-    /// Queues `message`, or merges a `motion` into the one that waits last.
+    /// Queues `message`, or merges a `motion` or a scroll into the one that waits last.
     fn queue(&mut self, message: ClientMessage, motion: bool) {
-        if motion
-            && let ClientMessage::Pointer { x, y, .. } = message
-            && let Some(Queued {
-                message:
-                    ClientMessage::Pointer {
-                        x: last_x,
-                        y: last_y,
-                        ..
-                    },
-                motion: true,
-            }) = self.reports.back_mut()
-        {
-            *last_x = x;
-            *last_y = y;
-        } else if self.reports.len() >= QUEUE_LIMIT {
+        if let Some(last) = self.reports.back_mut() {
+            if motion && last.motion {
+                last.message = message;
+                return;
+            }
+            if let Some(sum) = add_scrolls(&last.message, &message) {
+                last.message = sum;
+                return;
+            }
+        }
+        if self.reports.len() >= QUEUE_LIMIT {
             self.open = false;
             self.overflowed = true;
         } else {
@@ -144,6 +162,41 @@ impl Waiting {
     }
 }
 
+/// Combines adjacent scrolls of the same kind if both axes fit in one report.
+fn add_scrolls(last: &ClientMessage, next: &ClientMessage) -> Option<ClientMessage> {
+    use ClientMessage::{Scroll, Wheel};
+
+    match (last, next) {
+        (
+            Wheel {
+                vertical,
+                horizontal,
+            },
+            Wheel {
+                vertical: up,
+                horizontal: right,
+            },
+        ) => Some(Wheel {
+            vertical: vertical.checked_add(*up)?,
+            horizontal: horizontal.checked_add(*right)?,
+        }),
+        (
+            Scroll {
+                vertical,
+                horizontal,
+            },
+            Scroll {
+                vertical: up,
+                horizontal: right,
+            },
+        ) => Some(Scroll {
+            vertical: vertical.checked_add(*up)?,
+            horizontal: horizontal.checked_add(*right)?,
+        }),
+        _ => None,
+    }
+}
+
 /// The queue overflowed: the device has stopped taking input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("the device stopped taking input: {QUEUE_LIMIT} reports wait")]
@@ -151,12 +204,11 @@ pub(super) struct Backlog;
 
 /// What the target holds after the reports SCTP has taken.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct InputState {
+struct InputState {
     /// The ordinary keys, and when SCTP took the last press of each.
     keys: HashMap<KeyUsage, Instant>,
     modifiers: Modifiers,
-    buttons: MouseButtons,
-    position: Option<(AbsoluteCoordinate, AbsoluteCoordinate)>,
+    pointer: Option<(AbsoluteCoordinate, AbsoluteCoordinate, MouseButtons)>,
 }
 
 /// The usages of the eight modifier keys, from left control to right GUI, in the order of
@@ -178,8 +230,9 @@ impl HidQueue {
     /// Queues `message` after the reports already waiting, once the HID handshake opened
     /// the queue; earlier reports are dropped, as the device would ignore them.
     ///
-    /// A pointer move that keeps the buttons as they are replaces such a move waiting at
-    /// the end of the queue; every other report, button changes included, keeps its place.
+    /// A repeated position leaves waiting scrolls adjacent.
+    /// Adjacent moves with unchanged buttons keep only the latest position.
+    /// Adjacent scrolls of the same kind add up, and all other reports keep their place.
     /// A report that finds the queue full is dropped and ends the session.
     pub(super) fn admit(&self, message: ClientMessage) {
         if self.waiting.lock().admit(message, Instant::now()) {
@@ -234,7 +287,7 @@ impl HidQueue {
     /// The target lets go of an ordinary key that the app has neither pressed nor confirmed for
     /// [`HOLD_LIMIT`], and it is pressed again too once the app confirms it.
     /// A modifier stays down until its release, as it repeats nothing.
-    pub(super) fn keep_alive(&self, delivered: &InputState, now: Instant) {
+    pub(super) fn keep_alive(&self, now: Instant) {
         let mut waiting = self.waiting.lock();
         // Another key that the app pressed since says nothing of this one, whose release can come next.
         let counts_as_held = |pressed: Instant| {
@@ -243,7 +296,7 @@ impl HidQueue {
         };
         let mut reports = Vec::new();
         for (&key, &pressed_here) in &waiting.keys {
-            let pressed_there = delivered.keys.get(&key);
+            let pressed_there = waiting.delivered.keys.get(&key);
             if counts_as_held(pressed_here) {
                 let is_down = pressed_there.is_some() && waiting.reported.contains(&key);
                 let last_press = *pressed_there.unwrap_or(&pressed_here);
@@ -278,17 +331,15 @@ impl HidQueue {
         self.waiting.lock().open = false;
     }
 
-    /// Hands waiting reports to `write` in order until it refuses one or a move must still wait at `now`,
-    /// and returns whether any was taken.
+    /// Hands reports to `write` in order and returns whether it took any.
     ///
-    /// `delivered` advances with each report `write` takes.
+    /// Stops at the first refusal or when a lone pointer move is not due yet.
     ///
     /// # Errors
     ///
     /// Returns the error of `write`, leaving the refused report first in the queue.
     pub(super) fn flush<E>(
         &self,
-        delivered: &mut InputState,
         now: Instant,
         mut write: impl FnMut(&[u8]) -> Result<bool, E>,
     ) -> Result<bool, E> {
@@ -311,7 +362,7 @@ impl HidQueue {
                 if matches!(message, ClientMessage::Pointer { .. }) {
                     waiting.pointer_sent = Some(now);
                 }
-                delivered.apply(&message, now);
+                waiting.delivered.apply(&message, now);
             }
             any_taken = true;
         }
@@ -328,32 +379,26 @@ impl HidQueue {
         self.waiting.lock().reports.is_empty()
     }
 
-    /// Replaces the waiting reports with ones that release every key and button
-    /// `delivered` says the target holds.
+    /// Replaces waiting reports with releases for every key and button the target holds.
     ///
     /// Waiting reports have not reached the target, so dropping them leaves nothing held.
-    pub(super) fn release_all(&self, delivered: &InputState) {
-        let InputState {
-            keys,
-            modifiers,
-            buttons,
-            position,
-        } = delivered;
-        let keyboard = (!keys.is_empty() || *modifiers != Modifiers::default()).then(|| {
-            ClientMessage::KeyboardReport {
-                modifiers: Modifiers::default(),
-                keys: Vec::new(),
-            }
-        });
-        let pointer = (*buttons != MouseButtons::default()).then(|| {
-            let (x, y) = position.unwrap_or_default();
-            ClientMessage::Pointer {
+    pub(super) fn release_all(&self) {
+        let mut waiting = self.waiting.lock();
+        let held = &waiting.delivered;
+        let keyboard =
+            (!held.keys.is_empty() || held.modifiers != Modifiers::default()).then(|| {
+                ClientMessage::KeyboardReport {
+                    modifiers: Modifiers::default(),
+                    keys: Vec::new(),
+                }
+            });
+        let pointer = held.pointer.and_then(|(x, y, buttons)| {
+            (buttons != MouseButtons::default()).then_some(ClientMessage::Pointer {
                 x,
                 y,
                 buttons: MouseButtons::default(),
-            }
+            })
         });
-        let mut waiting = self.waiting.lock();
         waiting.reports = keyboard
             .into_iter()
             .chain(pointer)
@@ -362,7 +407,6 @@ impl HidQueue {
                 motion: false,
             })
             .collect();
-        waiting.buttons = MouseButtons::default();
         waiting.keys.clear();
     }
 }
@@ -405,12 +449,12 @@ impl InputState {
             }
             ClientMessage::KeyboardReport { modifiers, .. } => self.modifiers = *modifiers,
             ClientMessage::Pointer { x, y, buttons } => {
-                self.buttons = *buttons;
-                self.position = Some((*x, *y));
+                self.pointer = Some((*x, *y, *buttons));
             }
             ClientMessage::Handshake
             | ClientMessage::KeypressKeepAlive
             | ClientMessage::Wheel { .. }
+            | ClientMessage::Scroll { .. }
             | ClientMessage::TypeText { .. } => {}
         }
     }
@@ -430,25 +474,145 @@ mod tests {
     }
 
     /// Returns a queue the HID handshake opened, with the handshake already taken by SCTP.
-    fn open_queue(kind: Kind, delivered: &mut InputState) -> HidQueue {
+    fn open_queue(kind: Kind) -> HidQueue {
         let queue = HidQueue::new(kind);
         queue.push_front(ClientMessage::Handshake);
         queue.open();
         let result: Result<bool, std::convert::Infallible> =
-            queue.flush(delivered, Instant::now(), |_| Ok(true));
+            queue.flush(Instant::now(), |_| Ok(true));
         assert_that!(result, ok(eq(true)));
         queue
     }
 
-    /// Returns every waiting report, as SCTP would take them.
-    fn take_all(queue: &HidQueue, delivered: &mut InputState, now: Instant) -> Vec<Vec<u8>> {
+    /// Returns the reports sent at `now` when SCTP accepts every write.
+    fn take_all(queue: &HidQueue, now: Instant) -> Vec<Vec<u8>> {
         let mut sent = Vec::new();
-        let result: Result<bool, std::convert::Infallible> = queue.flush(delivered, now, |bytes| {
+        let result: Result<bool, std::convert::Infallible> = queue.flush(now, |bytes| {
             sent.push(bytes.to_vec());
             Ok(true)
         });
         assert_that!(result, ok(anything()));
         sent
+    }
+
+    #[gtest]
+    fn a_burst_of_pointer_moves_and_scrolls_goes_out_in_one_flush() {
+        let queue = open_queue(Kind::Computer);
+        for step in 0..16 {
+            queue.admit(pointer(
+                f64::from(step) / 16.0,
+                0.2,
+                MouseButtons::default(),
+            ));
+            queue.admit(ClientMessage::Scroll {
+                vertical: 3,
+                horizontal: 0,
+            });
+        }
+        expect_that!(take_all(&queue, Instant::now()), len(eq(32)));
+    }
+
+    /// Repeated positions between scrolls on a Mac must leave those scrolls adjacent.
+    #[gtest]
+    fn waiting_scrolls_add_up() {
+        let queue = open_queue(Kind::Computer);
+        let scroll = |vertical, horizontal| ClientMessage::Scroll {
+            vertical,
+            horizontal,
+        };
+        let up = MouseButtons::default();
+        let down = up.with(MouseButtons::PRIMARY, true);
+        let start = pointer(0.1, 0.2, up);
+        let now = Instant::now();
+        queue.admit(start.clone());
+        queue.admit(scroll(3, 0));
+        // SCTP takes the position but refuses the scroll.
+        let result: Result<bool, std::convert::Infallible> =
+            queue.flush(now, |bytes| Ok(bytes == start.encode()));
+        assert_that!(result, ok(eq(true)));
+        for _ in 1..QUEUE_LIMIT * 2 {
+            queue.admit(start.clone());
+            queue.admit(scroll(3, 0));
+        }
+        queue.admit(scroll(-1000, 7));
+        expect_that!(take_all(&queue, now), eq(&[scroll(536, 7).encode()]));
+
+        // After a display wakes, even the same position must go out again.
+        queue.admit(start.clone());
+        queue.admit(scroll(3, 0));
+        queue.admit(start.clone());
+        queue.admit(scroll(3, 0));
+        queue.admit(pointer(0.3, 0.2, up));
+        queue.admit(scroll(5, 0));
+        queue.admit(pointer(0.3, 0.2, down));
+        queue.admit(scroll(6, 0));
+        queue.admit(pointer(0.3, 0.2, up));
+        queue.admit(scroll(7, 0));
+        queue.admit(keypress(KeyUsage(0x04), true));
+        queue.admit(scroll(5, 0));
+        queue.admit(scroll(i16::MAX, 0));
+        assert_that!(queue.check(), ok(eq(())));
+        expect_that!(
+            take_all(&queue, now),
+            eq(&[
+                start.encode(),
+                scroll(6, 0).encode(),
+                pointer(0.3, 0.2, up).encode(),
+                scroll(5, 0).encode(),
+                pointer(0.3, 0.2, down).encode(),
+                scroll(6, 0).encode(),
+                pointer(0.3, 0.2, up).encode(),
+                scroll(7, 0).encode(),
+                keypress(KeyUsage(0x04), true).encode(),
+                scroll(5, 0).encode(),
+                scroll(i16::MAX, 0).encode(),
+            ])
+        );
+    }
+
+    /// As soon as SCTP takes a report it goes out, and only the rest add up.
+    #[gtest]
+    fn wheel_turns_add_up_while_sctp_is_full() {
+        let queue = open_queue(Kind::Computer);
+        let wheel = |vertical, horizontal| ClientMessage::Wheel {
+            vertical,
+            horizontal,
+        };
+        let here = pointer(0.0, 0.0, MouseButtons::default());
+        let now = Instant::now();
+        queue.admit(here.clone());
+        queue.admit(wheel(1, -1));
+        expect_that!(
+            take_all(&queue, now),
+            eq(&[here.encode(), wheel(1, -1).encode()])
+        );
+
+        queue.admit(here.clone());
+        queue.admit(wheel(1, -1));
+        let result: Result<bool, std::convert::Infallible> = queue.flush(now, |_| Ok(false));
+        assert_that!(result, ok(eq(false)));
+        for _ in 1..300 {
+            queue.admit(wheel(1, -1));
+        }
+        queue.admit(wheel(-1, 0));
+        let fine = ClientMessage::Scroll {
+            vertical: 1,
+            horizontal: 0,
+        };
+        queue.admit(fine.clone());
+        queue.admit(wheel(1, 0));
+        assert_that!(queue.check(), ok(eq(())));
+        expect_that!(
+            take_all(&queue, now),
+            eq(&[
+                here.encode(),
+                wheel(127, -127).encode(),
+                wheel(127, -127).encode(),
+                wheel(45, -46).encode(),
+                fine.encode(),
+                wheel(1, 0).encode(),
+            ])
+        );
     }
 
     /// A press, a drag, a release and a hover reach the target where they happened: the
@@ -457,8 +621,7 @@ mod tests {
     fn button_changes_keep_their_place_and_position() {
         let up = MouseButtons::default();
         let down = up.with(MouseButtons::PRIMARY, true);
-        let mut delivered = InputState::default();
-        let queue = open_queue(Kind::JetKvm, &mut delivered);
+        let queue = open_queue(Kind::JetKvm);
 
         // Down at A, then moves to B and C with the button held
         queue.admit(pointer(0.1, 0.1, down));
@@ -473,7 +636,7 @@ mod tests {
         // and the drag went out at once because the release followed it.
         let now = Instant::now();
         assert_that!(
-            take_all(&queue, &mut delivered, now),
+            take_all(&queue, now),
             eq(&vec![
                 pointer(0.1, 0.1, down).encode(),
                 pointer(0.3, 0.3, down).encode(),
@@ -482,13 +645,10 @@ mod tests {
         );
         // The hover waits one interval behind the release, and then nothing is left to send.
         assert_that!(
-            take_all(&queue, &mut delivered, now + JETKVM_MOTION_INTERVAL),
+            take_all(&queue, now + JETKVM_MOTION_INTERVAL),
             eq(&vec![pointer(0.5, 0.5, up).encode()])
         );
-        assert_that!(
-            take_all(&queue, &mut delivered, now + JETKVM_MOTION_INTERVAL),
-            is_empty()
-        );
+        assert_that!(take_all(&queue, now + JETKVM_MOTION_INTERVAL), is_empty());
     }
 
     /// Moves go out at most once per interval, each the newest position, while a button
@@ -501,14 +661,13 @@ mod tests {
         ] {
             let up = MouseButtons::default();
             let down = up.with(MouseButtons::PRIMARY, true);
-            let mut delivered = InputState::default();
-            let queue = open_queue(kind, &mut delivered);
+            let queue = open_queue(kind);
             let start = Instant::now();
 
             // The first move goes at once.
             queue.admit(pointer(0.1, 0.1, up));
             assert_that!(
-                take_all(&queue, &mut delivered, start),
+                take_all(&queue, start),
                 eq(&vec![pointer(0.1, 0.1, up).encode()])
             );
 
@@ -516,18 +675,17 @@ mod tests {
             queue.admit(pointer(0.2, 0.2, up));
             queue.admit(pointer(0.3, 0.3, up));
             let soon = start + interval / 2;
-            assert_that!(take_all(&queue, &mut delivered, soon), is_empty());
+            assert_that!(take_all(&queue, soon), is_empty());
             assert_that!(queue.held_until(), some(eq(start + interval)));
 
             // Refused by SCTP when it is due, the held move waits for SCTP, without a wake-up of its
             // own that would spin the session; once SCTP takes it, it goes out.
             let next = start + interval;
-            let result: Result<bool, std::convert::Infallible> =
-                queue.flush(&mut delivered, next, |_| Ok(false));
+            let result: Result<bool, std::convert::Infallible> = queue.flush(next, |_| Ok(false));
             assert_that!(result, ok(eq(false)));
             assert_that!(queue.held_until(), none());
             assert_that!(
-                take_all(&queue, &mut delivered, next),
+                take_all(&queue, next),
                 eq(&vec![pointer(0.3, 0.3, up).encode()])
             );
 
@@ -535,7 +693,7 @@ mod tests {
             queue.admit(pointer(0.4, 0.4, up));
             queue.admit(pointer(0.4, 0.4, down));
             assert_that!(
-                take_all(&queue, &mut delivered, next + Duration::from_millis(1)),
+                take_all(&queue, next + Duration::from_millis(1)),
                 eq(&vec![
                     pointer(0.4, 0.4, up).encode(),
                     pointer(0.4, 0.4, down).encode(),
@@ -550,10 +708,7 @@ mod tests {
     fn reports_before_the_handshake_are_dropped() {
         let queue = HidQueue::new(Kind::JetKvm);
         queue.admit(ClientMessage::KeypressKeepAlive);
-        assert_that!(
-            take_all(&queue, &mut InputState::default(), Instant::now()),
-            is_empty()
-        );
+        assert_that!(take_all(&queue, Instant::now()), is_empty());
     }
 
     /// A button the target holds is released at the last delivered position when the
@@ -562,8 +717,7 @@ mod tests {
     fn release_all_releases_what_the_target_holds() {
         let up = MouseButtons::default();
         let down = up.with(MouseButtons::PRIMARY, true);
-        let mut delivered = InputState::default();
-        let queue = open_queue(Kind::JetKvm, &mut delivered);
+        let queue = open_queue(Kind::JetKvm);
         queue.admit(pointer(0.25, 0.75, down));
         queue.admit(ClientMessage::Keypress {
             key: KeyUsage(0xE1),
@@ -573,19 +727,18 @@ mod tests {
         // SCTP takes only the press; the shift press stays queued.
         let mut room = 1;
         let now = Instant::now();
-        let result: Result<bool, std::convert::Infallible> =
-            queue.flush(&mut delivered, now, |_| {
-                let accepted = room > 0;
-                room -= 1;
-                Ok(accepted)
-            });
+        let result: Result<bool, std::convert::Infallible> = queue.flush(now, |_| {
+            let accepted = room > 0;
+            room -= 1;
+            Ok(accepted)
+        });
         assert_that!(result, ok(eq(true)));
 
         queue.close();
-        queue.release_all(&delivered);
+        queue.release_all();
         // The undelivered shift press is gone, so only the button needs releasing.
         assert_that!(
-            take_all(&queue, &mut delivered, now),
+            take_all(&queue, now),
             eq(&vec![pointer(0.25, 0.75, up).encode()])
         );
     }
@@ -594,29 +747,27 @@ mod tests {
     /// only what was taken.
     #[test]
     fn refused_reports_stay_queued() {
-        let mut delivered = InputState::default();
-        let queue = open_queue(Kind::JetKvm, &mut delivered);
+        let queue = open_queue(Kind::JetKvm);
         queue.admit(ClientMessage::Keypress {
             key: KeyUsage(0x04),
             pressed: true,
         });
         let now = Instant::now();
-        let result: Result<bool, &str> = queue.flush(&mut delivered, now, |_| Err("broken"));
+        let result: Result<bool, &str> = queue.flush(now, |_| Err("broken"));
         assert_that!(result, err(eq("broken")));
-        assert_that!(delivered.keys, is_empty());
+        assert_that!(queue.waiting.lock().delivered.keys, is_empty());
 
         // The next flush sends the refused press, and only then does the target hold it.
-        let result: Result<bool, &str> = queue.flush(&mut delivered, now, |_| Ok(true));
+        let result: Result<bool, &str> = queue.flush(now, |_| Ok(true));
         assert_that!(result, ok(eq(true)));
-        assert_that!(delivered.keys, len(eq(1)));
+        assert_that!(queue.waiting.lock().delivered.keys, len(eq(1)));
     }
 
     /// A report that finds the queue full is dropped and ends the session, instead of the
     /// queue growing.
     #[test]
     fn a_full_queue_ends_the_session() {
-        let mut delivered = InputState::default();
-        let queue = open_queue(Kind::JetKvm, &mut delivered);
+        let queue = open_queue(Kind::JetKvm);
         for _ in 0..QUEUE_LIMIT {
             queue.admit(ClientMessage::KeypressKeepAlive);
         }
@@ -624,10 +775,7 @@ mod tests {
 
         queue.admit(ClientMessage::KeypressKeepAlive);
         assert_that!(queue.check(), err(eq(Backlog)));
-        assert_that!(
-            take_all(&queue, &mut delivered, Instant::now()),
-            len(eq(QUEUE_LIMIT))
-        );
+        assert_that!(take_all(&queue, Instant::now()), len(eq(QUEUE_LIMIT)));
     }
 
     /// Returns the press or release of the `key`.
@@ -636,15 +784,10 @@ mod tests {
     }
 
     /// Returns what goes out at the interval at which held keys are kept down, `after` the `start`.
-    fn kept_alive(
-        queue: &HidQueue,
-        delivered: &mut InputState,
-        start: Instant,
-        after: Duration,
-    ) -> Vec<Vec<u8>> {
+    fn kept_alive(queue: &HidQueue, start: Instant, after: Duration) -> Vec<Vec<u8>> {
         let now = start + after;
-        queue.keep_alive(delivered, now);
-        take_all(queue, delivered, now)
+        queue.keep_alive(now);
+        take_all(queue, now)
     }
 
     /// A held key the device let go of is pressed again once the target would repeat it, while a key
@@ -653,25 +796,24 @@ mod tests {
     fn a_key_the_device_let_go_of_is_pressed_again() {
         let [lost, held] = [0x04, 0x05].map(KeyUsage);
         let keep_alive = ClientMessage::KeypressKeepAlive.encode();
-        let mut delivered = InputState::default();
-        let queue = open_queue(Kind::JetKvm, &mut delivered);
+        let queue = open_queue(Kind::JetKvm);
         queue.admit(keypress(lost, true));
         queue.admit(keypress(held, true));
         let start = Instant::now();
-        take_all(&queue, &mut delivered, start);
+        take_all(&queue, start);
         queue.set_reported(vec![held]);
 
         // A tap may still end, which must not type twice.
         let tap = Duration::from_millis(200);
         queue.confirm_keys(start + tap);
         assert_that!(
-            kept_alive(&queue, &mut delivered, start, tap),
+            kept_alive(&queue, start, tap),
             eq(&vec![keep_alive.clone()])
         );
 
         queue.confirm_keys(start + REPEAT_DELAY);
         assert_that!(
-            kept_alive(&queue, &mut delivered, start, REPEAT_DELAY),
+            kept_alive(&queue, start, REPEAT_DELAY),
             eq(&vec![keypress(lost, true).encode(), keep_alive])
         );
     }
@@ -686,44 +828,37 @@ mod tests {
         let [key, shift] = [0x04, 0xE1].map(KeyUsage);
         let millis = Duration::from_millis;
         for still_held in [true, false] {
-            let mut delivered = InputState::default();
-            let queue = open_queue(Kind::JetKvm, &mut delivered);
+            let queue = open_queue(Kind::JetKvm);
             queue.admit(keypress(shift, true));
             queue.admit(keypress(key, true));
             let start = Instant::now();
             // A busy computer may have pressed them long before.
             queue.confirm_keys(start);
-            take_all(&queue, &mut delivered, start);
+            take_all(&queue, start);
             queue.set_reported(vec![key]);
 
             // A short stop, as when the window changes its size, lets go of nothing.
             for after in [50, 100, 150].map(millis) {
                 assert_that!(
-                    kept_alive(&queue, &mut delivered, start, after),
+                    kept_alive(&queue, start, after),
                     eq(&vec![ClientMessage::KeypressKeepAlive.encode()])
                 );
             }
             // Longer, and nothing says that the key is held.
             assert_that!(
-                kept_alive(&queue, &mut delivered, start, millis(200)),
+                kept_alive(&queue, start, millis(200)),
                 eq(&vec![keypress(key, false).encode()])
             );
             queue.set_reported(Vec::new());
-            assert_that!(
-                kept_alive(&queue, &mut delivered, start, millis(600)),
-                is_empty()
-            );
+            assert_that!(kept_alive(&queue, start, millis(600)), is_empty());
 
             // What the app did just before it stood still was not the last that happened.
             queue.confirm_keys(start + millis(10));
-            assert_that!(
-                kept_alive(&queue, &mut delivered, start, millis(650)),
-                is_empty()
-            );
+            assert_that!(kept_alive(&queue, start, millis(650)), is_empty());
             if still_held {
                 queue.confirm_keys(start + millis(660));
                 assert_that!(
-                    kept_alive(&queue, &mut delivered, start, millis(700)),
+                    kept_alive(&queue, start, millis(700)),
                     eq(&vec![
                         keypress(key, true).encode(),
                         ClientMessage::KeypressKeepAlive.encode()
@@ -732,7 +867,7 @@ mod tests {
             } else {
                 queue.admit(keypress(key, false));
                 assert_that!(
-                    take_all(&queue, &mut delivered, start + millis(660)),
+                    take_all(&queue, start + millis(660)),
                     eq(&vec![keypress(key, false).encode()])
                 );
                 assert_that!(queue.keys_held(), eq(false));
@@ -753,17 +888,16 @@ mod tests {
             ),
             (keypress(shift, false), Vec::new()),
         ] {
-            let mut delivered = InputState::default();
-            let queue = open_queue(Kind::JetKvm, &mut delivered);
+            let queue = open_queue(Kind::JetKvm);
             let start = Instant::now();
             let admit = |message, after| {
                 queue.waiting.lock().admit(message, start + millis(after));
             };
             admit(keypress(shift, true), 0);
             admit(keypress(first, true), 0);
-            take_all(&queue, &mut delivered, start);
+            take_all(&queue, start);
             assert_that!(
-                kept_alive(&queue, &mut delivered, start, millis(200)),
+                kept_alive(&queue, start, millis(200)),
                 eq(&vec![keypress(first, false).encode()])
             );
 
@@ -771,18 +905,12 @@ mod tests {
             admit(other.clone(), 900);
             let mut expected = vec![other.encode()];
             expected.extend(kept.clone());
-            assert_that!(
-                kept_alive(&queue, &mut delivered, start, millis(910)),
-                eq(&expected)
-            );
+            assert_that!(kept_alive(&queue, start, millis(910)), eq(&expected));
             admit(keypress(first, false), 920);
             queue.confirm_keys(start + millis(900));
             let mut expected = vec![keypress(first, false).encode()];
             expected.extend(kept);
-            assert_that!(
-                kept_alive(&queue, &mut delivered, start, millis(930)),
-                eq(&expected)
-            );
+            assert_that!(kept_alive(&queue, start, millis(930)), eq(&expected));
         }
     }
 }

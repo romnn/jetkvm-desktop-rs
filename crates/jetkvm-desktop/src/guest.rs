@@ -136,6 +136,7 @@ pub fn input_problem(input: GuestInput) -> Option<Problem> {
         GuestInput {
             keyboard: true,
             mouse: true,
+            ..
         } => None,
         GuestInput { keyboard: true, .. } => Some(Problem {
             reason: "The mouse does not work on this display. On Linux, OS Services cannot move it \
