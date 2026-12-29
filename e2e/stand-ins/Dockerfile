@@ -30,6 +30,36 @@ FROM base AS airplay
 RUN mkdir -p /run/dbus && apt-get -qq install --no-install-recommends avahi-daemon dbus gstreamer1.0-libav \
     gstreamer1.0-plugins-bad gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-x uxplay
 
+# Only `task stand-in:cast-receiver` builds Open Screen, whose sources and tools take about 8 GB.
+FROM base AS openscreen
+RUN apt-get -qq install --no-install-recommends bzip2 ca-certificates curl file g++ git libavcodec-dev \
+    libavformat-dev libavutil-dev libsdl2-dev libswresample-dev libswscale-dev lsb-release pkg-config python3 xz-utils
+WORKDIR /build
+ENV PATH="/build/depot_tools:${PATH}" DEPOT_TOOLS_UPDATE=0
+RUN git clone --quiet --revision=f16280dcfa3b87960a46ddd57f019f0f6a66c683 \
+        https://chromium.googlesource.com/chromium/tools/depot_tools.git \
+    && ensure_bootstrap \
+    && gclient config --name openscreen https://chromium.googlesource.com/openscreen \
+    && gclient sync --no-history --shallow --revision dd93959109fdb354d6dc247a5a3fe988344c5fb6
+WORKDIR /build/openscreen
+# Without both libraries the receiver accepts a stream but never draws a picture.
+RUN buildtools/linux64/gn gen out --args='is_debug=false symbol_level=0 use_sysroot=false \
+        treat_warnings_as_errors=false have_ffmpeg=true have_libsdl2=true \
+        ffmpeg_include_dirs=["/usr/include/x86_64-linux-gnu"] ffmpeg_lib_dirs=["/usr/lib/x86_64-linux-gnu"] \
+        libsdl2_include_dirs=["/usr/include", "/usr/include/SDL2"]' \
+    && python3 tools/licenses/licenses.py license_file --format notice --gn-out-dir out \
+        --gn-target //cast/standalone_receiver:cast_receiver \
+        --extra-third-party-dirs '["third_party/boringssl/src/third_party/fiat"]' NOTICE \
+    && third_party/ninja/ninja -C out -j 7 cast_receiver
+
+FROM scratch AS cast-receiver
+COPY --from=openscreen /build/openscreen/out/cast_receiver /usr/local/bin/
+COPY --from=openscreen /build/openscreen/NOTICE /usr/share/doc/cast_receiver/
+
+FROM base AS google-cast
+RUN mkdir -p /run/dbus && apt-get -qq install --no-install-recommends avahi-daemon avahi-utils dbus libsdl2-2.0-0
+COPY --from=receiver /usr/ /usr/
+
 # What the viewer takes from the computer it runs on.
 FROM base AS viewer
 RUN apt-get -qq install --no-install-recommends libx11-xcb1 libxcursor1 libxi6 libxkbcommon-x11-0 libxrandr2 \

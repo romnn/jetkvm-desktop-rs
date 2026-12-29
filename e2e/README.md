@@ -76,12 +76,12 @@ the program on it said, and `others.log` what the other computers said.
 | --- | --- | --- |
 | `moonlight` | a TV with the Moonlight app, which is Moonlight for Linux | |
 | `airplay` | a TV with AirPlay that insists on FairPlay, which is [UxPlay](https://github.com/FDH2/UxPlay) | |
+| [`google-cast`](#google-cast) | a TV with Google Cast running Chromium's [Open Screen receiver](https://chromium.googlesource.com/openscreen/+/HEAD/cast/docs/USING.md) | |
 | `tailnet` | Tailscale's server, which is [Headscale](https://headscale.net), and a computer named `office` in its tailnet | `Tailscale · local` above the way to `office` |
 
 - **They need** an x86-64 Linux whose glibc is not newer than that of Ubuntu 26.04, [what the viewer is built
   with](../docs/content/docs/getting-started/install.md#build-from-source), and Docker 28 or newer with Compose.
-  `moonlight` and `airplay` need its macvlan networks, which not every rootless Docker has, and `tailnet` needs
-  `/dev/net/tun`.
+  The TVs need its macvlan networks, which not every rootless Docker has, and `tailnet` needs `/dev/net/tun`.
 - **While they run, they reach nothing:** neither the internet nor your network nor your computer.
   Their screens and sound are their own, and the tailnet needs no account.
   Only building them fetches something, each of a fixed version.
@@ -90,7 +90,24 @@ the program on it said, and `others.log` what the other computers said.
 - **`airplay` tries only the way with FairPlay,** for which it builds the viewer's crate with the `fairplay`
   feature that no release has.
   Unlike an Apple TV, UxPlay takes no stream without it.
-- **Google Cast has none yet,** as Chromium's own receiver has to be compiled first.
+
+### Google Cast
+
+Build the receiver once with Docker Buildx.
+This takes about 8 GB of disk space and can take over ten minutes.
+For rootless Docker, select the daemon in the shell that runs both commands.
+Docker does not read `DOCKER_HOST` from Cargo's configuration.
+
+```sh
+task stand-in:cast-receiver
+task stand-in -- google-cast
+```
+
+The first command saves just `cast_receiver` and its licence notices in `target/stand-ins/cast-receiver`.
+Run it again when the Open Screen revision in [the Dockerfile](stand-ins/Dockerfile) changes or after
+removing `target`.
+The second command builds the TV from that folder and plays the H.264 clip on the TV's own screen.
+The TV generates a fresh key and certificate each time and announces itself through Avahi on the isolated network.
 
 ## Rules for a check
 
