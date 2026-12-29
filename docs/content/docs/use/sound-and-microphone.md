@@ -168,7 +168,7 @@ It refuses:
 
 - a USB microphone that may be a JetKVM's, which would send your voice in circles
 - one that it cannot identify.
-  On some Windows laptops, that is a USB headset, because Intel's driver does not say what it is.
+  On some Windows laptops, Intel Smart Sound reports the controller alone and Windows cannot identify the USB headset behind it.
 - on Linux, a source that repeats what your computer plays
 
 Your system has to allow it too:

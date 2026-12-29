@@ -60,8 +60,7 @@
   Statistics.
 - `jetkvm-desktop machine terminal` through a JetKVM says which two settings to look at when there is no
   shell: the JetKVM's, and `allow-terminal` of OS Services, which versions after 1.0.0 need there too.
-- **The sound of a JetKVM plays on more laptops:** on the speakers of those with Intel Smart Sound on Windows, and
-  of those whose sound goes through a signal processor on Linux.
+- **JetKVM sound plays on more computers**, including Windows laptops with Intel Smart Sound or Snapdragon X, USB headsets that Windows can identify behind Smart Sound, and Linux laptops and ARM boards with supported built-in audio.
 - **Pictures no longer wait for the display,** so they can come up to a refresh earlier.
   Fast motion can show a tear, mostly in full screen; `tearing = false` in the settings file waits as before.
 - **What you drag follows the mouse more closely** over a direct connection, which now takes 250 positions a

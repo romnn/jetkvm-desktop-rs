@@ -144,8 +144,7 @@ impl Identities {
 /// What the platform found the output to be.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Hardware {
-    /// This computer's own PCI or High Definition Audio hardware, which is never on USB:
-    /// built in, a PCI card, or HDMI and DisplayPort from the GPU.
+    /// Local hardware with a known non-USB audio link, including the fixed outputs of a board.
     LocalNotUsb,
     /// A sound device attached to this computer by USB, as the USB device the output belongs
     /// to describes itself.

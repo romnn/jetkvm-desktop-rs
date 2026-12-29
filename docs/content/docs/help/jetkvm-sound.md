@@ -22,13 +22,16 @@ This does not concern [a direct connection]({{< ref "/docs/direct" >}}), which p
 
 | Output of your computer | Plays |
 |---|---|
-| Built-in speakers, a sound card, HDMI or DisplayPort | yes |
+| Built-in speakers, a sound card, HDMI or DisplayPort | yes, when the viewer recognizes the hardware |
 | USB speakers, headsets and sound cards | yes, unless it may be a JetKVM's |
+| Intel Smart Sound on Windows | yes for HD Audio and SoundWire, and for USB headsets when Windows identifies the headset |
+| Windows on ARM | yes for the built-in Qualcomm Aqstic adapter on Snapdragon X |
+| Linux on ARM boards | yes for Raspberry Pi HDMI and headphone outputs and some boards with an I²S audio link |
 | Bluetooth, AirPlay, virtual and network outputs | no |
-| A USB headset on Windows whose name has "Intel® Smart Sound" in it | no |
-| Sound that is not on PCI or USB on Linux, as on many ARM boards | no |
 
-After you choose another output, connect again.
+If the viewer cannot identify the output, it stays silent.
+Check **Audio** under **Settings** in the side window for the reason.
+Choose another default output and connect again.
 
 If a JetKVM seems to be plugged into your computer by USB, there is no sound.
 Unplug it, and connect again.

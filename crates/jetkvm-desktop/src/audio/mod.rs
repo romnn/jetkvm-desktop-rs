@@ -9,6 +9,8 @@
 
 pub mod codec;
 pub mod controls;
+#[cfg(any(windows, test))]
+mod instance;
 pub mod microphone;
 mod player;
 mod playout;
