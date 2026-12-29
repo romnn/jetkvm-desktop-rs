@@ -354,6 +354,7 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
             microphone_note: None,
         },
         scaling: Scaling::Bilinear,
+        full_screen_bars: crate::bars::Theme::default(),
         decoder: Some("vulkan"),
         software_decoding: Some(false),
         open_at_launch: true,

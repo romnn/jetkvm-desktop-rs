@@ -5,6 +5,7 @@
 
 mod app;
 mod audio;
+mod bars;
 mod clipboard;
 mod computers;
 mod config;
@@ -22,6 +23,7 @@ mod input;
 mod keymap;
 mod machine;
 mod measure;
+mod motion;
 mod native;
 mod network;
 mod notices;
@@ -222,6 +224,8 @@ pub enum UserEvent {
     SideOutdated,
     /// The side window has a new tree for the screen reader.
     SideTree(winit::window::WindowId),
+    /// A change beside the picture is ready for the next draw.
+    Bars(Box<bars::Ready>),
     /// The current session takes input from now on.
     InputReady,
     /// The current session ended, and none is in use.
@@ -365,6 +369,7 @@ impl Options {
         let login_allowed = self.mqtt_broker.is_some() || trusted;
         let Settings {
             scaling,
+            full_screen_bars,
             audio,
             allow_sound,
             allow_microphone,
@@ -401,6 +406,7 @@ impl Options {
             },
             muted: !audio.unwrap_or(true),
             scaling: scaling.unwrap_or_default(),
+            full_screen_bars: full_screen_bars.unwrap_or_default(),
             cipher: cipher.unwrap_or_default(),
             always_on_top: always_on_top.unwrap_or(false),
             tv: tv.unwrap_or(false),
@@ -496,6 +502,8 @@ pub struct Preferences {
     pub muted: bool,
     /// How the video is scaled, until the user picks another way.
     pub scaling: Scaling,
+    /// What to show beside the picture in full screen.
+    pub full_screen_bars: bars::Theme,
     /// The weakest encryption to take.
     pub cipher: Cipher,
     /// Whether the side window stays above other windows, until the user changes it.

@@ -607,7 +607,7 @@ mod tests {
             })
             .or_fail()
         };
-        let mut menus = vec![("Scaling", "Bilinear")];
+        let mut menus = vec![("Scaling", "Bilinear"), ("Full screen bars", "Quiet")];
         if HEADER != 0 {
             menus.push(("Computers, office", "office"));
         }

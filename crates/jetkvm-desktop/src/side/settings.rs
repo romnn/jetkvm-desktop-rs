@@ -7,6 +7,7 @@ use jetkvm_desktop_client::display::GuestDisplay;
 use jetkvm_desktop_client::guest::{Progress, VideoRate};
 use jetkvm_desktop_client::system_state::Broker;
 use jetkvm_desktop_video::Scaling;
+use strum::VariantArray as _;
 
 use super::snapshot::{Action, Setting, Snapshot, Stream};
 use super::theme::{self, Face, Palette, mix};
@@ -145,6 +146,19 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
 
 fn window(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut Vec<Action>) {
     let mut rows = vec![
+        Row {
+            name: "Full screen bars",
+            value: Value::Choice(
+                crate::bars::Theme::VARIANTS
+                    .iter()
+                    .map(|&theme| Choice {
+                        name: <&str>::from(theme).to_owned(),
+                        current: theme == snapshot.full_screen_bars,
+                        action: Action::Change(Setting::FullScreenBars(theme)),
+                    })
+                    .collect(),
+            ),
+        },
         toggle(
             "Open at launch",
             snapshot.open_at_launch,

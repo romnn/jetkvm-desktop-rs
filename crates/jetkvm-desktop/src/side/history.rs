@@ -154,6 +154,10 @@ impl History {
         self.hot = warn(Metric::Temperature, self.hot);
     }
 
+    pub fn latest(&self) -> Option<Values> {
+        self.samples.back().map(|sample| sample.values)
+    }
+
     /// The average behind the verdict, available from the first reading.
     pub fn live(&self) -> Option<Latency> {
         self.live.map(|live| live.latency)

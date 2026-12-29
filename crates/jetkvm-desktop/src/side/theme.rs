@@ -6,6 +6,7 @@ use egui::epaint::text::VariationCoords;
 use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextFormat, Theme};
 
 const ICONS: &str = "icons";
+const TABULAR: &str = "tabular";
 
 /// Icons of `Icons.ttf`, a subset of Phosphor's light weight.
 pub const POWER: &str = "\u{e3da}";
@@ -120,6 +121,9 @@ pub enum Face {
     MediumNumber,
     /// The large number at the top.
     Headline,
+    /// Text whose digits are each as wide as the others, in the shapes of the text.
+    Tabular,
+    TabularMedium,
     Icon,
 }
 
@@ -131,6 +135,8 @@ impl Face {
             Self::Semibold => (FontFamily::Proportional, 600.0),
             Self::Number => (FontFamily::Monospace, 400.0),
             Self::MediumNumber | Self::Headline => (FontFamily::Monospace, 500.0),
+            Self::Tabular => (FontFamily::Name(TABULAR.into()), 400.0),
+            Self::TabularMedium => (FontFamily::Name(TABULAR.into()), 500.0),
             Self::Icon => (FontFamily::Name(ICONS.into()), 300.0),
         };
         let mut format = TextFormat::simple(FontId::new(size, family), color);
@@ -154,15 +160,19 @@ pub fn dress(context: &egui::Context) {
     }
 }
 
-/// Geist for text, Geist Mono for numbers, and the icons, each subset to what the window
-/// writes; every other character comes from egui's own fonts.
+/// The viewer embeds subsets of Geist, Geist Mono and the icons and uses egui's fonts for the rest.
+/// Geist's fixed-width digits have their own subset because egui cannot select that feature.
 fn fonts() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
-    let embedded: [(&str, &'static [u8]); 3] = [
+    let embedded: [(&str, &'static [u8]); 4] = [
         ("Geist", include_bytes!("../../assets/fonts/Geist.ttf")),
         (
             "Geist Mono",
             include_bytes!("../../assets/fonts/GeistMono.ttf"),
+        ),
+        (
+            TABULAR,
+            include_bytes!("../../assets/fonts/GeistDigits.ttf"),
         ),
         (ICONS, include_bytes!("../../assets/fonts/Icons.ttf")),
     ];
@@ -181,6 +191,12 @@ fn fonts() -> FontDefinitions {
     prefer(FontFamily::Proportional, "Geist");
     prefer(FontFamily::Monospace, "Geist Mono");
     prefer(FontFamily::Name(ICONS.into()), ICONS);
+    // Everything but the digits is that of the usual text.
+    let text = fonts.families.get(&FontFamily::Proportional);
+    let mut tabular = text.cloned().unwrap_or_default();
+    tabular.insert(0, TABULAR.to_owned());
+    let family = FontFamily::Name(TABULAR.into());
+    fonts.families.insert(family, tabular);
     fonts
 }
 
