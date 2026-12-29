@@ -37,12 +37,23 @@ finish() {
     echo "$verdict"
     [ "$verdict" = passed ] || exit 1
 }
+
+interrupt() {
+    trap '' INT TERM
+    # Compose can still be starting containers until `timeout` has stopped it.
+    local trial=${!-}
+    if [ "$trial" ]; then
+        kill "$trial"
+        wait "$trial" || true
+    fi
+    exit 1
+}
 trap finish EXIT
-trap 'exit 1' INT TERM
+trap interrupt INT TERM
 
 # The limit is longer than everything takes, also on a busy computer.
 # Ctrl-C ends the `wait`, while Bash would wait for a command in front to end by itself.
 timeout --kill-after=10 900 docker compose --file "e2e/stand-ins/$name.yaml" \
     run --no-tty --interactive=false trial &
-wait $!
+wait "$!"
 verdict=passed
