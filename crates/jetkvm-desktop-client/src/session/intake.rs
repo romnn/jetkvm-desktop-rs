@@ -21,8 +21,6 @@ pub const LATENCY_LOG: &str = "jetkvm_latency";
 /// How an access unit reached the decoder's queue.
 #[derive(Debug, Clone, Copy)]
 pub struct Intake {
-    /// The RTP timestamp of its packets, in the 90 kHz video clock.
-    pub rtp_time: u32,
     /// When the session read its last packet, a retransmission included.
     pub last_read: Instant,
     /// How many packets carried it, retransmissions included.

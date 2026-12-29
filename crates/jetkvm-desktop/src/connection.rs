@@ -1463,6 +1463,7 @@ mod tests {
                 | Event::KeyframeRequest
                 | Event::TerminalInput(_)
                 | Event::TerminalText(_)
+                | Event::Notification { .. }
                 | Event::FileData(_)
                 | Event::Voice(_) => {}
             }

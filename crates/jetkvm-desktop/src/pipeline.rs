@@ -126,6 +126,8 @@ pub struct Unit {
     pub received: Instant,
     /// When the session queued it for the decoder, complete.
     pub handed_over: Instant,
+    /// The wrapping RTP timestamp of this picture.
+    pub rtp_time: u32,
     codec: VideoCodec,
     /// What OS Services says about its picture.
     pub message: Message,
@@ -137,7 +139,7 @@ impl Unit {
     /// Ends the unit's line of the latency log, while the log is on.
     pub fn log(&self, fate: Fate) {
         if let Some(times) = &self.times {
-            times.log(self.received, self.handed_over, fate);
+            times.log(self, fate);
         }
     }
 }
@@ -187,16 +189,14 @@ pub enum Fate {
 }
 
 impl FrameTimes {
-    /// Writes the access unit's line of the latency log, with each time in milliseconds
-    /// after `received`, when its first packet was read.
-    fn log(&self, received: Instant, handed_over: Instant, fate: Fate) {
+    /// Writes the latency log line with milliseconds since the first packet was read.
+    fn log(&self, unit: &Unit, fate: Fate) {
         let Intake {
-            rtp_time,
             last_read,
             packets,
             contiguous,
         } = self.intake;
-        let after = |time: Instant| Millis(Some(time.saturating_duration_since(received)));
+        let after = |time: Instant| Millis(Some(time.saturating_duration_since(unit.received)));
         let none = || Millis(None);
         let (fate, handed_out, taken, presented) = match fate {
             Fate::Superseded => ("superseded", none(), none(), none()),
@@ -218,14 +218,14 @@ impl FrameTimes {
         };
         tracing::debug!(
             target: LATENCY_LOG,
-            rtp_time,
+            rtp_time = unit.rtp_time,
             drift_ms = format_args!("{:.1}", self.drift_ms),
             keyframe = self.keyframe,
             contiguous,
             packets,
             bytes = self.bytes,
             last_read_ms = %after(last_read),
-            handed_over_ms = %after(handed_over),
+            handed_over_ms = %after(unit.handed_over),
             dequeued_ms = %after(self.dequeued),
             decode_ms = %Millis(Some(self.decoded.saturating_duration_since(self.dequeued))),
             handed_out_ms = %handed_out,
@@ -578,13 +578,14 @@ fn decode(attempt: DecoderAttempt, video_context: &VideoContext, window: &Window
             let unit = Unit {
                 received: encoded.received,
                 handed_over: encoded.handed_over,
+                rtp_time: encoded.rtp_time,
                 codec: encoded.codec,
                 message: Message::of(encoded.codec, &encoded.data),
                 times: dequeued.map(|(intake, dequeued)| FrameTimes {
                     intake,
                     keyframe: encoded.keyframe,
                     bytes: encoded.data.len(),
-                    drift_ms: clock.drift_ms(encoded.received, intake.rtp_time),
+                    drift_ms: clock.drift_ms(encoded.received, encoded.rtp_time),
                     dequeued,
                     decoded: Instant::now(),
                 }),
@@ -831,6 +832,7 @@ mod tests {
         let unit = |millis| Unit {
             received: start + std::time::Duration::from_millis(millis),
             handed_over: start + std::time::Duration::from_millis(millis),
+            rtp_time: 0,
             codec: VideoCodec::H265,
             message: Message::of(VideoCodec::H265, &[]),
             times: None,
