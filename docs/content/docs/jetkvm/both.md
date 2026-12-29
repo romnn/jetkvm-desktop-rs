@@ -80,7 +80,7 @@ Choose **JetKVM** under **Preferred** for that.
 With [its password in a file]({{< ref "/docs/jetkvm/connect.md#without-typing-it" >}}), the JetKVM can take over from the start, and still can when it has ended the login after a time without use.
 
 Otherwise, it is **Locked** under **Connection** at first.
-Until you enter the password, there is no power control, and the viewer asks for it when the JetKVM takes over.
+Until you enter the password, the [power controls of the JetKVM]({{< ref "/docs/jetkvm/power.md" >}}) are unavailable, and the viewer asks for it when the JetKVM takes over.
 
 To enter it before that:
 

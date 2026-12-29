@@ -1323,6 +1323,7 @@ mod tests {
         Released,
         VideoPaused(bool),
         PowerButton,
+        Power(serde_json::Value),
         Left,
     }
 
@@ -1430,6 +1431,10 @@ mod tests {
                     "setVideoStreamPaused" => {
                         tell(Seen::VideoPaused(call.params()["paused"] == true))?;
                         call.succeed(&json!(null));
+                    }
+                    "guestPower" => {
+                        tell(Seen::Power(call.params().clone()))?;
+                        viewer.fail("restarting");
                     }
                     "setATXPowerAction" => {
                         tell(Seen::PowerButton)?;
@@ -2695,8 +2700,34 @@ mod tests {
         Ok(())
     }
 
-    /// A computer without a JetKVM is not asked for the power, the temperature or anything else that
-    /// only a JetKVM has.
+    /// Losing the reply to a restart brings back the connection without repeating the call.
+    #[gtest]
+    #[tokio::test]
+    async fn direct_power_reconnects_without_repeating_the_request() -> googletest::Result<()> {
+        use jetkvm_desktop_client::power::DirectAction;
+        let mut state = report(false, false);
+        state["guestPower"] = json!({"mac": null});
+        state["guestCreditTerminal"] = json!(true);
+        let mut computer = StandIn::start(any_port(), true, state).await?;
+        let mut app = App::connect(computer.address, None)?;
+        let session = app.session(Way::JetKvm).await?;
+        let mut states = session.device_state();
+        let offered = states.wait_for(|state| state.video.guest_power.is_some());
+        assert!(within(offered).await??.video.guest_credit_terminal);
+        assert_that!(DirectAction::Restart.take(&session).await, err(anything()));
+        computer
+            .sees(&Seen::Power(json!({"action": "restart"})))
+            .await?;
+        let next = app.session(Way::JetKvm).await?;
+        computer.sees(&Seen::Viewer).await?;
+        app.next(|event| matches!(event, UserEvent::InputReady).then_some(()))
+            .await?;
+        press(&next, SHIFT);
+        expect_that!(computer.next().await?, eq(&Seen::Key(SHIFT)));
+        Ok(())
+    }
+
+    /// A computer without a JetKVM is not asked for the extension, the temperature or anything else that only a JetKVM has.
     #[gtest]
     #[tokio::test]
     async fn a_computer_alone_has_no_hardware() -> googletest::Result<()> {

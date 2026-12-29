@@ -1,11 +1,7 @@
-//! Powering the target on and off: what the device offers, and the confirmation every action
-//! asks for.
+//! Power actions belong to the computer, the JetKVM or the local network.
 //!
-//! No power action has a keyboard shortcut, as every key goes to the target.
-//! The controls offer what the device's hardware allows; the state it reports is shown and
-//! decides nothing.
-//! A confirmation belongs to the session it was opened in and ends with it, and one power
-//! call at a time is in flight, never retried.
+//! A confirmation ends with the offer it was opened for.
+//! One power call at a time is in flight, never retried.
 
 pub mod command;
 mod console;
@@ -22,12 +18,15 @@ cfg_select! {
     }
 }
 
-use jetkvm_desktop_client::power::{Action, AtxState, DcState, Offer, Power, Reading};
-use jetkvm_desktop_client::session::Session;
+use jetkvm_desktop_client::power::{
+    Action, AtxState, DcState, DirectAction, Offer as HardwareOffer, Power, Reading, Wake,
+};
+use jetkvm_desktop_client::session::{CallError, Session};
 
 use crate::computers::Go;
+use crate::notices::Message;
 use crate::tasks::Tasks;
-use crate::{UserEvent, WindowProxy};
+use crate::{Hardware, UserEvent, WindowProxy};
 
 pub use self::menu::{Menu, MenuPick, prepare_event_loop};
 
@@ -43,12 +42,41 @@ pub enum Picked {
     SideWindow,
 }
 
-/// The power controls of the current session, and what the user asked of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Offer {
+    JetKvm(HardwareOffer),
+    Computer(DirectAction),
+    Wake(Wake),
+}
+
+/// Only the local wake address outlives the direct session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direct {
+    Connected(Option<Wake>),
+    Disconnected(Option<Wake>),
+}
+
+impl Direct {
+    pub fn offers(self) -> impl Iterator<Item = Offer> + Clone {
+        use DirectAction::{Restart, Shutdown, Sleep};
+        let (actions, wake): (&[DirectAction], _) = match self {
+            Self::Connected(_) => (&[Restart, Sleep, Shutdown], None),
+            Self::Disconnected(wake) => (&[], wake),
+        };
+        actions
+            .iter()
+            .copied()
+            .map(Offer::Computer)
+            .chain(wake.map(Offer::Wake))
+    }
+}
+
+/// The power controls of the current computer, and what the user asked of them.
+#[derive(Default)]
 pub struct Machine {
-    /// The device's address, which names the machine in the confirmation.
-    address: String,
+    direct: Option<Direct>,
     /// What the device offers, once it has been read in the current session.
-    offers: Option<Vec<Offer>>,
+    offers: Option<Vec<HardwareOffer>>,
     /// The extension's latest report.
     reading: Option<Reading>,
     /// The action waiting for confirmation.
@@ -83,7 +111,8 @@ pub struct Question {
 #[derive(Debug, Clone)]
 pub struct Controls {
     /// What the device offers, once it is known.
-    pub offers: Option<Vec<Offer>>,
+    pub offers: Option<Vec<HardwareOffer>>,
+    pub direct: Option<Direct>,
     /// Whether they take clicks: not while a confirmation is open or a call is in flight.
     pub enabled: bool,
     pub question: Option<Question>,
@@ -103,14 +132,21 @@ pub struct Sent {
 }
 
 impl Machine {
-    pub fn new(address: String) -> Self {
-        Self {
-            address,
-            offers: None,
-            reading: None,
-            pending: None,
-            next_question: QuestionId::default(),
-            sent: None,
+    pub fn hardware_offers(&self) -> &[HardwareOffer] {
+        self.offers.as_deref().unwrap_or_default()
+    }
+
+    pub fn set_direct(&mut self, direct: Option<Direct>) {
+        if self.direct != direct {
+            self.pending
+                .take_if(|pending| !matches!(pending.offer, Offer::JetKvm(_)));
+            self.direct = direct;
+        }
+    }
+
+    pub fn disconnected(&mut self) {
+        if let Some(Direct::Connected(wake)) = self.direct {
+            self.set_direct(Some(Direct::Disconnected(wake)));
         }
     }
 
@@ -131,19 +167,21 @@ impl Machine {
     }
 
     /// Forgets the session's controls, and closes its confirmation without sending.
-    pub fn session_ended(&mut self) {
+    pub fn hardware_ended(&mut self) {
         self.offers = None;
         self.reading = None;
-        self.pending = None;
+        self.pending
+            .take_if(|pending| matches!(pending.offer, Offer::JetKvm(_)));
     }
 
-    /// Asks for confirmation of `offer`, unless a confirmation is open or a call is in
-    /// flight.
+    /// Only a current offer can open a question, and only while no other action is underway.
     pub fn ask(&mut self, offer: Offer) {
-        let offered = self
-            .offers
-            .as_ref()
-            .is_some_and(|offers| offers.contains(&offer));
+        let offered = match &offer {
+            Offer::JetKvm(action) => self.hardware_offers().contains(action),
+            _ => self
+                .direct
+                .is_some_and(|direct| direct.offers().any(|current| current == offer)),
+        };
         if !offered || !self.enabled() {
             return;
         }
@@ -158,10 +196,11 @@ impl Machine {
     }
 
     /// Records how the call sent last ended.
-    pub fn on_sent(&mut self, outcome: Result<(), String>) {
-        if let Some(sent) = &mut self.sent {
-            sent.outcome = Some(outcome);
-        }
+    pub fn on_sent(&mut self, outcome: Result<(), String>) -> Option<Message> {
+        let sent = self.sent.as_mut()?;
+        let message = Message::power(&sent.label, outcome.is_ok());
+        sent.outcome = Some(outcome);
+        Some(message)
     }
 
     /// Takes the answer to `question`; returns the action to send once the user confirmed it.
@@ -178,7 +217,7 @@ impl Machine {
     }
 
     /// Returns the controls as they are now.
-    pub fn controls(&self) -> Controls {
+    pub fn controls(&self, name: &str, address: &str) -> Controls {
         let (power, state) = match self.reading {
             None => (None, ""),
             Some(Reading::Atx(AtxState {
@@ -191,14 +230,15 @@ impl Machine {
         };
         Controls {
             offers: self.offers.clone(),
+            direct: self.direct,
             enabled: self.enabled(),
             question: self.pending.as_ref().map(|Confirmation { id, offer }| {
-                let (title, text) = question(offer, &self.address);
+                let (title, text) = offer.question(name, address);
                 Question {
                     id: *id,
                     title,
                     text,
-                    verb: label(offer),
+                    verb: offer.label(),
                 }
             }),
             power,
@@ -210,39 +250,58 @@ impl Machine {
                     None => format!("{label}: sending"),
                     Some(Ok(())) => format!("{label}: sent"),
                     Some(Err(reason)) => {
-                        format!("{label}: outcome unknown, check the machine. {reason}")
+                        format!("{label}: outcome unknown, check the computer. {reason}")
                     }
                 }),
         }
     }
 
-    /// Sends a confirmed action once; its outcome arrives as [`UserEvent::PowerSent`].
+    /// Sends a confirmed action once and reports its outcome through [`UserEvent::PowerSent`].
     pub fn send(
         &mut self,
         offer: Offer,
-        session: &Session,
+        computer: Option<&Session>,
+        hardware: Option<&Hardware>,
         tasks: &mut Tasks,
         window: &WindowProxy,
     ) {
         self.sent = Some(Sent {
-            label: label(&offer),
+            label: offer.label(),
             outcome: None,
         });
-        // Its outcome counts also where the user leaves meanwhile, which ends the session and so the call.
-        tasks.spawn_to_its_end({
-            let session = session.clone();
-            let window = window.clone();
-            async move {
-                let outcome = offer
-                    .take(&session)
-                    .await
-                    .map_err(|err| crate::connection::error_chain(&err));
-                if let Err(reason) = &outcome {
-                    tracing::warn!(%reason, action = ?offer.action(), "power action outcome unknown");
-                }
-                window.tell(UserEvent::PowerSent(outcome));
+        let window = window.clone();
+        let report = move |outcome| window.tell(UserEvent::PowerSent(outcome));
+        match (offer, hardware, computer) {
+            (Offer::JetKvm(action), Some(hardware), _) => {
+                let session = hardware.session.clone();
+                tasks.spawn_to_its_end(async move {
+                    let result = action.take(&session).await;
+                    report(result.map_err(|err| crate::connection::error_chain(&err)));
+                });
             }
-        });
+            (Offer::Computer(action), _, Some(session)) => {
+                let session = session.clone();
+                tasks.spawn_to_its_end(async move {
+                    let result = action.take(&session).await;
+                    report(result.map_err(|err| match err {
+                        CallError::Rpc(reason) => reason.message,
+                        _ => "No answer arrived from the computer.".into(),
+                    }));
+                });
+            }
+            (Offer::Wake(wake), _, _) => {
+                tasks.spawn_to_its_end(async move {
+                    let result = tokio::task::spawn_blocking(move || wake.send()).await;
+                    report(
+                        result
+                            .map_err(std::io::Error::other)
+                            .flatten()
+                            .map_err(|err| err.to_string()),
+                    );
+                });
+            }
+            _ => report(Err("The connection ended.".into())),
+        }
     }
 
     fn sending(&self) -> bool {
@@ -258,7 +317,37 @@ impl Machine {
     }
 }
 
-fn label(offer: &Offer) -> String {
+impl Offer {
+    pub fn label(&self) -> String {
+        match self {
+            Self::JetKvm(offer) => label(offer),
+            Self::Computer(DirectAction::Restart) => "Restart".into(),
+            Self::Computer(DirectAction::Sleep) => "Sleep".into(),
+            Self::Computer(DirectAction::Shutdown) => "Shut Down".into(),
+            Self::Wake(_) => "Wake".into(),
+        }
+    }
+
+    fn question(&self, name: &str, address: &str) -> (String, String) {
+        match self {
+            Self::JetKvm(offer) => question(offer, address),
+            Self::Computer(DirectAction::Sleep) => (
+                format!("Put {name} to sleep?"),
+                "The connection will close. Make sure you can wake the computer.".into(),
+            ),
+            Self::Computer(_) => (
+                format!("{} {name}?", self.label()),
+                "The connection will close. Save your work on the computer first.".into(),
+            ),
+            Self::Wake(_) => (
+                format!("Wake {name}?"),
+                "This computer will send a Wake-on-LAN packet on the local network.".into(),
+            ),
+        }
+    }
+}
+
+fn label(offer: &HardwareOffer) -> String {
     match offer.action() {
         Action::PowerButton => "Press Power Button".into(),
         Action::ForceOff => "Force Off".into(),
@@ -270,28 +359,28 @@ fn label(offer: &Offer) -> String {
 }
 
 /// The confirmation question for `offer`, and what the user should know before answering it.
-fn question(offer: &Offer, address: &str) -> (String, String) {
+fn question(offer: &HardwareOffer, address: &str) -> (String, String) {
     match offer.action() {
         Action::PowerButton => (
-            format!("Press the power button of the machine at {address}?"),
+            format!("Press the power button of {address}?"),
             "Depending on its state, this starts it, puts it to sleep or shuts it down.".into(),
         ),
         Action::ForceOff => (
-            format!("Force off the machine at {address}?"),
+            format!("Force off {address}?"),
             "This holds its power button for 5 seconds. Unsaved work on it is lost. \
-             On some machines, the hold starts a machine that is off."
+             On some computers, the hold starts a computer that is off."
                 .into(),
         ),
         Action::Reset => (
-            format!("Reset the machine at {address}?"),
+            format!("Reset {address}?"),
             "Unsaved work on it is lost.".into(),
         ),
         Action::DcOn => (
-            format!("Switch on the machine at {address}?"),
+            format!("Switch on {address}?"),
             "This turns its power supply on.".into(),
         ),
         Action::DcOff => (
-            format!("Switch off the machine at {address}?"),
+            format!("Switch off {address}?"),
             "This cuts its power at once, and unsaved work on it is lost.".into(),
         ),
         Action::Wake(device) => (
@@ -322,6 +411,62 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn direct_power_asks_once_and_only_while_offered() -> googletest::Result<()> {
+        let mut machine = Machine::default();
+        let restart = Offer::Computer(DirectAction::Restart);
+        machine.ask(restart.clone());
+        assert_that!(machine.controls("Computer", "Device").question, none());
+
+        machine.set_direct(Some(Direct::Connected(None)));
+        machine.ask(restart.clone());
+        let question = machine.controls("Computer", "Device").question.or_fail()?;
+        assert_eq!(question.title, "Restart Computer?");
+        machine.hardware_ended();
+        assert_eq!(machine.answer(question.id, true), Some(restart.clone()));
+        assert_eq!(machine.answer(question.id, true), None);
+
+        machine.ask(restart);
+        let id = machine
+            .controls("Computer", "Device")
+            .question
+            .or_fail()?
+            .id;
+        machine.disconnected();
+        assert_eq!(machine.direct, Some(Direct::Disconnected(None)));
+        machine.set_direct(Some(Direct::Connected(None)));
+        assert_eq!(machine.answer(id, true), None);
+        machine.ask(Offer::Computer(DirectAction::Sleep));
+        let sleep = machine.controls("Computer", "Device").question.or_fail()?;
+        assert_eq!(sleep.title, "Put Computer to sleep?");
+        assert_eq!(machine.answer(sleep.id, false), None);
+        assert_eq!(machine.answer(sleep.id, true), None);
+        Ok(())
+    }
+
+    #[test]
+    fn direct_power_keeps_the_jetkvm_question_with_its_session() -> googletest::Result<()> {
+        let mut machine = Machine::default();
+        machine.set_power(&power(Some(Extension::Atx), &[]));
+        let button = machine
+            .hardware_offers()
+            .iter()
+            .find(|offer| *offer.action() == Action::ForceOff)
+            .cloned()
+            .or_fail()?;
+        let button = Offer::JetKvm(button);
+        machine.ask(button.clone());
+        let question = machine.controls("Computer", "Device").question.or_fail()?;
+        assert_eq!(question.title, "Force off Device?");
+        machine.set_direct(Some(Direct::Connected(None)));
+        machine.disconnected();
+        assert_eq!(machine.answer(question.id, true), Some(button.clone()));
+        machine.ask(button);
+        machine.hardware_ended();
+        assert_that!(machine.controls("Computer", "Device").question, none());
+        Ok(())
     }
 
     /// The menu names each action for what the hardware does.

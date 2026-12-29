@@ -537,6 +537,7 @@ enum Command {
 #[derive(Debug, Clone)]
 pub struct Session {
     computer: Option<Service>,
+    pub(crate) local_ip: IpAddr,
     passed_over: Vec<DeviceAddress>,
     commands: mpsc::UnboundedSender<Command>,
     /// Asks for a keyframe, once however often it is asked before the task sends the request.
@@ -704,6 +705,7 @@ impl Session {
         tokio::spawn(peer.run(socket, udp, command_receiver));
         Ok((
             Self {
+                local_ip: local_address.ip(),
                 computer,
                 passed_over,
                 commands,
@@ -927,6 +929,7 @@ impl Session {
         let (commands, _) = mpsc::unbounded_channel();
         let (_, statistics) = watch::channel(None);
         Self {
+            local_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             computer: None,
             passed_over: Vec::new(),
             commands,

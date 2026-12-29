@@ -17,7 +17,7 @@ use jetkvm_desktop_client::hid::{AbsoluteCoordinate, ClientMessage, Modifiers, M
 use jetkvm_desktop_client::numbers::Load;
 use jetkvm_desktop_client::pairing::PublicKey;
 use jetkvm_desktop_client::pointer;
-use jetkvm_desktop_client::power::{Action as PowerAction, Offer};
+use jetkvm_desktop_client::power::Action as PowerAction;
 use jetkvm_desktop_client::reach::Reach;
 use jetkvm_desktop_client::session::{Cipher, Session, Statistics};
 use jetkvm_desktop_client::state::{DeviceState, GuestInput, VideoState};
@@ -44,7 +44,7 @@ use crate::guest::{self, ClipboardSync, FileDrop, Problem, Refusal, Services, Tr
 use crate::hud::Hud;
 use crate::input::{Keys, Scroll, code_and_usage};
 use crate::keymap;
-use crate::machine::Machine;
+use crate::machine::{Direct, Machine, Offer};
 use crate::measure::{self, Counts, Meter, Timing, milliseconds};
 use crate::native::{self, Facts};
 use crate::network::Inquiry;
@@ -490,7 +490,7 @@ impl App {
             writer,
         } = resources;
         Self {
-            machine: Machine::new(target.route.address()),
+            machine: Machine::default(),
             keys: Keys::default(),
             clipboard: None,
             shares_secrets: share_clipboard_passwords,
@@ -560,10 +560,10 @@ impl App {
         }
     }
 
-    /// Forgets the session of the way in use and what belonged to it, so nothing of it shows with
-    /// the next.
+    /// Clears the active session while keeping Wake available for the selected computer.
     fn forget_session(&mut self) {
         self.paste.disconnect();
+        self.machine.disconnected();
         self.session = None;
         self.pointer_look = None;
         self.cursor.take(&pointer::Look::Unknown);
@@ -622,8 +622,15 @@ impl App {
         }
     }
 
-    /// Takes what the devices reported since the window last did, and returns whether there was
-    /// anything: the picture and the rest from the way in use, the power from the JetKVM.
+    fn on_hardware(&mut self, hardware: Option<Hardware>) {
+        if hardware.is_none() {
+            self.machine.hardware_ended();
+        }
+        self.hardware = hardware;
+        self.take_device_state();
+    }
+
+    /// Takes new reports from the active session and the JetKVM's power extension and returns whether either changed.
     fn take_device_state(&mut self) -> bool {
         let newest = |states: &mut watch::Receiver<DeviceState>| {
             let changed = states.has_changed().unwrap_or(false);
@@ -649,6 +656,12 @@ impl App {
             }
             if measure::ends(&self.video_state, &video) {
                 self.measure_anew();
+            }
+            if let Some(session) = self.session.as_ref().filter(|s| s.kind() == Kind::Computer) {
+                let direct = video
+                    .guest_power
+                    .map(|power| Direct::Connected(power.wake(session)));
+                self.machine.set_direct(direct);
             }
             self.video_state = video;
             self.video_rate = video_rate;
@@ -832,6 +845,7 @@ impl App {
     /// Returns everything the side window shows, as of now.
     fn snapshot(&self) -> Snapshot {
         let path = self.path();
+        let address = self.target.route.address();
         Snapshot {
             computers: Arc::clone(&self.computers),
             history: self.history.clone(),
@@ -841,7 +855,7 @@ impl App {
                 Err(absence) => Stream::Absent(absence),
             },
             tells_load: self.target_load().is_some(),
-            machine: self.machine.controls(),
+            machine: self.machine.controls(self.computers.title(), &address),
             services: self
                 .session
                 .as_ref()
@@ -862,7 +876,7 @@ impl App {
             microphone: self.microphone.view(),
             scaling: self.scaling,
             decoder: self.shown().and_then(|picture| picture.backend),
-            address: self.target.route.address(),
+            address,
             has_jetkvm: self.has_jetkvm,
             ways: self.ways(),
             device_problem: self
@@ -971,7 +985,9 @@ impl App {
     fn recognize(&mut self, key: PublicKey) {
         let known = self.target.route.to_computer().whom.key();
         let is_known = known.is_some_and(|known| known.key == key);
-        if is_known && !matches!(self.target.identity, Identity::Address(_)) {
+        if !is_known {
+            self.machine.set_direct(None);
+        } else if !matches!(self.target.identity, Identity::Address(_)) {
             return;
         }
         self.config.proved(&mut self.target, key);
@@ -1844,11 +1860,14 @@ impl App {
             }
             Action::Ask(offer) => self.ask(event_loop, offer),
             Action::Answer { question, send } => {
-                if let Some(offer) = self.machine.answer(question, send)
-                    && let Some(Hardware { session, .. }) = &self.hardware
-                {
-                    self.machine
-                        .send(offer, session, &mut self.tasks, &self.proxy);
+                if let Some(offer) = self.machine.answer(question, send) {
+                    self.machine.send(
+                        offer,
+                        self.session.as_ref(),
+                        self.hardware.as_ref(),
+                        &mut self.tasks,
+                        &self.proxy,
+                    );
                 }
             }
         }
@@ -1919,11 +1938,11 @@ impl App {
             }),
             Status::Connected { .. } if self.video_state.error.as_deref() == Some("no_signal") => {
                 self.machine
-                    .controls()
-                    .offers
-                    .into_iter()
-                    .flatten()
+                    .hardware_offers()
+                    .iter()
                     .find(|offer| *offer.action() == PowerAction::PowerButton)
+                    .cloned()
+                    .map(Offer::JetKvm)
                     .map(Choice::Power)
             }
             _ => None,
@@ -2520,17 +2539,15 @@ impl App {
                 };
                 self.notices.delivery(message, Instant::now());
             }
-            UserEvent::Hardware(hardware) => {
-                if hardware.is_none() {
-                    self.machine.session_ended();
-                }
-                self.hardware = hardware;
-                self.take_device_state();
-            }
+            UserEvent::Hardware(hardware) => self.on_hardware(hardware),
             UserEvent::Power(power) => self.machine.set_power(&power),
             UserEvent::PowerReading(reading) => self.machine.set_first_reading(reading),
             UserEvent::SettingsSaved(saved) => self.saving.reported(saved),
-            UserEvent::PowerSent(outcome) => self.machine.on_sent(outcome),
+            UserEvent::PowerSent(outcome) => {
+                if let Some(message) = self.machine.on_sent(outcome) {
+                    self.notices.say(message, Instant::now());
+                }
+            }
             UserEvent::TvsForgotten(outcome) => self.tv.on_forgotten(outcome),
             // Neither of the TV's two changes the viewer.
             UserEvent::TvNews => {

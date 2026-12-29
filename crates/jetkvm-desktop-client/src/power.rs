@@ -1,16 +1,102 @@
-//! Powering the target on and off through the device: its ATX or DC power extension, and
-//! Wake-on-LAN.
+//! Power controls on a direct connection or through a JetKVM.
 //!
-//! What is offered follows only from the hardware the device has: its active extension and
-//! the Wake-on-LAN machines in its settings.
-//! The power state the extensions report is information for the user and decides nothing,
-//! since an ATX board's power LED can be stale or wrong, and the same button press starts
-//! a machine that is off and shuts down one that is on.
+//! The JetKVM offers the controls of its active extension and its list of computers to wake.
+//! Its power LED can be stale or wrong, so the reading decides nothing.
 
-use serde::Deserialize;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+
+use if_addrs::IfAddr;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::session::{CallError, Session};
+
+/// A computer that accepts power requests, also when it has no local address to wake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct GuestPower {
+    mac: Option<[u8; 6]>,
+}
+
+/// A request for OS Services on the computer itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DirectAction {
+    /// Restart the computer.
+    Restart,
+    /// Put it to sleep.
+    Sleep,
+    /// Shut it down.
+    Shutdown,
+}
+
+impl DirectAction {
+    /// Asks the computer once, without retrying if it goes away before answering.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal or the reason the answer was lost.
+    pub async fn take(self, session: &Session) -> Result<(), CallError> {
+        session.call("guestPower", json!({"action": self})).await?;
+        Ok(())
+    }
+}
+
+/// Where this viewer can send a wake packet after the connection ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Wake {
+    local: Ipv4Addr,
+    mac: [u8; 6],
+}
+
+impl GuestPower {
+    /// Keeps the local address of this connection so a packet never takes the default route elsewhere.
+    #[must_use]
+    pub fn wake(self, session: &Session) -> Option<Wake> {
+        let IpAddr::V4(local) = session.local_ip else {
+            return None;
+        };
+        let mac = self.mac?;
+        (local.is_private() && mac != [0; 6] && mac[0] & 1 == 0).then_some(Wake { local, mac })
+    }
+}
+
+impl Wake {
+    /// Broadcasts once on the network where the viewer reached the computer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if that address is gone or the packet cannot be sent.
+    pub fn send(self) -> io::Result<()> {
+        let broadcast = if_addrs::get_if_addrs()?
+            .into_iter()
+            .find_map(|interface| match &interface.addr {
+                IfAddr::V4(own)
+                    if own.ip == self.local && interface.is_oper_up() && !interface.is_p2p() =>
+                {
+                    broadcast(own.ip, own.prefixlen)
+                }
+                _ => None,
+            })
+            .ok_or_else(|| io::Error::other("This computer has left the local network"))?;
+        let socket = UdpSocket::bind((self.local, 0))?;
+        socket.set_broadcast(true)?;
+        socket.send_to(&magic_packet(self.mac), (broadcast, 9))?;
+        Ok(())
+    }
+}
+
+// On Windows the adapter's first matching prefix can describe the host alone.
+fn broadcast(ip: Ipv4Addr, prefix: u8) -> Option<Ipv4Addr> {
+    (prefix <= 30).then(|| Ipv4Addr::from_bits(ip.to_bits() | (u32::MAX >> prefix)))
+}
+
+// The whole payload is a six-byte prefix and sixteen copies of the address.
+fn magic_packet(mac: [u8; 6]) -> [u8; 102] {
+    let mut packet = [0xff; 102];
+    packet[6..].as_chunks_mut::<6>().0.fill(mac);
+    packet
+}
 
 /// What the device can power the target with, as read once per session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,6 +313,43 @@ async fn call<T: serde::de::DeserializeOwned>(
 mod tests {
     use super::*;
     use googletest::prelude::*;
+
+    #[test]
+    fn wake_broadcast_sets_all_host_bits() {
+        let ip = Ipv4Addr::new(192, 0, 2, 70);
+        assert_eq!(broadcast(ip, 24), Some(Ipv4Addr::new(192, 0, 2, 255)));
+        assert_eq!(broadcast(ip, 26), Some(Ipv4Addr::new(192, 0, 2, 127)));
+        assert_eq!(broadcast(ip, 31), None);
+        assert_eq!(broadcast(ip, 32), None);
+    }
+
+    #[test]
+    fn direct_power_needs_its_own_offer() -> googletest::Result<()> {
+        use crate::state::VideoState;
+        let old = VideoState::parse(json!({"guestCreditTerminal": true}))?;
+        assert_that!(old.guest_power, none());
+        let local = VideoState::parse(json!({"guestPower": {"mac": [2,3,4,5,6,7]}}))?;
+        let power = local.guest_power.or_fail()?;
+        let mut session = Session::closed_for_test();
+        assert_that!(power.wake(&session), none());
+        session.local_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let wake = power.wake(&session).or_fail()?;
+        let mac = [2, 3, 4, 5, 6, 7];
+        let packet = magic_packet(wake.mac);
+        assert_eq!(&packet[..6], &[0xff; 6]);
+        assert_eq!(packet[6..], mac.repeat(16));
+        let remote = VideoState::parse(json!({"guestPower": {"mac": null}}))?;
+        assert_that!(remote.guest_power.or_fail()?.mac, none());
+        assert_eq!(
+            json!([
+                DirectAction::Restart,
+                DirectAction::Sleep,
+                DirectAction::Shutdown
+            ]),
+            json!(["restart", "sleep", "shutdown"])
+        );
+        Ok(())
+    }
 
     fn devices() -> serde_json::Result<Vec<WakeOnLanDevice>> {
         serde_json::from_value(json!([

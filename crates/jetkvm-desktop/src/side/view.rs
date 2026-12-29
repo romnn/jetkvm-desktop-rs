@@ -43,7 +43,7 @@ const TABS: [(Tab, &str); 3] = [
     (Tab::Settings, "Settings"),
 ];
 
-const TABS_WITHOUT_JETKVM: [(Tab, &str); 2] =
+const TABS_WITHOUT_POWER: [(Tab, &str); 2] =
     [(Tab::Metrics, "Metrics"), (Tab::Settings, "Settings")];
 
 /// What the side window remembers between frames.
@@ -81,7 +81,8 @@ impl View {
             vec2(window.width() - 2.0 * INSET, TABS_HEIGHT),
         );
         let was_metrics = self.tab == Tab::Metrics;
-        self.tabs(ui, tabs, snapshot.has_jetkvm, &palette);
+        let has_power = snapshot.has_jetkvm || snapshot.machine.direct.is_some();
+        self.tabs(ui, tabs, has_power, &palette);
         let is_metrics = self.tab == Tab::Metrics;
         if is_metrics != was_metrics {
             actions.push(Action::LookAtMetrics(is_metrics));
@@ -132,16 +133,16 @@ impl View {
         self.tab = tab;
     }
 
-    fn tabs(&mut self, ui: &Ui, rect: Rect, has_jetkvm: bool, palette: &Palette) {
+    fn tabs(&mut self, ui: &Ui, rect: Rect, has_power: bool, palette: &Palette) {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(9), palette.raised);
-        let (tabs, count) = if has_jetkvm {
+        let (tabs, count) = if has_power {
             (TABS.as_slice(), 3.0)
         } else {
             if self.tab == Tab::Power {
                 self.select(Tab::Metrics);
             }
-            (TABS_WITHOUT_JETKVM.as_slice(), 2.0)
+            (TABS_WITHOUT_POWER.as_slice(), 2.0)
         };
         let width = (rect.width() - 4.0) / count;
         let mut left = rect.left() + 2.0;
@@ -449,6 +450,54 @@ mod tests {
     use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, RawInput, Shape, TouchPhase};
     use googletest::prelude::*;
     use std::time::Duration;
+
+    #[test]
+    fn power_names_the_jetkvm_even_beside_direct_controls() -> googletest::Result<()> {
+        let start = Instant::now();
+        let mut snapshot = preview::snapshot(State::Normal, start);
+        snapshot.address = "power-controller.example.invalid:8080".into();
+        for direct in [None, Some(crate::machine::Direct::Connected(None))] {
+            snapshot.machine.direct = direct;
+            let mut view = View {
+                tab: Tab::Power,
+                ..View::new()
+            };
+            let shapes = shapes_in(&mut view, &snapshot, start);
+            let bounds = |word| {
+                shapes.iter().find_map(|shape| match &shape.shape {
+                    Shape::Text(text) if text.galley.text() == word => {
+                        Some(text.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+            };
+            let address = bounds(snapshot.address.as_str()).or_fail()?;
+            let state = bounds(snapshot.machine.state).or_fail()?;
+            assert!(address.right() < state.left());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_power_needs_no_jetkvm() {
+        use crate::machine::Direct;
+        let start = Instant::now();
+        let words = |direct| {
+            let mut snapshot = preview::snapshot(State::WithoutJetkvm, start);
+            snapshot.machine.direct = direct;
+            texts_of(&snapshot, Tab::Power, start)
+        };
+        assert!(!words(None).iter().any(|text| text == "Power"));
+        let shown = words(Some(Direct::Connected(None)));
+        for action in ["Power", "Restart", "Sleep", "Shut Down"] {
+            assert!(shown.iter().any(|text| text == action), "{shown:?}");
+        }
+        assert!(shown.iter().any(|text| text.contains("Tailscale")));
+        assert!(!shown.iter().any(|text| text.contains("JetKVM")));
+        let gone = words(Some(Direct::Disconnected(None)));
+        assert!(!gone.iter().any(|text| text == "Restart" || text == "Wake"));
+        assert!(gone.iter().any(|text| text.contains("Tailscale")));
+    }
 
     /// Whoever changes a setting at the end of the list sees that it is not saved.
     #[gtest]

@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::display::GuestDisplay;
 use crate::guest::VideoRate;
-use crate::power::Reading;
+use crate::power::{GuestPower, Reading};
 
 /// What the device last reported in a session, each part as of its newest notification.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -96,6 +96,8 @@ pub struct VideoState {
     pub guest_terminal: bool,
     /// Whether OS Services itself offers a terminal, whose output waits for the viewer's credit.
     pub guest_credit_terminal: bool,
+    /// The power controls that OS Services allows over a direct connection.
+    pub guest_power: Option<GuestPower>,
     /// What the target accepts as files, while OS Services offers it.
     pub guest_file: Option<GuestFile>,
     /// Which input OS Services takes from a viewer connected straight to it, which is none until it
