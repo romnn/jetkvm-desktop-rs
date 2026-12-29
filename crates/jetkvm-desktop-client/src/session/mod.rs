@@ -1680,6 +1680,13 @@ impl Peer {
             self.pointer.send_replace(look.unwrap_or_default());
             return;
         }
+        if method == "guestMicrophoneEnded" {
+            if let Some(Carried(voice)) = &self.voice {
+                let reason = params.get("reason").and_then(Value::as_str);
+                voice.lose(reason.unwrap_or("the computer ended it").into());
+            }
+            return;
+        }
         let mut applied = Ok(false);
         self.device_state.send_if_modified(|state| {
             applied = state.apply(method, params);

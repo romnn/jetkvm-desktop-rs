@@ -55,16 +55,21 @@ Turn on **Microphone** in the settings of the side window, and programs on the o
 - **To turn it off,** use the switch, or close the side window.
 
 > [!WARNING]
-> A program there that goes on recording after you turn it off can get that computer's own microphone.
+> On Linux, a program that goes on recording after you turn it off can get that computer's own microphone.
 > So mute the call itself if you must not be heard.
 
 Which microphone a program gets then is up to the sound server there, which also remembers the one that you chose for a program.
+On a Mac, the program hears silence instead, and on Windows too, after what is still on its way through VB-CABLE, about 150 ms.
 
 ### Where there is a switch
 
-- **Directly to Linux:** yes.
-  Choose the microphone **jetkvm-desktop** in the program there.
-- **Directly to a Mac or Windows:** no, because only an installed driver can add a microphone there.
+- **Directly to Linux, a Mac or Windows:** yes.
+  [Linux](#directly-to-linux) needs nothing more on most desktops.
+  [A Mac](#directly-to-a-mac) and [Windows](#directly-to-windows) need a driver, which you install once.
+  If something is missing, the settings say what to do.
+  If the microphone stops working for five seconds, OS Services newer than 1.0.0 tells the viewer.
+  The viewer then stops recording and says why.
+  On Linux, older versions keep trying to restore the microphone while the viewer keeps recording.
 - **Through a JetKVM:** yes, once its USB microphone is on.
   Turn that on under **Audio & Camera** on the JetKVM's web page.
   Until then, the settings say **Off in the JetKVM**.
@@ -72,12 +77,53 @@ Which microphone a program gets then is up to the sound server there, which also
 
 ### Directly to Linux
 
+Choose the microphone **jetkvm-desktop** in the program there.
+It is in the list only while your microphone is on.
+
 The other computer needs PipeWire 1.0 with its PulseAudio server, or PulseAudio 16.
 Older ones have not been tried.
 
 A program hears you about 70 ms late with PipeWire and 50 ms late with PulseAudio, besides the time that your microphone and the network take.
 If the network varies a lot, it is later than that.
 Once the network is even again, the voice catches up within seconds.
+
+### Directly to a Mac
+
+Run this once on the Mac, for all its users, with [the full path]({{< ref "/docs/run/start.md#where-the-program-is" >}}) unless you installed it with Homebrew.
+It takes an administrator, and the sound of the Mac can stop for a moment:
+
+```sh
+sudo ipkvm-os-services --install-microphone
+```
+
+Then choose the microphone **jetkvm-desktop** in the program there.
+It stays in the list and is silent while nobody speaks.
+
+> [!NOTE]
+> Nobody has tried this on a Mac of their own yet.
+> It is not known whether macOS loads the driver there, as Apple has not signed it.
+> If it does not, [say so](https://github.com/romnn/os-services/issues), and do not turn off any protection of the Mac for it.
+
+- **Other users of the Mac** who are signed in may hear you through it too.
+- **After an update of the service,** the driver stays.
+  If the viewer says that it is of another version, run the command again.
+- **To remove it,** run `sudo ipkvm-os-services --uninstall-microphone`.
+
+### Directly to Windows
+
+Programs hear you through [VB-CABLE](https://vb-audio.com/Cable/), a driver from VB-Audio, which is not a part of OS Services.
+It is free for private use, and its maker asks for a donation.
+At work, it needs [a licence](https://vb-audio.com/Services/licensing.htm).
+
+1. On the other computer, download VB-CABLE, unpack all of it, and run `VBCABLE_Setup_x64.exe` as an administrator.
+2. Restart Windows.
+3. Under **Settings → System → Sound**, choose your speakers as the output again.
+   The setup can have made **CABLE Input** the output, and then programs hear everything that the computer plays, also while no viewer is connected.
+   Until you change that, your microphone does not turn on, and it turns off if you choose the cable while you speak.
+4. Choose the microphone **CABLE Output** in the program there.
+   It stays in the list and is silent while nobody speaks and nothing else plays into the cable.
+
+To remove VB-CABLE, run its setup again.
 
 ### Which microphone it records
 

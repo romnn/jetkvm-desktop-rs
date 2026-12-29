@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use color_eyre::eyre::{self, WrapErr as _};
 use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::microphone::{self, GAP, MOST_AGE, Voice, VoiceCodec, VoicePacket};
+use jetkvm_desktop_client::rpc::RpcError;
 use jetkvm_desktop_client::session::{CallError, Session};
 
 use super::resample::Resampler;
@@ -221,6 +222,10 @@ impl Microphone {
                 } else {
                     format!("This computer records {name} and sends it to the target.")
                 });
+                // What was missing as the session began is there now.
+                if let Some(offer) = &mut self.offer {
+                    offer.reason = None;
+                }
             }
             (News::Ended(problem), state) => {
                 let told = matches!(state, State::Stopping);
@@ -235,6 +240,9 @@ impl Microphone {
                         // Turning it on asks again, as the target may have it by then.
                         Ok(microphone::Offer::Takes | microphone::Offer::Inactive) => {
                             (Switch::Offered(id), None)
+                        }
+                        Ok(microphone::Offer::Needs(remedy)) => {
+                            (Switch::Offered(id), Some(format!("{remedy}.")))
                         }
                         Ok(microphone::Offer::Nothing) => (Switch::Missing, None),
                         // The web interface, which can change this, takes over the session.
@@ -293,10 +301,25 @@ async fn job<I: Input>(
     // The target first, so that nothing is recorded for one that has no use for it.
     let recorded = match microphone::switch(session, true).await {
         Ok(()) => {
-            tokio::task::spawn_blocking(move || record(&voice, |sink| open(sink, guard), &window))
-                .await
-                .unwrap_or_else(|_| Err(eyre::eyre!("it crashed")))
+            let recording = voice.clone();
+            tokio::task::spawn_blocking(move || {
+                record(&recording, |sink| open(sink, guard), &window)
+            })
+            .await
+            .unwrap_or_else(|_| Err(eyre::eyre!("it crashed")))
+            // The computer can end it too.
+            .and_then(|()| {
+                voice
+                    .problem()
+                    .map_or(Ok(()), |problem| Err(eyre::eyre!("{problem}")))
+            })
         }
+        // The computer says in its own words why.
+        Err(CallError::Rpc(RpcError {
+            code: microphone::NO_MICROPHONE,
+            message,
+            ..
+        })) => Err(eyre::eyre!(message)),
         Err(err) => Err(eyre::eyre!("the target adds none: {}", error_chain(&err))),
     };
     // Also after a failure, as the target may have added it all the same.
@@ -320,9 +343,9 @@ async fn check_jetkvm(session: &Session) -> eyre::Result<Guard> {
         microphone::Offer::Inactive => Err(eyre::eyre!(
             "the JetKVM's USB microphone is on in its settings, but the target does not have it"
         )),
-        microphone::Offer::Off | microphone::Offer::Nothing => Err(eyre::eyre!(
-            "the JetKVM's USB microphone is off in its settings"
-        )),
+        microphone::Offer::Needs(_) | microphone::Offer::Off | microphone::Offer::Nothing => Err(
+            eyre::eyre!("the JetKVM's USB microphone is off in its settings"),
+        ),
     }
 }
 
@@ -603,7 +626,7 @@ mod tests {
     use jetkvm_desktop_client::session::{
         Acquaintance, Cipher, Destination, SessionOptions, VideoCodecs,
     };
-    use jetkvm_desktop_device::{Computer, Device, DeviceOptions, Event};
+    use jetkvm_desktop_device::{Computer, Device, DeviceOptions, Event, Viewer};
     use serde_json::json;
     use tokio::sync::{mpsc, oneshot, watch};
 
@@ -665,8 +688,10 @@ mod tests {
         sink: mpsc::UnboundedSender<Sink>,
         /// The position of each packet.
         voice: mpsc::UnboundedReceiver<u64>,
-        /// What the device answers to `getMicrophoneState` from now on.
-        answer: watch::Sender<serde_json::Value>,
+        /// What the device answers to `getMicrophoneState` from now on, or why it has no microphone.
+        answer: watch::Sender<Result<serde_json::Value, &'static str>>,
+        /// Ends the voice, for the reason that the computer gives.
+        lose: mpsc::UnboundedSender<&'static str>,
         /// Kept, as the session ends with it.
         #[expect(dead_code, reason = "held, never read: dropping it ends the session")]
         device: Device,
@@ -689,7 +714,7 @@ mod tests {
                 ..DeviceOptions::default()
             })
             .await?;
-            let (answer, answers) = watch::channel(json!({"enabled": true}));
+            let (answer, answers) = watch::channel(Ok(json!({"enabled": true})));
             let mut options = SessionOptions {
                 destination: Destination::any(device.address().to_string().parse()?),
                 acquaintance,
@@ -706,43 +731,13 @@ mod tests {
             let (frames, _) = std::sync::mpsc::sync_channel(1);
             let (sound, _) = std::sync::mpsc::sync_channel(1);
             let (session, _) = Session::connect(&mut options, frames, Some(sound)).await?;
-            let mut viewer = device.accept().await.ok_or_eyre("nobody came")?;
+            let viewer = device.accept().await.ok_or_eyre("nobody came")?;
 
             let (steps, reached) = mpsc::unbounded_channel();
             let steps = Steps(steps);
             let (heard, voice) = mpsc::unbounded_channel();
-            tokio::spawn({
-                let steps = steps.clone();
-                async move {
-                    while let Some(event) = viewer.next().await {
-                        match event {
-                            Event::Call(call) if call.method() == "guestMicrophoneSet" => {
-                                let on = call.params()["enabled"] == json!(true);
-                                let step = if on {
-                                    Step::AddToTarget
-                                } else {
-                                    Step::RemoveFromTarget
-                                };
-                                steps.reach(step).await.ok();
-                                call.succeed(&json!(null));
-                            }
-                            Event::Call(call) if call.method() == "getUsbConfig" => {
-                                call.succeed(
-                                    &json!({"vendor_id": "0x1d6b", "product_id": "0x0104"}),
-                                );
-                            }
-                            Event::Call(call) => {
-                                let answer = answers.borrow().clone();
-                                call.succeed(&answer);
-                            }
-                            Event::Voice(packet) => {
-                                heard.send(packet.position).ok();
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            });
+            let (lose, reasons) = mpsc::unbounded_channel();
+            tokio::spawn(stand_in(viewer, steps.clone(), answers, reasons, heard));
             let (tell, news) = mpsc::unbounded_channel();
             let window = WindowProxy::new(move |event| {
                 if let UserEvent::Microphone(news) = event {
@@ -762,6 +757,7 @@ mod tests {
                 sink,
                 voice,
                 answer,
+                lose,
                 device,
             };
             trial.hear().await?;
@@ -806,6 +802,53 @@ mod tests {
         async fn hear(&mut self) -> eyre::Result<bool> {
             let news = tokio::time::timeout(STEP_LIMIT, self.news.recv()).await?;
             Ok(self.microphone.hear(news.ok_or_eyre("no more news")?))
+        }
+    }
+
+    /// Stands in for the device of a [`Trial`], until the session ends.
+    async fn stand_in(
+        mut viewer: Viewer,
+        steps: Steps,
+        answers: watch::Receiver<Result<serde_json::Value, &'static str>>,
+        mut reasons: mpsc::UnboundedReceiver<&'static str>,
+        heard: mpsc::UnboundedSender<u64>,
+    ) {
+        loop {
+            let event = tokio::select! {
+                event = viewer.next() => event,
+                Some(reason) = reasons.recv() => {
+                    let reason = json!({"reason": reason});
+                    viewer.notify("guestMicrophoneEnded", &reason);
+                    continue;
+                }
+            };
+            let Some(event) = event else { break };
+            match event {
+                Event::Call(call) if call.method() == "guestMicrophoneSet" => {
+                    let on = call.params()["enabled"] == json!(true);
+                    let step = if on {
+                        Step::AddToTarget
+                    } else {
+                        Step::RemoveFromTarget
+                    };
+                    steps.reach(step).await.ok();
+                    match *answers.borrow() {
+                        Ok(_) => call.succeed(&json!(null)),
+                        Err(reason) => call.fail(microphone::NO_MICROPHONE, reason),
+                    }
+                }
+                Event::Call(call) if call.method() == "getUsbConfig" => {
+                    call.succeed(&json!({"vendor_id": "0x1d6b", "product_id": "0x0104"}));
+                }
+                Event::Call(call) => match &*answers.borrow() {
+                    Ok(state) => call.succeed(state),
+                    Err(reason) => call.fail(microphone::NO_MICROPHONE, reason),
+                },
+                Event::Voice(packet) => {
+                    heard.send(packet.position).ok();
+                }
+                _ => {}
+            }
         }
     }
 
@@ -889,6 +932,46 @@ mod tests {
         Ok(())
     }
 
+    /// A computer says in its own words what is missing, until it has a microphone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_computer_says_what_its_microphone_needs() -> eyre::Result<()> {
+        let mut trial = Trial::new(true).await?;
+        trial.answer.send(Err("Install the driver"))?;
+        let offer = trial.microphone.offer.as_ref();
+        let session = offer.ok_or_eyre("there is a session")?.session.clone();
+        trial.microphone.offer(session);
+        trial.hear().await?;
+        let MicrophoneView { switch, note, .. } = trial.microphone.view();
+        assert_that!(switch, matches_pattern!(Switch::Offered(anything())));
+        assert_that!(note, some(eq("Install the driver.")));
+
+        trial.turn_on();
+        trial.go_on_to(Step::RemoveFromTarget).await?.send(()).ok();
+        assert_that!(trial.hear().await?, eq(true));
+        let note = trial.microphone.view().note;
+        assert_that!(note, some(eq("The microphone is off: Install the driver.")));
+
+        trial.answer.send(Ok(json!({"enabled": true})))?;
+        trial.turn_on();
+        trial.go_on_to(Step::Start).await?.send(()).ok();
+        let mut sink = trial.sinks.recv().await.ok_or_eyre("it was opened")?;
+        sink.write(RATE, None, std::iter::repeat_n(0.5, 480));
+        trial.hear().await?;
+        trial.microphone.turn_off();
+        trial.go_on_to(Step::RemoveFromTarget).await?.send(()).ok();
+        trial.hear().await?;
+        assert_that!(trial.microphone.view().note, none());
+
+        trial.turn_on();
+        trial.go_on_to(Step::Start).await?.send(()).ok();
+        trial.lose.send("The driver is gone")?;
+        trial.go_on_to(Step::RemoveFromTarget).await?.send(()).ok();
+        assert_that!(trial.hear().await?, eq(true));
+        let note = trial.microphone.view().note;
+        assert_that!(note, some(eq("The microphone is off: The driver is gone.")));
+        Ok(())
+    }
+
     /// Whatever a JetKVM said as the session began, it is asked again before anything is opened, and the
     /// window says why the target would hear nothing.
     #[tokio::test(flavor = "multi_thread")]
@@ -899,7 +982,7 @@ mod tests {
             (json!({"enabled": true, "active": false}), "does not have"),
             (json!("later"), "does not say"),
         ] {
-            trial.answer.send(answer)?;
+            trial.answer.send(Ok(answer))?;
             trial.turn_on();
             trial.go_on_to(Step::Ask).await?.send(()).ok();
             trial.hear().await?;
@@ -911,7 +994,7 @@ mod tests {
         }
 
         let active = json!({"enabled": true, "active": true});
-        trial.answer.send(active)?;
+        trial.answer.send(Ok(active))?;
         trial.turn_on();
         trial.go_on_to(Step::Start).await?.send(()).ok();
         Ok(())

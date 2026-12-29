@@ -2,13 +2,13 @@
 //!
 //! A JetKVM plays the voice it gets into the target as a USB microphone, where that is on in its
 //! settings, which the client never changes.
-//! A computer the client is connected to directly adds a microphone for as long as the client asks
-//! for one.
+//! A computer the client is connected to directly gives its programs the voice for as long as the
+//! client asks for that.
 
 mod encoder;
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -95,6 +95,8 @@ struct Line {
     waiting: Mutex<Option<VecDeque<VoicePacket>>>,
     arrived: Notify,
     ended: Notify,
+    /// Why the computer ended it, if it did.
+    problem: OnceLock<String>,
 }
 
 impl Voice {
@@ -104,6 +106,7 @@ impl Voice {
             waiting: Mutex::new(Some(VecDeque::new())),
             arrived: Notify::new(),
             ended: Notify::new(),
+            problem: OnceLock::new(),
         }))
     }
 
@@ -132,6 +135,18 @@ impl Voice {
     pub fn end(&self) {
         *self.0.waiting.lock() = None;
         self.0.ended.notify_one();
+    }
+
+    /// Ends it, as the computer says that its programs do not hear it any more.
+    pub(crate) fn lose(&self, problem: String) {
+        self.0.problem.get_or_init(|| problem);
+        self.end();
+    }
+
+    /// Returns why the computer's programs do not hear it any more, if the computer ended it.
+    #[must_use]
+    pub fn problem(&self) -> Option<&str> {
+        self.0.problem.get().map(String::as_str)
     }
 
     /// Waits until it has ended, for the one task that does.
@@ -218,8 +233,13 @@ impl Drop for Carried {
     }
 }
 
+/// The code of a computer's error when its programs cannot hear the user.
+///
+/// Its message says why, or what somebody there has to do.
+pub const NO_MICROPHONE: i64 = -32000;
+
 /// What the device does with the user's voice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Offer {
     /// It gives it to the target's programs.
     Takes,
@@ -227,6 +247,8 @@ pub enum Offer {
     Off,
     /// Its USB microphone is on in its settings, but the target does not have it.
     Inactive,
+    /// The computer could have one, once somebody there does this.
+    Needs(String),
     /// It has no microphone for the target.
     Nothing,
 }
@@ -257,6 +279,11 @@ pub async fn offer(session: &Session) -> Result<Offer, CallError> {
                 (true, _) => Offer::Takes,
             })
         }
+        Err(CallError::Rpc(RpcError {
+            code: NO_MICROPHONE,
+            message,
+            ..
+        })) if session.kind() == Kind::Computer => Ok(Offer::Needs(message)),
         // A computer that can have no microphone does not know the call, and neither does old
         // firmware.
         Err(CallError::Rpc(RpcError {
@@ -276,7 +303,7 @@ pub async fn offer(session: &Session) -> Result<Offer, CallError> {
 /// Returns [`CallError`] when the computer cannot add one, or the session ends.
 pub async fn switch(session: &Session, on: bool) -> Result<(), CallError> {
     if session.kind() == Kind::Computer {
-        let enabled = json!({"enabled": on});
+        let enabled = json!({"enabled": on, "notifyEnded": true});
         session.call("guestMicrophoneSet", enabled).await?;
     }
     Ok(())
@@ -303,8 +330,9 @@ mod tests {
     /// transport.
     #[gtest]
     fn only_fresh_speech_goes_out_and_none_after_the_end() -> googletest::Result<()> {
-        let now = Instant::now();
-        let old = now.checked_sub(2 * MOST_AGE).or_fail()?;
+        let old = Instant::now().checked_sub(2 * MOST_AGE).or_fail()?;
+        // Stays fresh, however slow the computer is.
+        let now = Instant::now() + Duration::from_secs(600);
         let voice = Voice::new(VoiceCodec::Opus);
         voice.send(packet(1, old));
         voice.send(packet(2, now));

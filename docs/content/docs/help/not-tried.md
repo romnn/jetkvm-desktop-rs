@@ -46,6 +46,8 @@ If you do, say how it went, also when it works: in an issue [of the viewer](http
 - **Through a real JetKVM.**
 - **Directly to a real Linux computer.**
   It was tried in virtual machines only.
+- **[Directly to a Mac]({{< ref "/docs/use/sound-and-microphone.md#directly-to-a-mac" >}}) or [to Windows]({{< ref "/docs/use/sound-and-microphone.md#directly-to-windows" >}}).**
+  Nobody knows yet whether a normal Mac loads the driver for it.
 - **With older sound servers** on the other computer than PipeWire 1.0 and PulseAudio 16.
 
 ## A TV

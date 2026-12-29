@@ -5,6 +5,7 @@
 Makes the audio line of [ADR 13](0013-audio-plays-only-where-it-cannot-loop.md) `sendrecv`, as that
 record expected, and extends its rules to recording.
 Adds to what the side window of [ADR 21](0021-a-viewer-and-a-side-window.md) shows.
+[ADR 51](0051-a-microphone-of-a-driver.md) adds macOS and Windows, on which this record knows no microphone.
 
 **Nobody has tried the microphone through a real JetKVM yet**, only through the stand-in of
 `crates/jetkvm-desktop-device`.

@@ -2724,7 +2724,7 @@ mod tests {
             if works {
                 call.succeed(&json!(null));
             } else {
-                call.fail("not now");
+                call.fail(-32603, "not now");
             }
             // Other news of the TV, which asks for nothing.
             app.outlet.watched.send_replace(watched);
