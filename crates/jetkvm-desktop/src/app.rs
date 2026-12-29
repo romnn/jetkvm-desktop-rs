@@ -1016,15 +1016,21 @@ impl App {
         }
     }
 
-    fn on_wheel(&mut self, delta: MouseScrollDelta, scale_factor: f64) {
-        if self.shown().is_none() {
+    fn on_wheel(&mut self, delta: MouseScrollDelta) {
+        let (Some(view), Some(_)) = (&self.view, self.shown()) else {
             return;
-        }
+        };
         let notches = match delta {
-            MouseScrollDelta::LineDelta(x, y) => self.scroll.add_lines(f64::from(x), f64::from(y)),
-            MouseScrollDelta::PixelDelta(position) => self
-                .scroll
-                .add_pixels(position.x / scale_factor, position.y / scale_factor),
+            MouseScrollDelta::LineDelta(x, y)
+                if cfg!(windows) || graphics::is_on_wayland(&view.window) =>
+            {
+                self.scroll.add_wheel(x, y)
+            }
+            MouseScrollDelta::LineDelta(x, y) => self.scroll.add_lines(x, y),
+            MouseScrollDelta::PixelDelta(position) => {
+                let position = position.to_logical(view.window.scale_factor());
+                self.scroll.add_pixels(position.x, position.y)
+            }
         };
         if notches.vertical != 0 || notches.horizontal != 0 {
             self.send(ClientMessage::Wheel {
@@ -1523,19 +1529,6 @@ struct Look {
     blur: f32,
 }
 
-/// How a window presents: with `tearing` in the middle of a refresh where the surface can, else with the
-/// newest picture at the next one, and else each picture at a refresh of its own.
-pub fn present_mode(capabilities: &wgpu::SurfaceCapabilities, tearing: bool) -> wgpu::PresentMode {
-    let modes = &capabilities.present_modes;
-    if tearing && modes.contains(&wgpu::PresentMode::Immediate) {
-        wgpu::PresentMode::Immediate
-    } else if modes.contains(&wgpu::PresentMode::Mailbox) {
-        wgpu::PresentMode::Mailbox
-    } else {
-        wgpu::PresentMode::Fifo
-    }
-}
-
 /// The window, its surface, and the graphics device it is drawn with.
 struct Canvas {
     window: Arc<Window>,
@@ -1548,27 +1541,18 @@ struct Canvas {
 }
 
 impl Canvas {
-    /// Opens them, with the device shared with the hardware decoder only when `playback` allows
-    /// hardware.
-    fn open(
-        event_loop: &ActiveEventLoop,
+    /// Shares the device with the decoder when `playback` allows hardware.
+    fn create(
+        drawing: Drawing,
         runtime: &tokio::runtime::Handle,
-        driver: &graphics::Driver,
         playback: Playback,
     ) -> color_eyre::eyre::Result<(Self, VideoContext)> {
-        let window = Arc::new(
-            event_loop.create_window(Window::default_attributes().with_title(crate::NAME))?,
-        );
         let Drawing {
+            window,
             instance,
             surface,
             adapter,
-        } = driver.open(
-            event_loop,
-            runtime,
-            &window,
-            wgpu::PowerPreference::HighPerformance,
-        )?;
+        } = drawing;
         let GraphicsDevice {
             device,
             queue,
@@ -1577,6 +1561,14 @@ impl Canvas {
             &adapter,
             playback.acceleration,
         ))?;
+        let config = graphics::configure(
+            runtime,
+            &surface,
+            &adapter,
+            &device,
+            window.inner_size(),
+            playback.tearing,
+        )?;
         // A lost device draws nothing more, and wgpu panics once it is polled, for which an event
         // that closes the app would come too late.
         // The JetKVM releases what the target holds once it misses the session.
@@ -1584,37 +1576,14 @@ impl Canvas {
             tracing::error!(%message, "the graphics device is lost, which ends the app");
             crate::end(true);
         });
-        let capabilities = surface.get_capabilities(&adapter);
-        // Decoded video is gamma-encoded already, so the surface must not encode it again.
-        let format = capabilities
-            .formats
-            .iter()
-            .copied()
-            .find(|format| !format.is_srgb())
-            .or_else(|| capabilities.formats.first().copied())
-            .ok_or_else(|| color_eyre::eyre::eyre!("the surface supports no format"))?;
-        let present_mode = present_mode(&capabilities, playback.tearing);
         let info = adapter.get_info();
         tracing::info!(
-            ?format,
-            ?present_mode,
+            format = ?config.format,
+            present_mode = ?config.present_mode,
             adapter = ?info.name,
             api = ?info.backend,
             "surface ready"
         );
-        let size =
-            graphics::surface_size(&device, window.inner_size()).unwrap_or(PhysicalSize::new(1, 1));
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            width: size.width,
-            height: size.height,
-            present_mode,
-            desired_maximum_frame_latency: 1,
-            alpha_mode: wgpu::CompositeAlphaMode::Auto,
-            view_formats: Vec::new(),
-            color_space: wgpu::SurfaceColorSpace::Auto,
-        };
         let canvas = Self {
             window,
             instance,
@@ -1640,7 +1609,6 @@ impl View {
             device,
             queue,
         } = canvas;
-        surface.configure(&device, &config);
         let video = VideoRenderer::new(&device, config.format);
         let egui = egui::Context::default();
         crate::side::theme::dress(&egui);
@@ -1990,8 +1958,13 @@ impl App {
         if self.view.is_some() {
             return Ok(());
         }
-        let (canvas, video_context) =
-            Canvas::open(event_loop, &self.runtime, &self.driver, self.playback)?;
+        let (canvas, video_context) = self.driver.open(
+            event_loop,
+            &self.runtime,
+            Window::default_attributes().with_title(crate::NAME),
+            wgpu::PowerPreference::HighPerformance,
+            |drawing| Canvas::create(drawing, &self.runtime, self.playback),
+        )?;
         // The connection needs no more than the device, so it does not wait for what draws.
         if let Some(broker) = self.broker.take() {
             let options = connection::Options {
@@ -2166,7 +2139,6 @@ impl App {
             view.passes.on_input(Instant::now());
         }
         let over_panel = view.egui.egui_wants_pointer_input();
-        let scale_factor = view.window.scale_factor();
         match event {
             // The session closes as the app exits, releasing what the target holds.
             WindowEvent::CloseRequested => self.quit(event_loop),
@@ -2228,7 +2200,7 @@ impl App {
                 self.on_mouse_button(state, button);
             }
             WindowEvent::MouseWheel { delta, .. } if !over_panel && self.focused => {
-                self.on_wheel(delta, scale_factor);
+                self.on_wheel(delta);
             }
             _ => {}
         }

@@ -9,7 +9,7 @@ use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
 use winit::dpi::PhysicalSize;
 use winit::event_loop::{ActiveEventLoop, OwnedDisplayHandle};
 use winit::raw_window_handle::{HasDisplayHandle as _, RawDisplayHandle};
-use winit::window::Window;
+use winit::window::{Window, WindowAttributes};
 
 /// The graphics driver that the first window chooses, and each later one takes too.
 #[derive(Clone, Default)]
@@ -17,61 +17,65 @@ pub struct Driver {
     instance: Rc<OnceCell<wgpu::Instance>>,
 }
 
-/// What a window is drawn with.
+/// A window and a candidate driver for it.
 pub struct Drawing {
+    pub window: Arc<Window>,
     pub instance: wgpu::Instance,
     pub surface: wgpu::Surface<'static>,
     pub adapter: wgpu::Adapter,
 }
 
 impl Driver {
-    /// Returns what draws into `window`, on the graphics card that `preference` picks among several.
+    /// Opens a window with the first driver on which `create` can configure its surface.
     ///
     /// # Errors
     ///
-    /// Fails where no driver of this computer can draw into the window.
-    pub fn open(
+    /// Fails if the window cannot open or no driver can draw into it.
+    pub fn open<T>(
         &self,
         event_loop: &ActiveEventLoop,
         runtime: &tokio::runtime::Handle,
-        window: &Arc<Window>,
+        attributes: WindowAttributes,
         preference: wgpu::PowerPreference,
-    ) -> eyre::Result<Drawing> {
-        let drawing_with = |instance| Drawing::with(instance, runtime, window, preference);
-        let drawing = if let Some(instance) = self.instance.get() {
-            drawing_with(instance.clone())?
-        } else if cfg!(target_os = "linux") {
-            let vulkan = drawing_with(wgpu::Instance::new(wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::VULKAN,
-                ..wgpu::InstanceDescriptor::new_without_display_handle()
-            }));
-            match vulkan {
-                Ok(vulkan) if vulkan.is_on_card() => vulkan,
-                vulkan => {
-                    let opengl = drawing_with(opengl(event_loop.owned_display_handle()));
-                    match (vulkan, opengl) {
-                        (Ok(_), Ok(opengl))
-                            if opengl.is_on_card() && opengl.can_configure(runtime, window) =>
-                        {
-                            opengl
-                        }
-                        (Ok(vulkan), _) => vulkan,
-                        (Err(_), opengl) => opengl.wrap_err(
-                            "nothing on this computer can draw a window: that takes Vulkan, OpenGL 3.3 or \
-                             OpenGL ES 3.0, from the driver of the graphics card or from Mesa",
-                        )?,
-                    }
-                }
-            }
-        } else {
-            drawing_with(wgpu::Instance::new(
-                wgpu::InstanceDescriptor::new_without_display_handle(),
-            ))?
+        create: impl Fn(Drawing) -> eyre::Result<T>,
+    ) -> eyre::Result<T> {
+        let window = Arc::new(event_loop.create_window(attributes)?);
+        let candidate = |instance| Drawing::with(instance, runtime, &window, preference);
+        let open = |drawing: Drawing| {
+            let instance = drawing.instance.clone();
+            let info = drawing.adapter.get_info();
+            let canvas = create(drawing).inspect_err(|err| {
+                tracing::debug!(%err, api = ?info.backend, "cannot draw into the window");
+            })?;
+            self.instance.get_or_init(|| instance);
+            tracing::debug!(name = %info.name, kind = ?info.device_type, api = ?info.backend, "chose what draws a window");
+            Ok(canvas)
         };
-        let info = drawing.adapter.get_info();
-        tracing::debug!(name = %info.name, kind = ?info.device_type, api = ?info.backend, "chose what draws a window");
-        self.instance.get_or_init(|| drawing.instance.clone());
-        Ok(drawing)
+        if let Some(instance) = self.instance.get() {
+            return open(candidate(instance.clone())?);
+        }
+        let descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        if !cfg!(target_os = "linux") {
+            return open(candidate(wgpu::Instance::new(descriptor))?);
+        }
+
+        let vulkan = candidate(wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            ..descriptor
+        }));
+        let gl = || candidate(opengl(event_loop.owned_display_handle()));
+        match vulkan {
+            // Only a graphics card beats Vulkan on the processor.
+            Ok(cpu) if !cpu.is_on_card() => match gl() {
+                Ok(card) if card.is_on_card() => open(card).or_else(|_| open(cpu)),
+                other => open(cpu).or_else(|_| other.and_then(open)),
+            },
+            vulkan => vulkan.and_then(open).or_else(|_| gl().and_then(open)),
+        }
+        .wrap_err(
+            "nothing on this computer can draw a window: that takes Vulkan, OpenGL 3.3 or \
+             OpenGL ES 3.0, from the driver of the graphics card or from Mesa",
+        )
     }
 }
 
@@ -92,6 +96,7 @@ impl Drawing {
         };
         let adapter = runtime.block_on(instance.request_adapter(&options))?;
         Ok(Self {
+            window: Arc::clone(window),
             instance,
             surface,
             adapter,
@@ -101,31 +106,60 @@ impl Drawing {
     fn is_on_card(&self) -> bool {
         self.adapter.get_info().device_type != wgpu::DeviceType::Cpu
     }
+}
 
-    /// Whether `window` takes a surface of this driver, which OpenGL finds out only as it configures one.
-    ///
-    /// NVIDIA's refuses that under Wayland.
-    fn can_configure(&self, runtime: &tokio::runtime::Handle, window: &Arc<Window>) -> bool {
-        let configure = || -> eyre::Result<()> {
-            let surface = self.instance.create_surface(Arc::clone(window))?;
-            let descriptor = wgpu::DeviceDescriptor {
-                required_limits: wgpu::Limits::default()
-                    .or_worse_values_from(&self.adapter.limits()),
-                ..wgpu::DeviceDescriptor::default()
-            };
-            let (device, _) = runtime.block_on(self.adapter.request_device(&descriptor))?;
-            let config = surface
-                .get_default_config(&self.adapter, 1, 1)
-                .ok_or_eyre("the surface supports no format")?;
-            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-            surface.configure(&device, &config);
-            runtime
-                .block_on(scope.pop())
-                .map_or(Ok(()), |err| Err(err.into()))
-        };
-        configure()
-            .inspect_err(|err| tracing::debug!(%err, "OpenGL cannot draw into the window"))
-            .is_ok()
+/// Configures the surface for the first frame.
+///
+/// # Errors
+///
+/// A driver can still refuse the window here, as NVIDIA's EGL does on Wayland.
+pub fn configure(
+    runtime: &tokio::runtime::Handle,
+    surface: &wgpu::Surface<'_>,
+    adapter: &wgpu::Adapter,
+    device: &wgpu::Device,
+    size: PhysicalSize<u32>,
+    tearing: bool,
+) -> eyre::Result<wgpu::SurfaceConfiguration> {
+    let capabilities = surface.get_capabilities(adapter);
+    // Both egui and decoded video supply gamma-encoded colors.
+    let format = capabilities
+        .formats
+        .iter()
+        .copied()
+        .find(|format| !format.is_srgb())
+        .or_else(|| capabilities.formats.first().copied())
+        .ok_or_eyre("the surface supports no format")?;
+    let size = surface_size(device, size).unwrap_or(PhysicalSize::new(1, 1));
+    let config = wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format,
+        width: size.width,
+        height: size.height,
+        present_mode: present_mode(&capabilities, tearing),
+        desired_maximum_frame_latency: 1,
+        alpha_mode: wgpu::CompositeAlphaMode::Auto,
+        view_formats: Vec::new(),
+        color_space: wgpu::SurfaceColorSpace::Auto,
+    };
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    surface.configure(device, &config);
+    if let Some(err) = runtime.block_on(scope.pop()) {
+        return Err(err.into());
+    }
+    Ok(config)
+}
+
+/// Shows the picture immediately if tearing is allowed and the surface supports it.
+/// Otherwise the next refresh shows the newest picture where possible, or the next in order.
+fn present_mode(capabilities: &wgpu::SurfaceCapabilities, tearing: bool) -> wgpu::PresentMode {
+    let modes = &capabilities.present_modes;
+    if tearing && modes.contains(&wgpu::PresentMode::Immediate) {
+        wgpu::PresentMode::Immediate
+    } else if modes.contains(&wgpu::PresentMode::Mailbox) {
+        wgpu::PresentMode::Mailbox
+    } else {
+        wgpu::PresentMode::Fifo
     }
 }
 

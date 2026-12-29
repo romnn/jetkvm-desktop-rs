@@ -1,5 +1,8 @@
 //! Turns local scroll input into whole wheel notches.
 
+/// Wayland and Windows report wheel movement in 120ths of a notch.
+const UNITS_PER_NOTCH: f64 = 120.0;
+
 /// The trackpad distance, in logical pixels, that equals one wheel notch.
 ///
 /// A wheel notch scrolls about three lines on a typical desktop, which is roughly this far
@@ -15,8 +18,8 @@ pub struct Notches {
 
 /// Collects scroll input until it adds up to whole notches.
 ///
-/// A trackpad reports many small deltas per gesture. Sending a notch for each of them, as
-/// the web UI does, makes a short swipe scroll pages; summing them keeps the distance.
+/// A trackpad reports many small deltas per gesture.
+/// Keep fractions of a wheel unit for those so a slow swipe travels as far as a fast one.
 #[derive(Debug, Default)]
 pub struct ScrollAccumulator {
     vertical: f64,
@@ -29,12 +32,22 @@ impl ScrollAccumulator {
     ///
     /// The signs follow winit: positive `y` moves the content down, which is scrolling up.
     pub fn add_pixels(&mut self, x: f64, y: f64) -> Notches {
-        self.add(-x / PIXELS_PER_NOTCH, y / PIXELS_PER_NOTCH)
+        let units = UNITS_PER_NOTCH / PIXELS_PER_NOTCH;
+        self.add(-x * units, y * units)
     }
 
-    /// Adds a scroll of `x` by `y` wheel lines and returns the whole notches it completes.
-    pub fn add_lines(&mut self, x: f64, y: f64) -> Notches {
-        self.add(-x, y)
+    /// Keeps the full precision of line deltas from X11 and macOS.
+    pub fn add_lines(&mut self, x: f32, y: f32) -> Notches {
+        self.add(
+            -f64::from(x) * UNITS_PER_NOTCH,
+            f64::from(y) * UNITS_PER_NOTCH,
+        )
+    }
+
+    /// Recovers the integer wheel units before the rounding errors in winit's lines can add up.
+    pub fn add_wheel(&mut self, x: f32, y: f32) -> Notches {
+        let units = |lines| (f64::from(lines) * UNITS_PER_NOTCH).round();
+        self.add(-units(x), units(y))
     }
 
     /// Forgets partial notches, for example when the pointer leaves the picture.
@@ -50,17 +63,17 @@ impl ScrollAccumulator {
     }
 }
 
-/// Adds `delta` to `pending` and removes and returns its whole part, within `i8`.
+/// Adds wheel units and takes out as many whole notches as fit in a report.
 fn take_whole(pending: &mut f64, delta: f64) -> i8 {
     // A reversal starts counting afresh instead of first paying back the other direction.
     if pending.signum() != delta.signum() && delta != 0.0 {
         *pending = 0.0;
     }
     *pending += delta;
-    let whole = pending
+    let whole = (*pending / UNITS_PER_NOTCH)
         .trunc()
         .clamp(f64::from(i8::MIN), f64::from(i8::MAX));
-    *pending -= whole;
+    *pending -= whole * UNITS_PER_NOTCH;
     #[expect(
         clippy::cast_possible_truncation,
         reason = "the value is a whole number clamped to the i8 range"
@@ -91,6 +104,39 @@ mod tests {
         let mut scroll = ScrollAccumulator::default();
         assert_that!(scroll.add_pixels(0.0, 30.0).vertical, eq(0));
         assert_that!(scroll.add_pixels(0.0, -40.0).vertical, eq(-1));
+    }
+
+    #[test]
+    fn unequal_wheel_steps_complete_a_notch_before_reversing() {
+        let mut scroll = ScrollAccumulator::default();
+        let small = 20.0 / 120.0;
+        let large = 100.0 / 120.0;
+        assert_that!(scroll.add_wheel(small, large), eq(Notches::default()));
+        assert_that!(
+            scroll.add_wheel(large, small),
+            eq(Notches {
+                vertical: 1,
+                horizontal: -1
+            })
+        );
+        assert_that!(scroll.add_wheel(-large, -small), eq(Notches::default()));
+        assert_that!(
+            scroll.add_wheel(-small, -large),
+            eq(Notches {
+                vertical: -1,
+                horizontal: 1
+            })
+        );
+    }
+
+    /// Even movements smaller than one wheel unit count on a continuous axis.
+    #[test]
+    fn continuous_lines_keep_fractions_of_a_wheel_unit() {
+        let mut scroll = ScrollAccumulator::default();
+        let sent: i32 = (0..256)
+            .map(|_| i32::from(scroll.add_lines(0.0, 1.0 / 256.0).vertical))
+            .sum();
+        assert_that!(sent, eq(1));
     }
 
     /// Wheel lines pass through one to one, and horizontal scrolling flips to HID's sign.

@@ -384,17 +384,22 @@ impl Open {
             .with_title(crate::NAME)
             .with_inner_size(SIZE)
             .with_min_inner_size(LEAST_SIZE);
-        let window = Arc::new(event_loop.create_window(attributes)?);
+        driver.open(
+            event_loop,
+            runtime,
+            attributes,
+            wgpu::PowerPreference::LowPower,
+            |drawing| Self::create(drawing, runtime),
+        )
+    }
+
+    fn create(drawing: Drawing, runtime: &tokio::runtime::Handle) -> eyre::Result<Self> {
         let Drawing {
+            window,
             instance,
             surface,
             adapter,
-        } = driver.open(
-            event_loop,
-            runtime,
-            &window,
-            wgpu::PowerPreference::LowPower,
-        )?;
+        } = drawing;
         let canvas = Canvas::create(surface, &adapter, window.inner_size(), runtime)?;
         let context = egui::Context::default();
         theme::dress(&context);

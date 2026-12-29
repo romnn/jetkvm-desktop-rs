@@ -40,31 +40,10 @@ impl Canvas {
                 required_limits: wgpu::Limits::default().or_worse_values_from(&adapter.limits()),
                 ..wgpu::DeviceDescriptor::default()
             }))?;
-        let capabilities = surface.get_capabilities(adapter);
-        // egui blends in gamma space, which a surface that encodes again would undo.
-        let format = capabilities
-            .formats
-            .iter()
-            .copied()
-            .find(|format| !format.is_srgb())
-            .or_else(|| capabilities.formats.first().copied())
-            .ok_or_else(|| eyre::eyre!("the surface supports no format"))?;
-        let size = graphics::surface_size(&device, size).unwrap_or(PhysicalSize::new(1, 1));
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            width: size.width,
-            height: size.height,
-            present_mode: crate::app::present_mode(&capabilities, false),
-            desired_maximum_frame_latency: 1,
-            alpha_mode: wgpu::CompositeAlphaMode::Auto,
-            view_formats: Vec::new(),
-            color_space: wgpu::SurfaceColorSpace::Auto,
-        };
-        surface.configure(&device, &config);
+        let config = graphics::configure(runtime, &surface, adapter, &device, size, false)?;
         let renderer = egui_wgpu::Renderer::new(
             &device,
-            format,
+            config.format,
             egui_wgpu::RendererOptions {
                 msaa_samples: 1,
                 ..egui_wgpu::RendererOptions::default()

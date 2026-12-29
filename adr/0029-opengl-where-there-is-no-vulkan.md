@@ -35,8 +35,8 @@ Covering the viewer hung the app.
   count.
   A graphics card comes before the processor, whichever of the two it has, and Vulkan comes before OpenGL.
   The app opens OpenGL only if no graphics card draws into the window with Vulkan.
-  Where Vulkan works on the processor, OpenGL takes its place only once it has configured a surface for the
-  window, as a driver can refuse just that.
+  The first window keeps the driver, device and surface that accepted its actual configuration.
+  A driver can refuse the window at that last step, in which case the app tries the next one.
   Left to choose, `wgpu` would take OpenGL over some Vulkan adapters, such as a virtual GPU's.
 - **Every later window draws with the same driver**, as NVIDIA's crashes under Wayland when one instance goes
   while another begins.
@@ -62,13 +62,13 @@ Covering the viewer hung the app.
 
 ## Consequences
 
-- Where Vulkan works, the app opens it alone, without OpenGL beside it.
+- Where Vulkan works on the graphics card, the app opens it alone, without OpenGL beside it.
   With the listing of its three adapters, that took about 110 ms instead of 150 ms on the one machine
   it was measured on.
 - With OpenGL, a picture may wait for the compositor or the driver before it shows.
 - Under Wayland, the compositor paces what the app submits, and a driver can still block in a swap.
-- `wgpu` asks EGL for a single buffer on Wayland, which NVIDIA's `egl-wayland` refuses, so a computer
-  with NVIDIA's EGL but no Vulkan driver still cannot open a window there until `wgpu` changes that.
+- `wgpu` asks EGL for a single buffer on Wayland, which NVIDIA's `egl-wayland` refuses.
+  The viewer can still draw with Vulkan on the processor if available.
 - A video decoder that keeps its pictures on the GPU needs Vulkan, so with OpenGL they pass through
   main memory, from NVDEC, VAAPI or the CPU.
 - A graphics card with OpenGL alone draws the windows also where Vulkan runs on the CPU, with the waiting

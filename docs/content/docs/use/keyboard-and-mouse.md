@@ -49,6 +49,9 @@ Over a direct connection, the other computer may need one more step for them:
 
 ### The pointer
 
+With a high-resolution mouse wheel, the viewer adds up small movements until they make a whole notch.
+If you reverse direction partway through a notch, it starts counting again.
+
 Directly to a Mac, the pointer over the picture is your own, so it does not lag behind your hand.
 It has the shape that it has on the Mac, such as the one for text, and disappears while you type there until you move the mouse.
 A click always lands where you see it.

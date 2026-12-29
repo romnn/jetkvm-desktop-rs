@@ -45,6 +45,7 @@ pub struct Cursor {
 struct Fit {
     size: (u32, u32),
     /// How many pixels the display has for a point, which macOS wants to know.
+    #[cfg(target_os = "macos")]
     pixels_per_point: f64,
 }
 
@@ -129,6 +130,7 @@ impl Cursor {
         let image = self.image.as_ref()?;
         let fit = Fit {
             size: image.size_at(scale),
+            #[cfg(target_os = "macos")]
             pixels_per_point: window.scale_factor(),
         };
         if self
