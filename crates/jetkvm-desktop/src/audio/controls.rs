@@ -160,11 +160,11 @@ impl AudioStatus {
             }
             Output::Silent(reason) => Some(format!("Audio is silent: {reason}.")),
             // The target may start sending later, so the user can mute it now.
-            Output::Waiting if self.enabled == Some(false) && self.codec.is_none() => Some(
+            Output::Ready if self.enabled == Some(false) && self.codec.is_none() => Some(
                 "The target sends no audio. On a JetKVM, check Audio & Camera in the web interface."
                     .into(),
             ),
-            Output::Waiting | Output::Playing { .. } => None,
+            Output::Ready => None,
         };
         let switch = if muted {
             Control::Off(Change::Mute(false))
@@ -186,7 +186,7 @@ mod tests {
         let mut status = AudioStatus {
             enabled: Some(false),
             codec: None,
-            output: Output::Waiting,
+            output: Output::Ready,
         };
         let (sound, note) = status.control(false);
         assert_eq!(sound, Control::On(Change::Mute(true)));
@@ -209,7 +209,7 @@ mod tests {
         let status = AudioStatus {
             enabled: Some(true),
             codec: None,
-            output: Output::Waiting,
+            output: Output::Ready,
         };
         let id = MicrophoneId(3);
         let voice = MicrophoneView {

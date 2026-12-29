@@ -26,10 +26,6 @@ struct PendingCall {
     deadline: Instant,
     /// The encoded request until SCTP takes it.
     unsent: Option<String>,
-    waiting: Option<Waiting>,
-}
-
-struct Waiting {
     reply: Reply,
     #[expect(
         dead_code,
@@ -62,25 +58,12 @@ impl Calls {
         permit: OwnedSemaphorePermit,
         now: Instant,
     ) {
-        self.enqueue(method, params, Some(Waiting { reply, permit }), now);
-    }
-
-    /// Queues a release during graceful close, when only its delivery matters.
-    pub(super) fn release(&mut self, method: &str, params: &Value, now: Instant) {
-        self.enqueue(method, params, None, now);
-    }
-
-    pub(super) fn has_unsent(&self) -> bool {
-        self.pending.iter().any(|call| call.unsent.is_some())
-    }
-
-    fn enqueue(&mut self, method: &str, params: &Value, waiting: Option<Waiting>, now: Instant) {
         let id = self.next_id;
         self.next_id += 1;
         let request = rpc::encode_request(RequestId(id), method, params);
         if request.len() > MAX_MESSAGE_BYTES {
             answer(
-                waiting,
+                reply,
                 Err(CallError::TooLarge {
                     bytes: request.len(),
                 }),
@@ -91,7 +74,8 @@ impl Calls {
             id,
             deadline: now + RPC_TIMEOUT,
             unsent: Some(request),
-            waiting,
+            reply,
+            permit,
         });
     }
 
@@ -99,15 +83,10 @@ impl Calls {
     /// caller stopped waiting, so neither is sent later.
     pub(super) fn expire(&mut self, now: Instant) {
         while let Some(call) = self.pending.pop_front_if(|call| call.deadline <= now) {
-            answer(call.waiting, Err(CallError::Timeout));
+            answer(call.reply, Err(CallError::Timeout));
         }
-        self.pending.retain(|call| {
-            call.unsent.is_none()
-                || call
-                    .waiting
-                    .as_ref()
-                    .is_none_or(|wait| !wait.reply.is_closed())
-        });
+        self.pending
+            .retain(|call| call.unsent.is_none() || !call.reply.is_closed());
     }
 
     /// Returns the earliest deadline of a pending call.
@@ -144,7 +123,7 @@ impl Calls {
     pub(super) fn fail_unsent(&mut self) {
         for call in std::mem::take(&mut self.pending) {
             if call.unsent.is_some() {
-                answer(call.waiting, Err(CallError::SessionClosed));
+                answer(call.reply, Err(CallError::SessionClosed));
             } else {
                 self.pending.push_back(call);
             }
@@ -159,16 +138,14 @@ impl Calls {
             return;
         };
         if let Some(call) = self.pending.remove(index) {
-            answer(call.waiting, outcome.map_err(CallError::Rpc));
+            answer(call.reply, outcome.map_err(CallError::Rpc));
         }
     }
 }
 
-fn answer(waiting: Option<Waiting>, outcome: Result<Value, CallError>) {
+fn answer(reply: Reply, outcome: Result<Value, CallError>) {
     // A caller that stopped waiting has no use for the answer.
-    if let Some(waiting) = waiting
-        && waiting.reply.send(outcome).is_err()
-    {
+    if reply.send(outcome).is_err() {
         tracing::debug!("rpc answer after its caller left");
     }
 }

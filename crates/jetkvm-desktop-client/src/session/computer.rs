@@ -230,17 +230,10 @@ impl From<ConnectError> for PairError {
     }
 }
 
-/// What the session needs from the computer's introduction.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Service {
-    pub(super) key: PublicKey,
-    pub(super) playback_reports: bool,
-}
-
 /// A computer that this viewer knows, before the offer.
 pub(super) struct Known<'a> {
     computer: Computer,
-    pub(super) service: Service,
+    pub(super) key: PublicKey,
     own: &'a KeyPair,
 }
 
@@ -264,17 +257,10 @@ impl<'a> Known<'a> {
                 key
             }
         };
-        let service = Service {
-            key,
-            playback_reports: introduction
-                .version()
-                .cmp_precedence(&Version::new(1, 0, 0))
-                .is_gt(),
-        };
         let recognized = introduction.recognize(&key);
         Ok(Self {
             computer: recognized.map_err(|_| ConnectError::AnotherKey)?,
-            service,
+            key,
             own: own.as_deref().ok_or(ConnectError::NoKey)?,
         })
     }
