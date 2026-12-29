@@ -51,7 +51,7 @@ background.**
   A later write cannot overtake one still in progress.
 - The window keeps its surface until the shader thread has finished, however long that takes.
   Destroying it earlier can crash the viewer with OpenGL ([ADR 36](0036-a-thread-compiles-the-shaders.md)).
-- The next window reports unfinished file drops, power actions and settings changes once.
+- The next window reports unfinished file transfers, power actions and settings changes once.
   A missing answer leaves the outcome unknown.
   The report can appear beside a question or a connection error, and travels on if the window never draws.
   Nothing is repeated on another computer.

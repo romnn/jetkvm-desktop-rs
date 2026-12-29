@@ -2358,6 +2358,95 @@ mod tests {
     use tokio_tungstenite::tungstenite::http::HeaderValue;
     use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 
+    #[test]
+    fn paste_needs_a_direct_connection_and_an_offer() {
+        let mut session = Session::closed_for_test();
+        session.device_state.send_modify(|state| {
+            state.video.guest_file = Some(crate::state::GuestFile {
+                receive: true,
+                send: true,
+            });
+        });
+        assert!(!crate::download::offered(&session));
+        session.computer = Some(Service {
+            key: KeyPair::generate().public(),
+            playback_reports: false,
+        });
+        assert!(crate::download::offered(&session));
+        session.device_state.send_replace(DeviceState::default());
+        assert!(!crate::download::offered(&session));
+    }
+
+    /// The last byte alone cannot commit the folder if the sender stops before confirming the selection.
+    #[tokio::test]
+    async fn paste_needs_the_last_message_and_returns_credit() -> googletest::Result<()> {
+        let mut rtc = RtcConfig::new().build(Instant::now());
+        let id = rtc.sdp_api().add_channel("guest-file-paste".into());
+        for complete in [false, true] {
+            let folder = tempfile::tempdir()?;
+            let (commands, mut replies) = mpsc::unbounded_channel();
+            let (input, incoming) = mpsc::unbounded_channel();
+            let channel = DataChannel {
+                sender: ChannelSender {
+                    id,
+                    commands,
+                    budget: Arc::new(Semaphore::new(OUTBOX_BYTES)),
+                },
+                receiver: ChannelReceiver { incoming },
+                permit: None,
+            };
+            let send = |message| input.send(Delivery::state(message)).unwrap();
+            send(ChannelMessage::Open);
+            let selection = json!({"entries":[
+                {"parent":0,"name":"folder"},
+                {"parent":1,"name":"empty","size":0},
+                {"parent":1,"name":"first","size":32_768},
+                {"parent":1,"name":"page","size":557_056}
+            ]});
+            send(ChannelMessage::Text(selection.to_string()));
+            for byte in 0..18 {
+                let file: u32 = if byte == 0 { 3 } else { 4 };
+                let mut data = file.to_le_bytes().to_vec();
+                data.resize(4 + 32 * 1024, byte);
+                send(ChannelMessage::Binary(data));
+            }
+            if complete {
+                send(ChannelMessage::Text(json!({"done":true}).to_string()));
+            }
+            drop(input);
+            let mut last = crate::guest::Progress::default();
+            let saved = crate::download::receive(
+                channel,
+                || Ok(folder.path().to_owned()),
+                |progress| last = progress,
+            )
+            .await;
+            if complete {
+                let root = saved?.keep();
+                assert_eq!(std::fs::metadata(root.join("folder/empty"))?.len(), 0);
+                assert_eq!(std::fs::metadata(root.join("folder/first"))?.len(), 32_768);
+                let bytes = std::fs::read(root.join("folder/page"))?;
+                assert_eq!(bytes.len(), 557_056);
+                assert_eq!(bytes.last(), Some(&17));
+            } else {
+                assert!(saved.is_err());
+                assert_eq!(std::fs::read_dir(folder.path())?.count(), 0);
+            }
+            assert_eq!(last.sent, last.size);
+            let mut messages = Vec::new();
+            while let Ok(Command::ChannelSend { message, .. }) = replies.try_recv() {
+                messages.push(serde_json::from_slice::<Value>(&message.data)?);
+            }
+            assert_eq!(
+                json!(messages),
+                json!([
+                    {"bytes":524_288}, {"bytes":131_072}
+                ])
+            );
+        }
+        Ok(())
+    }
+
     /// A reader that comes after the device's first report still finds it, and the rate read as
     /// the session starts never replaces one the device reported meanwhile.
     #[test]

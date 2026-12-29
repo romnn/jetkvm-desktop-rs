@@ -18,15 +18,17 @@ pub struct Unfinished {
     pub name: String,
     /// The last drop can still get answers while the viewer closes.
     pub transfers: Vec<Transfer>,
+    pub paste: Option<u64>,
     pub missed: Missed,
     /// The power action that was under way.
     pub action: Option<Sent>,
     pub saving: Saving,
 }
 
-/// Only the counts survive when a new drop replaces an unseen result.
+/// Transfer problems the viewer has yet to show.
 #[derive(Default)]
 pub struct Missed {
+    pub paste_failed: bool,
     failed: usize,
     unconfirmed: usize,
 }
@@ -52,6 +54,12 @@ impl Unfinished {
                 // A browser link can offer a list without a single local file.
                 self.dropped = false;
             }
+            UserEvent::Paste(update)
+                if self.paste == Some(update.id)
+                    && matches!(update.outcome, Some(Delivery::Saved(_))) =>
+            {
+                self.paste = None;
+            }
             UserEvent::Transfer(update) => {
                 guest::update(&mut self.transfers, update);
             }
@@ -72,6 +80,7 @@ impl Unfinished {
             dropped,
             name,
             transfers,
+            paste,
             mut missed,
             action,
             saving,
@@ -81,6 +90,12 @@ impl Unfinished {
             && !matches!(outcome, Some(Ok(())))
         {
             said.push(format!("The outcome of {label} is unknown."));
+        }
+        if paste.is_some() {
+            said.push("The paste to this computer was interrupted.".into());
+        }
+        if missed.paste_failed {
+            said.push("Files were not saved on this computer.".into());
         }
         if dropped {
             said.push("The dropped files were not sent.".into());
@@ -148,6 +163,25 @@ mod tests {
             progress: Progress::default(),
             outcome: Some(outcome),
         })
+    }
+
+    #[test]
+    fn only_a_completed_paste_clears_the_interruption() {
+        let mut left = Unfinished {
+            paste: Some(3),
+            ..Unfinished::default()
+        };
+        let saved = |id| {
+            UserEvent::Paste(TransferUpdate {
+                id,
+                progress: Progress::default(),
+                outcome: Some(Delivery::Saved("Files".into())),
+            })
+        };
+        left.take(saved(2));
+        assert_eq!(left.paste, Some(3));
+        left.take(saved(3));
+        assert!(left.message().is_none());
     }
 
     /// What ended well after all needs no word.

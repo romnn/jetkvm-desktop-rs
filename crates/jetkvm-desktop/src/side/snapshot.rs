@@ -42,6 +42,8 @@ pub struct Snapshot {
     pub input_problem: Option<&'static str>,
     /// The files that were dropped last.
     pub transfers: Vec<Transfer>,
+    pub paste_offer: Option<u64>,
+    pub paste: Option<Transfer>,
     /// The rate the device asks OS Services for, where the device has that setting.
     pub video_rate: Option<VideoRate>,
     /// The displays that the computer can show, where this viewer can choose one.
@@ -158,6 +160,8 @@ pub fn may_wake(source: &VideoState) -> bool {
 pub enum Action {
     /// What the user picked in the menu of the computers.
     Go(Go),
+    Paste(u64),
+    StopPaste(u64),
     Scale(Scaling),
     SetVideoRate(VideoRate),
     ShowDisplay(ChosenDisplay),

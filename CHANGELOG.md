@@ -48,6 +48,7 @@
 - **Choose a display** in the side window's settings when connected directly to OS Services newer than 1.0.0. The viewer remembers your choice for each computer and ignores clicks until the new picture appears.
 - On Windows and macOS with OS Services newer than 1.0.0, the viewer warns you when a JetKVM shows a secondary display and blocks clicks that would land on the main display.
 - **Full screen** hides the desktop bars and dock. Use the side window or the viewer's top edge on Linux and Windows, or the green button or **View** menu on macOS. Ctrl+Escape leaves full screen. Switching in or out ends a drag in place.
+- **Bring back files and folders** over a direct connection with **Paste here** under **Settings → Files** after copying them on the other computer. It needs `allow-file-copy = true` in OS Services newer than 1.0.0.
 - **The window's title names the computer,** and the side window is called **Controls** instead of
   Statistics.
 - `jetkvm-desktop machine terminal` through a JetKVM says which two settings to look at when there is no

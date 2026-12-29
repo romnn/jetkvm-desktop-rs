@@ -158,6 +158,14 @@ impl Message {
         line: Cow::Borrowed("Sending to the Downloads folder"),
         quiet: Some("Settings shows how far it is"),
     };
+    pub const RECEIVED: Self = Self {
+        line: Cow::Borrowed("Saved in Downloads on this computer"),
+        quiet: None,
+    };
+    pub const NOT_RECEIVED: Self = Self {
+        line: Cow::Borrowed("Files not saved"),
+        quiet: Some("Settings says why"),
+    };
     pub const SENT: Self = Self {
         line: Cow::Borrowed("Sent to the Downloads folder"),
         quiet: None,
@@ -374,10 +382,18 @@ impl Notices {
         }) = &self.banner
             && last.level >= 1.0
             && last.turned >= 1.0
-            && self.delivery.as_ref() == Some(message)
         {
-            self.delivery = None;
+            if *message == Message::NOT_RECEIVED {
+                self.missed.paste_failed = false;
+            } else if self.delivery.as_ref() == Some(message) {
+                self.delivery = None;
+            }
         }
+    }
+
+    pub fn paste(&mut self, message: Message, now: Instant) {
+        self.missed.paste_failed |= message == Message::NOT_RECEIVED;
+        self.say(message, now);
     }
 
     pub fn delivery(&mut self, message: Message, now: Instant) {
@@ -769,6 +785,21 @@ mod tests {
         notices.presented();
         expect_that!(notices.next_draw(now, false, || REFRESH), some(anything()));
         expect_that!(notices.unseen(), none());
+    }
+
+    #[test]
+    fn showing_a_paste_failure_leaves_an_unseen_drop_for_the_next_window() {
+        let now = Instant::now();
+        let mut notices = Notices::default();
+        notices.delivery(Message::UNCONFIRMED, now);
+        notices.paste(Message::NOT_RECEIVED, now);
+        notices.begin_draw(now, Some(WINDOW));
+        notices.presented();
+        assert!(notices.missed.paste_failed);
+        notices.begin_draw(now + FADE_IN, Some(WINDOW));
+        notices.presented();
+        assert!(!notices.missed.paste_failed);
+        assert_eq!(notices.delivery, Some(Message::UNCONFIRMED));
     }
 
     #[gtest]

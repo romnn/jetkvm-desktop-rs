@@ -48,7 +48,7 @@ If the other computer's screen has another shape than yours, the rest stays blac
   **Microphone on** stands there for as long as the other computer can hear you.
 - **Power** switches the other computer on and off, [through a JetKVM]({{< ref "/docs/jetkvm/power.md" >}}).
   Without one, there is no such tab.
-- **Settings** shows the video's format, the decoder, the files that you sent and the connection, and changes the display, the sound, the microphone, the scaling and the TV.
+- **Settings** shows the video's format, the decoder, the files that you send and receive and the connection, and changes the display, the sound, the microphone, the scaling and the TV.
   When something does not work, it also says why.
   Most changes [are saved]({{< ref "/docs/settings/file.md#what-the-side-window-saves" >}}).
 

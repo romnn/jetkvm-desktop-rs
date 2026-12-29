@@ -1,7 +1,7 @@
 ---
 title: Clipboard and files
 weight: 3
-description: "Copy text here and paste it there, which text stays on its computer, and drop files on the viewer to send them."
+description: "Share text, send files and bring back files and folders from the other computer."
 ---
 
 # Clipboard and files
@@ -27,7 +27,7 @@ Both need OS Services on the other computer:
 - **What a password manager marks as secret on the other computer** never leaves that one over a direct connection.
 - **A text that you copied for the viewer itself,** such as a code or the password of a JetKVM, stays on your computer.
   What you copy after you have answered the viewer is shared again.
-- **Pictures and files on the clipboard** stay where they are, as only text is shared.
+- **Pictures and files** stay where they are when you change windows. To bring back files, use [Paste here](#get-files-and-folders).
 - **A text longer than about 64 KB** stays where it is, and the settings say so.
 
 On Sway and other desktops that are built on wlroots, a program that runs through Xwayland loses the mark, so what it copies is shared.
@@ -41,6 +41,23 @@ On Sway and other desktops that are built on wlroots, a program that runs throug
 
 ## Files
 
+### Get files and folders
+
+**Paste here** needs a direct connection and versions of both programs newer than 1.0.0.
+On the other computer, put `allow-file-copy = true` above `[viewers]` in [the settings of OS Services]({{< ref "/docs/settings/os-services.md" >}}) and [restart the service]({{< ref "/docs/run/start.md#restart" >}}).
+This allows every paired viewer to get files and folders still on the clipboard, even those copied before it connected.
+
+1. In the file manager on the other computer, select files or folders and choose **Copy**.
+2. In [the side window]({{< ref "/docs/use/keyboard-and-mouse.md#the-side-window" >}}), open **Settings → Files** and click **Paste here**.
+3. Watch the progress there, or click **Stop**. When the copy finishes, the same place gives the name of the new folder in Downloads on this computer.
+
+- Each paste gets a new folder. It keeps empty folders too.
+- Stop, disconnect or switch computers during a paste and the viewer removes the unfinished copy.
+- Copy up to 256 items at a time, counting everything inside the folders. If a folder contains a link, a file cannot be read or a name cannot be saved here, the whole paste fails.
+
+### Send files
+
+This works through a JetKVM too, and needs no `allow-file-copy`.
 Drop files on the viewer, and they are saved in the other computer's Downloads folder.
 The viewer says briefly when they are on their way, and when they arrived or did not.
 On Wayland, if the viewer cannot read the list of dropped files, it tells you that none were sent.

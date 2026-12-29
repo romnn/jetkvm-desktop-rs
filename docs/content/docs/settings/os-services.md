@@ -1,7 +1,7 @@
 ---
 title: Settings of OS Services
 weight: 4
-description: "The settings file of OS Services on the other computer: shell access, local network access, speakers and viewers that need no code."
+description: "The settings file of OS Services on the other computer: file transfers, shell access, local network access, speakers and viewers that need no code."
 ---
 
 # Settings of OS Services
@@ -21,6 +21,9 @@ On Linux, `XDG_CONFIG_HOME` takes the place of `~/.config`, but not where only y
 # Viewers may open a shell
 allow-terminal = true
 
+# Viewers may get files and folders from the clipboard
+allow-file-copy = true
+
 # The local network reaches this computer too
 reachable-from-local-network = true
 
@@ -35,12 +38,12 @@ laptop = "pair_u7Xc…"
 | Key | Default | What it does |
 |---|---|---|
 | {{< def "allow-terminal" >}}allow-terminal{{< /def >}} | `false` | lets every paired viewer [open a shell]({{< ref "/docs/use/terminal.md" >}}) as you, and a JetKVM whose own settings allow it |
+| {{< def "allow-file-copy" >}}allow-file-copy{{< /def >}} | `false` | lets every paired viewer [get files and folders from the clipboard]({{< ref "/docs/use/clipboard-and-files.md#get-files-and-folders" >}}), even those copied before it connected |
 | {{< def "reachable-from-local-network" >}}reachable-from-local-network{{< /def >}} | `false` | lets paired viewers connect [from the local network]({{< ref "/docs/direct/local-network.md" >}}) too, in every network that the computer joins |
 | {{< def "keep-speakers-on" >}}keep-speakers-on{{< /def >}} | `false` | keeps this computer's speakers on [while the viewer plays its sound]({{< ref "/docs/use/sound-and-microphone.md#directly" >}}) |
 | {{< def "viewers" >}}[viewers]{{< /def >}} | none | a name and [the public key]({{< ref "/docs/direct/without-codes.md" >}}) of each viewer that needs no code |
 
-The first three stand above `[viewers]`, and count from the next start of the service.
-[Restart it]({{< ref "/docs/run/start.md#restart" >}}) after you changed one.
+Put all four settings above `[viewers]` and [restart the service]({{< ref "/docs/run/start.md#restart" >}}) after changing any of them.
 A viewer counts at once, and one that you delete is disconnected.
 For a JetKVM, `allow-terminal` counts from its next connection with the computer.
 
@@ -54,7 +57,8 @@ Nobody from the file can connect until it is gone, so that a viewer that you wan
 
 - Whom a code paired can still connect, and `--forget-viewer` still removes them.
 - Whoever is connected at the moment stays.
-- Nobody gets a shell once the service reads the file again: at its next start, or for a JetKVM at the next connection.
+- After the next restart, viewers cannot get files from the clipboard or open a shell.
+- A JetKVM loses shell access on its next connection.
 
 This names the line:
 
