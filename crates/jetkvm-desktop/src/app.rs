@@ -55,6 +55,7 @@ use crate::prompts::AtTop;
 use crate::question::{Dialog, Gate, Outcome, Password, Question, Work};
 use crate::reach::Drag;
 use crate::route::Whom;
+use crate::shape::Shape;
 use crate::side::SideWindow;
 use crate::side::history::{History, Values};
 use crate::side::path::{Cable, Flow, Jetkvm, Link, Path, Standby};
@@ -202,6 +203,7 @@ pub struct App {
 /// What exists only while the window does.
 struct View {
     window: Arc<Window>,
+    shape: Shape,
     /// Creates the surface again when it is lost.
     instance: wgpu::Instance,
     surface: wgpu::Surface<'static>,
@@ -261,6 +263,7 @@ struct Still {
     /// It goes before the window, and once nothing decodes any more.
     surface: wgpu::Surface<'static>,
     window: Arc<Window>,
+    shape: Shape,
     facts: Facts,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -1561,11 +1564,7 @@ impl App {
                 blur: self.notices.blur(),
             });
             view.passes.drawn(&output, now);
-            if view.draw(surface_texture, output, look)
-                && let Some(picture) = picture
-            {
-                self.displays.presented(picture.choice);
-            }
+            let drew_picture = view.draw(surface_texture, output, look);
             self.notices.presented();
             let refresh = || graphics::refresh(&view.window);
             let notices = self.notices.next_draw(now, timing.is_some(), refresh);
@@ -1592,6 +1591,12 @@ impl App {
                         taken,
                         presented,
                     });
+                }
+            }
+            if drew_picture && let Some(picture) = picture {
+                self.displays.presented(picture.choice);
+                if let Some(size) = view.shape.presented(&view.window, picture.size) {
+                    view.resize(size);
                 }
             }
         }
@@ -2006,7 +2011,7 @@ struct Look {
 
 impl View {
     /// Creates what draws into the window.
-    fn new(window: Arc<Window>, facts: Facts, canvas: Canvas) -> Self {
+    fn new(window: Arc<Window>, shape: Shape, facts: Facts, canvas: Canvas) -> Self {
         let Canvas {
             surface,
             config,
@@ -2038,6 +2043,7 @@ impl View {
         Self {
             needs_frame_callbacks: graphics::needs_frame_callbacks(&adapter, &window),
             window,
+            shape,
             instance,
             facts,
             surface,
@@ -2061,6 +2067,7 @@ impl View {
     fn into_still(self) -> (Still, Option<JoinHandle<()>>) {
         let Self {
             window,
+            shape,
             surface,
             facts,
             device,
@@ -2074,6 +2081,7 @@ impl View {
         let still = Still {
             surface,
             window,
+            shape,
             facts,
             device,
             queue,
@@ -2404,17 +2412,23 @@ impl App {
         }
         let Windows { viewer, side, keys } = last;
         self.keys = keys;
-        let (window, facts) = if let Some(last) = viewer {
+        let (window, shape, facts) = if let Some(last) = viewer {
             // Its surface goes at the end of this block, as a window has one at a time.
-            let Still { window, facts, .. } = last;
+            let Still {
+                window,
+                shape,
+                facts,
+                ..
+            } = last;
             // The other computer may have given it a pointer of its own, or hidden it.
             window.set_cursor(CursorIcon::Default);
             window.set_cursor_visible(true);
-            (window, facts)
+            (window, shape, facts)
         } else {
             let attributes = Window::default_attributes().with_title(self.computers.title());
             let window = event_loop.create_window(attributes)?;
-            (Arc::new(window), Facts::default())
+            let shape = Shape::Opening(window.inner_size());
+            (Arc::new(window), shape, Facts::default())
         };
         let canvas =
             self.devices
@@ -2433,7 +2447,7 @@ impl App {
             let connections = connection::run(options, video_context, self.proxy.clone());
             self.tasks.spawn_to_its_end(connections);
         }
-        let mut view = View::new(window, facts, canvas);
+        let mut view = View::new(window, shape, facts, canvas);
         view.shaders = view.video.create_ahead(self.scaling);
         view.request_redraw();
         self.view = Some(view);
