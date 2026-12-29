@@ -1,19 +1,20 @@
-//! Wayland's `data-control`, which lets a program without a window at the clipboard.
+//! Wayland's `data-control` and the offer checks it shares with the focused window.
 
 use std::io::{ErrorKind, Read};
+use std::os::fd::AsFd;
 use std::time::Instant;
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use wayland_client::protocol::{wl_registry, wl_seat};
 use wayland_client::{Connection, Dispatch, QueueHandle};
 use wl_clipboard_rs::paste::{ClipboardType, Seat};
-use wl_clipboard_rs::watch::{ClipboardEvent, Offer, Watcher};
+use wl_clipboard_rs::watch::{ClipboardEvent, Watcher};
 
 use super::{MARK, PATIENCE, Watch, desktop};
 use crate::{Error, Held, LARGEST_TEXT, classify};
 
 /// The types of a plain text, the best first.
-const PLAIN: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
+pub(super) const PLAIN: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 
 /// Takes one offer, which has the types and gives the content, so nothing can change in between.
 pub fn read(selection: ClipboardType, secrets: bool) -> Result<Held, Error> {
@@ -29,17 +30,40 @@ pub fn read(selection: ClipboardType, secrets: bool) -> Result<Held, Error> {
     else {
         return Ok(Held::Nothing);
     };
-    let is_marked = types.iter().any(|offered| offered == MARK);
-    if is_marked && !secrets {
-        return Ok(Held::Secret(None));
+    offered(&types, secrets, |format| {
+        offer.receive(format).map_err(desktop)
+    })?
+    .finish()
+}
+
+/// Both Wayland protocols must check the mark before asking the same offer for its text.
+pub(super) fn offered<P>(
+    types: &[String],
+    secrets: bool,
+    receive: impl FnOnce(&str) -> Result<P, Error>,
+) -> Result<Transfer<P>, Error> {
+    let marked = types.iter().any(|offered| offered == MARK);
+    let mut pipe = None;
+    if secrets || !marked {
+        let find = |wanted: &str| types.iter().find(|ty| ty.eq_ignore_ascii_case(wanted));
+        if let Some(format) = PLAIN.into_iter().find_map(find) {
+            pipe = Some(receive(format)?);
+        }
     }
-    let find = |wanted: &str| {
-        let mut types = types.iter();
-        types.find(|offered| offered.eq_ignore_ascii_case(wanted))
-    };
-    let plain = PLAIN.into_iter().find_map(find);
-    let plain = plain.map(|plain| text(&mut offer, plain)).transpose()?;
-    Ok(classify(plain, is_marked))
+    Ok(Transfer { marked, pipe })
+}
+
+/// The owner can take seconds to write, so only the reader waits for the pipe.
+pub(super) struct Transfer<P> {
+    marked: bool,
+    pipe: Option<P>,
+}
+
+impl<P: Read + AsFd> Transfer<P> {
+    pub(super) fn finish(self) -> Result<Held, Error> {
+        let plain = self.pipe.map(text).transpose()?;
+        Ok(classify(plain, self.marked))
+    }
 }
 
 pub fn watch(tell: impl Fn() + Send + 'static) -> Result<Watch, Error> {
@@ -61,8 +85,7 @@ fn watcher(selection: ClipboardType) -> Result<Watcher, Error> {
     Watcher::new(selection.into(), seat).map_err(desktop)
 }
 
-fn text(offer: &mut Offer<'_>, format: &str) -> Result<String, Error> {
-    let mut pipe = offer.receive(format).map_err(desktop)?;
+fn text(mut pipe: impl Read + AsFd) -> Result<String, Error> {
     let bytes = read_from(&mut pipe, LARGEST_TEXT)?;
     // One byte more than fits tells that it is too long, whichever character that cuts.
     if bytes.len() > LARGEST_TEXT {
@@ -72,7 +95,7 @@ fn text(offer: &mut Offer<'_>, format: &str) -> Result<String, Error> {
 }
 
 /// Reads up to `most` bytes, and one more if there are, as a program can write without end.
-fn read_from(pipe: &mut (impl Read + std::os::fd::AsFd), most: usize) -> Result<Vec<u8>, Error> {
+fn read_from(pipe: &mut (impl Read + AsFd), most: usize) -> Result<Vec<u8>, Error> {
     let deadline = Instant::now() + PATIENCE;
     let mut bytes = Vec::new();
     let mut part = vec![0; 64 << 10];
@@ -175,18 +198,62 @@ mod tests {
     use googletest::prelude::*;
     use std::io::Write as _;
 
+    /// The mark can come last, after all the text formats.
+    #[gtest]
+    fn only_a_requested_secret_opens_a_pipe() -> googletest::Result<()> {
+        let types = ["text/plain", "text/plain;charset=UTF-8", MARK].map(str::to_owned);
+        let no_pipe = |_: &str| Err::<std::io::PipeReader, _>(Error::Unmarked);
+        let hidden = offered(&types, false, no_pipe)?.finish()?;
+        expect_that!(hidden == Held::Secret(None), eq(true));
+
+        let copy = {
+            let (reader, mut writer) = std::io::pipe()?;
+            let copy = offered(&types, true, |format| {
+                expect_that!(format, eq("text/plain;charset=UTF-8"));
+                Ok(reader)
+            })?;
+            // A later offer cannot change the pending read or remove its mark.
+            let other = offered(&["image/png".into()], false, no_pipe)?.finish()?;
+            expect_that!(other == Held::Other, eq(true));
+            writer.write_all(b"private")?;
+            copy
+        };
+        expect_that!(
+            copy.finish()? == Held::Secret(Some("private".into())),
+            eq(true)
+        );
+        Ok(())
+    }
+
+    #[gtest]
+    fn invalid_text_is_never_pasted() -> googletest::Result<()> {
+        let reader = {
+            let (reader, mut writer) = std::io::pipe()?;
+            writer.write_all(&[0xff])?;
+            reader
+        };
+        let copy = offered(&["text/plain".into()], false, |_| Ok(reader))?;
+        expect_that!(matches!(copy.finish(), Err(Error::Damaged)), eq(true));
+        Ok(())
+    }
+
     /// A program that writes without end, or never, does not hold the read up.
     #[gtest]
     fn a_read_ends_whatever_the_program_does() {
-        let (mut reader, mut writer) = std::io::pipe().unwrap();
-        let endless = std::thread::spawn(move || while writer.write_all(&[b'a'; 4096]).is_ok() {});
-        expect_that!(read_from(&mut reader, 10_000).unwrap().len(), eq(10_001));
-        drop(reader);
+        let endless = {
+            let (mut reader, mut writer) = std::io::pipe().unwrap();
+            let endless =
+                std::thread::spawn(move || while writer.write_all(&[b'a'; 4096]).is_ok() {});
+            expect_that!(read_from(&mut reader, 10_000).unwrap().len(), eq(10_001));
+            endless
+        };
         endless.join().unwrap();
 
-        let (mut reader, mut writer) = std::io::pipe().unwrap();
-        writer.write_all(b"text").unwrap();
-        drop(writer);
+        let mut reader = {
+            let (reader, mut writer) = std::io::pipe().unwrap();
+            writer.write_all(b"text").unwrap();
+            reader
+        };
         expect_that!(read_from(&mut reader, 10).unwrap(), eq(b"text"));
     }
 

@@ -54,13 +54,20 @@ pub fn run(
         }
     };
     let devices = Devices::new(event_loop.owned_display_handle(), runtime, events.clone());
+    #[cfg(target_os = "linux")]
+    let (files, window_clipboard) =
+        crate::wayland_drops::watch(event_loop.owned_display_handle(), runtime.handle().clone());
     let start = Start {
         options,
         events,
         runtime: runtime.handle().clone(),
         resources: Resources {
             devices: Rc::new(devices),
-            clipboard: LocalClipboard::new(runtime.handle().clone()),
+            clipboard: LocalClipboard::new(
+                runtime.handle().clone(),
+                #[cfg(target_os = "linux")]
+                window_clipboard,
+            ),
             writer: Writer::new(runtime.handle()),
             #[cfg(target_os = "linux")]
             screen_lock: Rc::new(crate::guard::ScreenLock::new(runtime.handle(), {
@@ -79,7 +86,7 @@ pub fn run(
         stage,
         menu: Menu::new(move |pick| tell(Envelope::Menu(pick))),
         #[cfg(target_os = "linux")]
-        files: None,
+        files,
         active: Rc::default(),
         tvs: JoinSet::new(),
         start,
@@ -117,9 +124,9 @@ impl From<accesskit_winit::Event> for Envelope {
 struct Stages<'a> {
     stage: Stage,
     menu: Menu,
-    /// Says which window takes dropped files, once there was a viewer.
+    /// Says which window takes dropped files.
     #[cfg(target_os = "linux")]
-    files: Option<crate::wayland_drops::Taker>,
+    files: crate::wayland_drops::Taker,
     /// The viewer that takes what the user does, for a watcher outside of winit to name it.
     active: Rc<Cell<Option<StageId>>>,
     /// The TVs that still have to hear that the stream of a computer has ended.
@@ -428,17 +435,13 @@ impl Stages<'_> {
         match &mut self.stage {
             Stage::List(stage) => {
                 #[cfg(target_os = "linux")]
-                if let Some(files) = &self.files {
-                    files.clear();
-                }
+                self.files.clear();
                 stage.picker.open(event_loop)?;
             }
             Stage::View(viewer) => {
                 viewer.app.open(event_loop, last)?;
                 #[cfg(target_os = "linux")]
-                viewer.app.take_files(self.files.get_or_insert_with(|| {
-                    crate::wayland_drops::watch(event_loop, self.start.runtime.clone())
-                }));
+                viewer.app.take_files(&self.files);
             }
             Stage::Leaving(_) | Stage::Over => {}
         }
@@ -505,7 +508,7 @@ impl Stages<'_> {
         if let Some(List { picker, .. }) = list {
             match event {
                 UserEvent::Search(finding) => picker.on_finding(finding),
-                UserEvent::PairingEnded => picker.redraw(),
+                UserEvent::Redraw => picker.redraw(),
                 UserEvent::Forgotten => picker.read_again(),
                 UserEvent::Read(number, config) => {
                     let next = picker.on_read(number, config);

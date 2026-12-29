@@ -1,6 +1,7 @@
 //! The clipboard under X11 and Wayland, read as `arboard` writes it.
 
 mod wayland;
+pub mod window;
 mod x11;
 
 use std::sync::Arc;
