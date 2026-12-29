@@ -86,6 +86,8 @@ pub struct View {
     pub typed: String,
     /// What is wrong with the last one.
     pub problem: Option<String>,
+    /// What of that the list has scrolled to.
+    shown: Option<String>,
     /// Whether the field was given the keyboard as the window opened.
     opened: bool,
 }
@@ -104,7 +106,17 @@ impl View {
             egui::ScrollArea::vertical()
                 .auto_shrink(false)
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .show(ui, |ui| picked = choose(ui, computers, &palette));
+                .show(ui, |ui| {
+                    // What is wrong with the address scrolls with the list, as it can take many lines.
+                    if let Some(problem) = &self.problem {
+                        let place = trouble(ui, problem, &palette);
+                        if self.shown.as_ref() != Some(problem) {
+                            ui.scroll_to_rect(place, Some(egui::Align::TOP));
+                        }
+                    }
+                    self.shown.clone_from(&self.problem);
+                    picked = choose(ui, computers, &palette);
+                });
         });
         let address = self.address(ui, footer, &palette);
         picked.or_else(|| address.map(Pick::Typed))
@@ -137,22 +149,12 @@ impl View {
         if response.changed() {
             self.problem = None;
         }
-        if let Some(problem) = &self.problem {
-            let below = pos2(rect.left() + PADDING, rect.bottom() + 12.0);
-            write_short(
-                ui,
-                below,
-                problem,
-                rect.width() - PADDING,
-                palette.trouble_ink,
-            );
-        }
         let entered = response.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
         // It keeps the keyboard after an address, to correct one that is wrong.
         if entered || !std::mem::replace(&mut self.opened, true) {
             response.request_focus();
         }
-        (entered && !self.typed.trim().is_empty()).then(|| self.typed.trim().to_owned())
+        (entered && !self.typed.trim().is_empty()).then(|| self.typed.clone())
     }
 }
 
@@ -172,13 +174,7 @@ fn choose(ui: &mut Ui, computers: &Computers, palette: &Palette) -> Option<Pick>
         return None;
     }
     if let Some(problem) = problem {
-        let mut text = centered(problem, palette.trouble_ink);
-        text.wrap.max_width = ui.available_width() - 2.0 * (INSET + PADDING);
-        let text = ui.painter().layout_job(text);
-        let room = vec2(ui.available_width(), text.size().y + 24.0);
-        let (place, _) = ui.allocate_exact_size(room, Sense::hover());
-        let top = place.center_top() + vec2(0.0, 12.0);
-        ui.painter().galley(top, text, palette.trouble_ink);
+        trouble(ui, problem, palette);
     }
     let mut picked = None;
     for (title, computers) in [("Saved", saved), ("Found", found)] {
@@ -215,6 +211,18 @@ fn centered(text: &str, ink: egui::Color32) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::single_section(text.to_owned(), format);
     job.halign = egui::Align::Center;
     job
+}
+
+/// Says above the computers what is wrong, in as many lines as it takes, and returns where.
+fn trouble(ui: &mut Ui, problem: &str, palette: &Palette) -> Rect {
+    let mut text = centered(problem, palette.trouble_ink);
+    text.wrap.max_width = ui.available_width() - 2.0 * (INSET + PADDING);
+    let text = ui.painter().layout_job(text);
+    let room = vec2(ui.available_width(), text.size().y + 24.0);
+    let (place, _) = ui.allocate_exact_size(room, Sense::hover());
+    let top = place.center_top() + vec2(0.0, 12.0);
+    ui.painter().galley(top, text, palette.trouble_ink);
+    place
 }
 
 /// Says in the middle why there is no list, in `text` below a `title`.

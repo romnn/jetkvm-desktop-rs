@@ -2,6 +2,9 @@
 //! audio packets counted beside it.
 //!
 //! Usage: `cargo run --example probe -- <address> [seconds] [output.h265]`
+//!
+//! `CIPHER` takes the values of the setting `cipher`, and `RUST_LOG=dimpl=debug` prints what the two sides
+//! settled on.
 
 mod common;
 
@@ -37,7 +40,7 @@ async fn main() -> eyre::Result<()> {
     let (video_sender, video) = std::sync::mpsc::sync_channel(8);
     let (audio_sender, audio) = std::sync::mpsc::sync_channel(8);
     let mut options = SessionOptions {
-        cipher: Cipher::default(),
+        cipher: cipher()?,
         destination: Destination::any(address),
         acquaintance: common::acquaintance()?,
         codecs: VideoCodecs {
@@ -126,6 +129,12 @@ async fn main() -> eyre::Result<()> {
         .join()
         .map_err(|_| eyre::eyre!("audio listener panicked"))?;
     Ok(())
+}
+
+/// Reads the cipher from `CIPHER`, of which anything but a cipher is an error.
+fn cipher() -> eyre::Result<Cipher> {
+    let cipher = std::env::var_os("CIPHER").map(|cipher| cipher.to_string_lossy().parse());
+    Ok(cipher.transpose()?.unwrap_or_default())
 }
 
 /// Counts the audio packets that arrive until the session ends, and prints the count.

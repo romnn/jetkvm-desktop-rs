@@ -164,7 +164,7 @@ pub struct App {
     muted: Arc<AtomicBool>,
     /// How the video is scaled to the window.
     scaling: Scaling,
-    /// The SRTP cipher every session asks the device for first.
+    /// The weakest encryption that a session takes.
     cipher: Cipher,
     /// What the current session's audio player reports.
     audio: Arc<SessionAudio>,

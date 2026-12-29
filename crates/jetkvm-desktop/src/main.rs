@@ -53,7 +53,7 @@ use tokio::sync::watch;
 use winit::event_loop::{DeviceEvents, EventLoop, EventLoopProxy};
 
 use crate::audio::SessionAudio;
-use crate::config::{Config, Settings};
+use crate::config::{Config, Settings, Target};
 use crate::connection::Status;
 use crate::guest::{Problem, TransferUpdate};
 use crate::machine::MenuPick;
@@ -111,11 +111,9 @@ struct Options {
     /// `area`, `bicubic` or `lanczos`; `bilinear` unless the settings say otherwise.
     #[arg(long)]
     scaling: Option<Scaling>,
-    /// The SRTP cipher to prefer for the media: `aes128-cm`, the default and the cheapest for
-    /// the device, `aes128-gcm` or `aes256-gcm`.
-    /// The DTLS server chooses among all three, which with the device's firmware is this
-    /// client, so the preference holds there.
-    #[arg(long)]
+    /// The weakest encryption to take, for everything that goes over the connection: `aes128-cm`, the
+    /// default and the cheapest for a JetKVM, `aes128-gcm`, or `aes256-gcm`, the strongest.
+    #[arg(long, global = true)]
     cipher: Option<Cipher>,
     /// Leaves the target's audio out, and the microphone with it: the client asks the device for
     /// neither, and looks at no sound device.
@@ -295,7 +293,11 @@ fn run(mut options: Options) -> eyre::Result<()> {
         println!("{}", Folder::of_user()?.key()?.public());
         return Ok(());
     }
-    let config = Config::read(options.config.take(), Folder::of_user()?)?;
+    let config = Config::read(
+        options.config.take(),
+        Folder::of_user()?,
+        &options.settings(),
+    )?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .thread_name("network")
@@ -305,11 +307,7 @@ fn run(mut options: Options) -> eyre::Result<()> {
         Some(Command::Machine(options)) => machine::command::run(&options, &config, &runtime),
         // Looked up only here, so a `JETKVM_ADDRESS` set for the window cannot fail a subcommand.
         None => {
-            let address = options.address.take().filter(|_| !options.list);
-            let mut target = address.map(|address| config.find(&address)).transpose()?;
-            if let Some(direct) = options.direct.take() {
-                target = target.map(|target| config.beside(target, direct));
-            }
+            let target = options.target(&config)?;
             stages::run(event_loop()?, target, &options, &config, &runtime)
         }
     };
@@ -318,18 +316,34 @@ fn run(mut options: Options) -> eyre::Result<()> {
 }
 
 impl Options {
-    /// What the viewer is started with: the command line, or else these `settings` from the file.
-    fn preferences(&self, settings: Settings, config: &Config) -> eyre::Result<Preferences> {
-        // A file that was only found may be someone else's, who must not get at the user's secrets.
-        let trusted = !config.found_locally;
-        let login_allowed = self.mqtt_broker.is_some() || trusted;
-        let chosen = Settings {
+    /// Takes what the window is started for, if the command line names it.
+    fn target(&mut self, config: &Config) -> eyre::Result<Option<Target>> {
+        let Some(address) = self.address.take().filter(|_| !self.list) else {
+            return Ok(None);
+        };
+        let target = config.find(&address)?;
+        Ok(Some(match self.direct.take() {
+            Some(direct) => config.beside(target, direct)?,
+            None => target,
+        }))
+    }
+
+    /// What can stand in the settings file too.
+    fn settings(&self) -> Settings {
+        Settings {
             scaling: self.scaling,
             software_decoding: self.software_decoding.then_some(true),
             cipher: self.cipher,
             mqtt_broker: self.mqtt_broker.clone(),
             ..Settings::default()
-        };
+        }
+    }
+
+    /// What the viewer is started with, by the `settings` of its target.
+    fn preferences(&self, settings: Settings, config: &Config) -> eyre::Result<Preferences> {
+        // A file that was only found may be someone else's, who must not get at the user's secrets.
+        let trusted = !config.found_locally;
+        let login_allowed = self.mqtt_broker.is_some() || trusted;
         let Settings {
             scaling,
             audio,
@@ -341,7 +355,7 @@ impl Options {
             side_window,
             tv,
             share_clipboard_passwords,
-        } = chosen.or(settings);
+        } = settings;
         let share_clipboard_passwords = share_clipboard_passwords.unwrap_or(false);
         if share_clipboard_passwords && !trusted {
             tracing::warn!(
@@ -476,7 +490,7 @@ pub struct Preferences {
     pub muted: bool,
     /// How the video is scaled, until the user picks another way.
     pub scaling: Scaling,
-    /// The SRTP cipher to ask the device for first.
+    /// The weakest encryption to take.
     pub cipher: Cipher,
     /// Whether the side window stays above other windows, until the user changes it.
     pub always_on_top: bool,
@@ -502,7 +516,9 @@ fn event_loop() -> eyre::Result<EventLoop<UserEvent>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use color_eyre::eyre::OptionExt as _;
     use googletest::prelude::*;
+    use indoc::indoc;
 
     /// The settings file can be named before a subcommand as well as after it.
     #[gtest]
@@ -515,6 +531,49 @@ mod tests {
         ] {
             let options = Options::try_parse_from([&["jetkvm-desktop"], arguments].concat())?;
             expect_that!(options.config, some(eq("file.toml")), "{arguments:?}");
+        }
+        Ok(())
+    }
+
+    /// The cipher on the command line counts before that of a connection, however the connection is named:
+    /// for the window, with `--direct`, for a shell and for the power.
+    #[gtest]
+    fn the_cipher_goes_with_every_command() -> eyre::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("config.toml");
+        let text = indoc! {r#"
+            [connections.office]
+            address = "jetkvm"
+            direct = "studio"
+            cipher = "aes128-gcm"
+        "#};
+        std::fs::write(&path, text)?;
+        let strongest = ["--cipher", "aes256-gcm"].as_slice();
+        let commands: [&[&str]; 6] = [
+            &["office"],
+            // The address of its computer, alone and beside a JetKVM that the settings do not have
+            &["studio"],
+            &["192.0.2.50", "--direct", "studio"],
+            &["machine", "terminal", "office"],
+            &["machine", "terminal", "studio"],
+            &["machine", "power-button", "office"],
+        ];
+        for command in commands {
+            for (arguments, cipher) in [
+                (command.to_vec(), Cipher::Aes128Gcm),
+                ([strongest, command].concat(), Cipher::Aes256Gcm),
+                ([command, strongest].concat(), Cipher::Aes256Gcm),
+            ] {
+                let options = [&["jetkvm-desktop"], arguments.as_slice()].concat();
+                let mut options = Options::try_parse_from(options)?;
+                let data = Folder::for_test(folder.path());
+                let config = Config::read(Some(path.clone()), data, &options.settings())?;
+                let target = match &options.command {
+                    Some(Command::Machine(machine)) => config.find(machine.address())?,
+                    None => options.target(&config)?.ok_or_eyre("no target")?,
+                };
+                expect_that!(target.settings.cipher, some(eq(cipher)), "{arguments:?}");
+            }
         }
         Ok(())
     }
@@ -550,10 +609,11 @@ mod tests {
             ("share-clipboard-passwords = true", true, false),
         ] {
             std::fs::write(&path, text)?;
-            let mut config = Config::read(Some(path.clone()), Folder::for_test(folder.path()))?;
+            let options = Options::try_parse_from(["jetkvm-desktop"])?;
+            let data = Folder::for_test(folder.path());
+            let mut config = Config::read(Some(path.clone()), data, &options.settings())?;
             config.found_locally = found_locally;
             let settings = config.find("192.168.1.50")?.settings;
-            let options = Options::try_parse_from(["jetkvm-desktop"])?;
             let preferences = options.preferences(settings, &config)?;
             expect_that!(
                 preferences.share_clipboard_passwords,

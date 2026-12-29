@@ -18,7 +18,7 @@ use str0m::channel::{ChannelData, ChannelId};
 use str0m::format::{Codec, PayloadParams};
 use str0m::media::{Frequency, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
-use str0m::{Candidate, Input, Output, Rtc};
+use str0m::{Candidate, Input, Output, Rtc, RtcConfig};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tokio_tungstenite::WebSocketStream;
@@ -61,6 +61,7 @@ pub(crate) struct Seat {
     pub(crate) gate: Option<Gate>,
     version: String,
     overtakes: bool,
+    webrtc: RtcConfig,
 }
 
 impl Seat {
@@ -71,6 +72,7 @@ impl Seat {
             gate: options.computer.clone().map(Gate::new),
             version: options.version.clone(),
             overtakes: options.overtakes,
+            webrtc: options.webrtc.clone(),
         }
     }
 
@@ -181,7 +183,8 @@ pub(crate) async fn serve(stream: TcpStream, lock: Arc<Lock>, seat: &Seat) -> ey
         _ => None,
     };
     let mut rtc = Box::new(
-        Rtc::builder()
+        seat.webrtc
+            .clone()
             // A viewer hears of it this often even while it sends no video, as from OS Services.
             .set_rtcp_report_interval_video(Duration::from_millis(250))
             .clear_codecs()
@@ -262,7 +265,10 @@ impl Signal {
             let offer: Value = serde_json::from_slice(&BASE64.decode(offer)?)?;
             let sdp = offer.get("sdp").and_then(Value::as_str);
             let sdp = sdp.ok_or_eyre("the offer has no sdp")?;
-            return Ok(Self::Offer(SdpOffer::from_sdp_string(sdp)?));
+            // The firmware answers with `setup:active`, which makes the viewer the DTLS server.
+            // str0m does so only for an offer that leaves it no choice.
+            let sdp = sdp.replace("a=setup:actpass", "a=setup:passive");
+            return Ok(Self::Offer(SdpOffer::from_sdp_string(&sdp)?));
         }
         let candidate = signal.pointer("/data/candidate").and_then(Value::as_str);
         // An empty candidate says that no more follow.

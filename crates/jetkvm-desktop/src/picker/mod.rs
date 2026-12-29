@@ -346,13 +346,22 @@ impl<'a> Picker<'a> {
         let Outcome::Paired(computer) = outcome else {
             return Next::Ask;
         };
-        Next::Paired(match asked.and_then(|asked| asked.target) {
+        let target = match asked.and_then(|asked| asked.target) {
             Some(mut target) => {
                 target.route.expect(computer.key);
-                target
+                Ok(target)
             }
-            None => Box::new(self.config.just_paired(&computer)),
-        })
+            None => self.config.just_paired(&computer).map(Box::new),
+        };
+        match target {
+            Ok(target) => Next::Paired(target),
+            // The list has them now, to choose from.
+            Err(err) => {
+                self.look_again();
+                self.view.problem = Some(sentence(&err.to_string()));
+                Next::Ask
+            }
+        }
     }
 }
 

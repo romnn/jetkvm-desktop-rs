@@ -17,9 +17,8 @@ use tokio::sync::mpsc;
 
 use super::{question, terminal};
 use crate::config::{Config, Target};
-use crate::pairing::{Before, Failure, Keyring, KnownBy, KnownKey, PairOptions, Partner};
+use crate::pairing::{Failure, Keyring, PairOptions};
 use crate::password_file::PasswordFile;
-use crate::route::{Goal, Whom};
 
 /// Powers the machine behind a JetKVM, or opens the shell of a target.
 ///
@@ -65,6 +64,8 @@ enum MachineCommand {
     },
     /// Pairs this viewer with a computer that runs OS Services, by the code that the computer shows.
     /// Whoever is connected there stays.
+    ///
+    /// It opens no session, so `--cipher` does not count here.
     Pair {
         /// The computer's address, such as `office`, or the name of its connection in the settings file.
         address: String,
@@ -115,6 +116,24 @@ impl MachineAction {
             Self::DcOn => "dc-on",
             Self::DcOff => "dc-off",
             Self::Wake => "wake",
+        }
+    }
+}
+
+impl MachineOptions {
+    /// Returns the name or the address that the command is for.
+    #[cfg(test)]
+    pub fn address(&self) -> &str {
+        match &self.command {
+            MachineCommand::PowerButton(options)
+            | MachineCommand::ForceOff(options)
+            | MachineCommand::Reset(options)
+            | MachineCommand::DcOn(options)
+            | MachineCommand::DcOff(options)
+            | MachineCommand::Wake { options, .. } => &options.address,
+            MachineCommand::Terminal { address, .. } | MachineCommand::Pair { address, .. } => {
+                address
+            }
         }
     }
 }
@@ -301,23 +320,12 @@ fn pair(
     code: Code,
     runtime: &tokio::runtime::Runtime,
 ) -> eyre::Result<()> {
-    let route = config.find(address)?.route;
-    let Goal { addresses, whom } = route.to_computer().clone();
-    let before = match whom {
-        Whom::Unclear(reason) => eyre::bail!("{reason}"),
-        Whom::Anybody | Whom::JetKvm | Whom::Computer(None) => Before::Nothing,
-        Whom::Computer(Some(KnownKey { key, by })) => match by {
-            KnownBy::Code => Before::Replaced(key),
-            // That this viewer knows the computer does not mean that the computer knows this viewer.
-            KnownBy::Settings { .. } => Before::Same(key),
-        },
-    };
     let options = PairOptions {
-        partner: Partner { addresses, before },
+        partner: config.partner(address)?,
         code,
     };
     let paired = runtime
-        .block_on(route.keyring.pair(options))
+        .block_on(config.keyring().pair(options))
         .wrap_err_with(|| format!("pairing with {address} failed"))?;
     println!("paired with {}", paired.name);
     Ok(())

@@ -47,13 +47,23 @@ Until you do, a JetKVM and the computers whose `key` is in [your settings]({{< r
 ### "The addresses of office belong to desk and to couch"
 
 The addresses in `direct` of this connection belong to two computers that you paired, and the viewer does not guess which one you mean.
+Until `key` says so, neither of the two is in the list by itself.
 Write [the `key`]({{< ref "/docs/direct/without-codes.md#the-keys" >}}) of the right one into the connection, and start the viewer anew.
 A JetKVM in the same connection works meanwhile.
 
-### "The connections … both have the address …"
+### "… names more than one machine"
 
-You gave an address that two connections in your settings have, also if the viewer says that they "have different keys" for it.
-Start one of them by its name.
+What you gave can mean two of the machines that the viewer knows, and it does not guess which one you mean.
+It may be an address that two connections in your settings have, or the address of a connection and the name of another computer that you paired.
+
+The message says what starts each of them alone.
+The exact name of a connection always means that connection, and where the message says that one has to be settled first, it says how.
+
+With `--direct`, the viewer says "… does not belong to rack" when the address belongs to another connection, or to another computer than the one whose `key` the connection has.
+It also says what starts each of the two.
+
+"… is a computer, and --direct is for the computer beside a JetKVM" means that the first address is no JetKVM.
+Give the JetKVM first, or leave out `--direct`.
 
 ### "Nothing called … was found"
 
@@ -104,6 +114,16 @@ Another viewer or a browser connected to the JetKVM, and the last one wins there
 
 The two programs have different major versions.
 [Update]({{< ref "/docs/run/update.md#versions" >}}) the one that the message names, and press <kbd>Reconnect</kbd>.
+
+### "aes256-gcm needs OS Services newer than 1.0.0 there"
+
+The connection ended while its encryption was being set up, and you chose [this one]({{< ref "/docs/settings/reference.md#encryption" >}}) with `cipher` or `--cipher`.
+The viewer cannot tell whether that is why, so look at [the version of OS Services]({{< ref "/docs/run/update.md#versions" >}}) on the other computer:
+
+- **1.0.0** does not have it.
+  [Update it]({{< ref "/docs/run/update.md#os-services" >}}), and the viewer connects by itself.
+  Or choose another encryption, and start the viewer anew: the default is secure as well.
+- **A newer one** has it, and something else ended the connection, such as the network.
 
 ### "No OS Services answers there"
 

@@ -196,7 +196,7 @@ pub struct Options {
     pub route: Route,
     /// Which of the two the user wants.
     pub preference: watch::Receiver<Preference>,
-    /// The cipher every session asks the device to encrypt its media with first.
+    /// The weakest encryption that a session takes.
     pub cipher: Cipher,
     /// Where the JetKVM's own state comes from.
     pub broker: Broker,

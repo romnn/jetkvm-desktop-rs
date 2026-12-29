@@ -11,6 +11,7 @@ mod calls;
 pub mod channel;
 mod cipher;
 mod computer;
+mod dtls;
 mod input;
 mod intake;
 mod statistics;
@@ -209,7 +210,7 @@ pub struct SessionOptions {
     ///
     /// The offer to a JetKVM always has it.
     pub video_from_computer: bool,
-    /// The SRTP protection profile to ask for first.
+    /// The weakest encryption to take.
     pub cipher: Cipher,
     /// The login for a device with a password, from [`login`](crate::auth::login).
     pub login: Option<Login>,
@@ -356,9 +357,10 @@ impl CloseReason {
                 NO_CODE => return Self::NoCode,
                 _ => {}
             }
-            // OS Services ends with this code and a sentence for the user.
+            // OS Services ends with this code and a sentence for the user, but passes on an error of str0m.
             let reason = one_line(reason);
-            if *code == CloseCode::Error && !reason.is_empty() {
+            let is_sentence = !reason.is_empty() && !reason.starts_with("DTLS error");
+            if *code == CloseCode::Error && is_sentence {
                 return Self::Disconnected(reason);
             }
         }
@@ -671,6 +673,9 @@ impl Session {
             inbox: Arc::new(Semaphore::new(SESSION_INBOX_BYTES)),
             rtc,
             phase: Phase::Establishing(setup),
+            kind,
+            cipher: options.cipher,
+            is_securing: false,
             local_address,
             video_mid,
             channels,
@@ -696,7 +701,6 @@ impl Session {
                 .then_some(SILENCE_LIMIT),
             heard: Instant::now(),
             tapped: false,
-            trickles: kind == Kind::JetKvm,
         };
         tokio::spawn(peer.run(socket, udp, command_receiver));
         Ok((
@@ -1032,6 +1036,10 @@ struct Peer {
     inbox: Arc<Semaphore>,
     rtc: Rtc,
     phase: Phase,
+    kind: Kind,
+    cipher: Cipher,
+    /// Whether the device was reached and the DTLS handshake with it is underway.
+    is_securing: bool,
     local_address: SocketAddr,
     video_mid: Option<Mid>,
     channels: Channels,
@@ -1068,8 +1076,6 @@ struct Peer {
     silence_limit: Option<Duration>,
     /// When something last arrived from the device.
     heard: Instant,
-    /// Whether the device may name more candidates on signaling, which a computer never does.
-    trickles: bool,
 }
 
 struct OpenedChannel {
@@ -1121,6 +1127,7 @@ impl Peer {
         let reason = self
             .drive(&mut socket, &udp, &mut commands, &mut buffer)
             .await;
+        let reason = self.with_advice(reason);
         // Nothing the session has not sent yet goes out on its way out, such as a queued
         // power action that the flushes releasing held keys would otherwise write.
         self.calls.fail_unsent();
@@ -1350,7 +1357,13 @@ impl Peer {
 
     fn on_event(&mut self, event: Event) -> Result<(), CloseReason> {
         match event {
+            Event::IceConnectionStateChange(
+                IceConnectionState::Connected | IceConnectionState::Completed,
+            ) => {
+                self.is_securing = !self.rtc.is_connected();
+            }
             Event::Connected => {
+                self.is_securing = false;
                 self.advance_setup();
                 self.emit(SessionEvent::Connected);
             }
@@ -1399,6 +1412,27 @@ impl Peer {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Adds to the `reason` what AES-256 needs, if the encryption was being set up then.
+    ///
+    /// Nobody can tell whether that is why: OS Services 1.0.0 ends with an error of its DTLS library, and a
+    /// network can break off in the same moment.
+    fn with_advice(&self, reason: CloseReason) -> CloseReason {
+        match reason {
+            CloseReason::Disconnected(reason)
+                if self.is_securing
+                    && self.kind == Kind::Computer
+                    && self.cipher == Cipher::Aes256Gcm =>
+            {
+                CloseReason::Disconnected(format!(
+                    "{reason}. The encryption was being set up, and {} needs OS Services newer than \
+                     1.0.0 there",
+                    self.cipher
+                ))
+            }
+            reason => reason,
+        }
     }
 
     /// Gives the next setup step a fresh deadline, if setup is still underway.
@@ -1669,7 +1703,8 @@ impl Peer {
             Some(Ok(message)) => message,
         };
         match message {
-            Message::Text(text) if self.trickles => match DeviceSignal::decode(&text) {
+            // A computer never names more candidates.
+            Message::Text(text) if self.kind == Kind::JetKvm => match DeviceSignal::decode(&text) {
                 Ok(DeviceSignal::Candidate(candidate)) => {
                     add_remote_candidate(&mut self.rtc, &candidate.candidate);
                 }
@@ -1856,15 +1891,16 @@ fn peer_connection(
     audio: bool,
     local_address: SocketAddr,
 ) -> Result<Rtc, ConnectError> {
-    let mut config = Rtc::builder()
+    let mut config = options
+        .cipher
+        .apply(Rtc::builder())
         .set_sctp_max_buffered_amount(SCTP_BUFFER_BYTES)
         .set_stats_interval(options.statistics.then_some(STATISTICS_INTERVAL))
         .set_reordering_size_audio(AUDIO_REORDER_PACKETS)
         .set_reordering_timeout_audio(Some(AUDIO_REORDER_TIMEOUT))
         .clear_codecs()
         .enable_h265(options.codecs.h265)
-        .enable_h264(options.codecs.h264 && kind == Kind::JetKvm)
-        .set_srtp_profiles(&options.cipher.preference());
+        .enable_h264(options.codecs.h264 && kind == Kind::JetKvm);
     if options.codecs.h264 && kind == Kind::Computer {
         // The payload types are those that str0m gives this profile.
         let (video, resent) = (Pt::from(114), Pt::from(115));
@@ -2282,13 +2318,17 @@ mod tests {
     use super::*;
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as BASE64;
+    use dimpl::crypto::Dtls12CipherSuite;
+    use futures_util::future::join_all;
     use googletest::prelude::*;
-    use jetkvm_desktop_device::{Device, DeviceOptions};
+    use jetkvm_desktop_device::{Computer, Device, DeviceOptions};
     use jetkvm_desktop_pairing::service::{Connection, Message as First};
     use jetkvm_desktop_pairing::{KeyPair, Read};
     use serde_json::json;
     use std::convert::Infallible;
     use std::net::Ipv4Addr;
+    use str0m::RtcConfig;
+    use str0m::crypto::dtls::SrtpProfile;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
@@ -2404,6 +2444,71 @@ mod tests {
         let _connected = tokio::time::timeout(SETUP_STEP_TIMEOUT / 2, connected).await??;
         expect_that!(device.accept().await, some(anything()));
         Ok(())
+    }
+
+    /// Connects to a stand-in that takes only this `srtp` for the media and this `dtls` for the data channels, and
+    /// returns why that failed, or `None` once it takes input.
+    async fn refusal(
+        computer: Option<Computer>,
+        cipher: Cipher,
+        srtp: SrtpProfile,
+        dtls: &'static dtls::Only,
+    ) -> googletest::Result<Option<String>> {
+        let webrtc = RtcConfig::new().set_srtp_profiles(&[srtp]);
+        let device = Device::start(DeviceOptions {
+            computer,
+            webrtc: webrtc.set_crypto_provider(dtls.provider()),
+            ..DeviceOptions::default()
+        })
+        .await?;
+        let mut options = options(device.address().to_string().parse()?, None);
+        options.cipher = cipher;
+        options.acquaintance.own = Some(Arc::new(KeyPair::generate()));
+        options.acquaintance.known.extend(device.key());
+        let (video, _) = std::sync::mpsc::sync_channel(1);
+        let (_session, mut events) = Session::connect(&mut options, video, None).await?;
+        loop {
+            match events.recv().await.or_fail()? {
+                SessionEvent::Connected => {}
+                SessionEvent::InputReady => return Ok(None),
+                SessionEvent::Closed(reason) => return Ok(Some(reason.to_string())),
+            }
+        }
+    }
+
+    /// The media and the data channels have a cipher each, and a device that has only a weaker one than the
+    /// settings ask for, for either of them, is not connected to.
+    #[gtest]
+    #[tokio::test]
+    async fn nothing_weaker_than_the_cipher_connects() -> googletest::Result<()> {
+        use Cipher::{Aes128Cm, Aes128Gcm, Aes256Gcm};
+        use SrtpProfile::{AEAD_AES_128_GCM, AEAD_AES_256_GCM, AES128_CM_SHA1_80};
+        static DTLS_128: dtls::Only = dtls::Only(Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256);
+        let cases = [
+            (Aes256Gcm, AEAD_AES_256_GCM, &dtls::AES_256, true),
+            (Aes256Gcm, AEAD_AES_128_GCM, &dtls::AES_256, false),
+            (Aes256Gcm, AEAD_AES_256_GCM, &DTLS_128, false),
+            (Aes128Gcm, AES128_CM_SHA1_80, &DTLS_128, false),
+            (Aes128Cm, AES128_CM_SHA1_80, &DTLS_128, true),
+            (Aes128Cm, AEAD_AES_128_GCM, &DTLS_128, true),
+        ];
+        // A viewer waits 10 seconds for a JetKVM that has no cipher suite for it, so they all wait at once.
+        let check = async |(cipher, srtp, dtls, connects)| -> googletest::Result<()> {
+            for computer in [None, Some(Computer::default())] {
+                let is_computer = computer.is_some();
+                let refusal = refusal(computer, cipher, srtp, dtls).await?;
+                let case = format!("{cipher}, {srtp:?}, {dtls:?}, {is_computer}");
+                expect_that!(refusal.is_none(), eq(connects), "{case}");
+                // Only for a computer is it known what has to be newer.
+                let needs = "aes256-gcm needs OS Services newer than 1.0.0 there";
+                let says_so = refusal.is_some_and(|reason| reason.ends_with(needs));
+                let is_known = is_computer && !connects && cipher == Aes256Gcm;
+                expect_that!(says_so, eq(is_known), "{case}");
+            }
+            Ok(())
+        };
+        let outcomes = join_all(cases.map(check)).await;
+        outcomes.into_iter().collect()
     }
 
     /// What a client offered a device.

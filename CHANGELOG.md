@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **Breaking: the viewer takes no weaker encryption than the `cipher` you choose.**
+  `aes256-gcm`, the strongest, now also counts for a direct connection, and for your input, the clipboard, files
+  and the shell, which stayed at AES-128 without a word.
+  A computer needs a newer OS Services than 1.0.0 for it, and the viewer reminds you of that when a direct
+  connection ends while the encryption is set up.
+  `--cipher` now works with the `machine` commands as well.
+- **Breaking: a name or an address that can mean two machines starts neither.**
+  The viewer says what starts each of them, where it took the first one without a word, which could be another
+  computer or other settings than you meant.
+  The exact name of a connection always means that connection.
+  A computer now starts with the settings of its connection however you name it: by the address in `direct`
+  beside a JetKVM, by the name under which you paired it, or by the address where you paired it.
+  Until now, all three got only the settings for every connection.
+  `--direct` with the address of a connection in your settings takes its settings too, and keeps the `key` of
+  the connection that it is given with.
+  `--direct` now needs a JetKVM before it, and no longer takes a computer in that place.
+  `machine pair` with the address of a computer sends the code to that address alone.
 - **The pointer no longer lags behind the mouse** in a direct connection to a Mac: only your own one is left,
   in the shape that it has on the Mac.
   It takes a newer OS Services than 1.0.0 there; an older one works as before.

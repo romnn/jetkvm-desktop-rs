@@ -298,6 +298,13 @@ fn draw_the_picker() -> eyre::Result<()> {
     let mut refused = View::default();
     refused.typed = "https://office".into();
     refused.problem = Some("Leave out https://.".into());
+    let mut ambiguous = View::default();
+    ambiguous.typed = "laptop".into();
+    ambiguous.problem = Some(
+        "\"laptop\" names more than one machine: start the connection `attic`, or start the paired \
+         computer `192.0.2.31`."
+            .into(),
+    );
     let on_second_row = [pos2(150.0, 34.0 + 1.5 * 38.0)];
     for theme in [Theme::Light, Theme::Dark] {
         for (size, suffix) in SIZES {
@@ -311,6 +318,7 @@ fn draw_the_picker() -> eyre::Result<()> {
                 ("all", View::default(), &mixed(), &[]),
                 ("pointed-at", View::default(), &mixed(), &on_second_row),
                 ("refused", refused.clone(), &mixed(), &[]),
+                ("ambiguous", ambiguous.clone(), &mixed(), &[]),
             ] {
                 let mut view = view;
                 album.draw(&format!("{name}{suffix}"), theme, size, clicks, |ui| {

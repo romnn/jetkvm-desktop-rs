@@ -264,6 +264,7 @@ async fn a_device_says_why_it_ends_the_session() -> googletest::Result<()> {
     for (reason, expected) in [
         ("the screen is\r\n  gone\u{1b}", "the screen is gone"),
         ("\t", lost),
+        ("DTLS error: crypto error: decryption failed", lost),
         ("", lost),
     ] {
         let (mut client, viewer) = session(&mut device).await?;

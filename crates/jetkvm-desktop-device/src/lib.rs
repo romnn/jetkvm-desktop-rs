@@ -25,6 +25,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use jetkvm_desktop_pairing::PublicKey;
+use str0m::RtcConfig;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -50,6 +51,8 @@ pub struct DeviceOptions {
     pub version: String,
     /// Whether it turns every viewer away after its offer, as if another one had overtaken it.
     pub overtakes: bool,
+    /// What its side of WebRTC is built from, such as the ciphers that it takes.
+    pub webrtc: RtcConfig,
 }
 
 impl Default for DeviceOptions {
@@ -60,6 +63,7 @@ impl Default for DeviceOptions {
             computer: None,
             version: env!("CARGO_PKG_VERSION").into(),
             overtakes: false,
+            webrtc: RtcConfig::new(),
         }
     }
 }

@@ -23,7 +23,7 @@ OS Services on the other computer has [a few of its own]({{< ref "/docs/settings
 | `share-clipboard-passwords` | `false` | also sends [what is marked as secret]({{< ref "/docs/use/clipboard-and-files.md#what-is-not-shared" >}}) on your clipboard |
 | `software-decoding` | `false` | [decodes the video on the CPU]({{< ref "/docs/settings/picture.md#a-broken-decoder" >}}) |
 | `tearing` | `true` | `false` waits for the display, [without a tear in fast motion]({{< ref "/docs/settings/picture.md#a-tear-in-fast-motion" >}}) |
-| `cipher` | `"aes128-cm"` | the cipher to prefer for the stream |
+| `cipher` | `"aes128-cm"` | the weakest [encryption](#encryption) that the viewer takes |
 | `mqtt-broker` | the JetKVM's | [`host[:port]` of the broker]({{< ref "/docs/use/metrics.md#numbers-of-the-jetkvm" >}}) |
 
 A connection, `[connections.NAME]`, also has:
@@ -63,11 +63,9 @@ jetkvm-desktop [OPTIONS] [ADDRESS]
 | `--scaling <SCALING>` | [fits the picture to the window]({{< ref "/docs/settings/picture.md#scaling" >}}) in this way |
 | `--no-audio` | leaves out the sound and the microphone |
 | `--software-decoding` | decodes the video on the CPU, [around a broken decoder]({{< ref "/docs/settings/picture.md#a-broken-decoder" >}}) |
-| `--cipher <CIPHER>` | prefers `aes128-cm`, `aes128-gcm` or `aes256-gcm` |
+| `--cipher <CIPHER>` | takes no weaker [encryption](#encryption) than `aes128-cm`, `aes128-gcm` or `aes256-gcm` |
 | `--mqtt-broker <HOST[:PORT]>` | [reads the JetKVM's temperature]({{< ref "/docs/use/metrics.md#numbers-of-the-jetkvm" >}}) there |
 | `--hud` | writes the stream's rates, latency and losses over the picture |
-
-The default cipher, `aes128-cm`, takes [the least of a JetKVM's processor](https://github.com/romnn/jetkvm-desktop-rs/blob/main/adr/0014-str0m-and-dimpl-come-from-forks.md).
 
 These print more:
 
@@ -75,6 +73,41 @@ These print more:
 - `jetkvm-desktop --version` prints the version.
 - `jetkvm-desktop --print-key` prints [the public key]({{< ref "/docs/direct/who-can-connect.md#keys-and-files" >}}) of the viewer.
 - `jetkvm-desktop machine --help` has the commands for [pairing]({{< ref "/docs/direct/who-can-connect.md#pair-a-viewer" >}}), [power]({{< ref "/docs/jetkvm/power.md#from-a-terminal-or-a-script" >}}) and [a shell]({{< ref "/docs/use/terminal.md" >}}).
+
+## Encryption
+
+The picture, the sound, your input, the clipboard, files and the shell are always encrypted, directly and through a JetKVM.
+`cipher` says how strongly at least:
+
+| `cipher` | What it is | What it costs |
+|---|---|---|
+| `"aes128-cm"` | AES-128, the default | the least that there is: a computer takes `aes128-gcm` by itself, which is cheaper there |
+| `"aes128-gcm"` | AES-128, with a stronger protection against changes on the way | a JetKVM about 12% more of its processor for the same picture, a computer nothing |
+| `"aes256-gcm"` | AES-256, **the strongest** | [a JetKVM about 14% more](https://github.com/romnn/jetkvm-desktop-rs/blob/main/adr/0014-str0m-and-dimpl-come-from-forks.md), a computer too little to measure |
+
+AES-128 is secure today as well, and the two sides agree on their keys in the same way with all three.
+
+For every connection, it stands at the top of [the settings file]({{< ref "/docs/settings/file.md" >}}):
+
+```toml {title="~/.config/jetkvm-desktop/config.toml"}
+cipher = "aes256-gcm"
+```
+
+Or only for one:
+
+```toml {title="~/.config/jetkvm-desktop/config.toml"}
+[connections.office]
+direct = "office"
+cipher = "aes256-gcm"
+```
+
+- **The viewer takes nothing weaker** than what you choose, and does not connect where the other side has nothing that strong.
+- **OS Services needs no setting for it,** but for `aes256-gcm` a version after 1.0.0.
+  When a direct connection ends while the encryption is set up, [the viewer reminds you of that]({{< ref "/docs/help/troubleshooting.md#aes256-gcm-needs-os-services-newer-than-100-there" >}}).
+- **`--cipher`** counts before the settings file, also for [a shell]({{< ref "/docs/use/terminal.md" >}}) and [power]({{< ref "/docs/jetkvm/power.md#from-a-terminal-or-a-script" >}}), as in `jetkvm-desktop machine terminal office --cipher aes256-gcm`.
+- **It ends at the viewer.**
+  What goes on to [a TV]({{< ref "/docs/use/tv.md" >}}) is encrypted as AirPlay, Google Cast or Moonlight do it, whatever you choose here.
+  The sound for an older AirPlay receiver may not be encrypted at all.
 
 ## Environment variables
 

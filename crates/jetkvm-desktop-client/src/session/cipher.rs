@@ -1,15 +1,24 @@
-//! The SRTP protection profile that encrypts the media.
+//! The weakest encryption that a session takes.
 
+use str0m::RtcConfig;
 use str0m::crypto::dtls::SrtpProfile;
 
-/// The SRTP protection profile the client prefers for media.
+use super::dtls;
+
+/// The weakest encryption that a session takes, for the media and for the data channels.
 ///
-/// The client offers every profile, this one first, so no choice can fail the connection.
-/// The side that runs the DTLS server chooses: the device's firmware answers as the DTLS
-/// client, which leaves the choice to this client and its order, while a device that ran
-/// the server would apply its own order instead.
-/// AES-128 in counter mode costs the device the least CPU per megabit of the three, which
-/// leaves it more room for encoding.
+/// The client offers this one first and only stronger ones after it, so a device that has none of them is
+/// not connected to at all.
+/// The side that runs the DTLS server chooses among them:
+///
+/// - Through a JetKVM, that is this client, whose first choice counts.
+/// - OS Services takes the cheapest for a computer, which is AES-128-GCM if that is offered.
+///
+/// The variants go from the weakest to the strongest and are named after the profiles of SRTP, which
+/// encrypts the media.
+/// AES-128 in counter mode costs a JetKVM the least CPU per megabit of the three, which leaves it more room
+/// for encoding.
+/// DTLS encrypts the data channels itself, and always takes AES-128 or better.
 #[derive(
     Debug,
     Clone,
@@ -36,14 +45,17 @@ pub enum Cipher {
 }
 
 impl Cipher {
-    /// Every profile in the order the client offers them: this one, then the others from
-    /// the cheapest.
-    pub(crate) fn preference(self) -> [SrtpProfile; 3] {
+    /// Has `config` offer and take nothing weaker than this cipher.
+    pub(super) fn apply(self, config: RtcConfig) -> RtcConfig {
         use SrtpProfile::{AEAD_AES_128_GCM, AEAD_AES_256_GCM, AES128_CM_SHA1_80};
         match self {
-            Self::Aes128Cm => [AES128_CM_SHA1_80, AEAD_AES_128_GCM, AEAD_AES_256_GCM],
-            Self::Aes128Gcm => [AEAD_AES_128_GCM, AES128_CM_SHA1_80, AEAD_AES_256_GCM],
-            Self::Aes256Gcm => [AEAD_AES_256_GCM, AES128_CM_SHA1_80, AEAD_AES_128_GCM],
+            Self::Aes128Cm => {
+                config.set_srtp_profiles(&[AES128_CM_SHA1_80, AEAD_AES_128_GCM, AEAD_AES_256_GCM])
+            }
+            Self::Aes128Gcm => config.set_srtp_profiles(&[AEAD_AES_128_GCM, AEAD_AES_256_GCM]),
+            Self::Aes256Gcm => config
+                .set_srtp_profiles(&[AEAD_AES_256_GCM])
+                .set_crypto_provider(dtls::AES_256.provider()),
         }
     }
 }
@@ -57,30 +69,6 @@ mod tests {
 
     use super::*;
 
-    /// Each choice is offered first, and every other profile stays offered behind it, so a
-    /// device without the chosen one still connects.
-    #[test]
-    fn each_choice_leads_and_keeps_every_profile() {
-        let profile = |cipher| match cipher {
-            Cipher::Aes128Cm => SrtpProfile::AES128_CM_SHA1_80,
-            Cipher::Aes128Gcm => SrtpProfile::AEAD_AES_128_GCM,
-            Cipher::Aes256Gcm => SrtpProfile::AEAD_AES_256_GCM,
-        };
-        for &cipher in Cipher::VARIANTS {
-            let preference = cipher.preference();
-            assert_that!(preference.first(), some(eq(&profile(cipher))), "{cipher}");
-            assert_that!(
-                preference,
-                unordered_elements_are![
-                    eq(SrtpProfile::AES128_CM_SHA1_80),
-                    eq(SrtpProfile::AEAD_AES_128_GCM),
-                    eq(SrtpProfile::AEAD_AES_256_GCM),
-                ],
-                "{cipher}"
-            );
-        }
-    }
-
     /// The names the command line takes round-trip, and the default is the cheapest.
     #[test]
     fn names_round_trip() {
@@ -89,5 +77,17 @@ mod tests {
         }
         assert_that!(Cipher::from_str("aes128-cm"), ok(eq(Cipher::Aes128Cm)));
         assert_that!(Cipher::default(), eq(Cipher::Aes128Cm));
+    }
+
+    /// Each cipher is offered first and only stronger ones after it, so a JetKVM, which gets the first, keeps
+    /// the cheapest one by default.
+    #[test]
+    fn a_cipher_is_offered_before_the_stronger_ones() {
+        use SrtpProfile::{AEAD_AES_128_GCM, AEAD_AES_256_GCM, AES128_CM_SHA1_80};
+        let all = [AES128_CM_SHA1_80, AEAD_AES_128_GCM, AEAD_AES_256_GCM];
+        for (weaker, &cipher) in Cipher::VARIANTS.iter().enumerate() {
+            let config = cipher.apply(RtcConfig::new());
+            assert_that!(config.srtp_profiles(), eq(&all[weaker..]), "{cipher}");
+        }
     }
 }
