@@ -244,6 +244,12 @@ impl Keys {
         }
     }
 
+    /// Whether a key that is down is none that the target gets.
+    #[cfg(target_os = "linux")]
+    pub fn stays_here(&self, key: Usage) -> bool {
+        self.held(key) == Held::Elsewhere
+    }
+
     /// The computer repeats ordinary keys itself, but a brightness tap is a single step.
     pub fn repeats(&self, key: Usage) -> bool {
         matches!(

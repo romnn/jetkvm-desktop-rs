@@ -8,8 +8,9 @@
 **Ctrl+Escape leads out,** and then the keyboard is this computer's again ([ADR 47](0047-full-screen-is-the-desktops-own.md)).
 With **Send all keys** on, a window does the same while it has the focus.
 
-One exception: the shortcuts in `keep-shortcuts` stay here, such as one that starts a dictation.
+One exception: the shortcuts that the user names in `keep-shortcuts` stay here and work here, such as the volume keys.
 The other computer sees no part of them.
+The list is empty until the user fills it, and the viewer keeps no shortcut of its own beside Ctrl+Escape.
 
 ## How
 
@@ -18,6 +19,11 @@ The other computer sees no part of them.
 - **X11:** it grabs the keyboard on winit's connection, which keeps keys in order with clicks.
   The X server ends the grab with the process.
   Moving the pointer out of the window gives the keyboard back, so that a second monitor stays usable.
+  The desktop hears nothing of a key under the grab.
+  So the viewer lets go of the keyboard, presses and releases a kept key anew and takes the keyboard back.
+  A key that is held does its work once.
+  It does so only for a shortcut that somebody asked the X server for, as a program that listens to every key has heard it
+  already.
 - **Wayland:** it asks with `keyboard-shortcuts-inhibit`.
   The desktop decides, and GNOME asks the user the first time.
 - **macOS:** a monitor of the app's own events takes them before the menu bar does.
@@ -43,4 +49,5 @@ The other computer sees no part of them.
   The same is true of every program that takes the keyboard there.
   Ctrl+Escape, or the pointer on another monitor, gives it back.
 - A Wayland desktop can refuse, or take its shortcuts back with one of its own.
+- Under Wayland, a kept shortcut of the desktop does nothing in full screen, as no program can press a key for the desktop.
 - A program that listens to all keys on both computers hears a shortcut twice, so such a one belongs in the list.

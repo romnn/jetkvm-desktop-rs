@@ -1813,6 +1813,12 @@ impl App {
             captured,
             defer_control,
         );
+        #[cfg(target_os = "linux")]
+        if self.keys.stays_here(key)
+            && let (Some(view), Some(code)) = (&mut self.view, stroke.code)
+        {
+            view.guard.press_again(code);
+        }
         if let Some(session) = self.session.as_ref().filter(|_| takes_input) {
             for report in reports {
                 if let Some((key, shortcut)) = self.keys.paste(stroke, &report)
@@ -3086,6 +3092,9 @@ impl App {
             self.touches.due(),
             self.view.as_ref().and_then(|view| view.bars.wake_at()),
             self.view.as_ref().and_then(|view| view.hint_until),
+            self.view
+                .as_ref()
+                .and_then(|view| guard::wake_at(&view.guard)),
         ];
         due.into_iter().flatten().min()
     }
