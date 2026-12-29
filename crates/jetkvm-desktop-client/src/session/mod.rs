@@ -11,6 +11,7 @@ mod calls;
 pub mod channel;
 mod cipher;
 mod computer;
+mod dtls;
 mod input;
 mod intake;
 mod statistics;
@@ -209,7 +210,7 @@ pub struct SessionOptions {
     ///
     /// The offer to a JetKVM always has it.
     pub video_from_computer: bool,
-    /// The SRTP protection profile to ask for first.
+    /// The weakest encryption to take.
     pub cipher: Cipher,
     /// The login for a device with a password, from [`login`](crate::auth::login).
     pub login: Option<Login>,
@@ -671,6 +672,9 @@ impl Session {
             inbox: Arc::new(Semaphore::new(SESSION_INBOX_BYTES)),
             rtc,
             phase: Phase::Establishing(setup),
+            kind,
+            cipher: options.cipher,
+            is_securing: false,
             local_address,
             video_mid,
             channels,
@@ -696,7 +700,6 @@ impl Session {
                 .then_some(SILENCE_LIMIT),
             heard: Instant::now(),
             tapped: false,
-            trickles: kind == Kind::JetKvm,
         };
         tokio::spawn(peer.run(socket, udp, command_receiver));
         Ok((
@@ -1032,6 +1035,10 @@ struct Peer {
     inbox: Arc<Semaphore>,
     rtc: Rtc,
     phase: Phase,
+    kind: Kind,
+    cipher: Cipher,
+    /// Whether the device was reached and the DTLS handshake with it is underway.
+    is_securing: bool,
     local_address: SocketAddr,
     video_mid: Option<Mid>,
     channels: Channels,
@@ -1068,8 +1075,6 @@ struct Peer {
     silence_limit: Option<Duration>,
     /// When something last arrived from the device.
     heard: Instant,
-    /// Whether the device may name more candidates on signaling, which a computer never does.
-    trickles: bool,
 }
 
 struct OpenedChannel {
@@ -1121,6 +1126,7 @@ impl Peer {
         let reason = self
             .drive(&mut socket, &udp, &mut commands, &mut buffer)
             .await;
+        let reason = self.explain(reason);
         // Nothing the session has not sent yet goes out on its way out, such as a queued
         // power action that the flushes releasing held keys would otherwise write.
         self.calls.fail_unsent();
@@ -1350,7 +1356,13 @@ impl Peer {
 
     fn on_event(&mut self, event: Event) -> Result<(), CloseReason> {
         match event {
+            Event::IceConnectionStateChange(
+                IceConnectionState::Connected | IceConnectionState::Completed,
+            ) => {
+                self.is_securing = !self.rtc.is_connected();
+            }
             Event::Connected => {
+                self.is_securing = false;
                 self.advance_setup();
                 self.emit(SessionEvent::Connected);
             }
@@ -1399,6 +1411,30 @@ impl Peer {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Returns why the session ended, in words that help the user when no encryption came about.
+    ///
+    /// Neither side can tell the other what it lacks: OS Services 1.0.0, which has no AES-256, closes signaling
+    /// with an error of its DTLS library.
+    /// The default leaves nothing out that a device could need.
+    fn explain(&self, reason: CloseReason) -> CloseReason {
+        match reason {
+            CloseReason::Disconnected(cause)
+                if self.is_securing && self.cipher != Cipher::default() =>
+            {
+                tracing::info!(%cause, cipher = %self.cipher, "no encryption came about");
+                let outdated = match self.kind {
+                    Kind::Computer => "OS Services there",
+                    Kind::JetKvm => "the JetKVM",
+                };
+                CloseReason::Disconnected(format!(
+                    "no encryption with {} came about. Update {outdated}, or choose another `cipher`",
+                    self.cipher
+                ))
+            }
+            reason => reason,
+        }
     }
 
     /// Gives the next setup step a fresh deadline, if setup is still underway.
@@ -1669,7 +1705,8 @@ impl Peer {
             Some(Ok(message)) => message,
         };
         match message {
-            Message::Text(text) if self.trickles => match DeviceSignal::decode(&text) {
+            // A computer never names more candidates.
+            Message::Text(text) if self.kind == Kind::JetKvm => match DeviceSignal::decode(&text) {
                 Ok(DeviceSignal::Candidate(candidate)) => {
                     add_remote_candidate(&mut self.rtc, &candidate.candidate);
                 }
@@ -1856,15 +1893,16 @@ fn peer_connection(
     audio: bool,
     local_address: SocketAddr,
 ) -> Result<Rtc, ConnectError> {
-    let mut config = Rtc::builder()
+    let mut config = options
+        .cipher
+        .apply(Rtc::builder())
         .set_sctp_max_buffered_amount(SCTP_BUFFER_BYTES)
         .set_stats_interval(options.statistics.then_some(STATISTICS_INTERVAL))
         .set_reordering_size_audio(AUDIO_REORDER_PACKETS)
         .set_reordering_timeout_audio(Some(AUDIO_REORDER_TIMEOUT))
         .clear_codecs()
         .enable_h265(options.codecs.h265)
-        .enable_h264(options.codecs.h264 && kind == Kind::JetKvm)
-        .set_srtp_profiles(&options.cipher.preference());
+        .enable_h264(options.codecs.h264 && kind == Kind::JetKvm);
     if options.codecs.h264 && kind == Kind::Computer {
         // The payload types are those that str0m gives this profile.
         let (video, resent) = (Pt::from(114), Pt::from(115));

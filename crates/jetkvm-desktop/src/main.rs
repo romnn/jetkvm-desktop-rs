@@ -112,10 +112,8 @@ struct Options {
     /// `area`, `bicubic` or `lanczos`; `bilinear` unless the settings say otherwise.
     #[arg(long)]
     scaling: Option<Scaling>,
-    /// The SRTP cipher to prefer for the media: `aes128-cm`, the default and the cheapest for
-    /// the device, `aes128-gcm` or `aes256-gcm`.
-    /// The DTLS server chooses among all three, which with the device's firmware is this
-    /// client, so the preference holds there.
+    /// The weakest encryption to take, for everything that goes over the connection: `aes128-cm`, the
+    /// default and the cheapest for a JetKVM, `aes128-gcm`, or `aes256-gcm`, the strongest.
     #[arg(long)]
     cipher: Option<Cipher>,
     /// Leaves the target's audio out, and the microphone with it: the client asks the device for
@@ -477,7 +475,7 @@ pub struct Preferences {
     pub muted: bool,
     /// How the video is scaled, until the user picks another way.
     pub scaling: Scaling,
-    /// The SRTP cipher to ask the device for first.
+    /// The weakest encryption to take.
     pub cipher: Cipher,
     /// Whether the side window stays above other windows, until the user changes it.
     pub always_on_top: bool,

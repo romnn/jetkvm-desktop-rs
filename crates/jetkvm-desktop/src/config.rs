@@ -47,7 +47,7 @@ pub struct Settings {
     pub software_decoding: Option<bool>,
     /// Whether a picture shows at once, also in the middle of the display's refresh.
     pub tearing: Option<bool>,
-    /// The SRTP cipher to ask the device for first.
+    /// The weakest encryption to take.
     pub cipher: Option<Cipher>,
     /// The MQTT broker to read the device's own state from, as `host[:port]`.
     #[serde(deserialize_with = "broker")]

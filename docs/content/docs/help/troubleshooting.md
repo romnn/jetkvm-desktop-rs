@@ -105,6 +105,17 @@ Another viewer or a browser connected to the JetKVM, and the last one wins there
 The two programs have different major versions.
 [Update]({{< ref "/docs/run/update.md#versions" >}}) the one that the message names, and press <kbd>Reconnect</kbd>.
 
+### "No encryption with aes256-gcm came about"
+
+You chose [this encryption]({{< ref "/docs/settings/reference.md#encryption" >}}) with `cipher` in the settings file or with `--cipher`, and the viewer takes nothing weaker.
+
+- **Directly,** it takes a version of OS Services after 1.0.0.
+  [Update it]({{< ref "/docs/run/update.md#os-services" >}}) on the other computer, and the viewer connects by itself.
+- **Or choose another one,** and start the viewer anew.
+  The default is secure as well.
+
+If the message goes away by itself, only the network broke off at that moment.
+
 ### "No OS Services answers there"
 
 The address after `--direct`, or `direct` in [the settings file]({{< ref "/docs/settings/file.md" >}}), is that of a JetKVM or of something else.

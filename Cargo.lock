@@ -2404,6 +2404,7 @@ version = "1.0.0"
 dependencies = [
  "base64",
  "color-eyre",
+ "dimpl",
  "futures-util",
  "googletest",
  "http-body-util",
