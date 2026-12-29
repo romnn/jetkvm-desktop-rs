@@ -12,10 +12,10 @@ use egui::text::{LayoutJob, TextWrapping};
 use egui::{Color32, Galley, Id, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
 use jetkvm_desktop_client::network::{Network, Road};
 
-use super::history::Metric;
 use super::path::{Cable, Encoder, Flow, Jetkvm, Link, Path, Standby};
 use super::theme::{Face, Palette};
 use super::view::SMALL;
+use crate::measure::Part;
 
 /// What this computer is called.
 pub const HERE: &str = if cfg!(target_os = "macos") {
@@ -162,7 +162,7 @@ pub struct Scene<'a> {
     /// The address of the JetKVM, which stands there where the computer has no name.
     pub address: &'a str,
     /// The part of the latency that is in trouble, if one is.
-    pub trouble: Option<Metric>,
+    pub trouble: Option<Part>,
     /// Whether the JetKVM is too hot.
     pub is_hot: bool,
     pub palette: &'a Palette,
@@ -435,7 +435,7 @@ impl Diagram {
         };
         let relayed = network_name == Some(Network::Tailscale(Some(Road::Relay)));
         let (cable, network) = lines(path);
-        let slow = scene.trouble == Some(Metric::Network) && path.is_shown();
+        let slow = scene.trouble == Some(Part::Network) && path.is_shown();
         aim(&mut self.network, network, relayed, slow, MOVE);
         if is_through {
             aim(&mut self.cable, cable, false, false, LEAVE);
@@ -852,11 +852,11 @@ fn health(device: Device, scene: &Scene<'_>) -> Health {
     let path = scene.path;
     let fails = |part| path.is_shown() && scene.trouble == Some(part);
     let (is_cut, is_troubled) = match (device, path.link) {
-        (Device::Viewer, _) => (false, fails(Metric::Decode)),
+        (Device::Viewer, _) => (false, fails(Part::Decode)),
         (Device::Tv, _) => (false, false),
         (_, Link::Connecting | Link::Disconnected) => (true, false),
         (Device::Computer, Link::Connected { picture, .. }) => {
-            (picture == Flow::Missing, fails(Metric::Encode))
+            (picture == Flow::Missing, fails(Part::Encode))
         }
         (Device::Jetkvm, Link::Connected { .. }) => {
             let is_ready = !matches!(
@@ -934,7 +934,7 @@ mod tests {
         };
         let shown = connected(Flow::Shown);
         let missing = connected(Flow::Missing);
-        let (idle, well, slow) = ((Neither, Cut), (Neither, Well), Some(Metric::Encode));
+        let (idle, well, slow) = ((Neither, Cut), (Neither, Well), Some(Part::Encode));
         let palette = Palette::of(egui::Theme::Light);
         for (jetkvm, link, trouble, is_hot, expected) in [
             (
@@ -962,7 +962,7 @@ mod tests {
             (
                 USB,
                 shown,
-                Some(Metric::Decode),
+                Some(Part::Decode),
                 false,
                 [(Encodes, Well), well, (Decodes, Troubled)],
             ),

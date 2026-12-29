@@ -22,7 +22,7 @@ use crate::audio::microphone::{Light, MicrophoneId, MicrophoneView, Switch};
 use crate::audio::{AudioStatus, Output};
 use crate::guest::{Services, TOO_LONG_THERE, Transfer, input_problem};
 use crate::machine::{Controls, Question, QuestionId};
-use crate::measure::Latency;
+use crate::measure::{Latency, Part};
 use crate::tv;
 use crate::ways::Preference;
 
@@ -43,29 +43,36 @@ pub const HISTORY: Duration = Duration::from_secs(36);
 pub enum State {
     /// Directly connected, beside a JetKVM.
     Normal,
-    SlowTarget,
+    /// The same from far away, which is as it should be.
+    Far,
+    /// One can work, and this part of the latency is the slowest.
+    Slow(Part),
+    /// It gets in the way, and this part of the latency is the slowest.
+    Bad(Part),
     /// OS Services sends the picture through the JetKVM.
     ThroughJetkvm,
     /// The same with an OS Services that does not say how long it encodes.
     OlderService,
-    SlowNetwork,
     /// The pictures come more than a second late.
     Late,
     /// The JetKVM captures the picture from HDMI, and is too hot.
     Overheating,
-    SlowClient,
     Disconnected,
     WithoutJetkvm,
 }
 
 /// The states besides the normal one that the first tab is drawn in.
-const TROUBLES: [(&str, State); 7] = [
-    ("slow-target", State::SlowTarget),
+const TROUBLES: [(&str, State); 11] = [
+    ("far", State::Far),
+    ("slow-target", State::Slow(Part::Encode)),
+    ("bad-target", State::Bad(Part::Encode)),
     ("through-jetkvm", State::ThroughJetkvm),
     ("older-service", State::OlderService),
-    ("slow-network", State::SlowNetwork),
+    ("slow-network", State::Slow(Part::Network)),
+    ("bad-network", State::Bad(Part::Network)),
     ("overheating", State::Overheating),
-    ("slow-client", State::SlowClient),
+    ("slow-client", State::Slow(Part::Decode)),
+    ("bad-client", State::Bad(Part::Decode)),
     ("disconnected", State::Disconnected),
 ];
 
@@ -91,22 +98,27 @@ fn history(state: State, start: Instant) -> History {
         );
         let known = !matches!(state, State::OlderService | State::Overheating);
         let state = if age < 16 { state } else { State::Normal };
-        let slow_target = f64::from(u8::from(state == State::SlowTarget));
-        let slow_network = f64::from(u8::from(state == State::SlowNetwork));
+        let strain = |part| match state {
+            State::Slow(slow) if slow == part => 0.4,
+            State::Bad(bad) if bad == part => 1.0,
+            _ => 0.0,
+        };
+        let [slow_target, slow_network, slow_client] =
+            [Part::Encode, Part::Network, Part::Decode].map(strain);
+        let far = f64::from(u8::from(state == State::Far));
         let late = f64::from(u8::from(state == State::Late));
-        let slow_client = f64::from(u8::from(state == State::SlowClient));
         let hot = f64::from(u8::from(state == State::Overheating));
-        let round_trip = 1.8 + busy + slow_network * (30.0 + 22.0 * busy);
+        let round_trip = 1.8 + busy + slow_network * (60.0 + 22.0 * busy) + far * 36.0;
         let values = Values {
             latency: Some(Latency {
-                encode: known.then_some(7.0 + 2.0 * busy + slow_target * (26.0 + 9.0 * busy)),
-                network: round_trip / 2.0 + 2.5 + busy + slow_network * 18.0 + late * 1220.0,
-                decode: 9.0 + 0.6 * working + slow_client * 26.0,
+                encode: known.then_some(7.0 + 2.0 * busy + slow_target * (110.0 + 9.0 * busy)),
+                network: round_trip / 2.0 + 2.5 + busy + slow_network * 80.0 + late * 1220.0,
+                decode: 9.0 + 0.6 * working + slow_client * 105.0,
             }),
             bitrate: Some((18.0 + 26.0 * busy) * (1.0 - 0.5 * slow_network)),
             round_trip: Some(round_trip),
-            jitter: Some(0.6 + 0.5 * busy + slow_network * (9.0 + 9.0 * busy)),
-            loss: Some(slow_network * (1.4 + 2.0 * busy)),
+            jitter: Some(0.6 + 0.5 * busy + slow_network * 8.0),
+            loss: Some(slow_network * 2.0),
             load: Some(44.0 + 9.0 * working + 30.0 * hot),
             temperature: Some(52.0 + busy + hot * 31.0),
             memory: Some(56.0),
@@ -148,18 +160,14 @@ fn path(state: State) -> Way {
         State::Overheating => (HDMI, SHOWN),
         State::Disconnected => (UNKNOWN, Link::Disconnected),
         State::WithoutJetkvm => (None, SHOWN),
-        State::Normal
-        | State::SlowTarget
-        | State::SlowNetwork
-        | State::Late
-        | State::SlowClient => (READY, SHOWN),
+        State::Normal | State::Far | State::Slow(_) | State::Bad(_) | State::Late => (READY, SHOWN),
     };
     Way { jetkvm, link }
 }
 
 /// Every other way that the diagram has a drawing for, with the state that has its measurements.
-fn paths(start: Instant) -> Vec<(&'static str, Snapshot)> {
-    use State::{Disconnected, Normal, OlderService, SlowNetwork, ThroughJetkvm, WithoutJetkvm};
+pub(super) fn paths(start: Instant) -> Vec<(&'static str, Snapshot)> {
+    use State::{Disconnected, Normal, OlderService, Slow, ThroughJetkvm, WithoutJetkvm};
     let over = |network, tv| Link::Connected {
         network: Some(network),
         picture: Flow::Shown,
@@ -183,7 +191,7 @@ fn paths(start: Instant) -> Vec<(&'static str, Snapshot)> {
         ),
         (
             "direct-relay",
-            SlowNetwork,
+            Slow(Part::Network),
             READY,
             connected(Some(Road::Relay), Flow::Shown),
         ),

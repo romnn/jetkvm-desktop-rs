@@ -32,6 +32,7 @@ mod route;
 mod side;
 mod stages;
 mod tv;
+mod verdict;
 #[cfg(target_os = "linux")]
 mod wayland_drops;
 mod ways;
