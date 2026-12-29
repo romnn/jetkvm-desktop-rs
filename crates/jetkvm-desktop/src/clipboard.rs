@@ -457,7 +457,7 @@ impl Fields {
 mod fields {
     use std::collections::VecDeque;
 
-    use super::{Held, LocalClipboard, System as _};
+    use super::{Held, LocalClipboard, System};
     use egui::{Event, Key, accesskit};
     use tokio::sync::oneshot;
 
@@ -604,7 +604,7 @@ mod fields {
         }
     }
 
-    impl LocalClipboard {
+    impl<S: System> LocalClipboard<S> {
         pub fn paste_fields(
             &self,
             pastes: &mut Pastes,
