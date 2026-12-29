@@ -212,6 +212,12 @@ impl Message {
         quiet: Some("Settings says why"),
     };
 
+    #[cfg(target_os = "linux")]
+    pub const LOCK_UNCONFIRMED: Self = Self {
+        line: Cow::Borrowed("Screen lock unconfirmed"),
+        quiet: Some("Leave the viewer and lock this computer from the desktop"),
+    };
+
     /// Said as the picture begins to fill the screen.
     pub const FULL_SCREEN: Self = Self {
         line: Cow::Borrowed("Full screen"),
@@ -246,10 +252,24 @@ impl Message {
     }
 
     /// Says this of the computer that the user has left.
-    fn left(line: String) -> Self {
+    pub fn left(line: String) -> Self {
         Self {
             line: line.into(),
             quiet: None,
+        }
+    }
+
+    /// Keeps both lines of a warning when the next window shows it as plain text.
+    pub fn append_to(&self, text: &mut Option<String>) {
+        let text = text.get_or_insert_default();
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(&self.line);
+        if let Some(quiet) = self.quiet {
+            text.push_str(". ");
+            text.push_str(quiet);
+            text.push('.');
         }
     }
 
@@ -319,7 +339,7 @@ impl Message {
 /// What the viewer says now, and what it last knew, to tell what is new.
 #[derive(Default)]
 pub struct Notices {
-    departure: Option<Departure>,
+    reports: Vec<Report>,
     /// The outcome of the last drop until its own banner is on the screen.
     delivery: Option<Message>,
     missed: Missed,
@@ -336,8 +356,8 @@ pub struct Notices {
     label: Option<Label>,
 }
 
-/// The report from the last computer has its own place below any question.
-struct Departure {
+/// Lock failures and unfinished work stay visible below any question or missing picture.
+struct Report {
     message: Message,
     shown: Option<Words>,
 }
@@ -393,20 +413,17 @@ struct Label {
 }
 
 impl Notices {
-    pub fn report(&mut self, line: String) {
-        let line = match self.unseen() {
-            Some(previous) => format!("{previous} {line}"),
-            None => line,
-        };
-        self.departure = Some(Departure {
-            message: Message::left(line),
+    pub fn report(&mut self, message: Message) {
+        self.reports.retain(|report| report.message != message);
+        self.reports.push(Report {
+            message,
             shown: None,
         });
     }
 
-    /// A pass that only measures the panels cannot start the time to read the report.
+    /// A pass that only measures the panels cannot start the time to read a report.
     pub fn presented(&mut self) {
-        if let Some(Departure { message, shown }) = &mut self.departure {
+        for Report { message, shown } in &mut self.reports {
             shown.get_or_insert_with(|| Words::new(message.characters(), 1.0, Instant::now()));
         }
         if let Some(Banner {
@@ -448,16 +465,15 @@ impl Notices {
         self.missed
     }
 
-    /// Hands an unseen report on if the viewer never presented a frame.
+    /// Hands unseen reports on if the viewer never presented a frame.
     pub fn unseen(&self) -> Option<String> {
-        let Departure {
-            message,
-            shown: None,
-        } = self.departure.as_ref()?
-        else {
-            return None;
-        };
-        Some(message.line.to_string())
+        let mut text = None;
+        for report in &self.reports {
+            if report.shown.is_none() {
+                report.message.append_to(&mut text);
+            }
+        }
+        text
     }
 
     /// Says `message` at `now`, in the place of the one that shows.
@@ -594,7 +610,8 @@ impl Notices {
                 window.center(),
             );
         }
-        if let Some(report) = &self.departure {
+        let mut bottom = window.center_bottom();
+        for report in self.reports.iter().rev() {
             let level = report.shown.map_or(1.0, |words| words.level(now));
             let mut painter = painter(level);
             let text = report.message.layout(&painter, window);
@@ -605,7 +622,8 @@ impl Notices {
                 size,
             };
             let height = scale(window) * (size.y + PADDING.sum().y);
-            let center = window.center_bottom() - vec2(0.0, 0.5 * height + MARGIN);
+            let center = bottom - vec2(0.0, 0.5 * height + MARGIN);
+            bottom.y -= height + MARGIN;
             paint_banner(&mut painter, window, text, plate, center);
         }
     }
@@ -616,8 +634,8 @@ impl Notices {
     /// The banner's time begins with the first draw that has a place for it.
     /// Without one, a message that nobody saw waits, and one that was shown is over.
     fn begin_draw(&mut self, now: Instant, text: Option<Vec2>) {
-        self.departure
-            .take_if(|report| report.shown.is_some_and(|words| now >= words.gone));
+        self.reports
+            .retain(|report| report.shown.is_none_or(|words| now < words.gone));
         self.label = self.label.filter(|label| now < label.words.gone);
         if let Some(Label { words, last, .. }) = &mut self.label {
             *last = words.level(now);
@@ -690,11 +708,11 @@ impl Notices {
             }
         });
         let label = self.label.and_then(|label| label.words.next_change(now));
-        let departure = self
-            .departure
-            .as_ref()
-            .and_then(|report| report.shown?.next_change(now));
-        let change = [banner, label, departure].into_iter().flatten().min()?;
+        let reports = self
+            .reports
+            .iter()
+            .filter_map(|report| report.shown?.next_change(now));
+        let change = reports.chain(banner).chain(label).min()?;
         let step = if showed_new {
             STEP_OF_A_STREAM
         } else {
@@ -808,7 +826,7 @@ mod tests {
         let now = Instant::now();
         let waiting = || {
             let mut notices = Notices::default();
-            notices.report("Earlier report".into());
+            notices.report(Message::left("Earlier report".into()));
             notices.say(Message::PAIRED, now);
             notices.begin_draw(now, None);
             notices
@@ -866,6 +884,35 @@ mod tests {
         notices.begin_draw(full + TURN, Some(WINDOW));
         notices.presented();
         expect_that!(notices.delivery.is_some(), eq(false));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gtest]
+    fn an_unseen_lock_warning_keeps_the_recovery_instructions_across_a_switch() {
+        let mut notices = Notices::default();
+        notices.report(Message::left("Earlier report.".into()));
+        notices.report(Message::LOCK_UNCONFIRMED);
+        let text = "Earlier report. Screen lock unconfirmed. Leave the viewer and lock this computer from the desktop.";
+        expect_that!(notices.unseen(), some(eq(text)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gtest]
+    fn a_lock_warning_shows_without_video_alongside_unfinished_work() {
+        let now = Instant::now();
+        let mut notices = Notices::default();
+        notices.report(Message::left("Earlier report".into()));
+        notices.report(Message::LOCK_UNCONFIRMED);
+        notices.report(Message::LOCK_UNCONFIRMED);
+        notices.begin_draw(now, None);
+        notices.presented();
+        expect_that!(notices.reports.len(), eq(2));
+        expect_that!(
+            notices.reports.iter().all(|report| report.shown.is_some()),
+            eq(true)
+        );
+        notices.begin_draw(Instant::now() + Duration::from_secs(10), None);
+        expect_that!(notices.reports.len(), eq(0));
     }
 
     /// The notices of a window that is drawn at times after its start, in milliseconds.

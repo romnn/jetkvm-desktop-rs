@@ -647,12 +647,25 @@ impl Picker {
     /// Shows what interrupted the switch and what the last computer left to say.
     pub fn report(&mut self, problem: Option<String>, unfinished: Option<String>) {
         self.view.problem = problem;
-        self.view.report = unfinished.map(|text| {
+        self.set_report(unfinished);
+    }
+
+    fn set_report(&mut self, text: Option<String>) {
+        self.view.report = text.map(|text| {
             Arc::new(Report {
                 text,
                 shown: AtomicBool::new(false),
             })
         });
+    }
+
+    /// A warning that arrives while the list is open must follow any unseen report.
+    #[cfg(target_os = "linux")]
+    pub fn warn(&mut self, message: &crate::notices::Message) {
+        let mut text = self.view.report.as_ref().map(|report| report.text.clone());
+        message.append_to(&mut text);
+        self.set_report(text);
+        self.redraw();
     }
 
     /// Goes on with what came of the dialog.

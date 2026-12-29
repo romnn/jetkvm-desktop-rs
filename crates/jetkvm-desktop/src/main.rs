@@ -15,6 +15,7 @@ mod drawing;
 #[cfg(windows)]
 mod error_window;
 mod graphics;
+mod guard;
 mod guest;
 mod hud;
 mod input;
@@ -34,6 +35,7 @@ mod question;
 mod reach;
 mod route;
 mod shape;
+mod shortcut;
 mod side;
 mod stages;
 mod tasks;
@@ -264,6 +266,12 @@ pub enum UserEvent {
     PowerSent(Result<(), String>),
     /// The user did something in this side window.
     Side(winit::window::WindowId, crate::side::snapshot::Action),
+    /// Wake the X11 window to request shortcuts once the lock listener is ready.
+    #[cfg(target_os = "linux")]
+    ShortcutsReady,
+    /// The keyboard hook has input waiting for the viewer.
+    #[cfg(windows)]
+    Captured,
     /// The user pressed Caps Lock, whose release goes unreported.
     CapsLock,
     /// The next stage can start with this list, or show why the old list could not be refreshed.
@@ -368,6 +376,8 @@ impl Options {
             side_window,
             tv,
             share_clipboard_passwords,
+            send_all_keys,
+            keep_shortcuts,
         } = settings;
         let share_clipboard_passwords = share_clipboard_passwords.unwrap_or(false);
         if share_clipboard_passwords && !trusted {
@@ -396,6 +406,8 @@ impl Options {
             side_window: side_window.unwrap_or(true),
             tv: tv.unwrap_or(false),
             share_clipboard_passwords: share_clipboard_passwords && trusted,
+            send_all_keys: send_all_keys.unwrap_or(false),
+            keep_shortcuts: keep_shortcuts.unwrap_or_default(),
         })
     }
 }
@@ -495,6 +507,10 @@ pub struct Preferences {
     pub tv: bool,
     /// Whether a paste shortcut can send a marked password to the target.
     pub share_clipboard_passwords: bool,
+    /// Whether the desktop leaves its shortcuts to the viewer outside full screen too.
+    pub send_all_keys: bool,
+    /// The shortcuts the other computer never gets.
+    pub keep_shortcuts: Vec<shortcut::Shortcut>,
 }
 
 fn event_loop() -> eyre::Result<EventLoop<Envelope>> {

@@ -20,6 +20,8 @@ OS Services on the other computer has [a few of its own]({{< ref "/docs/settings
 | `allow-sound` | `true` | `false` keeps the viewer from requesting sound, opening an output or sending sound to a TV |
 | `allow-microphone` | `true` | `false` keeps the viewer from offering your microphone, asking permission to record or opening the microphone |
 | `always-on-top` | `false` | keeps the side window on top, but not under Wayland, and not over a picture in full screen |
+| `send-all-keys` | `false` | requests [desktop shortcuts]({{< ref "/docs/use/keyboard-and-mouse.md#send-all-keys" >}}) in a window too |
+| `keep-shortcuts` | `[]` | [shortcuts to keep here]({{< ref "/docs/use/keyboard-and-mouse.md#shortcuts-to-keep-here" >}}) in both window sizes, such as `["Alt+D"]` |
 | `side-window` | `true` | opens the side window at the start |
 | `tv` | `false` | lets [a TV]({{< ref "/docs/use/tv.md" >}}) play the stream |
 | `share-clipboard-passwords` | `false` | allows a paste shortcut to send [marked passwords]({{< ref "/docs/use/clipboard-and-files.md#what-is-not-shared" >}}) when the other computer reports its operating system |
