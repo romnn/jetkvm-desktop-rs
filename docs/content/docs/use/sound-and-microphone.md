@@ -14,6 +14,7 @@ To rule out sound or your microphone for one connection or all of them, set [`al
 
 A gray switch in **Settings** stays off.
 The line below the switches tells you whether the viewer or [OS Services on the other computer]({{< ref "/docs/settings/os-services.md#allow-sound" >}}) rules it out.
+It also says when sound is silent because the viewer could not set up audio conversion for the output.
 OS Services newer than 1.0.0 reports these settings on a direct connection.
 At the other computer's sign-in screen, both stay off.
 

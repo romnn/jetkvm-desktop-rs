@@ -26,8 +26,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use jetkvm_desktop_client::audio::EncodedAudio;
+use jetkvm_desktop_client::audio::{AudioCodec, EncodedAudio};
 use rtrb::{Consumer, Producer, RingBuffer};
+use rubato::ResamplerConstructionError;
 
 use super::codec::Decoder;
 use super::resample::Resampler;
@@ -254,9 +255,8 @@ pub struct Playout {
     rate: u32,
     /// Frames written to the ring since the stream's start.
     written: u64,
-    decoder: Option<Decoder>,
-    /// The resampler for the codec's rate, missing when it could not be built.
-    resampler: Option<Resampler>,
+    decoder: Decoder,
+    resampler: Resampler,
     /// Where the next packet is due on the input timeline, while a stream plays.
     next: Option<u64>,
     /// The reserve aimed at, in output frames, within the bounds.
@@ -273,9 +273,14 @@ pub struct Playout {
 }
 
 impl Playout {
-    /// Creates the buffer for an output that plays `rate` frames per second, muted or
-    /// not, and the feed its callback reads from.
-    pub fn new(rate: u32, muted: bool, now: Instant) -> (Self, Feed) {
+    /// Prepares conversion and the buffer for an output that plays `rate` frames per second.
+    pub fn new(
+        codec: AudioCodec,
+        rate: u32,
+        muted: bool,
+        now: Instant,
+    ) -> Result<(Self, Feed), ResamplerConstructionError> {
+        let resampler = Resampler::new(codec.sample_rate(), rate)?;
         let capacity = usize::try_from(frames(RING, rate)).unwrap_or(usize::MAX);
         let (ring, stereo) = RingBuffer::new(capacity);
         let shared = Arc::new(Shared::default());
@@ -285,8 +290,8 @@ impl Playout {
             shared: Arc::clone(&shared),
             rate,
             written: 0,
-            decoder: None,
-            resampler: None,
+            decoder: Decoder::new(codec),
+            resampler,
             next: None,
             target: frames(START_TARGET, rate),
             level: 0.0,
@@ -300,7 +305,7 @@ impl Playout {
             shared,
             taken: 0,
         };
-        (playout, feed)
+        Ok((playout, feed))
     }
 
     /// The state the buffer shares with the output's callback.
@@ -333,7 +338,11 @@ impl Playout {
 
     /// Decodes `packet` and writes it to the ring, which the packet's time on the stream
     /// decides how.
-    pub fn push(&mut self, packet: &EncodedAudio, now: Instant) {
+    pub fn push(
+        &mut self,
+        packet: &EncodedAudio,
+        now: Instant,
+    ) -> Result<(), ResamplerConstructionError> {
         // The reserve counts from the packet's arrival, so time it waited in str0m's
         // reordering window or in the queue to the player counts as reserve already used.
         let waited = now.saturating_duration_since(packet.received);
@@ -342,7 +351,7 @@ impl Playout {
             // starts the stream over.
             self.counts.stale += 1;
             self.next = None;
-            return;
+            return Ok(());
         }
         let waited = frames(waited, self.rate);
         let starved_total = self.shared.starved.load(Ordering::Relaxed);
@@ -351,29 +360,23 @@ impl Playout {
 
         let codec = packet.codec;
         let input_rate = codec.sample_rate();
-        if self.decoder.as_ref().map(Decoder::codec) != Some(codec) {
-            self.decoder = Some(Decoder::new(codec));
-            self.resampler = Resampler::new(input_rate, self.rate)
-                .inspect_err(|err| tracing::error!(%err, "the audio resampler failed to start"))
-                .ok();
+        if self.decoder.codec() != codec {
+            self.resampler = Resampler::new(input_rate, self.rate)?;
+            self.decoder = Decoder::new(codec);
             self.next = None;
         }
         // A late packet never reaches the decoder, whose state follows the stream.
         let Some(placement) = place(self.next, packet, input_rate) else {
             self.counts.late += 1;
-            return;
+            return Ok(());
         };
         self.decoded.clear();
-        if let Some(decoder) = &mut self.decoder {
-            decoder.decode(&packet.data, &mut self.decoded);
-        }
+        self.decoder.decode(&packet.data, &mut self.decoded);
 
         match placement {
             Placement::Start => {
                 self.counts.starts += 1;
-                if let Some(resampler) = &mut self.resampler {
-                    resampler.reset();
-                }
+                self.resampler.reset();
                 self.prime(waited);
             }
             Placement::Next if starved > 0 => {
@@ -395,16 +398,13 @@ impl Playout {
         }
         self.regulate(waited, now);
         let Self {
-            resampler: Some(resampler),
+            resampler,
             decoded,
             ring,
             counts,
             written,
             ..
-        } = self
-        else {
-            return;
-        };
+        } = self;
         resampler.process(decoded, |frame| {
             if ring.push(frame).is_ok() {
                 *written += 1;
@@ -413,6 +413,7 @@ impl Playout {
             }
         });
         self.next = Some(packet.position + self.decoded.len() as u64);
+        Ok(())
     }
 
     /// Fills the ring with silence up to the target, less the frames the packet `waited`
@@ -461,9 +462,7 @@ impl Playout {
         }
         let distance = (self.level - target) / f64::from(self.rate);
         let adjustment = (distance * ADJUSTMENT_PER_SECOND).clamp(-MAX_ADJUSTMENT, MAX_ADJUSTMENT);
-        if let Some(resampler) = &mut self.resampler {
-            resampler.set_adjustment(adjustment);
-        }
+        self.resampler.set_adjustment(adjustment);
     }
 
     /// Returns the frames written that the callback will still play.
@@ -530,7 +529,6 @@ fn duration(frames: u64, rate: u32) -> Duration {
 mod tests {
     use super::*;
     use googletest::prelude::*;
-    use jetkvm_desktop_client::audio::AudioCodec;
 
     /// The output's rate in the simulations.
     const OUTPUT_RATE: u32 = 48_000;
@@ -595,14 +593,17 @@ mod tests {
     }
 
     impl Simulation {
-        fn new(drift_ppm: f64) -> Self {
+        fn new(drift_ppm: f64) -> Result<Self, ResamplerConstructionError> {
             Self::with_periods(drift_ppm, |_| PERIOD)
         }
 
-        fn with_periods(drift_ppm: f64, periods: impl Fn(u64) -> usize + 'static) -> Self {
+        fn with_periods(
+            drift_ppm: f64,
+            periods: impl Fn(u64) -> usize + 'static,
+        ) -> Result<Self, ResamplerConstructionError> {
             let start = Instant::now();
-            let (playout, feed) = Playout::new(OUTPUT_RATE, false, start);
-            Self {
+            let (playout, feed) = Playout::new(AudioCodec::Pcmu, OUTPUT_RATE, false, start)?;
+            Ok(Self {
                 start,
                 playout,
                 feed,
@@ -612,7 +613,7 @@ mod tests {
                 next_callback: 0.0,
                 output: Vec::new(),
                 measured: Vec::new(),
-            }
+            })
         }
 
         /// Runs the output's callbacks up to `time` nanoseconds.
@@ -702,7 +703,7 @@ mod tests {
                 received: instant(arrived),
             };
             let written = self.playout.written;
-            self.playout.push(&packet, instant(taken));
+            assert_that!(self.playout.push(&packet, instant(taken)), ok(anything()));
             // The packet's own 20 ms, if it was written at all, lie behind the audio in
             // front of it, concealment and priming included.
             if self.playout.written - written >= 950 {
@@ -766,8 +767,9 @@ mod tests {
     /// The output callback drains the ring while muted, plays at the gain otherwise, skips
     /// what it is asked to, and plays silence and counts it when the ring runs out.
     #[test]
-    fn the_callback_drains_mutes_skips_and_starves() {
-        let (mut playout, mut feed) = Playout::new(OUTPUT_RATE, true, Instant::now());
+    fn the_callback_drains_mutes_skips_and_starves() -> googletest::Result<()> {
+        let (mut playout, mut feed) =
+            Playout::new(AudioCodec::Pcmu, OUTPUT_RATE, true, Instant::now())?;
         write(&mut playout, 4, 1.0);
         let mut output = [9.0_f32; 4];
 
@@ -785,29 +787,39 @@ mod tests {
         assert_that!(playout.shared().starved.load(Ordering::Relaxed), eq(1));
         assert_that!(playout.shared().requests(), eq(2));
         assert_that!(playout.counts().skipped, eq(1));
+        Ok(())
     }
 
     /// Left and right go to the first two channels, and others stay silent; an output of one
     /// channel plays both sides.
     #[test]
-    fn the_callback_keeps_left_and_right_apart() {
-        let play = |channels: usize| {
-            let (mut playout, mut feed) = Playout::new(OUTPUT_RATE, false, Instant::now());
+    fn the_callback_keeps_left_and_right_apart() -> googletest::Result<()> {
+        let play = |channels: usize| -> Result<_, ResamplerConstructionError> {
+            let (mut playout, mut feed) =
+                Playout::new(AudioCodec::Pcmu, OUTPUT_RATE, false, Instant::now())?;
             assert_that!(playout.ring.push([1.0, 0.5]), ok(anything()));
             let mut output = vec![9.0_f32; channels];
             feed.fill(&mut output, channels, |sample| sample);
-            output
+            Ok(output)
         };
-        assert_that!(play(1), eq(&[0.75 * GAIN]));
-        assert_that!(play(2), eq(&[GAIN, 0.5 * GAIN]));
-        assert_that!(play(4), eq(&[GAIN, 0.5 * GAIN, 0.0, 0.0]));
+        assert_that!(play(1)?, eq(&[0.75 * GAIN]));
+        assert_that!(play(2)?, eq(&[GAIN, 0.5 * GAIN]));
+        assert_that!(play(4)?, eq(&[GAIN, 0.5 * GAIN, 0.0, 0.0]));
+        Ok(())
+    }
+
+    #[test]
+    fn an_output_with_no_sample_rate_cannot_start() {
+        let output = Playout::new(AudioCodec::Opus, 0, false, Instant::now());
+        assert_that!(output.is_err(), eq(true));
     }
 
     /// The callback writes every sample it is handed, a partial frame at the end included,
     /// so an output whose storage starts uninitialized is filled in full.
     #[test]
-    fn the_callback_writes_every_sample() {
-        let (mut playout, mut feed) = Playout::new(OUTPUT_RATE, false, Instant::now());
+    fn the_callback_writes_every_sample() -> googletest::Result<()> {
+        let (mut playout, mut feed) =
+            Playout::new(AudioCodec::Pcmu, OUTPUT_RATE, false, Instant::now())?;
         write(&mut playout, 1, 1.0);
         let mut output = [None; 5];
         feed.fill(&mut output, 2, Some);
@@ -815,14 +827,16 @@ mod tests {
             output,
             eq([Some(GAIN), Some(GAIN), Some(0.0), Some(0.0), Some(0.0)])
         );
+        Ok(())
     }
 
     /// A skip the player asked for against what it last saw drops only the audio still
     /// before the frame it named, and counts what was dropped, however much the callback
     /// played meanwhile.
     #[test]
-    fn a_skip_drops_only_what_is_still_behind() {
-        let (mut playout, mut feed) = Playout::new(OUTPUT_RATE, false, Instant::now());
+    fn a_skip_drops_only_what_is_still_behind() -> googletest::Result<()> {
+        let (mut playout, mut feed) =
+            Playout::new(AudioCodec::Pcmu, OUTPUT_RATE, false, Instant::now())?;
         write(&mut playout, 10, 1.0);
         let mut output = [0.0_f32; 5];
         feed.fill(&mut output, 1, |sample| sample);
@@ -845,12 +859,13 @@ mod tests {
         feed.fill(&mut output, 1, |sample| sample);
         assert_that!(output, eq([GAIN; 2]));
         assert_that!(playout.counts().skipped, eq(1));
+        Ok(())
     }
 
     /// A target that a large or irregular output period pushes up stays within its bounds,
     /// and the stream plays without the reserve running away.
     #[test]
-    fn large_and_irregular_periods_keep_the_target_bounded() {
+    fn large_and_irregular_periods_keep_the_target_bounded() -> googletest::Result<()> {
         for (name, period) in [
             // One request of 120 ms, longer than the largest target
             (
@@ -864,21 +879,22 @@ mod tests {
                 Box::new(|callback: u64| 240 + 1_440 * usize::from(callback.is_multiple_of(5))),
             ),
         ] {
-            let mut simulation = Simulation::with_periods(0.0, period);
+            let mut simulation = Simulation::with_periods(0.0, period)?;
             simulation.stream(1_500, 0, |_| Fate::Arrives(0.0));
             let target = simulation.playout.target();
             assert_that!(target, ge(MIN_TARGET), "{name}");
             assert_that!(target, le(MAX_TARGET), "{name}");
             assert_that!(simulation.longest_delay(10.0), le(160.0), "{name}");
         }
+        Ok(())
     }
 
     /// Packets the player takes long after they arrived, as when it stalled while opening
     /// the output, are dropped instead of played late, and the stream starts over with the
     /// first fresh one.
     #[test]
-    fn a_stalled_player_drops_stale_audio() {
-        let mut simulation = Simulation::new(0.0);
+    fn a_stalled_player_drops_stale_audio() -> googletest::Result<()> {
+        let mut simulation = Simulation::new(0.0)?;
         simulation.stream(1_000, 0, |index| {
             if (300..320).contains(&index) {
                 // Held until the player came back at 6.4 s
@@ -905,13 +921,14 @@ mod tests {
             simulation.longest_delay(6.3),
             le(MAX_TARGET.as_secs_f64() * 1000.0 + 20.0)
         );
+        Ok(())
     }
 
     /// A clean stream starts at the target and stays within one output period of it, as
     /// the target shrinks to its least, without underruns.
     #[test]
-    fn a_clean_stream_plays_at_the_target() {
-        let mut simulation = Simulation::new(0.0);
+    fn a_clean_stream_plays_at_the_target() -> googletest::Result<()> {
+        let mut simulation = Simulation::new(0.0)?;
         simulation.stream(5_000, 0, |_| Fate::Arrives(0.0));
 
         let (below, above) = simulation.distance_from_target(1.0);
@@ -922,12 +939,13 @@ mod tests {
         assert_that!(counts.starts, eq(1));
         // A minute and a half without trouble shrinks the reserve to its least.
         assert_that!(simulation.playout.target(), eq(MIN_TARGET));
+        Ok(())
     }
 
     /// An output clock that runs `drift` parts per million fast is followed by the ratio alone: the delay
     /// stays near the target, nothing is skipped and the output never runs dry.
-    fn follows_clock_drift(drift: f64) {
-        let mut simulation = Simulation::new(drift);
+    fn follows_clock_drift(drift: f64) -> googletest::Result<()> {
+        let mut simulation = Simulation::new(drift)?;
         // Five minutes, long enough for 500 ppm to add 150 ms without correction.
         simulation.stream(15_000, 0, |_| Fate::Arrives(0.0));
 
@@ -939,33 +957,34 @@ mod tests {
         assert_that!(above, le(20.0));
         assert_that!(counts.underruns, eq(0));
         assert_that!(counts.skipped, eq(0));
+        Ok(())
     }
 
     // One test for each drift, so that they run beside each other: each takes long.
 
     #[test]
-    fn a_clock_500_ppm_slow_is_followed_without_gaps_or_skips() {
-        follows_clock_drift(-500.0);
+    fn a_clock_500_ppm_slow_is_followed_without_gaps_or_skips() -> googletest::Result<()> {
+        follows_clock_drift(-500.0)
     }
 
     #[test]
-    fn a_clock_100_ppm_slow_is_followed_without_gaps_or_skips() {
-        follows_clock_drift(-100.0);
+    fn a_clock_100_ppm_slow_is_followed_without_gaps_or_skips() -> googletest::Result<()> {
+        follows_clock_drift(-100.0)
     }
 
     #[test]
-    fn a_clock_100_ppm_fast_is_followed_without_gaps_or_skips() {
-        follows_clock_drift(100.0);
+    fn a_clock_100_ppm_fast_is_followed_without_gaps_or_skips() -> googletest::Result<()> {
+        follows_clock_drift(100.0)
     }
 
     #[test]
-    fn a_clock_500_ppm_fast_is_followed_without_gaps_or_skips() {
-        follows_clock_drift(500.0);
+    fn a_clock_500_ppm_fast_is_followed_without_gaps_or_skips() -> googletest::Result<()> {
+        follows_clock_drift(500.0)
     }
 
     /// Jitter of up to 30 ms plays without gaps at a bounded delay.
     #[test]
-    fn jitter_plays_at_a_bounded_delay() {
+    fn jitter_plays_at_a_bounded_delay() -> googletest::Result<()> {
         // str0m hands packets over in order, so one held up holds up those behind it.
         let delays: Vec<f64> = (0..3_000)
             .scan(0.0, |previous: &mut f64, index| {
@@ -973,7 +992,7 @@ mod tests {
                 Some(*previous)
             })
             .collect();
-        let mut simulation = Simulation::new(0.0);
+        let mut simulation = Simulation::new(0.0)?;
         simulation.stream(3_000, 0, |index| {
             Fate::Arrives(
                 delays
@@ -987,13 +1006,14 @@ mod tests {
         assert_that!(counts.underruns, le(3));
         assert_that!(counts.concealed, eq(0));
         assert_that!(simulation.longest_delay(5.0), le(100.0));
+        Ok(())
     }
 
     /// Lost packets are replaced by silence of their length, so the delay does not change,
     /// and a loss longer than 100 ms starts the stream over.
     #[test]
-    fn losses_are_concealed_and_long_ones_restart() {
-        let mut simulation = Simulation::new(0.0);
+    fn losses_are_concealed_and_long_ones_restart() -> googletest::Result<()> {
+        let mut simulation = Simulation::new(0.0)?;
         simulation.stream(1_500, 0, |index| {
             if noise(index, 3) < 0.05 || (700..710).contains(&index) {
                 Fate::Lost
@@ -1011,13 +1031,14 @@ mod tests {
         let (below, above) = simulation.distance_from_target(1.0);
         assert_that!(below, ge(-10.0));
         assert_that!(above, le(10.0));
+        Ok(())
     }
 
     /// A packet the player takes after the one behind it is late, and its place is
     /// concealed, while the delay stays at the target.
     #[test]
-    fn packets_overtaken_on_the_way_are_concealed() {
-        let mut simulation = Simulation::new(0.0);
+    fn packets_overtaken_on_the_way_are_concealed() -> googletest::Result<()> {
+        let mut simulation = Simulation::new(0.0)?;
         simulation.stream(1_500, 0, |index| match index % 100 {
             // Taken after the next two
             50 => Fate::Arrives(50.0),
@@ -1031,6 +1052,7 @@ mod tests {
         let (below, above) = simulation.distance_from_target(1.0);
         assert_that!(below, ge(-10.0));
         assert_that!(above, le(10.0));
+        Ok(())
     }
 
     /// A packet behind the timeline is late, unless it is so far behind that the device's
@@ -1079,8 +1101,8 @@ mod tests {
     /// After the network stalls for 300 ms and then delivers everything at once, the oldest
     /// audio is skipped, so playback goes on with fresh audio at the grown target.
     #[test]
-    fn a_burst_after_a_stall_plays_fresh_audio() {
-        let mut simulation = Simulation::new(0.0);
+    fn a_burst_after_a_stall_plays_fresh_audio() -> googletest::Result<()> {
+        let mut simulation = Simulation::new(0.0)?;
         simulation.stream(1_500, 0, |index| {
             if (500..515).contains(&index) {
                 // Sent from 10 s on, all released at 10.3 s.
@@ -1104,13 +1126,14 @@ mod tests {
         let (below, above) = simulation.distance_from_target(10.5);
         assert_that!(below, ge(-10.0));
         assert_that!(above, le(10.0));
+        Ok(())
     }
 
     /// When the device falls silent and resumes with its clock moved on, the stream
     /// starts over at the target without counting an underrun or growing the reserve.
     #[test]
-    fn resumed_audio_after_silence_starts_over() {
-        let mut simulation = Simulation::new(0.0);
+    fn resumed_audio_after_silence_starts_over() -> googletest::Result<()> {
+        let mut simulation = Simulation::new(0.0)?;
         simulation.stream(1_000, 0, |index| {
             if (300..400).contains(&index) {
                 Fate::Silent
@@ -1126,13 +1149,14 @@ mod tests {
         let (below, above) = simulation.distance_from_target(8.5);
         assert_that!(below, ge(-10.0));
         assert_that!(above, le(10.0));
+        Ok(())
     }
 
     /// A timeline that passes where the 32-bit RTP timestamp wraps plays on as one stream,
     /// as str0m extends the timestamp.
     #[test]
-    fn the_timeline_crosses_the_rtp_wrap() {
-        let mut simulation = Simulation::new(0.0);
+    fn the_timeline_crosses_the_rtp_wrap() -> googletest::Result<()> {
+        let mut simulation = Simulation::new(0.0)?;
         let first = u64::from(u32::MAX) - 100 * PACKET;
         simulation.stream(500, first, |_| Fate::Arrives(0.0));
 
@@ -1140,18 +1164,19 @@ mod tests {
         assert_that!(counts.starts, eq(1));
         assert_that!(counts.late, eq(0));
         assert_that!(counts.concealed, eq(0));
+        Ok(())
     }
 
     /// A network that takes longer from one packet on, or does so again and again, costs no more
     /// sound than it got slower by, with jitter and an output whose clock runs fast.
     #[test]
-    fn the_sound_goes_on_after_the_network_got_slower() {
+    fn the_sound_goes_on_after_the_network_got_slower() -> googletest::Result<()> {
         for steps in [
             &[200.0][..],
             &[30.0, 60.0, 90.0, 120.0, 150.0],
             &[50.0, 100.0, 150.0, 200.0, 250.0, 300.0],
         ] {
-            let mut simulation = Simulation::new(200.0);
+            let mut simulation = Simulation::new(200.0)?;
             // Two seconds at each delay
             simulation.stream(steps.len() as u64 * 100 + 100, 0, |index| {
                 let step = usize::try_from(index / 100).unwrap_or(0).checked_sub(1);
@@ -1171,5 +1196,6 @@ mod tests {
             let silent = silent as f64 / 48.0;
             assert_that!(silent, le(slower), "{steps:?}");
         }
+        Ok(())
     }
 }
