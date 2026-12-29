@@ -398,7 +398,12 @@ async fn a_device_says_whether_it_takes_a_voice() -> googletest::Result<()> {
             assert_that!(ask(&|call| call.succeed(&answer)).await, ok(eq(&offer)));
         }
         let needs = ask(&|call| call.fail(microphone::NO_MICROPHONE, "Install the driver")).await;
-        assert_that!(needs, ok(eq(&Offer::Needs("Install the driver".into()))));
+        // Only a computer says there what to do.
+        if codec == VoiceCodec::Opus {
+            assert_that!(needs, ok(eq(&Offer::Needs("Install the driver".into()))));
+        } else {
+            assert_that!(needs, err(anything()));
+        }
         // Dropping the call refuses it.
         assert_that!(ask(&drop).await, ok(eq(&Offer::Nothing)));
         assert_that!(
@@ -455,6 +460,24 @@ async fn heard(viewer: &mut Viewer) -> googletest::Result<(Vec<u8>, u64)> {
 /// A JetKVM hears the voice in G.722, and what still waits as it ends never arrives.
 /// The next one follows on it in time and in the encoder's state, as the JetKVM goes on with one decoder
 /// that has heard nothing of what was not sent.
+/// A computer whose programs lost the microphone ends the voice, and says why.
+#[gtest]
+#[tokio::test]
+async fn a_computer_can_end_a_voice() -> googletest::Result<()> {
+    let mut device = Device::start(computer()).await?;
+    let (client, mut viewer) = session(&mut device).await?;
+    let voice = client.session.open_voice().or_fail()?;
+    // The session knows the voice once it has sent something of it.
+    speak(&voice, 1..2, unhurried())?;
+    while !matches!(within(viewer.next()).await?, Some(Event::Voice(_))) {}
+    assert_that!(voice.problem(), none());
+    let reason = json!({"reason": "The driver is gone"});
+    viewer.notify("guestMicrophoneEnded", &reason);
+    within(voice.ended()).await?;
+    assert_that!(voice.problem(), some(eq("The driver is gone")));
+    Ok(())
+}
+
 /// Turning the microphone on asks nothing of the JetKVM.
 #[gtest]
 #[tokio::test]

@@ -59,7 +59,7 @@ Turn on **Microphone** in the settings of the side window, and programs on the o
 > So mute the call itself if you must not be heard.
 
 Which microphone a program gets then is up to the sound server there, which also remembers the one that you chose for a program.
-On a Mac and on Windows, the program hears silence instead.
+On a Mac, the program hears silence instead, and on Windows too, after what is still on its way through VB-CABLE, about 150 ms.
 
 ### Where there is a switch
 
@@ -86,7 +86,7 @@ Once the network is even again, the voice catches up within seconds.
 
 ### Directly to a Mac
 
-Run this once on the Mac, for all its users.
+Run this once on the Mac, for all its users, with [the full path]({{< ref "/docs/run/start.md#where-the-program-is" >}}) unless you installed it with Homebrew.
 It takes an administrator, and the sound of the Mac can stop for a moment:
 
 ```sh
@@ -108,8 +108,7 @@ It stays in the list and is silent while nobody speaks.
 
 ### Directly to Windows
 
-Windows takes a microphone only from a driver that Microsoft signed.
-[VB-CABLE](https://vb-audio.com/Cable/) from VB-Audio is one, and not a part of OS Services.
+Programs hear you through [VB-CABLE](https://vb-audio.com/Cable/), a driver from VB-Audio, which is not a part of OS Services.
 It is free for private use, and its maker asks for a donation.
 At work, it needs [a licence](https://vb-audio.com/Services/licensing.htm).
 
@@ -117,7 +116,7 @@ At work, it needs [a licence](https://vb-audio.com/Services/licensing.htm).
 2. Restart Windows.
 3. Under **Settings → System → Sound**, choose your speakers as the output again.
    The setup can have made **CABLE Input** the output, and then programs hear everything that the computer plays, also while no viewer is connected.
-   Until you change that, your microphone does not turn on.
+   Until you change that, your microphone does not turn on, and it turns off if you choose the cable while you speak.
 4. Choose the microphone **CABLE Output** in the program there.
    It stays in the list and is silent while nobody speaks and nothing else plays into the cable.
 

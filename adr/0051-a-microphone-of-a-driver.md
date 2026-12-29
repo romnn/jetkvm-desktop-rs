@@ -14,16 +14,25 @@ macOS and Windows take one only from a driver that an administrator installs
 ## Decision
 
 - **The voice never comes out of a speaker.**
-  The service plays it only into an output that it knows for certain to be the one of the driver, and never
-  into the default output or into one that has a similar name.
-  Where it is not sure, it plays nothing and says why.
+  The service plays it only into an output that it knows for certain to be the one of the driver: by its exact
+  name, and once more after it was opened.
+  Where the system does not say what an output is, the service plays nothing and says so.
 - **It never sends a program to the computer's own microphone.**
   It changes no default, and the microphone of the driver is there all the time, silent while no viewer
   speaks, so that a program keeps the one that the user chose.
   On Linux it comes and goes with the viewer, as ADR 31 says; there, a program can fall back.
 - **What a viewer said is gone when it leaves.**
-  The driver on the Mac forgets it when a viewer turns its microphone off, when one turns it on, and when the
-  service is killed.
+  "Off" is one thing, which everything that still has some of the voice asks: the network, the thread that
+  plays, and on the Mac the call in which the sound system takes it.
+  The driver on the Mac plays for one client alone, and forgets when that one starts and stops, also when it is
+  killed.
+  A program that records just then gets a whole piece of the voice, or silence.
+  - A packet that the network held back, from up to a moment before "off", can still be heard if the viewer turns
+    its microphone on again before it arrives (ADR 31).
+  - On Windows, VB-CABLE has some of it already, which nobody can take back: about 150 ms.
+- **The viewer hears when programs lose it.**
+  The service tries for 5 seconds to have the microphone back, as a sound system can start anew.
+  Then it ends it and says why, and the viewer stops recording: nobody speaks to a computer that does not listen.
 - **macOS gets a driver of our own.**
   It is a plug-in of the sound system, outside of the kernel, made with
   [libASPL](https://github.com/gavv/libASPL) (MIT).
@@ -31,7 +40,8 @@ macOS and Windows take one only from a driver that an administrator installs
     The service plays into that output like any program, so the voice needs no way of its own into the
     sandbox of the driver.
   - The program has it in itself and writes it with `sudo ipkvm-os-services --install-microphone`.
-    That way root never installs a file that another program could have replaced.
+    So the plug-in never comes from a file that another program could have replaced.
+    It is written beside its place first, and the one before comes back if macOS does not load the new one.
   - It is small and stays the same over many versions of the service.
     It says a version, which changes only when the two no longer understand each other.
   - Its signature is ad hoc.
@@ -42,9 +52,12 @@ macOS and Windows take one only from a driver that an administrator installs
   - While the computer plays its own sound into the cable, the service does not open it, as programs would hear
     everything.
     It says how to choose the speakers again.
+    When that happens while the viewer speaks, the service closes it at once.
+    The sound of the computer still comes from the cable then, as on a computer that has no other output.
 - **Nothing piles up.**
-  NetEq gives blocks of 10 ms, a buffer of two or three of them waits for the driver, and the driver takes from
-  it as much as it wants, by its own clock.
+  NetEq gives blocks of 10 ms, and the driver takes as much as it wants, by its own clock.
+  Between them waits what the driver takes at once and two blocks more on the Mac, and two blocks on Windows,
+  whatever room Windows has.
   There is no second clock and no second jitter buffer.
 - **Nothing weakens the protection of a system:** no removed quarantine, no test mode, no protection turned off.
 
@@ -55,16 +68,14 @@ VB-CABLE is a cable for everybody, and not a microphone of ours.
 - Any program can play into it, also while no viewer is there.
 - Its setup can make it the default output, and then its microphone has everything that the computer plays, also
   while the service does not run.
-- It keeps up to 7168 samples, which is 149 ms.
+- It keeps up to 7168 samples as its maker delivers it, which is 149 ms, and a user can choose more.
 - It takes a restart of Windows, says its maker, and a licence at work.
 
 ## Alternatives
 
 - **A driver of our own for Windows** has none of these faults.
-  It runs in the kernel, so Microsoft has to sign it, for which it asks an EV certificate that is sold to
-  businesses, for some hundred dollars a year.
-  Nobody has decided on that money and that care.
-- **Thesycon's TVirtAudio** is a signed driver to build into a product; its price is not known.
+  It runs in the kernel, and Microsoft has to sign it, for which it asks an EV certificate.
+- **Thesycon's TVirtAudio** is a signed driver to build into a product, which costs a licence.
 - **Open source drivers for Windows:** none was found with a signature that Windows accepts.
   Virtual Audio Driver (MIT) asks for the test mode.
 - **BlackHole on the Mac** (GPL-3) works in the same way, but it is an output that everybody sees, and one way is
@@ -91,12 +102,12 @@ VB-CABLE is a cable for everybody, and not a microphone of ours.
 ## Not known
 
 - **Whether a normal Mac loads a driver with such a signature.**
-  GitHub's Macs with macOS 15 and 26 load ones of other projects.
-  Whether their protection is on, the Mac session prints.
   Until somebody has seen it on a Mac of their own, the documentation says so.
 - Whether macOS loads it without ending its sound system first, and how long the sound is gone.
-- How late programs hear the voice.
-  Both checks measure it; the one for Windows also counts the way of its own recording.
+- How late programs hear the voice on a Mac.
+  On Windows, it was about 150 ms in a virtual machine, with the way of the recording program.
+- How long libASPL can hold up the sound: its calls for one device take the same lock, so a program that starts to
+  record can wait for one that already does.
 - Whether the driver outlives an update of macOS.
 
 ## References
