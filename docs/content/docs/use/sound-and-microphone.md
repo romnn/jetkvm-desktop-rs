@@ -89,7 +89,11 @@ It refuses:
   On some Windows laptops, that is a USB headset, because Intel's driver does not say what it is.
 - on Linux, a source that repeats what your computer plays
 
-On a Mac, the system asks once whether the app may use the microphone.
-If you started the viewer in a terminal, it asks for the terminal.
+Your system has to allow it too:
+
+- **On a Mac,** the system asks once whether the app may use the microphone.
+  If you started the viewer in a terminal, it asks for the terminal.
+- **On Windows 11,** **Let desktop apps access your microphone** has to be on under **Settings → Privacy & security → Microphone**.
+  On Windows 10 from version 1903 on, it is **Allow desktop apps to access your microphone** under **Settings → Privacy → Microphone**.
 
 Echo from speakers into a microphone in the same room is not removed.

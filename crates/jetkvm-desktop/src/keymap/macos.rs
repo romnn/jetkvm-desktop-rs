@@ -5,7 +5,7 @@ use std::ptr::NonNull;
 use block2::RcBlock;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSEvent, NSEventMask, NSEventType};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::{KeyCode, NativeKeyCode, PhysicalKey};
 
 /// macOS's code for the Caps Lock key.
 const CAPS_LOCK: u16 = 0x39;
@@ -32,8 +32,27 @@ pub fn code(key: PhysicalKey) -> Option<KeyCode> {
     match key {
         PhysicalKey::Code(KeyCode::Backquote) => Some(backquote_or_iso_key()),
         PhysicalKey::Code(code) => Some(code),
+        PhysicalKey::Unidentified(NativeKeyCode::MacOS(key)) => japanese_or_korean_key(key),
         PhysicalKey::Unidentified(_) => None,
     }
+}
+
+/// Returns the key with this code of macOS, of those that only Japanese and Korean keyboards have and that winit
+/// has no name for.
+///
+/// macOS has no codes for Henkan and Muhenkan.
+fn japanese_or_korean_key(key: u16) -> Option<KeyCode> {
+    Some(match key {
+        // Ro, beside the right Shift
+        0x5e => KeyCode::IntlRo,
+        // The comma of the number pad
+        0x5f => KeyCode::NumpadComma,
+        // Eisū, or Hanja
+        0x66 => KeyCode::Lang2,
+        // Kana, or Hangul
+        0x68 => KeyCode::Lang1,
+        _ => return None,
+    })
 }
 
 /// Returns which of the two keys that winit calls `Backquote` the current event is for.
@@ -85,7 +104,10 @@ pub fn watch_caps_lock(pressed: impl Fn() + 'static) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keymap::usage;
     use googletest::prelude::*;
+    use jetkvm_desktop_client::hid::KeyUsage;
+    use winit::platform::scancode::PhysicalKeyExtScancode as _;
 
     /// The key left of 1 and the one beside the left Shift are told apart on an ISO keyboard, and
     /// on one that macOS takes for ANSI, whose codes it does not swap.
@@ -95,5 +117,23 @@ mod tests {
         assert_that!(place(GRAVE, true), eq(KeyCode::IntlBackslash));
         assert_that!(place(GRAVE, false), eq(KeyCode::Backquote));
         assert_that!(place(SECTION, false), eq(KeyCode::IntlBackslash));
+    }
+
+    /// The keys that a Japanese or Korean keyboard has beyond others, by macOS's codes, have the usages of a USB
+    /// keyboard.
+    #[gtest]
+    fn japanese_and_korean_keys_have_their_usages() {
+        for (key, expected) in [
+            // Yen, Ro, and the comma of the number pad
+            (0x5d, 0x89),
+            (0x5e, 0x87),
+            (0x5f, 0x85),
+            // Eisū and Kana, or Hanja and Hangul
+            (0x66, 0x91),
+            (0x68, 0x90),
+        ] {
+            let found = code(PhysicalKey::from_scancode(key)).and_then(usage);
+            expect_that!(found, some(eq(KeyUsage(expected))), "{key:#x}");
+        }
     }
 }

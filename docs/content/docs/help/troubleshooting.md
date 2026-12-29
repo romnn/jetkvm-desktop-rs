@@ -75,7 +75,7 @@ With a port in the address, or with both addresses, it says "Failed to reach the
 - **Directly,** check that the other computer is on, and that someone has signed in there.
   Then go on with [The viewer does not get through]({{< ref "/docs/help/direct-messages.md#the-viewer-does-not-get-through" >}}).
 - **Through a JetKVM,** check that its web page opens in a browser on your computer.
-- **With "No route to host" on a Mac,** the viewer lacks [the Local Network permission]({{< ref "/docs/jetkvm/connect.md#local-network-on-macos" >}}).
+- **With "No route to host" on a Mac,** the app that you started the viewer in may lack [the Local Network permission]({{< ref "/docs/jetkvm/connect.md#local-network-on-macos" >}}).
 
 ### "The connection setup stalled for 10s"
 

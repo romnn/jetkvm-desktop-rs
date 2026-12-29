@@ -15,8 +15,10 @@ use tokio::sync::watch;
 const VIDEO_CLOCK_HZ: f64 = 90_000.0;
 
 /// What may bring the session to the local network, for the user to read.
-const LOCAL_NETWORK_HINT: &str = "The local network did not let the video through. If macOS asks \
-    about it, or your terminal is off under Local Network, allow it and connect again.";
+///
+/// The side window has room for two lines.
+const LOCAL_NETWORK_HINT: &str = "No video came through the local network. Allow your app in macOS, \
+    except for Terminal and SSH.";
 
 /// The session's statistics as of its newest report.
 #[derive(Debug, Clone, Copy, PartialEq)]

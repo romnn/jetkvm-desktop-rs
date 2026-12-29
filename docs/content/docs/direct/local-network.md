@@ -140,6 +140,9 @@ From outside your home, you need [Tailscale]({{< ref "/docs/direct" >}}).
 
    Go on with [the two permissions]({{< ref "/docs/direct/mac.md#set-it-up" >}}) in step 3 there, and then come back with the code.
 
+   If macOS asks on that Mac whether the app may find devices on your local network, such as when the first viewer connects, allow it.
+   From version 15 on, macOS may let no picture out without that.
+
    {{< /tab >}}
    {{< /tabs >}}
 
@@ -160,7 +163,7 @@ From outside your home, you need [Tailscale]({{< ref "/docs/direct" >}}).
 
    {{< window "pairing-code" "The viewer asks for the code from office, with a field for eight digits" >}}
 
-   On a Mac, allow it first if macOS asks whether your terminal may find devices on your local network.
+   On a Mac, allow it first if macOS asks whether the app that you started the viewer in may find devices on your local network.
 
 You now see the desktop, and can type and click there.
 
@@ -205,7 +208,7 @@ Check that:
 
 - **The firewall of the other computer** lets viewers through, as in step 4.
   [The viewer does not get through]({{< ref "/docs/help/direct-messages.md#the-viewer-does-not-get-through" >}}) has more.
-- **The viewer on a Mac** has [the Local Network permission]({{< ref "/docs/jetkvm/connect.md#local-network-on-macos" >}}).
+- **On a Mac, the app that you started the viewer in** has [the Local Network permission]({{< ref "/docs/jetkvm/connect.md#local-network-on-macos" >}}), if it needs one.
 
 ## Turn it off again
 
