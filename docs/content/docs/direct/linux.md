@@ -16,7 +16,7 @@ The other computer needs:
   [Without a desktop environment, or over SSH]({{< ref "/docs/direct/linux-ssh.md" >}}), some steps differ.
 - **A display,** or [something that stands in for one]({{< ref "/docs/direct/no-monitor.md" >}}).
 - **To be awake.**
-  A computer that sleeps cannot be reached.
+  After a local connection you can [wake it from the viewer]({{< ref "/docs/use/power.md#wake-on-the-local-network" >}}) if it takes Wake-on-LAN.
 
 [A computer with an ARM processor]({{< ref "/docs/getting-started/encoders.md#arm-processors" >}}) works too, but nobody has tried a real one yet.
 

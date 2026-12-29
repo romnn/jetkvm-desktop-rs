@@ -11,6 +11,7 @@ On macOS, the **Power** menu in the menu bar does too.
 The JetKVM needs an extension for that, or a computer that takes Wake-on-LAN.
 
 The settings of the JetKVM itself stay on its web page.
+A [direct connection to Linux]({{< ref "/docs/use/power.md" >}}) has its own controls.
 
 ## What you can do
 
@@ -25,6 +26,9 @@ The settings of the JetKVM itself stay on its web page.
 
 Every action asks first, with <kbd>Cancel</kbd> chosen, so <kbd>Enter</kbd> cancels.
 None has a keyboard shortcut.
+
+Check the JetKVM address in the confirmation before you continue.
+The viewer cannot tell which computer the JetKVM is wired to, even when you see a picture over a direct connection.
 
 ## What it says afterwards
 

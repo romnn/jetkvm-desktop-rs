@@ -43,6 +43,9 @@ laptop = "pair_u7Xc…"
 | {{< def "keep-speakers-on" >}}keep-speakers-on{{< /def >}} | `false` | keeps this computer's speakers on [while the viewer plays its sound]({{< ref "/docs/use/sound-and-microphone.md#directly" >}}) |
 | {{< def "viewers" >}}[viewers]{{< /def >}} | none | a name and [the public key]({{< ref "/docs/direct/without-codes.md" >}}) of each viewer that needs no code |
 
+On Linux, `allow-terminal` also allows [power requests over a direct connection]({{< ref "/docs/use/power.md" >}}).
+It leaves file transfers unchanged.
+
 Put all four settings above `[viewers]` and [restart the service]({{< ref "/docs/run/start.md#restart" >}}) after changing any of them.
 A viewer counts at once, and one that you delete is disconnected.
 For a JetKVM, `allow-terminal` counts from its next connection with the computer.

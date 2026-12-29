@@ -204,6 +204,14 @@ impl Message {
         quiet: Some("Next time, one click connects"),
     };
 
+    pub fn power(label: &str, sent: bool) -> Self {
+        let outcome = if sent { "sent" } else { "outcome unknown" };
+        Self {
+            line: format!("{label} · {outcome}").into(),
+            quiet: None,
+        }
+    }
+
     /// Said where the JetKVM stands in for the direct way to the computer `name`.
     fn not_paired(name: &str) -> Self {
         Self {

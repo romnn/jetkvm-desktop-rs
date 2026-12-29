@@ -10,7 +10,7 @@ use jetkvm_desktop_cast::{Failure, PinRequest, Playing, Stage, Status as TvStatu
 use jetkvm_desktop_client::display::GuestDisplay;
 use jetkvm_desktop_client::guest::{Progress, VideoRate};
 use jetkvm_desktop_client::network::{Network, Road};
-use jetkvm_desktop_client::power::{Extension, Power, WakeOnLanDevice};
+use jetkvm_desktop_client::power::{DirectAction, Extension, Power, WakeOnLanDevice};
 use jetkvm_desktop_client::state::GuestInput;
 use jetkvm_desktop_offscreen::{Gpu, Target};
 use jetkvm_desktop_video::Scaling;
@@ -25,7 +25,7 @@ use crate::audio::microphone::{Light, MicrophoneId, MicrophoneView, Switch};
 use crate::audio::{AudioStatus, Output};
 use crate::computers::Computers;
 use crate::guest::{Delivery, Services, TOO_LONG_THERE, Transfer, input_problem};
-use crate::machine::{Controls, Question, QuestionId};
+use crate::machine::{Controls, Direct, Machine, Offer};
 use crate::measure::{Latency, Part};
 use crate::tv;
 use crate::ways::Preference;
@@ -330,6 +330,7 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         },
         machine: Controls {
             offers: connected.then_some(offers),
+            direct: None,
             enabled: true,
             question: None,
             power: Some(true),
@@ -485,14 +486,12 @@ fn without_tv(normal: &Snapshot, light: Light, note: Option<&str>) -> Snapshot {
 }
 
 /// The window while it asks for the confirmation of a power action.
-fn with_question(normal: &Snapshot) -> Snapshot {
-    let mut snapshot = normal.clone();
-    snapshot.machine.question = Some(Question {
-        id: QuestionId::default(),
-        title: "Force off the machine at 192.168.1.50?".into(),
-        text: "This holds its power button for 5 seconds. Unsaved work on it is lost.".into(),
-        verb: "Force Off".into(),
-    });
+fn with_question(computer: &Snapshot) -> Snapshot {
+    let mut snapshot = computer.clone();
+    let mut machine = Machine::default();
+    machine.set_direct(Some(Direct::Connected(None)));
+    machine.ask(Offer::Computer(DirectAction::Restart));
+    snapshot.machine = machine.controls(snapshot.computers.title(), &snapshot.address);
     snapshot
 }
 
@@ -664,7 +663,7 @@ fn draw_the_side_window() -> eyre::Result<()> {
         }
         write("settings-files", &[settings], &with_files(&normal))?;
         write("settings-microphone-blocked", &[settings], &blocked)?;
-        write("confirmation", &[], &with_question(&normal))?;
+        write("confirmation", &[], &with_question(&computer))?;
         write("without-jetkvm", &[], &computer)?;
         write("settings-without-jetkvm", &[tab(215.0)], &computer)?;
     }

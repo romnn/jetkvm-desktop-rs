@@ -22,6 +22,7 @@ Without that, the command ends with **OS Services on the target offers no termin
 > [!WARNING]
 > Every viewer that you [paired]({{< ref "/docs/direct/who-can-connect.md" >}}) with the computer can then open a shell as you, also while the screen is locked.
 > So can anyone with access to the terminal of a JetKVM that you allowed there.
+> On Linux this setting also allows [power requests over a direct connection]({{< ref "/docs/use/power.md" >}}).
 
 1. On the other computer, write this line into the file, above `[viewers]` if that is there:
 

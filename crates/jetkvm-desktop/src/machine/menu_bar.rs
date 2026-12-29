@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use jetkvm_desktop_client::power::Offer;
 use muda::accelerator::{Accelerator, Code, Modifiers};
 use muda::{CheckMenuItem, IsMenuItem, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use objc2::{MainThreadMarker, sel};
@@ -11,7 +10,7 @@ use objc2_foundation::ns_string;
 use winit::event_loop::EventLoopBuilder;
 use winit::platform::macos::EventLoopBuilderExtMacOS as _;
 
-use super::{Machine, Picked, label};
+use super::{Direct, HardwareOffer, Machine, Offer, Picked};
 use crate::NAME;
 use crate::computers::{ADD, Computers, DISCONNECT, Go, Known};
 use crate::config::Identity;
@@ -138,7 +137,7 @@ impl Menu {
     pub fn show_list(&mut self, computers: &Arc<Computers>) {
         self.set_computers(computers);
         self.set_viewer(false, false);
-        self.set_offers(&[]);
+        self.set_offers(None, &[]);
     }
 
     /// Shows the `computers`, what can be done with the `machine` of the viewer, and whether that has its side
@@ -151,7 +150,7 @@ impl Menu {
     ) {
         self.set_computers(computers);
         self.set_viewer(true, has_side_window);
-        self.set_offers(machine.offers.as_deref().unwrap_or_default());
+        self.set_offers(machine.direct, machine.hardware_offers());
         self.set_enabled(machine.enabled());
     }
 
@@ -203,16 +202,22 @@ impl Menu {
         self.shown = Some(Arc::clone(computers));
     }
 
-    /// Shows a session's offers, or none once it ended; the Power menu is disabled while it has
-    /// none.
-    fn set_offers(&mut self, offers: &[Offer]) {
+    /// Keeps the Power menu and its item IDs while the same actions are available.
+    fn set_offers(&mut self, direct: Option<Direct>, hardware: &[HardwareOffer]) {
         let Self {
             power,
             items,
             enabled,
             ..
         } = self;
-        if items.iter().map(|item| &item.offer).eq(offers) {
+        let mut shown = items.iter().map(|item| &item.offer);
+        let direct = direct.into_iter().flat_map(Direct::offers);
+        if direct.clone().all(|offer| shown.next() == Some(&offer))
+            && hardware
+                .iter()
+                .all(|offer| matches!(shown.next(), Some(Offer::JetKvm(old)) if old == offer))
+            && shown.next().is_none()
+        {
             return;
         }
         // Clicks on removed items find no item, so a click from an ended session is dropped.
@@ -221,17 +226,14 @@ impl Menu {
                 tracing::warn!(%err, "removing a menu item failed");
             }
         }
-        for offer in offers {
-            let item = MenuItem::new(format!("{}…", label(offer)), *enabled, None);
+        for offer in direct.chain(hardware.iter().cloned().map(Offer::JetKvm)) {
+            let item = MenuItem::new(format!("{}…", offer.label()), *enabled, None);
             if let Err(err) = power.append(&item) {
                 tracing::warn!(%err, "adding a menu item failed");
             }
-            items.push(Item {
-                offer: offer.clone(),
-                item,
-            });
+            items.push(Item { offer, item });
         }
-        power.set_enabled(!offers.is_empty());
+        power.set_enabled(!items.is_empty());
     }
 
     /// Enables or disables every offer in place.
