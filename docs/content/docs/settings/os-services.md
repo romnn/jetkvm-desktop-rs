@@ -30,6 +30,11 @@ reachable-from-local-network = true
 # Keep the speakers on while a viewer plays the sound
 keep-speakers-on = true
 
+# What the output and the microphone of jetkvm-desktop use on Linux
+[audio]
+speakers = "desk-output"
+microphone = "desk-input"
+
 # These viewers need no code
 [viewers]
 laptop = "pair_u7Xc…"
@@ -43,6 +48,7 @@ laptop = "pair_u7Xc…"
 | {{< def "allow-sound" >}}allow-sound{{< /def >}} | `true` | lets directly connected viewers hear what this computer plays |
 | {{< def "allow-microphone" >}}allow-microphone{{< /def >}} | `true` | lets programs on this computer hear a directly connected viewer's microphone when the viewer turns it on |
 | {{< def "keep-speakers-on" >}}keep-speakers-on{{< /def >}} | `false` | keeps this computer's speakers on [while the viewer plays its sound]({{< ref "/docs/use/sound-and-microphone.md#directly" >}}) |
+| {{< def "audio" >}}[audio]{{< /def >}} | the defaults when you installed them | the speakers and the microphone behind [the two devices on Linux]({{< ref "/docs/use/sound-and-microphone.md#directly-to-linux" >}}), each by its `node.name` in `pw-dump` |
 | {{< def "viewers" >}}[viewers]{{< /def >}} | none | a name and [the public key]({{< ref "/docs/direct/without-codes.md" >}}) of each viewer that needs no code |
 
 On Linux, `allow-terminal` also allows [power requests over a direct connection]({{< ref "/docs/use/power.md" >}}).
@@ -51,7 +57,7 @@ It leaves file transfers unchanged.
 The [viewer settings]({{< ref "/docs/settings/file.md#sound-and-microphone" >}}) can also rule out sound or the microphone.
 Either computer can say no.
 
-Put these settings above `[viewers]` and [restart the service]({{< ref "/docs/run/start.md#restart" >}}) after changing any of them.
+Put the other settings above `[audio]` and `[viewers]`, and [restart the service]({{< ref "/docs/run/start.md#restart" >}}) after changing any of them.
 A viewer counts at once, and one that you delete is disconnected.
 For a JetKVM, `allow-terminal` counts from its next connection with the computer.
 
