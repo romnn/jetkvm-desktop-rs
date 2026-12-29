@@ -10,6 +10,7 @@ mod computers;
 mod config;
 mod connection;
 mod cursor;
+mod displays;
 mod drawing;
 #[cfg(windows)]
 mod error_window;
@@ -61,6 +62,7 @@ use winit::event_loop::{DeviceEvents, EventLoop};
 use crate::audio::SessionAudio;
 use crate::config::{Config, Settings, Target};
 use crate::connection::Status;
+use crate::displays::Displays;
 use crate::guest::{Problem, TransferUpdate};
 use crate::machine::command::MachineOptions;
 use crate::pairing::Folder;
@@ -200,6 +202,8 @@ pub enum UserEvent {
         output: Arc<DecoderOutput>,
         /// What its audio player reports.
         audio: Arc<SessionAudio>,
+        /// Which display it shows.
+        displays: Displays,
     },
     /// The current session's audio player reported something new, which the session's
     /// [`SessionAudio`] holds.

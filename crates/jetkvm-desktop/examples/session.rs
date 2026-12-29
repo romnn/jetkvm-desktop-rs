@@ -145,7 +145,10 @@ fn use_input(scene: &mut Scene, viewer: &Viewer) -> Result<(), Verdict> {
     let FrameSize { width, height } = scene.window.size();
     for (x, y) in [(width / 8, height / 8), (width * 7 / 8, height * 7 / 8)] {
         let place = |pixel, all| (f64::from(pixel) + 0.5) / f64::from(all);
-        let (x_place, y_place) = reach.position(place(x, width), place(y, height));
+        let place = reach.position(place(x, width), place(y, height));
+        let Some((x_place, y_place)) = place else {
+            return Err(Failed("the mouse does not reach the display".into()));
+        };
         for (pressed, buttons) in [
             (true, MouseButtons::PRIMARY),
             (false, MouseButtons::default()),

@@ -15,8 +15,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use super::{
-    Before, Change, Folder, Forgotten, KnownBy, KnownKey, PairFailure, PairOptions, PairedComputer,
-    Partner,
+    Before, Change, ChosenDisplay, Folder, Forgotten, KnownBy, KnownKey, PairFailure, PairOptions,
+    PairedComputer, Partner,
 };
 use crate::connection::{brief, error_chain};
 
@@ -133,6 +133,26 @@ impl Keyring {
             }
             remembered
         });
+    }
+
+    /// Returns the display that the user chose to see of the computer with this key, if any.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the list of the displays cannot be read.
+    pub async fn display_of(&self, key: PublicKey) -> eyre::Result<Option<ChosenDisplay>> {
+        self.on_disk(move |keyring| keyring.folder.display_of(&key))
+            .await?
+    }
+
+    /// Saves which `display` the user wants to see of the computer with this key.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the list of the displays cannot be saved.
+    pub async fn save_display(&self, key: PublicKey, display: ChosenDisplay) -> eyre::Result<()> {
+        self.on_disk(move |keyring| keyring.folder.save_display(key, display))
+            .await?
     }
 
     /// Returns `key` with what made it known, of which the settings count first.

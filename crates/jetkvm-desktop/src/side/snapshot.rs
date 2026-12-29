@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use jetkvm_desktop_cast::{PinRequest, Tv};
+use jetkvm_desktop_client::display::GuestDisplay;
 use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_client::power::Offer;
 use jetkvm_desktop_client::session::VideoCodec;
@@ -19,6 +20,7 @@ use crate::computers::{Computers, Go};
 use crate::connection::{Setback, Status, Why};
 use crate::guest::{Services, Transfer};
 use crate::machine::{Controls, QuestionId};
+use crate::pairing::ChosenDisplay;
 use crate::picker::NOT_REACHABLE;
 use crate::pipeline::PictureReport;
 use crate::tv;
@@ -42,6 +44,10 @@ pub struct Snapshot {
     pub transfers: Vec<Transfer>,
     /// The rate the device asks OS Services for, where the device has that setting.
     pub video_rate: Option<VideoRate>,
+    /// The displays that the computer can show, where this viewer can choose one.
+    pub displays: Vec<GuestDisplay>,
+    /// The name of the display that the user chose, while the computer has not got it.
+    pub missing_display: Option<String>,
     pub audio: Option<AudioStatus>,
     /// Whether the user muted the audio.
     pub muted: bool,
@@ -154,6 +160,7 @@ pub enum Action {
     Go(Go),
     Scale(Scaling),
     SetVideoRate(VideoRate),
+    ShowDisplay(ChosenDisplay),
     SetMuted(bool),
     /// Turns the microphone on for the session that the window showed.
     TurnMicrophoneOn(MicrophoneId),
@@ -402,6 +409,7 @@ mod tests {
             backend: None,
             size: FrameSize { width, height },
             reach: Some(Reach::ALL),
+            choice: None,
         }
     }
 

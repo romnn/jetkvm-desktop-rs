@@ -10,6 +10,7 @@ use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::audio::UsbIdentity;
 use jetkvm_desktop_client::auth::{self, Login, LoginError, Refusal};
 use jetkvm_desktop_client::discovery::{Kind, identify};
+use jetkvm_desktop_client::display::{self, GuestDisplay};
 use jetkvm_desktop_client::guest::{
     ClipboardStatus, FileDropError, FileOutcome, Progress, Terminal, TerminalOutput, clipboard_get,
     drop_file,
@@ -592,6 +593,52 @@ async fn the_state_of_the_video_is_followed() -> googletest::Result<()> {
     let state = within(state.wait_for(|state| state.video.ready)).await??;
     assert_that!(state.video.source, eq("guest"));
     assert_that!(state.video.height, eq(1080));
+    Ok(())
+}
+
+/// A viewer can choose a display on a computer that knows the call.
+#[gtest]
+#[tokio::test]
+async fn a_display_request_names_the_choice() -> googletest::Result<()> {
+    let mut device = Device::start(computer()).await?;
+    let (client, mut viewer) = session(&mut device).await?;
+    for (id, choice, supported) in [(None, 0, false), (Some("studio"), 1, true)] {
+        let answer = async {
+            loop {
+                if let Event::Call(call) = viewer.next().await.or_fail()?
+                    && call.method() == "guestDisplaySet"
+                {
+                    expect_that!(*call.params(), eq(&json!({"id": id, "choice": choice})));
+                    if supported {
+                        call.succeed(&json!(true));
+                    }
+                    return googletest::Result::<()>::Ok(());
+                }
+            }
+        };
+        let (shown, answered) =
+            tokio::join!(display::show(&client.session, id, choice), within(answer));
+        answered??;
+        expect_that!(shown?, eq(supported));
+    }
+
+    let mut state = client.session.device_state();
+    viewer.notify(
+        "videoInputState",
+        &json!({"ready": true, "source": "guest", "guestDisplays": [
+            {"id": "studio", "name": "Studio", "width": 3840, "height": 2160, "shown": true, "new": 1},
+        ]}),
+    );
+    let state = within(state.wait_for(|state| state.video.ready)).await??;
+    let studio = GuestDisplay {
+        id: "studio".into(),
+        name: "Studio".into(),
+        width: 3840,
+        height: 2160,
+        shown: true,
+        ..GuestDisplay::default()
+    };
+    expect_that!(state.video.guest_displays, elements_are![eq(&studio)]);
     Ok(())
 }
 

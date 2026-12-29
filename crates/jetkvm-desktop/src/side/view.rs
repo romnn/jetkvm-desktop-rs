@@ -218,11 +218,18 @@ pub fn write_dotted(
     words
 }
 
-/// Writes `text` from `position` on, its middle at that height, and cuts it off at `width`.
-pub fn write_short(ui: &Ui, position: egui::Pos2, text: &str, width: f32, color: Color32) {
+/// Truncates the text to `width` and returns the space it occupies.
+pub fn write_short(
+    ui: &Ui,
+    position: egui::Pos2,
+    anchor: Align2,
+    text: &str,
+    width: f32,
+    color: Color32,
+) -> Rect {
     let mut job = LayoutJob::single_section(text.to_owned(), Face::Regular.format(TEXT, color));
     job.wrap = TextWrapping::truncate_at_width(width);
-    write_job(ui, position, Align2::LEFT_CENTER, job);
+    write_job(ui, position, anchor, job)
 }
 
 /// Writes a number in digits that stand still, then its unit.
@@ -736,6 +743,45 @@ mod tests {
         expect_that!(texts_in(&mut view, &known, now), not(eq(&expected)));
         let said = texts_in(&mut view, &unknown, now);
         expect_that!(said.get(..6), eq(expected.get(..6)));
+    }
+
+    #[gtest]
+    fn the_remaining_display_fits_beside_its_label() -> googletest::Result<()> {
+        use jetkvm_desktop_client::display::GuestDisplay;
+
+        let now = Instant::now();
+        let mut snapshot = preview::snapshot(State::WithoutJetkvm, now);
+        let name = "A monitor with a name wider than the settings window";
+        snapshot.displays.push(GuestDisplay {
+            name: name.into(),
+            shown: true,
+            ..GuestDisplay::default()
+        });
+        expect_that!(
+            texts_of(&snapshot, Tab::Settings, now),
+            not(contains(eq("Display")))
+        );
+        snapshot.missing_display = Some("External".into());
+        let mut view = View {
+            tab: Tab::Settings,
+            ..View::new()
+        };
+        let shapes = shapes_in(&mut view, &snapshot, now);
+        let texts = |label| {
+            shapes.iter().filter_map(move |shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.visual_bounding_rect())
+                }
+                _ => None,
+            })
+        };
+        let label = texts("Display").next().or_fail()?;
+        let in_row = |rect: &Rect| rect.y_range().contains(label.center().y);
+        let value = texts(name).find(in_row).or_fail()?;
+        let icon = texts(crate::side::theme::CHOICES).find(in_row).or_fail()?;
+        expect_that!(value.left(), gt(label.right()));
+        expect_that!(value.right(), lt(icon.left()));
+        Ok(())
     }
 
     /// The names in the diagram leave each other their room: a long one of the computer is cut, and is whole

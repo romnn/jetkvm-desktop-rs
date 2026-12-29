@@ -67,6 +67,8 @@ pub struct PictureReport {
     /// The positions of the device's mouse that reach the display it shows, unless the hardware did not
     /// say which unit it came from.
     pub reach: Option<Reach>,
+    /// Only a picture with a known origin can confirm a choice.
+    pub choice: Option<u32>,
 }
 
 impl PictureReport {
@@ -674,6 +676,7 @@ fn hand_out(
                     backend: decoder.backend(),
                     size: frame.size(),
                     reach: unit.as_ref().map(|unit| unit.message.reach),
+                    choice: unit.as_ref().and_then(|unit| unit.message.choice),
                 },
                 unit,
                 frame,
@@ -848,12 +851,10 @@ mod tests {
         );
     }
 
-    /// A picture whose decoder does not say where it came from is not known to show another display than
-    /// the one before it.
-    /// That is another thing than a picture whose message names the whole desktop.
+    /// A picture of unknown origin inherits the reach but cannot confirm a display choice.
     #[gtest]
-    fn an_unknown_origin_leaves_the_reach_of_the_picture_shown() -> googletest::Result<()> {
-        let left = Reach::named([0, 0, 0x3f, 0xff, 0, 0, 0x7f, 0xff]).or_fail()?;
+    fn an_unknown_origin_leaves_the_reach_of_the_picture_shown() {
+        let left = Reach::named([0, 0, 0x3f, 0xff, 0, 0, 0x7f, 0xff]);
         let picture = |reach| PictureReport {
             codec: None,
             backend: None,
@@ -862,6 +863,7 @@ mod tests {
                 height: 1080,
             },
             reach,
+            choice: None,
         };
         for (before, new, shown) in [
             (None, None, None),
@@ -870,11 +872,14 @@ mod tests {
             (Some(left), Some(Reach::ALL), Some(Reach::ALL)),
             (Some(Reach::ALL), None, Some(Reach::ALL)),
         ] {
-            let after = picture(new).after(Some(picture(before)));
+            let previous = PictureReport {
+                choice: Some(1),
+                ..picture(before)
+            };
+            let after = picture(new).after(Some(previous));
             expect_that!(after, eq(picture(shown)));
         }
         expect_that!(picture(None).after(None), eq(picture(None)));
-        Ok(())
     }
 
     /// The keyframe the device sends a new session gets its time; a decoder that still waits

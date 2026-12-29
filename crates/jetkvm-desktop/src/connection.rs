@@ -3,6 +3,7 @@
 //!
 //! The [`Switch`] puts one of the sessions in use; the other is ready to take its place.
 
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,6 +32,7 @@ use jetkvm_desktop_video::VideoContext;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::audio::{AudioWorker, DeviceSettings, Sound};
+use crate::displays::{Displays, Remembered, Requests};
 use crate::pairing::{Before, Failure, Keyring, KnownKey, Partner};
 use crate::password_file::PasswordFile;
 use crate::pipeline::{DecoderAttempt, DecoderEnd, DecoderOutput, DecoderWorker, VIDEO_QUEUE};
@@ -39,7 +41,7 @@ use crate::tv::{Outlet, SessionTap};
 use crate::ways::{News, Preference, Standby, Switch, Way};
 use crate::{Hardware, UserEvent, WindowGone, WindowProxy};
 
-const FIRST_RETRY: Duration = Duration::from_millis(500);
+pub const FIRST_RETRY: Duration = Duration::from_millis(500);
 const LAST_RETRY: Duration = Duration::from_secs(10);
 
 /// How long OS Services may say that it takes no input before the JetKVM takes over.
@@ -270,6 +272,7 @@ pub async fn run(options: Options, video_context: VideoContext, window: WindowPr
     let link = |way, goal, password_file, decoder| Link {
         way,
         goal,
+        displays: HashMap::new(),
         cause: Cause::Start,
         decoder,
         preference: preference.clone(),
@@ -322,6 +325,7 @@ struct Link<'a> {
     way: Way,
     /// Where it goes and whom it is for, also when an attempt found that out.
     goal: Goal,
+    displays: HashMap<PublicKey, Remembered>,
     cause: Cause,
     decoder: Arc<DecoderWorker>,
     preference: watch::Receiver<Preference>,
@@ -674,6 +678,13 @@ impl Link<'_> {
         Ok(())
     }
 
+    /// The first attempt starts the read as soon as the computer is known.
+    fn display(&mut self, key: PublicKey) -> &Remembered {
+        self.displays
+            .entry(key)
+            .or_insert_with(|| Remembered::load(self.shared.keyring.clone(), key))
+    }
+
     /// Runs one session, from connecting until it ends, and drops a `login` that is refused.
     async fn session(
         &mut self,
@@ -702,6 +713,9 @@ impl Link<'_> {
             statistics: true,
             tap: Some(Arc::<SessionTap>::clone(&tap)),
         };
+        if let Expected::Computer(Some(key)) = options.destination.expected {
+            self.display(key);
+        }
         let keyring = &self.shared.keyring;
         let connects = keyring.connect(&mut options, video_sender, audio_sender);
         let connects = Self::while_wanted(self.way, self.preference.clone(), connects);
@@ -736,6 +750,10 @@ impl Link<'_> {
                 shared: Arc::default(),
             }),
             tap,
+            displays: session
+                .computer()
+                .map(|key| self.display(key).session())
+                .unwrap_or_default(),
         };
         let ended = self
             .follow(&session, events, media, audio_settings, only_h264)
@@ -760,6 +778,7 @@ impl Link<'_> {
             output,
             sound,
             tap,
+            displays,
         } = media;
         let video = DecoderAttempt {
             video,
@@ -780,6 +799,7 @@ impl Link<'_> {
             video,
             sound,
             tap,
+            displays,
             input_ready: false,
         }
     }
@@ -799,13 +819,14 @@ impl Link<'_> {
         let way = self.way;
         let unwanted = |preference: &Preference| !way.is_wanted(*preference);
         let mut unread_audio_settings = shared.audio.then_some(audio_settings);
+        let displays = media.displays.requests();
         let mut media = Some(media);
         let mut useful_since: Option<Instant> = None;
         let mut given_up = None;
         let mut closing = false;
         // These run beside the events, so that what comes of them reaches the window before the
         // session's end.
-        let mut news = Some(Box::pin(announce_news(shared, session)));
+        let mut news = Some(Box::pin(announce_news(shared, session, displays)));
         let mut audio_settings = None;
         let mut jetkvm = None;
         let mut waiting = None;
@@ -916,6 +937,8 @@ struct Media {
     output: Arc<DecoderOutput>,
     sound: Option<Sound>,
     tap: Arc<SessionTap>,
+    /// Which display it shows.
+    displays: Displays,
 }
 
 /// Decides from how a session ended what follows, or finds what the user has to decide on.
@@ -952,14 +975,15 @@ impl Ended {
     };
 }
 
-/// Wakes the window for what the session has to tell besides its events.
-async fn announce_news(shared: &Shared, session: &Session) {
+/// Follows changes in the session and requests from the viewer.
+async fn announce_news(shared: &Shared, session: &Session, displays: Requests) {
     tokio::join!(
         announce_device_state(shared, session),
         announce_statistics(&shared.window, session),
         draw_pointer(shared, session),
         announce_pointer(&shared.window, session),
-        ask_for_numbers(session)
+        ask_for_numbers(session),
+        displays.follow(session)
     );
 }
 
@@ -1251,7 +1275,7 @@ pub fn error_chain(err: &dyn std::error::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pairing::{Folder, PairOptions, PairedComputer};
+    use crate::pairing::{ChosenDisplay, Folder, PairOptions, PairedComputer};
     use crate::side::snapshot::WayState;
     use googletest::prelude::*;
     use jetkvm_desktop_client::address::DeviceAddress;
@@ -1263,7 +1287,6 @@ mod tests {
         Call, Computer, Device, DeviceOptions, Event, HidInput, VideoFrame, Viewer,
     };
     use serde_json::json;
-    use std::collections::HashMap;
     use std::io::Write as _;
     use std::net::{Ipv4Addr, SocketAddr};
     use std::sync::LazyLock;
@@ -1440,6 +1463,8 @@ mod tests {
         output: Arc<DecoderOutput>,
         /// Where they go for a TV.
         outlet: Arc<Outlet>,
+        /// Which display that session shows.
+        displays: Displays,
         preference: watch::Sender<Preference>,
         /// What the TV wishes, until this is dropped.
         needs_h264: watch::Sender<bool>,
@@ -1530,6 +1555,7 @@ mod tests {
                 offers: Vec::new(),
                 output: Arc::default(),
                 outlet,
+                displays: Displays::default(),
                 preference,
                 needs_h264,
                 decoder_panics,
@@ -1629,7 +1655,7 @@ mod tests {
         ///
         /// The JetKVM waits for the direct way only a while, so it may be in use before that.
         async fn session(&mut self, wanted: Way) -> googletest::Result<Session> {
-            let (way, session, output) = self
+            let (way, session, output, displays) = self
                 .next(|event| match event {
                     UserEvent::Session {
                         way: Way::JetKvm, ..
@@ -1638,13 +1664,15 @@ mod tests {
                         way,
                         session,
                         output,
+                        displays,
                         ..
-                    } => Some((way, session, output)),
+                    } => Some((way, session, output, displays)),
                     _ => None,
                 })
                 .await?;
             verify_that!(way, eq(wanted))?;
             self.output = output;
+            self.displays = displays;
             Ok(session)
         }
 
@@ -2970,6 +2998,92 @@ mod tests {
         within(told.changed()).await??;
         let load = told.borrow_and_update().or_fail()?;
         expect_that!(load.at(Instant::now()), some(eq(0.25)));
+        Ok(())
+    }
+
+    /// Waits until the viewer asks for a display, and returns that.
+    async fn asked_display(viewer: &mut Viewer) -> googletest::Result<Call> {
+        within(async {
+            loop {
+                match viewer.next().await.or_fail()? {
+                    Event::Call(call) if call.method() == "guestDisplaySet" => return Ok(call),
+                    _ => {}
+                }
+            }
+        })
+        .await?
+    }
+
+    /// The computer hears of the display that the user chose the last time, and of each new choice.
+    /// Even a locked file cannot delay the request.
+    #[gtest]
+    #[tokio::test]
+    async fn the_computer_shows_the_display_that_the_user_chose() -> googletest::Result<()> {
+        let display = |id: &str| ChosenDisplay {
+            id: id.into(),
+            name: format!("Monitor {id}"),
+        };
+        let data = tempfile::tempdir()?;
+        let folder = Folder::for_test(data.path());
+        let saved = folder.save_display(KEY.public(), display("office"));
+        saved.or_fail()?;
+        let mut computer = Device::start(DeviceOptions {
+            computer: Some(os_services()),
+            ..DeviceOptions::default()
+        })
+        .await?;
+        let mut app = App::with(Endpoint::from(computer.address()), None, data);
+        let mut viewer = within(computer.accept()).await?.or_fail()?;
+        let call = asked_display(&mut viewer).await?;
+        expect_that!(*call.params(), eq(&json!({"id": "office", "choice": 1})));
+        call.succeed(&json!(true));
+
+        app.session(Way::JetKvm).await?;
+        expect_that!(app.displays.pending(), eq(true));
+        app.displays.presented(Some(1));
+        expect_that!(app.displays.pending(), eq(false));
+        let lock = std::fs::File::options()
+            .write(true)
+            .open(app.data.path().join("paired.lock"))?;
+        lock.lock()?;
+        app.displays.choose(display("studio"));
+        let first = asked_display(&mut viewer).await?;
+        expect_that!(*first.params(), eq(&json!({"id": "studio", "choice": 2})));
+        app.displays.choose(display("desk"));
+        let last = asked_display(&mut viewer).await?;
+        expect_that!(*last.params(), eq(&json!({"id": "desk", "choice": 3})));
+        last.succeed(&json!(true));
+        first.succeed(&json!(true));
+        expect_that!(app.displays.pending(), eq(true));
+        app.displays.presented(Some(2));
+        expect_that!(app.displays.pending(), eq(true));
+
+        // The picture of choice 3 has the same size and reach as the original.
+        let (sets, slice) = KEYFRAME.split_at(PARAMETER_SETS);
+        let message = [
+            0x4e, 1, 5, 30, 0x6b, 0x1e, 0x0f, 0x5d, 0x52, 0xa7, 0x4c, 0x39, 0x9d, 0x84, 0x2f, 0xc6,
+            0x71, 0xe8, 0x3a, 0x95, 0x80, 0, 0xff, 0xff, 0x80, 0, 0xff, 0xff, 0x80, 74, 0x80, 0,
+            0x80, 3, 0x80,
+        ];
+        let frame = [sets, &message, &[0, 0, 1], slice].concat();
+        viewer.send_video(picture(0, &frame, false));
+        app.decoded().await?;
+        let decoded = app.output.slot.take().or_fail()?;
+        expect_that!(app.displays.pending(), eq(true));
+        app.displays.presented(decoded.report.choice);
+        expect_that!(app.displays.pending(), eq(false));
+
+        // Starting a TV reconnects before the file has caught up.
+        app.needs_h264.send(true)?;
+        let mut viewer = within(computer.accept()).await?.or_fail()?;
+        let call = asked_display(&mut viewer).await?;
+        expect_that!(*call.params(), eq(&json!({"id": "desk", "choice": 1})));
+        call.succeed(&json!(true));
+        app.session(Way::JetKvm).await?;
+        expect_that!(app.displays.pending(), eq(true));
+        app.displays.presented(Some(1));
+        expect_that!(app.displays.pending(), eq(false));
+        drop(lock);
         Ok(())
     }
 
