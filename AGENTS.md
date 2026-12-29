@@ -97,8 +97,8 @@ and says whether it passed, failed or was inconclusive
 read its evidence and how to write a further check.
 
 `task stand-in -- moonlight` plays a clip on a TV that is a container, and says whether it got there.
-`airplay`, `tailnet` and `windows` in its place try the other ways
-([`e2e/README.md`](e2e/README.md#stand-ins-for-tvs-a-tailnet-and-windows)).
+`airplay` and `tailnet` in its place try the other ways
+([`e2e/README.md`](e2e/README.md#stand-ins-for-tvs-and-a-tailnet)).
 
 To try only the stream to a TV, run
 `cargo run --release --example clip -p jetkvm-desktop-cast -- <clip> <folder> [name of a TV]`, which

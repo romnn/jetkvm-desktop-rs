@@ -13,14 +13,15 @@ services:
         environment: { SDL_AUDIODRIVER: dummy }
         command:
             - /screen.sh
-            - 1280x720+0+0
+            - 1280:720:0:0
+            - "123"
             - sh
             - -c
             # `pair` never ends by itself, and is refused now and then although the PIN is right.
             - |
                 until timeout 10 moonlight pair clip --pin 1234; moonlight list clip; do :; done
                 exec moonlight stream clip "JetKVM clip" --720 --fps 60 --video-codec HEVC \
-                    --display-mode windowed --performance-overlay
+                    --display-mode windowed
 
-# Reaches nothing else, and passes on multicast, which a bridge without a way out does not.
+# Reaches nothing else, and lets a TV announce itself, which a bridge without a way out does not.
 networks: { default: { driver: macvlan, internal: true } }

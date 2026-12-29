@@ -56,8 +56,12 @@ services:
                 office=$$(tailscale ip -4 office)
                 tailscale ping --c 60 "$$office"
                 /viewer machine pair "$$office" "$$code"
-                exec /screen.sh 800x450+0+75 /viewer --no-audio --software-decoding "$$office"
+                exec /screen.sh 800:450:0:75 123 /viewer --no-audio --software-decoding "$$office"
 
 volumes: { shared: {} }
 
-networks: { default: { internal: true } }
+# Reaches nothing else, this computer included.
+networks:
+    default:
+        internal: true
+        driver_opts: { com.docker.network.bridge.gateway_mode_ipv4: isolated }
