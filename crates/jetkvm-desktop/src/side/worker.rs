@@ -335,7 +335,7 @@ mod tests {
     fn inbox() -> Inbox {
         Inbox::new(
             preview::snapshot(preview::State::Normal, Instant::now()),
-            PhysicalSize::new(312, 790),
+            PhysicalSize::new(312, 834),
         )
     }
 
@@ -505,7 +505,7 @@ mod tests {
                 let (snapshot, mut input) = self.inbox.take();
                 input.screen_rect = Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(312.0, 790.0),
+                    egui::vec2(312.0, 834.0),
                 ));
                 let mut actions = Vec::new();
                 let mut output = self.context.run_ui(input, |ui| {
@@ -599,7 +599,8 @@ mod tests {
             };
             drawn.input(vec![Event::PointerMoved(settings)]);
             drawn.input(vec![button(settings, true), button(settings, false)]);
-            assert_that!(drawn.actions(), is_empty());
+            let left_metrics = matches_pattern!(Action::LookAtMetrics(eq(&false)));
+            assert_that!(drawn.actions(), elements_are![left_metrics]);
             let place = |drawn: &Drawn, id, light| {
                 let id = egui::Id::unique(("microphone", MicrophoneId(id), light == Light::On));
                 let Some(place) = drawn.place_of(id) else {

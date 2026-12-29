@@ -103,6 +103,15 @@ impl Route {
         self.main.addresses.iter().chain(direct)
     }
 
+    /// Whether its name is that of the computer, and not only the address of its JetKVM.
+    pub fn names_computer(&self) -> bool {
+        let is_address = self.name.parse::<DeviceAddress>().is_ok_and(|name| {
+            let mut own = self.main.addresses.iter();
+            own.any(|address| name.leads_to(address))
+        });
+        self.direct.is_some() || !is_address
+    }
+
     /// Returns the address that is shown for it.
     pub fn address(&self) -> String {
         let address = self.main.addresses.first();

@@ -71,7 +71,12 @@ impl View {
             window.min + vec2(INSET, 8.0),
             vec2(window.width() - 2.0 * INSET, TABS_HEIGHT),
         );
+        let was_metrics = self.tab == Tab::Metrics;
         self.tabs(ui, tabs, snapshot.has_jetkvm, &palette);
+        let is_metrics = self.tab == Tab::Metrics;
+        if is_metrics != was_metrics {
+            actions.push(Action::LookAtMetrics(is_metrics));
+        }
 
         let top = tabs.bottom() + 8.0;
         let page = Rect::from_min_max(pos2(window.left(), top), window.max);
@@ -219,7 +224,7 @@ pub fn write_number(
     write_job(ui, position, anchor, job)
 }
 
-fn write_job(ui: &Ui, position: egui::Pos2, anchor: Align2, job: LayoutJob) -> Rect {
+pub fn write_job(ui: &Ui, position: egui::Pos2, anchor: Align2, job: LayoutJob) -> Rect {
     let galley = ui.painter().layout_job(job);
     let rect = anchor.anchor_size(position, galley.size());
     ui.painter().galley(rect.min, galley, Color32::PLACEHOLDER);
@@ -416,7 +421,7 @@ mod tests {
         // The wheel turns once, and the list glides on from there.
         for frame in 0..60 {
             let mut input = RawInput {
-                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(312.0, 420.0))),
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(312.0, 418.0))),
                 time: Some(f64::from(frame) / 60.0),
                 ..RawInput::default()
             };
@@ -500,7 +505,6 @@ mod tests {
                 ("End-to-end latency", known),
                 ("Latency", !known),
                 ("Encode unknown", !known),
-                ("Target", target_encodes),
                 (
                     "OS Services does not say how long it takes. Version 1.0.0 never does.",
                     target_encodes && !known,
@@ -509,6 +513,9 @@ mod tests {
                 let said = texts.iter().any(|said| said == text);
                 expect_that!(said, eq(expected), "{text} in {state:?}");
             }
+            // The diagram names the computer, and so does a section with its numbers.
+            let names = texts.iter().filter(|text| *text == "workbench").count();
+            expect_that!(names, eq(1 + usize::from(target_encodes)), "{state:?}");
         }
     }
 
@@ -527,23 +534,123 @@ mod tests {
         expect_that!(said.get(..6), eq(expected.get(..6)));
     }
 
+    /// The names in the diagram leave each other their room: a long one of the computer is cut, and is whole
+    /// in the section below, and the address of a JetKVM whose computer has no name is between the two others.
+    #[gtest]
+    fn a_long_name_leaves_the_others_their_room() {
+        let start = Instant::now();
+        let mut snapshot = preview::snapshot(State::ThroughJetkvm, start);
+        let mut look = |computer: Option<&str>, address: &str, names: [&str; 3], are_cut| {
+            snapshot.computer = computer.map(Into::into);
+            snapshot.address = address.into();
+            let shapes = shapes_in(&mut View::new(), &snapshot, start + preview::HISTORY);
+            // Each text that says this, from the top, of which the diagram has the first
+            let texts = |said: &str| {
+                let texts = shapes.iter().filter_map(|shape| match &shape.shape {
+                    Shape::Text(text) if text.galley.text() == said => {
+                        Some((text.visual_bounding_rect(), text.galley.elided))
+                    }
+                    _ => None,
+                });
+                let mut texts: Vec<_> = texts.collect();
+                texts.sort_by(|(one, _), (other, _)| one.top().total_cmp(&other.top()));
+                texts
+            };
+            let mut before = MARGIN - 4.0;
+            for (name, is_cut) in names.into_iter().zip(are_cut) {
+                let texts = texts(name);
+                expect_that!(texts.first(), some(anything()), "{name}");
+                if let Some((place, elided)) = texts.first() {
+                    expect_that!(place.left(), gt(before + 3.0), "{name}");
+                    expect_that!(*elided, eq(is_cut), "{name}");
+                    before = place.right();
+                }
+            }
+            expect_that!(before, lt(312.0 - MARGIN + 1.0));
+            let computer = texts(names[0]);
+            expect_that!(computer.last(), some((anything(), eq(&false))));
+        };
+        let here = crate::side::diagram::HERE;
+        for (name, is_cut) in [
+            ("lab.east", false),
+            ("192.0.2.21", false),
+            ("build-server-frankfurt", true),
+        ] {
+            let names = [name, "JetKVM", here];
+            look(Some(name), "192.0.2.50", names, [is_cut, false, false]);
+        }
+        for (address, is_cut) in [
+            ("192.0.2.50", false),
+            ("192.0.2.150:8080", false),
+            ("jetkvm-in-the-basement.example.internal", true),
+        ] {
+            let names = ["Computer", address, here];
+            look(None, address, names, [false, is_cut, false]);
+        }
+    }
+
+    /// What follows Tailscale's way hears of each change to the first tab and from it, and of no other.
+    #[gtest]
+    fn only_the_first_tab_is_looked_at_for_the_way() {
+        let start = Instant::now();
+        let snapshot = preview::snapshot(State::Normal, start);
+        let context = egui::Context::default();
+        crate::side::theme::dress(&context);
+        let mut view = View::new();
+        let mut heard = Vec::new();
+        let click = |at| {
+            [true, false].map(|pressed| Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            })
+        };
+        let [metrics, power, settings] = [60.0, 156.0, 250.0].map(|left| pos2(left, 22.0));
+        for at in [metrics, power, settings, metrics] {
+            for events in [vec![Event::PointerMoved(at)], click(at).to_vec()] {
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(312.0, 834.0))),
+                    events,
+                    ..RawInput::default()
+                };
+                let mut output = context.run_ui(input, |ui| {
+                    heard.extend(view.show(ui, &snapshot, start));
+                });
+                output.textures_delta.clear();
+            }
+        }
+        expect_that!(
+            heard,
+            elements_are![
+                matches_pattern!(Action::LookAtMetrics(eq(&false))),
+                matches_pattern!(Action::LookAtMetrics(eq(&true)))
+            ]
+        );
+    }
+
     /// What the tab says as of `now`.
     fn texts_of(snapshot: &Snapshot, tab: Tab, now: Instant) -> Vec<String> {
         texts_in(&mut View { tab, ..View::new() }, snapshot, now)
     }
 
     fn texts_in(view: &mut View, snapshot: &Snapshot, now: Instant) -> Vec<String> {
+        let shapes = shapes_in(view, snapshot, now);
+        shapes.iter().filter_map(text_in_sight).collect()
+    }
+
+    fn shapes_in(view: &mut View, snapshot: &Snapshot, now: Instant) -> Vec<ClippedShape> {
         let context = egui::Context::default();
         crate::side::theme::dress(&context);
         let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(312.0, 790.0))),
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(312.0, 834.0))),
             ..RawInput::default()
         };
         let mut output = context.run_ui(input, |ui| {
             view.show(ui, snapshot, now);
         });
         output.textures_delta.clear();
-        output.shapes.iter().filter_map(text_in_sight).collect()
+        output.shapes
     }
 
     fn text_in_sight(shape: &ClippedShape) -> Option<String> {

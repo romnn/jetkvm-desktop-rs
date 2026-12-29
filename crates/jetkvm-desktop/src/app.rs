@@ -5,6 +5,7 @@
 //! Every key release reaches the target regardless, so a key pressed before the focus
 //! moved is never left held there.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -40,21 +41,23 @@ use crate::input::ScrollAccumulator;
 use crate::keymap;
 use crate::machine::{Machine, Picked};
 use crate::measure::{self, Counts, Meter, Timing, milliseconds};
+use crate::network::Inquiry;
 use crate::notices::{Message, Notices};
 use crate::passes::Passes;
 use crate::pipeline::{DecoderOutput, Fate, PictureReport, ReadyFrame};
 use crate::question::{Dialog, Gate, Outcome, Password, Question, Work};
 use crate::reach::{Drag, Reach};
-use crate::route::Route;
+use crate::route::{Route, Whom};
 use crate::side::history::{History, Values};
+use crate::side::path::{Cable, Flow, Jetkvm, Link, Path, Standby};
 use crate::side::snapshot::{
-    Absence, Action, Snapshot, Stream, WayState, Ways, device_problem, may_wake,
+    self, Absence, Action, Picture, Snapshot, Stream, WayState, Ways, device_problem, may_wake,
 };
 use crate::side::theme::Palette;
 use crate::side::{Graphics, Next, Side, SideWindow};
 use crate::tv::Tv;
 use crate::ways::{ByWay, Preference, Way};
-use crate::{Hardware, Playback, Preferences, UserEvent, graphics, prompts};
+use crate::{Hardware, Playback, Preferences, UserEvent, WindowProxy, graphics, prompts};
 
 /// How long a redraw that has to wait for the GPU lets pass before it looks again.
 const GPU_POLL_INTERVAL: Duration = Duration::from_millis(1);
@@ -104,6 +107,8 @@ pub struct App {
     cursor: Cursor,
     /// The current session's statistics.
     statistics: Option<watch::Receiver<Option<Statistics>>>,
+    /// Asks for the network that the session goes over.
+    inquiry: Inquiry,
     /// What the device last reported of its video, as the window took it from there.
     video_state: VideoState,
     /// The rate of the target's video, as the device last reported it.
@@ -286,10 +291,11 @@ impl App {
             changes,
             settings_unsaved: None,
             microphone: Microphone::new(proxy.clone().into(), runtime.clone()),
+            inquiry: Inquiry::new(runtime.clone(), proxy.clone().into()),
             runtime,
             instance,
             proxy,
-            has_jetkvm: route.direct.is_some(),
+            has_jetkvm: route.direct.is_some() || route.main.whom == Whom::JetKvm,
             route,
             preference: watch::Sender::default(),
             statuses: ByWay {
@@ -504,14 +510,10 @@ impl App {
         );
     }
 
-    /// Returns what the viewer shows, or why it shows nothing.
-    fn stream(&self) -> Stream {
-        Stream::of(
-            self.shown_way(),
-            self.statuses.of(self.shown_way()),
-            &self.video_state,
-            self.picture.as_ref(),
-        )
+    /// Returns the picture that the viewer shows, or why it shows none.
+    fn presented(&self) -> Result<PictureReport, Absence> {
+        let status = self.statuses.of(self.shown_way());
+        snapshot::presented(status, &self.video_state, self.picture.as_ref())
     }
 
     /// Returns the way whose state the viewer shows and whose questions it asks: the one in use, or else
@@ -545,11 +547,52 @@ impl App {
         })
     }
 
+    /// Returns the way the picture takes, over the session in use.
+    fn path(&self) -> Path {
+        let Some(way) = self.way else {
+            let direct = self.route.direct.as_ref().map(|_| Way::Direct);
+            let ways = direct.into_iter().chain([Way::JetKvm]);
+            let wanted = ways.filter(|way| way.is_wanted(*self.preference.borrow()));
+            let statuses = wanted.map(|way| self.statuses.of(way));
+            return Path::without_session(self.has_jetkvm, statuses);
+        };
+        let jetkvm = self.has_jetkvm.then(|| match way {
+            Way::Direct => Jetkvm::Beside(Standby::of(&self.statuses.jetkvm)),
+            Way::JetKvm => Jetkvm::OnTheWay(Cable::of(&self.video_state)),
+        });
+        let link = Link::Connected {
+            network: self
+                .remote()
+                .and_then(|address| self.inquiry.answer(address)),
+            picture: if self.shown().is_some() {
+                Flow::Shown
+            } else if Absence::of(&self.video_state).is_some() {
+                Flow::Missing
+            } else {
+                Flow::Waiting
+            },
+            tv: self.tv.state().plays(),
+        };
+        Path { jetkvm, link }
+    }
+
+    /// Returns the address that the session in use runs to, once it has found one.
+    fn remote(&self) -> Option<IpAddr> {
+        self.statistics.as_ref()?.borrow().as_ref()?.remote
+    }
+
     /// Returns everything the side window shows, as of now.
     fn snapshot(&self) -> Snapshot {
+        let path = self.path();
+        let names_computer = !self.has_jetkvm || self.route.names_computer();
         Snapshot {
             history: self.history.clone(),
-            stream: self.stream(),
+            path,
+            stream: match self.presented() {
+                Ok(report) => Stream::Picture(Picture::of(path, &report, &self.video_state)),
+                Err(absence) => Stream::Absent(absence),
+            },
+            computer: names_computer.then(|| self.route.name.clone()),
             machine: self.machine.controls(),
             services: self
                 .session
@@ -572,7 +615,6 @@ impl App {
             decoder: self.shown().and_then(|picture| picture.backend),
             address: self.route.address(),
             has_jetkvm: self.has_jetkvm,
-            target_encodes: self.video_state.source == "guest",
             ways: self.ways(),
             device_problem: self
                 .hardware
@@ -603,7 +645,9 @@ impl App {
     }
 
     /// Brings the side window up to date, if it is open.
-    fn update_side(&self) {
+    fn update_side(&mut self) {
+        let sees_network = matches!(&self.side, Side::Open(side) if side.shows_metrics());
+        self.inquiry.follow(self.remote().filter(|_| sees_network));
         if let Side::Open(side) = &self.side {
             side.show(self.snapshot());
         }
@@ -664,6 +708,7 @@ impl App {
             }
             Side::Closing { side, .. } => Side::Closing { side, next },
         };
+        self.update_side();
     }
 
     /// Quits once the side window's thread has let go of its surface, which lives on the
@@ -1028,7 +1073,8 @@ impl App {
                 if let Status::Connected { failure } = self.statuses.of_mut(self.shown_way()) {
                     *failure = None;
                 }
-                self.update_side();
+                // Building what that shows must not hold up this picture.
+                WindowProxy::from(self.proxy.clone()).tell(UserEvent::SideOutdated);
             }
         }
         let now = Instant::now();
@@ -1036,7 +1082,7 @@ impl App {
             return;
         };
         // What the viewer asks has the window for itself, also where there is a picture on the other way.
-        let shows_picture = matches!(self.stream(), Stream::Picture(_)) && !self.is_asking();
+        let shows_picture = self.presented().is_ok() && !self.is_asking();
         let icon = output.platform_output.cursor_icon;
         if let Some(view) = self.view.as_mut() {
             let look = shows_picture.then(|| Look {
@@ -1253,6 +1299,11 @@ impl App {
     /// Carries out what the user did in the side window.
     fn act_on_side(&mut self, event_loop: &ActiveEventLoop, action: Action) {
         match action {
+            Action::LookAtMetrics(looks) => {
+                if let Side::Open(side) = &mut self.side {
+                    side.look_at_metrics(looks);
+                }
+            }
             Action::Scale(scaling) => {
                 self.scaling = scaling;
                 self.save(Settings {
@@ -1341,7 +1392,7 @@ impl App {
                 .password
                 .show(context, &gate, &palette)
                 .map(Choice::LogIn);
-        } else if let Stream::Absent(absence) = self.stream() {
+        } else if let Err(absence) = self.presented() {
             let offers = self.remedy().into_iter().chain(self.another_computer());
             choice = prompts::absence(context, &absence, offers, |offer| match offer {
                 Choice::Power(_) => "Press Power Button…",
@@ -1946,6 +1997,7 @@ impl App {
             UserEvent::Statistics => return self.take_statistics(),
             // The window that asked for the machine is gone.
             UserEvent::Search(_) | UserEvent::Forgotten => return,
+            UserEvent::SideOutdated => return self.update_side(),
             UserEvent::Session {
                 way,
                 session,
@@ -2055,6 +2107,9 @@ impl App {
                     self.close_side(Next::Nothing);
                 } else {
                     side.on_event(&event);
+                    if matches!(event, WindowEvent::Occluded(_)) {
+                        self.update_side();
+                    }
                 }
             }
             return;

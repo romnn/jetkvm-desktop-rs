@@ -20,7 +20,7 @@ use super::theme::{Face, Palette, mix};
 use super::view::{TEXT, View, write};
 
 /// The picture's size, in points.
-const SIZE: [u16; 2] = [1184, 802];
+const SIZE: [u16; 2] = [1184, 850];
 
 const RADIUS: u8 = 12;
 const TITLE_BAR: f32 = 34.0;
@@ -247,9 +247,10 @@ fn draw_the_hero() -> eyre::Result<()> {
     std::fs::create_dir_all(&directory)?;
     let gpu = Gpu::new(wgpu::Features::empty())?;
     let start = Instant::now();
-    let snapshot = snapshot(State::Normal, start);
+    let mut snapshot = snapshot(State::Normal, start);
+    snapshot.computer = Some("office".into());
     let viewer = Rect::from_min_size(pos2(16.0, 12.0), vec2(1040.0, 585.0 + TITLE_BAR));
-    let side = Rect::from_min_size(pos2(856.0, 62.0), vec2(312.0, 712.0));
+    let side = Rect::from_min_size(pos2(856.0, 36.0), vec2(312.0, 786.0));
     for (theme, desktop, name) in [
         (Theme::Light, LIGHT, "hero-light.png"),
         (Theme::Dark, DARK, "hero.png"),

@@ -1012,6 +1012,27 @@ mod tests {
         Ok(())
     }
 
+    /// The address of a JetKVM is no name of the computer behind it, however the user came to it.
+    #[gtest]
+    fn a_jetkvm_that_was_found_does_not_name_its_computer() -> eyre::Result<()> {
+        let data = tempfile::tempdir()?;
+        let config = Config::for_test(FILE, data.path())?;
+        let found = config.jetkvm_at("192.0.2.50".parse()?);
+        let typed = config.find("http://192.0.2.50/")?;
+        let beside = config.beside(typed.clone(), "studio".parse()?);
+        for (target, names_computer) in [
+            (found, false),
+            (typed, false),
+            (beside, true),
+            (config.find("office")?, true),
+            (config.find("http://homelab.local:8080/")?, true),
+        ] {
+            let route = target.route;
+            expect_that!(route.names_computer(), eq(names_computer), "{}", route.name);
+        }
+        Ok(())
+    }
+
     /// Computers that call themselves the same are several entries, each of which leads to its own.
     #[gtest]
     fn computers_with_one_name_stay_apart() -> eyre::Result<()> {

@@ -6,11 +6,13 @@
 
 pub mod canvas;
 mod counter;
+mod diagram;
 mod graph;
 #[cfg(test)]
 pub mod hero;
 pub mod history;
 mod metrics;
+pub mod path;
 mod power;
 #[cfg(test)]
 pub mod preview;
@@ -34,8 +36,8 @@ use self::worker::{Inbox, Worker};
 use crate::{UserEvent, graphics};
 
 const TITLE: &str = concat!(env!("CARGO_PKG_NAME"), " Statistics");
-const SIZE: LogicalSize<f64> = LogicalSize::new(312.0, 790.0);
-const LEAST_SIZE: LogicalSize<f64> = LogicalSize::new(312.0, 420.0);
+const SIZE: LogicalSize<f64> = LogicalSize::new(312.0, 834.0);
+const LEAST_SIZE: LogicalSize<f64> = LogicalSize::new(312.0, 418.0);
 
 /// What the viewer is drawn with, which the side window shares unless it is OpenGL.
 pub struct Graphics<'a> {
@@ -69,6 +71,10 @@ pub struct SideWindow {
     window: Arc<Window>,
     input: egui_winit::State,
     inbox: Arc<Inbox>,
+    /// Whether it has its Metrics tab open, with which it begins.
+    is_on_metrics: bool,
+    /// Whether nothing of it is on the screen, where the platform says so.
+    is_occluded: bool,
 }
 
 impl SideWindow {
@@ -134,6 +140,8 @@ impl SideWindow {
             window,
             input,
             inbox,
+            is_on_metrics: true,
+            is_occluded: false,
         };
         side.hand_over_input();
         Ok(side)
@@ -141,6 +149,17 @@ impl SideWindow {
 
     pub fn id(&self) -> WindowId {
         self.window.id()
+    }
+
+    pub fn look_at_metrics(&mut self, is_on_metrics: bool) {
+        self.is_on_metrics = is_on_metrics;
+    }
+
+    /// Whether the user can see the Metrics tab, as far as the system tells.
+    ///
+    /// Some do not tell of a window that is hidden, such as Wayland and Windows, and it counts as seen there.
+    pub fn shows_metrics(&self) -> bool {
+        self.is_on_metrics && !self.is_occluded
     }
 
     pub fn show(&self, snapshot: Snapshot) {
@@ -173,6 +192,7 @@ impl SideWindow {
     pub fn on_event(&mut self, event: &WindowEvent) {
         match event {
             WindowEvent::Resized(size) => self.inbox.put_size(*size),
+            WindowEvent::Occluded(is_occluded) => self.is_occluded = *is_occluded,
             WindowEvent::RedrawRequested => {
                 if self.inbox.take_redraw() {
                     self.window.request_redraw();

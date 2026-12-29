@@ -10,6 +10,7 @@ use jetkvm_desktop_client::system_state::Feed;
 use jetkvm_desktop_video::{FrameSize, Scaling, TooLarge};
 
 use super::history::History;
+use super::path::{Cable, Jetkvm, Path};
 use crate::audio::AudioStatus;
 use crate::audio::microphone::{MicrophoneId, MicrophoneView};
 use crate::connection::{Status, Why};
@@ -48,8 +49,10 @@ pub struct Snapshot {
     pub has_jetkvm: bool,
     /// The two ways to the target, where there are two.
     pub ways: Option<Ways>,
-    /// Whether OS Services on the target captures and encodes the picture, not the JetKVM.
-    pub target_encodes: bool,
+    /// What the user calls the computer, unless they know only its JetKVM.
+    pub computer: Option<String>,
+    /// The way its picture takes.
+    pub path: Path,
     /// Why the JetKVM's own numbers are missing, if they are.
     pub device_problem: Option<String>,
     /// What may bring the session to a faster path.
@@ -94,10 +97,6 @@ pub enum Stream {
 /// The target's picture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Picture {
-    /// Whether the JetKVM captures it from HDMI, rather than OS Services on the target.
-    pub from_hdmi: bool,
-    /// Whether the JetKVM passes it on from OS Services, and does not say how long that takes.
-    pub passed_on: bool,
     /// Its size and source in short, such as `4K via OS Services`.
     pub name: String,
     /// Its size, rate and codec.
@@ -117,7 +116,7 @@ impl Absence {
         match source.error.as_deref()? {
             "no_signal" => Some(Self {
                 headline: "No signal",
-                text: "The target is not sending video. A key or a mouse move may wake it.".into(),
+                text: "A key or a mouse move may wake it.".into(),
             }),
             error if !source.ready => Some(Self {
                 headline: "No picture",
@@ -163,6 +162,8 @@ pub enum Action {
     /// Ends the stream on the TV.
     StopTv,
     ForgetTvs,
+    /// Shows the Metrics tab, or no longer does.
+    LookAtMetrics(bool),
     /// Asks for confirmation of a power action.
     Ask(Offer),
     /// Answers the confirmation of this ID.
@@ -207,11 +208,11 @@ impl WayState {
             Status::Connecting { failure: None } => state("Connecting"),
             Status::Connected { failure: None } => state("Waiting for a picture"),
             Status::Connecting {
-                failure: Some(reason),
-            } => with_problem("Reconnecting", reason),
+                failure: Some(setback),
+            } => with_problem("Reconnecting", &setback.reason),
             Status::Connected {
-                failure: Some(reason),
-            } => with_problem("Waiting for a picture", reason),
+                failure: Some(setback),
+            } => with_problem("Waiting for a picture", &setback.reason),
             Status::Asking(_) => state("Waiting for you"),
             Status::Stopped { why, reconnect } => {
                 let stopped = match why {
@@ -246,62 +247,59 @@ impl WayState {
     }
 }
 
-impl Stream {
-    /// Tells what the viewer shows from the `way` in use and its connection's `status`, what the
-    /// device reports of its video in `source`, and what came of the newest `picture` in this
-    /// session, if any.
-    pub fn of(
-        way: Way,
-        status: &Status,
-        source: &VideoState,
-        picture: Option<&Result<PictureReport, TooLarge>>,
-    ) -> Self {
-        let absent = |headline, text: &str| {
-            Self::Absent(Absence {
-                headline,
-                text: text.to_owned(),
-            })
-        };
-        let after_failure = |reason: &str| absent("Reconnecting", &sentence(reason));
-        match status {
-            Status::Connecting { failure: None } => absent("Connecting", "Waiting for an answer."),
-            Status::Connecting {
-                failure: Some(reason),
-            } => after_failure(reason),
-            Status::Asking(_) => absent("Connecting", "Waiting for your answer."),
-            Status::Stopped { why, .. } => match why {
-                Why::Failed(reason) => absent("Disconnected", &sentence(reason)),
-                Why::NotPaired => absent(
-                    "Not paired",
-                    "To connect, it takes a code from the computer.",
-                ),
-                Why::AnotherKey => absent("Disconnected", "Something else may answer there."),
-                Why::Occupied { by } => absent("Disconnected", &format!("{by} is connected.")),
-                Why::TakenOver { by: Some(by) } => {
-                    absent("Disconnected", &format!("{by} took over."))
-                }
-                Why::TakenOver { by: None } => absent("Disconnected", "Another client took over."),
-            },
-            Status::PasswordRequired { .. } => absent("Locked", "The JetKVM requires a password."),
-            Status::Connected { failure } => match (Absence::of(source), picture, failure) {
-                (Some(absence), _, _) => Self::Absent(absence),
-                (None, Some(Ok(picture)), _) => Self::Picture(Picture::of(way, picture, source)),
-                (None, Some(Err(too_large)), _) => {
-                    let reason = sentence(&too_large.to_string());
-                    let text = format!("{reason} Choose a lower resolution on the target.");
-                    absent("No picture", &text)
-                }
-                (None, None, Some(reason)) => after_failure(reason),
-                (None, None, None) => absent("Connected", "Waiting for a picture."),
-            },
-        }
+/// Returns the picture that the viewer shows, or why it shows none.
+///
+/// It follows from the `status` of the connection that it shows, what the device reports of its video in
+/// `source`, and what came of the newest `picture` in this session, if any.
+/// The viewer asks this with every picture that it draws.
+pub fn presented(
+    status: &Status,
+    source: &VideoState,
+    picture: Option<&Result<PictureReport, TooLarge>>,
+) -> Result<PictureReport, Absence> {
+    let absent = |headline, text: &str| {
+        Err(Absence {
+            headline,
+            text: text.to_owned(),
+        })
+    };
+    let after_failure = |reason: &str| absent("Reconnecting", &sentence(reason));
+    match status {
+        Status::Connecting { failure: None } => absent("Connecting", "Waiting for an answer."),
+        Status::Connecting {
+            failure: Some(setback),
+        } => after_failure(&setback.reason),
+        Status::Asking(_) => absent("Connecting", "Waiting for your answer."),
+        Status::Stopped { why, .. } => match why {
+            Why::Failed(reason) => absent("Disconnected", &sentence(reason)),
+            Why::NotPaired => absent(
+                "Not paired",
+                "To connect, it takes a code from the computer.",
+            ),
+            Why::AnotherKey => absent("Disconnected", "Something else may answer there."),
+            Why::Occupied { by } => absent("Disconnected", &format!("{by} is connected.")),
+            Why::TakenOver { by: Some(by) } => absent("Disconnected", &format!("{by} took over.")),
+            Why::TakenOver { by: None } => absent("Disconnected", "Another client took over."),
+        },
+        Status::PasswordRequired { .. } => absent("Locked", "The JetKVM requires a password."),
+        Status::Connected { failure } => match (Absence::of(source), picture, failure) {
+            (Some(absence), _, _) => Err(absence),
+            (None, Some(Ok(picture)), _) => Ok(*picture),
+            (None, Some(Err(too_large)), _) => {
+                let reason = sentence(&too_large.to_string());
+                let text = format!("{reason} Choose a lower resolution on the target.");
+                absent("No picture", &text)
+            }
+            (None, None, Some(setback)) => after_failure(&setback.reason),
+            (None, None, None) => absent("Connected", "Waiting for a picture."),
+        },
     }
 }
 
 impl Picture {
-    fn of(way: Way, report: &PictureReport, source: &VideoState) -> Self {
+    /// Names the picture of this `report` by the `path` it takes.
+    pub fn of(path: Path, report: &PictureReport, source: &VideoState) -> Self {
         let FrameSize { width, height } = report.size;
-        let from_hdmi = source.source != "guest";
         let size = match height {
             2160 => "4K".to_owned(),
             height => format!("{height}p"),
@@ -314,12 +312,11 @@ impl Picture {
             VideoCodec::H265 => ", H.265",
         });
         Self {
-            from_hdmi,
-            passed_on: way == Way::JetKvm && !from_hdmi,
-            name: match way {
-                Way::Direct => format!("{size} direct"),
-                Way::JetKvm if from_hdmi => format!("{size} via HDMI"),
-                Way::JetKvm => format!("{size} via OS Services"),
+            name: match path.jetkvm {
+                None | Some(Jetkvm::Beside(_)) => format!("{size} direct"),
+                Some(Jetkvm::OnTheWay(Some(Cable::Hdmi))) => format!("{size} via HDMI"),
+                Some(Jetkvm::OnTheWay(Some(Cable::Usb))) => format!("{size} via OS Services"),
+                Some(Jetkvm::OnTheWay(None)) => format!("{size} via JetKVM"),
             },
             format: format!("{width} × {height}{rate}{codec}"),
         }
@@ -357,6 +354,7 @@ pub fn capitalized(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::path::{Flow, Link, Standby};
     use super::*;
     use crate::reach::Reach;
     use googletest::prelude::*;
@@ -384,36 +382,38 @@ mod tests {
         }
     }
 
-    /// The picture is named by its size and who captures it.
+    /// Returns the path to the viewer with this `jetkvm`.
+    fn path(jetkvm: Option<Jetkvm>) -> Path {
+        Path {
+            jetkvm,
+            link: Link::Connected {
+                network: None,
+                picture: Flow::Shown,
+                tv: false,
+            },
+        }
+    }
+
+    /// The picture is named by its size and the way it takes.
     #[gtest]
-    fn a_picture_names_its_source() {
-        let hdmi = source("physical", None);
-        expect_that!(
-            Stream::of(
-                Way::JetKvm,
-                &CONNECTED,
-                &hdmi,
-                Some(&Ok(report(1920, 1080)))
+    fn a_picture_names_its_way() {
+        for (jetkvm, name) in [
+            (None, "4K direct"),
+            (Some(Jetkvm::Beside(Standby::Ready)), "4K direct"),
+            (Some(Jetkvm::OnTheWay(Some(Cable::Hdmi))), "4K via HDMI"),
+            (
+                Some(Jetkvm::OnTheWay(Some(Cable::Usb))),
+                "4K via OS Services",
             ),
-            eq(&Stream::Picture(Picture {
-                from_hdmi: true,
-                passed_on: false,
-                name: "1080p via HDMI".into(),
-                format: "1920 × 1080, 60 Hz, H.265".into(),
-            }))
-        );
-        let guest = source("guest", None);
-        for (way, name, passed_on) in [
-            (Way::JetKvm, "4K via OS Services", true),
-            (Way::Direct, "4K direct", false),
+            (Some(Jetkvm::OnTheWay(None)), "4K via JetKVM"),
         ] {
+            let video = source("physical", None);
             expect_that!(
-                Stream::of(way, &CONNECTED, &guest, Some(&Ok(report(3840, 2160)))),
-                matches_pattern!(Stream::Picture(matches_pattern!(Picture {
-                    passed_on: eq(&passed_on),
-                    name: eq(name),
-                    ..
-                })))
+                Picture::of(path(jetkvm), &report(3840, 2160), &video),
+                eq(&Picture {
+                    name: name.into(),
+                    format: "3840 × 2160, 60 Hz, H.265".into(),
+                })
             );
         }
     }
@@ -426,7 +426,7 @@ mod tests {
             fps: 0.0,
             ..source("guest", None)
         };
-        let picture = Picture::of(Way::JetKvm, &report(1920, 1080), &guest);
+        let picture = Picture::of(path(None), &report(1920, 1080), &guest);
         expect_that!(picture.format, eq("1920 × 1080, H.265"));
     }
 
@@ -436,7 +436,7 @@ mod tests {
     fn a_way_says_whether_it_is_ready() {
         use Preference::{Automatic, JetKvm};
         let refused = Status::Connecting {
-            failure: Some("connection refused".into()),
+            failure: Some("connection refused".to_owned().into()),
         };
         let locked = Status::PasswordRequired {
             reason: Some("wrong password".into()),
@@ -528,14 +528,9 @@ mod tests {
     #[gtest]
     fn what_went_wrong_wins_over_the_last_picture() {
         let last = Ok(report(1920, 1080));
-        let headline = |status: &Status, source: &VideoState, picture| match Stream::of(
-            Way::JetKvm,
-            status,
-            source,
-            picture,
-        ) {
-            Stream::Absent(absence) => format!("{}: {}", absence.headline, absence.text),
-            Stream::Picture(picture) => picture.name,
+        let headline = |status: &Status, source: &VideoState, picture| {
+            let absence = presented(status, source, picture).err();
+            absence.map(|absence| format!("{}: {}", absence.headline, absence.text))
         };
         let live = source("physical", None);
         expect_that!(
@@ -544,11 +539,11 @@ mod tests {
                 &source("physical", Some("no_signal")),
                 Some(&last)
             ),
-            eq("No signal: The target is not sending video. A key or a mouse move may wake it.")
+            some(eq("No signal: A key or a mouse move may wake it."))
         );
         expect_that!(
             headline(&CONNECTED, &live, None),
-            eq("Connected: Waiting for a picture.")
+            some(eq("Connected: Waiting for a picture."))
         );
         let too_large = Err(TooLarge {
             size: FrameSize {
@@ -559,10 +554,10 @@ mod tests {
         });
         expect_that!(
             headline(&CONNECTED, &live, Some(&too_large)),
-            eq(
+            some(eq(
                 "No picture: The picture has 10240 × 1440 pixels, and at most 8192 × 8192 \
                  can be drawn here. Choose a lower resolution on the target."
-            )
+            ))
         );
         let taken = Status::Stopped {
             why: Why::Failed("another client took over the device".into()),
@@ -570,7 +565,7 @@ mod tests {
         };
         expect_that!(
             headline(&taken, &live, Some(&last)),
-            eq("Disconnected: Another client took over the device.")
+            some(eq("Disconnected: Another client took over the device."))
         );
     }
 }

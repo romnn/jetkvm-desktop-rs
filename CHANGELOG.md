@@ -18,6 +18,8 @@
   a picture, as a part of the latency and with a graph of its own, directly and through a JetKVM.
   It takes an OS Services there that is newer than 1.0.0.
   Where the time is unknown, as for a picture from HDMI, the side window now says so.
+- **The way of the picture:** the side window draws which way it takes, directly or through a JetKVM with HDMI or
+  USB, over the local network or over Tailscale, there also whether through the internet or a relay.
 
 ## v1.0.0
 

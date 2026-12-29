@@ -1,19 +1,22 @@
-//! The Metrics tab: the latency and where it comes from, then the target, the JetKVM, the network
-//! and this client.
+//! The Metrics tab: the latency, the way the picture takes and where the latency comes from, then the
+//! other computer, the JetKVM, the network and this computer.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use egui::text::{LayoutJob, TextWrapping};
 use egui::{
     Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
 
 use super::counter::Counter;
+use super::diagram::{self, Diagram, Scene};
 use super::graph;
 use super::history::{CALM, History, LAG, Metric, SPAN, Values};
-use super::snapshot::{Picture, Snapshot, Stream};
+use super::path::{Cable, Encoder, Jetkvm, Path};
+use super::snapshot::{Snapshot, Stream};
 use super::theme::{Face, Palette, ink_on, mix};
-use super::view::{MARGIN, SMALL, TEXT, write, write_dotted, write_number};
+use super::view::{MARGIN, SMALL, TEXT, write, write_dotted, write_job, write_number};
 use crate::audio::microphone::Light;
 use crate::measure::Latency;
 
@@ -33,19 +36,20 @@ const FADE: f32 = 0.4;
 const LATENCY_TOP: f64 = 28.0;
 
 const LATENCY_MIN_HEIGHT: f32 = 78.0;
-const GRAPH_MIN_HEIGHT: f32 = 30.0;
+const GRAPH_MIN_HEIGHT: f32 = 24.0;
 
 // Everything else has a fixed height, and the graphs share what the window has left.
 const HERO: f32 = 110.0;
+const PATH: f32 = 104.0;
 const BAR: f32 = 64.0;
 const LATENCY_MARGIN: f32 = 14.0;
-const SECTION: f32 = 82.0;
+const SECTION: f32 = 77.0;
 
 /// The least width of a part of the bar, which holds its number, and the gap between two.
 const PART_MIN_WIDTH: f32 = 44.0;
 const PART_GAP: f32 = 2.0;
 
-/// What the Target section says while the pictures do not say how long they took there.
+/// What the section of the other computer says while the pictures do not say how long they took there.
 ///
 /// That is so with OS Services 1.0.0 and with a later one that cannot tell, which look the same
 /// from here.
@@ -95,46 +99,41 @@ static PARTS: [Part; 3] = [
 ];
 
 struct Section {
-    name: &'static str,
+    owner: Owner,
     /// Its numbers, the first of them as a graph while none is in trouble.
     metrics: &'static [Metric],
-    owner: Owner,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Owner {
-    Target,
+    Computer,
     Device,
     Network,
-    Client,
+    Viewer,
 }
 
-/// The sections of the tab, those of the target and the JetKVM only where these have numbers.
+/// The sections of the tab, those of the computer and the JetKVM only where these have numbers.
 const SECTIONS: [Section; 4] = [
     Section {
-        name: "Target",
+        owner: Owner::Computer,
         metrics: &[Metric::Encode],
-        owner: Owner::Target,
     },
     Section {
-        name: "JetKVM",
-        metrics: &[Metric::Load, Metric::Temperature, Metric::Memory],
         owner: Owner::Device,
+        metrics: &[Metric::Load, Metric::Temperature, Metric::Memory],
     },
     Section {
-        name: "Network",
+        owner: Owner::Network,
         metrics: &[
             Metric::Bitrate,
             Metric::RoundTrip,
             Metric::Jitter,
             Metric::Loss,
         ],
-        owner: Owner::Network,
     },
     Section {
-        name: "Client",
+        owner: Owner::Viewer,
         metrics: &[Metric::Decode, Metric::Cpu, Metric::Dropped],
-        owner: Owner::Client,
     },
 ];
 
@@ -202,7 +201,8 @@ enum Number {
 pub struct Metrics {
     numbers: HashMap<Number, Counter>,
     /// The metric the user picked for a section's graph.
-    picked: HashMap<&'static str, Metric>,
+    picked: HashMap<Owner, Metric>,
+    diagram: Diagram,
 }
 
 /// One frame of the tab.
@@ -236,13 +236,14 @@ impl Metrics {
             shown: snapshot.history.latency(now, LAG..=LAG + SPAN),
         };
         let has = |section: &&Section| match section.owner {
-            Owner::Target => snapshot.target_encodes,
+            Owner::Computer => snapshot.path.encoder() == Some(Encoder::Computer),
             Owner::Device => snapshot.has_jetkvm,
-            Owner::Network | Owner::Client => true,
+            Owner::Network | Owner::Viewer => true,
         };
         let sections: Vec<_> = SECTIONS.iter().filter(has).collect();
         let count: f32 = sections.iter().map(|_| 1.0).sum();
         let least = HERO
+            + PATH
             + BAR
             + LATENCY_MIN_HEIGHT
             + 2.0 * LATENCY_MARGIN
@@ -262,29 +263,50 @@ impl Metrics {
 
         let trouble = self.measure(&frame, &sections);
         self.hero(&frame, row(HERO), snapshot, trouble.as_ref());
+        let path = row(PATH);
+        let path = Rect::from_min_size(
+            path.min + vec2(MARGIN, 26.0),
+            vec2(width - 2.0 * MARGIN, diagram::HEIGHT),
+        );
+        let scene = Scene {
+            path: snapshot.path,
+            computer: snapshot.computer.as_deref(),
+            address: &snapshot.address,
+            trouble: trouble.as_ref().and_then(|trouble| trouble.part),
+            is_hot: trouble.as_ref().is_some_and(|trouble| trouble.is_hot),
+            palette,
+        };
+        self.diagram.show(frame.ui, path, &scene, now);
         let parts = layers(&frame, trouble.as_ref());
         self.bar(&frame, row(BAR), &parts);
         row(LATENCY_MARGIN);
         latency_graph(&frame, row(LATENCY_MIN_HEIGHT + 5.0 * share), &parts);
         row(LATENCY_MARGIN);
-        let from_hdmi = matches!(&snapshot.stream, Stream::Picture(picture) if picture.from_hdmi);
+        let encoder = snapshot.path.encoder();
+        let jetkvm_works = snapshot.path.is_shown() && encoder == Some(Encoder::Jetkvm);
         let encode_unknown = frame.live.is_some_and(|latency| latency.encode.is_none());
         for section in sections {
             let rect = row(SECTION + GRAPH_MIN_HEIGHT + share);
             let color = match section.owner {
                 // The JetKVM has a color of its own only while it works on the picture.
-                Owner::Device if !from_hdmi => palette.quiet,
-                Owner::Target | Owner::Device => palette.encode,
+                Owner::Device if !jetkvm_works => palette.quiet,
+                Owner::Computer | Owner::Device => palette.encode,
                 Owner::Network => palette.network,
-                Owner::Client => palette.client,
+                Owner::Viewer => palette.client,
             };
             let problem = match section.owner {
-                Owner::Target => encode_unknown.then_some(ENCODE_UNKNOWN),
+                Owner::Computer => encode_unknown.then_some(ENCODE_UNKNOWN),
                 Owner::Device => snapshot.device_problem.as_deref(),
                 Owner::Network => snapshot.network_hint,
-                Owner::Client => None,
+                Owner::Viewer => None,
             };
-            self.section(&mut frame, rect, section, color, problem);
+            let name = match section.owner {
+                Owner::Computer => snapshot.computer.as_deref().unwrap_or(diagram::UNNAMED),
+                Owner::Device => "JetKVM",
+                Owner::Network => "Network",
+                Owner::Viewer => diagram::HERE,
+            };
+            self.section(&mut frame, rect, section, name, color, problem);
         }
     }
 
@@ -331,11 +353,13 @@ impl Metrics {
             return Some(Trouble {
                 text: "High JetKVM temperature",
                 part: culprit(&recent).map(|part| part.metric),
+                is_hot: true,
             });
         }
         culprit(&recent).map(|part| Trouble {
             text: part.trouble,
             part: Some(part.metric),
+            is_hot: false,
         })
     }
 
@@ -379,7 +403,7 @@ impl Metrics {
                     TEXT,
                     palette.quiet,
                 );
-                self.latency(frame, pos2(left, rect.top()), picture);
+                self.latency(frame, pos2(left, rect.top()), snapshot.path);
                 match trouble {
                     Some(trouble) => line(verdict, trouble.text, palette.trouble_ink),
                     None => line(verdict, "Normal", palette.ink),
@@ -396,12 +420,12 @@ impl Metrics {
                     34.0,
                     palette.ink,
                 );
-                let mut job = egui::text::LayoutJob::single_section(
+                let mut job = LayoutJob::single_section(
                     absence.text.clone(),
                     Face::Regular.format(TEXT, palette.ink),
                 );
                 // The viewer shows a long reason whole.
-                job.wrap = egui::text::TextWrapping::truncate_at_width(right - left);
+                job.wrap = TextWrapping::truncate_at_width(right - left);
                 let galley = ui.painter().layout_job(job);
                 ui.painter()
                     .galley(pos2(left, verdict), galley, palette.ink);
@@ -424,7 +448,7 @@ impl Metrics {
     }
 
     /// The latency in large with its unit, and which part of the way is not in it, below `top_left`.
-    fn latency(&self, frame: &Frame<'_>, top_left: Pos2, picture: &Picture) {
+    fn latency(&self, frame: &Frame<'_>, top_left: Pos2, path: Path) {
         let Frame { ui, palette, .. } = frame;
         let counts_encode = frame.live.map(|latency| latency.encode.is_some());
         let number = Number::Latency {
@@ -453,7 +477,7 @@ impl Metrics {
             ui,
             pos2(unit.right() + 6.0, top_left.y + 82.0),
             Align2::LEFT_BOTTOM,
-            left_out(counts_encode, picture),
+            left_out(counts_encode, path),
             Face::Regular,
             TEXT,
             palette.quiet,
@@ -463,7 +487,7 @@ impl Metrics {
     /// The frames shown, of those the target's picture has where that is known, right-aligned at
     /// `position`.
     fn frames(&self, ui: &Ui, position: egui::Pos2, palette: &Palette) {
-        let mut job = egui::text::LayoutJob::default();
+        let mut job = LayoutJob::default();
         let number = Face::Number.format(TEXT, palette.quiet);
         let word = Face::Regular.format(TEXT, palette.quiet);
         let (shown, _) = self.text(Number::Live(Metric::Shown), "");
@@ -509,19 +533,27 @@ impl Metrics {
         let segment = |left: f32, width: f32| {
             Rect::from_min_size(pos2(left, bar.top()), vec2(width, bar.height()))
         };
+        let write_share = |segment: Rect, number: &str, unit, ink| {
+            let mut job = LayoutJob::default();
+            job.append(number, 0.0, Face::MediumNumber.format(SMALL, ink));
+            job.append(unit, 0.0, Face::Medium.format(SMALL, ink));
+            write_job(ui, segment.center(), Align2::CENTER_CENTER, job);
+        };
         let mut left = bar.left();
+        let encode = parts
+            .iter()
+            .find(|layer| layer.part.metric == Metric::Encode)
+            .map_or(palette.quiet, |layer| layer.color);
         if unknown {
             let segment = segment(left, PART_MIN_WIDTH);
             left += PART_MIN_WIDTH + PART_GAP;
             ui.painter().rect_stroke(
                 segment,
                 corners(true, false),
-                Stroke::new(1.0, palette.quiet),
+                Stroke::new(1.0, encode),
                 StrokeKind::Inside,
             );
-            let number = ("?".to_owned(), "");
-            let center = Align2::CENTER_CENTER;
-            write_number(ui, segment.center(), center, number, SMALL, palette.quiet);
+            write_share(segment, "?", "", palette.quiet);
         }
         let gaps: f32 = split.iter().skip(1).map(|_| PART_GAP).sum();
         let averages: Vec<_> = split.iter().map(|(_, average)| *average).collect();
@@ -531,17 +563,11 @@ impl Metrics {
             left += width + PART_GAP;
             let corners = corners(index == 0 && !unknown, index + 1 == split.len());
             ui.painter().rect_filled(segment, corners, *color);
-            write_number(
-                ui,
-                segment.center(),
-                Align2::CENTER_CENTER,
-                self.text(Number::Average(part.metric), " ms"),
-                SMALL,
-                ink_on(*color),
-            );
+            let (number, unit) = self.text(Number::Average(part.metric), " ms");
+            write_share(segment, &number, unit, ink_on(*color));
         }
 
-        let unknown = unknown.then_some(("Encode unknown", palette.quiet));
+        let unknown = unknown.then_some(("Encode unknown", encode));
         let known = split
             .iter()
             .map(|(layer, _)| (layer.part.name, layer.color));
@@ -575,25 +601,23 @@ impl Metrics {
         frame: &mut Frame<'_>,
         rect: Rect,
         section: &Section,
+        name: &str,
         color: Color32,
         problem: Option<&str>,
     ) {
         let Frame { ui, palette, .. } = frame;
         let left = rect.left() + MARGIN;
-        write(
-            ui,
-            pos2(left, rect.top() + 16.0),
-            Align2::LEFT_TOP,
-            section.name,
-            Face::Medium,
-            TEXT,
-            palette.ink,
-        );
+        let mut job =
+            LayoutJob::single_section(name.to_owned(), Face::Medium.format(TEXT, palette.ink));
+        job.wrap = TextWrapping::truncate_at_width(rect.width() - 2.0 * MARGIN);
+        let galley = ui.painter().layout_job(job);
+        ui.painter()
+            .galley(pos2(left, rect.top() + 14.0), galley, palette.ink);
         // The JetKVM has no numbers while it has a problem.
         if let Some(problem) = problem.filter(|_| section.owner == Owner::Device) {
             write(
                 ui,
-                pos2(left, rect.top() + 40.0),
+                pos2(left, rect.top() + 37.0),
                 Align2::LEFT_TOP,
                 problem,
                 Face::Regular,
@@ -611,7 +635,7 @@ impl Metrics {
                     .and_then(Counter::goal),
             )
         };
-        let mut chosen = self.picked.get(section.name).copied().or_else(|| {
+        let mut chosen = self.picked.get(&section.owner).copied().or_else(|| {
             section
                 .metrics
                 .iter()
@@ -623,12 +647,12 @@ impl Metrics {
         let widths = [rect.width() - 2.0 * MARGIN - 196.0, 76.0, 76.0, 44.0];
         let mut column = left;
         for (&metric, width) in section.metrics.iter().zip(widths) {
-            let cell = Rect::from_min_size(pos2(column, rect.top() + 40.0), vec2(width, 33.0));
+            let cell = Rect::from_min_size(pos2(column, rect.top() + 37.0), vec2(width, 33.0));
             column += width;
             let Scale { name, unit, .. } = scale(metric);
-            let response = ui.interact(cell, Id::unique((section.name, name)), Sense::click());
+            let response = ui.interact(cell, Id::unique((section.owner, name)), Sense::click());
             if response.clicked() {
-                self.picked.insert(section.name, metric);
+                self.picked.insert(section.owner, metric);
                 chosen = Some(metric);
             }
             let ink = if chosen == Some(metric) || response.hovered() {
@@ -658,7 +682,7 @@ impl Metrics {
                 },
             );
         }
-        let graph = Rect::from_min_max(pos2(rect.left(), rect.top() + 81.0), rect.max);
+        let graph = Rect::from_min_max(pos2(rect.left(), rect.top() + SECTION), rect.max);
         if let Some(problem) = problem {
             let font = Face::Regular.format(SMALL, palette.ink).font_id;
             let width = rect.width() - 2.0 * MARGIN;
@@ -667,7 +691,7 @@ impl Metrics {
             painter.galley(pos2(left, graph.top()), text, palette.ink);
         } else if let Some(metric) = chosen {
             let trouble = in_trouble(metric);
-            metric_graph(frame, graph, section.name, metric, color, trouble);
+            metric_graph(frame, graph, section.owner, metric, color, trouble);
         }
     }
 }
@@ -676,11 +700,15 @@ impl Metrics {
 struct Trouble {
     text: &'static str,
     part: Option<Metric>,
+    /// Whether it is the JetKVM's temperature.
+    is_hot: bool,
 }
 
 /// What the latency leaves out, while there is one.
-fn left_out(counts_encode: Option<bool>, picture: &Picture) -> &'static str {
-    match (counts_encode, picture.passed_on) {
+fn left_out(counts_encode: Option<bool>, path: Path) -> &'static str {
+    // It passes the picture on, and does not say how long that takes.
+    let is_passed_on = path.jetkvm == Some(Jetkvm::OnTheWay(Some(Cable::Usb)));
+    match (counts_encode, is_passed_on) {
         (Some(true), true) => "+ JetKVM",
         (Some(false), true) => "+ encode + JetKVM",
         (Some(false), false) => "+ encode",
@@ -775,7 +803,7 @@ fn latency_graph(frame: &Frame<'_>, rect: Rect, parts: &[Layer]) {
 fn metric_graph(
     frame: &Frame<'_>,
     rect: Rect,
-    section: &'static str,
+    section: Owner,
     metric: Metric,
     color: Color32,
     trouble: bool,

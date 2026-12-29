@@ -19,6 +19,7 @@ mod keymap;
 mod machine;
 mod measure;
 mod message;
+mod network;
 mod notices;
 mod pairing;
 mod passes;
@@ -209,6 +210,8 @@ pub enum UserEvent {
     Microphone(audio::microphone::News),
     /// The current session has new statistics, which it holds.
     Statistics,
+    /// The side window has something else to show, which it learns apart from drawing a picture.
+    SideOutdated,
     /// The current session takes input from now on.
     InputReady,
     /// The current session ended, and none is in use.

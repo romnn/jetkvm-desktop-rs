@@ -140,7 +140,8 @@ pub async fn look_around(found: impl Fn(Machine)) {
         ask_all(candidates, LOCAL_PATIENCE, &found).await;
     };
     let tailnet = async {
-        let tailnet = Tailnet::list().await.unwrap_or_default();
+        let tailnet = tokio::time::timeout(LIST_PATIENCE, Tailnet::list()).await;
+        let tailnet = tailnet.ok().flatten().unwrap_or_default();
         let candidates = tailnet.online().flat_map(Peer::candidates);
         ask_all(candidates, PATIENCE, &found).await;
     };
@@ -345,50 +346,74 @@ fn around(address: Ipv4Addr, prefix: u8) -> impl Iterator<Item = Ipv4Addr> {
 /// What `tailscale status --json` says.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
-struct Tailnet {
+pub(crate) struct Tailnet {
     /// The other computers by their keys, `null` when there are none.
     peer: Option<BTreeMap<String, Peer>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
-struct Peer {
+pub(crate) struct Peer {
     /// Its full name in the DNS of the tailnet, with a dot at the end, empty without that DNS.
     #[serde(rename = "DNSName")]
     dns_name: String,
     #[serde(rename = "TailscaleIPs")]
     addresses: Option<Vec<IpAddr>>,
     online: bool,
+    /// Whether Tailscale sent it something in the last minutes.
+    pub(crate) active: bool,
+    /// Where Tailscale reaches it without a relay, empty while there is no such address.
+    #[serde(rename = "CurAddr")]
+    pub(crate) current_address: String,
+    /// The relay of Tailscale's that is nearest to it, whether or not that is in use.
+    pub(crate) relay: String,
+    /// The computer of the tailnet that passes on what is sent to it, empty without one.
+    #[serde(rename = "PeerRelay")]
+    pub(crate) forwarder: String,
 }
 
 impl Tailnet {
     /// Asks Tailscale; `None` without it, or while its service does not run.
-    async fn list() -> Option<Self> {
+    ///
+    /// Dropping the future ends its program, which has no time limit of its own.
+    pub(crate) async fn list() -> Option<Self> {
         for program in TAILSCALE {
             let mut command = Command::new(program);
             command.args(["status", "--json"]);
-            command.stdin(Stdio::null()).kill_on_drop(true);
+            command.stdin(Stdio::null()).stderr(Stdio::null());
+            command.stdout(Stdio::piped()).kill_on_drop(true);
+            // Without it, the app of macOS may open its window instead when a program starts it.
+            command.env("TAILSCALE_BE_CLI", "1");
             #[cfg(windows)]
             command.creation_flags(CREATE_NO_WINDOW);
-            match tokio::time::timeout(LIST_PATIENCE, command.output()).await {
-                Ok(Ok(output)) if output.status.success() => {
+            let output = async { command.spawn()?.wait_with_output().await };
+            match output.await {
+                Ok(output) if output.status.success() => {
                     return serde_json::from_slice(&output.stdout)
                         .inspect_err(|err| tracing::warn!(%err, "Tailscale's list was not read"))
                         .ok();
                 }
-                Ok(Ok(output)) => {
+                Ok(output) => {
                     tracing::debug!(program, status = %output.status, "Tailscale gave no list");
                 }
-                Ok(Err(err)) => tracing::debug!(program, %err, "Tailscale did not start"),
-                Err(_) => tracing::debug!(program, "Tailscale did not answer in time"),
+                Err(err) => tracing::debug!(program, %err, "Tailscale did not start"),
             }
         }
         None
     }
 
+    fn peers(&self) -> impl Iterator<Item = &Peer> {
+        self.peer.iter().flat_map(BTreeMap::values)
+    }
+
     fn online(&self) -> impl Iterator<Item = &Peer> {
-        let peers = self.peer.iter().flat_map(BTreeMap::values);
-        peers.filter(|peer| peer.online)
+        self.peers().filter(|peer| peer.online)
+    }
+
+    /// Returns the computer that has `address` itself, and not one that only leads there.
+    pub(crate) fn peer_at(&self, address: IpAddr) -> Option<&Peer> {
+        self.peers()
+            .find(|peer| peer.addresses.iter().flatten().any(|own| *own == address))
     }
 }
 

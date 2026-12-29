@@ -7,12 +7,14 @@ use color_eyre::eyre;
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Ui, pos2};
 use jetkvm_desktop_cast::{Failure, PinRequest, Playing, Stage, Status as TvStatus, Tv, TvError};
 use jetkvm_desktop_client::guest::{Progress, VideoRate};
+use jetkvm_desktop_client::network::{Network, Road};
 use jetkvm_desktop_client::power::{Extension, Power, WakeOnLanDevice};
 use jetkvm_desktop_client::state::GuestInput;
 use jetkvm_desktop_offscreen::{Gpu, Target};
 use jetkvm_desktop_video::Scaling;
 
 use super::history::{History, Values};
+use super::path::{Cable, Flow, Jetkvm, Link, Path as Way, Standby};
 use super::snapshot::{Absence, Picture, Snapshot, Stream, WayState, Ways};
 use super::theme;
 use super::view::View;
@@ -25,10 +27,10 @@ use crate::tv;
 use crate::ways::Preference;
 
 /// The side window's size, in points.
-const SIZE: [u16; 2] = [312, 790];
+const SIZE: [u16; 2] = [312, 834];
 
 /// The smallest size it can have.
-const LEAST_SIZE: [u16; 2] = [312, 420];
+const LEAST_SIZE: [u16; 2] = [312, 418];
 
 /// The pixels to a point.
 const SCALE: u8 = 2;
@@ -124,6 +126,131 @@ fn history(state: State, start: Instant) -> History {
     history
 }
 
+/// Connected over a tailnet and the internet, with a picture.
+const SHOWN: Link = connected(Some(Road::Internet), Flow::Shown);
+const HDMI: Option<Jetkvm> = Some(Jetkvm::OnTheWay(Some(Cable::Hdmi)));
+const USB: Option<Jetkvm> = Some(Jetkvm::OnTheWay(Some(Cable::Usb)));
+const UNKNOWN: Option<Jetkvm> = Some(Jetkvm::OnTheWay(None));
+const READY: Option<Jetkvm> = Some(Jetkvm::Beside(Standby::Ready));
+
+const fn connected(road: Option<Road>, picture: Flow) -> Link {
+    Link::Connected {
+        network: Some(Network::Tailscale(road)),
+        picture,
+        tv: false,
+    }
+}
+
+/// The way the picture takes in `state`.
+fn path(state: State) -> Way {
+    let (jetkvm, link) = match state {
+        State::ThroughJetkvm | State::OlderService => (USB, SHOWN),
+        State::Overheating => (HDMI, SHOWN),
+        State::Disconnected => (UNKNOWN, Link::Disconnected),
+        State::WithoutJetkvm => (None, SHOWN),
+        State::Normal
+        | State::SlowTarget
+        | State::SlowNetwork
+        | State::Late
+        | State::SlowClient => (READY, SHOWN),
+    };
+    Way { jetkvm, link }
+}
+
+/// Every other way that the diagram has a drawing for, with the state that has its measurements.
+fn paths(start: Instant) -> Vec<(&'static str, Snapshot)> {
+    use State::{Disconnected, Normal, OlderService, SlowNetwork, ThroughJetkvm, WithoutJetkvm};
+    let over = |network, tv| Link::Connected {
+        network: Some(network),
+        picture: Flow::Shown,
+        tv,
+    };
+    let (local, internet) = (Network::Local, Network::Tailscale(Some(Road::Internet)));
+    let beside = |standby| Some(Jetkvm::Beside(standby));
+    let shown = [
+        ("direct-local", WithoutJetkvm, None, over(local, false)),
+        (
+            "direct-unknown",
+            WithoutJetkvm,
+            None,
+            connected(None, Flow::Shown),
+        ),
+        (
+            "direct-other",
+            WithoutJetkvm,
+            None,
+            over(Network::Other, false),
+        ),
+        (
+            "direct-relay",
+            SlowNetwork,
+            READY,
+            connected(Some(Road::Relay), Flow::Shown),
+        ),
+        (
+            "direct-tailnet-local",
+            Normal,
+            READY,
+            connected(Some(Road::Local), Flow::Shown),
+        ),
+        ("direct-offline", Normal, beside(Standby::Offline), SHOWN),
+        ("direct-not-ready", Normal, beside(Standby::NotReady), SHOWN),
+        ("direct-tv", WithoutJetkvm, None, over(internet, true)),
+        ("standby-tv", Normal, READY, over(internet, true)),
+        ("hdmi", OlderService, HDMI, SHOWN),
+        ("hdmi-tv", OlderService, HDMI, over(internet, true)),
+        ("usb-tv", ThroughJetkvm, USB, over(local, true)),
+    ];
+    let shown = shown.map(|(what, state, jetkvm, link)| {
+        let mut snapshot = snapshot(state, start);
+        snapshot.path = Way { jetkvm, link };
+        if jetkvm == HDMI {
+            snapshot.stream = Stream::Picture(Picture {
+                name: "1080p via HDMI".into(),
+                format: "1920 × 1080, 60 Hz, H.264".into(),
+            });
+        }
+        (what, snapshot)
+    });
+    let missing = connected(Some(Road::Internet), Flow::Missing);
+    let waiting = connected(Some(Road::Internet), Flow::Waiting);
+    let connecting = ("Connecting", "Waiting for an answer.");
+    let ended = ("Disconnected", "Another client took over the device.");
+    let absent = [
+        ("connecting", None, Link::Connecting, connecting),
+        ("connecting-jetkvm", UNKNOWN, Link::Connecting, connecting),
+        ("disconnected-direct", None, Link::Disconnected, ended),
+        (
+            "no-signal",
+            HDMI,
+            missing,
+            ("No signal", "A key or a mouse move may wake it."),
+        ),
+        (
+            "screen-off",
+            READY,
+            missing,
+            ("No picture", "The screen is off."),
+        ),
+        (
+            "waiting",
+            UNKNOWN,
+            waiting,
+            ("Connected", "Waiting for a picture."),
+        ),
+    ];
+    let absent = absent.map(|(what, jetkvm, link, (headline, text))| {
+        let mut snapshot = snapshot(Disconnected, start);
+        snapshot.path = Way { jetkvm, link };
+        snapshot.stream = Stream::Absent(Absence {
+            headline,
+            text: text.into(),
+        });
+        (what, snapshot)
+    });
+    shown.into_iter().chain(absent).collect()
+}
+
 pub fn snapshot(state: State, start: Instant) -> Snapshot {
     let offers = Power {
         extension: Some(Extension::Atx),
@@ -139,8 +266,6 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         history: history(state, start),
         stream: if connected {
             Stream::Picture(Picture {
-                from_hdmi: state == State::Overheating,
-                passed_on: matches!(state, State::ThroughJetkvm | State::OlderService),
                 name: match state {
                     State::Overheating => "1080p via HDMI",
                     State::ThroughJetkvm | State::OlderService => "4K via OS Services",
@@ -186,7 +311,8 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         decoder: Some("vulkan"),
         address: "192.168.1.50".into(),
         has_jetkvm: state != State::WithoutJetkvm,
-        target_encodes: !matches!(state, State::Overheating | State::Disconnected),
+        computer: Some("workbench".into()),
+        path: path(state),
         ways: None,
         device_problem: None,
         network_hint: None,
@@ -462,6 +588,35 @@ fn draw_the_side_window() -> eyre::Result<()> {
         write("confirmation", &[], &with_question(&normal))?;
         write("without-jetkvm", &[], &computer)?;
         write("settings-without-jetkvm", &[pos2(215.0, 22.0)], &computer)?;
+    }
+    Ok(())
+}
+
+/// Writes the first tab with every way of the picture, light and dark, to `target/side-window`.
+#[test]
+#[ignore = "draws on a GPU, for a person to look at"]
+fn draw_the_paths() -> eyre::Result<()> {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/side-window");
+    std::fs::create_dir_all(&directory)?;
+    let gpu = Gpu::new(wgpu::Features::empty())?;
+    let start = Instant::now();
+    let mut long = snapshot(State::Normal, start);
+    long.computer = Some("build-server-frankfurt-02.example.internal".into());
+    let mut found = snapshot(State::Overheating, start);
+    found.computer = None;
+    for (theme, name) in [(egui::Theme::Light, "light"), (egui::Theme::Dark, "dark")] {
+        let write = |size, what: &str, snapshot: &Snapshot| {
+            let file = directory.join(format!("{name}-path-{what}.png"));
+            let mut view = View::new();
+            draw(&gpu, &file, size, theme, &[], |ui, elapsed| {
+                view.show(ui, snapshot, start + elapsed);
+            })
+        };
+        for (what, snapshot) in &paths(start) {
+            write(SIZE, what, snapshot)?;
+        }
+        write(LEAST_SIZE, "long-name", &long)?;
+        write(SIZE, "found", &found)?;
     }
     Ok(())
 }

@@ -599,7 +599,7 @@ mod tests {
             *request = PinRequest(number);
         }
         let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(312.0, 790.0))),
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(312.0, 834.0))),
             events: vec![egui::Event::Text(text.to_owned())],
             ..egui::RawInput::default()
         };
