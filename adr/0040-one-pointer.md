@@ -33,7 +33,11 @@ Only that arrow says where a click lands, as each click carries its position
 - **A pointer that is hidden there is hidden here until the hand moves.**
   So a program there can never take away what the user aims with.
 - **An unknown shape is the arrow.**
-- **winit comes from the `jetkvm` branch of the fork `romnn/winit`,** which is winit 0.30.13 with one fix.
+- **The shape has a pixel for each one of the display, also on a Retina display.**
+  macOS counts in points, so it gets the image with all its pixels and how many of them make a point, anew
+  whenever the window comes to another display.
+  Without that number, it would draw the image twice as large there.
+- **winit comes from the `jetkvm` branch of the fork `romnn/winit`,** which is winit 0.30.13 with fixes of our own.
   Under a Wayland compositor without the cursor-shape protocol, such as GNOME 46, winit drew the arrow in the
   size of the last shape, with its tip up to 58 pixels beside the place of the click.
 - **Nothing confirms from which picture on the pointer is gone.**
@@ -48,4 +52,3 @@ Only that arrow says where a click lands, as each click carries its position
 - What moves the pointer there, such as a program or a second person, is not seen here.
 - OS Services can do this on a Mac so far.
   Elsewhere the pointer stays in the picture.
-- On a Retina display the shape has soft edges, because winit counts the pixels of a cursor as points.

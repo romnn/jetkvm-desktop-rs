@@ -22,6 +22,7 @@
 - **The pointer no longer lags behind the mouse** in a direct connection to a Mac: only your own one is left,
   in the shape that it has on the Mac.
   It takes a newer OS Services than 1.0.0 there; an older one works as before.
+- On a Retina display, the pointer over the picture is as sharp as elsewhere.
 - The picture no longer stutters while the mouse moves, which on X11 with an NVIDIA card showed only every fourth one.
 - **Starts on more computers with Linux:** where Vulkan cannot draw into the window, or only with the processor,
   the viewer draws with OpenGL on the graphics card.
