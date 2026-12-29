@@ -63,6 +63,8 @@ So install each new [release](https://github.com/romnn/os-services/releases/late
 ### For a direct connection
 
 Your viewers stay paired, and your settings stay as they are.
+On Linux, if you set up [access before sign-in]({{< ref "/docs/direct/sign-in-screen.md" >}}), append `--before-sign-in` to the installation command below.
+Without it the service goes back to starting with the desktop.
 
 **With Homebrew,** on Linux and a Mac:
 

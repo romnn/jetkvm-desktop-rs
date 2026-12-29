@@ -194,7 +194,9 @@ Do not use the commands in the line that starts with `[KMS] drmtap grab failed`.
 <details>
 <summary>{{< def "nvenc" >}}… the GPU's hardware encoder would not open{{< /def >}}</summary>
 
-**Cause:** NVIDIA's own driver runs an X11 desktop, and its encoder NVENC is missing or does not work.
+**Cause:** The service could not open a hardware encoder.
+On X11 with NVIDIA's own driver, NVENC can be missing or busy.
+OS Services newer than 1.0.0 can [use the processor instead]({{< ref "/docs/getting-started/encoders.md#nvidia-on-linux" >}}).
 
 **Fix:** Restart the computer if the driver was updated.
 If that does not help, install the encoder library of the driver: `libnvidia-encode1` on Debian, and on Ubuntu `libnvidia-encode-` with the version of your driver, such as `libnvidia-encode-580`.

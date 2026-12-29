@@ -39,8 +39,8 @@ Tested are the displays virtio, with and without 3D acceleration, QXL and standa
 
 ## Sign in by itself
 
-The service starts when you sign in, so nobody can connect to a computer that waits at the sign-in screen.
-For now, let the desktop sign you in automatically: in GNOME, that is **Settings → System → Users → Automatic Login**.
+On Linux, you can [sign in from the viewer]({{< ref "/docs/direct/sign-in-screen.md" >}}) after a restart.
+If you prefer automatic sign-in, in GNOME turn on **Settings → System → Users → Automatic Login**.
 
 **Everyone who can switch the computer on is then signed in as you**, and can open your files with a keyboard and a monitor.
 So do this only where you trust everyone who can reach the computer.

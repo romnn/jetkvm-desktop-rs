@@ -38,7 +38,9 @@ Do steps 1 and 2 on the other computer.
    It needs no administrator.
    It is not signed, so Windows may warn you.
 
-   The setup also starts the service for a JetKVM, which does nothing without one.
+   The first installation also starts the service for a JetKVM, which does nothing without one.
+   If you [remove that service]({{< ref "/docs/run/remove.md#only-one-service-on-windows" >}}), updates to versions newer than 1.0.0 leave it out.
+   Opening the app registers it again.
 
 2. Open **PowerShell**, but not as an administrator: [the limits below](#what-does-not-work) hold only for a service without those rights.
    Start the service, now and each time you sign in:
@@ -117,7 +119,14 @@ While it is in front:
 - the pointer stays where it is
 - a display that is off does not turn on
 
-Someone at the computer has to bring another window to the front or close it, or use a JetKVM.
+A click on its window also does nothing when another program is in front.
+
+With OS Services newer than 1.0.0, the viewer reports **The target takes no keyboard or mouse yet** while the administrator's program is in front.
+
+- **If you [use both ways]({{< ref "/docs/jetkvm/both.md#when-the-jetkvm-takes-over" >}}),** the viewer then switches to the JetKVM after two seconds.
+  After you close the program or bring another window to the front, press <kbd>Reconnect</kbd> beside **Direct** in **Settings**.
+  With OS Services 1.0.0, [switch both ways by hand]({{< ref "/docs/jetkvm/both.md#choose-by-hand" >}}).
+- **Without a JetKVM,** someone at the computer has to change windows or close the program.
 
 ### Ctrl+Alt+Delete
 

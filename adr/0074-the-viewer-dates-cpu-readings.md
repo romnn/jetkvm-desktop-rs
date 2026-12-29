@@ -1,4 +1,4 @@
-# 62. The viewer dates CPU readings
+# 74. The viewer dates CPU readings
 
 **Status:** proposed · **Date:** 2026-12-29
 

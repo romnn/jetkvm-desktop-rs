@@ -82,7 +82,8 @@ The viewer goes on trying, and connects once it finds the name.
 Nothing at that address is a computer that the viewer can show.
 With a port in the address, or with both addresses, it says "Failed to reach the device" instead.
 
-- **Directly,** check that the other computer is on, and that someone has signed in there.
+- **Directly,** check that the other computer is on and awake.
+  Someone must be signed in unless you [enabled access before sign-in on Linux]({{< ref "/docs/direct/sign-in-screen.md" >}}).
   Then go on with [The viewer does not get through]({{< ref "/docs/help/direct-messages.md#the-viewer-does-not-get-through" >}}).
 - **Through a JetKVM,** check that its web page opens in a browser on your computer.
 - **With "No route to host" on a Mac,** the app that you started the viewer in may lack [the Local Network permission]({{< ref "/docs/jetkvm/connect.md#local-network-on-macos" >}}).
@@ -261,9 +262,10 @@ Choose [another scaling]({{< ref "/docs/settings/picture.md#scaling" >}}), such 
 
 ## The keyboard or the mouse does not work
 
-- **"The target takes no keyboard or mouse yet":** OS Services lacks a right there.
-  The page of the system says how to give it, for [Linux]({{< ref "/docs/direct/linux.md" >}}) and for [a Mac]({{< ref "/docs/direct/mac.md" >}}).
-- **"The mouse does not work on this display":** on Linux, OS Services cannot move it on a display that is rotated.
+- **"The target takes no keyboard or mouse yet"** can mean that OS Services lacks a permission on [Linux]({{< ref "/docs/direct/linux.md" >}}) or [a Mac]({{< ref "/docs/direct/mac.md" >}}).
+  On Windows, check whether [a program running as an administrator]({{< ref "/docs/direct/windows.md#programs-that-run-as-an-administrator" >}}) is in front.
+- **"The mouse does not work on this display"** can mean the display is rotated under Wayland.
+  At the [Linux sign-in screen]({{< ref "/docs/direct/sign-in-screen.md" >}}), use the keyboard if several displays are active.
 - **One window on Windows takes nothing:** its program [runs as an administrator]({{< ref "/docs/direct/windows.md#what-does-not-work" >}}).
 - **A shortcut stays on your computer:** [your own system takes it]({{< ref "/docs/use/keyboard-and-mouse.md#keyboard-and-mouse" >}}).
 - **The wrong letters appear:** the viewer sends keys, so [the keyboard layout of the other computer]({{< ref "/docs/use/keyboard-and-mouse.md#keyboard-and-mouse" >}}) counts.

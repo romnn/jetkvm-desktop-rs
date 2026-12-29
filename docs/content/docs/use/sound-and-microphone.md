@@ -22,7 +22,8 @@ You hear the other computer in stereo, on any output.
 Its own microphone is never sent.
 
 On supported computers, OS Services silences the speakers when the viewer starts playing.
-They come back when you leave, the viewer loses its output or the other computer stops hearing from the viewer for four seconds.
+They come back when you leave, the viewer loses its output or the other computer hears nothing from the viewer for four seconds.
+After a break in the connection, the speakers stay on until the viewer reports that it is playing again.
 If OS Services cannot capture the sound with the speakers off, it leaves them on for the rest of the connection.
 
 - **On Linux,** silencing the speakers requires PipeWire and WirePlumber 0.5 or later.
@@ -41,8 +42,9 @@ To keep both outputs on, set [`keep-speakers-on = true`]({{< ref "/docs/settings
 #### What you hear
 
 - **On Linux,** you hear what goes to the default output there.
-  A program set to a particular output keeps playing there and you do not hear it.
   While the speakers are silent, you receive the sound at full volume and an output named **jetkvm-desktop** appears in the sound settings there.
+  A program set to a particular output bypasses that switch.
+  It keeps playing there and you do not hear it.
 
   If a program goes silent when you disconnect, restart playback in that program.
 
@@ -51,7 +53,8 @@ To keep both outputs on, set [`keep-speakers-on = true`]({{< ref "/docs/settings
 - **On Windows,** it is what goes to the default output there, and the sound follows when another one becomes that.
   It includes the programs of other users who are signed in too.
   Once one of them uses the screen, the sound ends about a second later.
-- **On a Mac,** it is what all programs play.
+- **On a Mac,** you hear what other programs play while your desktop has the screen.
+  When the speakers stay on, capturing the sound also needs a display.
 
 It needs:
 

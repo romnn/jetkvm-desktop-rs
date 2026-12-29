@@ -27,9 +27,9 @@ These two do it in another way:
 
 ## What the other computer needs
 
-- **It has a display,** or [something that stands in for one]({{< ref "/docs/direct/no-monitor.md" >}}).
-- **Someone has signed in there.**
-  Nobody can connect before that, so not right after a restart either.
+- **For a picture it needs a display,** or [something that stands in for one]({{< ref "/docs/direct/no-monitor.md" >}}).
+- **Normally, someone has signed in there.**
+  On Linux you can also [connect at the sign-in screen]({{< ref "/docs/direct/sign-in-screen.md" >}}) after a restart.
 - **It is awake.**
   A computer that sleeps cannot be reached.
 

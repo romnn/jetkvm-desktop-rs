@@ -1,6 +1,7 @@
 # 38. Each side knows the other by its key, and a code or a settings file makes the key known
 
-**Status:** proposed, extended by [ADR 54](0054-a-name-or-an-address-means-one-machine-or-none.md) and
+**Status:** proposed, extended by [ADR 45](0045-the-sign-in-screen-of-a-linux-computer-comes-from-the-users-own-service.md),
+[ADR 54](0054-a-name-or-an-address-means-one-machine-or-none.md) and
 [ADR 56](0056-what-lets-somebody-in-is-off-at-first.md) · **Date:** 2026-12-28
 
 Extends [ADR 26](0026-one-way-to-the-target-is-in-use.md) with asking before one viewer replaces another,

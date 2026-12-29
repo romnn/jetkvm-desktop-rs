@@ -175,8 +175,8 @@ You now see the desktop, and can type and click there.
 Start `jetkvm-desktop`, and click the other computer under **Saved**.
 There is no code any more, also when your router has given the computer another address.
 
-- **The other computer** has to be on and awake, and you have to be signed in there.
-  The service starts by itself when you sign in.
+- **The other computer** has to be on and awake.
+  The service starts when you sign in unless you [enable access before sign-in on Linux]({{< ref "/docs/direct/sign-in-screen.md" >}}).
 - **A further computer or person at home** needs a code of their own, once.
   Give one only to people whom you would let sit at that computer.
 - **One viewer is connected at a time.**
