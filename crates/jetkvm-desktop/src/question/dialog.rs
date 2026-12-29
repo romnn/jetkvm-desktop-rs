@@ -12,6 +12,7 @@ use super::{Answer, Question};
 use crate::connection::brief;
 use crate::pairing::{Forgotten, Keyring, PairFailure, PairOptions, PairedComputer};
 use crate::side::theme::Palette;
+use crate::tasks::Tasks;
 use crate::{UserEvent, WindowProxy};
 
 /// A question about one computer, until the user or the computer has decided it.
@@ -67,32 +68,28 @@ impl Drop for Work {
 
 impl Work {
     /// Begins `task`, and wakes the window at its end.
-    pub fn begin(
-        task: Task,
-        keyring: Keyring,
-        runtime: &tokio::runtime::Handle,
-        window: WindowProxy,
-    ) -> Self {
+    pub fn begin(task: Task, keyring: Keyring, tasks: &mut Tasks, window: WindowProxy) -> Self {
         let (end, ended) = oneshot::channel();
         let task = match task {
-            Task::Pair(options) => runtime.spawn(async move {
+            Task::Pair(options) => tasks.spawn(async move {
                 let outcome = keyring.pair(options).await;
                 if end.send(outcome.map(Done::Paired)).is_ok() {
                     window.tell(UserEvent::PairingEnded);
                 }
             }),
-            Task::Forget(key) => runtime.spawn_blocking(move || {
-                let outcome = keyring.forget(&key);
-                let outcome = outcome.map_err(|err| PairFailure::Other(brief(&err)));
-                // The list changes also when the user has left the question.
-                let _ = end.send(outcome.map(Done::Forgotten));
-                window.tell(UserEvent::Forgotten);
+            Task::Forget(key) => tasks.spawn_blocking({
+                let change = keyring.begin_change();
+                move || {
+                    let _change = change;
+                    let outcome = keyring.forget(&key);
+                    let outcome = outcome.map_err(|err| PairFailure::Other(brief(&err)));
+                    // The list changes also when the user has left the question.
+                    let _ = end.send(outcome.map(Done::Forgotten));
+                    window.tell(UserEvent::Forgotten);
+                }
             }),
         };
-        Self {
-            task: task.abort_handle(),
-            ended,
-        }
+        Self { task, ended }
     }
 
     /// Returns how it ended, or `None` while it goes on.

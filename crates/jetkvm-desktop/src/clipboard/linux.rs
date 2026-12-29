@@ -51,21 +51,21 @@ impl Reader {
         Ok(Self::X11(arboard::Clipboard::new()?))
     }
 
-    /// Reads the text, which is withheld if it is marked, unless `passwords` are wanted too.
+    /// Reads the text, of which one that is marked is withheld unless `secrets` are wanted too.
     ///
     /// # Errors
     ///
     /// Fails when the clipboard cannot be read, or nothing tells whether what it holds is marked.
-    pub async fn read(&mut self, passwords: bool) -> eyre::Result<Held> {
+    pub async fn read(&mut self, secrets: bool) -> eyre::Result<Held> {
         match self {
-            Self::Wayland => wayland(passwords).await,
-            Self::X11(clipboard) => block_in_place(|| x11(clipboard, passwords)),
+            Self::Wayland => wayland(secrets).await,
+            Self::X11(clipboard) => block_in_place(|| x11(clipboard, secrets)),
         }
     }
 }
 
 /// Takes one offer, which has the types and gives the text.
-async fn wayland(passwords: bool) -> eyre::Result<Held> {
+async fn wayland(secrets: bool) -> eyre::Result<Held> {
     // It stays until the text is read, as the compositor may drop the request of one that left.
     let mut watcher =
         block_in_place(|| Watcher::new(watch::ClipboardType::Regular, Seat::Unspecified))?;
@@ -79,7 +79,8 @@ async fn wayland(passwords: bool) -> eyre::Result<Held> {
     else {
         return Ok(Held::Text(String::new()));
     };
-    if !passwords && types.iter().any(|offered| offered == MARK) {
+    let is_marked = types.iter().any(|offered| offered == MARK);
+    if is_marked && !secrets {
         return Ok(Held::Withheld);
     }
     let plain = PLAIN.iter().find_map(|plain| {
@@ -95,19 +96,21 @@ async fn wayland(passwords: bool) -> eyre::Result<Held> {
     if pipe.limit() == 0 {
         return Ok(Held::TooLong);
     }
-    Ok(Held::Text(String::from_utf8(text)?))
+    let text = String::from_utf8(text)?;
+    Ok(if is_marked {
+        Held::Secret(text)
+    } else {
+        Held::Text(text)
+    })
 }
 
-/// Looks for the mark among the types that the clipboard's owner lists, and reads the text if it is
-/// not there and no other program became the owner meanwhile, as each does that copies.
-fn x11(clipboard: &mut arboard::Clipboard, passwords: bool) -> eyre::Result<Held> {
+/// Looks for the mark among the types that the clipboard's owner lists, and reads the text if that may be
+/// read and no other program became the owner meanwhile, as each does that copies.
+fn x11(clipboard: &mut arboard::Clipboard, secrets: bool) -> eyre::Result<Held> {
     let text = |clipboard: &mut arboard::Clipboard| match clipboard.get_text() {
         Err(arboard::Error::ContentNotAvailable) => Ok(String::new()),
         text => text,
     };
-    if passwords {
-        return Ok(Held::Text(text(clipboard)?));
-    }
     let (connection, screen) = x11rb::connect(None)?;
     let atom = |name: &str| -> eyre::Result<Atom> {
         Ok(connection
@@ -140,7 +143,8 @@ fn x11(clipboard: &mut arboard::Clipboard, passwords: bool) -> eyre::Result<Held
     );
     let mark = atom(MARK)?;
     let mut types = list.value32().ok_or_eyre("its owner lists no types")?;
-    if types.any(|listed| listed == mark) {
+    let is_marked = types.any(|listed| listed == mark);
+    if is_marked && !secrets {
         return Ok(Held::Withheld);
     }
 
@@ -152,7 +156,11 @@ fn x11(clipboard: &mut arboard::Clipboard, passwords: bool) -> eyre::Result<Held
             eyre::bail!("another program copied something meanwhile");
         }
     }
-    Ok(Held::Text(text))
+    Ok(if is_marked {
+        Held::Secret(text)
+    } else {
+        Held::Text(text)
+    })
 }
 
 /// Creates a window that is never shown, for the answers and events to go to.

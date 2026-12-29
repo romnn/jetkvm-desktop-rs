@@ -1,9 +1,10 @@
 //! The folder that this program alone writes: its key pair, and the computers that a code paired.
 
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use color_eyre::eyre::{self, WrapErr as _};
 use etcetera::BaseStrategy as _;
@@ -12,6 +13,7 @@ use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::pairing::{KeyPair, Name, PublicKey};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
+use tokio::sync::watch;
 
 const KEY: &str = "key";
 const PAIRED: &str = "paired.toml";
@@ -27,9 +29,20 @@ const HEADING: &str = indoc! {"
 
 "};
 
+/// How long a change waits for another program that changes the list.
+const PATIENCE: Duration = Duration::from_secs(2);
+
 /// A folder for the user alone.
 #[derive(Debug, Clone)]
-pub struct Folder(PathBuf);
+pub struct Folder {
+    path: PathBuf,
+    /// Has a receiver for each change that is under way, whoever began it.
+    changes: watch::Sender<()>,
+}
+
+/// Keeps [`Folder::settled`] waiting until a change is done.
+#[expect(dead_code, reason = "held, never read: the end of it is what counts")]
+pub struct Change(watch::Receiver<()>);
 
 /// A computer that a code paired.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,12 +104,29 @@ impl Folder {
     /// Fails when the user has no home directory.
     pub fn of_user() -> eyre::Result<Self> {
         let data = etcetera::choose_base_strategy()?.data_dir();
-        Ok(Self(data.join(env!("CARGO_PKG_NAME"))))
+        Ok(Self::at(data.join(env!("CARGO_PKG_NAME"))))
     }
 
     #[cfg(test)]
     pub fn for_test(path: &Path) -> Self {
-        Self(path.to_owned())
+        Self::at(path.to_owned())
+    }
+
+    fn at(path: PathBuf) -> Self {
+        Self {
+            path,
+            changes: watch::Sender::default(),
+        }
+    }
+
+    /// Announces a change, which begins before anything else is read.
+    pub fn begin_change(&self) -> Change {
+        Change(self.changes.subscribe())
+    }
+
+    /// Waits until no change is under way, also of those that nobody else waits for any more.
+    pub async fn settled(&self) {
+        self.changes.closed().await;
     }
 
     /// Makes the folder if it is not there, keeps other users out of it, and returns its path.
@@ -107,9 +137,8 @@ impl Folder {
     ///
     /// Fails when it cannot be made, or belongs to another user.
     pub fn open(&self) -> std::io::Result<&Path> {
-        let Self(folder) = self;
-        private::create_folder(folder)?;
-        Ok(folder)
+        private::create_folder(&self.path)?;
+        Ok(&self.path)
     }
 
     /// Returns the key pair of this viewer, which it makes when there is none yet.
@@ -222,7 +251,7 @@ impl Folder {
         let write = || -> eyre::Result<T> {
             let folder = self.open()?;
             let lock = private::create_file(&self.path(LOCK))?;
-            lock.lock()?;
+            wait_for(&lock)?;
             let mut computers = self.paired()?;
             let before = computers.clone();
             let output = change(&mut computers);
@@ -264,8 +293,7 @@ impl Folder {
     }
 
     fn path(&self, file: &str) -> PathBuf {
-        let Self(folder) = self;
-        folder.join(file)
+        self.path.join(file)
     }
 }
 
@@ -346,6 +374,24 @@ cfg_select! {
             pub fn check(_: &File) -> eyre::Result<()> {
                 Ok(())
             }
+        }
+    }
+}
+
+/// Waits for the `lock` that another program may have, for a while at the most, as leaving a computer waits
+/// for each change.
+fn wait_for(lock: &File) -> eyre::Result<()> {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(TryLockError::WouldBlock) => {
+                eyre::bail!("another program has been changing it for too long")
+            }
+            Err(TryLockError::Error(err)) => return Err(err.into()),
         }
     }
 }
@@ -552,6 +598,20 @@ mod tests {
             err(anything())
         );
         expect_that!(std::fs::read_to_string(folder.path(PAIRED))?, eq(broken));
+        Ok(())
+    }
+
+    /// Another program that never lets go of the list ends a change with an error, and changes nothing.
+    #[gtest]
+    fn a_change_waits_only_a_while() -> eyre::Result<()> {
+        let data = tempfile::tempdir()?;
+        let folder = Folder::for_test(data.path());
+        let key = KeyPair::generate().public();
+        expect_that!(folder.forget(&key)?, eq(false));
+        let held = File::open(folder.path(LOCK))?;
+        held.lock()?;
+        let failed = folder.forget(&key).map_err(|err| format!("{err:#}"));
+        expect_that!(failed, err(contains_substring("for too long")));
         Ok(())
     }
 }

@@ -1,33 +1,54 @@
-//! The macOS menu bar, through muda: the Machine menu with the power actions, and the View
-//! menu that opens the side window.
+//! The macOS menu bar, through muda: the Computers menu to go from one to another, the Power menu, and the
+//! View menu with the side window.
 
 use std::sync::Arc;
 
 use jetkvm_desktop_client::power::Offer;
 use muda::accelerator::{Accelerator, Code, Modifiers};
-use muda::{MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
-use winit::event_loop::{EventLoopBuilder, EventLoopProxy};
+use muda::{CheckMenuItem, IsMenuItem, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
+use winit::event_loop::EventLoopBuilder;
 use winit::platform::macos::EventLoopBuilderExtMacOS as _;
 
-use super::{Picked, label};
-use crate::{NAME, UserEvent};
+use super::{Machine, Picked, label};
+use crate::NAME;
+use crate::computers::{ADD, Computers, DISCONNECT, Go, Known};
+use crate::config::Identity;
+use crate::stages::Envelope;
 
 /// A click on an item of the menu bar.
 #[derive(Debug)]
 pub struct MenuPick(MenuId);
 
 /// Leaves the menu bar to muda, whose app menu has the Services menu it registers.
-pub fn prepare_event_loop(builder: &mut EventLoopBuilder<UserEvent>) {
+pub fn prepare_event_loop(builder: &mut EventLoopBuilder<Envelope>) {
     builder.with_default_menu(false);
 }
 
+/// The menu bar, which the app has from its start to its end, whichever window is open.
 pub struct Menu {
     bar: muda::Menu,
-    machine: Submenu,
-    side_window: MenuItem,
+    computers: Submenu,
+    /// What that menu shows, unless it has to be built again.
+    shown: Option<Arc<Computers>>,
+    /// The computers in it.
+    listed: Vec<Listed>,
+    add: MenuItem,
+    disconnect: MenuItem,
+    /// Whether a viewer is open, and whether with its side window, as the items show it.
+    viewer: Option<(bool, bool)>,
+    power: Submenu,
+    side_window: CheckMenuItem,
     quit: MenuItem,
     /// The session's offers, which keep their items while the session lasts.
     items: Vec<Item>,
+    /// Whether those take clicks.
+    enabled: bool,
+}
+
+/// A computer and the menu item that shows it.
+struct Listed {
+    identity: Identity,
+    id: MenuId,
 }
 
 /// An offer and the menu item that shows it.
@@ -37,24 +58,18 @@ struct Item {
 }
 
 impl Menu {
-    pub fn new(proxy: &EventLoopProxy<UserEvent>) -> Self {
-        MenuEvent::set_event_handler(Some(Arc::new({
-            let proxy = proxy.clone();
-            move |event: MenuEvent| {
-                if proxy
-                    .send_event(UserEvent::Menu(MenuPick(event.id)))
-                    .is_err()
-                {
-                    tracing::debug!("menu click after the event loop ended");
-                }
-            }
+    /// Builds the menu bar, of which `picked` hears every click.
+    pub fn new(picked: impl Fn(MenuPick) + Send + Sync + 'static) -> Self {
+        MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
+            picked(MenuPick(event.id));
         })));
         let bar = muda::Menu::new();
         // macOS names the first menu after the app.
         let app = Submenu::new(NAME, true);
-        let machine = Submenu::new("Machine", false);
+        let computers = Submenu::new("Computers", true);
+        let power = Submenu::new("Power", false);
         let view = Submenu::new("View", true);
-        let side_window = MenuItem::new("Statistics", true, None);
+        let side_window = CheckMenuItem::new(crate::side::TITLE, false, false, None);
         // The predefined item ends the process without the app closing its windows first.
         let command_q = Accelerator::new(Modifiers::META, Code::KeyQ);
         let quit = MenuItem::new(format!("Quit {NAME}"), true, Some(command_q));
@@ -71,16 +86,23 @@ impl Menu {
                 &quit,
             ])
             .and_then(|()| view.append(&side_window))
-            .and_then(|()| bar.append_items(&[&app, &machine, &view]));
+            .and_then(|()| bar.append_items(&[&app, &computers, &power, &view]));
         if let Err(err) = built {
             tracing::error!(%err, "building the menu bar failed");
         }
         Self {
             bar,
-            machine,
+            computers,
+            shown: None,
+            listed: Vec::new(),
+            add: MenuItem::new(ADD, true, None),
+            disconnect: MenuItem::new(DISCONNECT, false, None),
+            viewer: None,
+            power,
             side_window,
             quit,
             items: Vec::new(),
+            enabled: true,
         }
     }
 
@@ -89,22 +111,96 @@ impl Menu {
         self.bar.init_for_nsapp();
     }
 
-    /// Shows a session's offers, or none once it ended; the Machine menu is disabled while
-    /// it has none.
-    pub fn set_offers(&mut self, offers: &[Offer]) {
-        let Self { machine, items, .. } = self;
+    /// Shows the `computers` where no viewer is open.
+    pub fn show_list(&mut self, computers: &Arc<Computers>) {
+        self.set_computers(computers);
+        self.set_viewer(false, false);
+        self.set_offers(&[]);
+    }
+
+    /// Shows the `computers`, what can be done with the `machine` of the viewer, and whether that has its side
+    /// window open.
+    pub fn show_viewer(
+        &mut self,
+        computers: &Arc<Computers>,
+        machine: &Machine,
+        has_side_window: bool,
+    ) {
+        self.set_computers(computers);
+        self.set_viewer(true, has_side_window);
+        self.set_offers(machine.offers.as_deref().unwrap_or_default());
+        self.set_enabled(machine.enabled());
+    }
+
+    fn set_viewer(&mut self, is_open: bool, has_side_window: bool) {
+        if self.viewer.replace((is_open, has_side_window)) == Some((is_open, has_side_window)) {
+            return;
+        }
+        self.disconnect.set_enabled(is_open);
+        self.side_window.set_enabled(is_open);
+        self.side_window.set_checked(has_side_window);
+    }
+
+    /// Shows the computers, with a check mark at the current one, and below them the ways to others and
+    /// out.
+    fn set_computers(&mut self, computers: &Arc<Computers>) {
+        let shown = self.shown.as_ref();
+        if shown.is_some_and(|shown| Arc::ptr_eq(shown, computers)) {
+            return;
+        }
+        while self.computers.remove_at(0).is_some() {}
+        let append = |item: &dyn IsMenuItem| {
+            if let Err(err) = self.computers.append(item) {
+                tracing::warn!(%err, "adding a menu item failed");
+            }
+        };
+        let list = |Known { identity, name, .. }: &Known| {
+            // A single `&` would mark the letter after it as a shortcut.
+            let text = name.replace('&', "&&");
+            let item = CheckMenuItem::new(text, true, computers.is_current(identity), None);
+            append(&item);
+            Listed {
+                identity: identity.clone(),
+                id: item.id().clone(),
+            }
+        };
+        let mut listed = Vec::new();
+        if let Some(current) = computers.unsaved() {
+            listed.push(list(current));
+            append(&PredefinedMenuItem::separator());
+        }
+        listed.extend(computers.saved.iter().map(list));
+        if !computers.saved.is_empty() {
+            append(&PredefinedMenuItem::separator());
+        }
+        append(&self.add);
+        append(&PredefinedMenuItem::separator());
+        append(&self.disconnect);
+        self.listed = listed;
+        self.shown = Some(Arc::clone(computers));
+    }
+
+    /// Shows a session's offers, or none once it ended; the Power menu is disabled while it has
+    /// none.
+    fn set_offers(&mut self, offers: &[Offer]) {
+        let Self {
+            power,
+            items,
+            enabled,
+            ..
+        } = self;
         if items.iter().map(|item| &item.offer).eq(offers) {
             return;
         }
         // Clicks on removed items find no item, so a click from an ended session is dropped.
         for Item { item, .. } in items.drain(..) {
-            if let Err(err) = machine.remove(&item) {
+            if let Err(err) = power.remove(&item) {
                 tracing::warn!(%err, "removing a menu item failed");
             }
         }
         for offer in offers {
-            let item = MenuItem::new(label(offer), true, None);
-            if let Err(err) = machine.append(&item) {
+            let item = MenuItem::new(format!("{}…", label(offer)), *enabled, None);
+            if let Err(err) = power.append(&item) {
                 tracing::warn!(%err, "adding a menu item failed");
             }
             items.push(Item {
@@ -112,24 +208,41 @@ impl Menu {
                 item,
             });
         }
-        machine.set_enabled(!offers.is_empty());
+        power.set_enabled(!offers.is_empty());
     }
 
-    /// Enables or disables every item in place.
-    pub fn set_enabled(&self, enabled: bool) {
+    /// Enables or disables every offer in place.
+    fn set_enabled(&mut self, enabled: bool) {
+        if std::mem::replace(&mut self.enabled, enabled) == enabled {
+            return;
+        }
         for Item { item, .. } in &self.items {
             item.set_enabled(enabled);
         }
     }
 
     /// Returns what the clicked item asks for, while the menu still has it.
-    pub fn picked(&self, pick: MenuPick) -> Option<Picked> {
+    pub fn picked(&mut self, pick: MenuPick) -> Option<Picked> {
         let MenuPick(id) = pick;
-        if id == *self.side_window.id() {
-            return Some(Picked::SideWindow);
+        let mut listed = self.listed.iter();
+        if let Some(Listed { identity, .. }) = listed.find(|listed| listed.id == id) {
+            // muda moves the check mark by itself, which follows the connection instead.
+            self.shown = None;
+            return Some(Picked::Go(Go::To(identity.clone())));
         }
-        if id == *self.quit.id() {
-            return Some(Picked::Quit);
+        let items = [
+            (self.add.id(), Picked::Go(Go::Add)),
+            (self.disconnect.id(), Picked::Go(Go::ToList)),
+            (self.quit.id(), Picked::Go(Go::Quit)),
+            (self.side_window.id(), Picked::SideWindow),
+        ];
+        let mut items = items.into_iter();
+        if let Some((_, picked)) = items.find(|(item, _)| **item == id) {
+            if let Picked::SideWindow = picked {
+                // It has moved the mark of this one too.
+                self.viewer = None;
+            }
+            return Some(picked);
         }
         let item = self.items.iter().find(|item| item.item.id() == &id)?;
         Some(Picked::Offer(item.offer.clone()))

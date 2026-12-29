@@ -67,6 +67,7 @@ pub enum Acceleration {
 
 /// A `wgpu` device, queue, and platform video context created together so the decoder and
 /// renderer can share the GPU without copying frames through host memory.
+#[derive(Clone)]
 pub struct GraphicsDevice {
     /// The `wgpu` device for rendering.
     pub device: wgpu::Device,

@@ -11,7 +11,7 @@ use super::view::{INSET, TEXT, floating, list, write, write_short};
 use crate::NAME;
 use crate::audio::AudioStatus;
 use crate::audio::microphone::{Light, Switch};
-use crate::guest::{LOW_VIDEO_RATE, Services, Transfer, video_rate_name};
+use crate::guest::{Delivery, LOW_VIDEO_RATE, Services, Transfer, video_rate_name};
 use crate::tv;
 use crate::ways::{Preference, Way};
 
@@ -196,8 +196,9 @@ fn files(ui: &mut Ui, transfers: &[Transfer], palette: &Palette, actions: &mut V
                 let Progress { sent, size } = transfer.progress;
                 format!("{}%", 100 * sent / size.max(1))
             }
-            Some(Ok(_)) => "Sent".to_owned(),
-            Some(Err(_)) => "Not sent".to_owned(),
+            Some(Delivery::Saved(_)) => "Sent".to_owned(),
+            Some(Delivery::Failed(_)) => "Not sent".to_owned(),
+            Some(Delivery::Unknown(_)) => "Unconfirmed".to_owned(),
         })
         .collect();
     let rows = transfers.iter().zip(&states).map(|(transfer, state)| Row {
@@ -209,8 +210,10 @@ fn files(ui: &mut Ui, transfers: &[Transfer], palette: &Palette, actions: &mut V
         let name = &transfer.name;
         match &transfer.outcome {
             None => {}
-            Some(Ok(path)) => note(ui, &format!("{name}: saved to {path}"), palette),
-            Some(Err(reason)) => note(ui, &format!("{name}: {reason}"), palette),
+            Some(Delivery::Saved(path)) => note(ui, &format!("{name}: saved to {path}"), palette),
+            Some(Delivery::Failed(reason) | Delivery::Unknown(reason)) => {
+                note(ui, &format!("{name}: {reason}"), palette);
+            }
         }
     }
 }

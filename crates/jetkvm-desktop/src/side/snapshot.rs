@@ -1,6 +1,8 @@
 //! What crosses between the thread that owns the windows and the one that draws the side
 //! window.
 
+use std::sync::Arc;
+
 use jetkvm_desktop_cast::{PinRequest, Tv};
 use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_client::power::Offer;
@@ -13,9 +15,11 @@ use super::history::History;
 use super::path::{Cable, Jetkvm, Path};
 use crate::audio::AudioStatus;
 use crate::audio::microphone::{MicrophoneId, MicrophoneView};
-use crate::connection::{Status, Why};
+use crate::computers::{Computers, Go};
+use crate::connection::{Setback, Status, Why};
 use crate::guest::{Services, Transfer};
 use crate::machine::{Controls, QuestionId};
+use crate::picker::NOT_REACHABLE;
 use crate::pipeline::PictureReport;
 use crate::tv;
 use crate::ways::{Preference, Way};
@@ -23,6 +27,8 @@ use crate::ways::{Preference, Way};
 /// Everything the side window shows, as of one moment.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
+    /// The computers to go to, and the one that the rest is about.
+    pub computers: Arc<Computers>,
     pub history: History,
     pub stream: Stream,
     pub machine: Controls,
@@ -49,8 +55,6 @@ pub struct Snapshot {
     pub has_jetkvm: bool,
     /// The two ways to the target, where there are two.
     pub ways: Option<Ways>,
-    /// What the user calls the computer, unless they know only its JetKVM.
-    pub computer: Option<String>,
     /// The way its picture takes.
     pub path: Path,
     /// Why the JetKVM's own numbers are missing, if they are.
@@ -140,6 +144,8 @@ pub fn may_wake(source: &VideoState) -> bool {
 /// What the user did in the side window.
 #[derive(Debug, Clone)]
 pub enum Action {
+    /// What the user picked in the menu of the computers.
+    Go(Go),
     Scale(Scaling),
     SetVideoRate(VideoRate),
     SetMuted(bool),
@@ -209,7 +215,7 @@ impl WayState {
             Status::Connected { failure: None } => state("Waiting for a picture"),
             Status::Connecting {
                 failure: Some(setback),
-            } => with_problem("Reconnecting", &setback.reason),
+            } => with_problem(headline_after(setback), &setback.reason),
             Status::Connected {
                 failure: Some(setback),
             } => with_problem("Waiting for a picture", &setback.reason),
@@ -247,6 +253,14 @@ impl WayState {
     }
 }
 
+impl Snapshot {
+    /// Returns what the user calls the computer, unless they know only its JetKVM.
+    pub fn computer(&self) -> Option<&str> {
+        let current = self.computers.current.as_ref()?;
+        (!self.has_jetkvm || current.names_computer).then_some(&current.name)
+    }
+}
+
 /// Returns the picture that the viewer shows, or why it shows none.
 ///
 /// It follows from the `status` of the connection that it shows, what the device reports of its video in
@@ -263,12 +277,12 @@ pub fn presented(
             text: text.to_owned(),
         })
     };
-    let after_failure = |reason: &str| absent("Reconnecting", &sentence(reason));
+    let after_failure = |headline, reason: &str| absent(headline, &sentence(reason));
     match status {
         Status::Connecting { failure: None } => absent("Connecting", "Waiting for an answer."),
         Status::Connecting {
             failure: Some(setback),
-        } => after_failure(&setback.reason),
+        } => after_failure(headline_after(setback), &setback.reason),
         Status::Asking(_) => absent("Connecting", "Waiting for your answer."),
         Status::Stopped { why, .. } => match why {
             Why::Failed(reason) => absent("Disconnected", &sentence(reason)),
@@ -290,9 +304,18 @@ pub fn presented(
                 let text = format!("{reason} Choose a lower resolution on the target.");
                 absent("No picture", &text)
             }
-            (None, None, Some(setback)) => after_failure(&setback.reason),
+            (None, None, Some(setback)) => after_failure("Reconnecting", &setback.reason),
             (None, None, None) => absent("Connected", "Waiting for a picture."),
         },
+    }
+}
+
+/// Returns the headline while the viewer tries again after `failure`.
+fn headline_after(failure: &Setback) -> &'static str {
+    if failure.is_unanswered {
+        NOT_REACHABLE
+    } else {
+        "Reconnecting"
     }
 }
 
@@ -436,7 +459,13 @@ mod tests {
     fn a_way_says_whether_it_is_ready() {
         use Preference::{Automatic, JetKvm};
         let refused = Status::Connecting {
-            failure: Some("connection refused".to_owned().into()),
+            failure: Some(Setback {
+                reason: "connection refused".into(),
+                is_unanswered: true,
+            }),
+        };
+        let broke = Status::Connecting {
+            failure: Some("the connection broke".to_owned().into()),
         };
         let locked = Status::PasswordRequired {
             reason: Some("wrong password".into()),
@@ -455,8 +484,16 @@ mod tests {
                 &refused,
                 false,
                 Automatic,
-                "Reconnecting",
+                "Not reachable",
                 Some("Connection refused."),
+            ),
+            (
+                Way::Direct,
+                &broke,
+                false,
+                Automatic,
+                "Reconnecting",
+                Some("The connection broke."),
             ),
             (
                 Way::JetKvm,

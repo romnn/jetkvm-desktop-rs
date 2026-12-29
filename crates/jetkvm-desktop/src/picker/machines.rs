@@ -5,12 +5,14 @@ use jetkvm_desktop_client::discovery::{Kind, Machine};
 use jetkvm_desktop_client::pairing::PublicKey;
 
 use super::list::{Access, Computer, Computers, RowId};
-use crate::config::Target;
+use crate::config::{Identity, Target};
 use crate::route::Whom;
 
 /// The machines to choose from.
 #[derive(Debug, Default)]
 pub struct Machines {
+    /// The one that is connected or was so last, where it is not saved.
+    recent: Option<Connection>,
     connections: Vec<Connection>,
     /// What was found besides.
     /// None of them goes again, and new ones come last, so that no row moves away under the
@@ -54,6 +56,8 @@ struct Connection {
 pub enum Selected {
     Saved {
         target: Box<Target>,
+        /// Where a computer says to have its key too.
+        elsewhere: Vec<DeviceAddress>,
         /// Whether a code has paired its computer.
         is_paired: bool,
     },
@@ -92,30 +96,74 @@ impl Match {
 
 impl Machines {
     /// Takes these for the connections there are, of whose computers a code has `paired` some, for the
-    /// next search to find.
-    pub fn connect(&mut self, targets: Vec<Target>, paired: &[PublicKey]) {
-        let gone_after = self.searches + 1;
-        self.connections.clear();
-        for target in targets {
+    /// next search to find, and for the `recent` one, which is none of them.
+    ///
+    /// One that was there already keeps its row and what the search has found out.
+    pub fn connect(&mut self, targets: Vec<Target>, paired: &[PublicKey], recent: Option<Target>) {
+        let mut before = std::mem::take(&mut self.connections);
+        before.extend(self.recent.take());
+        let connections = targets.into_iter().map(|target| {
             let key = target.route.to_computer().whom.key();
             let is_paired = key.is_some_and(|known| paired.contains(&known.key));
-            let row = self.new_row();
-            self.connections.push(Connection {
-                row,
-                target,
-                is_paired,
-                elsewhere: Vec::new(),
-                gone_after,
-            });
-        }
+            self.connection(target, is_paired, &mut before)
+        });
+        self.connections = connections.collect();
+        self.recent = recent.map(|target| self.connection(target, false, &mut before));
         // What was found may be saved by now.
-        let connections = &self.connections;
-        self.found.retain(|found| {
-            let mut matches = connections
-                .iter()
-                .filter_map(|it| it.compare(&found.machine));
+        let mut found = std::mem::take(&mut self.found);
+        found.retain(|found| {
+            let mut matches = self.known().filter_map(|it| it.compare(&found.machine));
             matches.next().is_none()
         });
+        self.found = found;
+    }
+
+    fn connection(
+        &mut self,
+        target: Target,
+        is_paired: bool,
+        before: &mut Vec<Connection>,
+    ) -> Connection {
+        let mut same = before.iter();
+        if let Some(at) = same.position(|before| before.target.identity == target.identity) {
+            return Connection {
+                target,
+                is_paired,
+                ..before.swap_remove(at)
+            };
+        }
+        Connection {
+            row: self.new_row(),
+            target,
+            is_paired,
+            elsewhere: Vec::new(),
+            gone_after: self.searches + 1,
+        }
+    }
+
+    /// Returns those that need no search.
+    fn known(&self) -> impl Iterator<Item = &Connection> {
+        self.recent.iter().chain(&self.connections)
+    }
+
+    /// Returns the addresses to search beside the local networks.
+    pub fn addresses(&self) -> Vec<DeviceAddress> {
+        self.known()
+            .flat_map(|it| it.target.route.addresses().cloned())
+            .collect()
+    }
+
+    /// Returns the row of the one with this `identity`.
+    pub fn row_of(&self, identity: &Identity) -> Option<RowId> {
+        let mut known = self.known();
+        let same = known.find(|connection| connection.target.identity == *identity)?;
+        Some(same.row)
+    }
+
+    /// Returns the one with this `identity` among those that are saved.
+    pub fn saved(&self, identity: &Identity) -> Option<&Target> {
+        let mut targets = self.connections.iter().map(|connection| &connection.target);
+        targets.find(|target| target.identity == *identity)
     }
 
     /// Returns a row that there was not before, so a click never means another one.
@@ -135,7 +183,7 @@ impl Machines {
         let gone_after = self.gone_after();
         for wanted in [Match::Key, Match::Address] {
             // The user may have saved one more than once.
-            let connections = self.connections.iter_mut();
+            let connections = self.recent.iter_mut().chain(&mut self.connections);
             let mut same = connections
                 .filter(|it| it.compare(&machine) == Some(wanted))
                 .peekable();
@@ -177,13 +225,10 @@ impl Machines {
 
     /// Returns what `row` leads to, unless it is gone.
     pub fn selected(&self, row: RowId) -> Option<Selected> {
-        if let Some(connection) = self.connections.iter().find(|it| it.row == row) {
-            let mut target = connection.target.clone();
-            for address in &connection.elsewhere {
-                target.route.also_at(address.clone());
-            }
+        if let Some(connection) = self.known().find(|it| it.row == row) {
             return Some(Selected::Saved {
-                target: Box::new(target),
+                target: Box::new(connection.target.clone()),
+                elsewhere: connection.elsewhere.clone(),
                 is_paired: connection.is_paired,
             });
         }
@@ -199,7 +244,7 @@ impl Machines {
 
     /// Returns what the list shows of them.
     pub fn listed(&self) -> Computers {
-        let saved = self.connections.iter().map(|connection| Computer {
+        let known = |connection: &Connection| Computer {
             name: connection.target.route.name.clone(),
             row: connection.row,
             access: match &connection.target.route.to_computer().whom {
@@ -210,7 +255,7 @@ impl Machines {
                 Whom::Computer(None) => Access::Unknown,
             },
             reachable: self.searches < connection.gone_after,
-        });
+        };
         let found = self.found.iter().map(|found| Computer {
             name: found.name(),
             row: found.row,
@@ -221,9 +266,11 @@ impl Machines {
             reachable: self.searches < found.gone_after,
         });
         Computers {
-            saved: saved.collect(),
+            recent: self.recent.as_ref().map(known),
+            saved: self.connections.iter().map(known).collect(),
             found: found.collect(),
             searching: self.searches == 0,
+            adds: false,
             problem: self.problem.clone(),
         }
     }
@@ -304,7 +351,7 @@ mod tests {
         // The one with a JetKVM first
         targets.reverse();
         let mut machines = Machines::default();
-        machines.connect(targets, &[]);
+        machines.connect(targets, &[], None);
         machines.add(machine("lab", "100.64.0.7:8080", &[])?);
         machines.add(machine("192.0.2.77", "192.0.2.77:80", &[])?);
         Ok(machines)
@@ -321,7 +368,12 @@ mod tests {
     fn addresses(machines: &Machines, name: &str) -> eyre::Result<Vec<String>> {
         let row = row(machines, name)?.row;
         let addresses = match machines.selected(row).ok_or_eyre("nothing selected")? {
-            Selected::Saved { target, .. } => target.route.to_computer().addresses.clone(),
+            Selected::Saved {
+                target, elsewhere, ..
+            } => {
+                let known = target.route.to_computer().addresses.iter();
+                known.chain(&elsewhere).cloned().collect()
+            }
             Selected::JetKvm(address) => vec![address],
             Selected::Computer { addresses, .. } => addresses,
         };
@@ -459,7 +511,7 @@ mod tests {
         let before = row(&machines, "attic")?.row;
         let connections = std::mem::take(&mut machines.connections);
         let targets = connections.into_iter().map(|connection| connection.target);
-        machines.connect(targets.collect(), &[]);
+        machines.connect(targets.collect(), &[], None);
         expect_that!(machines.selected(before).is_none(), eq(true));
         let now = row(&machines, "attic")?.row;
         expect_that!(machines.selected(now).is_some(), eq(true));
@@ -479,7 +531,7 @@ mod tests {
         if let Some(attic) = targets.last_mut() {
             attic.route.expect(key);
         }
-        machines.connect(targets, &[key]);
+        machines.connect(targets, &[key], None);
         expect_that!(machines.listed().found, len(eq(2)));
         let attic = machines.selected(row(&machines, "attic")?.row);
         expect_that!(
@@ -553,5 +605,42 @@ mod tests {
 
     fn known_key() -> PublicKey {
         KeyPair::generate().public()
+    }
+
+    /// The list is read again while the user looks at it, and each row stays the one of its computer: also that of
+    /// the one that is not saved, and that of one that is saved now.
+    #[gtest]
+    fn a_row_stays_with_its_computer() -> eyre::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let (office, attic) = (
+            "[connections.office]\naddress = \"192.0.2.50\"\n",
+            "[connections.attic]\naddress = \"192.0.2.51\"\n",
+        );
+        let before = Config::for_test(office, folder.path())?;
+        let after = Config::for_test(&format!("{attic}{office}"), folder.path())?;
+        let recent = before.find("192.0.2.77")?;
+        let mut machines = Machines::default();
+        machines.connect(before.connections().targets, &[], Some(recent.clone()));
+        let row = |machines: &Machines, target: &Target| {
+            let row = machines.row_of(&target.identity);
+            row.ok_or_eyre("it has no row")
+        };
+        let office = before.find("office")?;
+        let rows = [row(&machines, &office)?, row(&machines, &recent)?];
+
+        machines.connect(after.connections().targets, &[], Some(recent.clone()));
+        expect_that!(row(&machines, &office)?, eq(rows[0]));
+        expect_that!(row(&machines, &recent)?, eq(rows[1]));
+        let attic = row(&machines, &after.find("attic")?)?;
+        expect_that!(rows, not(contains(eq(attic))));
+
+        // Forgetting another computer leaves Enter pointing at the unsaved one.
+        let [_, chosen] = rows;
+        machines.connect(Vec::new(), &[], Some(recent.clone()));
+        let Some(Selected::Saved { target, .. }) = machines.selected(chosen) else {
+            eyre::bail!("the recent computer lost its row");
+        };
+        expect_that!(target.identity, eq(&recent.identity));
+        Ok(())
     }
 }

@@ -4,13 +4,14 @@ use std::time::Instant;
 
 use egui::emath::GuiRounding as _;
 use egui::text::{LayoutJob, TextWrapping};
-use egui::{Align2, Color32, CornerRadius, Id, Rect, Response, Sense, Ui, pos2, vec2};
+use egui::{Align2, Color32, CornerRadius, Id, Key, Rect, Response, Sense, Ui, pos2, vec2};
 
+use super::computers::HEADER;
 use super::history::SPAN;
 use super::metrics::Metrics;
 use super::snapshot::{Action, Snapshot};
 use super::theme::{Face, Palette, mix};
-use super::{power, settings};
+use super::{computers, power, settings};
 use crate::machine::Question;
 
 /// The space between the window's edge and its text, in points.
@@ -67,8 +68,13 @@ impl View {
         ui.painter()
             .rect_filled(window, CornerRadius::ZERO, palette.surface);
 
+        let (header, below) = window.split_top_bottom_at_y(window.top() + f32::from(HEADER));
+        if HEADER != 0 {
+            let picked = computers::show(ui, header, &snapshot.computers, &palette);
+            actions.extend(picked.map(Action::Go));
+        }
         let tabs = Rect::from_min_size(
-            window.min + vec2(INSET, 8.0),
+            below.min + vec2(INSET, 8.0),
             vec2(window.width() - 2.0 * INSET, TABS_HEIGHT),
         );
         let was_metrics = self.tab == Tab::Metrics;
@@ -222,6 +228,24 @@ pub fn write_number(
     job.append(&number, 0.0, Face::Number.format(size, color));
     job.append(unit, 0.0, Face::Regular.format(size, color));
     write_job(ui, position, anchor, job)
+}
+
+/// Returns the row that a pressed arrow key leads to from the `last` one, if one is pressed.
+///
+/// Without a last one, it is the first row or the one at the bottom, and both ends stop it.
+pub fn after_arrow<'a, T: PartialEq>(ui: &Ui, rows: &'a [T], last: Option<&T>) -> Option<&'a T> {
+    let [up, down] =
+        ui.input(|input| [Key::ArrowUp, Key::ArrowDown].map(|key| input.key_pressed(key)));
+    if up == down {
+        return None;
+    }
+    let next = match rows.iter().position(|row| Some(row) == last) {
+        Some(at) if down => at + 1,
+        Some(at) => at.saturating_sub(1),
+        None if down => 0,
+        None => usize::MAX,
+    };
+    rows.get(next).or(rows.last())
 }
 
 pub fn write_job(ui: &Ui, position: egui::Pos2, anchor: Align2, job: LayoutJob) -> Rect {
@@ -425,7 +449,10 @@ mod tests {
         // The wheel turns once, and the list glides on from there.
         for frame in 0..60 {
             let mut input = RawInput {
-                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(312.0, 418.0))),
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(312.0, 418.0 + f32::from(HEADER)),
+                )),
                 time: Some(f64::from(frame) / 60.0),
                 ..RawInput::default()
             };
@@ -517,9 +544,10 @@ mod tests {
                 let said = texts.iter().any(|said| said == text);
                 expect_that!(said, eq(expected), "{text} in {state:?}");
             }
-            // The diagram names the computer, and so does a section with its numbers.
-            let names = texts.iter().filter(|text| *text == "workbench").count();
-            expect_that!(names, eq(1 + usize::from(target_encodes)), "{state:?}");
+            // The diagram names the computer, and so do a section with its numbers and the menu at the top.
+            let names = texts.iter().filter(|text| *text == "office").count();
+            let expected = 1 + usize::from(target_encodes) + usize::from(HEADER != 0);
+            expect_that!(names, eq(expected), "{state:?}");
         }
     }
 
@@ -655,13 +683,15 @@ mod tests {
         let start = Instant::now();
         let mut snapshot = preview::snapshot(State::ThroughJetkvm, start);
         let mut look = |computer: Option<&str>, address: &str, names: [&str; 3], are_cut| {
-            snapshot.computer = computer.map(Into::into);
+            preview::rename(&mut snapshot, computer.ok_or(address));
             snapshot.address = address.into();
             let shapes = shapes_in(&mut View::new(), &snapshot, start + preview::HISTORY);
-            // Each text that says this, from the top, of which the diagram has the first
+            // Each text that says this below the menu, from the top, of which the diagram has the first
             let texts = |said: &str| {
                 let texts = shapes.iter().filter_map(|shape| match &shape.shape {
-                    Shape::Text(text) if text.galley.text() == said => {
+                    Shape::Text(text)
+                        if text.galley.text() == said && text.pos.y >= f32::from(HEADER) =>
+                    {
                         Some((text.visual_bounding_rect(), text.galley.elided))
                     }
                     _ => None,
@@ -720,11 +750,15 @@ mod tests {
                 modifiers: Modifiers::NONE,
             })
         };
-        let [metrics, power, settings] = [60.0, 156.0, 250.0].map(|left| pos2(left, 22.0));
+        let [metrics, power, settings] =
+            [60.0, 156.0, 250.0].map(|left| pos2(left, f32::from(HEADER) + 22.0));
         for at in [metrics, power, settings, metrics] {
             for events in [vec![Event::PointerMoved(at)], click(at).to_vec()] {
                 let input = RawInput {
-                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(312.0, 834.0))),
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(312.0, 834.0 + f32::from(HEADER)),
+                    )),
                     events,
                     ..RawInput::default()
                 };
@@ -757,7 +791,10 @@ mod tests {
         let context = egui::Context::default();
         crate::side::theme::dress(&context);
         let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(312.0, 834.0))),
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(312.0, 834.0 + f32::from(HEADER)),
+            )),
             ..RawInput::default()
         };
         let mut output = context.run_ui(input, |ui| {

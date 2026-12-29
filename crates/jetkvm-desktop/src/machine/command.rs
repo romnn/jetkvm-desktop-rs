@@ -518,10 +518,12 @@ mod tests {
         let another = config(&KeyPair::generate(), &data)?;
         let refused = pair(&another, "office", code.clone(), &runtime);
         assert_that!(refused, err(anything()));
+        let another = config(&KeyPair::generate(), &data)?;
         assert_that!(another.connections().paired, is_empty());
 
         let own = config(&key, &data)?;
         pair(&own, "office", code, &runtime).or_fail()?;
+        let own = config(&key, &data)?;
         assert_that!(own.connections().paired, elements_are![eq(&key.public())]);
         Ok(())
     }

@@ -20,6 +20,20 @@ cfg_select! {
 
 pub use system::{code, watch_caps_lock};
 
+cfg_select! {
+    windows => {
+        #[expect(unsafe_code, reason = "the state of a key is reached through the interface of Windows")]
+        mod windows;
+        pub use self::windows::print_screen_is_down;
+    }
+    _ => {
+        /// Whether Print Screen is held, which only Windows does not tell as it is pressed.
+        pub fn print_screen_is_down() -> bool {
+            false
+        }
+    }
+}
+
 /// Whether the host's Command key stands for the target's Control key, and Control for
 /// its Super key, so that shortcuts such as Cmd+C work as a Mac user expects.
 ///

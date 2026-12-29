@@ -4,23 +4,20 @@
 //! goes to the target while the window has the focus, and what was copied on the target
 //! meanwhile comes back when the window loses it, so each side pastes with its own shortcut.
 
-use std::future::ready;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use color_eyre::eyre;
-use jetkvm_desktop_client::guest::{self, ClipboardStatus, Progress, VideoRate};
+use jetkvm_desktop_client::guest::{self, ClipboardStatus, FileDropError, Progress, VideoRate};
 use jetkvm_desktop_client::session::{CallError, Session};
 use jetkvm_desktop_client::state::{GuestClipboard, GuestInput, VideoState};
 use tokio::sync::{Semaphore, watch};
-use tokio::task::block_in_place;
-use winit::event_loop::EventLoopProxy;
 
-use crate::UserEvent;
-use crate::clipboard::{Held, Reader};
+use crate::clipboard::{Held, Questions, Share, System};
 use crate::notices::Message;
+use crate::tasks::Tasks;
+use crate::{UserEvent, WindowProxy};
 
 /// How far OS Services on the target can be used, as the device reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,9 +177,6 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Shares the clipboard between this computer and the target, as the viewer comes into use and
 /// goes out of it; the latest change makes what is still being read moot.
-///
-/// The local clipboard waits for the app that owns it, for seconds if that hangs, so a task of
-/// the runtime owns it, never the thread that draws.
 pub struct ClipboardSync {
     usage: watch::Sender<Usage<TargetClipboard>>,
 }
@@ -195,10 +189,6 @@ struct Usage<T> {
     /// change between them goes unseen.
     uses: u64,
     target: Option<T>,
-    /// While the viewer asks something, neither side gets anything.
-    paused: bool,
-    /// How many questions the viewer has closed so far, which tells of one also where it goes unseen.
-    questions: u64,
 }
 
 impl<T: PartialEq> Usage<T> {
@@ -207,113 +197,84 @@ impl<T: PartialEq> Usage<T> {
             focused: false,
             uses: 0,
             target: None,
-            paused: false,
-            questions: 0,
         })
     }
 
     /// Tells `usage` how things stand, if it differs from the last time.
-    fn update(usage: &watch::Sender<Self>, focused: bool, target: Option<T>, paused: bool) {
+    fn update(usage: &watch::Sender<Self>, focused: bool, target: Option<T>) {
         usage.send_if_modified(|usage| {
-            let now = (focused, &target, paused);
-            let changed = (usage.focused, &usage.target, usage.paused) != now;
+            let changed = (usage.focused, &usage.target) != (focused, &target);
             usage.uses += u64::from(focused && !usage.focused);
-            usage.questions += u64::from(usage.paused && !paused);
             usage.focused = focused;
             usage.target = target;
-            usage.paused = paused;
             changed
         });
     }
 }
 
 impl ClipboardSync {
-    /// Starts sharing, of the texts that a password manager marked as secret too if `passwords`.
-    pub fn new(
-        runtime: &tokio::runtime::Handle,
-        proxy: EventLoopProxy<UserEvent>,
-        passwords: bool,
-    ) -> Self {
+    /// Starts sharing the `local` one.
+    pub fn new(tasks: &mut Tasks, window: WindowProxy, local: Share) -> Self {
         let usage = Usage::channel();
-        match LocalClipboard::open(passwords) {
-            Ok(local) => {
-                let tell = move |problem| {
-                    if proxy.send_event(UserEvent::Clipboard(problem)).is_err() {
-                        tracing::debug!("a clipboard exchange after the window closed");
-                    }
-                };
-                runtime.spawn(share_clipboard(local, usage.subscribe(), tell));
-            }
-            Err(err) => tracing::warn!("no local clipboard; sharing is off: {err:#}"),
-        }
+        let tell = move |problem| window.tell(UserEvent::Clipboard(problem));
+        let questions = local.questions();
+        tasks.spawn(share_clipboard(local, questions, usage.subscribe(), tell));
         Self { usage }
     }
 
-    /// Keeps what the clipboard holds now from every target, until the user copies something else.
-    pub fn withhold(&self) {
-        self.usage.send_modify(|usage| usage.questions += 1);
-    }
-
-    /// Takes how things stand, which exchanges the clipboards when it differs from the last time, unless
-    /// that is `paused`.
-    pub fn update(
-        &self,
-        focused: bool,
-        session: Option<&Session>,
-        allows: Option<GuestClipboard>,
-        paused: bool,
-    ) {
+    /// Takes how things stand, which exchanges the clipboards when it differs from the last time.
+    pub fn update(&self, focused: bool, session: Option<&Session>, allows: Option<GuestClipboard>) {
         let target = session
             .zip(allows)
             .map(|(session, allows)| TargetClipboard {
                 session: session.clone(),
                 allows,
             });
-        Usage::update(&self.usage, focused, target, paused);
+        Usage::update(&self.usage, focused, target);
     }
 }
 
-/// Exchanges the clipboards as `usage` changes, and tells `tell` why a text was not shared, until one
+/// Exchanges the clipboards as `usage` changes, unless one of the `questions` stands, and tells `tell` why a text was not shared, until one
 /// is again.
 async fn share_clipboard<T: Clipboard + Clone + PartialEq>(
     mut local: impl Clipboard,
+    mut questions: Questions,
     mut usage: watch::Receiver<Usage<T>>,
     tell: impl Fn(Option<Problem>),
 ) {
     let mut exchange = Exchange::new();
     let mut was_focused = false;
-    while usage.changed().await.is_ok() {
+    loop {
+        tokio::select! {
+            biased;
+            changed = usage.changed() => if changed.is_err() {
+                return;
+            },
+            () = questions.changed() => {}
+        }
         let Usage {
             focused,
             uses,
             target,
-            paused,
-            questions,
         } = usage.borrow_and_update().clone();
         // A target that comes back only later must not replace what was copied here since.
         let left = was_focused && !focused;
         was_focused = focused;
-        let target = target.filter(|_| !paused);
-        let begins = focused && target.is_some();
-        // One look tells both what a question leaves here and what to share.
-        let held = if begins || questions != exchange.questions {
-            local.read().await
-        } else {
-            None
-        };
-        exchange.withhold(held.as_ref(), questions);
-        let Some(mut target) = target else {
+        let asks = questions.stand();
+        let Some(mut target) = target.filter(|_| !asks) else {
             continue;
         };
         let told = exchange.problem.clone();
         if focused {
-            let moot = || usage.has_changed().unwrap_or(true);
+            let held = local.read().await;
+            let moot = || usage.has_changed().unwrap_or(true) || questions.has_changed();
             exchange.begin(uses, held, &mut target, moot).await;
         } else if left {
-            let mut newer = usage.clone();
+            let (mut newer, mut asked) = (usage.clone(), questions.clone());
             tokio::select! {
                 biased;
                 _ = newer.changed() => {}
+                () = asked.changed() => {}
                 () = exchange.end(uses, &mut local, &mut target) => {}
             }
         }
@@ -338,44 +299,19 @@ trait Clipboard {
     async fn put(&mut self, text: &str) -> Put;
 }
 
-/// This computer's clipboard.
-struct LocalClipboard {
-    reader: Reader,
-    writer: arboard::Clipboard,
-    /// Whether it gives away the texts that a password manager marked as secret.
-    passwords: bool,
-}
-
-impl LocalClipboard {
-    fn open(passwords: bool) -> eyre::Result<Self> {
-        Ok(Self {
-            reader: Reader::open()?,
-            writer: arboard::Clipboard::new()?,
-            passwords,
-        })
-    }
-}
-
-impl Clipboard for LocalClipboard {
+impl<S: System> Clipboard for Share<S> {
     async fn read(&mut self) -> Option<Held> {
-        match self.reader.read(self.passwords).await {
-            Ok(held) => Some(held),
-            Err(err) => {
-                tracing::warn!("reading the local clipboard failed: {err:#}");
-                (!self.passwords).then_some(Held::Unknown)
-            }
-        }
+        Self::read(self).await
     }
 
-    fn put(&mut self, text: &str) -> impl Future<Output = Put> {
-        let set = block_in_place(|| self.writer.set_text(text));
-        ready(match set {
+    async fn put(&mut self, text: &str) -> Put {
+        match Self::put(self, text).await {
             Ok(()) => Put::Taken,
             Err(err) => {
-                tracing::warn!(%err, "setting the local clipboard failed");
+                tracing::warn!("setting the local clipboard failed: {err:#}");
                 Put::Failed
             }
-        })
+        }
     }
 }
 
@@ -441,10 +377,6 @@ struct Exchange<T> {
     last: Option<T>,
     /// Why the last text that was copied is not on both, if it is not.
     problem: Option<Problem>,
-    /// How many questions had closed as the local clipboard was last read.
-    questions: u64,
-    /// The text that it held after the last of them, for as long as it does.
-    withheld: Option<String>,
 }
 
 impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
@@ -455,24 +387,6 @@ impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
             looked: 0,
             last: None,
             problem: None,
-            questions: 0,
-            withheld: None,
-        }
-    }
-
-    /// Keeps what the local clipboard `held` here if one of so many `questions` has closed since the last
-    /// look, as the user may have copied a code or a password for it, whatever else is in the text.
-    ///
-    /// Where it could not be read, the next look decides that.
-    fn withhold(&mut self, held: Option<&Held>, questions: u64) {
-        let text = match held {
-            None | Some(Held::Unknown) => return,
-            Some(held) => held.text(),
-        };
-        if std::mem::replace(&mut self.questions, questions) != questions {
-            self.withheld = text.map(str::to_owned);
-        } else if self.withheld.as_deref() != text {
-            self.withheld = None;
         }
     }
 
@@ -499,7 +413,7 @@ impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
             None | Some(Held::Nothing) => false,
             Some(Held::Text(text)) if text.is_empty() => false,
             // It may be one that both sides have already.
-            Some(Held::Text(text)) if self.withheld.is_some() => text != self.shared,
+            Some(Held::Kept(text)) => text != self.shared,
             Some(Held::Text(text)) if text == self.shared => {
                 may_be_lost = new_session;
                 false
@@ -514,7 +428,7 @@ impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
                 self.problem = Some(TOO_LONG_HERE);
                 true
             }
-            Some(Held::Withheld | Held::Unknown) => {
+            Some(Held::Secret(_) | Held::Withheld | Held::Unknown) => {
                 self.problem = Some(PASSWORD_HERE);
                 true
             }
@@ -535,7 +449,7 @@ impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
                 String::new()
             }
             Some(Held::Text(text)) => text,
-            Some(Held::Nothing | Held::TooLong | Held::Withheld | Held::Unknown) => String::new(),
+            Some(_) => String::new(),
         };
         self.before.get_or_insert(held);
     }
@@ -579,7 +493,7 @@ impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
                 self.shared = text;
                 self.problem = None;
             }
-            Some(Held::Nothing | Held::Text(_) | Held::Withheld | Held::Unknown) => {}
+            Some(_) => {}
         }
         self.before = None;
     }
@@ -611,8 +525,8 @@ pub fn video_rate_name(rate: &VideoRate) -> String {
 }
 
 /// Asks the device for `rate`, which the settings show once the device reports it.
-pub fn set_video_rate(rate: VideoRate, session: &Session, runtime: &tokio::runtime::Handle) {
-    runtime.spawn({
+pub fn set_video_rate(rate: VideoRate, session: &Session, tasks: &mut Tasks) {
+    tasks.spawn({
         let session = session.clone();
         async move {
             if let Err(err) = guest::set_video_rate(&session, &rate).await {
@@ -625,14 +539,22 @@ pub fn set_video_rate(rate: VideoRate, session: &Session, runtime: &tokio::runti
     });
 }
 
+/// A closed channel can lose the answer after the file arrived.
+#[derive(Debug, Clone)]
+pub enum Delivery {
+    Saved(String),
+    Failed(String),
+    Unknown(String),
+}
+
 /// A file on its way to the target, as the side window shows it.
 #[derive(Debug, Clone)]
 pub struct Transfer {
     pub id: u64,
     pub name: String,
     pub progress: Progress,
-    /// `None` while running; then where the target saved it, or why it failed.
-    pub outcome: Option<Result<String, String>>,
+    /// None while running.
+    pub outcome: Option<Delivery>,
 }
 
 /// Progress of one transfer, sent from its task to the window.
@@ -640,7 +562,7 @@ pub struct Transfer {
 pub struct TransferUpdate {
     pub id: u64,
     pub progress: Progress,
-    pub outcome: Option<Result<String, String>>,
+    pub outcome: Option<Delivery>,
 }
 
 impl Transfer {
@@ -650,7 +572,7 @@ impl Transfer {
             id,
             name: file_name(path),
             progress: Progress::default(),
-            outcome: Some(Err(reason)),
+            outcome: Some(Delivery::Failed(reason)),
         }
     }
 }
@@ -667,10 +589,16 @@ pub fn update(transfers: &mut [Transfer], update: TransferUpdate) -> Option<Mess
 /// Returns what became of `transfers`, once none of them is on its way.
 fn outcome(transfers: &[Transfer]) -> Option<Message> {
     let mut failed = 0;
+    let mut unknown = false;
     for transfer in transfers {
-        if transfer.outcome.as_ref()?.is_err() {
-            failed += 1;
+        match transfer.outcome.as_ref()? {
+            Delivery::Saved(_) => {}
+            Delivery::Failed(_) => failed += 1,
+            Delivery::Unknown(_) => unknown = true,
         }
+    }
+    if unknown {
+        return Some(Message::UNCONFIRMED);
     }
     Some(match (failed, transfers.len()) {
         (0, _) => Message::SENT,
@@ -697,14 +625,14 @@ pub fn start_transfer(
     path: PathBuf,
     turns: &Arc<Semaphore>,
     session: &Session,
-    runtime: &tokio::runtime::Handle,
-    proxy: &EventLoopProxy<UserEvent>,
+    tasks: &mut Tasks,
+    window: &WindowProxy,
 ) -> Transfer {
     let name = file_name(&path);
-    runtime.spawn({
+    tasks.spawn({
         let turns = Arc::clone(turns);
         let session = session.clone();
-        let proxy = proxy.clone();
+        let window = window.clone();
         async move {
             // The permit is held until the task ends, so files go one at a time.
             // The semaphore is never closed, so a permit always comes.
@@ -717,9 +645,7 @@ pub fn start_transfer(
                     progress,
                     outcome,
                 };
-                if proxy.send_event(UserEvent::Transfer(update)).is_err() {
-                    tracing::debug!("transfer progress after the window closed");
-                }
+                window.tell(UserEvent::Transfer(update));
             };
             let mut reported = Instant::now();
             let mut last = Progress::default();
@@ -732,11 +658,16 @@ pub fn start_transfer(
             })
             .await;
             let outcome = match result {
-                Ok(outcome) if outcome.status == "ok" => Ok(outcome
-                    .path
-                    .unwrap_or_else(|| "the Downloads folder".into())),
-                Ok(outcome) => Err(outcome.status),
-                Err(err) => Err(err.to_string()),
+                Ok(outcome) if outcome.status == "ok" => Delivery::Saved(
+                    outcome
+                        .path
+                        .unwrap_or_else(|| "the Downloads folder".into()),
+                ),
+                Ok(outcome) => Delivery::Failed(outcome.status),
+                Err(err @ (FileDropError::ChannelClosed | FileDropError::Timeout)) => {
+                    Delivery::Unknown(err.to_string())
+                }
+                Err(err) => Delivery::Failed(err.to_string()),
             };
             send(last, Some(outcome));
         }
@@ -752,11 +683,16 @@ pub fn start_transfer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clipboard::{Asked, LocalClipboard};
+    use color_eyre::eyre::{self, OptionExt as _};
     use googletest::prelude::*;
     use jetkvm_desktop_client::state::{GuestFile, OsServices};
     use parking_lot::Mutex;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+    use std::future::ready;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::runtime::Handle;
+    use tokio::task::JoinHandle;
 
     /// A clipboard with a text, which is empty while it holds something else, or `None` while it
     /// cannot be read.
@@ -767,8 +703,6 @@ mod tests {
         nothing: Arc<AtomicBool>,
         /// Whether the text is a password that it keeps to itself.
         secret: Arc<AtomicBool>,
-        /// Whether it says that what cannot be read may be a password.
-        wary: Arc<AtomicBool>,
         /// The longest text that gets there and back.
         limit: usize,
         /// Held while it takes its time to answer that it took a text.
@@ -789,7 +723,6 @@ mod tests {
                 content: Arc::new(Mutex::new(Some(text.into()))),
                 nothing: Arc::default(),
                 secret: Arc::default(),
-                wary: Arc::default(),
                 limit: usize::MAX,
                 slow: Arc::default(),
                 session: 0,
@@ -817,21 +750,37 @@ mod tests {
         }
     }
 
+    /// As this computer's clipboard.
+    impl System for Text {
+        fn read(&mut self, secrets: bool) -> impl Future<Output = eyre::Result<Held>> + Send {
+            let is_secret = self.secret.load(Ordering::Relaxed);
+            let held = self.get().map(|text| match (is_secret, secrets) {
+                (false, _) => Held::Text(text),
+                (true, true) => Held::Secret(text),
+                (true, false) => Held::Withheld,
+            });
+            ready(held.ok_or_eyre("it is busy"))
+        }
+
+        fn put(&mut self, text: &str) -> eyre::Result<()> {
+            self.copy(text);
+            Ok(())
+        }
+    }
+
+    /// As the target's.
     impl Clipboard for Text {
         fn read(&mut self) -> impl Future<Output = Option<Held>> {
-            let unread = || self.wary.load(Ordering::Relaxed).then_some(Held::Unknown);
-            let held = self.get().map(|text| {
-                if self.secret.load(Ordering::Relaxed) {
-                    Held::Withheld
-                } else if self.nothing.load(Ordering::Relaxed) {
+            let is_empty = self.nothing.load(Ordering::Relaxed);
+            ready(self.get().map(|text| {
+                if is_empty {
                     Held::Nothing
                 } else if text.len() > self.limit {
                     Held::TooLong
                 } else {
                     Held::Text(text)
                 }
-            });
-            ready(held.or_else(unread))
+            }))
         }
 
         async fn put(&mut self, text: &str) -> Put {
@@ -848,7 +797,11 @@ mod tests {
     struct Shared {
         local: Text,
         target: Text,
+        clipboard: LocalClipboard<Text>,
+        /// Stands while the viewer asks something.
+        asked: RefCell<Option<Asked<Text>>>,
         usage: watch::Sender<Usage<Text>>,
+        sharing: JoinHandle<()>,
         /// What the user was told last.
         problem: Arc<Mutex<Option<Problem>>>,
     }
@@ -856,18 +809,34 @@ mod tests {
     impl Shared {
         /// Starts sharing without a session, and with the viewer not in use.
         fn new(local: &str, target: &str) -> Self {
-            let (local, target) = (Text::new(local), Text::new(target));
+            let local = Text::new(local);
+            let clipboard = LocalClipboard::with(local.clone(), Handle::current());
+            Self::with(local, clipboard, target, false)
+        }
+
+        /// Starts sharing with a `target`, which gets secrets too if `secrets`.
+        fn with(local: Text, clipboard: LocalClipboard<Text>, target: &str, secrets: bool) -> Self {
             let usage = Usage::channel();
             let problem = Arc::<Mutex<_>>::default();
             let told = Arc::clone(&problem);
             let tell = move |problem| *told.lock() = problem;
-            tokio::spawn(share_clipboard(local.clone(), usage.subscribe(), tell));
+            let share = clipboard.share(secrets);
+            let questions = share.questions();
             Self {
                 local,
-                target,
+                target: Text::new(target),
+                clipboard,
+                asked: RefCell::default(),
+                sharing: tokio::spawn(share_clipboard(share, questions, usage.subscribe(), tell)),
                 usage,
                 problem,
             }
+        }
+
+        /// Leaves the target for another one.
+        fn switch(self, target: &str, secrets: bool) -> Self {
+            self.sharing.abort();
+            Self::with(self.local, self.clipboard, target, secrets)
         }
 
         /// Gives the viewer the focus or takes it, with a session or without one.
@@ -875,12 +844,19 @@ mod tests {
             self.ask(focused, connected, false).await;
         }
 
-        /// The same, while the viewer asks something if `paused`.
-        async fn ask(&self, focused: bool, connected: bool, paused: bool) {
+        /// The same, while the viewer asks something if `asks`.
+        async fn ask(&self, focused: bool, connected: bool, asks: bool) {
+            self.asked.replace(asks.then(|| self.clipboard.ask()));
             let target = connected.then(|| self.target.clone());
-            Usage::update(&self.usage, focused, target, paused);
-            // The exchange runs to its end meanwhile, as nothing in it waits.
-            tokio::task::yield_now().await;
+            Usage::update(&self.usage, focused, target);
+            self.settle().await;
+        }
+
+        /// Lets everything run to its end, as nothing in it waits for the world outside.
+        async fn settle(&self) {
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
         }
 
         fn assert(&self, local: &str, target: &str) {
@@ -893,13 +869,15 @@ mod tests {
     /// of them arrived, and none about how far each is.
     #[gtest]
     fn files_that_are_dropped_together_end_as_one() {
-        let saved = || Ok("/home/max/Downloads/report.pdf".to_owned());
-        let failed = || Err("the disk is full".to_owned());
+        let saved = || Delivery::Saved("report.pdf".to_owned());
+        let failed = || Delivery::Failed("the disk is full".to_owned());
+        let unknown = || Delivery::Unknown("no answer".to_owned());
         for (outcomes, word) in [
             (vec![saved(), saved(), saved()], Message::SENT),
             (vec![failed(), saved(), saved()], Message::SOME_FAILED),
             (vec![failed(), failed()], Message::FILES_FAILED),
             (vec![failed()], Message::FILE_FAILED),
+            (vec![unknown(), saved()], Message::UNCONFIRMED),
         ] {
             let transfer = |id| Transfer {
                 id,
@@ -1112,18 +1090,81 @@ mod tests {
     #[tokio::test]
     async fn a_question_that_goes_unseen_keeps_its_text_here() {
         let shared = Shared::new("4821 5093", "old");
-        shared.usage.send_modify(|usage| usage.questions += 1);
+        drop(shared.clipboard.ask());
         shared.set(true, true).await;
         shared.assert("4821 5093", "old");
+    }
+
+    /// Neither does another computer get it, however the question ended and whichever window asked, until
+    /// something else is copied.
+    #[tokio::test]
+    async fn what_was_copied_for_a_question_stays_here_after_a_switch() {
+        for leaves_with_question in [true, false] {
+            let shared = Shared::new("here", "old");
+            // The window beside the viewer asks, which has the focus itself.
+            let mut asked = Some(shared.clipboard.ask());
+            shared.local.copy("4821 5093");
+            shared.set(true, true).await;
+            shared.assert("4821 5093", "old");
+            let shared = if leaves_with_question {
+                let shared = shared.switch("other", true);
+                drop(asked.take());
+                shared
+            } else {
+                drop(asked.take());
+                shared.settle().await;
+                shared.assert("4821 5093", "old");
+                shared.switch("other", true)
+            };
+            for focused in [true, false, true] {
+                shared.set(focused, true).await;
+                shared.assert("4821 5093", "other");
+            }
+            shared.set(false, true).await;
+            shared.local.copy("next");
+            shared.set(true, true).await;
+            shared.assert("next", "next");
+        }
+    }
+
+    /// The first viewer to present may already be the second computer.
+    #[tokio::test]
+    async fn a_secret_before_the_first_picture_stays_here() {
+        let local = Text::new("");
+        local.copy_password("password");
+        let clipboard = LocalClipboard::with(local.clone(), Handle::current());
+        let shared = Shared::with(local, clipboard, "old", true);
+        shared.set(true, true).await;
+        shared.assert("password", "old");
+    }
+
+    /// A secret that was there before the user went to another computer stays here, also where that one takes
+    /// secrets, unlike another text and one that is marked and copied afterwards.
+    #[tokio::test]
+    async fn a_secret_stays_here_after_a_switch() {
+        let shared = Shared::new("here", "old");
+        shared.set(true, true).await;
+        let shared = shared.switch("second", true);
+        shared.set(true, true).await;
+        shared.assert("here", "here");
+        shared.set(false, true).await;
+        shared.local.copy_password("password");
+
+        let shared = shared.switch("third", true);
+        shared.set(true, true).await;
+        shared.assert("password", "third");
+        shared.set(false, true).await;
+        shared.local.copy_password("another");
+        shared.set(true, true).await;
+        shared.assert("another", "another");
     }
 
     /// A text that cannot be read as the question closes, as while another program has the clipboard open,
     /// is not sent once it can.
     #[tokio::test]
     async fn an_unreadable_text_stays_here_after_a_question() {
-        for wary in [false, true] {
-            let shared = Shared::new("4821 5093", "old");
-            shared.local.wary.store(wary, Ordering::Relaxed);
+        for secrets in [true, false] {
+            let shared = Shared::new("4821 5093", "old").switch("old", secrets);
             let copied = shared.local.content.lock().take();
             shared.ask(true, true, true).await;
             shared.set(true, true).await;
@@ -1194,7 +1235,7 @@ mod tests {
         shared.local.copy_password("password");
         shared.set(true, true).await;
         drop(slow);
-        tokio::task::yield_now().await;
+        shared.settle().await;
         assert_that!(*shared.problem.lock(), some(eq(&PASSWORD_HERE)));
         shared.set(false, true).await;
         shared.assert("password", "copied");
@@ -1259,10 +1300,12 @@ mod tests {
             // It is looked at before the question, and again after the answer.
             let ended = Cell::new(!asks);
             exchange
-                .begin(1, local.read().await, &mut target, || ended.replace(true))
+                .begin(1, Clipboard::read(&mut local).await, &mut target, || {
+                    ended.replace(true)
+                })
                 .await;
             assert_that!(target.get(), some(eq("")));
-            let held = local.read().await;
+            let held = Clipboard::read(&mut local).await;
             exchange.begin(1, held, &mut target, || false).await;
             assert_that!(target.get(), some(eq(after)));
         }

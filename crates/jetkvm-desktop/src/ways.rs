@@ -126,6 +126,16 @@ struct Active {
     leaving: bool,
 }
 
+impl Active {
+    /// Lets nothing more of the session reach the `player` and the TVs.
+    fn silence(&self, player: Option<&AudioWorker>) {
+        self.tap.set_in_use(false);
+        if let Some(player) = player {
+            player.end(&self.audio);
+        }
+    }
+}
+
 impl Switch {
     pub fn new(
         player: Option<AudioWorker>,
@@ -141,8 +151,8 @@ impl Switch {
         }
     }
 
-    /// Follows the connections' `news` and the user's `preference` until nobody is left to send
-    /// any; with `both` ways, it is patient at the start.
+    /// Follows the connections' `news` and the user's `preference` until the user leaves the computer, by when
+    /// nothing of it reaches the player and the TVs; with `both` ways, it is patient at the start.
     pub async fn run(
         mut self,
         mut news: mpsc::UnboundedReceiver<News>,
@@ -183,6 +193,9 @@ impl Switch {
                     None => return,
                 },
                 changed = preference.changed() => if changed.is_err() {
+                    if let Some(active) = &self.active {
+                        active.silence(self.player.as_ref());
+                    }
                     return;
                 },
                 () = &mut patience, if patient => patient = false,
@@ -205,11 +218,8 @@ impl Switch {
         if let Some(active) = &mut self.active {
             if wanted != Some(active.way) && !active.leaving {
                 active.leaving = true;
-                active.tap.set_in_use(false);
-                if let Some(player) = &self.player {
-                    player.end(&active.audio);
-                }
                 active.session.close();
+                active.silence(self.player.as_ref());
             }
         } else if let Some(way) = wanted
             && let Some(standby) = self.standby.of_mut(way).take()
@@ -275,10 +285,7 @@ impl Switch {
     fn ended(&mut self, way: Way) {
         *self.standby.of_mut(way) = None;
         if let Some(active) = self.active.take_if(|active| active.way == way) {
-            // It stops this session's work at its next step, or never starts it.
-            if let Some(player) = &self.player {
-                player.end(&active.audio);
-            }
+            active.silence(self.player.as_ref());
             self.in_use.send_replace(None);
             self.window.tell(UserEvent::SessionEnded);
         }

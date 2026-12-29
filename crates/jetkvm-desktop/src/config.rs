@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
 use etcetera::BaseStrategy as _;
@@ -18,8 +19,9 @@ use jetkvm_desktop_client::system_state::Broker;
 use jetkvm_desktop_video::Scaling;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::block_in_place;
+use tokio::time::{Duration, Instant, timeout_at};
 use toml_edit::de::{Error, from_document};
 use toml_edit::{Document, DocumentMut, Item, Table, TableLike};
 
@@ -27,6 +29,7 @@ use crate::connection::brief;
 use crate::pairing::{Before, Folder, Keyring, KnownBy, KnownKey, PairedComputer, Partner};
 use crate::password_file::PasswordFile;
 use crate::route::{Goal, Route, Whom};
+use crate::tasks::Tasks;
 use crate::{UserEvent, WindowProxy};
 
 /// The file in the working directory.
@@ -106,7 +109,7 @@ struct Connection {
 }
 
 /// What a connection leads to.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 enum LeadsTo {
     /// A JetKVM, and OS Services on its computer if that has it.
     JetKvm {
@@ -120,7 +123,7 @@ enum LeadsTo {
 }
 
 /// A computer that runs OS Services itself.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct Computer {
     /// Where it may be, of which there is at least one.
     addresses: Vec<DeviceAddress>,
@@ -130,8 +133,12 @@ struct Computer {
 
 impl Contents {
     fn open(path: &Path) -> eyre::Result<Self> {
-        let text = std::fs::read_to_string(path)?;
-        Ok(Self::parse(&text)?)
+        let text = std::fs::read_to_string(path).map_err(eyre::Report::from);
+        let contents = text.and_then(|text| Ok(Self::parse(&text)?));
+        let contents = contents
+            .wrap_err_with(|| format!("reading the settings in {} failed", path.display()))?;
+        tracing::info!(path = %path.display(), "read the settings");
+        Ok(contents)
     }
 
     /// Puts what the `command_line` says before the settings of every connection.
@@ -194,12 +201,31 @@ impl Contents {
     }
 }
 
+impl LeadsTo {
+    fn jetkvm(&self) -> Option<&DeviceAddress> {
+        match self {
+            Self::JetKvm { address, .. } => Some(address),
+            Self::Computer(_) => None,
+        }
+    }
+
+    fn computer(&self) -> Option<&Computer> {
+        match self {
+            Self::JetKvm { direct, .. } => direct.as_ref(),
+            Self::Computer(computer) => Some(computer),
+        }
+    }
+}
+
 impl Connection {
     fn computer(&self) -> Option<&Computer> {
-        match &self.leads_to {
-            LeadsTo::JetKvm { direct, .. } => direct.as_ref(),
-            LeadsTo::Computer(computer) => Some(computer),
-        }
+        self.leads_to.computer()
+    }
+
+    /// Whether it leads to the same machines as `other`, wherever their password is.
+    fn is_same(&self, other: &LeadsTo) -> bool {
+        let own = &self.leads_to;
+        own.jetkvm() == other.jetkvm() && own.computer() == other.computer()
     }
 
     /// Reads the addresses apart from the rest, so that [`Settings`] can refuse unknown keys.
@@ -302,14 +328,86 @@ pub struct Config {
     /// Whether it was found in the working directory, where someone else may have put it.
     pub found_locally: bool,
     contents: Contents,
+    /// What the command line says, which counts first however often the file is read.
+    command_line: Settings,
     /// Where this program keeps its own files.
     folder: Folder,
+    /// The list of the paired computers, read together with the settings, or why it cannot be read.
+    ///
+    /// Whoever looks something up goes by both as they were then, and nothing waits for the disk.
+    paired: Read,
     keyring: Keyring,
+}
+
+/// Who an entry of the list was when it was read, which its name alone does not tell.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Identity {
+    /// The connection with this name in the settings file, and the machines that it leads to.
+    Connection {
+        name: String,
+        jetkvm: Option<DeviceAddress>,
+        computer: Option<Who>,
+    },
+    /// The computer with this key, which only a code paired.
+    Paired(PublicKey),
+    /// Whatever is at the address that the user gave, or that the search found, and that is not saved.
+    Address(String),
+}
+
+/// Which computer a connection leads to.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Who {
+    /// The one with this key, wherever it is.
+    Key(PublicKey),
+    /// Whichever is at one of these addresses, as its key is not known.
+    At(Vec<DeviceAddress>),
+}
+
+impl Who {
+    fn of(goal: &Goal) -> Self {
+        let known = goal.whom.key();
+        known.map_or_else(
+            || Self::At(goal.addresses.clone()),
+            |known| Self::Key(known.key),
+        )
+    }
+}
+
+pub const READING: Duration = Duration::from_secs(2);
+const TOO_LONG: &str = "Reading the settings and paired computers took too long.";
+
+/// Reads the settings and the paired computers again beside the thread of the windows, which a disk could hold up.
+#[derive(Debug, Default)]
+pub struct Reader {
+    /// How many readings have begun, of which only the last one counts.
+    begun: u64,
+}
+
+impl Reader {
+    /// Begins to read what `config` was read from, and has `window` told.
+    pub fn begin(&mut self, config: &Arc<Config>, tasks: &mut Tasks, window: &WindowProxy) {
+        self.begun += 1;
+        let (number, config, window) = (self.begun, Arc::clone(config), window.clone());
+        tasks.spawn(async move {
+            let deadline = Instant::now() + READING;
+            let read = match config.settle_by(deadline).await {
+                Ok(()) => config.read_by(deadline).await,
+                Err(reason) => Err(reason),
+            };
+            window.tell(UserEvent::Read(number, read));
+        });
+    }
+
+    /// Whether the reading with this `number` began last.
+    pub fn is_last(&self, number: u64) -> bool {
+        number == self.begun
+    }
 }
 
 /// What a name, an address or an entry of the list stands for: whom to connect to, and with what settings.
 #[derive(Debug, Clone)]
 pub struct Target {
+    pub identity: Identity,
     pub route: Route,
     /// What the command line says, then its connection in the file, and then what is there for every one.
     pub settings: Settings,
@@ -317,11 +415,77 @@ pub struct Target {
 }
 
 /// Where the settings of a [`Target`] are saved.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Place {
     path: PathBuf,
     /// The connection in the file they belong to, or else they are for every JetKVM.
-    connection: Option<String>,
+    connection: Option<Entry>,
+}
+
+/// A connection in the file, which another one with its name is not.
+#[derive(Debug, Clone, PartialEq)]
+struct Entry {
+    name: String,
+    leads_to: LeadsTo,
+}
+
+impl Entry {
+    /// Returns it as it is among these `connections`, if it still is.
+    fn among<'a>(&self, connections: &'a BTreeMap<String, Connection>) -> Option<&'a Connection> {
+        let same = connections.get(&self.name);
+        same.filter(|connection| connection.is_same(&self.leads_to))
+    }
+}
+
+impl Target {
+    /// Returns it by the way of `chosen`: through the JetKVM or to the computer alone, and at the addresses that
+    /// `chosen` has for the computer too.
+    fn along(mut self, chosen: &Route) -> Self {
+        let route = &mut self.route;
+        let goes_through = |route: &Route| route.main.whom == Whom::JetKvm;
+        match (goes_through(chosen), goes_through(route)) {
+            (true, false) => {
+                let computer = std::mem::replace(&mut route.main, chosen.main.clone());
+                route.direct = Some(computer);
+            }
+            (false, true) => {
+                if let Some(computer) = route.direct.take() {
+                    route.main = computer;
+                    route.password_file = None;
+                }
+            }
+            (true, true) | (false, false) => {}
+        }
+        let Goal { addresses, whom } = chosen.to_computer();
+        if *whom != Whom::JetKvm {
+            for address in addresses {
+                route.also_at(address.clone().of_os_services());
+            }
+        }
+        self
+    }
+
+    /// Returns the address of its JetKVM, if it goes through one.
+    fn jetkvm(&self) -> Option<&[DeviceAddress]> {
+        let Goal { addresses, whom } = &self.route.main;
+        (*whom == Whom::JetKvm).then_some(addresses)
+    }
+
+    fn connection(&self) -> Option<&str> {
+        self.place
+            .connection
+            .as_ref()
+            .map(|entry| entry.name.as_str())
+    }
+}
+
+impl Listed<'_> {
+    /// Returns the entry that is still the one with this `identity`, if there is one.
+    pub fn entry(&self, identity: &Identity) -> Option<&Target> {
+        self.targets
+            .iter()
+            .find(|target| target.identity == *identity)
+    }
 }
 
 /// What came of reading the list of the paired computers.
@@ -384,12 +548,12 @@ impl Target {
 
 /// The machines that this viewer knows, from the settings and from pairing.
 #[derive(Debug)]
-pub struct Listed {
+pub struct Listed<'a> {
     pub targets: Vec<Target>,
     /// The keys that a code made known, also those that the settings have too.
     pub paired: Vec<PublicKey>,
     /// Why those that only a code paired are missing.
-    pub problem: Option<eyre::Report>,
+    pub problem: Option<&'a eyre::Report>,
 }
 
 impl Config {
@@ -398,10 +562,29 @@ impl Config {
     pub fn for_test(text: &str, data: &Path) -> eyre::Result<Self> {
         let contents = Contents::parse(text)?;
         let folder = Folder::for_test(data);
-        Ok(Self::new("config.toml".into(), false, contents, folder))
+        let nothing = Settings::default();
+        Ok(Self::new(
+            "config.toml".into(),
+            false,
+            contents,
+            folder,
+            nothing,
+        ))
     }
 
-    fn new(path: PathBuf, found_locally: bool, contents: Contents, folder: Folder) -> Self {
+    /// Reads the list of the paired computers again after a test has changed it.
+    #[cfg(test)]
+    fn pairings_changed(&mut self) {
+        self.paired = self.folder.paired();
+    }
+
+    fn new(
+        path: PathBuf,
+        found_locally: bool,
+        contents: Contents,
+        folder: Folder,
+        command_line: Settings,
+    ) -> Self {
         let connections = contents.connections.values();
         let declared = connections.filter_map(|connection| connection.computer()?.key);
         // A file that was only found may be someone else's, who must not name whom to trust.
@@ -416,7 +599,9 @@ impl Config {
             keyring: Keyring::new(folder.clone(), declared, &path),
             path,
             found_locally,
-            contents,
+            contents: contents.after(&command_line),
+            command_line,
+            paired: folder.paired(),
             folder,
         }
     }
@@ -432,29 +617,128 @@ impl Config {
     pub fn read(
         named: Option<PathBuf>,
         folder: Folder,
-        command_line: &Settings,
+        command_line: Settings,
     ) -> eyre::Result<Self> {
         let local = PathBuf::from(LOCAL_FILE);
-        let found_locally = named.is_none() && local.exists();
+        let is_named = named.is_some();
+        let found_locally = !is_named && local.exists();
         let path = match named {
             Some(named) => named,
             None if found_locally => local,
-            None => {
-                let own = etcetera::choose_base_strategy()?
-                    .config_dir()
-                    .join(OWN_FILE);
-                if !own.exists() {
-                    let contents = Contents::default().after(command_line);
-                    return Ok(Self::new(own, found_locally, contents, folder));
-                }
-                own
-            }
+            None => etcetera::choose_base_strategy()?
+                .config_dir()
+                .join(OWN_FILE),
         };
-        let contents = Contents::open(&path)
-            .wrap_err_with(|| format!("reading the settings in {} failed", path.display()))?;
-        tracing::info!(path = %path.display(), "read the settings");
-        let contents = contents.after(command_line);
-        Ok(Self::new(path, found_locally, contents, folder))
+        // The user's own file may not be there yet.
+        let contents = if path.exists() || is_named {
+            Contents::open(&path)?
+        } else {
+            Contents::default()
+        };
+        Ok(Self::new(
+            path,
+            found_locally,
+            contents,
+            folder,
+            command_line,
+        ))
+    }
+
+    /// A choice cannot be confirmed while a pairing change is outstanding.
+    pub async fn settle_by(&self, deadline: Instant) -> Result<(), String> {
+        timeout_at(deadline, self.keyring().settled())
+            .await
+            .map_err(|_| TOO_LONG.to_owned())
+    }
+
+    /// Reads both files once the pairing changes have settled.
+    pub async fn read_by(self: &Arc<Self>, deadline: Instant) -> Result<Arc<Self>, String> {
+        let config = Arc::clone(self);
+        let read = async move { tokio::task::spawn_blocking(move || config.read_again()).await? };
+        match timeout_at(deadline, read).await {
+            Ok(Ok(config)) => Ok(config),
+            Ok(Err(err)) => {
+                tracing::warn!("reading the settings failed: {err:#}");
+                Err(format!("Could not read the settings. {}", brief(&err)))
+            }
+            Err(_) => Err(TOO_LONG.into()),
+        }
+    }
+
+    fn read_again(&self) -> eyre::Result<Arc<Self>> {
+        let contents = if self.path.try_exists()? {
+            Contents::open(&self.path)?
+        } else {
+            Contents::default()
+        };
+        Ok(Arc::new(Self::new(
+            self.path.clone(),
+            self.found_locally,
+            contents,
+            self.folder.clone(),
+            self.command_line.clone(),
+        )))
+    }
+
+    /// Returns `target` as the entry that it was chosen from is here, or with the settings of now where it never
+    /// was in the list.
+    ///
+    /// The way that the user chose stays, and `None` means that the entry is gone or leads to somebody else.
+    pub fn renew(&self, target: &Target) -> Option<Target> {
+        let known = target.route.to_computer().whom.key();
+        match (&target.identity, known) {
+            (Identity::Address(_), None) => Some(Target {
+                settings: self.contents.settings.clone(),
+                route: Route {
+                    keyring: self.keyring.clone(),
+                    ..target.route.clone()
+                },
+                ..target.clone()
+            }),
+            // The user can leave before the list has caught up with a newly proved key.
+            (
+                Identity::Address(_)
+                | Identity::Connection {
+                    computer: Some(_), ..
+                },
+                Some(known),
+            ) => self.recognize(target, &known.key),
+            _ => {
+                let entry = self.connections().entry(&target.identity)?.clone();
+                Some(entry.along(&target.route))
+            }
+        }
+    }
+
+    /// A key identifies the computer and can supply a connection for an unsaved address.
+    pub fn proved(&self, target: &mut Target, key: PublicKey) {
+        if let Some(saved) = self.recognize(target, &key) {
+            *target = saved;
+        } else {
+            // A new pairing may only be in the next reading.
+            target.route.expect(key);
+        }
+    }
+
+    /// Returns the chosen connection once it has this key, or a match by key for an unsaved address.
+    pub fn recognize(&self, target: &Target, key: &PublicKey) -> Option<Target> {
+        if let Identity::Connection { name, jetkvm, .. } = &target.identity {
+            let identity = Identity::Connection {
+                name: name.clone(),
+                jetkvm: jetkvm.clone(),
+                computer: Some(Who::Key(*key)),
+            };
+            let entry = self.connections().entry(&identity)?.clone();
+            return Some(entry.along(&target.route));
+        }
+        let machines = self.machines().into_iter();
+        let entry = machines.map(|machine| machine.target).find(|machine| {
+            let known = machine.route.to_computer().whom.key();
+            let other = machine.jetkvm().filter(|_| target.jetkvm().is_some());
+            known.is_some_and(|known| known.key == *key)
+                && other.is_none_or(|other| target.jetkvm() == Some(other))
+        })?;
+        Some(entry.along(&target.route))
     }
 
     /// Returns the keys of this viewer and of the computers that it knows.
@@ -464,30 +748,26 @@ impl Config {
 
     /// Returns the connections in the file, and then the computers that only a code paired, each with a
     /// name of its own.
-    pub fn connections(&self) -> Listed {
-        let read = self.folder.paired();
-        let machines = self.machines(&read).into_iter();
+    pub fn connections(&self) -> Listed<'_> {
+        let machines = self.machines().into_iter();
         let targets = machines.map(|machine| machine.target).collect();
-        let (paired, problem) = match read {
-            Ok(paired) => (paired, None),
-            Err(err) => (Vec::new(), Some(err)),
-        };
+        let paired = self.paired.as_deref().unwrap_or_default().iter();
         Listed {
             targets,
-            paired: paired.iter().map(|computer| computer.key).collect(),
-            problem,
+            paired: paired.map(|computer| computer.key).collect(),
+            problem: self.paired.as_ref().err(),
         }
     }
 
     /// Returns every machine that this viewer knows, each of them once.
     ///
     /// Whoever asks what a name, an address or a key stands for looks here, and nowhere else.
-    fn machines<'a>(&self, read: &'a Read) -> Vec<Machine<'a>> {
+    fn machines(&self) -> Vec<Machine<'_>> {
         let connections = self.contents.connections.iter();
         let mut machines: Vec<_> = connections
-            .map(|(name, connection)| self.connection(name, connection, read))
+            .map(|(name, connection)| self.connection(name, connection))
             .collect();
-        let paired = read.as_deref().unwrap_or_default();
+        let paired = self.paired.as_deref().unwrap_or_default();
         for computer in paired {
             if machines.iter().any(|machine| machine.has(&computer.key)) {
                 continue;
@@ -501,7 +781,8 @@ impl Config {
                     .contains_key(computer.name.as_str());
             let mut target = self.computer(computer);
             if is_taken {
-                target.route.name = target.route.address();
+                let Route { name, .. } = &target.route;
+                target.route.name = format!("{name} ({})", target.route.address());
             }
             machines.push(Machine {
                 target,
@@ -520,20 +801,19 @@ impl Config {
     /// Fails when `text` names several machines, when it names none and is no address, or when nobody can
     /// tell which computer it leads to.
     pub fn find(&self, text: &str) -> eyre::Result<Target> {
-        let read = self.folder.paired();
-        let found = self.look_up(text, &read)?;
+        let found = self.look_up(text)?;
         Ok(found.machine.target)
     }
 
-    fn look_up<'a>(&self, text: &str, read: &'a Read) -> eyre::Result<Found<'a>> {
+    fn look_up(&self, text: &str) -> eyre::Result<Found<'_>> {
         // Every text that names a machine passes here, so the space around one counts nowhere.
         let text = text.trim();
         let address = text.parse::<DeviceAddress>();
-        let named = self.named(text, address.as_ref().ok(), read);
+        let named = self.named(text, address.as_ref().ok());
         let found = match <[Found; 1]>::try_from(named) {
             Ok([only]) => only,
             Err(none) if none.is_empty() => {
-                let address = match (address, read) {
+                let address = match (address, &self.paired) {
                     (Ok(address), _) => address,
                     // It may be the name of a computer in the list, which cannot be read.
                     (Err(_), Err(broken)) => eyre::bail!("{broken:#}"),
@@ -551,7 +831,11 @@ impl Config {
                 };
                 Found {
                     machine: Machine {
-                        target: self.target(text.to_owned(), main),
+                        target: self.target(
+                            Identity::Address(text.to_owned()),
+                            text.to_owned(),
+                            main,
+                        ),
                         paired: Vec::new(),
                     },
                     named: Named::At(vec![address]),
@@ -560,7 +844,7 @@ impl Config {
             Err(several) => {
                 let several = several.into_iter().map(|found| found.machine.target);
                 let several: Vec<_> = several.collect();
-                eyre::bail!(self.ambiguous(text, &several, read))
+                eyre::bail!(self.ambiguous(text, &several))
             }
         };
         if let Whom::Unclear(reason) = &found.machine.target.route.main.whom {
@@ -574,18 +858,13 @@ impl Config {
     ///
     /// The computer beside a JetKVM comes alone where the JetKVM is not meant, with the settings of its
     /// connection.
-    fn named<'a>(
-        &self,
-        text: &str,
-        address: Option<&DeviceAddress>,
-        read: &'a Read,
-    ) -> Vec<Found<'a>> {
+    fn named(&self, text: &str, address: Option<&DeviceAddress>) -> Vec<Found<'_>> {
         if let Some((name, connection)) = self.contents.connections.get_key_value(text) {
-            let machine = self.connection(name, connection, read);
+            let machine = self.connection(name, connection);
             let named = Named::Connection;
             return vec![Found { machine, named }];
         }
-        let machines = self.machines(read).into_iter();
+        let machines = self.machines().into_iter();
         let found = machines.filter_map(|Machine { target, paired }| {
             let main = &target.route.main;
             if main.whom == Whom::JetKvm && address.is_some_and(|at| main.is_at(at)) {
@@ -610,9 +889,9 @@ impl Config {
     }
 
     /// Returns what starts `target` alone, or what has to be done before anything does.
-    fn way(&self, target: &Target, read: &Read) -> String {
+    fn way(&self, target: &Target) -> String {
         let Route { name, main, .. } = &target.route;
-        match (&target.place.connection, &main.whom) {
+        match (target.connection(), &main.whom) {
             (Some(connection), Whom::Unclear(reason)) => {
                 return format!("first settle the connection `{connection}`: {reason}");
             }
@@ -623,7 +902,7 @@ impl Config {
         let mut texts = std::iter::once(name.clone()).chain(addresses);
         let alone = texts.find(|text| {
             let address = text.parse::<DeviceAddress>().ok();
-            let named = self.named(text, address.as_ref(), read);
+            let named = self.named(text, address.as_ref());
             matches!(named.as_slice(), [only] if only.machine.target.route.main.whom == main.whom)
         });
         match alone {
@@ -636,8 +915,8 @@ impl Config {
 
     /// Returns what to say about a `text` that names `several` machines: each of them, with what starts it
     /// alone.
-    fn ambiguous(&self, text: &str, several: &[Target], read: &Read) -> String {
-        let ways = several.iter().map(|target| self.way(target, read));
+    fn ambiguous(&self, text: &str, several: &[Target]) -> String {
+        let ways = several.iter().map(|target| self.way(target));
         let ways: Vec<_> = ways.collect();
         let ways = ways.join(", or ");
         format!("{text:?} names more than one machine: {ways}")
@@ -652,8 +931,7 @@ impl Config {
     /// Fails as [`Self::find`] does, when nobody can tell which computer it is, or when the text does not
     /// say where the code goes.
     pub fn partner(&self, text: &str) -> eyre::Result<Partner> {
-        let read = self.folder.paired();
-        let Found { machine, named } = self.look_up(text, &read)?;
+        let Found { machine, named } = self.look_up(text)?;
         let Route { name, .. } = &machine.target.route;
         let Goal { addresses, whom } = machine.target.route.to_computer();
         let addresses = match (named, whom) {
@@ -705,7 +983,6 @@ impl Config {
     /// another one than `target` has for its computer.
     pub fn beside(&self, mut target: Target, direct: DeviceAddress) -> eyre::Result<Target> {
         let direct = direct.of_os_services();
-        let read = self.folder.paired();
         let main = &mut target.route.main;
         let is_known = match &main.whom {
             Whom::JetKvm => true,
@@ -727,7 +1004,7 @@ impl Config {
         let there = if own.as_ref().is_some_and(|own| own.is_at(&direct)) {
             Vec::new()
         } else {
-            let machines = self.machines(&read).into_iter();
+            let machines = self.machines().into_iter();
             let computers = machines.filter_map(|machine| machine.target.computer_alone());
             computers
                 .filter(|computer| computer.route.main.is_at(&direct))
@@ -743,7 +1020,7 @@ impl Config {
             }
             Ok([other]) if other.place.connection.is_some() || has_key => {
                 let name = &target.route.name;
-                let other = self.way(&other, &read);
+                let other = self.way(&other);
                 eyre::bail!(
                     "{direct} does not belong to `{name}`: {other}, or start `{name}` without --direct"
                 )
@@ -753,14 +1030,15 @@ impl Config {
                 if !is_known {
                     // Its name so far is the address of the JetKVM, which is not what is paired.
                     target.route.name = direct.to_string();
+                    target.identity = Identity::Address(direct.to_string());
                 }
-                match (own, &read) {
+                match (own, &self.paired) {
                     (Some(own), _) => own.whom,
                     (None, Ok(_)) => Whom::Computer(None),
                     (None, Err(broken)) => unreadable(broken),
                 }
             }
-            Err(several) => eyre::bail!(self.ambiguous(&direct.to_string(), &several, &read)),
+            Err(several) => eyre::bail!(self.ambiguous(&direct.to_string(), &several)),
         };
         target.route.direct = Some(Goal {
             addresses: vec![direct],
@@ -776,7 +1054,7 @@ impl Config {
             addresses: vec![address.of_jetkvm()],
             whom: Whom::JetKvm,
         };
-        self.target(name, main)
+        self.target(Identity::Address(name.clone()), name, main)
     }
 
     /// Returns the machine that a computer is which a code has just paired.
@@ -785,15 +1063,14 @@ impl Config {
     ///
     /// Fails when several connections have that computer, which it names, or when the list does not have it.
     pub fn just_paired(&self, computer: &PairedComputer) -> eyre::Result<Target> {
-        let read = self.folder.paired();
-        let machines = self.machines(&read).into_iter();
+        let machines = self.machines().into_iter();
         let machines = machines.filter(|machine| machine.has(&computer.key));
         let machines: Vec<_> = machines.map(|machine| machine.target).collect();
-        match (machines.as_slice(), &read) {
+        match (machines.as_slice(), &self.paired) {
             ([only], _) => Ok(only.clone()),
             ([], Err(broken)) => eyre::bail!("{broken:#}"),
             ([], Ok(_)) => eyre::bail!("{} is not paired any more", computer.name),
-            (several, _) => eyre::bail!(self.ambiguous(computer.name.as_str(), several, &read)),
+            (several, _) => eyre::bail!(self.ambiguous(computer.name.as_str(), several)),
         }
     }
 
@@ -809,7 +1086,7 @@ impl Config {
     /// Its computer is the one with the key in the settings, or else the one that a code paired at an address
     /// in the settings, and nobody where there are several.
     /// It is also where that computer proved its key.
-    fn connection<'a>(&self, name: &str, connection: &Connection, read: &'a Read) -> Machine<'a> {
+    fn connection(&self, name: &str, connection: &Connection) -> Machine<'_> {
         let declared = self.declared(connection);
         let computer = connection.computer();
         let is_its = |paired: &&PairedComputer| match (&declared, computer) {
@@ -817,10 +1094,10 @@ impl Config {
             (None, Some(computer)) => computer.addresses.iter().any(|own| paired.is_at(own)),
             (None, None) => false,
         };
-        let paired = read.as_deref().unwrap_or_default().iter();
+        let paired = self.paired.as_deref().unwrap_or_default().iter();
         let paired: Vec<_> = paired.filter(is_its).collect();
         let to_computer = |computer: &Computer| {
-            let whom = match (declared.clone(), read, paired.as_slice()) {
+            let whom = match (declared.clone(), &self.paired, paired.as_slice()) {
                 (Some(declared), ..) => Whom::Computer(Some(declared)),
                 (None, Err(broken), _) => unreadable(broken),
                 (None, Ok(_), [one, other, ..]) => Whom::Unclear(format!(
@@ -853,8 +1130,23 @@ impl Config {
             }
             LeadsTo::Computer(computer) => (to_computer(computer), None),
         };
-        let every = self.contents.settings.clone();
+        let computer = match &main.whom {
+            Whom::JetKvm => direct.as_ref(),
+            _ => Some(&main),
+        };
+        let place = Place {
+            path: self.path.clone(),
+            connection: Some(Entry {
+                name: name.to_owned(),
+                leads_to: connection.leads_to.clone(),
+            }),
+        };
         let target = Target {
+            identity: Identity::Connection {
+                name: name.to_owned(),
+                jetkvm: connection.leads_to.jetkvm().cloned(),
+                computer: computer.map(Who::of),
+            },
             route: Route {
                 name: name.to_owned(),
                 main,
@@ -862,11 +1154,11 @@ impl Config {
                 direct,
                 keyring: self.keyring.clone(),
             },
-            settings: connection.settings.clone().or(every),
-            place: Place {
-                path: self.path.clone(),
-                connection: Some(name.to_owned()),
-            },
+            settings: connection
+                .settings
+                .clone()
+                .or(self.contents.settings.clone()),
+            place,
         };
         Machine { target, paired }
     }
@@ -895,12 +1187,14 @@ impl Config {
             addresses: computer.addresses(),
             whom: Whom::Computer(Some(self.keyring.known(computer.key))),
         };
-        self.target(computer.name.to_string(), main)
+        let identity = Identity::Paired(computer.key);
+        self.target(identity, computer.name.to_string(), main)
     }
 
     /// Returns a target with the settings for every machine.
-    fn target(&self, name: String, main: Goal) -> Target {
+    fn target(&self, identity: Identity, name: String, main: Goal) -> Target {
         Target {
+            identity,
             route: Route {
                 name,
                 main,
@@ -925,31 +1219,125 @@ fn unreadable(broken: &eyre::Report) -> Whom {
     ))
 }
 
-impl Place {
-    /// Saves `changes` one after the other until nobody can send any more, and tells `window` each
-    /// time whether the file has all of them.
-    ///
-    /// A disk may take long, so this never runs on the thread that draws.
-    pub async fn save_all(
-        self,
-        mut changes: mpsc::UnboundedReceiver<Settings>,
-        window: WindowProxy,
-    ) {
-        // The next change tries again what the file does not have yet.
-        let mut unsaved = Settings::default();
-        while let Some(change) = changes.recv().await {
-            unsaved = change.or(unsaved);
-            let saved = block_in_place(|| self.save(&unsaved));
-            let path = self.path.display();
-            match &saved {
-                Ok(()) => unsaved = Settings::default(),
-                Err(err) => tracing::warn!(%path, "saving the settings failed: {err:#}"),
-            }
-            let saved = saved.map_err(|err| format!("{path}: {err}"));
-            window.tell(UserEvent::SettingsSaved(saved));
+/// What one viewer knows about its settings, also while it is closing.
+#[derive(Default)]
+pub struct Saving {
+    pub pending: usize,
+    failed: Option<String>,
+    /// A later reply cannot cover a change that never reached the writer.
+    refused: Option<String>,
+}
+
+impl Saving {
+    pub fn queued(&mut self, result: Result<(), String>) {
+        match result {
+            Ok(()) => self.pending += 1,
+            Err(reason) => self.refused = Some(reason),
         }
     }
 
+    pub fn reported(&mut self, result: Result<(), String>) {
+        self.pending -= 1;
+        self.failed = result.err();
+    }
+
+    pub fn problem(&self) -> Option<&String> {
+        self.refused.as_ref().or(self.failed.as_ref())
+    }
+}
+
+/// One writer replaces the settings file for the whole app, even when a viewer stops waiting.
+#[derive(Clone)]
+pub struct Writer {
+    changes: mpsc::Sender<Change>,
+    pending: watch::Sender<()>,
+}
+
+struct Change {
+    place: Place,
+    settings: Settings,
+    window: WindowProxy,
+    /// Keeps the writer busy until the window has been told.
+    pending: watch::Receiver<()>,
+}
+
+struct Unsaved {
+    place: Place,
+    settings: Settings,
+    reason: String,
+}
+
+impl Writer {
+    pub fn new(runtime: &tokio::runtime::Handle) -> Self {
+        let (changes, queue) = mpsc::channel(64);
+        runtime.spawn(Self::write(queue));
+        Self {
+            changes,
+            pending: watch::Sender::default(),
+        }
+    }
+
+    /// Queues a change for the place it belonged to when the user made it.
+    pub fn save(
+        &self,
+        place: &Place,
+        settings: Settings,
+        window: &WindowProxy,
+    ) -> Result<(), String> {
+        let change = Change {
+            place: place.clone(),
+            settings,
+            window: window.clone(),
+            pending: self.pending.subscribe(),
+        };
+        self.changes.try_send(change).map_err(|err| {
+            let path = place.path.display();
+            tracing::warn!(%path, %err, "could not queue a settings change");
+            format!("{path}: the settings writer could not take the change")
+        })
+    }
+
+    pub async fn settled(&self) {
+        self.pending.closed().await;
+    }
+
+    async fn write(mut queue: mpsc::Receiver<Change>) {
+        let mut viewer: Option<WindowProxy> = None;
+        let mut unsaved: Vec<Unsaved> = Vec::new();
+        while let Some(Change {
+            place,
+            mut settings,
+            window,
+            pending: _pending,
+        }) = queue.recv().await
+        {
+            if viewer.as_ref().is_none_or(|last| !last.same(&window)) {
+                viewer = Some(window.clone());
+                unsaved.clear();
+            }
+            // Only another change in the same place can retry what failed.
+            if let Some(at) = unsaved.iter().position(|failed| failed.place == place) {
+                settings = settings.or(unsaved.swap_remove(at).settings);
+            }
+            if let Err(err) = block_in_place(|| place.save(&settings)) {
+                let path = place.path.display();
+                tracing::warn!(%path, "saving the settings failed: {err:#}");
+                let reason = format!("{path}: {err}");
+                unsaved.push(Unsaved {
+                    place,
+                    settings,
+                    reason,
+                });
+            }
+            let saved = unsaved
+                .last()
+                .map_or(Ok(()), |failed| Err(failed.reason.clone()));
+            window.tell(UserEvent::SettingsSaved(saved));
+        }
+    }
+}
+
+impl Place {
     /// Writes what `change` sets into the file as it is now, which the user may have edited
     /// since it was read.
     fn save(&self, change: &Settings) -> eyre::Result<()> {
@@ -969,11 +1357,15 @@ impl Place {
         };
         let mut document: DocumentMut = text.parse().wrap_err("the file has a mistake")?;
         let table: &mut dyn TableLike = match &self.connection {
-            Some(name) => document
-                .get_mut("connections")
-                .and_then(|connections| connections.get_mut(name))
-                .and_then(Item::as_table_like_mut)
-                .ok_or_eyre("the connection is no longer there")?,
+            Some(entry) => {
+                let now = Contents::parse(&text).wrap_err("the file has a mistake")?;
+                entry
+                    .among(&now.connections)
+                    .and(document.get_mut("connections"))
+                    .and_then(|connections| connections.get_mut(&entry.name))
+                    .and_then(Item::as_table_like_mut)
+                    .ok_or_eyre("the connection is no longer there, or leads to something else")?
+            }
             None => document.as_table_mut(),
         };
         for (key, item) in toml_edit::ser::to_document(change)?.iter() {
@@ -1027,7 +1419,6 @@ mod tests {
     use googletest::prelude::*;
     use indoc::{formatdoc, indoc};
     use jetkvm_desktop_client::pairing::{KeyPair, Name};
-    use tokio::task::JoinSet;
 
     const FILE: &str = indoc! {r#"
         # Mine
@@ -1137,11 +1528,7 @@ mod tests {
             expect_that!(found.route.main, eq(&main), "{target}");
             expect_that!(found.route.direct, eq(&direct), "{target}");
             expect_that!(found.route.name, eq(connection.unwrap_or(target)));
-            expect_that!(
-                found.place.connection.as_deref(),
-                eq(connection),
-                "{target}"
-            );
+            expect_that!(found.connection(), eq(connection), "{target}");
             expect_that!(found.settings, eq(&settings), "{target}");
         }
         Ok(())
@@ -1216,7 +1603,7 @@ mod tests {
     #[gtest]
     fn computers_with_one_name_stay_apart() -> eyre::Result<()> {
         let data = tempfile::tempdir()?;
-        let config = Config::for_test(FILE, data.path())?;
+        let mut config = Config::for_test(FILE, data.path())?;
         for (name, address) in [
             ("office", "192.0.2.30"),
             ("studio", "192.0.2.31"),
@@ -1229,14 +1616,15 @@ mod tests {
             };
             config.folder.save(computer, None)?;
         }
+        config.pairings_changed();
         let names = listed(&config).into_iter().map(|(name, _)| name);
         let names: Vec<_> = names.collect();
         let expected = [
             "homelab",
             "office",
-            "192.0.2.30",
-            "192.0.2.31",
-            "192.0.2.32",
+            "office (192.0.2.30)",
+            "studio (192.0.2.31)",
+            "studio (192.0.2.32)",
         ];
         expect_that!(names, container_eq(expected.map(ToOwned::to_owned)));
         Ok(())
@@ -1275,6 +1663,7 @@ mod tests {
             };
             config.folder.save(computer, None)?;
         }
+        config.pairings_changed();
 
         // One entry for each machine
         let expected = [
@@ -1320,6 +1709,7 @@ mod tests {
         expect_that!(config.keyring().forget(&paired)?, eq(&Forgotten::Removed));
         let stays = matches_pattern!(Forgotten::Settings { .. });
         expect_that!(config.keyring().forget(&own)?, stays);
+        config.pairings_changed();
         let expected = [
             ("attic", None),
             ("office", Some(declared(own))),
@@ -1351,8 +1741,9 @@ mod tests {
             address = "jetkvm.attic"
             direct = "attic"
         "#};
-        let config = Config::for_test(&text, data.path())?;
+        let mut config = Config::for_test(&text, data.path())?;
         config.folder.break_list()?;
+        config.pairings_changed();
 
         let known = config.connections();
         expect_that!(known.targets, len(eq(3)));
@@ -1402,8 +1793,8 @@ mod tests {
             [connections.spare]
             direct = "192.0.2.30"
         "#};
-        let config = Config::for_test(text, data.path())?;
-        let pair = |name: &str, address: &str| -> eyre::Result<PublicKey> {
+        let mut config = Config::for_test(text, data.path())?;
+        let pair = |config: &mut Config, name: &str, address: &str| -> eyre::Result<PublicKey> {
             let key = KeyPair::generate().public();
             let computer = PairedComputer {
                 name: Name::new(name)?,
@@ -1411,18 +1802,19 @@ mod tests {
                 addresses: vec![address.parse()?],
             };
             config.folder.save(computer, None)?;
+            config.pairings_changed();
             Ok(key)
         };
-        let whom = || -> eyre::Result<Whom> {
+        let whom = |config: &Config| -> eyre::Result<Whom> {
             let Route { main, direct, .. } = config.find("office")?.route;
             expect_that!(main, eq(&jetkvm("jetkvm.local")?));
             Ok(direct.ok_or_eyre("no computer")?.whom)
         };
-        let desk = pair("desk", "office.example.ts.net")?;
-        expect_that!(whom()?, eq(&Whom::Computer(Some(by_code(desk)))));
+        let desk = pair(&mut config, "desk", "office.example.ts.net")?;
+        expect_that!(whom(&config)?, eq(&Whom::Computer(Some(by_code(desk)))));
 
         // The router gave the other address to another computer, which was paired there.
-        let couch = pair("couch", "192.0.2.30")?;
+        let couch = pair(&mut config, "couch", "192.0.2.30")?;
         let unclear = || {
             all![
                 contains_substring("desk"),
@@ -1430,7 +1822,7 @@ mod tests {
                 contains_substring("`key`")
             ]
         };
-        expect_that!(whom()?, matches_pattern!(Whom::Unclear(unclear())));
+        expect_that!(whom(&config)?, matches_pattern!(Whom::Unclear(unclear())));
         // Either of them may be the computer of the connection, so neither stands in the list without its
         // settings, and neither is found without them.
         let names = listed(&config).into_iter().map(|(name, _)| name);
@@ -1451,7 +1843,8 @@ mod tests {
 
         // One of them alone had both addresses in the end.
         config.folder.remember(&desk, &"192.0.2.30".parse()?)?;
-        expect_that!(whom()?, eq(&Whom::Computer(Some(by_code(desk)))));
+        config.pairings_changed();
+        expect_that!(whom(&config)?, eq(&Whom::Computer(Some(by_code(desk)))));
         expect_that!(config.connections().paired, container_eq([desk, couch]));
         Ok(())
     }
@@ -1511,13 +1904,14 @@ mod tests {
             direct = "192.0.2.40"
             key = "{studio}"
         "#};
-        let config = Config::for_test(&text, data.path())?;
+        let mut config = Config::for_test(&text, data.path())?;
         let paired = PairedComputer {
             name: Name::new("couch")?,
             key: couch,
             addresses: vec!["192.0.2.32".parse()?],
         };
         config.folder.save(paired, None)?;
+        config.pairings_changed();
 
         let found = [
             // A JetKVM for a connection that has none: its name, its settings and where they are saved
@@ -1547,14 +1941,13 @@ mod tests {
             ),
         ];
         for (address, direct, name, connection, key) in found {
-            let Target {
-                route,
-                settings,
-                place,
-            } = config.beside(config.find(address)?, direct.parse()?)?;
+            let found = config.beside(config.find(address)?, direct.parse()?)?;
             let case = format!("{address} --direct {direct}");
-            expect_that!(route.name, eq(name), "{case}");
-            expect_that!(place.connection.as_deref(), eq(connection), "{case}");
+            expect_that!(found.route.name, eq(name), "{case}");
+            expect_that!(found.connection(), eq(connection), "{case}");
+            let Target {
+                route, settings, ..
+            } = found;
             expect_that!(route.main.whom, eq(&Whom::JetKvm), "{case}");
             expect_that!(route.direct, some(eq(&computer(&[direct], key)?)), "{case}");
             let cipher = (connection == Some("office")).then_some(Cipher::Aes256Gcm);
@@ -1614,7 +2007,7 @@ mod tests {
             [connections.closet]
             address = "192.0.2.62:8080"
         "#};
-        let config = Config::for_test(&text, data.path())?;
+        let mut config = Config::for_test(&text, data.path())?;
         // The last one had the address of the JetKVM `closet` once.
         for (name, key, address) in [
             ("desk", desk, "192.0.2.30"),
@@ -1628,6 +2021,7 @@ mod tests {
             config.folder.save(paired, None)?;
         }
         config.folder.remember(&lamp, &"192.0.2.63".parse()?)?;
+        config.pairings_changed();
 
         let office = ["192.0.2.30", "192.0.2.31"].as_slice();
         for (text, addresses, before) in [
@@ -1684,32 +2078,47 @@ mod tests {
             direct = "192.0.2.31"
             key = "{desk}"
         "#};
-        let config = Config::for_test(&text, data.path())?;
-        let pair = |name: &str, key, address: &str| -> eyre::Result<PairedComputer> {
-            let paired = PairedComputer {
-                name: Name::new(name)?,
-                key,
-                addresses: vec![address.parse()?],
+        let mut config = Config::for_test(&text, data.path())?;
+        let pair =
+            |config: &mut Config, name: &str, key, address: &str| -> eyre::Result<PairedComputer> {
+                let paired = PairedComputer {
+                    name: Name::new(name)?,
+                    key,
+                    addresses: vec![address.parse()?],
+                };
+                config.folder.save(paired.clone(), None)?;
+                config.pairings_changed();
+                Ok(paired)
             };
-            config.folder.save(paired.clone(), None)?;
-            Ok(paired)
-        };
         // The connection that has its address, whole
-        let studio = pair("studio", KeyPair::generate().public(), "studio")?;
-        let Target { route, place, .. } = config.just_paired(&studio)?;
-        expect_that!(place.connection.as_deref(), some(eq("rack")));
+        let studio = pair(
+            &mut config,
+            "studio",
+            KeyPair::generate().public(),
+            "studio",
+        )?;
+        let found = config.just_paired(&studio)?;
+        expect_that!(found.connection(), some(eq("rack")));
+        let route = found.route;
         expect_that!(route.main, eq(&jetkvm("jetkvm")?));
         // Itself, where no connection has it
-        let couch = pair("couch", KeyPair::generate().public(), "192.0.2.32")?;
+        let couch = pair(
+            &mut config,
+            "couch",
+            KeyPair::generate().public(),
+            "192.0.2.32",
+        )?;
         let Target { route, place, .. } = config.just_paired(&couch)?;
         expect_that!(place.connection, none());
         expect_that!(route.name, eq("couch"));
         // Neither of two connections that have its key
-        let both = config.just_paired(&pair("desk", desk, "192.0.2.30")?);
+        let both = pair(&mut config, "desk", desk, "192.0.2.30")?;
+        let both = config.just_paired(&both);
         let names = all![contains_substring("`fast`"), contains_substring("`sharp`")];
         expect_that!(both.map_err(|err| err.to_string()).err(), some(names));
         // Nothing where another viewer has forgotten it meanwhile
         config.folder.forget(&couch.key)?;
+        config.pairings_changed();
         let gone = config.just_paired(&couch).map_err(|err| err.to_string());
         expect_that!(gone, err(contains_substring("not paired any more")));
         Ok(())
@@ -1755,7 +2164,7 @@ mod tests {
             [connections.closet]
             address = "192.0.2.62:8080"
         "#};
-        let config = Config::for_test(&text, data.path())?;
+        let mut config = Config::for_test(&text, data.path())?;
         for (name, key, address) in [
             // The computer of `rack`, which has its address
             ("studio", studio, "studio"),
@@ -1777,6 +2186,7 @@ mod tests {
             config.folder.save(computer, None)?;
         }
         config.folder.remember(&tower, &"192.0.2.63".parse()?)?;
+        config.pairings_changed();
 
         let means = |name, connection, main| Means {
             name,
@@ -1856,13 +2266,12 @@ mod tests {
         ];
         for (texts, means) in &found {
             for text in *texts {
+                let found = config.find(text)?;
+                expect_that!(found.connection(), eq(means.connection), "{text}");
                 let Target {
-                    route,
-                    settings,
-                    place,
-                } = config.find(text)?;
+                    route, settings, ..
+                } = found;
                 expect_that!(route.name, eq(means.name), "{text}");
-                expect_that!(place.connection.as_deref(), eq(means.connection), "{text}");
                 expect_that!(route.main, eq(&means.main), "{text}");
                 expect_that!(route.direct, eq(&means.direct), "{text}");
                 let own = matches!(means.connection, Some("rack" | "work"));
@@ -2032,6 +2441,266 @@ mod tests {
         }
     }
 
+    /// What the user changes for one computer is there when they come back to it, another one that shares the
+    /// changed settings has them too, and what the command line says still counts first.
+    #[gtest]
+    fn a_change_counts_for_the_next_computer() -> eyre::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("config.toml");
+        std::fs::write(&path, FILE)?;
+        let command_line = Settings {
+            cipher: Some(Cipher::Aes256Gcm),
+            ..Settings::default()
+        };
+        let data = Folder::for_test(folder.path());
+        let config = Config::read(Some(path.clone()), data, command_line)?;
+        let [office, typed] = ["office", "192.0.2.77"].map(|name| config.find(name));
+        let (office, typed) = (office?, typed?);
+        let scaled = |scaling| Settings {
+            scaling: Some(scaling),
+            ..Settings::default()
+        };
+        office.place.save(&scaled(Scaling::Lanczos))?;
+        typed.place.save(&scaled(Scaling::Bilinear))?;
+
+        let now = config.read_again()?;
+        let homelab = now.find("homelab")?;
+        for (target, scaling) in [
+            (&office, Scaling::Lanczos),
+            (&typed, Scaling::Bilinear),
+            (&homelab, Scaling::Bilinear),
+        ] {
+            let Settings {
+                scaling: scaled,
+                cipher,
+                ..
+            } = now.renew(target).ok_or_eyre("it is gone")?.settings;
+            expect_that!(scaled, some(eq(scaling)));
+            expect_that!(cipher, some(eq(Cipher::Aes256Gcm)));
+        }
+
+        // A broken file cannot confirm a choice from an earlier reading.
+        std::fs::write(&path, "[")?;
+        expect_that!(now.read_again().is_err(), eq(true));
+        Ok(())
+    }
+
+    /// A choice is the machine that the user saw, so one whose name leads elsewhere by then is gone, and
+    /// nothing is written into its place.
+    #[gtest]
+    fn a_choice_never_leads_to_another_machine() -> eyre::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("config.toml");
+        let [old, new] = [(); 2].map(|()| KeyPair::generate().public());
+        let text = |jetkvm: &str, direct: &str, key: PublicKey| {
+            formatdoc! {r#"
+                [connections.office]
+                address = "{jetkvm}"
+                direct = "{direct}"
+                key = "{key}"
+                scaling = "area"
+            "#}
+        };
+        std::fs::write(&path, text("192.0.2.50", "office", old))?;
+        let data = Folder::for_test(folder.path());
+        let config = Config::read(Some(path.clone()), data, Settings::default())?;
+        let config = Arc::new(config);
+        // By its name, and by the address of its computer alone
+        let [whole, alone] = ["office", "office:8080"].map(|name| config.find(name));
+        let (whole, alone) = (whole?, alone?);
+        expect_that!(alone.route.direct, none());
+
+        // The same machines, wherever the computer is now
+        std::fs::write(
+            &path,
+            text("192.0.2.50", "studio", old).replace("area", "lanczos"),
+        )?;
+        let now = config.read_again()?;
+        for target in [&whole, &alone] {
+            let renewed = now.renew(target).ok_or_eyre("it is gone")?;
+            expect_that!(renewed.settings.scaling, some(eq(Scaling::Lanczos)));
+            expect_that!(renewed.route.main.whom, eq(&target.route.main.whom));
+            let addresses = &renewed.route.to_computer().addresses;
+            expect_that!(addresses.len(), eq(2), "{addresses:?}");
+            expect_that!(renewed.connection(), some(eq("office")));
+        }
+
+        // Another JetKVM, another computer, and none
+        for text in [
+            text("192.0.2.51", "office", old),
+            text("192.0.2.50", "office", new),
+            String::new(),
+        ] {
+            std::fs::write(&path, &text)?;
+            let now = config.read_again()?;
+            for target in [&whole, &alone] {
+                expect_that!(now.renew(target).is_none(), eq(true), "{text}");
+                let saved = target.place.save(&target.settings);
+                expect_that!(saved.is_err(), eq(true), "{text}");
+            }
+            expect_that!(std::fs::read_to_string(&path)?, eq(&text));
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn a_setting_changed_at_proof_belongs_to_the_saved_computer() -> eyre::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("config.toml");
+        let key = KeyPair::generate().public();
+        let text = formatdoc! {r#"
+            [connections.desk]
+            direct = "192.0.2.1"
+            key = "{key}"
+        "#};
+        std::fs::write(&path, text)?;
+        let data = Folder::for_test(folder.path());
+        let config = Config::read(Some(path), data, Settings::default())?;
+        let mut target = config.find("192.0.2.2")?;
+        config.proved(&mut target, key);
+        target.place.save(&Settings {
+            scaling: Some(Scaling::Area),
+            ..Settings::default()
+        })?;
+
+        let now = config.read_again()?;
+        expect_that!(now.find("desk")?.settings.scaling, some(eq(Scaling::Area)));
+        expect_that!(now.contents.settings.scaling, none());
+        Ok(())
+    }
+
+    #[gtest]
+    fn a_proven_key_keeps_the_chosen_connection() -> eyre::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let text = indoc! {r#"
+            [connections.local]
+            direct = "192.0.2.1"
+            [connections.remote]
+            direct = "192.0.2.2"
+            scaling = "area"
+        "#};
+        let mut config = Config::for_test(text, folder.path())?;
+        let key = KeyPair::generate().public();
+        config.folder.save(
+            PairedComputer {
+                name: Name::new("desk")?,
+                key,
+                addresses: vec!["192.0.2.1".parse()?],
+            },
+            None,
+        )?;
+        config.pairings_changed();
+
+        // Only the local connection knows the key when the computer answers at the other address.
+        let mut target = config.find("remote")?;
+        let place = target.place.clone();
+        config.proved(&mut target, key);
+        expect_that!(target.place, eq(&place));
+        expect_that!(
+            target.route.to_computer().whom.key(),
+            some(eq(&by_code(key)))
+        );
+
+        config.folder.remember(&key, &"192.0.2.2".parse()?)?;
+        config.pairings_changed();
+        let refreshed = config.renew(&target).ok_or_eyre("missing connection")?;
+        expect_that!(refreshed.place, eq(&place));
+        expect_that!(refreshed.settings.scaling, some(eq(Scaling::Area)));
+        Ok(())
+    }
+
+    #[gtest]
+    fn leaving_at_proof_never_preserves_a_forgotten_key() -> eyre::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let mut config = Config::for_test("", folder.path())?;
+        let key = KeyPair::generate().public();
+        let mut typed = config.find("192.0.2.2")?;
+        config.folder.save(
+            PairedComputer {
+                name: Name::new("desk")?,
+                key,
+                addresses: vec!["192.0.2.1".parse()?],
+            },
+            None,
+        )?;
+        // A new pairing can first appear in the reading on departure.
+        let mut paired = typed.clone();
+        config.proved(&mut paired, key);
+        config.pairings_changed();
+        let saved = config.renew(&paired).ok_or_eyre("missing pairing")?;
+        expect_that!(saved.identity, eq(&Identity::Paired(key)));
+
+        // A pairing already in memory takes effect before the viewer reads again.
+        config.proved(&mut typed, key);
+        expect_that!(typed.identity, eq(&saved.identity));
+        config.folder.forget(&key)?;
+        config.pairings_changed();
+        for left in [typed, paired] {
+            expect_that!(config.renew(&left).is_none(), eq(true));
+        }
+        Ok(())
+    }
+
+    /// A computer that proves a key is the entry with that key from then on, with its settings and their place,
+    /// and by the way that the user chose.
+    #[gtest]
+    fn a_proven_key_finds_its_entry() -> eyre::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let [office, desk, stranger] = [(); 3].map(|()| KeyPair::generate().public());
+        let text = formatdoc! {r#"
+            [connections.copy]
+            direct = "office"
+            key = "{office}"
+            [connections.office]
+            address = "192.0.2.50"
+            direct = "office"
+            key = "{office}"
+            scaling = "area"
+        "#};
+        let mut config = Config::for_test(&text, folder.path())?;
+        config.folder.save(
+            PairedComputer {
+                name: Name::new("desk")?,
+                key: desk,
+                addresses: vec!["192.0.2.60".parse()?],
+            },
+            None,
+        )?;
+        config.pairings_changed();
+
+        // At an address that nothing knows, it is reached there and without the JetKVM.
+        let typed = config.find("192.0.2.77")?;
+        let known = config.recognize(&typed, &desk).ok_or_eyre("not known")?;
+        expect_that!(known.identity, eq(&Identity::Paired(desk)));
+        let addresses = known.route.main.addresses.iter().map(ToString::to_string);
+        let addresses: Vec<_> = addresses.collect();
+        expect_that!(addresses, contains(eq("192.0.2.77")));
+        expect_that!(addresses, contains(eq("192.0.2.60")));
+        let known = config.recognize(&typed, &office).ok_or_eyre("not known")?;
+        expect_that!(known.connection(), some(eq("copy")));
+        expect_that!(config.recognize(&typed, &stranger).is_none(), eq(true));
+
+        // The entry that the user started stays, also where another one has the same computer.
+        let started = config.find("192.0.2.50")?;
+        let known = config
+            .recognize(&started, &office)
+            .ok_or_eyre("not known")?;
+        expect_that!(known.connection(), some(eq("office")));
+        expect_that!(known.settings.scaling, some(eq(Scaling::Area)));
+        expect_that!(known.route.direct.is_some(), eq(true));
+
+        // The address of a JetKVM given beside it stays, also when the list is read again.
+        let beside = config.beside(config.find("192.0.2.78")?, "192.0.2.60".parse()?)?;
+        expect_that!(beside.identity, eq(&Identity::Paired(desk)));
+        let now = config.renew(&beside).ok_or_eyre("it is gone")?;
+        for target in [&beside, &now] {
+            expect_that!(target.route.main.whom, eq(&Whom::JetKvm));
+            expect_that!(target.route.main.is_at(&"192.0.2.78".parse()?), eq(true));
+            expect_that!(target.route.direct.is_some(), eq(true));
+        }
+        Ok(())
+    }
+
     /// A file with the line ends of Windows keeps them, within a text of several lines too.
     #[gtest]
     fn saving_keeps_the_line_ends() -> eyre::Result<()> {
@@ -2081,12 +2750,12 @@ mod tests {
         let folder = tempfile::tempdir()?;
         let path = folder.path().join("config.toml");
         std::fs::write(&path, FILE)?;
+        let data = Folder::for_test(folder.path());
+        let config = Config::read(Some(path.clone()), data, Settings::default())?;
+        // An address that nothing knows has no connection.
         let save = |connection: Option<&str>, change| {
-            Place {
-                path: path.clone(),
-                connection: connection.map(ToOwned::to_owned),
-            }
-            .save(&change)
+            let target = config.find(connection.unwrap_or("192.0.2.77"))?;
+            target.place.save(&change)
         };
 
         save(
@@ -2188,7 +2857,7 @@ mod tests {
     /// The window learns where and why a change is not saved, and the next change saves both.
     #[gtest]
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn the_next_change_saves_what_was_missing() -> googletest::Result<()> {
+    async fn the_next_change_saves_what_was_missing() -> eyre::Result<()> {
         let folder = tempfile::tempdir()?;
         let path = folder.path().join("config.toml");
         std::fs::write(&path, "scaling = \n")?;
@@ -2196,13 +2865,16 @@ mod tests {
             path: path.clone(),
             connection: None,
         };
-        let (changes, to_save) = mpsc::unbounded_channel();
+        let writer = Writer::new(&tokio::runtime::Handle::current());
         let (events, mut told) = mpsc::unbounded_channel();
         let window = WindowProxy::new(move |event| events.send(event).map_err(|_| WindowGone));
-        let mut saving = JoinSet::new();
-        saving.spawn(place.save_all(to_save, window));
+        let save = |change| {
+            writer
+                .save(&place, change, &window)
+                .map_err(eyre::Report::msg)
+        };
 
-        changes.send(Settings {
+        save(Settings {
             audio: Some(false),
             ..Settings::default()
         })?;
@@ -2214,7 +2886,7 @@ mod tests {
             )))))
         );
         std::fs::write(&path, "")?;
-        changes.send(Settings {
+        save(Settings {
             tv: Some(true),
             ..Settings::default()
         })?;
@@ -2226,6 +2898,54 @@ mod tests {
             std::fs::read_to_string(&path)?,
             eq("audio = false\ntv = true\n")
         );
+        Ok(())
+    }
+
+    /// Recognizing a connection changes where the next write goes, without forgiving an earlier failure.
+    #[gtest]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn one_writer_keeps_changes_in_order_and_failures_with_their_place() -> eyre::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("config.toml");
+        std::fs::write(&path, FILE)?;
+        let config = Config::read(
+            Some(path.clone()),
+            Folder::for_test(folder.path()),
+            Settings::default(),
+        )?;
+        let place = config.find("office")?.place;
+        let global = Place {
+            path: path.clone(),
+            connection: None,
+        };
+        let writer = Writer::new(&tokio::runtime::Handle::current());
+        let (events, mut told) = mpsc::unbounded_channel();
+        let first = WindowProxy::new(move |event| events.send(event).map_err(|_| WindowGone));
+        let next = WindowProxy::new(|_| Ok(()));
+        let audio = |place, enabled, window| {
+            let change = Settings {
+                audio: Some(enabled),
+                ..Settings::default()
+            };
+            writer
+                .save(place, change, window)
+                .map_err(eyre::Report::msg)
+        };
+
+        // This connection has disappeared, but the file can still take a global change.
+        std::fs::write(&path, "")?;
+        audio(&place, false, &first)?;
+        audio(&global, true, &first)?;
+        // A later viewer writes without waiting for either reply.
+        audio(&global, false, &next)?;
+        writer.settled().await;
+        for _ in 0..2 {
+            expect_that!(
+                told.try_recv(),
+                ok(matches_pattern!(UserEvent::SettingsSaved(err(anything()))))
+            );
+        }
+        expect_that!(std::fs::read_to_string(path)?, eq("audio = false\n"));
         Ok(())
     }
 

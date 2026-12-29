@@ -38,26 +38,32 @@ impl Reader {
         })
     }
 
-    /// Reads the text, which is withheld if it is marked, unless `passwords` are wanted too.
+    /// Reads the text, of which one that is marked is withheld unless `secrets` are wanted too.
     ///
     /// # Errors
     ///
     /// Fails when the clipboard cannot be read, or nothing tells whether what it holds is marked.
-    pub fn read(&self, passwords: bool) -> impl Future<Output = eyre::Result<Held>> {
-        ready(block_in_place(|| self.held(passwords)))
+    pub fn read(&self, secrets: bool) -> impl Future<Output = eyre::Result<Held>> {
+        ready(block_in_place(|| self.held(secrets)))
     }
 
     /// Looks for the marks and reads the text while no other program can copy anything, as this one
     /// has the clipboard open.
-    fn held(&self, passwords: bool) -> eyre::Result<Held> {
+    fn held(&self, secrets: bool) -> eyre::Result<Held> {
         let _open = Clipboard::new_attempts(RETRIES)?;
-        if !passwords && self.marked() {
+        let is_marked = self.marked();
+        if is_marked && !secrets {
             return Ok(Held::Withheld);
         }
         if !is_format_avail(CF_UNICODETEXT) {
             return Ok(Held::Text(String::new()));
         }
-        Ok(Held::Text(clipboard_win::get(Unicode)?))
+        let text = clipboard_win::get(Unicode)?;
+        Ok(if is_marked {
+            Held::Secret(text)
+        } else {
+            Held::Text(text)
+        })
     }
 
     fn marked(&self) -> bool {

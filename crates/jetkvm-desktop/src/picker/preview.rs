@@ -9,7 +9,7 @@ use egui::{Event, Id, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Theme
 use jetkvm_desktop_client::pairing::KeyPair;
 use jetkvm_desktop_offscreen::Gpu;
 
-use super::list::{Access, Computer, Computers, RowId, View};
+use super::list::{Access, Computer, Computers, NOT_REACHABLE, RowId, View};
 use crate::notices::{Message, Notices};
 use crate::pairing::{Before, KnownBy, PairFailure, Partner, Reason};
 use crate::prompts;
@@ -107,8 +107,7 @@ fn mixed() -> Computers {
             computer("living-room", Access::Unknown, true),
             computer("192.0.2.77", Access::JetKvm, true),
         ],
-        searching: false,
-        problem: None,
+        ..Computers::default()
     }
 }
 
@@ -295,16 +294,30 @@ fn draw_the_picker() -> eyre::Result<()> {
         problem: broken.problem.clone(),
         ..mixed()
     };
-    let mut refused = View::default();
-    refused.typed = "https://office".into();
-    refused.problem = Some("Leave out https://.".into());
-    let mut ambiguous = View::default();
-    ambiguous.typed = "laptop".into();
-    ambiguous.problem = Some(
-        "\"laptop\" names more than one machine: start the connection `attic`, or start the paired \
-         computer `192.0.2.31`."
-            .into(),
-    );
+    let refused = View {
+        typed: "https://office".into(),
+        problem: Some("Leave out https://.".into()),
+        ..View::default()
+    };
+    let recent = Computers {
+        recent: Some(computer("192.0.2.90", Access::Open, true)),
+        ..mixed()
+    };
+    let to_add = mixed().without_known();
+    let nothing_to_add = Computers::default().without_known();
+    let chosen = |name: &str| View {
+        chosen: Some(computer(name, Access::Open, true).row),
+        ..View::default()
+    };
+    let ambiguous = View {
+        typed: "laptop".into(),
+        problem: Some(
+            "\"laptop\" names more than one machine: start the connection `attic`, or start the paired \
+             computer `192.0.2.31`."
+                .into(),
+        ),
+        ..View::default()
+    };
     let on_second_row = [pos2(150.0, 34.0 + 1.5 * 38.0)];
     for theme in [Theme::Light, Theme::Dark] {
         for (size, suffix) in SIZES {
@@ -319,6 +332,11 @@ fn draw_the_picker() -> eyre::Result<()> {
                 ("pointed-at", View::default(), &mixed(), &on_second_row),
                 ("refused", refused.clone(), &mixed(), &[]),
                 ("ambiguous", ambiguous.clone(), &mixed(), &[]),
+                ("left-off", chosen("laptop"), &mixed(), &[]),
+                ("left-recent", chosen("192.0.2.90"), &recent, &[]),
+                ("chosen-to-pair", chosen("living-room"), &mixed(), &[]),
+                ("add", View::default(), &to_add, &[]),
+                ("add-nothing", View::default(), &nothing_to_add, &[]),
             ] {
                 let mut view = view;
                 album.draw(&format!("{name}{suffix}"), theme, size, clicks, |ui| {
@@ -399,7 +417,7 @@ fn draw_absences(album: &Album, theme: Theme) -> eyre::Result<()> {
             "laptop is connected.",
             &["Reconnect", another],
         ),
-        ("viewer-unknown-name", "Reconnecting", unknown, &[another]),
+        ("viewer-unknown-name", NOT_REACHABLE, unknown, &[another]),
     ] {
         let absence = Absence {
             headline,

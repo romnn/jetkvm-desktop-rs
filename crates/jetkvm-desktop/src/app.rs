@@ -2,62 +2,66 @@
 //! the target, and [`crate::side`] shows the metrics, the power controls and the settings.
 //!
 //! Keys in the viewer go to the target unless a prompt there has keyboard focus.
-//! Every key release reaches the target regardless, so a key pressed before the focus
-//! moved is never left held there.
+//! The target hears of the release of each key whose press it got, as long as the session lasts.
 
 use std::net::IpAddr;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_client::hid::{ClientMessage, Modifiers, MouseButtons};
+use jetkvm_desktop_client::pairing::PublicKey;
 use jetkvm_desktop_client::pointer;
 use jetkvm_desktop_client::power::{Action as PowerAction, Offer};
 use jetkvm_desktop_client::reach::Reach;
 use jetkvm_desktop_client::session::{Cipher, Session, Statistics};
 use jetkvm_desktop_client::state::{DeviceState, GuestInput, VideoState};
 use jetkvm_desktop_client::system_state::{self, Broker, Feed, SystemState};
-use jetkvm_desktop_video::{
-    GraphicsDevice, Scaling, TooLarge, VideoContext, VideoRenderer, Viewport,
-};
-use tokio::sync::{mpsc, watch};
-use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::{
-    ElementState, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent,
-};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
+use jetkvm_desktop_video::{GraphicsDevice, Scaling, TooLarge, VideoRenderer, Viewport};
+use tokio::sync::watch;
+use winit::dpi::PhysicalSize;
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::KeyCode;
-use winit::window::{Window, WindowId};
+use winit::window::{CursorIcon, Window, WindowId};
 
 use crate::audio::SessionAudio;
 use crate::audio::microphone::{Light, Microphone};
-use crate::config::Settings;
+use crate::clipboard::{Asked, LocalClipboard};
+use crate::computers::{Computers, Go};
+use crate::config::{Config, Identity, Reader, Saving, Settings, Target, Writer};
 use crate::connection::{self, Answer, Decision, Pending, Status, Why};
 use crate::cursor::Cursor;
-use crate::graphics::Drawing;
+use crate::drawing::Ended;
+use crate::graphics::{Canvas, Device, Devices};
 use crate::guest::{self, ClipboardSync, FileDrop, Problem, Refusal, Services, Transfer};
 use crate::hud::Hud;
-use crate::input::Scroll;
+use crate::input::{Keys, Scroll, code_and_usage};
 use crate::keymap;
-use crate::machine::{Machine, Picked};
+use crate::machine::Machine;
 use crate::measure::{self, Counts, Meter, Timing, milliseconds};
+use crate::native::{self, Facts};
 use crate::network::Inquiry;
 use crate::notices::{Message, Notices};
 use crate::passes::Passes;
 use crate::pipeline::{DecoderOutput, Fate, PictureReport, ReadyFrame};
 use crate::question::{Dialog, Gate, Outcome, Password, Question, Work};
 use crate::reach::Drag;
-use crate::route::{Route, Whom};
+use crate::route::Whom;
+use crate::side::SideWindow;
 use crate::side::history::{History, Values};
 use crate::side::path::{Cable, Flow, Jetkvm, Link, Path, Standby};
 use crate::side::snapshot::{
     self, Absence, Action, Picture, Snapshot, Stream, WayState, Ways, device_problem, may_wake,
 };
 use crate::side::theme::Palette;
-use crate::side::{Graphics, Next, Side, SideWindow};
+use crate::tasks::Tasks;
 use crate::tv::Tv;
+use crate::unfinished::Unfinished;
 use crate::ways::{ByWay, Preference, Way};
 use crate::{Hardware, Playback, Preferences, UserEvent, WindowProxy, graphics, prompts};
 
@@ -68,17 +72,28 @@ const GPU_POLL_INTERVAL: Duration = Duration::from_millis(1);
 /// tries again.
 const SURFACE_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
-/// How long quitting waits for the side window's thread, which its display may hold up for
-/// about a second.
-const QUIT_TIMEOUT: Duration = Duration::from_secs(2);
+/// The resources shared by successive viewers.
+#[derive(Clone)]
+pub struct Resources {
+    pub devices: Rc<Devices>,
+    pub clipboard: LocalClipboard,
+    pub writer: Writer,
+}
 
-/// The application state across the windows' lifetime.
+/// The viewer of one computer, from the user's choice of it until they leave.
+///
+/// What it starts ends with it, so that nothing of one computer is left for the next.
 pub struct App {
-    runtime: tokio::runtime::Handle,
-    driver: graphics::Driver,
-    proxy: EventLoopProxy<UserEvent>,
-    route: Route,
-    /// Which of the two the user wants.
+    /// All that runs beside this thread for the computer.
+    tasks: Tasks,
+    /// Creates the windows' surfaces, also again when one is lost.
+    devices: Rc<Devices>,
+    proxy: WindowProxy,
+    config: Arc<Config>,
+    target: Target,
+    computers: Arc<Computers>,
+    reader: Reader,
+    /// Which of the two the user wants, for as long as they want either.
     preference: watch::Sender<Preference>,
     /// How the connection on each way is doing.
     statuses: ByWay<Status>,
@@ -121,27 +136,33 @@ pub struct App {
     meter: Meter,
     /// What the side window's graphs show, across its closing and opening again.
     history: History,
-    side: Side,
+    side: Option<Box<SideWindow>>,
     /// Whether the side window opens with the viewer.
     side_at_start: bool,
     /// Whether the side window stays above other windows.
     side_on_top: bool,
     /// Whether the viewer offers to open the side window again.
     side_offered: bool,
-    /// Whether the list of computers opens once the app has quit.
-    leads_to_list: bool,
     tv: Tv,
     pointer: Pointer,
     scroll: Scroll,
-    /// Whether the viewer has the keyboard focus.
-    focused: bool,
-    clipboard: ClipboardSync,
+    keys: Keys,
+    /// This computer's clipboard, and what shares it with the target.
+    local_clipboard: LocalClipboard,
+    /// Shares it from [`Self::activate`] on.
+    clipboard: Option<ClipboardSync>,
+    /// Whether the target gets secrets too.
+    shares_secrets: bool,
+    /// Keeps what the user copies for a question from every target, while the viewer asks one.
+    asked: Option<Asked>,
     /// Why the text copied last was not shared, if it was not.
     clipboard_problem: Option<Problem>,
     /// Takes the settings the user changed, to save them.
-    changes: mpsc::UnboundedSender<Settings>,
-    /// The settings file that does not have them all, and why, if that is so.
-    settings_unsaved: Option<String>,
+    writer: Writer,
+    saving: Saving,
+    /// Who takes the files that are dropped on the window under Wayland.
+    #[cfg(target_os = "linux")]
+    files: Option<crate::wayland_drops::Taker>,
     /// The drop that the window is being told about, one file after the other.
     dropped: Option<FileDrop<Session>>,
     /// The files that were dropped last, and those before that were still on their way.
@@ -149,7 +170,6 @@ pub struct App {
     next_transfer: u64,
     transfer_turns: Arc<tokio::sync::Semaphore>,
     machine: Machine,
-    occluded: bool,
     /// What the viewer says briefly over the picture.
     notices: Notices,
     /// The HUD, with `--hud`.
@@ -178,9 +198,12 @@ struct View {
     window: Arc<Window>,
     /// Creates the surface again when it is lost.
     instance: wgpu::Instance,
-    /// The side window's device comes from it too.
-    adapter: wgpu::Adapter,
     surface: wgpu::Surface<'static>,
+    facts: Facts,
+    /// Whether the viewer has presented a picture of its own there, also one of only its background.
+    ///
+    /// The user cannot mean it before that, so nothing of theirs reaches it: see [`App::activate`].
+    is_active: bool,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
@@ -195,6 +218,148 @@ struct View {
     egui_input: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
     passes: Passes,
+    /// Creates the pipelines of `video` ahead.
+    shaders: Option<JoinHandle<()>>,
+}
+
+/// What is left of a viewer or a list once the user has left, of which nothing hears of them any more.
+#[derive(Default)]
+pub struct Left {
+    /// The computer that the viewer was for.
+    pub target: Option<Target>,
+    pub windows: Windows,
+    /// Its end waits a moment for the TV, which only the end of the app waits for.
+    pub tv: Option<Tv>,
+    pub unfinished: Unfinished,
+    pub shaders: Option<JoinHandle<()>>,
+}
+
+/// The windows that one viewer hands to the next.
+#[derive(Default)]
+pub struct Windows {
+    keys: Keys,
+    viewer: Option<Still>,
+    side: Side,
+}
+
+#[derive(Default)]
+enum Side {
+    #[default]
+    Closed,
+    Open(Box<SideWindow>),
+    Reopen,
+}
+
+/// The viewer's window, which shows nothing of the computer that the user has left.
+struct Still {
+    /// It goes before the window, and once nothing decodes any more.
+    surface: wgpu::Surface<'static>,
+    window: Arc<Window>,
+    facts: Facts,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    /// See [`graphics::needs_frame_callbacks`].
+    needs_frame_callbacks: bool,
+    /// Whether nothing of the computer is there any more.
+    is_blank: bool,
+}
+
+impl Windows {
+    /// Takes them off the screen.
+    pub fn hide(&mut self) {
+        self.side = Side::Closed;
+        if let Some(Still { window, .. }) = &self.viewer {
+            window.set_visible(false);
+        }
+    }
+
+    /// Takes an event of the window with this `id`, of which only what it tells of the window counts, and
+    /// returns whether the user closed the viewer's.
+    pub fn on_event(&mut self, id: WindowId, event: &WindowEvent) -> bool {
+        let closes = matches!(event, WindowEvent::CloseRequested);
+        if let Side::Open(side) = &mut self.side
+            && side.id() == id
+        {
+            side.on_change(event);
+            if closes {
+                self.side = Side::Closed;
+            }
+            return false;
+        }
+        let Some(viewer) = self
+            .viewer
+            .as_mut()
+            .filter(|viewer| viewer.window.id() == id)
+        else {
+            return false;
+        };
+        viewer.facts.take(event);
+        match event {
+            WindowEvent::RedrawRequested => viewer.clear(),
+            WindowEvent::Focused(false) => self.keys = Keys::default(),
+            WindowEvent::KeyboardInput { event, .. } => self.keys.inherit_event(event),
+            _ => {}
+        }
+        closes
+    }
+
+    /// Leaves the next viewer to replace a lost side window.
+    pub fn lose(&mut self, ended: &Ended) {
+        if let Side::Open(side) = &self.side
+            && side.id() == ended.window.id()
+        {
+            self.side = if ended.failure.is_none() {
+                Side::Reopen
+            } else {
+                Side::Closed
+            };
+        }
+    }
+}
+
+impl Still {
+    /// Draws nothing but black, the background of every viewer, once.
+    fn clear(&mut self) {
+        if self.is_blank {
+            return;
+        }
+        let texture = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(texture)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                self.surface.configure(&self.device, &self.config);
+                self.window.request_redraw();
+                return;
+            }
+            // The next viewer takes nothing from the user before it has drawn over it.
+            _ => return,
+        };
+        let view = texture
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..wgpu::RenderPassDescriptor::default()
+        });
+        self.queue.submit([encoder.finish()]);
+        if self.needs_frame_callbacks {
+            self.window.pre_present_notify();
+        }
+        self.queue.present(texture);
+        self.is_blank = true;
+    }
 }
 
 /// What a pass of egui comes to.
@@ -217,10 +382,6 @@ enum SurfaceRepair {
 
 #[derive(Default)]
 struct Pointer {
-    /// Where it was last, as Windows does not say so again when it comes back to the same place.
-    position: Option<PhysicalPosition<f64>>,
-    /// Whether it is over the window.
-    inside: bool,
     buttons: MouseButtons,
     drag: Drag,
 }
@@ -263,12 +424,12 @@ impl Stats {
 
 impl App {
     pub fn new(
-        runtime: tokio::runtime::Handle,
-        driver: graphics::Driver,
-        proxy: EventLoopProxy<UserEvent>,
-        route: Route,
+        tasks: Tasks,
+        resources: Resources,
+        proxy: WindowProxy,
+        config: Arc<Config>,
+        target: Target,
         preferences: Preferences,
-        changes: mpsc::UnboundedSender<Settings>,
     ) -> Self {
         let Preferences {
             hud,
@@ -286,20 +447,33 @@ impl App {
         if tv {
             streaming.switch(true);
         }
+        let Resources {
+            devices,
+            clipboard: local_clipboard,
+            writer,
+        } = resources;
         Self {
-            machine: Machine::new(route.address(), &proxy),
-            focused: false,
-            clipboard: ClipboardSync::new(&runtime, proxy.clone(), share_clipboard_passwords),
+            machine: Machine::new(target.route.address()),
+            keys: Keys::default(),
+            clipboard: None,
+            shares_secrets: share_clipboard_passwords,
+            local_clipboard,
+            asked: None,
             clipboard_problem: None,
-            changes,
-            settings_unsaved: None,
-            microphone: Microphone::new(proxy.clone().into(), runtime.clone()),
-            inquiry: Inquiry::new(runtime.clone(), proxy.clone().into()),
-            runtime,
-            driver,
+            writer,
+            saving: Saving::default(),
+            #[cfg(target_os = "linux")]
+            files: None,
+            microphone: Microphone::new(proxy.clone()),
+            inquiry: Inquiry::new(proxy.clone()),
+            tasks,
+            devices,
             proxy,
-            has_jetkvm: route.direct.is_some() || route.main.whom == Whom::JetKvm,
-            route,
+            has_jetkvm: target.route.direct.is_some() || target.route.main.whom == Whom::JetKvm,
+            computers: Arc::new(Computers::of(&config.connections().targets, Some(&target))),
+            reader: Reader::default(),
+            config,
+            target,
             preference: watch::Sender::default(),
             statuses: ByWay {
                 direct: Status::Connecting { failure: None },
@@ -325,11 +499,10 @@ impl App {
             picture: None,
             meter: Meter::begin(Instant::now()),
             history: History::default(),
-            side: Side::Closed,
+            side: None,
             side_at_start: side_window,
             side_on_top: always_on_top,
             side_offered: false,
-            leads_to_list: false,
             tv: streaming,
             pointer: Pointer::default(),
             scroll: Scroll::default(),
@@ -337,7 +510,6 @@ impl App {
             transfers: Vec::new(),
             next_transfer: 0,
             transfer_turns: Arc::new(tokio::sync::Semaphore::new(1)),
-            occluded: false,
             notices: Notices::default(),
             hud: hud.then(|| Hud::new(state_source.login_ignored)),
             broker: Some(state_source.broker),
@@ -357,6 +529,7 @@ impl App {
         self.cursor.take(&pointer::Look::Unknown);
         self.way = None;
         self.input_ready = false;
+        self.keys.end_session();
         self.pointer.buttons = MouseButtons::default();
         self.pointer.drag = Drag::default();
         self.scroll.reset();
@@ -544,7 +717,7 @@ impl App {
 
     /// Returns how the two ways to the target are doing, where there are two.
     fn ways(&self) -> Option<Ways> {
-        self.route.direct.as_ref()?;
+        self.target.route.direct.as_ref()?;
         let preference = *self.preference.borrow();
         let state = |way| {
             WayState::of(
@@ -565,7 +738,7 @@ impl App {
     /// Returns the way the picture takes, over the session in use.
     fn path(&self) -> Path {
         let Some(way) = self.way else {
-            let direct = self.route.direct.as_ref().map(|_| Way::Direct);
+            let direct = self.target.route.direct.as_ref().map(|_| Way::Direct);
             let ways = direct.into_iter().chain([Way::JetKvm]);
             let wanted = ways.filter(|way| way.is_wanted(*self.preference.borrow()));
             let statuses = wanted.map(|way| self.statuses.of(way));
@@ -599,15 +772,14 @@ impl App {
     /// Returns everything the side window shows, as of now.
     fn snapshot(&self) -> Snapshot {
         let path = self.path();
-        let names_computer = !self.has_jetkvm || self.route.names_computer();
         Snapshot {
+            computers: Arc::clone(&self.computers),
             history: self.history.clone(),
             path,
             stream: match self.presented() {
                 Ok(report) => Stream::Picture(Picture::of(path, &report, &self.video_state)),
                 Err(absence) => Stream::Absent(absence),
             },
-            computer: names_computer.then(|| self.route.name.clone()),
             machine: self.machine.controls(),
             services: self
                 .session
@@ -628,7 +800,7 @@ impl App {
             microphone: self.microphone.view(),
             scaling: self.scaling,
             decoder: self.shown().and_then(|picture| picture.backend),
-            address: self.route.address(),
+            address: self.target.route.address(),
             has_jetkvm: self.has_jetkvm,
             ways: self.ways(),
             device_problem: self
@@ -648,7 +820,7 @@ impl App {
             tv_on: self.tv.is_switched_on(),
             tv: self.tv.state().clone(),
             tvs_unforgotten: self.tv.unforgotten().map(ToOwned::to_owned),
-            settings_unsaved: self.settings_unsaved.clone(),
+            settings_unsaved: self.saving.problem().cloned(),
         }
     }
 
@@ -661,21 +833,20 @@ impl App {
 
     /// Brings the side window up to date, if it is open.
     fn update_side(&mut self) {
-        let sees_network = matches!(&self.side, Side::Open(side) if side.shows_metrics());
-        self.inquiry.follow(self.remote().filter(|_| sees_network));
-        if let Side::Open(side) = &self.side {
+        let sees_network = self.side.as_deref().is_some_and(SideWindow::shows_metrics);
+        let address = self.remote().filter(|_| sees_network);
+        self.inquiry.follow(address, &mut self.tasks);
+        if let Some(side) = &self.side {
             side.show(self.snapshot());
         }
     }
 
-    /// Opens the side window, or brings it to the front; one that is still closing opens again
-    /// once it is gone.
+    /// Opens the side window, or brings it to the front.
     fn show_side(&mut self, event_loop: &ActiveEventLoop, focus: bool) {
-        match &mut self.side {
-            Side::Closed => self.open_side(event_loop, focus),
-            Side::Open(side) if focus => side.focus(),
-            Side::Closing { next, .. } if *next == Next::Nothing => *next = Next::Open,
-            Side::Open(_) | Side::Closing { .. } => {}
+        match &self.side {
+            None => self.open_side(event_loop, focus),
+            Some(side) if focus => side.focus(),
+            Some(_) => {}
         }
     }
 
@@ -683,16 +854,11 @@ impl App {
         let Some(view) = &self.view else {
             return;
         };
-        let graphics = Graphics {
-            instance: &view.instance,
-            adapter: &view.adapter,
-        };
         let opened = SideWindow::open(
             event_loop,
-            &graphics,
-            &self.runtime,
-            &self.proxy,
+            &self.devices,
             &view.window,
+            &self.proxy,
             self.snapshot(),
         );
         match opened {
@@ -701,7 +867,7 @@ impl App {
                 if focus {
                     side.focus();
                 }
-                self.side = Side::Open(side);
+                self.side = Some(Box::new(side));
             }
             Err(err) => {
                 tracing::error!(%err, "opening the side window failed");
@@ -710,71 +876,196 @@ impl App {
         }
     }
 
-    /// Closes the side window, and with it the microphone and a confirmation that waits there;
-    /// `next` follows once the window is gone.
-    fn close_side(&mut self, next: Next) {
+    /// Closes the side window, and with it the microphone and a confirmation that waits there.
+    fn close_side(&mut self) {
         self.machine.cancel();
         self.end_microphone();
-        self.side = match std::mem::take(&mut self.side) {
-            Side::Closed => Side::Closed,
-            Side::Open(side) => {
-                side.close();
-                Side::Closing { side, next }
-            }
-            Side::Closing { side, .. } => Side::Closing { side, next },
-        };
+        self.side = None;
         self.update_side();
     }
 
-    /// Quits once the side window's thread has let go of its surface, which lives on the
-    /// connection to the display that ends with the event loop.
-    fn quit(&mut self, event_loop: &ActiveEventLoop) {
-        self.close_side(Next::Quit);
-        if matches!(self.side, Side::Closed) {
-            event_loop.exit();
-            return;
+    /// Opens the side window, or closes it if it is open.
+    pub fn toggle_side(&mut self, event_loop: &ActiveEventLoop) {
+        if self.side.is_some() {
+            self.close_side();
+        } else {
+            self.show_side(event_loop, true);
         }
-        let proxy = self.proxy.clone();
-        self.runtime.spawn(async move {
-            tokio::time::sleep(QUIT_TIMEOUT).await;
-            if proxy.send_event(UserEvent::Quit).is_err() {
-                tracing::debug!("the app quit in time");
-            }
-        });
     }
 
-    /// Carries on after the side window's thread ended, because it `failed` or as told.
-    fn side_ended(&mut self, event_loop: &ActiveEventLoop, failed: bool) {
-        self.end_microphone();
-        let next = match std::mem::take(&mut self.side) {
-            // It lost its surface, which only a new window gets back.
-            Side::Open(_) if !failed => Next::Open,
-            Side::Open(_) | Side::Closed => Next::Nothing,
-            Side::Closing { next, .. } => next,
-        };
-        match next {
-            Next::Nothing => self.machine.cancel(),
-            Next::Open => self.open_side(event_loop, false),
-            Next::Quit => event_loop.exit(),
+    pub fn has_side(&self) -> bool {
+        self.side.is_some()
+    }
+
+    /// Carries on after the thread of a window `ended` by itself, if it was that of the side window.
+    pub fn lose_side(&mut self, event_loop: &ActiveEventLoop, ended: &Ended) {
+        let lost = self.side.take_if(|side| side.id() == ended.window.id());
+        if lost.is_some() {
+            self.close_side();
+            if ended.failure.is_none() {
+                self.open_side(event_loop, false);
+            }
         }
+    }
+
+    /// An unsaved address can acquire a settings destination as soon as the computer proves its key.
+    fn recognize(&mut self, key: PublicKey) {
+        let known = self.target.route.to_computer().whom.key();
+        let is_known = known.is_some_and(|known| known.key == key);
+        if is_known && !matches!(self.target.identity, Identity::Address(_)) {
+            return;
+        }
+        self.config.proved(&mut self.target, key);
+        self.list_computers();
+        self.reader
+            .begin(&self.config, &mut self.tasks, &self.proxy);
+    }
+
+    /// Refreshes the list after the viewer has learned a computer's key.
+    fn on_read(&mut self, number: u64, config: Result<Arc<Config>, String>) {
+        if !self.reader.is_last(number) {
+            return;
+        }
+        self.config = match config {
+            Ok(config) => config,
+            Err(reason) => {
+                tracing::warn!("{reason}");
+                return;
+            }
+        };
+        if let Some(known) = self.target.route.to_computer().whom.key()
+            && let Some(target) = self.config.recognize(&self.target, &known.key)
+        {
+            self.target = target;
+        }
+        self.list_computers();
+    }
+
+    /// Takes the names and the list of the computers from the settings as they are now.
+    fn list_computers(&mut self) {
+        let saved = self.config.connections().targets;
+        self.computers = Arc::new(Computers::of(&saved, Some(&self.target)));
+        if let Some(view) = &mut self.view {
+            if view.is_active {
+                view.window.set_title(self.computers.title());
+            }
+            view.request_redraw();
+        }
+    }
+
+    /// Returns the computers to go to, and the one that this viewer is for.
+    pub fn computers(&self) -> &Arc<Computers> {
+        &self.computers
+    }
+
+    /// Returns the settings that it goes by.
+    pub fn config(&self) -> &Arc<Config> {
+        &self.config
+    }
+
+    /// Returns the one that this viewer is for.
+    pub fn target(&self) -> &Target {
+        &self.target
+    }
+
+    /// Lets the files that are dropped on the viewer's window come here, once it is active.
+    #[cfg(target_os = "linux")]
+    pub fn take_files(&mut self, taker: &crate::wayland_drops::Taker) {
+        self.files = Some(taker.clone());
+    }
+
+    /// Begins to be the one that the user means, as they can see from now on.
+    ///
+    /// Their keys, clicks, files, clipboard and microphone are for this computer from here on, and nothing else
+    /// begins any of it.
+    fn activate(&mut self) {
+        let Some(view) = &mut self.view else {
+            return;
+        };
+        view.is_active = true;
+        view.window.set_title(self.computers.title());
+        #[cfg(target_os = "linux")]
+        if let Some(files) = &self.files {
+            files.set(&view.window, self.proxy.clone());
+        }
+        self.keys.begin();
+        self.clipboard = Some(ClipboardSync::new(
+            &mut self.tasks,
+            self.proxy.clone(),
+            self.local_clipboard.share(self.shares_secrets),
+        ));
+        self.offer_microphone();
+    }
+
+    /// Offers the microphone to the session, if there is one.
+    fn offer_microphone(&mut self) {
+        if let Some(session) = self.session.as_ref()
+            && self.playback.audio
+            && self.view.as_ref().is_some_and(|view| view.is_active)
+        {
+            self.microphone.offer(session.clone(), &mut self.tasks);
+        }
+    }
+
+    /// Whether what the user does with this computer's keyboard, mouse and clipboard is meant for the target.
+    pub fn is_active(&self) -> bool {
+        self.view.as_ref().is_some_and(|view| view.is_active)
+    }
+
+    fn is_focused(&self) -> bool {
+        self.view.as_ref().is_some_and(|view| view.facts.is_focused)
+    }
+
+    /// Takes the viewer out of the app, as the user leaves its computer.
+    ///
+    /// The peers let go of every key and button before their decoders stop.
+    pub fn leave(mut self) -> (Left, Tasks) {
+        // Nothing that is said from now on goes there.
+        self.microphone.withdraw();
+        self.notices.finish_drop(&mut self.transfers);
+        let unfinished = Unfinished {
+            name: self.computers.title().to_owned(),
+            previous: self.notices.unseen(),
+            dropped: self.dropped.is_some_and(|drop| drop.to.is_ok()),
+            saving: self.saving,
+            transfers: self.transfers,
+            missed: self.notices.missed(),
+            action: self.machine.into_sending(),
+        };
+        let Self {
+            tasks,
+            target,
+            view,
+            side,
+            tv,
+            ..
+        } = self;
+        let (viewer, shaders) = view.map(View::into_still).unzip();
+        self.keys.leave();
+        let left = Left {
+            target: Some(target),
+            windows: Windows {
+                viewer,
+                side: side.map_or(Side::Closed, Side::Open),
+                keys: self.keys,
+            },
+            tv: Some(tv),
+            unfinished,
+            shaders: shaders.flatten(),
+        };
+        (left, tasks)
     }
 
     /// Asks in the side window whether to power the target as `offer` says.
-    fn ask(&mut self, event_loop: &ActiveEventLoop, offer: Offer) {
+    pub fn ask(&mut self, event_loop: &ActiveEventLoop, offer: Offer) {
         self.machine.ask(offer);
         self.show_side(event_loop, true);
+        self.update_side();
     }
 
-    /// Whether the user quits to choose another computer.
-    pub fn leads_to_list(&self) -> bool {
-        self.leads_to_list
-    }
-
-    /// Takes the sessions to close them as the app exits.
-    pub fn take_sessions(&mut self) -> impl Iterator<Item = Session> + use<> {
-        let hardware = self.hardware.take();
-        let hardware = hardware.map(|hardware| hardware.session);
-        self.session.take().into_iter().chain(hardware)
+    /// Returns the power controls, which the menu bar shows too.
+    pub fn machine(&self) -> &Machine {
+        &self.machine
     }
 
     /// Whether the user has begun to type the JetKVM's password in the viewer.
@@ -811,7 +1102,7 @@ impl App {
     }
 
     fn takes_input(&self) -> bool {
-        self.input_ready && !self.is_asking()
+        self.input_ready && self.is_active() && !self.is_asking()
     }
 
     fn send(&self, message: ClientMessage) {
@@ -822,6 +1113,7 @@ impl App {
 
     /// Releases every key and button on the target, for example when the window loses focus.
     fn release_all(&mut self) {
+        self.keys.end_session();
         self.scroll.reset();
         self.send(ClientMessage::KeyboardReport {
             modifiers: Modifiers::default(),
@@ -843,8 +1135,9 @@ impl App {
     /// input.
     fn picture_at_pointer(&self) -> Option<Viewport> {
         self.shown().filter(|_| self.takes_input())?;
-        let position = self.pointer.position?;
-        let viewport = self.view.as_ref()?.viewport()?;
+        let view = self.view.as_ref()?;
+        let position = view.facts.pointer?;
+        let viewport = view.viewport()?;
         viewport
             .contains(position.x, position.y)
             .then_some(viewport)
@@ -874,7 +1167,8 @@ impl App {
 
     /// Sends the pointer's buttons, and its position in `viewport` or at the nearest edge of it.
     fn send_pointer(&mut self, viewport: Viewport) {
-        let Some(position) = self.pointer.position else {
+        let facts = self.view.as_ref().map(|view| view.facts);
+        let Some(position) = facts.and_then(|facts| facts.pointer) else {
             return;
         };
         let shown = self.shown_reach();
@@ -889,14 +1183,17 @@ impl App {
     }
 
     /// Shares the clipboard as the viewer's focus, the session or what the target allows changed.
-    fn share_clipboard(&self) {
+    fn share_clipboard(&mut self) {
+        if self.is_asking() || self.tv.asks_pin() {
+            let clipboard = &self.local_clipboard;
+            self.asked.get_or_insert_with(|| clipboard.ask());
+        } else {
+            self.asked = None;
+        }
         let allows = self.video_state.guest_clipboard;
-        self.clipboard.update(
-            self.focused,
-            self.session.as_ref(),
-            allows,
-            self.is_asking(),
-        );
+        if let Some(clipboard) = &self.clipboard {
+            clipboard.update(self.is_focused(), self.session.as_ref(), allows);
+        }
     }
 
     /// Takes why a text was not shared, if that is so.
@@ -916,10 +1213,23 @@ impl App {
     #[cfg(target_os = "linux")]
     fn on_drop(&mut self, news: crate::wayland_drops::News) {
         match news {
-            crate::wayland_drops::News::Began => self.dropped = Some(self.begin_drop()),
+            crate::wayland_drops::News::Began => {
+                self.dropped = Some(self.begin_drop());
+            }
             crate::wayland_drops::News::Files(paths) => {
-                if let Some(FileDrop { to, .. }) = self.dropped.take() {
-                    self.on_dropped_files(FileDrop { to, paths });
+                let Some(FileDrop { to, .. }) = self.dropped.take() else {
+                    return;
+                };
+                match paths {
+                    Ok(paths) if !paths.is_empty() => self.on_dropped_files(FileDrop { to, paths }),
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(%err, "taking the dropped files failed");
+                        self.report(format!(
+                            "{}: Could not read the list of dropped files. No files were sent.",
+                            self.computers.title()
+                        ));
+                    }
                 }
             }
         }
@@ -927,9 +1237,7 @@ impl App {
 
     /// Sends the files of one drop to the target, and lists what becomes of each until the next drop.
     fn on_dropped_files(&mut self, FileDrop { to, paths }: FileDrop<Session>) {
-        if self.transfers.iter().all(|file| file.outcome.is_some()) {
-            self.transfers.clear();
-        }
+        self.notices.finish_drop(&mut self.transfers);
         for path in paths {
             let id = self.next_transfer;
             self.next_transfer += 1;
@@ -939,51 +1247,56 @@ impl App {
                     path,
                     &self.transfer_turns,
                     session,
-                    &self.runtime,
+                    &mut self.tasks,
                     &self.proxy,
                 ),
                 Err(Refusal { reason, .. }) => Transfer::refused(id, &path, reason.clone()),
             });
         }
-        let message = to.map_or_else(|refusal| refusal.message, |_| Message::SENDING);
-        self.notices.say(message, Instant::now());
+        match to {
+            Ok(_) => self.notices.say(Message::SENDING, Instant::now()),
+            Err(refusal) => self.notices.delivery(refusal.message, Instant::now()),
+        }
     }
 
-    fn on_key(&self, event: &KeyEvent) {
-        // The target repeats held keys itself, so local auto-repeat is not forwarded.
-        if event.repeat {
-            return;
+    /// Forwards a key to its owner and returns whether a prompt can see it.
+    fn on_key(&mut self, event: &KeyEvent, synthetic: bool) -> bool {
+        if synthetic || !self.is_active() {
+            self.keys.inherit_event(event);
+            return false;
         }
-        let Some(code) = keymap::code(event.physical_key) else {
-            tracing::debug!(key = ?event.physical_key, "unknown key");
-            return;
+        let panel = self
+            .view
+            .as_ref()
+            .is_some_and(|view| view.egui.egui_wants_keyboard_input());
+        let Some((code, key)) = code_and_usage(event) else {
+            return panel;
         };
-        let pressed = event.state == ElementState::Pressed;
-        // Windows tells only of the release of Print Screen.
-        if cfg!(windows) && code == KeyCode::PrintScreen && !pressed {
-            self.send_key(code, true);
+        if !self.keys.take(key, event.state, event.repeat) {
+            return false;
         }
-        self.send_key(code, pressed);
+        // The target repeats held keys itself and gets its releases even if a prompt has opened.
+        if !event.repeat && (!panel || event.state == ElementState::Released) {
+            let takes_input = self.session.is_some() && self.takes_input();
+            for pressed in self.keys.send(code, key, event.state, takes_input) {
+                self.send(ClientMessage::Keypress {
+                    key,
+                    pressed: *pressed,
+                });
+            }
+        }
+        panel
     }
 
     /// Presses and releases Caps Lock on the target, if the viewer has the keyboard.
     fn on_caps_lock(&self) {
-        let has_keyboard = self
-            .view
-            .as_ref()
-            .is_some_and(|view| view.window.has_focus() && !view.egui.egui_wants_keyboard_input());
-        if has_keyboard {
-            self.send_key(KeyCode::CapsLock, true);
-            self.send_key(KeyCode::CapsLock, false);
+        let is_wanted = |view: &View| view.egui.egui_wants_keyboard_input();
+        if self.is_focused() && !self.view.as_ref().is_some_and(is_wanted) {
+            let key = keymap::usage(KeyCode::CapsLock);
+            for (key, pressed) in key.into_iter().flat_map(|key| [(key, true), (key, false)]) {
+                self.send(ClientMessage::Keypress { key, pressed });
+            }
         }
-    }
-
-    fn send_key(&self, code: KeyCode, pressed: bool) {
-        let Some(key) = keymap::usage(code) else {
-            tracing::debug!(?code, "key has no usb usage");
-            return;
-        };
-        self.send(ClientMessage::Keypress { key, pressed });
     }
 
     fn on_mouse_button(&mut self, state: ElementState, button: MouseButton) {
@@ -1026,13 +1339,11 @@ impl App {
         }
     }
 
-    fn redraw(&mut self, event_loop: &ActiveEventLoop) {
-        if self.occluded {
-            return;
+    fn redraw(&mut self, event_loop: &ActiveEventLoop) -> Option<Go> {
+        let view = self.view.as_mut()?;
+        if view.facts.is_occluded {
+            return None;
         }
-        let Some(view) = self.view.as_mut() else {
-            return;
-        };
         // Acknowledge the frame-ready wake-up before anything can skip this redraw, so a
         // skipped redraw cannot leave `FrameSlot` permanently muted.
         self.output.slot.clear_notified();
@@ -1043,19 +1354,17 @@ impl App {
         let replaces_picture = view.video.draws_decoder_images() && self.output.slot.is_waiting();
         if (view.repair.is_some() || replaces_picture) && !view.draws_finished() {
             self.redraw_at = after(GPU_POLL_INTERVAL);
-            return;
+            return None;
         }
         if let Some(repair) = view.repair.take()
             && !view.repair_surface(repair)
         {
             self.redraw_at = after(SURFACE_RETRY_INTERVAL);
-            return;
+            return None;
         }
         // Acquire the surface before taking the frame, so waiting for the surface cannot
         // age a frame already chosen.
-        let Some(surface_texture) = view.acquire() else {
-            return;
-        };
+        let surface_texture = view.acquire()?;
         // The GPU has had time to finish meanwhile, which this asks anew for a frame that arrived since
         // the check above.
         // One that still has to wait asks for a redraw of its own.
@@ -1093,13 +1402,11 @@ impl App {
                     *failure = None;
                 }
                 // Building what that shows must not hold up this picture.
-                WindowProxy::from(self.proxy.clone()).tell(UserEvent::SideOutdated);
+                self.proxy.tell(UserEvent::SideOutdated);
             }
         }
         let now = Instant::now();
-        let Some(Pass { output, choice }) = self.run_pass(now) else {
-            return;
-        };
+        let Pass { output, choice } = self.run_pass(now)?;
         // What the viewer asks has the window for itself, also where there is a picture on the other way.
         let shows_picture = self.presented().is_ok() && !self.is_asking();
         let icon = output.platform_output.cursor_icon;
@@ -1110,6 +1417,7 @@ impl App {
             });
             view.passes.drawn(&output, now);
             view.draw(surface_texture, output, look);
+            self.notices.presented();
             let refresh = || graphics::refresh(&view.window);
             let notices = self.notices.next_draw(now, timing.is_some(), refresh);
             // Counted from the start of this draw, so that a fade keeps pace with the display
@@ -1138,8 +1446,11 @@ impl App {
                 }
             }
         }
+        if !self.is_active() {
+            self.activate();
+        }
         self.show_cursor(event_loop, icon);
-        self.conclude(event_loop, choice);
+        self.conclude(event_loop, choice)
     }
 
     /// Gives egui what has happened since its last pass, or returns nothing without a window.
@@ -1155,11 +1466,9 @@ impl App {
     }
 
     /// Lets egui look at its panels, and draws the window again if they changed.
-    fn update_panels(&mut self, event_loop: &ActiveEventLoop) {
+    fn update_panels(&mut self, event_loop: &ActiveEventLoop) -> Option<Go> {
         let now = Instant::now();
-        let Some(Pass { output, choice }) = self.run_pass(now) else {
-            return;
-        };
+        let Pass { output, choice } = self.run_pass(now)?;
         if let Some(view) = self.view.as_mut() {
             if view.passes.changed(&output, now) {
                 view.request_redraw();
@@ -1168,7 +1477,7 @@ impl App {
             view.take_undrawn(output);
             self.show_cursor(event_loop, icon);
         }
-        self.conclude(event_loop, choice);
+        self.conclude(event_loop, choice)
     }
 
     fn draw_waiting_picture(&mut self) {
@@ -1210,19 +1519,22 @@ impl App {
             .show(&view.window, event_loop, is_here.then_some(icon), scale);
     }
 
-    /// Does what the user chose in a pass, if anything, and shows what comes of it.
-    fn conclude(&mut self, event_loop: &ActiveEventLoop, choice: Option<Choice>) {
-        if let Some(choice) = choice {
-            self.act(event_loop, choice);
+    /// Does what the user chose in a pass, if anything, and shows what comes of it; returns where they want
+    /// to go.
+    fn conclude(&mut self, event_loop: &ActiveEventLoop, choice: Option<Choice>) -> Option<Go> {
+        let go = choice.and_then(|choice| {
+            let go = self.act(event_loop, choice);
             if let Some(view) = &mut self.view {
                 view.request_redraw();
             }
-        }
+            go
+        });
         self.share_clipboard();
+        go
     }
 
-    /// Carries out what the user chose in the viewer.
-    fn act(&mut self, event_loop: &ActiveEventLoop, choice: Choice) {
+    /// Carries out what the user chose in the viewer, and returns where they want to go.
+    fn act(&mut self, event_loop: &ActiveEventLoop, choice: Choice) -> Option<Go> {
         match choice {
             Choice::Reconnect | Choice::Pair | Choice::TakeBack => self.reconnect(self.shown_way()),
             Choice::LogIn(entered) => {
@@ -1233,24 +1545,21 @@ impl App {
             Choice::Decide(outcome) => self.decide(outcome),
             Choice::Power(offer) => self.ask(event_loop, offer),
             Choice::ShowSide => self.show_side(event_loop, true),
-            Choice::AnotherComputer => {
-                self.leads_to_list = true;
-                self.quit(event_loop);
-            }
+            Choice::AnotherComputer => return Some(Go::ToList),
         }
         self.update_side();
+        None
     }
 
     /// Has `change` written to the settings file.
-    fn save(&self, change: Settings) {
-        if self.changes.send(change).is_err() {
-            tracing::warn!("the settings are no longer saved");
-        }
+    fn save(&mut self, change: Settings) {
+        self.saving
+            .queued(self.writer.save(&self.target.place, change, &self.proxy));
     }
 
-    /// Says `message` over the first picture that there is.
-    fn say(&mut self, message: Message) {
-        self.notices.say(message, Instant::now());
+    /// Shows what was left unfinished even while this computer is still connecting.
+    pub fn report(&mut self, message: String) {
+        self.notices.report(message);
     }
 
     /// Takes the `status` of the connection on `way`, and asks what that asks.
@@ -1262,7 +1571,7 @@ impl App {
         if let Status::Asking(Pending { request, .. }) = &status {
             // The dialog has the keyboard and the mouse from now on.
             self.release_all();
-            let dialog = Dialog::new(self.route.name.clone(), Question::of(request));
+            let dialog = Dialog::new(self.computers.title().to_owned(), Question::of(request));
             self.dialog = Some((way, dialog));
         }
         *self.statuses.of_mut(way) = status;
@@ -1280,14 +1589,14 @@ impl App {
             }
         );
         if is_missing && self.way == Some(Way::JetKvm) {
-            self.notices.not_paired(&self.route.name, Instant::now());
+            self.notices
+                .not_paired(self.computers.title(), Instant::now());
         }
     }
 
-    /// Says that the computer was paired for this viewer, by a code that the user may have copied.
+    /// Says that the computer was paired for this viewer.
     pub fn say_paired(&mut self) {
-        self.clipboard.withhold();
-        self.say(Message::PAIRED);
+        self.notices.say(Message::PAIRED, Instant::now());
     }
 
     /// Hands the connection that asked what came of the dialog.
@@ -1298,7 +1607,8 @@ impl App {
         let decision = match outcome {
             Outcome::Closed => Decision::Cancelled,
             Outcome::Paired(computer) => {
-                self.say(Message::PAIRED);
+                self.say_paired();
+                self.recognize(computer.key);
                 Decision::Paired(computer.key)
             }
             Outcome::TakeOver => Decision::TakeOver,
@@ -1315,14 +1625,15 @@ impl App {
         }
     }
 
-    /// Carries out what the user did in the side window.
-    fn act_on_side(&mut self, event_loop: &ActiveEventLoop, action: Action) {
+    /// Carries out what the user did in the side window, and returns where they want to go.
+    fn act_on_side(&mut self, event_loop: &ActiveEventLoop, action: Action) -> Option<Go> {
         match action {
             Action::LookAtMetrics(looks) => {
-                if let Side::Open(side) = &mut self.side {
+                if let Some(side) = &mut self.side {
                     side.look_at_metrics(looks);
                 }
             }
+            Action::Go(go) => return Some(go),
             Action::Scale(scaling) => {
                 self.scaling = scaling;
                 self.save(Settings {
@@ -1332,7 +1643,7 @@ impl App {
             }
             Action::SetVideoRate(rate) => {
                 if let Some(session) = &self.session {
-                    guest::set_video_rate(rate, session, &self.runtime);
+                    guest::set_video_rate(rate, session, &mut self.tasks);
                 }
             }
             Action::SetMuted(muted) => {
@@ -1343,7 +1654,7 @@ impl App {
                 });
             }
             Action::TurnMicrophoneOn(id) => {
-                self.microphone.turn_on(id);
+                self.microphone.turn_on(id, &mut self.tasks);
                 if self.microphone.light() == Light::On {
                     self.notices
                         .withdraw(&Message::MICROPHONE_STOPPED, Instant::now());
@@ -1352,7 +1663,7 @@ impl App {
             Action::TurnMicrophoneOff => self.end_microphone(),
             Action::KeepOnTop(on_top) => {
                 self.side_on_top = on_top;
-                if let Side::Open(side) = &self.side {
+                if let Some(side) = &self.side {
                     side.keep_on_top(on_top);
                 }
                 self.save(Settings {
@@ -1387,10 +1698,11 @@ impl App {
                     && let Some(Hardware { session, .. }) = &self.hardware
                 {
                     self.machine
-                        .send(offer, session, &self.runtime, &self.proxy);
+                        .send(offer, session, &mut self.tasks, &self.proxy);
                 }
             }
         }
+        None
     }
 
     /// Shows what the viewer has besides the picture as of `now`, and the HUD over it; returns what
@@ -1400,8 +1712,8 @@ impl App {
         let mut middle_is_free = false;
         if let Some((_, dialog)) = &mut self.dialog {
             let begin = |task| {
-                let keyring = self.route.keyring.clone();
-                Work::begin(task, keyring, &self.runtime, self.proxy.clone().into())
+                let keyring = self.target.route.keyring.clone();
+                Work::begin(task, keyring, &mut self.tasks, self.proxy.clone())
             };
             let palette = Palette::of(egui::Theme::Dark);
             choice = dialog.show(context, &palette, begin).map(Choice::Decide);
@@ -1425,7 +1737,7 @@ impl App {
         }
         // On macOS, the View menu opens the side window.
         if !cfg!(target_os = "macos")
-            && matches!(self.side, Side::Closed)
+            && self.side.is_none()
             && prompts::side_window_button(context, &mut self.side_offered)
         {
             choice = Some(Choice::ShowSide);
@@ -1515,53 +1827,19 @@ struct Look {
     blur: f32,
 }
 
-/// The window, its surface, and the graphics device it is drawn with.
-struct Canvas {
-    window: Arc<Window>,
-    instance: wgpu::Instance,
-    surface: wgpu::Surface<'static>,
-    config: wgpu::SurfaceConfiguration,
-    adapter: wgpu::Adapter,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-}
-
-impl Canvas {
-    /// Shares the device with the decoder when `playback` allows hardware.
-    fn create(
-        drawing: Drawing,
-        runtime: &tokio::runtime::Handle,
-        playback: Playback,
-    ) -> color_eyre::eyre::Result<(Self, VideoContext)> {
-        let Drawing {
-            window,
-            instance,
+impl View {
+    /// Creates what draws into the window.
+    fn new(window: Arc<Window>, facts: Facts, canvas: Canvas) -> Self {
+        let Canvas {
             surface,
-            adapter,
-        } = drawing;
-        let GraphicsDevice {
-            device,
-            queue,
-            video: video_context,
-        } = runtime.block_on(jetkvm_desktop_video::request_device(
-            &adapter,
-            playback.acceleration,
-        ))?;
-        // A lost device draws nothing more, and wgpu panics once it is polled, for which an event
-        // that closes the app would come too late.
-        // The JetKVM releases what the target holds once it misses the session.
-        device.set_device_lost_callback(|_, message| {
-            tracing::error!(%message, "the graphics device is lost, which ends the app");
-            crate::end(true);
-        });
-        let config = graphics::configure(
-            runtime,
-            &surface,
-            &adapter,
-            &device,
-            window.inner_size(),
-            playback.tearing,
-        )?;
+            config,
+            device:
+                Device {
+                    instance,
+                    adapter,
+                    graphics: GraphicsDevice { device, queue, .. },
+                },
+        } = canvas;
         let info = adapter.get_info();
         tracing::info!(
             format = ?config.format,
@@ -1570,47 +1848,11 @@ impl Canvas {
             api = ?info.backend,
             "surface ready"
         );
-        let canvas = Self {
-            window,
-            instance,
-            surface,
-            config,
-            adapter,
-            device,
-            queue,
-        };
-        Ok((canvas, video_context))
-    }
-}
-
-impl View {
-    /// Creates what draws into the window.
-    fn new(canvas: Canvas) -> Self {
-        let Canvas {
-            window,
-            instance,
-            surface,
-            config,
-            adapter,
-            device,
-            queue,
-        } = canvas;
         let video = VideoRenderer::new(&device, config.format);
         let egui = egui::Context::default();
         crate::side::theme::dress(&egui);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "display scale factors are small numbers"
-        )]
-        let pixels_per_point = window.scale_factor() as f32;
-        let egui_input = egui_winit::State::new(
-            egui.clone(),
-            egui::ViewportId::ROOT,
-            &window,
-            Some(pixels_per_point),
-            None,
-            Some(device.limits().max_texture_dimension_2d as usize),
-        );
+        let mut egui_input = native::egui_input(egui.clone(), &window, facts, None);
+        egui_input.set_max_texture_side(device.limits().max_texture_dimension_2d as usize);
         let egui_renderer = egui_wgpu::Renderer::new(
             &device,
             config.format,
@@ -1620,8 +1862,9 @@ impl View {
             needs_frame_callbacks: graphics::needs_frame_callbacks(&adapter, &window),
             window,
             instance,
-            adapter,
+            facts,
             surface,
+            is_active: false,
             device,
             queue,
             config,
@@ -1632,7 +1875,36 @@ impl View {
             egui_input,
             egui_renderer,
             passes: Passes::default(),
+            shaders: None,
         }
+    }
+
+    /// Has the window drawn once more, with nothing on it, and returns also the thread that creates the
+    /// pipelines, which ends without the renderer.
+    fn into_still(self) -> (Still, Option<JoinHandle<()>>) {
+        let Self {
+            window,
+            surface,
+            facts,
+            device,
+            queue,
+            config,
+            needs_frame_callbacks,
+            shaders,
+            ..
+        } = self;
+        window.request_redraw();
+        let still = Still {
+            surface,
+            window,
+            facts,
+            device,
+            queue,
+            config,
+            needs_frame_callbacks,
+            is_blank: false,
+        };
+        (still, shaders)
     }
 
     fn request_redraw(&mut self) {
@@ -1847,12 +2119,22 @@ impl View {
     }
 }
 
+/// Whether the user means this non-keyboard event for what the window shows.
+fn is_input(event: &WindowEvent) -> bool {
+    matches!(
+        event,
+        WindowEvent::Ime(_)
+            | WindowEvent::MouseInput { .. }
+            | WindowEvent::MouseWheel { .. }
+            | WindowEvent::Touch(_)
+            | WindowEvent::HoveredFile(_)
+            | WindowEvent::DroppedFile(_)
+    )
+}
+
 /// Whether egui gets `event`, which can be meant for the target alone.
 fn is_for_egui(egui: &egui::Context, event: &WindowEvent) -> bool {
     match event {
-        // egui would otherwise take Tab to move focus into a panel and keep every key after it
-        // from the target.
-        WindowEvent::KeyboardInput { .. } => egui.egui_wants_keyboard_input(),
         // egui-winit pastes at such a press, for which it waits for the program that owns this
         // computer's selection.
         WindowEvent::MouseInput {
@@ -1880,23 +2162,14 @@ fn answer<T>(answer: &mut Answer<T>, value: T) {
 
 /// Returns when `delay` has passed, or `None` for one too long to reach, such as egui's
 /// `Duration::MAX` for no redraw.
-fn after(delay: Duration) -> Option<Instant> {
+pub fn after(delay: Duration) -> Option<Instant> {
     Instant::now().checked_add(delay)
 }
 
 /// What the event loop calls while the viewer is open.
 impl App {
-    pub fn new_events(&mut self, cause: StartCause) {
+    pub fn new_events(&mut self) {
         self.round = Instant::now();
-        if matches!(cause, StartCause::Init) {
-            self.machine.install_menu();
-            let proxy = self.proxy.clone();
-            keymap::watch_caps_lock(move || {
-                if proxy.send_event(UserEvent::CapsLock).is_err() {
-                    tracing::debug!("caps lock after the event loop ended");
-                }
-            });
-        }
         if self.redraw_at.is_some_and(|due| due <= self.round) {
             self.redraw_at = None;
             if let Some(view) = &mut self.view {
@@ -1905,7 +2178,8 @@ impl App {
         }
     }
 
-    pub fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+    /// Does what is due once all that has happened by now is taken in, and returns where the user wants to go.
+    pub fn on_idle(&mut self, event_loop: &ActiveEventLoop) -> Option<Go> {
         // By now, winit has told about every file of a drop.
         if let Some(dropped) = self.dropped.take_if(|dropped| !dropped.paths.is_empty()) {
             self.on_dropped_files(dropped);
@@ -1915,81 +2189,105 @@ impl App {
             }
         }
         // All that has happened by now goes into one pass.
-        let pass_at = |app: &Self| app.view.as_ref().and_then(|view| view.passes.due());
-        if pass_at(self).is_some_and(|due| due <= Instant::now()) {
-            self.update_panels(event_loop);
-        }
+        let pass_at = self.pass_at().filter(|due| *due <= Instant::now());
+        pass_at.and_then(|_| self.update_panels(event_loop))
+    }
+
+    /// Returns when egui has to look at its panels.
+    fn pass_at(&self) -> Option<Instant> {
+        self.view.as_ref().and_then(|view| view.passes.due())
+    }
+
+    /// Returns when there is something to do again without anything happening before, if ever.
+    pub fn wake_at(&self) -> Option<Instant> {
         // By now, this thread has handled every key release from before this round began, but maybe not
         // one from since then, as when drawing held it up.
         let session = self.session.as_ref();
         let confirm_at = session.and_then(|session| session.confirm_keys(self.round));
-        let wake_at = [self.redraw_at, pass_at(self), confirm_at]
-            .into_iter()
-            .flatten()
-            .min();
-        event_loop.set_control_flow(wake_at.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+        let due = [self.redraw_at, self.pass_at(), confirm_at];
+        due.into_iter().flatten().min()
     }
 
-    /// Takes the windows down while the event loop still has its connection to the display,
-    /// which they and their surfaces use to the end.
-    pub fn exiting(&mut self) {
-        self.microphone.withdraw();
-        self.side = Side::Closed;
-        self.view = None;
-        self.tv.end();
-    }
-
-    /// Opens the window, unless it is open, and starts to connect.
-    pub fn open(&mut self, event_loop: &ActiveEventLoop) -> color_eyre::eyre::Result<()> {
+    /// Opens the window unless it is open, or takes over the `last` ones, and starts to connect.
+    pub fn open(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        last: Windows,
+    ) -> color_eyre::eyre::Result<()> {
         if self.view.is_some() {
             return Ok(());
         }
-        let (canvas, video_context) = self.driver.open(
-            event_loop,
-            &self.runtime,
-            Window::default_attributes().with_title(crate::NAME),
-            wgpu::PowerPreference::HighPerformance,
-            |drawing| Canvas::create(drawing, &self.runtime, self.playback),
-        )?;
+        let Windows { viewer, side, keys } = last;
+        self.keys = keys;
+        let (window, facts) = if let Some(last) = viewer {
+            // Its surface goes at the end of this block, as a window has one at a time.
+            let Still { window, facts, .. } = last;
+            // The other computer may have given it a pointer of its own, or hidden it.
+            window.set_cursor(CursorIcon::Default);
+            window.set_cursor_visible(true);
+            (window, facts)
+        } else {
+            let attributes = Window::default_attributes().with_title(self.computers.title());
+            let window = event_loop.create_window(attributes)?;
+            (Arc::new(window), Facts::default())
+        };
+        let canvas =
+            self.devices
+                .open(&window, self.playback.acceleration, self.playback.tearing)?;
         // The connection needs no more than the device, so it does not wait for what draws.
         if let Some(broker) = self.broker.take() {
             let options = connection::Options {
-                route: self.route.clone(),
+                route: self.target.route.clone(),
                 preference: self.preference.subscribe(),
                 cipher: self.cipher,
                 broker,
                 audio: self.playback.audio.then(|| Arc::clone(&self.muted)),
                 tv: self.tv.link(),
             };
-            let window = self.proxy.clone().into();
-            self.runtime
-                .spawn(connection::run(options, video_context, window));
+            let video_context = canvas.device.graphics.video.clone();
+            let connections = connection::run(options, video_context, self.proxy.clone());
+            self.tasks.spawn_to_its_end(connections);
         }
-        let mut view = View::new(canvas);
-        view.video.create_ahead(self.scaling);
+        let mut view = View::new(window, facts, canvas);
+        view.shaders = view.video.create_ahead(self.scaling);
         view.request_redraw();
-        #[cfg(target_os = "linux")]
-        crate::wayland_drops::watch(
-            &view.window,
-            event_loop,
-            self.runtime.clone(),
-            self.proxy.clone().into(),
-        );
         self.view = Some(view);
-        if self.side_at_start {
-            self.show_side(event_loop, false);
+        match side {
+            Side::Open(mut side) => {
+                side.keep_on_top(self.side_on_top);
+                side.hand_over(self.snapshot(), &self.proxy);
+                self.side = Some(side);
+            }
+            Side::Closed if !self.side_at_start => {}
+            Side::Closed | Side::Reopen => self.show_side(event_loop, false),
         }
         Ok(())
     }
 
-    pub fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+    /// Takes what another thread tells the viewer, and returns where the user wants to go.
+    pub fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) -> Option<Go> {
+        if let UserEvent::Side(window, action) = event {
+            // What the user did just before closing the window is not carried out after it.
+            self.side.as_ref().filter(|side| side.id() == window)?;
+            let go = self.act_on_side(event_loop, action);
+            self.show_news();
+            return go;
+        }
+        self.take(event);
+        None
+    }
+
+    fn take(&mut self, event: UserEvent) {
         match event {
             UserEvent::FrameReady => return self.draw_waiting_picture(),
             UserEvent::Pointer => return self.follow_pointer(),
             // Only the HUD and the side window show it, neither of which redraws the viewer.
             UserEvent::Statistics => return self.take_statistics(),
-            // The window that asked for the machine is gone.
-            UserEvent::Search(_) | UserEvent::Forgotten => return,
+            // The list hears of these, and `user_event` has the last.
+            UserEvent::Search(_)
+            | UserEvent::Forgotten
+            | UserEvent::Side(..)
+            | UserEvent::Left(..) => return,
             UserEvent::SideOutdated => return self.update_side(),
             UserEvent::Session {
                 way,
@@ -1999,24 +2297,34 @@ impl App {
                 audio,
             } => {
                 self.way = Some(way);
+                self.keys.end_session();
                 self.notices.use_way(way, Instant::now());
                 self.say_not_paired();
+                if let Some(key) = session.computer() {
+                    self.recognize(key);
+                }
                 self.has_jetkvm = way == Way::Direct || session.kind() == Kind::JetKvm;
                 self.device_state = Some(session.device_state());
                 self.statistics = Some(session.statistics());
-                if self.playback.audio {
-                    self.microphone.offer(session.clone());
-                }
                 self.pointer_look = Some(session.pointer());
                 self.session = Some(session);
+                self.offer_microphone();
                 self.follow_pointer();
                 self.input_ready = input_ready;
+                if input_ready {
+                    self.keys.begin();
+                }
                 // A wake-up still queued from the last session stands in for this one's first.
                 self.take_device_state();
                 self.output = output;
                 self.audio = audio;
             }
-            UserEvent::InputReady => self.input_ready = true,
+            UserEvent::CapsLock => return self.on_caps_lock(),
+            UserEvent::Read(number, config) => self.on_read(number, config),
+            UserEvent::InputReady => {
+                self.input_ready = true;
+                self.keys.begin();
+            }
             UserEvent::SessionEnded => self.forget_session(),
             UserEvent::DeviceState(waiting) => {
                 // Swapped before the state is read, so a report that found the flag still set is
@@ -2044,7 +2352,7 @@ impl App {
                     // Only the side window shows how far a file is.
                     return self.update_side();
                 };
-                self.notices.say(message, Instant::now());
+                self.notices.delivery(message, Instant::now());
             }
             UserEvent::Hardware(hardware) => {
                 if hardware.is_none() {
@@ -2055,34 +2363,21 @@ impl App {
             }
             UserEvent::Power(power) => self.machine.set_power(&power),
             UserEvent::PowerReading(reading) => self.machine.set_first_reading(reading),
-            UserEvent::CapsLock => return self.on_caps_lock(),
-            UserEvent::Menu(pick) => match self.machine.picked(pick) {
-                Some(Picked::Offer(offer)) => self.ask(event_loop, offer),
-                Some(Picked::SideWindow) => self.show_side(event_loop, true),
-                Some(Picked::Quit) => self.quit(event_loop),
-                None => return,
-            },
-            // What the user did just before closing the window is not carried out after it.
-            UserEvent::Side(action) => {
-                if matches!(self.side, Side::Open(_)) {
-                    self.act_on_side(event_loop, action);
-                }
-            }
-            UserEvent::SideEnded { failed } => self.side_ended(event_loop, failed),
-            UserEvent::Quit => {
-                tracing::warn!("the side window did not close in time");
-                event_loop.exit();
-            }
-            UserEvent::SettingsSaved(saved) => self.settings_unsaved = saved.err(),
+            UserEvent::SettingsSaved(saved) => self.saving.reported(saved),
             UserEvent::PowerSent(outcome) => self.machine.on_sent(outcome),
             UserEvent::TvsForgotten(outcome) => self.tv.on_forgotten(outcome),
             // Neither of the TV's two changes the viewer.
             UserEvent::TvNews => {
                 self.tv.take_news();
+                self.share_clipboard();
                 return self.update_side();
             }
             UserEvent::TvNeedsKeyframe => return self.request_keyframe(),
         }
+        self.show_news();
+    }
+
+    fn show_news(&mut self) {
         self.update_side();
         self.share_clipboard();
         if let Some(view) = &mut self.view {
@@ -2090,32 +2385,45 @@ impl App {
         }
     }
 
-    pub fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+    /// Takes an event of one of the windows, and returns where the user wants to go.
+    pub fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: WindowId,
+        event: WindowEvent,
+    ) -> Option<Go> {
         if self.view.as_ref().is_none_or(|view| view.window.id() != id) {
             // A window that is closing takes no more events.
-            if let Side::Open(side) = &mut self.side
-                && side.id() == id
-            {
-                if matches!(event, WindowEvent::CloseRequested) {
-                    self.close_side(Next::Nothing);
-                } else {
-                    side.on_event(&event);
-                    if matches!(event, WindowEvent::Occluded(_)) {
-                        self.update_side();
-                    }
+            let side = self.side.as_mut().filter(|side| side.id() == id)?;
+            if matches!(event, WindowEvent::CloseRequested) {
+                self.close_side();
+            } else {
+                side.on_event(&event);
+                if matches!(event, WindowEvent::Occluded(_)) {
+                    self.update_side();
                 }
             }
-            return;
+            return None;
         }
         // egui answers every redraw with a request for the next, so the redraws stay the app's.
         if matches!(event, WindowEvent::RedrawRequested) {
-            self.redraw(event_loop);
-            return;
+            return self.redraw(event_loop);
         }
-        let Some(view) = self.view.as_mut() else {
-            return;
-        };
-        let panel_has_keyboard = view.egui.egui_wants_keyboard_input();
+        // Otherwise egui could take Tab from the target and keep every key after it.
+        if let WindowEvent::KeyboardInput {
+            event,
+            is_synthetic,
+            ..
+        } = &event
+            && !self.on_key(event, *is_synthetic)
+        {
+            return None;
+        }
+        let view = self.view.as_mut()?;
+        view.facts.take(&event);
+        if !view.is_active && is_input(&event) {
+            return None;
+        }
         if is_for_egui(&view.egui, &event)
             && view
                 .egui_input
@@ -2125,11 +2433,10 @@ impl App {
             view.passes.on_input(Instant::now());
         }
         let over_panel = view.egui.egui_wants_pointer_input();
+        let facts = view.facts;
         match event {
-            // The session closes as the app exits, releasing what the target holds.
-            WindowEvent::CloseRequested => self.quit(event_loop),
+            WindowEvent::CloseRequested => return Some(Go::Quit),
             WindowEvent::Occluded(occluded) => {
-                self.occluded = occluded;
                 if !occluded {
                     view.request_redraw();
                 }
@@ -2139,13 +2446,15 @@ impl App {
                 view.request_redraw();
             }
             WindowEvent::Focused(focused) => {
-                if !focused {
+                if focused {
+                    self.keys.begin();
+                } else {
                     self.release_all();
+                    self.keys = Keys::default();
                 }
-                self.focused = focused;
                 // The pointer may have moved meanwhile, and neither the wheel nor a key says where.
                 if focused
-                    && self.pointer.inside
+                    && facts.is_pointed_at
                     && !over_panel
                     && let Some(viewport) = self.picture_at_pointer()
                 {
@@ -2157,27 +2466,13 @@ impl App {
                 let drop = self.dropped.take().unwrap_or_else(|| self.begin_drop());
                 self.dropped.insert(drop).paths.push(path);
             }
-            // Synthetic events stand for keys held while the focus moved, which the target
-            // must not see as presses; `release_all` covers the focus leaving.
-            WindowEvent::KeyboardInput {
-                event,
-                is_synthetic: false,
-                ..
-            } if !panel_has_keyboard || event.state == ElementState::Released => {
-                self.on_key(&event);
-            }
-            WindowEvent::CursorMoved { position, .. } => {
-                self.pointer.position = Some(position);
+            WindowEvent::CursorMoved { .. } => {
                 self.cursor.on_move();
-                if !over_panel && self.focused {
+                if !over_panel && facts.is_focused {
                     self.on_pointer_move();
                 }
             }
-            WindowEvent::CursorEntered { .. } => self.pointer.inside = true,
-            WindowEvent::CursorLeft { .. } => {
-                self.scroll.reset();
-                self.pointer.inside = false;
-            }
+            WindowEvent::CursorLeft { .. } => self.scroll.reset(),
             // A click needs no focus, unlike moves and the wheel: the one that gives the viewer the
             // focus can arrive before the event that says so.
             WindowEvent::MouseInput { state, button, .. }
@@ -2185,12 +2480,13 @@ impl App {
             {
                 self.on_mouse_button(state, button);
             }
-            WindowEvent::MouseWheel { delta, .. } if !over_panel && self.focused => {
+            WindowEvent::MouseWheel { delta, .. } if !over_panel && facts.is_focused => {
                 let scale_factor = view.window.scale_factor();
                 self.on_wheel(delta, scale_factor);
             }
             _ => {}
         }
+        None
     }
 }
 

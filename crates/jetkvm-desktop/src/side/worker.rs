@@ -1,170 +1,90 @@
-//! The thread that draws the side window.
-//!
-//! It animates all the time and may have to wait for its display, so it runs beside the thread
-//! of the windows, on a graphics device of its own: neither such a wait nor configuring its
-//! surface ever holds up the video.
-//! See [ADR 21](../../../../adr/0021-a-viewer-and-a-side-window.md).
+//! What the side window draws, on the thread of its [`Drawing`](crate::drawing::Drawing), and the input
+//! that waits there.
 
-use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use color_eyre::eyre;
 use egui::RawInput;
-use parking_lot::{Condvar, Mutex};
-use winit::dpi::PhysicalSize;
-use winit::event_loop::EventLoopProxy;
-use winit::window::Window;
+use parking_lot::Mutex;
+use winit::window::WindowId;
 
-use super::canvas::{Acquired, Canvas};
-use super::snapshot::Snapshot;
+use super::snapshot::{Action, Snapshot};
 use super::theme;
 use super::view::View;
-use crate::UserEvent;
 use crate::audio::microphone::{Light, Switch};
+use crate::drawing::{self, Frame, Gate};
 use crate::machine::QuestionId;
+use crate::{UserEvent, WindowProxy};
 
-/// How long a frame that found nothing to draw on, as while the window is covered, waits
-/// before it tries again.
-const RETRY: Duration = Duration::from_millis(100);
-
-/// The shortest time between two frames, a little less than one at 60 Hz, so that a display
-/// that paces them too never skips one.
-const FRAME: Duration = Duration::from_millis(14);
-
-/// What waits for the drawing thread: the newest snapshot and size, and the input since its
-/// last frame.
+/// What one viewer has the window show, and what the user did there since its last frame.
 pub struct Inbox {
+    /// Hears what the user does.
+    viewer: WindowProxy,
+    /// Names the window for the viewer, which can have closed it and opened another by then.
+    window: WindowId,
     waiting: Mutex<Waiting>,
-    changed: Condvar,
+    gate: Arc<Gate>,
 }
 
 struct Waiting {
     snapshot: Arc<Snapshot>,
-    size: PhysicalSize<u32>,
     input: RawInput,
-    /// What is on the screen that a click must not be meant for by mistake.
-    shown: Shown,
-    /// Whether the next frame may be presented, which only OpenGL under Wayland withholds.
-    permission: Permission,
-    /// Whether anything changed since the thread last looked.
-    changed: bool,
-    close: bool,
+    /// What is on the screen that a click must not be meant for by mistake, once anything of the viewer is
+    /// there.
+    shown: Option<Shown>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// What a frame is drawn from.
+struct Content {
+    snapshot: Arc<Snapshot>,
+    input: RawInput,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Shown {
     question: Option<QuestionId>,
     /// Whose switch, and what a click on it does.
     microphone: (Switch, Light),
 }
 
-/// Whether the next frame may be presented, where the compositor has to ask for it first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Permission {
-    Granted,
-    /// A frame was presented, and winit may have chosen a redraw before that.
-    Presented,
-    /// The next redraw is one that winit withheld until the compositor asked for another frame.
-    Requested,
-}
-
 impl Inbox {
-    pub fn new(snapshot: Snapshot, size: PhysicalSize<u32>) -> Self {
+    pub fn new(snapshot: Snapshot, viewer: WindowProxy, window: WindowId, gate: Arc<Gate>) -> Self {
         Self {
+            viewer,
+            window,
             waiting: Mutex::new(Waiting {
                 snapshot: Arc::new(snapshot),
-                size,
                 input: RawInput::default(),
-                shown: Shown::default(),
-                permission: Permission::Granted,
-                changed: true,
-                close: false,
+                shown: None,
             }),
-            changed: Condvar::new(),
+            gate,
         }
     }
 
     pub fn put_snapshot(&self, snapshot: Snapshot) {
-        self.change(|waiting| waiting.snapshot = Arc::new(snapshot));
-    }
-
-    pub fn put_size(&self, size: PhysicalSize<u32>) {
-        self.change(|waiting| waiting.size = size);
+        self.waiting.lock().snapshot = Arc::new(snapshot);
+        self.gate.wake();
     }
 
     pub fn put_input(&self, newer: RawInput) {
-        self.change(|waiting| {
-            waiting.input.append(newer);
-            drop_stale_moves(&mut waiting.input.events);
-        });
-    }
-
-    /// Takes a redraw of the window, which may permit the next frame; returns whether the event loop
-    /// has to ask for another redraw.
-    pub fn take_redraw(&self) -> bool {
-        let mut waiting = self.waiting.lock();
-        match waiting.permission {
-            Permission::Granted => false,
-            Permission::Presented => {
-                // Winit chooses the next redraw only after this one was handled, and so after the
-                // frame callback was registered.
-                waiting.permission = Permission::Requested;
-                true
-            }
-            Permission::Requested => {
-                waiting.permission = Permission::Granted;
-                self.changed.notify_one();
-                false
-            }
-        }
-    }
-
-    /// Withholds the next frame until [`Self::take_redraw`] permits it.
-    fn presented(&self) {
-        self.waiting.lock().permission = Permission::Presented;
-    }
-
-    /// Ends the thread at its next step.
-    pub fn close(&self) {
-        self.change(|waiting| waiting.close = true);
-    }
-
-    fn change(&self, change: impl FnOnce(&mut Waiting)) {
         {
-            let mut waiting = self.waiting.lock();
-            change(&mut waiting);
-            waiting.changed = true;
+            let input = &mut self.waiting.lock().input;
+            input.append(newer);
+            drop_stale_moves(&mut input.events);
         }
-        self.changed.notify_one();
-    }
-
-    /// Waits until the next frame is permitted, and something changes or `patience` has passed;
-    /// returns the window's size, or `None` once the thread shall end.
-    fn wait(&self, patience: Duration) -> Option<PhysicalSize<u32>> {
-        let mut waiting = self.waiting.lock();
-        while waiting.permission != Permission::Granted && !waiting.close {
-            self.changed.wait(&mut waiting);
-        }
-        if !waiting.changed {
-            // An endless wait has no deadline to compute.
-            match Instant::now().checked_add(patience) {
-                Some(deadline) => {
-                    self.changed.wait_until(&mut waiting, deadline);
-                }
-                None => self.changed.wait(&mut waiting),
-            }
-        }
-        waiting.changed = false;
-        (!waiting.close).then_some(waiting.size)
+        self.gate.wake();
     }
 
     /// Takes the input for the next frame, with the snapshot to show.
     ///
     /// egui decides what was pressed by where the pointer is at the end of a frame, so what
     /// follows a press or a release waits for the frame after.
-    fn take(&self) -> (Arc<Snapshot>, RawInput) {
+    fn take(&self) -> Content {
         let mut waiting = self.waiting.lock();
+        // Nobody can mean what is not there to see yet.
+        if waiting.shown.is_none() {
+            forget_presses(&mut waiting.input.events);
+        }
         let mut input = waiting.input.take();
         let button = input
             .events
@@ -172,44 +92,53 @@ impl Inbox {
             .position(|event| matches!(event, egui::Event::PointerButton { .. }));
         if let Some(button) = button {
             waiting.input.events = input.events.split_off(button + 1);
-            waiting.changed |= !waiting.input.events.is_empty();
+            if !waiting.input.events.is_empty() {
+                self.gate.wake();
+            }
         }
-        (Arc::clone(&waiting.snapshot), input)
+        Content {
+            snapshot: Arc::clone(&waiting.snapshot),
+            input,
+        }
     }
 
     /// Notes that `snapshot` is on the screen now. What was pressed before a question was there
     /// to read is no answer to it, and turns no microphone on that was on or another session's then.
     fn shown(&self, snapshot: &Snapshot) {
         let question = snapshot.machine.question.as_ref();
-        let shown = Shown {
+        let shown = Some(Shown {
             question: question.map(|question| question.id),
             microphone: (snapshot.microphone.switch, snapshot.microphone.light),
-        };
-        let before = std::mem::replace(&mut self.waiting.lock().shown, shown);
-        if before != shown {
-            self.forget_presses();
+        });
+        let mut waiting = self.waiting.lock();
+        if std::mem::replace(&mut waiting.shown, shown) != shown {
+            forget_presses(&mut waiting.input.events);
         }
     }
 
     /// Drops what was pressed and scrolled since the last frame, for which the window did not
     /// show what it was meant for.
-    ///
-    /// egui may still wait for a release, of which the first is enough: each takes a frame.
     fn forget_presses(&self) {
-        let mut released = false;
-        let events = &mut self.waiting.lock().input.events;
-        events.retain(|event| match event {
-            egui::Event::PointerButton { pressed: true, .. }
-            | egui::Event::Key { pressed: true, .. }
-            | egui::Event::MouseWheel { .. }
-            | egui::Event::Text(_) => false,
-            egui::Event::PointerButton { pressed: false, .. } => {
-                !std::mem::replace(&mut released, true)
-            }
-            _ => true,
-        });
-        drop_stale_moves(events);
+        forget_presses(&mut self.waiting.lock().input.events);
     }
+}
+
+/// Drops the presses from `events`.
+///
+/// egui may still wait for a release, of which the first is enough: each takes a frame.
+fn forget_presses(events: &mut Vec<egui::Event>) {
+    let mut released = false;
+    events.retain(|event| match event {
+        egui::Event::PointerButton { pressed: true, .. }
+        | egui::Event::Key { pressed: true, .. }
+        | egui::Event::MouseWheel { .. }
+        | egui::Event::Text(_) => false,
+        egui::Event::PointerButton { pressed: false, .. } => {
+            !std::mem::replace(&mut released, true)
+        }
+        _ => true,
+    });
+    drop_stale_moves(events);
 }
 
 /// Keeps only the last of the pointer moves in a row.
@@ -226,117 +155,141 @@ fn drop_stale_moves(events: &mut Vec<egui::Event>) {
     });
 }
 
-/// What the thread needs to draw a window.
-pub struct Worker {
-    pub inbox: Arc<Inbox>,
-    /// The window, if each frame has to wait for one of its redraws.
-    pub redraws: Option<Arc<Window>>,
-    pub surface: wgpu::Surface<'static>,
-    pub adapter: wgpu::Adapter,
-    pub runtime: tokio::runtime::Handle,
-    pub proxy: EventLoopProxy<UserEvent>,
+/// Draws the window for one viewer after the other.
+pub struct Artist {
+    /// The one of the viewer that has the window now.
+    inbox: Arc<Mutex<Arc<Inbox>>>,
+    scene: Scene,
 }
 
-impl Worker {
-    /// Starts the thread, which says with [`UserEvent::SideEnded`] that it has let go of the
-    /// window's surface.
-    pub fn spawn(self) -> std::io::Result<()> {
-        std::thread::Builder::new()
-            .name("side window".into())
-            .spawn(move || {
-                let proxy = self.proxy.clone();
-                // wgpu panics on some failures, such as a surface it cannot configure.
-                let drawn = std::panic::catch_unwind(AssertUnwindSafe(|| self.run()));
-                let failed = match drawn {
-                    Ok(Ok(())) => false,
-                    Ok(Err(err)) => {
-                        tracing::error!(%err, "drawing the side window failed");
-                        true
-                    }
-                    Err(_) => true,
-                };
-                if proxy.send_event(UserEvent::SideEnded { failed }).is_err() {
-                    tracing::debug!("the side window ended after the event loop");
-                }
-            })?;
-        Ok(())
-    }
+/// The window as one viewer has it, which leaves nothing for the next one.
+struct Scene {
+    inbox: Arc<Inbox>,
+    context: egui::Context,
+    view: View,
+    started: Instant,
+    /// What the last frame shows, and what the user did in it.
+    drawn: Option<(Arc<Snapshot>, Vec<Action>)>,
+}
 
-    /// Draws until the window closes or loses its surface, which only a new window gets back.
-    fn run(self) -> eyre::Result<()> {
-        let Self {
-            inbox,
-            redraws,
-            surface,
-            adapter,
-            runtime,
-            proxy,
-        } = self;
-        let Some(size) = inbox.wait(Duration::ZERO) else {
-            return Ok(());
-        };
-        let mut canvas = Canvas::create(surface, &adapter, size, &runtime)?;
+impl Artist {
+    pub fn new(inbox: Arc<Mutex<Arc<Inbox>>>) -> Self {
+        let scene = Scene::new(Arc::clone(&inbox.lock()));
+        Self { inbox, scene }
+    }
+}
+
+impl Scene {
+    fn new(inbox: Arc<Inbox>) -> Self {
         let context = egui::Context::default();
         theme::dress(&context);
-        let started = Instant::now();
-        let mut view = View::new();
-        let mut patience = Duration::ZERO;
-        while let Some(size) = inbox.wait(patience) {
-            let begun = Instant::now();
-            canvas.resize(size);
-            let texture = match canvas.acquire() {
-                Acquired::Texture(texture) => texture,
-                Acquired::NotNow => {
-                    inbox.forget_presses();
-                    patience = RETRY;
-                    continue;
-                }
-                Acquired::Lost => return Ok(()),
-            };
-            let (snapshot, mut input) = inbox.take();
-            input.time = Some(started.elapsed().as_secs_f64());
-            let mut actions = Vec::new();
-            let output = context.run_ui(input, |ui| {
-                actions = view.show(ui, &snapshot, Instant::now());
-            });
-            if let Some(window) = &redraws {
-                window.pre_present_notify();
-            }
-            patience = canvas.draw(texture, &context, output);
-            if let Some(window) = &redraws {
-                inbox.presented();
-                window.request_redraw();
-            }
+        Self {
+            inbox,
+            context,
+            view: View::new(),
+            started: Instant::now(),
+            drawn: None,
+        }
+    }
+}
+
+impl drawing::Artist for Artist {
+    fn draw(&mut self) -> Frame {
+        let inbox = Arc::clone(&self.inbox.lock());
+        if !Arc::ptr_eq(&inbox, &self.scene.inbox) {
+            self.scene = Scene::new(inbox);
+        }
+        let Scene {
+            inbox,
+            context,
+            view,
+            started,
+            drawn,
+        } = &mut self.scene;
+        let Content {
+            snapshot,
+            mut input,
+        } = inbox.take();
+        input.time = Some(started.elapsed().as_secs_f64());
+        let mut actions = Vec::new();
+        let output = context.run_ui(input, |ui| {
+            actions = view.show(ui, &snapshot, Instant::now());
+        });
+        *drawn = Some((snapshot, actions));
+        Frame {
+            context: context.clone(),
+            output,
+        }
+    }
+
+    fn presented(&mut self) {
+        let Scene { inbox, drawn, .. } = &mut self.scene;
+        if let Some((snapshot, actions)) = drawn.take() {
             inbox.shown(&snapshot);
             for action in actions {
-                if proxy.send_event(UserEvent::Side(action)).is_err() {
-                    return Ok(());
-                }
+                inbox.viewer.tell(UserEvent::Side(inbox.window, action));
             }
-            // Neither the animation nor input may ask for more frames.
-            std::thread::sleep(FRAME.saturating_sub(begun.elapsed()));
-            // Both count from where this frame began.
-            patience = patience.saturating_sub(begun.elapsed());
         }
-        Ok(())
+    }
+
+    fn skipped(&mut self) {
+        self.scene.inbox.forget_presses();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::preview;
     use super::super::snapshot::Action;
+    use super::super::{HEADER, preview};
     use super::*;
     use crate::audio::microphone::MicrophoneId;
     use crate::machine::Question;
     use egui::{Event, Modifiers, PointerButton, pos2};
     use googletest::prelude::*;
+    use winit::dpi::PhysicalSize;
 
-    fn inbox() -> Inbox {
+    fn new_inbox() -> Inbox {
         Inbox::new(
             preview::snapshot(preview::State::Normal, Instant::now()),
-            PhysicalSize::new(312, 834),
+            WindowProxy::new(|_| Ok(())),
+            WindowId::dummy(),
+            Arc::new(Gate::new(PhysicalSize::new(312, 834 + u32::from(HEADER)))),
         )
+    }
+
+    /// Returns the inbox of a viewer that is on the screen already.
+    fn inbox() -> Inbox {
+        let inbox = new_inbox();
+        inbox.shown(&preview::snapshot(preview::State::Normal, Instant::now()));
+        inbox
+    }
+
+    /// What the user presses before anything of a viewer is on the screen was not meant for it.
+    #[gtest]
+    fn a_viewer_takes_no_press_before_it_is_shown() {
+        let inbox = new_inbox();
+        let press = |x| RawInput {
+            events: vec![button(pos2(x, 0.0), true), button(pos2(x, 0.0), false)],
+            ..RawInput::default()
+        };
+        inbox.put_input(press(1.0));
+        let Content { snapshot, input } = inbox.take();
+        expect_that!(
+            input.events,
+            elements_are![eq(&button(pos2(1.0, 0.0), false))]
+        );
+        // While the first frame is being drawn
+        inbox.put_input(press(2.0));
+        inbox.shown(&snapshot);
+        expect_that!(
+            inbox.take().input.events,
+            elements_are![eq(&button(pos2(2.0, 0.0), false))]
+        );
+        inbox.put_input(press(3.0));
+        expect_that!(
+            inbox.take().input.events,
+            elements_are![eq(&button(pos2(3.0, 0.0), true))]
+        );
     }
 
     fn button(pos: egui::Pos2, pressed: bool) -> Event {
@@ -368,7 +321,7 @@ mod tests {
                 ..RawInput::default()
             });
         }
-        let frames: Vec<_> = (0..4).map(|_| inbox.take().1.events).collect();
+        let frames: Vec<_> = (0..4).map(|_| inbox.take().input.events).collect();
         expect_that!(
             frames,
             elements_are![
@@ -397,7 +350,7 @@ mod tests {
             });
             inbox.forget_presses();
         }
-        let frames: Vec<_> = (0..3).map(|_| inbox.take().1.events).collect();
+        let frames: Vec<_> = (0..3).map(|_| inbox.take().input.events).collect();
         expect_that!(
             frames,
             elements_are![
@@ -409,44 +362,6 @@ mod tests {
                 is_empty(),
             ]
         );
-    }
-
-    /// A redraw that winit chose before the frame was presented permits no other frame, only the one
-    /// that the event loop asked for after it.
-    #[gtest]
-    fn a_redraw_under_way_permits_no_frame() {
-        let inbox = inbox();
-        let permission = || inbox.waiting.lock().permission;
-
-        // A redraw that nobody waits for
-        expect_that!(inbox.take_redraw(), eq(false));
-        expect_that!(permission(), eq(Permission::Granted));
-
-        // Under way as the frame was presented
-        inbox.presented();
-        expect_that!(inbox.take_redraw(), eq(true));
-        expect_that!(permission(), eq(Permission::Requested));
-
-        // Asked for by the event loop
-        expect_that!(inbox.take_redraw(), eq(false));
-        assert_that!(permission(), eq(Permission::Granted));
-
-        // The next frame has the size the window got meanwhile
-        let size = PhysicalSize::new(624, 1580);
-        inbox.put_size(size);
-        expect_that!(inbox.wait(Duration::MAX), some(eq(size)));
-        expect_that!(permission(), eq(Permission::Granted));
-    }
-
-    /// Closing the window ends the thread's wait for either of the two redraws.
-    #[gtest]
-    fn closing_needs_no_redraw() {
-        for permission in [Permission::Presented, Permission::Requested] {
-            let inbox = inbox();
-            inbox.waiting.lock().permission = permission;
-            inbox.close();
-            expect_that!(inbox.wait(Duration::MAX), none());
-        }
     }
 
     /// The window as the thread draws it, without a display.
@@ -502,10 +417,13 @@ mod tests {
         fn actions(&mut self) -> Vec<Action> {
             let mut done = Vec::new();
             for _ in 0..8 {
-                let (snapshot, mut input) = self.inbox.take();
+                let Content {
+                    snapshot,
+                    mut input,
+                } = self.inbox.take();
                 input.screen_rect = Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(312.0, 834.0),
+                    egui::vec2(312.0, 834.0 + f32::from(HEADER)),
                 ));
                 let mut actions = Vec::new();
                 let mut output = self.context.run_ui(input, |ui| {

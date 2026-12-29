@@ -68,7 +68,7 @@ pub fn side_window_button(context: &egui::Context, offered: &mut bool) -> bool {
         .anchor(Align2::CENTER_TOP, vec2(0.0, 8.0))
         .show(context, |ui| {
             let text = egui::text::LayoutJob::single_section(
-                "Statistics".to_owned(),
+                crate::side::TITLE.to_owned(),
                 Face::Regular.format(13.0, palette.ink),
             );
             ui.add_sized(
