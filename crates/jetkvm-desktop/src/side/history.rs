@@ -1,11 +1,10 @@
 //! The last [`SPAN`] of every metric, and the averages and curves the side window shows of it.
 
 use std::collections::VecDeque;
-use std::ops::RangeInclusive;
 use std::time::{Duration, Instant};
 
 use crate::measure::{Latency, Part};
-use crate::verdict::Verdict;
+use crate::verdict::{Live, Verdict};
 
 /// The time every graph and the bar cover.
 pub const SPAN: Duration = Duration::from_secs(30);
@@ -16,7 +15,7 @@ pub const SPAN: Duration = Duration::from_secs(30);
 /// about every second.
 pub const LAG: Duration = Duration::from_millis(2300);
 
-/// A live number is the average over this time, and rests as long before a small correction.
+/// Other metrics average this long and wait as long before a small correction.
 pub const CALM: Duration = Duration::from_secs(4);
 
 /// Something the side window measures.
@@ -105,7 +104,7 @@ pub struct Point {
 #[derive(Debug, Clone, Default)]
 pub struct History {
     samples: VecDeque<Sample>,
-    verdict: Verdict,
+    live: Option<Live>,
 }
 
 impl History {
@@ -120,14 +119,19 @@ impl History {
         {
             self.samples.pop_front();
         }
-        self.verdict = self
-            .verdict
-            .next(self.latencies().map(|(_, latency)| latency));
+        self.live = self
+            .verdict()
+            .judge(self.latencies().map(|(_, latency)| latency));
+    }
+
+    /// The average behind the verdict, available from the first reading.
+    pub fn live(&self) -> Option<Latency> {
+        self.live.map(|live| live.latency)
     }
 
     /// How the latency of the pictures from the source now feels.
     pub fn verdict(&self) -> Verdict {
-        self.verdict
+        self.live.map_or(Verdict::Good, |live| live.verdict)
     }
 
     /// A gap separates the current source from earlier ones.
@@ -138,8 +142,9 @@ impl History {
             .map_while(|sample| Some((sample.taken, sample.values.latency?)))
     }
 
-    /// Returns the current source's average latency over `ages`, or `None` without a measurement.
-    pub fn latency(&self, now: Instant, ages: RangeInclusive<Duration>) -> Option<Latency> {
+    /// The current source's average latency over the time the graphs show.
+    pub fn shown(&self, now: Instant) -> Option<Latency> {
+        let ages = LAG..=LAG + SPAN;
         Latency::average(
             self.latencies()
                 .filter(|(taken, _)| ages.contains(&now.saturating_duration_since(*taken)))
@@ -306,11 +311,9 @@ mod tests {
     /// as soon as one of them has none.
     #[gtest]
     fn the_latency_is_of_the_source_now() {
-        let live = Duration::ZERO..=CALM;
-        let shown = LAG..=LAG + SPAN;
         let mut measured = History::default();
         let mut taken = Instant::now();
-        expect_that!(measured.latency(taken, live.clone()), none());
+        expect_that!(measured.live(), none());
         for (values, sum) in [
             (latency(Some(50.0), 40.0), Some(99.0)),
             // The pictures come from another source from here on.
@@ -321,7 +324,7 @@ mod tests {
         ] {
             taken += Duration::from_secs(1);
             measured.push(taken, values);
-            let latency = measured.latency(taken, live.clone());
+            let latency = measured.live();
             expect_that!(latency.map(|latency| latency.sum()), eq(sum));
         }
         // By now, the graphs show all of them.
@@ -330,12 +333,12 @@ mod tests {
             network: 6.0,
             decode: 9.0,
         };
-        expect_that!(measured.latency(taken + LAG, shown.clone()), some(eq(bar)));
+        expect_that!(measured.shown(taken + LAG), some(eq(bar)));
 
         // What is known is gone as soon as the source changes, while the graphs still show it.
         measured.push(taken + LAG, Values::default());
-        expect_that!(measured.latency(taken + LAG, live), none());
-        expect_that!(measured.latency(taken + LAG, shown), none());
+        expect_that!(measured.live(), none());
+        expect_that!(measured.shown(taken + LAG), none());
         expect_that!(
             measured.highest(Metric::Part(Part::Network)),
             some(eq(40.0))
@@ -379,7 +382,7 @@ mod tests {
             measured.push(now, latency(None, network));
         }
         let network = |now| {
-            let shown = measured.latency(now, LAG..=LAG + SPAN);
+            let shown = measured.shown(now);
             shown.map(|latency| latency.network)
         };
         expect_that!(network(now), none());

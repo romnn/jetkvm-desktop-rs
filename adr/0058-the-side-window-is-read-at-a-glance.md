@@ -23,6 +23,7 @@ The code shows what came out, and not what was tried and taken back, so popups o
   Any two of the four colors can be told apart in light and in dark, and with each kind of color blindness.
   A new color is checked for that.
 - **The whole latency decides when to warn.**
+  The large number and its verdict use the same three readings, or as many as are known so far.
   The viewer measures once a second and waits for three consecutive readings over a limit.
   The warning clears when the average of the last three falls at least 15 % below that limit.
   This keeps a single spike from raising a warning and the warning from flickering near a limit.
@@ -47,6 +48,8 @@ The code shows what came out, and not what was tried and taken back, so popups o
 - **What makes the picture stutter or stop is red at any latency:** lost packets, uneven arrival and dropped
   pictures, and a computer or a JetKVM that is overloaded or too hot.
   Each of these has a limit of its own.
+  When the computer or JetKVM reports a missing picture, the headline turns red.
+  Connecting and waiting keep their usual color.
 - **One place in the code gives the verdict,** and whatever shows the latency takes it from there.
 - **A number belongs to whoever did the work.**
   The time to encode is the other computer's while OS Services encodes there, and never the JetKVM's.
@@ -54,8 +57,9 @@ The code shows what came out, and not what was tried and taken back, so popups o
   Beside the pictures a second that are shown stand those that the other side has, as in `46 of 60 fps`, so one
   sees whether that side is the slow one.
 - **Numbers stand still enough to be read.**
-  Each is an average of four seconds, and changes sooner only by a lot.
-  It passes every whole number on its way, and all digits are equally wide, so nothing beside it moves.
+  The latency and its parts follow each new average so they keep up with the verdict.
+  Other live numbers average four seconds and change sooner only by a lot.
+  Each passes every whole number on its way, and all digits are equally wide, so nothing beside it moves.
 - **The bar has the averages of the time that the graph shows.**
   So it can add up to another number than the large one, and says `avg`.
   The graphs are not averaged, so that a short peak stays visible.

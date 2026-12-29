@@ -166,7 +166,7 @@ fn path(state: State) -> Way {
 }
 
 /// Every other way that the diagram has a drawing for, with the state that has its measurements.
-fn paths(start: Instant) -> Vec<(&'static str, Snapshot)> {
+pub(super) fn paths(start: Instant) -> Vec<(&'static str, Snapshot)> {
     use State::{Disconnected, Normal, OlderService, Slow, ThroughJetkvm, WithoutJetkvm};
     let over = |network, tv| Link::Connected {
         network: Some(network),

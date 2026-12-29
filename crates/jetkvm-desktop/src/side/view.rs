@@ -400,11 +400,14 @@ fn confirmation(context: &egui::Context, question: &Question, palette: &Palette)
 mod tests {
     use super::*;
     use crate::audio::microphone::Light;
-    use crate::measure::Part;
+    use crate::measure::{Latency, Part};
+    use crate::side::history::{History, Values};
     use crate::side::preview::{self, State};
+    use crate::side::snapshot::Stream;
     use egui::epaint::ClippedShape;
     use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, RawInput, Shape, TouchPhase};
     use googletest::prelude::*;
+    use std::time::Duration;
 
     /// Whoever changes a setting at the end of the list sees that it is not saved.
     #[gtest]
@@ -525,16 +528,6 @@ mod tests {
     #[gtest]
     fn red_is_how_the_latency_feels() {
         let start = Instant::now();
-        let trouble = Palette::of(egui::Context::default().theme()).trouble_ink;
-        let is_red = |shape: &&ClippedShape| match &shape.shape {
-            Shape::Text(text) => {
-                let sections = &text.galley.job.sections;
-                sections
-                    .iter()
-                    .any(|section| section.format.color == trouble)
-            }
-            _ => false,
-        };
         for (state, says, red) in [
             (State::Normal, "Normal", vec![]),
             (State::Far, "Normal", vec![]),
@@ -544,19 +537,99 @@ mod tests {
             (
                 State::Bad(Part::Encode),
                 "Slow encoder",
-                vec!["Slow encoder", "123 ms"],
+                vec!["Slow encoder", "122 ms"],
             ),
         ] {
             let snapshot = preview::snapshot(state, start);
             let shapes = shapes_in(&mut View::new(), &snapshot, start + preview::HISTORY);
             let texts: Vec<_> = shapes.iter().filter_map(text_in_sight).collect();
             expect_that!(texts, contains(eq(says)), "{state:?}");
-            let found: Vec<_> = shapes
+            expect_that!(red_texts(&shapes), eq(&red), "{state:?}");
+        }
+    }
+
+    /// The picture can arrive before the first round trip gives us a latency.
+    #[gtest]
+    fn only_temperature_can_warn_before_the_first_latency() {
+        let now = Instant::now();
+        let mut snapshot = preview::snapshot(State::Overheating, now);
+        snapshot.history = History::default();
+        for temperature in [None, Some(84.0)] {
+            snapshot.history.push(
+                now,
+                Values {
+                    temperature,
+                    ..Values::default()
+                },
+            );
+            let texts = texts_of(&snapshot, Tab::Metrics, now);
+            expect_that!(texts, not(contains(eq("Normal"))));
+            let hot = texts.iter().any(|text| text == "High JetKVM temperature");
+            expect_that!(hot, eq(temperature.is_some()));
+        }
+    }
+
+    /// Only a confirmed loss of the picture turns the headline red.
+    #[gtest]
+    fn a_missing_picture_is_red_while_waiting_is_neutral() {
+        let start = Instant::now();
+        let mut red = Vec::new();
+        for (_, snapshot) in preview::paths(start) {
+            let Stream::Absent(absence) = &snapshot.stream else {
+                continue;
+            };
+            let shapes = shapes_in(&mut View::new(), &snapshot, start + preview::HISTORY);
+            let texts: Vec<_> = shapes.iter().filter_map(text_in_sight).collect();
+            expect_that!(texts, contains(eq(absence.headline)));
+            red.extend(red_texts(&shapes));
+        }
+        expect_that!(
+            red,
+            unordered_elements_are![eq("No signal"), eq("No picture")]
+        );
+    }
+
+    /// Every fourth reading lacks an encode time.
+    /// The total and the warning must regain it together on the third complete reading.
+    #[gtest]
+    fn the_large_number_and_verdict_count_the_same_readings() {
+        let mut now = Instant::now();
+        let mut snapshot = preview::snapshot(State::Normal, now);
+        snapshot.history = History::default();
+        let mut view = View::new();
+        let known = Some(120.0);
+        for (encode, total, verdict) in [
+            // Even a small change in the average reaches the counter with the next reading.
+            (Some(119.0), "134", "Normal"),
+            (Some(121.0), "135", "Normal"),
+            (known, "135", "Slow encoder"),
+            (None, "15", "Normal"),
+            (known, "15", "Normal"),
+            (known, "15", "Normal"),
+            (known, "135", "Slow encoder"),
+            (None, "15", "Normal"),
+        ] {
+            now += Duration::from_secs(1);
+            snapshot.history.push(
+                now,
+                Values {
+                    latency: Some(Latency {
+                        encode,
+                        network: 5.0,
+                        decode: 10.0,
+                    }),
+                    ..Values::default()
+                },
+            );
+            let texts = texts_in(&mut view, &snapshot, now);
+            expect_that!(texts, contains(eq(total)));
+            expect_that!(texts, contains(eq(verdict)));
+            let omitted = texts.iter().any(|text| text == "+ encode");
+            expect_that!(omitted, eq(total == "15"));
+            let unknown = texts
                 .iter()
-                .filter(is_red)
-                .filter_map(text_in_sight)
-                .collect();
-            expect_that!(found, eq(&red), "{state:?}");
+                .any(|text| text.starts_with("OS Services does not say"));
+            expect_that!(unknown, eq(omitted));
         }
     }
 
@@ -692,6 +765,24 @@ mod tests {
         });
         output.textures_delta.clear();
         output.shapes
+    }
+
+    fn red_texts(shapes: &[ClippedShape]) -> Vec<String> {
+        let trouble = Palette::of(egui::Context::default().theme()).trouble_ink;
+        let is_red = |shape: &&ClippedShape| match &shape.shape {
+            Shape::Text(text) => {
+                let sections = &text.galley.job.sections;
+                sections
+                    .iter()
+                    .any(|section| section.format.color == trouble)
+            }
+            _ => false,
+        };
+        shapes
+            .iter()
+            .filter(is_red)
+            .filter_map(text_in_sight)
+            .collect()
     }
 
     fn text_in_sight(shape: &ClippedShape) -> Option<String> {

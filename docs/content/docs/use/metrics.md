@@ -19,7 +19,8 @@ It is the sum of three parts, which the bar and the graph below show in three co
   It is half of the round trip, and the time from the first packet of a picture to the last.
 - **Decode:** from there to your window, with waiting, decoding and drawing.
 
-The large number is that of the last few seconds.
+The large number averages the last three readings, or as many as the viewer has so far.
+The line below it uses the same readings.
 The bar has the average (**avg**) of each part over the last 30 seconds, so its numbers can add up to another one.
 The longer a part of the bar, the larger its share.
 The time that your monitor takes to show the picture is in none of them.
@@ -29,12 +30,15 @@ When the picture begins to come from elsewhere, as from HDMI instead of OS Servi
 The viewer needs both a picture and a round trip to show the latency.
 While the screen stands still, it combines the last frame timings with each new round trip, so the latency can still change.
 
+When the other computer or the JetKVM reports that it has no picture, **No signal** or **No picture** appears in red.
+While the viewer connects or waits for the first picture, the headline keeps its usual color.
+
 Through a JetKVM, the time that it takes to pass a picture on is in none of them either, and **+ JetKVM** stands beside the number.
 
 ### When the encode time is unknown
 
 The large number is then only called **Latency**, with **+ encode** beside it, and is the sum of the other two parts.
-The bar has a **?** in the place of the missing one.
+The bar shows **?** if any reading in its own 30 seconds lacks the encode time.
 That is so in two cases:
 
 - **OS Services does not say the time,** and the section with the name of the computer says so.

@@ -2,7 +2,7 @@
 //! other computer, the JetKVM, the network and this computer.
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
@@ -13,8 +13,8 @@ use strum::VariantArray as _;
 use super::counter::Counter;
 use super::diagram::{self, Diagram, Scene};
 use super::graph;
-use super::history::{CALM, History, LAG, Metric, SPAN, Values};
-use super::path::{Cable, Encoder, Jetkvm, Path};
+use super::history::{History, Metric, Values};
+use super::path::{Cable, Encoder, Flow, Jetkvm, Link, Path};
 use super::snapshot::{Snapshot, Stream};
 use super::theme::{Face, Palette, ink_on, mix};
 use super::view::{MARGIN, SMALL, TEXT, write, write_dotted, write_job, write_number};
@@ -205,8 +205,8 @@ impl Metrics {
             palette,
             history: &snapshot.history,
             now,
-            live: snapshot.history.latency(now, Duration::ZERO..=CALM),
-            shown: snapshot.history.latency(now, LAG..=LAG + SPAN),
+            live: snapshot.history.live(),
+            shown: snapshot.history.shown(now),
         };
         let has = |section: &&Section| match section.owner {
             Owner::Computer => snapshot.path.encoder() == Some(Encoder::Computer),
@@ -289,40 +289,45 @@ impl Metrics {
         }
     }
 
-    /// Gives every number its newest goal and moves it a step, and asks for the frame of the next
-    /// one.
+    /// Moves each number towards its goal and schedules the next step.
     fn measure(&mut self, frame: &Frame<'_>, sections: &[&Section]) {
         let Frame { history, now, .. } = *frame;
-        let step = |counter: &mut Counter| {
-            if let Some(wait) = counter.step(now) {
-                frame.ui.ctx().request_repaint_after(wait);
-            }
-        };
-        let recent = |metric| history.recent(now, |values| values.get(metric));
         let counts_encode = frame.live.is_some_and(|latency| latency.encode.is_some());
         // Neither counts on from the other, which would show the one under the other's name.
         self.numbers.remove(&Number::Latency {
             counts_encode: !counts_encode,
         });
-        let mut live = |number, value| {
+        let mut update = |number| {
             let counter = self.numbers.entry(number).or_default();
-            counter.aim(value, now);
-            step(counter);
+            // The latency and its parts follow every reading that can change the verdict.
+            match number {
+                Number::Latency { .. } => {
+                    counter.follow(frame.live.map(|latency| latency.sum()), now);
+                }
+                Number::Live(Metric::Part(part)) => {
+                    counter.follow(frame.live.and_then(|latency| latency.of(part)), now);
+                }
+                Number::Average(part) => {
+                    counter.follow(frame.shown.and_then(|latency| latency.of(part)), now);
+                }
+                Number::Live(metric) => {
+                    counter.aim(history.recent(now, |values| values.get(metric)), now);
+                }
+            }
+            if let Some(wait) = counter.step(now) {
+                frame.ui.ctx().request_repaint_after(wait);
+            }
         };
         for section in sections {
             for &metric in section.metrics {
-                live(Number::Live(metric), recent(metric));
+                update(Number::Live(metric));
             }
         }
-        for metric in [Metric::Shown, Metric::Sent] {
-            live(Number::Live(metric), recent(metric));
-        }
-        let latency = frame.live.map(|latency| latency.sum());
-        live(Number::Latency { counts_encode }, latency);
+        update(Number::Live(Metric::Shown));
+        update(Number::Live(Metric::Sent));
+        update(Number::Latency { counts_encode });
         for &part in Part::VARIANTS {
-            let counter = self.numbers.entry(Number::Average(part)).or_default();
-            counter.follow(frame.shown.and_then(|latency| latency.of(part)), now);
-            step(counter);
+            update(Number::Average(part));
         }
     }
 
@@ -380,6 +385,13 @@ impl Metrics {
                 self.frames(ui, pos2(right, below), palette);
             }
             Stream::Absent(absence) => {
+                let ink = match snapshot.path.link {
+                    Link::Connected {
+                        picture: Flow::Missing,
+                        ..
+                    } => palette.trouble_ink,
+                    _ => palette.ink,
+                };
                 write(
                     ui,
                     pos2(left - 1.0, rect.top() + 62.0),
@@ -387,7 +399,7 @@ impl Metrics {
                     absence.headline,
                     Face::Medium,
                     34.0,
-                    palette.ink,
+                    ink,
                 );
                 let mut job = LayoutJob::single_section(
                     absence.text.clone(),
@@ -790,40 +802,7 @@ fn eased_top(ui: &Ui, graph: impl std::hash::Hash + std::fmt::Debug, highest: f6
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::side::{preview, theme};
     use googletest::prelude::*;
-
-    /// The picture can arrive before the first round trip gives us a latency.
-    #[gtest]
-    fn only_temperature_can_warn_before_the_first_latency() {
-        let now = Instant::now();
-        let mut snapshot = preview::snapshot(preview::State::Overheating, now);
-        snapshot.history = History::default();
-        let context = egui::Context::default();
-        theme::dress(&context);
-        let palette = Palette::of(context.theme());
-        for temperature in [None, Some(84.0)] {
-            snapshot.history.push(
-                now,
-                Values {
-                    temperature,
-                    ..Values::default()
-                },
-            );
-            let mut output = context.run_ui(egui::RawInput::default(), |ui| {
-                let height = ui.available_height();
-                Metrics::default().show(ui, height, &snapshot, &palette, now);
-            });
-            output.textures_delta.clear();
-            let says = |words: &str| {
-                output.shapes.iter().any(|shape| {
-                    matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == words)
-                })
-            };
-            expect_false!(says("Normal"));
-            expect_that!(says("High JetKVM temperature"), eq(temperature.is_some()));
-        }
-    }
 
     /// The bar is split by length, and a part too short for its number takes what that needs from the
     /// others, also where that makes a second one too short.

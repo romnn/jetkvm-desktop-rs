@@ -2,8 +2,6 @@
 //!
 //! Everything that shows the latency takes the verdict from here, so that no two places disagree.
 
-use strum::VariantArray as _;
-
 use crate::measure::{Latency, Part};
 
 /// Up to this latency, there is nothing to say, in ms.
@@ -21,6 +19,13 @@ const PATIENCE: usize = 3;
 /// One of 100 ms still came and went across a margin of 8 ms.
 const MARGIN: f64 = 0.15;
 
+/// The large number and the verdict drawn from the same readings.
+#[derive(Debug, Clone, Copy)]
+pub struct Live {
+    pub latency: Latency,
+    pub verdict: Verdict,
+}
+
 /// How the latency feels.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Verdict {
@@ -35,12 +40,18 @@ pub enum Verdict {
 
 impl Verdict {
     /// Takes consecutive measurements from one source, newest first.
-    pub fn next(self, latencies: impl Iterator<Item = Latency> + Clone) -> Self {
+    pub fn judge(self, latencies: impl Iterator<Item = Latency> + Clone) -> Option<Live> {
         let latest = latencies.take(PATIENCE);
-        let average = Latency::average(latest.clone());
-        let Some(average) = average.filter(|_| latest.clone().count() == PATIENCE) else {
-            return Self::Good;
+        let latency = Latency::average(latest.clone())?;
+        let verdict = if latest.clone().count() == PATIENCE {
+            self.next(latency, latest)
+        } else {
+            Self::Good
         };
+        Some(Live { latency, verdict })
+    }
+
+    fn next(self, average: Latency, latest: impl Iterator<Item = Latency> + Clone) -> Self {
         // Entry, recovery and attribution must all count the same parts.
         let totals = latest.map(|mut latency| {
             if average.encode.is_none() {
@@ -62,11 +73,11 @@ impl Verdict {
         } else {
             return Self::Good;
         };
-        slowest(average, self.slow()).map_or(Self::Good, verdict)
+        verdict(slowest(average, self.slow()))
     }
 
     /// The part to name, if the latency is not good.
-    pub fn slow(self) -> Option<Part> {
+    fn slow(self) -> Option<Part> {
         match self {
             Self::Good => None,
             Self::Slow(part) | Self::Bad(part) => Some(part),
@@ -92,29 +103,24 @@ pub fn words(part: Part) -> &'static str {
 }
 
 /// Names the part furthest above its usual time, keeping the previous name in a near tie.
-fn slowest(average: Latency, named: Option<Part>) -> Option<Part> {
-    let mut previous = None;
-    let excesses = Part::VARIANTS.iter().filter_map(|&part| {
-        let excess = average.of(part)? - usual(part);
-        if Some(part) == named {
-            previous = Some(excess);
-        }
-        Some((part, excess))
-    });
-    let (part, most) = excesses.max_by(|(_, one), (_, other)| one.total_cmp(other))?;
-    if previous.is_some_and(|excess| excess >= most * (1.0 - MARGIN)) {
-        named
+fn slowest(average: Latency, named: Option<Part>) -> Part {
+    // Milliseconds above the usual times on a local network with hardware encoding and decoding.
+    let network = average.network - 4.0;
+    let decode = average.decode - 10.0;
+    let encode = average.encode.map(|time| time - 14.0);
+    let (part, most) = if let Some(extra) = encode.filter(|&extra| extra > network.max(decode)) {
+        (Part::Encode, extra)
+    } else if network > decode {
+        (Part::Network, network)
     } else {
-        Some(part)
-    }
-}
-
-/// Returns what `part` takes in a local network with hardware that encodes and decodes, in ms.
-fn usual(part: Part) -> f64 {
-    match part {
-        Part::Encode => 14.0,
-        Part::Network => 4.0,
-        Part::Decode => 10.0,
+        (Part::Decode, decode)
+    };
+    let keep = most * (1.0 - MARGIN);
+    match named {
+        Some(Part::Encode) if encode.is_some_and(|extra| extra >= keep) => Part::Encode,
+        Some(Part::Network) if network >= keep => Part::Network,
+        Some(Part::Decode) if decode >= keep => Part::Decode,
+        _ => part,
     }
 }
 
@@ -136,10 +142,10 @@ mod tests {
     fn verdicts(latencies: &[Latency]) -> Vec<Verdict> {
         let mut verdict = Verdict::default();
         (1..=latencies.len())
-            .filter_map(|count| latencies.get(..count))
-            .map(|latest| {
-                verdict = verdict.next(latest.iter().rev().copied());
-                verdict
+            .filter_map(|count| {
+                let latest = latencies.get(..count)?;
+                verdict = verdict.judge(latest.iter().rev().copied())?.verdict;
+                Some(verdict)
             })
             .collect()
     }
@@ -244,19 +250,16 @@ mod tests {
             };
             slowest(latency, before)
         };
-        expect_that!(named(Some(25.0), 20.0, 9.0, None), some(eq(Part::Network)));
-        expect_that!(named(Some(60.0), 20.0, 9.0, None), some(eq(Part::Encode)));
-        expect_that!(named(None, 20.0, 60.0, None), some(eq(Part::Decode)));
+        expect_that!(named(Some(25.0), 20.0, 9.0, None), eq(Part::Network));
+        expect_that!(named(Some(60.0), 20.0, 9.0, None), eq(Part::Encode));
+        expect_that!(named(None, 20.0, 60.0, None), eq(Part::Decode));
 
         // Two that are about as slow do not take turns.
         let encode = Some(Part::Encode);
-        expect_that!(named(Some(50.0), 42.0, 9.0, None), some(eq(Part::Network)));
-        expect_that!(named(Some(50.0), 42.0, 9.0, encode), some(eq(Part::Encode)));
-        expect_that!(
-            named(Some(50.0), 60.0, 9.0, encode),
-            some(eq(Part::Network))
-        );
+        expect_that!(named(Some(50.0), 42.0, 9.0, None), eq(Part::Network));
+        expect_that!(named(Some(50.0), 42.0, 9.0, encode), eq(Part::Encode));
+        expect_that!(named(Some(50.0), 60.0, 9.0, encode), eq(Part::Network));
         // The time to encode is not known any more.
-        expect_that!(named(None, 60.0, 9.0, encode), some(eq(Part::Network)));
+        expect_that!(named(None, 60.0, 9.0, encode), eq(Part::Network));
     }
 }
