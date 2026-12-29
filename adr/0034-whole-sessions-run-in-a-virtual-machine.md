@@ -41,6 +41,10 @@ that fails for no reason is worse than none: people learn to run it again.
   Where it is about a picture, QEMU's own one of the screen has to show what the viewer should have shown.
 - **An inconclusive run is red and counts against the check like a failed one.**
   Nothing is run again by itself, and nobody runs it again without a note of why.
+- **Nothing runs by the clock.**
+  A check runs when the code changes, or by hand.
+  GitHub turns off the schedule of a repository in which nothing happens, and then nobody learns that a check
+  runs no more.
 - **Time is never a verdict.**
   Every wait is for a fact, and its limit only ends what would never end.
   Delay and pictures per second are measured elsewhere.

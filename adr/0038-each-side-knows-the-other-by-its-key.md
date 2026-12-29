@@ -1,6 +1,6 @@
 # 38. Each side knows the other by its key, and a code or a settings file makes the key known
 
-**Status:** proposed · **Date:** 2026-12-28
+**Status:** proposed, extended by [ADR 56](0056-what-lets-somebody-in-is-off-at-first.md) · **Date:** 2026-12-28
 
 Extends [ADR 26](0026-one-way-to-the-target-is-in-use.md) with asking before one viewer replaces another,
 [ADR 28](0028-machines-are-found-by-asking.md) with what a computer says about itself, and

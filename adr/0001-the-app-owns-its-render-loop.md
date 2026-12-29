@@ -29,6 +29,23 @@ The video is drawn by our own shader, which also converts the decoder's YUV plan
 - The renderer does not depend on winit or egui (see [ADR 2](0002-only-the-app-crate-knows-the-ui-toolkit.md)), so it can later be hosted in iced's `Shader` widget or a gpui-ce texture surface if a richer UI is wanted.
 - egui 0.38 pins wgpu 30 and winit 0.30, so those upgrade together with egui.
 
+## GPUI, tried again
+
+By December 2026, [a fork of GPUI](https://github.com/romnn/gpui) could run our own shader, so the viewer, its
+side window and the video were drawn with it once more, on Linux
+([#189](https://github.com/romnn/jetkvm-desktop-rs/issues/189)).
+The app stays with egui:
+
+- **The video was as fast and not faster:** 10.1 ms from a picture's first packet to its presentation instead of
+  10.4 ms under X11, at the median, which is within the spread of the runs.
+- **A hidden side window stopped the video.**
+  GPUI draws all windows on one thread and one graphics device, which
+  [ADR 21](0021-a-viewer-and-a-side-window.md) rules out.
+- **GPUI does not say which physical key was pressed,** which a remote keyboard needs.
+- **Only the side window with GPUI** would take two event loops, and macOS allows one in a process.
+
+It would have saved about half of the code of the two windows, and 200 MB of video memory.
+
 ## References
 
 - `crates/jetkvm-desktop` (the app), `crates/jetkvm-desktop-video/src/render.rs` (the video pass).

@@ -1,6 +1,6 @@
 # 26. One way to the target is in use, and the JetKVM stands in for the direct one
 
-**Status:** proposed · **Date:** 2026-12-25
+**Status:** proposed, partly superseded by [ADR 27](0027-a-directly-connected-computer-sends-opus.md), extended by [ADR 33](0033-one-major-version-speaks-one-direct-protocol.md) and [ADR 38](0038-each-side-knows-the-other-by-its-key.md) · **Date:** 2026-12-25
 
 Extends [ADR 10](0010-recovery-and-input-have-one-owner-each.md), whose session is now that of the way
 in use, and [ADR 23](0023-a-tv-plays-the-stream-with-moonlight.md), whose TV gets that session's
@@ -22,6 +22,13 @@ The JetKVM's way always exists, from the BIOS on, and only the JetKVM powers the
 **The app keeps a session on each way, and one of them is in use.** It carries the picture and all
 input, clipboard and files.
 
+- **The direct connection is the fast way, and the JetKVM is the one that always works.**
+  Only the JetKVM has a picture, takes input and plays the sound whatever the computer does, also in the BIOS and
+  after a crash, so where there is one, it can always take over.
+- **Neither needs the other.**
+  A Mac or a virtual machine may never have a JetKVM, so all that a session has works directly too, and nothing
+  may count on one being there.
+  Only what a computer cannot do for itself, such as switching it on, takes a JetKVM.
 - **The whole way switches, never a part of it.**
   A picture from one way and a pointer on the other would need a common idea of the monitors, and a
   setting for each part would be one more thing to get wrong.
