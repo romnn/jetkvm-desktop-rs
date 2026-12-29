@@ -83,6 +83,28 @@ impl Part {
 }
 
 impl Latency {
+    /// Returns the average latency, or `None` without any measurements.
+    ///
+    /// Only parts known for every measurement contribute to the average.
+    pub fn average(mut latencies: impl Iterator<Item = Self>) -> Option<Self> {
+        let mut total = latencies.next()?;
+        let mut count = 1.0;
+        for latency in latencies {
+            total.encode = total
+                .encode
+                .zip(latency.encode)
+                .map(|(sum, time)| sum + time);
+            total.network += latency.network;
+            total.decode += latency.decode;
+            count += 1.0;
+        }
+        Some(Self {
+            encode: total.encode.map(|sum| sum / count),
+            network: total.network / count,
+            decode: total.decode / count,
+        })
+    }
+
     /// Returns how long this `part` took, if that is known.
     pub fn of(&self, part: Part) -> Option<f64> {
         match part {

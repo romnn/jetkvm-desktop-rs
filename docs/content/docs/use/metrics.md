@@ -26,7 +26,8 @@ The time that your monitor takes to show the picture is in none of them.
 
 Both are of the pictures that you see now.
 When the picture begins to come from elsewhere, as from HDMI instead of OS Services or over the other connection, and when it comes back after the screen was off, they start anew and the graph has a gap.
-They show nothing until a new picture has arrived.
+The viewer needs both a picture and a round trip to show the latency.
+While the screen stands still, it combines the last frame timings with each new round trip, so the latency can still change.
 
 Through a JetKVM, the time that it takes to pass a picture on is in none of them either, and **+ JetKVM** stands beside the number.
 
@@ -41,21 +42,34 @@ That is so in two cases:
   A later one leaves the time out when it does not know it.
 - **The JetKVM captures the picture from HDMI,** and encodes it by itself without saying how long that takes.
 
-Below it, one line says whether all is well:
+### When latency turns red
+
+The viewer measures latency once a second.
+Until it has a measurement, the line below the number stays blank unless the JetKVM is too hot.
+
+- After **three readings in a row over 50 ms**, the line names the slow part.
+  It goes back to **Normal** when the last three readings average **42.5 ms or less**.
+- After **three readings in a row over 100 ms**, the line turns red, along with that part in the bar, graph and drawing.
+  Red clears when the last three readings average **85 ms or less**.
+  A connection that improves from 130 ms to 90 ms therefore stays red.
+
+The viewer compares each part's average with its usual time on a local network and names the part with the largest excess.
+When two parts are close, it keeps the previous name.
+
+For example, suppose three readings in a row each show 25 ms to encode, 20 ms on the network and 9 ms to decode.
+Encoding takes 11 ms longer than usual and the network takes 16 ms longer, so the line says **Slow network**.
+
+If any of the three readings lacks an encode time, the viewer leaves encoding out of all three totals and compares only network and decode times.
 
 | It says | When | Go on with |
 |---|---|---|
-| **Normal** | the latency is up to 50 ms, which is good | |
-| **Slow encoder** | it is over 50 ms, mostly because of the encode part | [the other computer](#when-the-other-computer-is-slow) |
-| **Slow network** | it is over 50 ms, mostly because of the network part | [the network](#when-the-network-is-slow) |
-| **Slow decoder** | it is over 50 ms, mostly because of the decode part | [your computer](#when-your-computer-is-slow) |
+| **Normal** | the latency is good | |
+| **Slow encoder** | capturing and encoding add the most delay | [the other computer](#when-the-other-computer-is-slow) |
+| **Slow network** | the network adds the most delay | [the network](#when-the-network-is-slow) |
+| **Slow decoder** | decoding and drawing add the most delay | [your computer](#when-your-computer-is-slow) |
 | **High JetKVM temperature** | the JetKVM is over 78 °C | [the JetKVM](#when-the-jetkvm-is-busy) |
 
-Up to 100 ms, one can still work, and the latency turns nothing red.
-Over 100 ms, the mouse is hard to use: the line turns red, and so does that part in the bar, in the graph and in the drawing.
-Each of these comes after three seconds, and goes once the latency is 15% below the limit, so nothing flickers.
-
-On the right are two more:
+### To the right of the latency
 
 - **Where the picture comes from,** with its size: `4K direct`, `4K via OS Services` for one that OS Services captures and the JetKVM passes on, or `4K via HDMI`.
   While the JetKVM changes from one to the other, it says `4K via JetKVM`.
@@ -73,7 +87,8 @@ Below the latency, a small drawing shows the way that the picture takes now, fro
   **JetKVM offline** did not answer, and **JetKVM not ready** has another problem, which **Settings** names.
 - **The yellow device** encodes the picture, and the purple one decodes it, as in the bar below.
 - **Gray** is cut off, such as a JetKVM with **JetKVM offline**, or a computer whose screen is off.
-- **Red** is in trouble, such as the line while the latency is over 100 ms because of the network.
+- **Red** means trouble.
+  The network line is red while [**Slow network** is red](#when-latency-turns-red).
 
 The name on the line says which network it is:
 
@@ -96,9 +111,9 @@ Encode and decode have no limit of their own, as [the whole latency](#the-latenc
 
 **The name of the other computer,** while OS Services captures the picture there:
 
-| Number | What it is | Red over |
+| Number | What it is | When red |
 |---|---|---|
-| Encode | the encode part of the latency | 100 ms of latency, if this part is the slow one |
+| Encode | the encode part of the latency | while [**Slow encoder** is red](#when-latency-turns-red) |
 
 **Network:**
 
@@ -111,11 +126,11 @@ Encode and decode have no limit of their own, as [the whole latency](#the-latenc
 
 **This computer,** or **This Mac:**
 
-| Number | What it is | Red over |
+| Number | What it is | When red |
 |---|---|---|
-| Decode | the decode part of the latency | 100 ms of latency, if this part is the slow one |
-| CPU | the share of all your processor cores that the viewer takes | 50% |
-| Dropped | pictures that arrived and were never shown | 1 a second |
+| Decode | the decode part of the latency | while [**Slow decoder** is red](#when-latency-turns-red) |
+| CPU | the share of all your processor cores that the viewer takes | over 50% |
+| Dropped | pictures that arrived and were never shown | over 1 a second |
 
 **JetKVM,** which is there only with one, and needs [a broker](#numbers-of-the-jetkvm):
 

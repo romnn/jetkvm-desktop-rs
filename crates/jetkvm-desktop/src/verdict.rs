@@ -12,10 +12,8 @@ const GOOD: f64 = 50.0;
 /// Up to this latency, one can work, in ms.
 const USABLE: f64 = 100.0;
 
-/// How many measurements in a row decide, of which there is one a second.
-///
-/// A single late picture is none of the user's business.
-pub const PATIENCE: usize = 3;
+/// Three consecutive readings keep an isolated spike from raising a warning.
+const PATIENCE: usize = 3;
 
 /// How far the latency falls below a limit until it is not over it any more, as a share of the limit.
 ///
@@ -36,27 +34,35 @@ pub enum Verdict {
 }
 
 impl Verdict {
-    /// Returns the verdict after this one, by the `latest` measurements of one source, at most
-    /// [`PATIENCE`] of them.
-    pub fn next(self, latest: &[Latency]) -> Self {
-        if latest.len() < PATIENCE {
+    /// Takes consecutive measurements from one source, newest first.
+    pub fn next(self, latencies: impl Iterator<Item = Latency> + Clone) -> Self {
+        let latest = latencies.take(PATIENCE);
+        let average = Latency::average(latest.clone());
+        let Some(average) = average.filter(|_| latest.clone().count() == PATIENCE) else {
             return Self::Good;
-        }
+        };
+        // Entry, recovery and attribution must all count the same parts.
+        let totals = latest.map(|mut latency| {
+            if average.encode.is_none() {
+                latency.encode = None;
+            }
+            latency.sum()
+        });
         let is_over = |limit, was_over| {
             if was_over {
-                mean(latest, |latency| Some(latency.sum())) >= limit * (1.0 - MARGIN)
+                average.sum() > limit * (1.0 - MARGIN)
             } else {
-                latest.iter().all(|latency| latency.sum() > limit)
+                totals.clone().all(|total| total > limit)
             }
         };
-        let slowest = slowest(latest, self.slow());
-        if is_over(USABLE, self.bad().is_some()) {
-            Self::Bad(slowest)
+        let verdict = if is_over(USABLE, self.bad().is_some()) {
+            Self::Bad
         } else if is_over(GOOD, self.slow().is_some()) {
-            Self::Slow(slowest)
+            Self::Slow
         } else {
-            Self::Good
-        }
+            return Self::Good;
+        };
+        slowest(average, self.slow()).map_or(Self::Good, verdict)
     }
 
     /// The part to name, if the latency is not good.
@@ -85,20 +91,22 @@ pub fn words(part: Part) -> &'static str {
     }
 }
 
-/// Returns the part that is furthest over what it usually takes, which stays the one `named` before while
-/// the two are about as far.
-fn slowest(latest: &[Latency], named: Option<Part>) -> Part {
-    let excess = |part| mean(latest, |latency| latency.of(part)) - usual(part);
-    let most = Part::VARIANTS.iter().fold(Part::Network, |most, &part| {
-        if excess(part) > excess(most) {
-            part
-        } else {
-            most
+/// Names the part furthest above its usual time, keeping the previous name in a near tie.
+fn slowest(average: Latency, named: Option<Part>) -> Option<Part> {
+    let mut previous = None;
+    let excesses = Part::VARIANTS.iter().filter_map(|&part| {
+        let excess = average.of(part)? - usual(part);
+        if Some(part) == named {
+            previous = Some(excess);
         }
+        Some((part, excess))
     });
-    named
-        .filter(|&named| excess(named) >= excess(most) * (1.0 - MARGIN))
-        .unwrap_or(most)
+    let (part, most) = excesses.max_by(|(_, one), (_, other)| one.total_cmp(other))?;
+    if previous.is_some_and(|excess| excess >= most * (1.0 - MARGIN)) {
+        named
+    } else {
+        Some(part)
+    }
 }
 
 /// Returns what `part` takes in a local network with hardware that encodes and decodes, in ms.
@@ -108,13 +116,6 @@ fn usual(part: Part) -> f64 {
         Part::Network => 4.0,
         Part::Decode => 10.0,
     }
-}
-
-/// Returns the average of `value`, or less than any if it is not known everywhere.
-fn mean(latest: &[Latency], value: impl Fn(&Latency) -> Option<f64>) -> f64 {
-    let count: f64 = latest.iter().map(|_| 1.0).sum();
-    let sum: Option<f64> = latest.iter().map(value).sum();
-    sum.map_or(f64::NEG_INFINITY, |sum| sum / count)
 }
 
 #[cfg(test)]
@@ -135,17 +136,17 @@ mod tests {
     fn verdicts(latencies: &[Latency]) -> Vec<Verdict> {
         let mut verdict = Verdict::default();
         (1..=latencies.len())
-            .filter_map(|count| latencies.get(count.saturating_sub(PATIENCE)..count))
+            .filter_map(|count| latencies.get(..count))
             .map(|latest| {
-                verdict = verdict.next(latest);
+                verdict = verdict.next(latest.iter().rev().copied());
                 verdict
             })
             .collect()
     }
 
-    /// A limit counts from the third measurement over it in a row, and until the latency is really below it.
+    /// An isolated spike has no effect, and a bad connection can recover in stages.
     #[gtest]
-    fn a_limit_counts_after_three_seconds_and_until_well_below() {
+    fn a_bad_connection_recovers_in_stages() {
         use Verdict::{Bad, Good, Slow};
         let slow = Slow(Part::Network);
         let bad = Bad(Part::Network);
@@ -172,31 +173,64 @@ mod tests {
         }
     }
 
-    /// A latency that wanders around a limit changes the verdict once.
+    /// Recovery at exactly 15% below the limit starts a fresh count of readings above it.
     #[gtest]
-    fn nothing_flickers_near_a_limit() {
-        for limit in [GOOD, USABLE] {
-            // Two waves of different lengths, which cross the limit about every third measurement
-            let latencies: Vec<_> = (0..300_u32)
-                .map(|second| {
-                    let second = f64::from(second);
-                    let wave = 0.07 * (second * 1.9).sin() + 0.06 * (second * 0.13).sin();
-                    of_network(limit * (1.0 + wave))
-                })
-                .collect();
-            let crossed = latencies
-                .windows(2)
-                .filter(|pair| pair.iter().filter(|latency| latency.sum() > limit).count() == 1)
-                .count();
-            expect_that!(crossed, gt(50), "around {limit}");
-            let verdicts = verdicts(&latencies);
-            let from_the_first: Vec<_> = verdicts.iter().skip(PATIENCE).collect();
-            let changes = from_the_first
-                .windows(2)
-                .filter(|pair| pair.first() != pair.last())
-                .count();
-            expect_that!(changes, le(1), "around {limit}");
+    fn each_limit_requires_three_readings_and_clears_on_the_average() {
+        use Verdict::{Bad, Good, Slow};
+        let slow = Slow(Part::Network);
+        for (limit, clear, warning, recovered) in [
+            (50.0, 42.5, slow, Good),
+            (100.0, 85.0, Bad(Part::Network), slow),
+        ] {
+            let high = limit + 1.0;
+            let latencies = [
+                high,
+                high,
+                high,
+                limit - 1.0,
+                high,
+                clear + 1.0,
+                clear,
+                clear - 1.0,
+                limit,
+                high,
+                high,
+                high,
+            ];
+            let expected = [
+                Good, Good, warning, warning, warning, warning, warning, recovered, recovered,
+                recovered, recovered, warning,
+            ];
+            expect_that!(
+                verdicts(&latencies.map(of_network)),
+                eq(&expected),
+                "{limit}"
+            );
         }
+    }
+
+    /// A missing encode time excludes encoding from all three totals and from the verdict.
+    #[gtest]
+    fn a_missing_time_to_encode_blames_nobody_else() {
+        use Verdict::{Bad, Good};
+        let latency = |encode| Latency {
+            encode,
+            network: 5.0,
+            decode: 10.0,
+        };
+        let (known, unknown) = (latency(Some(120.0)), latency(None));
+        let bad = Bad(Part::Encode);
+        expect_that!(
+            verdicts(&[known, known, known, unknown, known, known, known]),
+            eq(&[Good, Good, bad, Good, Good, Good, bad])
+        );
+
+        // Two slow encodes and one slow transfer do not make three slow transfers.
+        let late = Latency {
+            network: 120.0,
+            ..unknown
+        };
+        expect_that!(verdicts(&[known, known, late]), eq(&[Good; 3]));
     }
 
     /// The part that is named is the furthest over what is usual for it, and not the longest one.
@@ -208,18 +242,21 @@ mod tests {
                 network,
                 decode,
             };
-            slowest(&[latency; PATIENCE], before)
+            slowest(latency, before)
         };
-        expect_that!(named(Some(25.0), 20.0, 9.0, None), eq(Part::Network));
-        expect_that!(named(Some(60.0), 20.0, 9.0, None), eq(Part::Encode));
-        expect_that!(named(None, 20.0, 60.0, None), eq(Part::Decode));
+        expect_that!(named(Some(25.0), 20.0, 9.0, None), some(eq(Part::Network)));
+        expect_that!(named(Some(60.0), 20.0, 9.0, None), some(eq(Part::Encode)));
+        expect_that!(named(None, 20.0, 60.0, None), some(eq(Part::Decode)));
 
         // Two that are about as slow do not take turns.
         let encode = Some(Part::Encode);
-        expect_that!(named(Some(50.0), 42.0, 9.0, None), eq(Part::Network));
-        expect_that!(named(Some(50.0), 42.0, 9.0, encode), eq(Part::Encode));
-        expect_that!(named(Some(50.0), 60.0, 9.0, encode), eq(Part::Network));
+        expect_that!(named(Some(50.0), 42.0, 9.0, None), some(eq(Part::Network)));
+        expect_that!(named(Some(50.0), 42.0, 9.0, encode), some(eq(Part::Encode)));
+        expect_that!(
+            named(Some(50.0), 60.0, 9.0, encode),
+            some(eq(Part::Network))
+        );
         // The time to encode is not known any more.
-        expect_that!(named(None, 60.0, 9.0, encode), eq(Part::Network));
+        expect_that!(named(None, 60.0, 9.0, encode), some(eq(Part::Network)));
     }
 }

@@ -22,24 +22,28 @@ The code shows what came out, and not what was tried and taken back, so popups o
   The part that is in trouble turns red, in all of these places, and the others keep their colors.
   Any two of the four colors can be told apart in light and in dark, and with each kind of color blindness.
   A new color is checked for that.
-- **How the whole latency feels decides, and not how long one part takes:**
+- **The whole latency decides when to warn.**
+  The viewer measures once a second and waits for three consecutive readings over a limit.
+  The warning clears when the average of the last three falls at least 15 % below that limit.
+  This keeps a single spike from raising a warning and the warning from flickering near a limit.
 
-  | End-to-end latency | What it means | What the window shows |
+  | What the window shows | Each of three readings | Clears at an average of |
   |---|---|---|
-  | up to 50 ms | good | **Normal** |
-  | 50 to 100 ms | not great, but one can work | a word for the slowest part, such as **Slow network**, in the usual color |
-  | over 100 ms | bad | the word and that part are red |
+  | The slow part, such as **Slow network** | over 50 ms | 42.5 ms or less |
+  | The same words and part in red | over 100 ms | 85 ms or less |
+
+  With a known latency and no warning the line says **Normal**.
+  Without a latency it stays blank unless the JetKVM is too hot.
 
   In [a study by MacKenzie and Ware](https://www.yorku.ca/mack/CHI93b.html), people hit a target with the mouse
   3 % slower at a lag of 25 ms, 16 % slower at 75 ms and 64 % slower at 225 ms, with three times the errors there.
   The number here is the way of the picture alone, and the way of the mouse and the display add to it.
-- **The slowest part is the one that is furthest over what is usual for it** in a local network: 14 ms to encode,
-  4 ms for the network and 10 ms to decode.
-  These three decide nothing else.
-- **A limit counts after three measurements in a row, one a second, and until the average of three is 15 %
-  below it.**
-  So nothing flickers while the latency stays near a limit, and one late picture is no trouble.
-  The part that is named changes only for one that is clearly further over.
+- **Name the part whose average exceeds its usual time by the most milliseconds.**
+  On a local network we allow 14 ms to encode, 4 ms for the network and 10 ms to decode.
+  These times only decide which part to name.
+  Keep the previous name while its excess is within 15 % of the largest.
+  If any of the three measurements lacks an encode time, omit encoding from all three totals and from the comparison.
+  Otherwise a slow encoder could make a healthy network turn red.
 - **What makes the picture stutter or stop is red at any latency:** lost packets, uneven arrival and dropped
   pictures, and a computer or a JetKVM that is overloaded or too hot.
   Each of these has a limit of its own.
@@ -82,10 +86,9 @@ The code shows what came out, and not what was tried and taken back, so popups o
 
 - A number is up to four seconds behind, and differs a little from the end of its graph.
 - What a number means and when it turns red is in the documentation, as the window does not explain itself.
-- The word comes three seconds after the latency got worse.
 - Without the time to encode, the latency is the sum of the other two parts, and feels worse than it says.
-- While the screen of the other computer stands still, no new picture is measured, and the number and the verdict
-  are those of the last one, so there a single late picture does count.
+- While the screen stands still, the viewer reuses the last frame timings with each new round trip.
+  A single late picture can then count repeatedly, and the latency and verdict can change without another picture.
 
 ## References
 

@@ -56,8 +56,11 @@ Its colors and lines each have one meaning, which the code does not explain.
 
 ## Consequences
 
-- The line is red only while the whole latency is over 100 ms and the network is the slowest part of it, and not
-  because the other computer is far away.
+- The network line is red while the latency verdict is bad and names the network
+  ([ADR 58](0058-the-side-window-is-read-at-a-glance.md)).
+  Three consecutive readings of total latency over 100 ms make it bad.
+  It stays bad until the last three readings average 85 ms or less.
+  The line also loses its red when another part takes the network's place.
 - The viewer asks `tailscale status` for the way, while the metrics are visible: every 30 seconds, and every 5
   through a relay, as that often gives way to a direct one.
   Until an answer is there, the line has no word.

@@ -367,13 +367,16 @@ impl Metrics {
                     palette.quiet,
                 );
                 self.latency(frame, pos2(left, rect.top()), snapshot.path);
-                let (text, color) = match frame.history.verdict() {
-                    _ if is_hot => ("High JetKVM temperature", palette.trouble_ink),
-                    Verdict::Good => ("Normal", palette.ink),
-                    Verdict::Slow(part) => (verdict::words(part), palette.ink),
-                    Verdict::Bad(part) => (verdict::words(part), palette.trouble_ink),
-                };
-                line(below, text, color);
+                if is_hot {
+                    line(below, "High JetKVM temperature", palette.trouble_ink);
+                } else if frame.live.is_some() {
+                    let (text, color) = match frame.history.verdict() {
+                        Verdict::Good => ("Normal", palette.ink),
+                        Verdict::Slow(part) => (verdict::words(part), palette.ink),
+                        Verdict::Bad(part) => (verdict::words(part), palette.trouble_ink),
+                    };
+                    line(below, text, color);
+                }
                 self.frames(ui, pos2(right, below), palette);
             }
             Stream::Absent(absence) => {
@@ -787,7 +790,40 @@ fn eased_top(ui: &Ui, graph: impl std::hash::Hash + std::fmt::Debug, highest: f6
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::side::{preview, theme};
     use googletest::prelude::*;
+
+    /// The picture can arrive before the first round trip gives us a latency.
+    #[gtest]
+    fn only_temperature_can_warn_before_the_first_latency() {
+        let now = Instant::now();
+        let mut snapshot = preview::snapshot(preview::State::Overheating, now);
+        snapshot.history = History::default();
+        let context = egui::Context::default();
+        theme::dress(&context);
+        let palette = Palette::of(context.theme());
+        for temperature in [None, Some(84.0)] {
+            snapshot.history.push(
+                now,
+                Values {
+                    temperature,
+                    ..Values::default()
+                },
+            );
+            let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+                let height = ui.available_height();
+                Metrics::default().show(ui, height, &snapshot, &palette, now);
+            });
+            output.textures_delta.clear();
+            let says = |words: &str| {
+                output.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == words)
+                })
+            };
+            expect_false!(says("Normal"));
+            expect_that!(says("High JetKVM temperature"), eq(temperature.is_some()));
+        }
+    }
 
     /// The bar is split by length, and a part too short for its number takes what that needs from the
     /// others, also where that makes a second one too short.

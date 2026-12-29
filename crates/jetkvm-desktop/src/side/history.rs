@@ -5,7 +5,7 @@ use std::ops::RangeInclusive;
 use std::time::{Duration, Instant};
 
 use crate::measure::{Latency, Part};
-use crate::verdict::{PATIENCE, Verdict};
+use crate::verdict::Verdict;
 
 /// The time every graph and the bar cover.
 pub const SPAN: Duration = Duration::from_secs(30);
@@ -120,14 +120,9 @@ impl History {
         {
             self.samples.pop_front();
         }
-        let latest: Vec<Latency> = self
-            .samples
-            .iter()
-            .rev()
-            .map_while(|sample| sample.values.latency)
-            .take(PATIENCE)
-            .collect();
-        self.verdict = self.verdict.next(&latest);
+        self.verdict = self
+            .verdict
+            .next(self.latencies().map(|(_, latency)| latency));
     }
 
     /// How the latency of the pictures from the source now feels.
@@ -135,26 +130,21 @@ impl History {
         self.verdict
     }
 
-    /// The latency of the pictures from the source now, over the measurements of them that are of
-    /// these `ages` as of `now`, or `None` without one.
-    ///
-    /// Its parts are averages over the same measurements, which are those since the latency's last
-    /// gap, and it has the time to encode only if each of them has it.
-    pub fn latency(&self, now: Instant, ages: RangeInclusive<Duration>) -> Option<Latency> {
-        let latencies: Vec<Latency> = self
-            .samples
+    /// A gap separates the current source from earlier ones.
+    fn latencies(&self) -> impl Iterator<Item = (Instant, Latency)> + Clone {
+        self.samples
             .iter()
             .rev()
-            .take_while(|sample| sample.values.latency.is_some())
-            .filter(|sample| ages.contains(&now.saturating_duration_since(sample.taken)))
-            .filter_map(|sample| sample.values.latency)
-            .collect();
-        let encode: Option<Vec<f64>> = latencies.iter().map(|latency| latency.encode).collect();
-        Some(Latency {
-            encode: encode.and_then(|encode| mean(encode.into_iter())),
-            network: mean(latencies.iter().map(|latency| latency.network))?,
-            decode: mean(latencies.iter().map(|latency| latency.decode))?,
-        })
+            .map_while(|sample| Some((sample.taken, sample.values.latency?)))
+    }
+
+    /// Returns the current source's average latency over `ages`, or `None` without a measurement.
+    pub fn latency(&self, now: Instant, ages: RangeInclusive<Duration>) -> Option<Latency> {
+        Latency::average(
+            self.latencies()
+                .filter(|(taken, _)| ages.contains(&now.saturating_duration_since(*taken)))
+                .map(|(_, latency)| latency),
+        )
     }
 
     /// What `value` is now: a short average since its last gap, or `None` once the newest
@@ -362,10 +352,13 @@ mod tests {
             measured.verdict()
         };
         let slow = latency(Some(7.0), 200.0);
-        let _ = (push(1, slow), push(2, slow));
+        expect_that!(push(1, slow), eq(Verdict::Good));
+        expect_that!(push(2, slow), eq(Verdict::Good));
         expect_that!(push(3, slow), eq(Verdict::Bad(Part::Network)));
         expect_that!(push(4, Values::default()), eq(Verdict::Good));
         expect_that!(push(5, slow), eq(Verdict::Good));
+        expect_that!(push(6, slow), eq(Verdict::Good));
+        expect_that!(push(7, slow), eq(Verdict::Bad(Part::Network)));
     }
 
     /// After a gap, a live number starts afresh instead of averaging across it.

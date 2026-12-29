@@ -18,6 +18,7 @@
   a picture, as a part of the latency and with a graph of its own, directly and through a JetKVM.
   It takes an OS Services there that is newer than 1.0.0.
   Where the time is unknown, as for a picture from HDMI, the side window now says so.
+- **Metrics** names the slow part after three consecutive latency readings over 50 ms and turns it red after three over 100 ms.
 - **The way of the picture:** the side window draws which way it takes, directly or through a JetKVM with HDMI or
   USB, over the local network or over Tailscale, there also whether through the internet or a relay.
 - **HDMI or OS Services:** when the picture through a JetKVM changes from one to the other, the viewer says briefly
@@ -26,9 +27,6 @@
   Kana, and from Linux also where a keyboard has Katakana, Hiragana or Zenkaku/Hankaku as keys of their own.
 - On a Mac, the hint about the local network fits into the side window, and no longer sends whoever uses Terminal or SSH
   to a permission that they do not need.
-- **Red means that it feels slow, and not that a computer is far away:** up to 50 ms of latency, the side window
-  says **Normal**.
-  Over that, it names the slowest part, such as **Slow network**, and over 100 ms that part turns red.
 
 ## v1.0.0
 
