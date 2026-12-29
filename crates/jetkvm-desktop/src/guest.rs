@@ -1894,8 +1894,8 @@ mod tests {
         woken.notified().await;
 
         clipboard.paste_fields(&mut pastes, &context, &mut input, wake);
-        let pasted = Event::Paste("device.example".into());
-        assert_that!(input.events, elements_are![eq(&pasted)]);
+        let expected = Event::Paste("device.example".into());
+        assert_that!(input.events, elements_are![eq(&expected)]);
         assert_that!(local.get(), some(eq("device.example")));
         Ok(())
     }
