@@ -1,4 +1,4 @@
-//! Whether the latency feels well, and which part of it is slow if not.
+//! When to warn about a measurement and which part of a slow connection to blame.
 //!
 //! Everything that shows the latency takes the verdict from here, so that no two places disagree.
 
@@ -11,13 +11,30 @@ const GOOD: f64 = 50.0;
 const USABLE: f64 = 100.0;
 
 /// Three consecutive readings keep an isolated spike from raising a warning.
-const PATIENCE: usize = 3;
+const PATIENCE: u16 = 3;
 
-/// How far the latency falls below a limit until it is not over it any more, as a share of the limit.
+/// How far the average must fall below a limit to clear a warning.
 ///
 /// It is a share because a long latency varies more than a short one.
 /// One of 100 ms still came and went across a margin of 8 ms.
 const MARGIN: f64 = 0.15;
+
+/// Uses the same 15% margin for all units so small swings near a limit keep the color steady.
+///
+/// Readings run newest first and stop at the first gap.
+pub fn over(limit: f64, was_over: bool, mut newest: impl Iterator<Item = f64>) -> bool {
+    let mut sum = 0.0;
+    for _ in 0..PATIENCE {
+        let Some(value) = newest.next() else {
+            return false;
+        };
+        if !was_over && value <= limit {
+            return false;
+        }
+        sum += value;
+    }
+    sum / f64::from(PATIENCE) > limit * (1.0 - MARGIN)
+}
 
 /// The large number and the verdict drawn from the same readings.
 #[derive(Debug, Clone, Copy)]
@@ -41,13 +58,9 @@ pub enum Verdict {
 impl Verdict {
     /// Takes consecutive measurements from one source, newest first.
     pub fn judge(self, latencies: impl Iterator<Item = Latency> + Clone) -> Option<Live> {
-        let latest = latencies.take(PATIENCE);
+        let latest = latencies.take(usize::from(PATIENCE));
         let latency = Latency::average(latest.clone())?;
-        let verdict = if latest.clone().count() == PATIENCE {
-            self.next(latency, latest)
-        } else {
-            Self::Good
-        };
+        let verdict = self.next(latency, latest);
         Some(Live { latency, verdict })
     }
 
@@ -59,16 +72,9 @@ impl Verdict {
             }
             latency.sum()
         });
-        let is_over = |limit, was_over| {
-            if was_over {
-                average.sum() > limit * (1.0 - MARGIN)
-            } else {
-                totals.clone().all(|total| total > limit)
-            }
-        };
-        let verdict = if is_over(USABLE, self.bad().is_some()) {
+        let verdict = if over(USABLE, self.bad().is_some(), totals.clone()) {
             Self::Bad
-        } else if is_over(GOOD, self.slow().is_some()) {
+        } else if over(GOOD, self.slow().is_some(), totals) {
             Self::Slow
         } else {
             return Self::Good;

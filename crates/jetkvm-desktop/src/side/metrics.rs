@@ -113,11 +113,6 @@ fn sections(snapshot: &Snapshot) -> Vec<Section> {
 struct Scale {
     name: &'static str,
     unit: &'static str,
-    /// Above this it is in trouble by itself.
-    ///
-    /// Only what makes the picture stutter or stop has such a value.
-    /// How long something takes counts in the latency as a whole, of which [`Verdict`] knows.
-    worry: f64,
     /// The value at the top of its graph, unless it is higher.
     top: f64,
     /// The value at the bottom of its graph.
@@ -125,49 +120,35 @@ struct Scale {
 }
 
 fn scale(metric: Metric) -> Scale {
-    let scale = |name, unit, worry| Scale {
+    let scale = |name, unit, top| Scale {
         name,
         unit,
-        worry,
-        top: worry,
+        top,
         floor: 0.0,
     };
     match metric {
-        Metric::Part(part) => Scale {
-            top: match part {
+        Metric::Part(part) => {
+            let top = match part {
                 Part::Encode => 25.0,
                 Part::Network | Part::Decode => 20.0,
-            },
-            ..scale(part.name(), " ms", f64::INFINITY)
-        },
-        Metric::Bitrate => Scale {
-            top: 50.0,
-            ..scale("Bitrate", " Mbit/s", f64::INFINITY)
-        },
-        Metric::RoundTrip => Scale {
-            top: 10.0,
-            ..scale("Round trip", " ms", f64::INFINITY)
-        },
-        Metric::Jitter => scale("Jitter", " ms", 5.0),
-        Metric::Loss => scale("Loss", "%", 1.0),
-        Metric::Load => scale("Load", "%", 100.0),
+            };
+            scale(part.name(), " ms", top)
+        }
+        Metric::Bitrate => scale("Bitrate", " Mbit/s", 50.0),
+        Metric::RoundTrip => scale("Round trip", " ms", 10.0),
+        Metric::Jitter => scale("Jitter", " ms", metric.limit()),
+        Metric::Loss => scale("Loss", "%", metric.limit()),
+        Metric::Load => scale("Load", "%", metric.limit()),
         Metric::Temperature => Scale {
             floor: 20.0,
-            ..scale("Temperature", "°C", 78.0)
+            ..scale("Temperature", "°C", metric.limit())
         },
-        Metric::Memory => scale("Memory", "%", 90.0),
-        Metric::Cpu => scale("CPU", "%", 50.0),
-        Metric::TargetLoad => Scale {
-            top: 100.0,
-            ..scale("CPU", "%", 90.0)
-        },
-        Metric::Dropped => scale("Dropped", "/s", 1.0),
+        Metric::Memory => scale("Memory", "%", metric.limit()),
+        Metric::Cpu => scale("CPU", "%", metric.limit()),
+        Metric::TargetLoad => scale("CPU", "%", 100.0),
+        Metric::Dropped => scale("Dropped", "/s", metric.limit()),
         Metric::Shown => scale("Frames", " fps", f64::INFINITY),
     }
-}
-
-fn worries(metric: Metric, value: Option<f64>) -> bool {
-    value.is_some_and(|value| value > scale(metric).worry)
 }
 
 /// A number the tab shows.
@@ -248,13 +229,7 @@ impl Metrics {
         };
 
         self.measure(&frame, &sections);
-        let is_hot = worries(
-            Metric::Temperature,
-            frame
-                .history
-                .recent(now, |values| values.get(Metric::Temperature)),
-        );
-        self.hero(&frame, row(HERO), snapshot, is_hot);
+        self.hero(&frame, row(HERO), snapshot);
         let path = row(PATH);
         let path = Rect::from_min_size(
             path.min + vec2(MARGIN, 26.0),
@@ -265,7 +240,7 @@ impl Metrics {
             computer: snapshot.computer(),
             address: &snapshot.address,
             trouble: frame.history.verdict().bad(),
-            is_hot,
+            is_hot: frame.history.hot,
             palette,
         };
         self.diagram.show(frame.ui, path, &scene, now);
@@ -356,7 +331,7 @@ impl Metrics {
     }
 
     /// The latency in large, what the viewer shows, and whether all is well.
-    fn hero(&self, frame: &Frame<'_>, rect: Rect, snapshot: &Snapshot, is_hot: bool) {
+    fn hero(&self, frame: &Frame<'_>, rect: Rect, snapshot: &Snapshot) {
         let Frame { ui, palette, .. } = frame;
         let (left, right) = (rect.left() + MARGIN, rect.right() - MARGIN);
         let line = |y: f32, text: &str, color: Color32| {
@@ -388,7 +363,7 @@ impl Metrics {
                     palette.quiet,
                 );
                 self.latency(frame, pos2(left, rect.top()), snapshot.path);
-                if is_hot {
+                if frame.history.hot {
                     line(below, "High JetKVM temperature", palette.trouble_ink);
                 } else if frame.live.is_some() {
                     let (text, color) = match frame.history.verdict() {
@@ -622,10 +597,18 @@ impl Metrics {
             return;
         }
 
-        let bad = frame.history.verdict().bad();
-        let in_trouble = |metric: Metric| {
-            let number = self.numbers.get(&Number::Live(metric));
-            bad.map(Metric::Part) == Some(metric) || worries(metric, number.and_then(Counter::goal))
+        let in_trouble = |metric| match metric {
+            Metric::Part(part) => frame.history.verdict().bad() == Some(part),
+            Metric::Jitter => frame.history.high_jitter,
+            Metric::Loss => frame.history.high_loss,
+            Metric::Temperature => frame.history.hot,
+            Metric::Load | Metric::Memory | Metric::Cpu | Metric::TargetLoad | Metric::Dropped => {
+                self.numbers
+                    .get(&Number::Live(metric))
+                    .and_then(Counter::goal)
+                    .is_some_and(|value| value > metric.limit())
+            }
+            Metric::Bitrate | Metric::RoundTrip | Metric::Shown => false,
         };
         let picked = self.picked.get(&section.owner).copied();
         // The new session may lack the metric picked in the previous one.

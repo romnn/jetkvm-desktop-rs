@@ -77,7 +77,7 @@ impl Counter {
         self.goal.map_or(0, |goal| whole(goal.value) - self.shown)
     }
 
-    /// The value it heads for, which decides whether it is in trouble.
+    /// The unrounded value the counter is heading for.
     pub fn goal(&self) -> Option<f64> {
         self.goal.map(|goal| goal.value)
     }

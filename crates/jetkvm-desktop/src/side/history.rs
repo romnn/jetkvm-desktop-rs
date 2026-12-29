@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::measure::{Latency, Part};
-use crate::verdict::{Live, Verdict};
+use crate::verdict::{self, Live, Verdict};
 
 /// The time every graph and the bar cover.
 pub const SPAN: Duration = Duration::from_secs(30);
@@ -45,6 +45,21 @@ pub enum Metric {
     Dropped,
     /// The frames shown per second.
     Shown,
+}
+
+impl Metric {
+    /// Only what makes the picture stutter or stop has a limit of its own.
+    pub fn limit(self) -> f64 {
+        match self {
+            Self::Jitter => 5.0,
+            Self::Loss | Self::Dropped => 1.0,
+            Self::Temperature => 78.0,
+            Self::Load => 100.0,
+            Self::Memory | Self::TargetLoad => 90.0,
+            Self::Cpu => 50.0,
+            Self::Part(_) | Self::Bitrate | Self::RoundTrip | Self::Shown => f64::INFINITY,
+        }
+    }
 }
 
 /// One measurement of every metric, `None` where there was nothing to measure.
@@ -105,6 +120,9 @@ pub struct Point {
 pub struct History {
     samples: VecDeque<Sample>,
     live: Option<Live>,
+    pub(super) high_jitter: bool,
+    pub(super) high_loss: bool,
+    pub(super) hot: bool,
 }
 
 impl History {
@@ -122,6 +140,18 @@ impl History {
         self.live = self
             .verdict()
             .judge(self.latencies().map(|(_, latency)| latency));
+
+        let warn = |metric: Metric, was_over| {
+            let newest = self
+                .samples
+                .iter()
+                .rev()
+                .map_while(|sample| sample.values.get(metric));
+            verdict::over(metric.limit(), was_over, newest)
+        };
+        self.high_jitter = warn(Metric::Jitter, self.high_jitter);
+        self.high_loss = warn(Metric::Loss, self.high_loss);
+        self.hot = warn(Metric::Temperature, self.hot);
     }
 
     /// The average behind the verdict, available from the first reading.
@@ -362,6 +392,48 @@ mod tests {
         expect_that!(push(5, slow), eq(Verdict::Good));
         expect_that!(push(6, slow), eq(Verdict::Good));
         expect_that!(push(7, slow), eq(Verdict::Bad(Part::Network)));
+    }
+
+    /// Each warning needs three consecutive readings of its own, even without a latency.
+    #[gtest]
+    fn warnings_hold_near_the_limit_and_start_over_after_a_gap() {
+        let mut measured = History::default();
+        let mut now = Instant::now();
+        let readings = |loss, jitter, temperature| Values {
+            loss: Some(loss),
+            jitter: Some(jitter),
+            temperature: Some(temperature),
+            ..Values::default()
+        };
+        let high = readings(1.1, 5.1, 79.0);
+        let limit = readings(1.0, 5.0, 78.0);
+        let gap = Values {
+            jitter: None,
+            ..high
+        };
+        let none = [false; 3];
+        let all = [true; 3];
+        for (values, expected) in [
+            (high, none),
+            (limit, none),
+            (high, none),
+            (high, none),
+            (high, all),
+            (limit, all),
+            (gap, [true, false, true]),
+            (high, [true, false, true]),
+            (high, [true, false, true]),
+            (high, all),
+            // The average reaches the recovery limit on the third reading.
+            (readings(1.1, 4.5, 66.55), all),
+            (readings(0.85, 4.25, 66.3), all),
+            (readings(0.6, 4.0, 66.05), none),
+        ] {
+            now += Duration::from_secs(1);
+            measured.push(now, values);
+            let warnings = [measured.high_loss, measured.high_jitter, measured.hot];
+            expect_that!(warnings, eq(expected), "{values:?}");
+        }
     }
 
     /// After a gap, a live number starts afresh instead of averaging across it.
