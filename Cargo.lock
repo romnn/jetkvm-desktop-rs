@@ -6038,7 +6038,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "winit"
 version = "0.30.13"
-source = "git+https://github.com/romnn/winit?rev=69609dc0f933a637c3c8f1e1e77092d62964081d#69609dc0f933a637c3c8f1e1e77092d62964081d"
+source = "git+https://github.com/romnn/winit?rev=5eaac096633d9827834f28f96ec8ef442f216714#5eaac096633d9827834f28f96ec8ef442f216714"
 dependencies = [
  "ahash",
  "android-activity",
