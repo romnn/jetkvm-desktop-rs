@@ -30,6 +30,7 @@ use objc2_core_audio::{
     AudioObjectGetPropertyData, AudioObjectID, AudioObjectPropertyAddress,
     AudioObjectPropertySelector, kAudioDevicePropertyModelUID,
     kAudioDevicePropertyNominalSampleRate, kAudioDevicePropertyTransportType,
+    kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE,
     kAudioDeviceTransportTypeBuiltIn, kAudioDeviceTransportTypeDisplayPort,
     kAudioDeviceTransportTypeHDMI, kAudioDeviceTransportTypePCI, kAudioDeviceTransportTypeUSB,
     kAudioDeviceTransportTypeUnknown, kAudioHardwarePropertyDefaultInputDevice,
@@ -57,6 +58,12 @@ const LOCAL_NOT_USB: [u32; 4] = [
     kAudioDeviceTransportTypePCI,
     kAudioDeviceTransportTypeHDMI,
     kAudioDeviceTransportTypeDisplayPort,
+];
+
+/// The transports of physical Bluetooth audio devices.
+const BLUETOOTH: [u32; 2] = [
+    kAudioDeviceTransportTypeBluetooth,
+    kAudioDeviceTransportTypeBluetoothLE,
 ];
 
 /// The frames per second the output unit is fed, which it converts to the device's own.
@@ -515,15 +522,17 @@ fn check(status: i32, what: &str) -> eyre::Result<()> {
 }
 
 /// Decides whether an output of `transport` type other than USB is sound hardware of this
-/// computer off USB.
+/// computer off USB or a Bluetooth device.
 fn classify(transport: u32) -> Hardware {
     if LOCAL_NOT_USB.contains(&transport) {
         Hardware::LocalNotUsb
+    } else if BLUETOOTH.contains(&transport) {
+        Hardware::Bluetooth
     } else if transport == kAudioDeviceTransportTypeUnknown {
         Hardware::Unidentified("macOS does not say what it is attached to".into())
     } else {
         Hardware::Other(format!(
-            "its transport is {:?}, such as Bluetooth, AirPlay, an aggregate or a virtual device",
+            "its transport is {:?}, such as AirPlay, an aggregate or a virtual device",
             String::from_utf8_lossy(&transport.to_be_bytes())
         ))
     }
@@ -660,8 +669,8 @@ mod tests {
     use super::*;
     use googletest::prelude::*;
 
-    /// Built-in, PCI, HDMI and DisplayPort outputs are hardware off USB; Bluetooth, aggregate
-    /// and virtual ones are not.
+    /// Built-in, PCI, HDMI and DisplayPort outputs are hardware off USB, Bluetooth transports are
+    /// recognized separately, and aggregate or virtual ones are neither.
     #[test]
     fn only_local_transports_are_hardware_off_usb() {
         assert_that!(
@@ -673,7 +682,12 @@ mod tests {
             eq(&Hardware::LocalNotUsb)
         );
         for transport in [
-            objc2_core_audio::kAudioDeviceTransportTypeBluetooth,
+            kAudioDeviceTransportTypeBluetooth,
+            kAudioDeviceTransportTypeBluetoothLE,
+        ] {
+            assert_that!(classify(transport), eq(&Hardware::Bluetooth));
+        }
+        for transport in [
             objc2_core_audio::kAudioDeviceTransportTypeAggregate,
             objc2_core_audio::kAudioDeviceTransportTypeVirtual,
         ] {
