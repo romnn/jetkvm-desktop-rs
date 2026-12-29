@@ -42,6 +42,8 @@ OS Services entered such a click on the new display, where nobody had aimed.
 - **A picture whose decoder does not say where it came from leaves the positions as they are,** those of the picture
   that was on screen before it.
   The viewer also takes it so when the decoder hands a picture out later than the ones after it.
+  OS Services never sends pictures in another order than it shows them, as each would wait for a later one, so its
+  first picture says where it came from.
   A click that does not fit is refused by OS Services.
 
 ## Other ways

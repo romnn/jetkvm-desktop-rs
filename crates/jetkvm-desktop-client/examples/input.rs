@@ -66,7 +66,7 @@ async fn main() -> eyre::Result<()> {
             state.video.ready && input.is_none_or(|input| input.keyboard && input.mouse)
         })
         .await?;
-    reach.wait_for(Option::is_some).await?;
+    reach.changed().await?;
     println!("ready");
 
     let mut lines = lines();
@@ -76,7 +76,7 @@ async fn main() -> eyre::Result<()> {
             () = session.closed() => eyre::bail!("the session ended"),
             line = lines.recv() => {
                 let Some(line) = line else { break };
-                let reach = reach.borrow().ok_or_eyre("no picture came")?;
+                let reach = *reach.borrow();
                 for message in messages(&line, reach, &mut pointer)? {
                     session.send_hid(message);
                 }
@@ -88,15 +88,14 @@ async fn main() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Returns the reach that the newest of `pictures` names, or `None` before the first one, which a thread
-/// reads until the session ends.
-fn follow_reach(
-    pictures: std::sync::mpsc::Receiver<EncodedFrame>,
-) -> watch::Receiver<Option<Reach>> {
-    let (sender, receiver) = watch::channel(None);
+/// Returns the reach that the newest of `pictures` names, which a thread reads until the session ends.
+///
+/// It changes for the first time with the first picture.
+fn follow_reach(pictures: std::sync::mpsc::Receiver<EncodedFrame>) -> watch::Receiver<Reach> {
+    let (sender, receiver) = watch::channel(Reach::ALL);
     std::thread::spawn(move || {
         for EncodedFrame { codec, data, .. } in pictures {
-            sender.send_replace(Some(Message::of(codec, &data).reach));
+            sender.send_replace(Message::of(codec, &data).reach);
         }
     });
     receiver

@@ -588,10 +588,10 @@ impl Viewer {
             Ok(None) => return Ok(false),
             Err(err) => return Err(Failed(format!("a picture does not decode: {err}"))),
         };
-        let mut origin = reaches
+        let origin = reaches
             .into_iter()
-            .filter(|(tag, _)| frame.tag() == Some(*tag));
-        let Some((_, reach)) = origin.next() else {
+            .find(|(tag, _)| frame.tag() == Some(*tag));
+        let Some((_, reach)) = origin else {
             let reason = "the decoder does not say which unit a picture came from";
             return Err(Inconclusive(reason.into()));
         };

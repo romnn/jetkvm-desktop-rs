@@ -524,8 +524,7 @@ impl App {
 
     /// Returns the positions of the mouse that reach what the picture on screen shows.
     fn shown_reach(&self) -> Reach {
-        let picture = self.shown();
-        picture
+        self.shown()
             .and_then(|picture| picture.reach)
             .unwrap_or(Reach::ALL)
     }
@@ -1093,6 +1092,7 @@ impl App {
                 // The first picture, or one of another size, codec, decoder or display.
                 if let Err(err) = uploaded {
                     tracing::warn!(%err, "the target's picture is not shown");
+                    self.release_buttons();
                 }
                 self.picture = newest;
                 if let Status::Connected { failure } = self.statuses.of_mut(self.shown_way()) {
