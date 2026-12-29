@@ -420,12 +420,12 @@ impl Dispatch<WlCallback, window::Request> for Drops {
     }
 }
 
-impl Dispatch<WlDataSource, Arc<str>> for Drops {
+impl Dispatch<WlDataSource, window::Source> for Drops {
     fn event(
         drops: &mut Self,
         source: &WlDataSource,
         event: wl_data_source::Event,
-        text: &Arc<str>,
+        offered: &window::Source,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -435,11 +435,14 @@ impl Dispatch<WlDataSource, Arc<str>> for Drops {
                     selection.cancelled(source);
                 }
             }
-            wl_data_source::Event::Send { fd, .. } => {
-                let text = Arc::clone(text);
+            wl_data_source::Event::Send { mime_type, fd } => {
+                let offered = offered.clone();
                 drops.runtime.spawn(async move {
+                    let Some(bytes) = offered.bytes(&mime_type) else {
+                        return;
+                    };
                     if let Ok(mut writer) = pipe::Sender::from_owned_fd(fd) {
-                        let write = writer.write_all(text.as_bytes());
+                        let write = writer.write_all(bytes);
                         if !matches!(tokio::time::timeout(PATIENCE, write).await, Ok(Ok(()))) {
                             tracing::debug!("the application stopped reading the clipboard");
                         }

@@ -1,4 +1,4 @@
-//! The clipboard under X11 and Wayland, read as `arboard` writes it.
+//! The clipboard under X11 and Wayland, read with bounded offers and written through `arboard`.
 
 mod wayland;
 pub mod window;
@@ -13,10 +13,19 @@ use arboard::{LinuxClipboardKind, SetExtLinux as _};
 use wl_clipboard_rs::paste::ClipboardType;
 use wl_clipboard_rs::utils::{PrimarySelectionCheckError, is_primary_selection_supported};
 
-use crate::{Clipboard, Error, Held};
+use crate::{Clipboard, Error, Held, Offered};
 
 /// The type that a password manager offers beside a secret, on both.
 const MARK: &str = "x-kde-passwordManagerHint";
+
+/// The MIME type of HTML text.
+const HTML: &str = "text/html";
+
+/// The MIME type of a PNG picture.
+const PNG: &str = "image/png";
+
+/// The MIME type of a copied file list, beside which pictures are ignored.
+const URI_LIST: &str = "text/uri-list";
 
 /// How long the program that copied has to answer, as long as `arboard` gives it.
 const PATIENCE: Duration = Duration::from_secs(4);
@@ -42,10 +51,17 @@ impl Reader {
         Ok(Self::X11)
     }
 
-    pub fn read(&self, clipboard: &mut arboard::Clipboard, secrets: bool) -> Result<Held, Error> {
+    pub fn peek(&self) -> Result<Offered, Error> {
+        match self {
+            Self::Wayland { .. } => wayland::peek(ClipboardType::Regular),
+            Self::X11 => x11::peek(ClipboardType::Regular),
+        }
+    }
+
+    pub fn read(&self, _: &mut arboard::Clipboard, secrets: bool) -> Result<Held, Error> {
         match self {
             Self::Wayland { .. } => wayland::read(ClipboardType::Regular, secrets),
-            Self::X11 => x11::read(clipboard, ClipboardType::Regular, secrets),
+            Self::X11 => x11::read(ClipboardType::Regular, secrets),
         }
     }
 
@@ -87,7 +103,7 @@ impl Clipboard {
     pub fn read_primary(&mut self) -> Result<Held, Error> {
         match self.reader {
             Reader::Wayland { .. } => wayland::read(ClipboardType::Primary, false),
-            Reader::X11 => x11::read(&mut self.writer, ClipboardType::Primary, false),
+            Reader::X11 => x11::read(ClipboardType::Primary, false),
         }
     }
 

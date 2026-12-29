@@ -1,6 +1,8 @@
 //! Both programs check the marks of a secret on the same copy they read.
 //! Clipboard calls can wait for the owner, so they run away from the window and network threads.
 
+mod picture;
+
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
@@ -18,22 +20,82 @@ mod windows;
 #[cfg(windows)]
 use windows as platform;
 
-/// Keep one message worth of text so OS Services can cut a long reply at a character boundary.
-const LARGEST_TEXT: usize = 64 << 10;
+pub use picture::Png;
+
+/// Maximum wire bytes for one clipboard copy (plain text plus optional HTML, or a PNG picture).
+pub const MAX_BYTES: usize = 16 << 20;
+
+/// Maximum pixel count for one picture (64 MiB of RGBA, enough for 5K or two 4K screens).
+pub const MAX_PIXELS: u64 = 16 << 20;
+
+/// A secret copy is only ever handed out as short plain text, never over a bulk channel.
+const LARGEST_SECRET: usize = 64 << 10;
+
+/// What the clipboard offers, seen from its formats without reading any data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Offered {
+    /// Nothing at all, as after the computer started.
+    Nothing,
+    /// A copy carrying a secret mark.
+    Secret,
+    /// Plain text, optionally accompanied by an HTML representation.
+    Text {
+        /// Whether the owner also offers `text/html`.
+        html: bool,
+    },
+    /// A picture without plain text or a file list.
+    Image,
+    /// Something without shareable text or a picture, such as files.
+    Other,
+}
+
+/// Shareable clipboard content without a secret mark.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Content {
+    /// Plain text, optionally accompanied by UTF-8 HTML.
+    Text {
+        /// Plain text representation, always non-empty on reads.
+        plain: String,
+        /// Optional UTF-8 HTML representation.
+        html: Option<String>,
+    },
+    /// A PNG picture within [`MAX_BYTES`] and [`MAX_PIXELS`].
+    Image(Png),
+}
+
+impl Content {
+    /// Builds plain text without HTML.
+    #[must_use]
+    pub fn plain(plain: impl Into<String>) -> Self {
+        Self::Text {
+            plain: plain.into(),
+            html: None,
+        }
+    }
+
+    /// Returns the encoded byte length of this content.
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::Text { plain, html } => plain.len() + html.as_ref().map_or(0, String::len),
+            Self::Image(png) => png.as_bytes().len(),
+        }
+    }
+}
 
 /// What a clipboard holds.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Held {
     /// Nothing at all, as after the computer started.
     Nothing,
-    /// Something without plain text, such as a picture.
+    /// Something without shareable text or a picture, such as files.
     Other,
-    /// Plain text without a secret mark.
-    Text(String),
-    /// A marked copy, with its text only if requested.
+    /// Unmarked text or picture within [`MAX_BYTES`] and [`MAX_PIXELS`].
+    Content(Content),
+    /// A marked copy, with its short plain text only if requested.
     Secret(Option<String>),
-    /// The start of a longer text, for a truncated reply to a KVM.
-    TooLarge(String),
+    /// A copy that exceeds [`MAX_BYTES`] or [`MAX_PIXELS`].
+    TooLarge,
 }
 
 /// Why the clipboard could not be used.
@@ -60,6 +122,9 @@ pub enum Error {
     /// What it holds is not what it says.
     #[error("the content is damaged")]
     Damaged,
+    /// The content exceeds [`MAX_BYTES`] or [`MAX_PIXELS`].
+    #[error("the content is too large")]
+    TooLarge,
     /// The connection to the desktop failed.
     #[error("the connection to the desktop failed")]
     Desktop(#[source] Box<dyn std::error::Error + Send + Sync>),
@@ -85,6 +150,15 @@ impl Clipboard {
         })
     }
 
+    /// Inspects what the clipboard offers from its formats alone, without reading any content.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] when the formats or secret marks cannot be inspected.
+    pub fn peek(&mut self) -> Result<Offered, Error> {
+        self.reader.peek()
+    }
+
     /// Returns what the clipboard holds, of a secret only that there is one, unless `secrets` are wanted too.
     ///
     /// # Errors
@@ -101,6 +175,33 @@ impl Clipboard {
     /// Returns [`Error`] when the desktop refuses the write.
     pub fn copy(&mut self, text: &str) -> Result<(), Error> {
         self.writer.set_text(text)?;
+        Ok(())
+    }
+
+    /// Puts plain text, formatted text, or a PNG picture on the clipboard.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TooLarge`] if `content` exceeds [`MAX_BYTES`] or [`MAX_PIXELS`],
+    /// [`Error::Damaged`] if a PNG cannot be decoded, or [`Error::Clipboard`] if the desktop
+    /// refuses the write.
+    pub fn copy_content(&mut self, content: &Content) -> Result<(), Error> {
+        check_content_size(content)?;
+        match content {
+            Content::Text {
+                plain,
+                html: Some(html),
+            } if !html.is_empty() => {
+                self.writer.set_html(html, Some(plain))?;
+            }
+            Content::Text { plain, .. } => {
+                self.writer.set_text(plain)?;
+            }
+            Content::Image(png) => {
+                let image = picture::decode_png(png)?;
+                self.writer.set_image(image)?;
+            }
+        }
         Ok(())
     }
 
@@ -144,23 +245,65 @@ impl Changes {
     }
 }
 
-fn classify(plain: Option<String>, marked: bool) -> Held {
-    let text = plain.filter(|text| !text.is_empty());
-    if marked {
-        return Held::Secret(text.filter(|text| text.len() <= LARGEST_TEXT));
+fn check_content_size(content: &Content) -> Result<(), Error> {
+    if content.byte_len() > MAX_BYTES {
+        return Err(Error::TooLarge);
     }
-    match text {
-        Some(mut text) if text.len() > LARGEST_TEXT => {
-            text.truncate(text.floor_char_boundary(LARGEST_TEXT));
-            Held::TooLarge(text)
-        }
-        Some(text) => Held::Text(text),
-        None => Held::Other,
+    Ok(())
+}
+
+/// Classifies a copy carrying a secret mark, keeping only short plain text when requested.
+fn classify_secret(plain: Option<String>) -> Held {
+    Held::Secret(plain.filter(|text| !text.is_empty() && text.len() <= LARGEST_SECRET))
+}
+
+/// Classifies unmarked text, dropping empty or oversized HTML while keeping plain text.
+fn classify_text(plain: Option<String>, html: Option<String>) -> Option<Held> {
+    let plain = plain.filter(|text| !text.is_empty())?;
+    if plain.len() > MAX_BYTES {
+        return Some(Held::TooLarge);
+    }
+    let html = html.filter(|html| !html.is_empty() && plain.len() + html.len() <= MAX_BYTES);
+    Some(Held::Content(Content::Text { plain, html }))
+}
+
+/// Turns a PNG validation or encoding result into a [`Held`] outcome.
+fn png_held(png: Result<Png, Error>) -> Result<Held, Error> {
+    match png {
+        Ok(png) => Ok(Held::Content(Content::Image(png))),
+        Err(Error::TooLarge) => Ok(Held::TooLarge),
+        Err(err) => Err(err),
     }
 }
 
+/// Decodes `text/html` bytes from UTF-8 (with optional BOM) or UTF-16LE/BE with BOM.
+#[cfg(any(target_os = "linux", test))]
+fn decode_html(bytes: &[u8]) -> Option<String> {
+    let decoded = if let Some(rest) = bytes.strip_prefix(&[0xff, 0xfe]) {
+        decode_utf16(rest, u16::from_le_bytes)?
+    } else if let Some(rest) = bytes.strip_prefix(&[0xfe, 0xff]) {
+        decode_utf16(rest, u16::from_be_bytes)?
+    } else {
+        let rest = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+        std::str::from_utf8(rest).ok()?.to_owned()
+    };
+    let trimmed = decoded.trim_end_matches('\0');
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn decode_utf16(bytes: &[u8], from_bytes: fn([u8; 2]) -> u16) -> Option<String> {
+    let (chunks, remainder) = bytes.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    char::decode_utf16(chunks.iter().copied().map(from_bytes))
+        .collect::<Result<String, _>>()
+        .ok()
+}
+
 /// Returns `None` for what `arboard` finds in no form that it knows.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "macos", windows))]
 fn if_there<T>(read: Result<T, arboard::Error>) -> Result<Option<T>, Error> {
     match read {
         Err(arboard::Error::ContentNotAvailable) => Ok(None),
@@ -174,22 +317,94 @@ mod tests {
     use googletest::prelude::*;
 
     #[gtest]
-    fn only_unmarked_text_can_be_shared_automatically() {
-        let text = || Some("text".to_owned());
+    fn text_and_secret_classification_enforces_limits() {
+        // Unmarked plain text and longer text up to MAX_BYTES
+        let plain = || Some("text".to_owned());
         expect_that!(
-            classify(text(), false) == Held::Text("text".into()),
+            classify_text(plain(), None) == Some(Held::Content(Content::plain("text"))),
             eq(true)
         );
-        expect_that!(classify(text(), true) == Held::Secret(text()), eq(true));
-        let long = || Some("a".repeat(LARGEST_TEXT + 1));
-        expect_that!(classify(long(), true) == Held::Secret(None), eq(true));
-        let long = Some("€".repeat(LARGEST_TEXT / 3 + 1));
+        let long = "a".repeat(LARGEST_SECRET + 1024);
         expect_that!(
-            matches!(classify(long, false), Held::TooLarge(part) if part.len() == LARGEST_TEXT - 1),
+            classify_text(Some(long.clone()), None) == Some(Held::Content(Content::plain(long))),
+            eq(true)
+        );
+
+        // Formatted text carries both plain and HTML; oversized HTML drops HTML and keeps plain
+        expect_that!(
+            classify_text(plain(), Some("<b>text</b>".into()))
+                == Some(Held::Content(Content::Text {
+                    plain: "text".into(),
+                    html: Some("<b>text</b>".into()),
+                })),
+            eq(true)
+        );
+        let huge_html = "b".repeat(MAX_BYTES);
+        expect_that!(
+            classify_text(plain(), Some(huge_html))
+                == Some(Held::Content(Content::Text {
+                    plain: "text".into(),
+                    html: None,
+                })),
+            eq(true)
+        );
+        expect_that!(
+            classify_text(plain(), Some(String::new()))
+                == Some(Held::Content(Content::Text {
+                    plain: "text".into(),
+                    html: None,
+                })),
+            eq(true)
+        );
+
+        // Plain text above MAX_BYTES is too large; empty plain falls through
+        expect_that!(
+            classify_text(Some("a".repeat(MAX_BYTES + 1)), None) == Some(Held::TooLarge),
             eq(true)
         );
         for empty in [None, Some(String::new())] {
-            expect_that!(classify(empty, false) == Held::Other, eq(true));
+            expect_that!(
+                classify_text(empty, Some("<b>x</b>".into())).is_none(),
+                eq(true)
+            );
         }
+
+        // Marked copies stay secrets and cap revealed plain text at 64 KiB
+        expect_that!(classify_secret(plain()) == Held::Secret(plain()), eq(true));
+        expect_that!(
+            classify_secret(Some(String::new())) == Held::Secret(None),
+            eq(true)
+        );
+        expect_that!(
+            classify_secret(Some("a".repeat(LARGEST_SECRET + 1))) == Held::Secret(None),
+            eq(true)
+        );
+    }
+
+    #[gtest]
+    fn html_decoding_supports_utf8_and_utf16_boms() {
+        expect_that!(decode_html(b"<b>hi</b>"), some(eq("<b>hi</b>")));
+        expect_that!(
+            decode_html(b"\xef\xbb\xbf<p>ok</p>\0"),
+            some(eq("<p>ok</p>"))
+        );
+
+        let mut le = vec![0xff, 0xfe];
+        for unit in "<b>é</b>\0".encode_utf16() {
+            le.extend_from_slice(&unit.to_le_bytes());
+        }
+        expect_that!(decode_html(&le), some(eq("<b>é</b>")));
+
+        let mut be = vec![0xfe, 0xff];
+        for unit in "<i>ok</i>".encode_utf16() {
+            be.extend_from_slice(&unit.to_be_bytes());
+        }
+        expect_that!(decode_html(&be), some(eq("<i>ok</i>")));
+
+        // Malformed UTF-8, odd-length UTF-16, or empty input are rejected
+        expect_that!(decode_html(&[0xff]), none());
+        expect_that!(decode_html(&[0xff, 0xfe, b'a']), none());
+        expect_that!(decode_html(b""), none());
+        expect_that!(decode_html(b"\0"), none());
     }
 }

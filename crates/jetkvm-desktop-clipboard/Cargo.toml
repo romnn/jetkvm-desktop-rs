@@ -12,7 +12,8 @@ publish = false
 rust-version = "1.92"
 
 [dependencies]
-arboard = { version = "3.6.1", default-features = false, features = ["wayland-data-control"] }
+arboard = { version = "3.7.0", default-features = false, features = ["image-data", "wayland-data-control"] }
+png = "0.18.1"
 thiserror = "2.0.21"
 
 [lints]
@@ -30,7 +31,19 @@ x11rb = { version = "0.13.2", features = ["xfixes"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.4"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSPasteboard"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "NSBitmapImageRep",
+  "NSImageRep",
+  "NSPasteboard",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "NSArray",
+  "NSData",
+  "NSEnumerator",
+  "NSString",
+] }
 
 [target.'cfg(windows)'.dependencies]
 clipboard-win = "5.4.1"

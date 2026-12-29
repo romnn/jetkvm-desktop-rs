@@ -16,9 +16,9 @@ use wayland_client::protocol::wl_data_source::WlDataSource;
 use wayland_client::protocol::wl_keyboard;
 use wayland_client::{Connection, Dispatch, Proxy as _, QueueHandle};
 
-use super::wayland::{PLAIN, Transfer, offered};
-use super::{PATIENCE, desktop};
-use crate::{Error, Held, Version};
+use super::wayland::{PLAIN, Transfer, classify_types, offered};
+use super::{HTML, PATIENCE, PNG, desktop};
+use crate::{Content, Error, Held, Offered, Version, check_content_size};
 
 /// Access to the selection from outside the Wayland event thread.
 #[derive(Clone)]
@@ -27,23 +27,53 @@ pub struct Clipboard {
     sync: Arc<OnceLock<SendRequest>>,
 }
 
-type SendRequest = Box<dyn Fn(Request) -> Result<(), Error> + Send + Sync>;
-type Reply = Result<Option<Transfer<PipeReader>>, Error>;
+/// Content offered by a `WlDataSource` on the window's Wayland connection.
+#[derive(Clone)]
+pub struct Source(Arc<Content>);
 
-/// A clipboard call runs after the selection events that preceded it.
-pub struct Request {
-    action: Action,
-    reply: SyncSender<Reply>,
+impl Source {
+    /// Returns the bytes to write for `mime_type`, or `None` if this offer does not serve it.
+    #[must_use]
+    pub fn bytes(&self, mime_type: &str) -> Option<&[u8]> {
+        let Self(content) = self;
+        match content.as_ref() {
+            Content::Text { plain, html } => {
+                if mime_type.eq_ignore_ascii_case(HTML) {
+                    return html
+                        .as_deref()
+                        .filter(|html| !html.is_empty())
+                        .map(str::as_bytes);
+                }
+                PLAIN
+                    .iter()
+                    .any(|format| mime_type.eq_ignore_ascii_case(format))
+                    .then_some(plain.as_bytes())
+            }
+            Content::Image(png) => mime_type
+                .eq_ignore_ascii_case(PNG)
+                .then_some(png.as_bytes()),
+        }
+    }
 }
 
+type SendRequest = Box<dyn Fn(Request) -> Result<(), Error> + Send + Sync>;
+
+/// A clipboard call runs after the selection events that preceded it.
+pub struct Request(Action);
+
 enum Action {
+    Peek {
+        reply: SyncSender<Result<Offered, Error>>,
+    },
     Read {
         secrets: bool,
+        reply: SyncSender<Result<Option<Transfer<PipeReader>>, Error>>,
     },
     Copy {
-        text: Arc<str>,
+        content: Arc<Content>,
         version: Version,
         until: Instant,
+        reply: SyncSender<Result<(), Error>>,
     },
 }
 
@@ -120,20 +150,32 @@ impl Clipboard {
         *self.version.lock()
     }
 
-    fn call(&self, action: Action) -> Reply {
+    fn call<T>(
+        &self,
+        build: impl FnOnce(SyncSender<Result<T, Error>>) -> Action,
+    ) -> Result<T, Error> {
         let (reply, result) = mpsc::sync_channel(1);
         let sync = self.sync.get().ok_or(Error::Changed)?;
-        sync(Request { action, reply })?;
+        sync(Request(build(reply)))?;
         result.recv_timeout(PATIENCE).map_err(|_| Error::Silent)?
+    }
+
+    /// Inspects the focused window's offer without opening a pipe.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] if focus left or the Wayland thread did not answer in time.
+    pub fn peek(&self) -> Result<Offered, Error> {
+        self.call(|reply| Action::Peek { reply })
     }
 
     /// Reads the focused window's offer with the same limits and marks as data control.
     ///
     /// # Errors
     ///
-    /// Returns [`Error`] if focus left or the owner failed to supply its text.
+    /// Returns [`Error`] if focus left or the owner failed to supply its content.
     pub fn read(&self, secrets: bool) -> Result<Held, Error> {
-        match self.call(Action::Read { secrets })? {
+        match self.call(|reply| Action::Read { secrets, reply })? {
             Some(transfer) => transfer.finish(),
             None => Ok(Held::Nothing),
         }
@@ -146,12 +188,25 @@ impl Clipboard {
     ///
     /// Returns [`Error`] if the keyboard has not arrived or a newer selection intervened.
     pub fn copy(&self, text: &str, version: Version) -> Result<(), Error> {
-        self.call(Action::Copy {
-            text: text.into(),
+        self.copy_content(&Content::plain(text), version)
+    }
+
+    /// Offers plain text, formatted text, or a PNG picture on the window's selection.
+    /// Wayland does not say whether the compositor accepted the offer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TooLarge`] if `content` exceeds the byte limit, or [`Error::Changed`] if
+    /// the keyboard has not arrived or a newer selection intervened.
+    pub fn copy_content(&self, content: &Content, version: Version) -> Result<(), Error> {
+        check_content_size(content)?;
+        let content = Arc::new(content.clone());
+        self.call(|reply| Action::Copy {
+            content,
             version,
             until: Instant::now() + PATIENCE,
-        })?;
-        Ok(())
+            reply,
+        })
     }
 }
 
@@ -210,47 +265,68 @@ impl Selection {
         }
     }
 
-    /// Takes the pipe now so the offer can be replaced while its owner writes.
+    /// Takes the pipes now so the offer can be replaced while its owner writes.
     pub fn answer<D>(&mut self, request: &Request, queue: &QueueHandle<D>)
     where
-        D: Dispatch<WlDataSource, Arc<str>> + 'static,
+        D: Dispatch<WlDataSource, Source> + 'static,
     {
-        let result = match &request.action {
-            Action::Read { secrets } => self.receive(*secrets),
+        let Request(action) = request;
+        match action {
+            Action::Peek { reply } => {
+                let result = self.peek();
+                // The caller may already have timed out.
+                drop(reply.send(result));
+            }
+            Action::Read { secrets, reply } => {
+                let result = self.receive(*secrets);
+                // The paste may already have expired.
+                drop(reply.send(result));
+            }
             Action::Copy {
-                text,
+                content,
                 version,
                 until,
+                reply,
             } => {
-                if let Some(serial) = self.serial
+                let result = if let Some(serial) = self.serial
                     && self.clipboard.version() == *version
                     && Instant::now() < *until
                 {
-                    let source = self.manager.create_data_source(queue, Arc::clone(text));
-                    for format in PLAIN {
-                        source.offer(format.to_owned());
-                    }
+                    let source = self
+                        .manager
+                        .create_data_source(queue, Source(Arc::clone(content)));
+                    offer_formats(&source, content);
                     self.device.set_selection(Some(&source), serial);
                     // A compositor that ignored the last request may never cancel its source.
                     if let Some(old) = self.source.replace(source) {
                         old.destroy();
                     }
-                    Ok(None)
+                    Ok(())
                 } else {
                     Err(Error::Changed)
-                }
+                };
+                // The caller may already have timed out.
+                drop(reply.send(result));
             }
-        };
-        // The paste may already have expired.
-        drop(request.reply.send(result));
+        }
     }
 
-    /// Releases the text once another application owns the clipboard.
+    /// Releases the offered content once another application owns the clipboard.
     pub fn cancelled(&mut self, source: &WlDataSource) {
         if self.source.as_ref() == Some(source) {
             self.source = None;
             source.destroy();
         }
+    }
+
+    fn peek(&self) -> Result<Offered, Error> {
+        if matches!(self.focus, Focus::Away | Focus::Offered) {
+            return Err(Error::Changed);
+        }
+        if self.offer.is_none() {
+            return Ok(Offered::Nothing);
+        }
+        Ok(classify_types(&self.types))
     }
 
     fn receive(&self, secrets: bool) -> Result<Option<Transfer<PipeReader>>, Error> {
@@ -269,9 +345,26 @@ impl Selection {
     }
 }
 
+fn offer_formats(source: &WlDataSource, content: &Content) {
+    match content {
+        Content::Text { html, .. } => {
+            for format in PLAIN {
+                source.offer(format.to_owned());
+            }
+            if html.as_deref().is_some_and(|html| !html.is_empty()) {
+                source.offer(HTML.to_owned());
+            }
+        }
+        Content::Image(_) => {
+            source.offer(PNG.to_owned());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Png;
     use googletest::prelude::*;
     use std::os::unix::net::UnixStream;
     use wayland_client::protocol::wl_registry::WlRegistry;
@@ -286,16 +379,31 @@ mod tests {
     delegate_noop!(Desktop: WlDataDeviceManager);
     delegate_noop!(Desktop: ignore WlDataDevice);
 
-    impl Dispatch<WlDataSource, Arc<str>> for Desktop {
+    impl Dispatch<WlDataSource, Source> for Desktop {
         fn event(
             _: &mut Self,
             _: &WlDataSource,
-            _: <WlDataSource as Proxy>::Event,
-            _: &Arc<str>,
+            event: <WlDataSource as Proxy>::Event,
+            offered: &Source,
             _: &Connection,
             _: &QueueHandle<Self>,
         ) {
+            if let wayland_client::protocol::wl_data_source::Event::Send { mime_type, fd } = event {
+                let _ = (offered.bytes(&mime_type), fd);
+            }
         }
+    }
+
+    fn tiny_png() -> Png {
+        let mut out = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut out, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[10, 20, 30, 255]).unwrap();
+        }
+        Png::from_bytes(out).unwrap()
     }
 
     /// A private socket keeps even the requests to set the selection off the real desktop.
@@ -332,6 +440,7 @@ mod tests {
         selection.select(None, Vec::new());
         selection.keyboard(&enter(1), &connection, &queue);
         expect_that!(clipboard.version().copies, eq(0));
+        expect_that!(selection.peek()?, eq(Offered::Nothing));
         expect_that!(selection.receive(false)?.is_none(), eq(true));
 
         let initial = clipboard.version();
@@ -340,6 +449,7 @@ mod tests {
             Some(offer),
             vec![super::super::MARK.into(), "text/plain".into()],
         );
+        expect_that!(selection.peek()?, eq(Offered::Secret));
         let held = selection.receive(false)?.unwrap().finish()?;
         expect_that!(held == Held::Secret(None), eq(true));
         expect_that!(clipboard.version().copies, eq(1));
@@ -352,24 +462,36 @@ mod tests {
             matches!(selection.receive(false), Err(Error::Changed)),
             eq(true)
         );
+        expect_that!(matches!(selection.peek(), Err(Error::Changed)), eq(true));
 
-        let copy = |selection: &mut Selection, version| {
+        let copy = |selection: &mut Selection, content: Content, version| {
             let (reply, result) = mpsc::sync_channel(1);
             let action = Action::Copy {
-                text: "example".into(),
+                content: Arc::new(content),
                 version,
                 until: Instant::now() + PATIENCE,
+                reply,
             };
-            selection.answer(&Request { action, reply }, &queue);
+            selection.answer(&Request(action), &queue);
             result.try_recv().unwrap()
         };
         expect_that!(
-            matches!(copy(&mut selection, initial), Err(Error::Changed)),
+            matches!(
+                copy(&mut selection, Content::plain("example"), initial),
+                Err(Error::Changed)
+            ),
             eq(true)
         );
         expect_that!(selection.source.is_none(), eq(true));
         let pending = clipboard.version();
-        expect_that!(copy(&mut selection, pending)?.is_none(), eq(true));
+        copy(
+            &mut selection,
+            Content::Text {
+                plain: "example".into(),
+                html: Some("<b>example</b>".into()),
+            },
+            pending,
+        )?;
         let source = selection.source.clone().unwrap();
         selection.cancelled(&source);
         expect_that!(selection.source.is_none(), eq(true));
@@ -381,7 +503,10 @@ mod tests {
 
         // A delayed reply cannot overwrite the offer that arrived with focus.
         expect_that!(
-            matches!(copy(&mut selection, pending), Err(Error::Changed)),
+            matches!(
+                copy(&mut selection, Content::plain("example"), pending),
+                Err(Error::Changed)
+            ),
             eq(true)
         );
         let returned = clipboard.version();
@@ -399,10 +524,42 @@ mod tests {
             expect_that!(clipboard.version(), eq(returned));
         }
 
+        // Rich offers report their formats through peek without reading.
+        let offer = WlDataOffer::inert(connection.backend().downgrade());
+        selection.select(Some(offer), vec!["image/png".into()]);
+        expect_that!(selection.peek()?, eq(Offered::Image));
+        copy(
+            &mut selection,
+            Content::Image(tiny_png()),
+            clipboard.version(),
+        )?;
+        expect_that!(selection.source.is_some(), eq(true));
+
         // An explicit empty selection is a change even after a transition with no offer.
         selection.select(None, Vec::new());
         expect_that!(selection.receive(false)?.is_none(), eq(true));
-        expect_that!(clipboard.version().copies, eq(2));
+        expect_that!(clipboard.version().copies, eq(3));
         Ok(())
+    }
+
+    #[gtest]
+    fn source_serves_only_matching_mime_types() {
+        fn assert_send_sync<T: Send + Sync + 'static>() {}
+        assert_send_sync::<Source>();
+
+        let formatted = Source(Arc::new(Content::Text {
+            plain: "hi".into(),
+            html: Some("<b>hi</b>".into()),
+        }));
+        expect_that!(formatted.bytes("text/plain;charset=utf-8"), some(eq(b"hi")));
+        expect_that!(formatted.bytes("UTF8_STRING"), some(eq(b"hi")));
+        expect_that!(formatted.bytes("text/html"), some(eq(b"<b>hi</b>")));
+        expect_that!(formatted.bytes("image/png"), none());
+
+        let png = tiny_png();
+        let expected = png.as_bytes().to_vec();
+        let picture = Source(Arc::new(Content::Image(png)));
+        expect_that!(picture.bytes("image/png"), some(eq(expected.as_slice())));
+        expect_that!(picture.bytes("text/plain"), none());
     }
 }

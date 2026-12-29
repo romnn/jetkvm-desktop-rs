@@ -1,15 +1,25 @@
 //! The pasteboard change count tells us if `arboard` read the copy we checked.
 
 use objc2::rc::autoreleasepool;
-use objc2_app_kit::NSPasteboard;
+use objc2_app_kit::{NSBitmapImageRep, NSPasteboard};
+use objc2_foundation::NSString;
 
-use crate::{Error, Held, classify, if_there};
+use crate::{
+    Error, Held, MAX_BYTES, Offered, Png, classify_secret, classify_text, if_there, picture,
+    png_held,
+};
 
 /// The common secret mark and the one from 1Password, listed at <https://nspasteboard.org>.
 const MARKS: [&str; 2] = [
     "org.nspasteboard.ConcealedType",
     "com.agilebits.onepassword",
 ];
+
+const PLAIN: [&str; 2] = ["public.utf8-plain-text", "NSStringPboardType"];
+const HTML: &str = "public.html";
+const PNG: &str = "public.png";
+const TIFF: &str = "public.tiff";
+const FILES: [&str; 2] = ["public.file-url", "NSFilenamesPboardType"];
 
 pub struct Reader;
 
@@ -20,6 +30,14 @@ impl Reader {
     )]
     pub fn open() -> Result<Self, Error> {
         Ok(Self)
+    }
+
+    #[expect(
+        clippy::unused_self,
+        reason = "other systems have something to inspect with"
+    )]
+    pub fn peek(&self) -> Result<Offered, Error> {
+        autoreleasepool(|_| peek_pasteboard())
     }
 
     #[expect(
@@ -40,6 +58,39 @@ impl Reader {
     }
 }
 
+fn peek_pasteboard() -> Result<Offered, Error> {
+    let pasteboard = NSPasteboard::generalPasteboard();
+    let types = pasteboard.types().ok_or(Error::Unmarked)?;
+    if types.is_empty() {
+        return Ok(Offered::Nothing);
+    }
+    let listed: Vec<String> = types.iter().map(|listed| listed.to_string()).collect();
+    Ok(classify_types(&listed))
+}
+
+fn classify_types(types: &[String]) -> Offered {
+    if types.iter().any(|listed| MARKS.contains(&listed.as_str())) {
+        return Offered::Secret;
+    }
+    if has_plain(types) {
+        return Offered::Text {
+            html: types.iter().any(|listed| listed == HTML),
+        };
+    }
+    if !has_files(types) && types.iter().any(|listed| listed == PNG || listed == TIFF) {
+        return Offered::Image;
+    }
+    Offered::Other
+}
+
+fn has_plain(types: &[String]) -> bool {
+    types.iter().any(|listed| PLAIN.contains(&listed.as_str()))
+}
+
+fn has_files(types: &[String]) -> bool {
+    types.iter().any(|listed| FILES.contains(&listed.as_str()))
+}
+
 fn held(clipboard: &mut arboard::Clipboard, secrets: bool) -> Result<Held, Error> {
     let pasteboard = NSPasteboard::generalPasteboard();
     let before = pasteboard.changeCount();
@@ -47,17 +98,90 @@ fn held(clipboard: &mut arboard::Clipboard, secrets: bool) -> Result<Held, Error
     if types.is_empty() {
         return Ok(Held::Nothing);
     }
-    let is_marked = types
-        .iter()
-        .any(|listed| MARKS.contains(&listed.to_string().as_str()));
-    if is_marked && !secrets {
-        return Ok(Held::Secret(None));
+    let listed: Vec<String> = types.iter().map(|listed| listed.to_string()).collect();
+    let is_marked = listed.iter().any(|listed| MARKS.contains(&listed.as_str()));
+    if is_marked {
+        if !secrets || !has_plain(&listed) {
+            return Ok(Held::Secret(None));
+        }
+        let plain = if_there(clipboard.get_text());
+        if pasteboard.changeCount() != before {
+            return Err(Error::Changed);
+        }
+        return Ok(classify_secret(plain?));
     }
-    let plain = if_there(clipboard.get_text())?;
-    if pasteboard.changeCount() != before {
-        return Err(Error::Changed);
+    if has_plain(&listed) {
+        let plain = if_there(clipboard.get_text());
+        if pasteboard.changeCount() != before {
+            return Err(Error::Changed);
+        }
+        if let Some(plain) = plain?.filter(|text| !text.is_empty()) {
+            if plain.len() > MAX_BYTES {
+                return Ok(Held::TooLarge);
+            }
+            let html = if listed.iter().any(|listed| listed == HTML) && plain.len() < MAX_BYTES {
+                let html = clipboard.get().html();
+                if pasteboard.changeCount() != before {
+                    return Err(Error::Changed);
+                }
+                html.ok()
+            } else {
+                None
+            };
+            return Ok(classify_text(Some(plain), html).unwrap_or(Held::Other));
+        }
     }
-    Ok(classify(plain, is_marked))
+    if !has_files(&listed) {
+        if listed.iter().any(|listed| listed == PNG) {
+            let data = pasteboard.dataForType(&NSString::from_str(PNG));
+            if pasteboard.changeCount() != before {
+                return Err(Error::Changed);
+            }
+            if let Some(data) = data {
+                if data.len() > MAX_BYTES {
+                    return Ok(Held::TooLarge);
+                }
+                let bytes = data.to_vec();
+                if pasteboard.changeCount() != before {
+                    return Err(Error::Changed);
+                }
+                return png_held(Png::from_bytes(bytes));
+            }
+        }
+        if listed.iter().any(|listed| listed == TIFF) {
+            let data = pasteboard.dataForType(&NSString::from_str(TIFF));
+            if pasteboard.changeCount() != before {
+                return Err(Error::Changed);
+            }
+            if let Some(data) = data {
+                // Check header dimensions before `arboard` decodes pixels.
+                let rep = NSBitmapImageRep::imageRepWithData(&data).ok_or(Error::Damaged)?;
+                let (width, height) = (rep.pixelsWide(), rep.pixelsHigh());
+                if width <= 0 || height <= 0 {
+                    return Err(Error::Damaged);
+                }
+                let Ok(width) = u32::try_from(width) else {
+                    return Ok(Held::TooLarge);
+                };
+                let Ok(height) = u32::try_from(height) else {
+                    return Ok(Held::TooLarge);
+                };
+                match picture::check_dimensions(width, height) {
+                    Ok(()) => {}
+                    Err(Error::TooLarge) => return Ok(Held::TooLarge),
+                    Err(err) => return Err(err),
+                }
+                let image = if_there(clipboard.get_image());
+                if pasteboard.changeCount() != before {
+                    return Err(Error::Changed);
+                }
+                if let Some(image) = image? {
+                    return png_held(picture::encode_png(&image));
+                }
+            }
+        }
+    }
+    Ok(Held::Other)
 }
 
 /// The count of the pasteboard, which tells nobody of a change.
@@ -69,5 +193,42 @@ impl Changes {
     pub fn count(&self) -> u64 {
         let count = autoreleasepool(|_| NSPasteboard::generalPasteboard().changeCount());
         count.cast_unsigned() as u64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+
+    #[gtest]
+    fn macos_type_classification_follows_priority_and_secret_rules() {
+        let types = |list: &[&str]| list.iter().map(|&item| item.to_owned()).collect::<Vec<_>>();
+        expect_that!(
+            classify_types(&types(&[
+                "public.utf8-plain-text",
+                "public.html",
+                "public.png",
+                MARKS[0],
+            ])),
+            eq(Offered::Secret)
+        );
+        expect_that!(
+            classify_types(&types(&["public.tiff", MARKS[1]])),
+            eq(Offered::Secret)
+        );
+        expect_that!(
+            classify_types(&types(&[
+                "public.utf8-plain-text",
+                "public.html",
+                "public.tiff",
+            ])),
+            eq(Offered::Text { html: true })
+        );
+        expect_that!(classify_types(&types(&["public.png"])), eq(Offered::Image));
+        expect_that!(
+            classify_types(&types(&["public.file-url", "public.tiff"])),
+            eq(Offered::Other)
+        );
     }
 }

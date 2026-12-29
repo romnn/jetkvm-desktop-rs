@@ -5,7 +5,7 @@ use std::time::Duration;
 
 #[cfg(target_os = "linux")]
 use jetkvm_desktop_clipboard::window;
-use jetkvm_desktop_clipboard::{Changes, Clipboard, Error, Held as Read, Version};
+use jetkvm_desktop_clipboard::{Changes, Clipboard, Content, Error, Held as Read, Version};
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex, oneshot, watch};
 use tokio::task::block_in_place;
@@ -414,11 +414,12 @@ impl From<Read> for Held {
     fn from(held: Read) -> Self {
         match held {
             Read::Nothing => Held::Nothing,
-            Read::Other => Held::Other,
-            Read::Text(plain) => Held::Text(plain),
+            Read::Other | Read::Content(Content::Image(_)) => Held::Other,
+            Read::Content(Content::Text { plain, .. }) if plain.len() > 64 << 10 => Held::TooLarge,
+            Read::Content(Content::Text { plain, .. }) => Held::Text(plain),
             Read::Secret(Some(plain)) => Held::Secret(plain),
             Read::Secret(None) => Held::Withheld(None),
-            Read::TooLarge(_) => Held::TooLarge,
+            Read::TooLarge => Held::TooLarge,
         }
     }
 }
@@ -482,7 +483,7 @@ mod fields {
 
     use super::LocalClipboard;
     use egui::{Event, Key, accesskit};
-    use jetkvm_desktop_clipboard::{Held, window};
+    use jetkvm_desktop_clipboard::{Content, Held, window};
     use tokio::sync::oneshot;
 
     #[derive(Default)]
@@ -657,7 +658,9 @@ mod fields {
                 let held = window.read(true);
                 {
                     let send = send;
-                    if let Ok(Held::Text(text) | Held::Secret(Some(text))) = held
+                    if let Ok(
+                        Held::Content(Content::Text { plain: text, .. }) | Held::Secret(Some(text)),
+                    ) = held
                         && version == window.version()
                     {
                         let _ = send.send(text.replace("\r\n", "\n"));

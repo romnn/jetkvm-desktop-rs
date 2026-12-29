@@ -10,11 +10,26 @@ use wayland_client::{Connection, Dispatch, QueueHandle};
 use wl_clipboard_rs::paste::{ClipboardType, Seat};
 use wl_clipboard_rs::watch::{ClipboardEvent, Watcher};
 
-use super::{MARK, PATIENCE, Watch, desktop};
-use crate::{Error, Held, LARGEST_TEXT, classify};
+use super::{HTML, MARK, PATIENCE, PNG, URI_LIST, Watch, desktop};
+use crate::{
+    Error, Held, LARGEST_SECRET, MAX_BYTES, Offered, Png, classify_secret, classify_text,
+    decode_html, png_held,
+};
 
 /// The types of a plain text, the best first.
 pub(super) const PLAIN: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
+
+/// Inspects offered MIME types from the current offer without opening any pipe.
+pub fn peek(selection: ClipboardType) -> Result<Offered, Error> {
+    let mut watcher = watcher(selection)?;
+    // Its first event is what the clipboard holds now, and there is no waiting for another.
+    watcher.cancel_handle().cancel();
+    let event = watcher.next_event().map_err(desktop)?;
+    let Some(ClipboardEvent::Changed { mime_types, .. }) = event else {
+        return Ok(Offered::Nothing);
+    };
+    Ok(classify_types(&mime_types))
+}
 
 /// Takes one offer, which has the types and gives the content, so nothing can change in between.
 pub fn read(selection: ClipboardType, secrets: bool) -> Result<Held, Error> {
@@ -23,46 +38,147 @@ pub fn read(selection: ClipboardType, secrets: bool) -> Result<Held, Error> {
     watcher.cancel_handle().cancel();
     let event = watcher.next_event().map_err(desktop)?;
     let Some(ClipboardEvent::Changed {
-        mime_types: types,
+        mime_types,
         mut offer,
         ..
     }) = event
     else {
         return Ok(Held::Nothing);
     };
-    offered(&types, secrets, |format| {
-        offer.receive(format).map_err(desktop)
-    })?
-    .finish()
+    let deadline = Instant::now() + PATIENCE;
+    if mime_types.iter().any(|ty| ty == MARK) {
+        if !secrets {
+            return Ok(Held::Secret(None));
+        }
+        let plain = find_plain(&mime_types)
+            .map(|format| {
+                let mut pipe = offer.receive(format).map_err(desktop)?;
+                read_text(&mut pipe, LARGEST_SECRET, deadline)
+            })
+            .transpose()?;
+        return Ok(classify_secret(plain.and_then(BoundedText::into_string)));
+    }
+    if let Some(format) = find_plain(&mime_types) {
+        let mut pipe = offer.receive(format).map_err(desktop)?;
+        match read_text(&mut pipe, MAX_BYTES, deadline)? {
+            BoundedText::TooLarge => return Ok(Held::TooLarge),
+            BoundedText::Text(plain) if !plain.is_empty() => {
+                let remaining = MAX_BYTES - plain.len();
+                let html = find_mime(&mime_types, HTML)
+                    .filter(|_| remaining > 0)
+                    .and_then(|html_format| {
+                        let mut pipe = offer.receive(html_format).ok()?;
+                        // UTF-16 HTML can take twice as many raw bytes as its UTF-8 text.
+                        let limit = remaining.saturating_mul(2).min(MAX_BYTES);
+                        let bytes = read_from(&mut pipe, limit, deadline).ok()?;
+                        (bytes.len() <= limit)
+                            .then(|| decode_html(&bytes))
+                            .flatten()
+                    });
+                return Ok(classify_text(Some(plain), html).unwrap_or(Held::Other));
+            }
+            BoundedText::Text(_) => {}
+        }
+    }
+    if find_mime(&mime_types, URI_LIST).is_none()
+        && let Some(format) = find_mime(&mime_types, PNG)
+    {
+        let mut pipe = offer.receive(format).map_err(desktop)?;
+        let bytes = read_from(&mut pipe, MAX_BYTES, deadline)?;
+        if bytes.len() > MAX_BYTES {
+            return Ok(Held::TooLarge);
+        }
+        return png_held(Png::from_bytes(bytes));
+    }
+    Ok(Held::Other)
 }
 
-/// Both Wayland protocols must check the mark before asking the same offer for its text.
+/// Classifies advertised MIME types without reading any payload bytes.
+pub(super) fn classify_types(types: &[String]) -> Offered {
+    if types.iter().any(|offered| offered == MARK) {
+        return Offered::Secret;
+    }
+    if find_plain(types).is_some() {
+        return Offered::Text {
+            html: find_mime(types, HTML).is_some(),
+        };
+    }
+    if find_mime(types, PNG).is_some() && find_mime(types, URI_LIST).is_none() {
+        return Offered::Image;
+    }
+    Offered::Other
+}
+
+/// Both Wayland protocols must check the mark before asking the same offer for any data.
 pub(super) fn offered<P>(
     types: &[String],
     secrets: bool,
-    receive: impl FnOnce(&str) -> Result<P, Error>,
+    mut receive: impl FnMut(&str) -> Result<P, Error>,
 ) -> Result<Transfer<P>, Error> {
-    let marked = types.iter().any(|offered| offered == MARK);
-    let mut pipe = None;
-    if secrets || !marked {
-        let find = |wanted: &str| types.iter().find(|ty| ty.eq_ignore_ascii_case(wanted));
-        if let Some(format) = PLAIN.into_iter().find_map(find) {
-            pipe = Some(receive(format)?);
-        }
+    if types.iter().any(|offered| offered == MARK) {
+        let plain = if secrets {
+            find_plain(types).map(&mut receive).transpose()?
+        } else {
+            None
+        };
+        return Ok(Transfer::Secret(plain));
     }
-    Ok(Transfer { marked, pipe })
+    if let Some(plain_format) = find_plain(types) {
+        let plain = receive(plain_format)?;
+        let html = find_mime(types, HTML).map(&mut receive).transpose()?;
+        return Ok(Transfer::Text { plain, html });
+    }
+    if find_mime(types, URI_LIST).is_none()
+        && let Some(png_format) = find_mime(types, PNG)
+    {
+        return Ok(Transfer::Image(receive(png_format)?));
+    }
+    Ok(Transfer::Other)
 }
 
-/// The owner can take seconds to write, so only the reader waits for the pipe.
-pub(super) struct Transfer<P> {
-    marked: bool,
-    pipe: Option<P>,
+/// The owner can take seconds to write, so only the reader waits for the pipes.
+pub(super) enum Transfer<P> {
+    Secret(Option<P>),
+    Text { plain: P, html: Option<P> },
+    Image(P),
+    Other,
 }
 
 impl<P: Read + AsFd> Transfer<P> {
     pub(super) fn finish(self) -> Result<Held, Error> {
-        let plain = self.pipe.map(text).transpose()?;
-        Ok(classify(plain, self.marked))
+        let deadline = Instant::now() + PATIENCE;
+        match self {
+            Self::Secret(pipe) => {
+                let plain = pipe
+                    .map(|mut pipe| read_text(&mut pipe, LARGEST_SECRET, deadline))
+                    .transpose()?;
+                Ok(classify_secret(plain.and_then(BoundedText::into_string)))
+            }
+            Self::Text { mut plain, html } => match read_text(&mut plain, MAX_BYTES, deadline)? {
+                BoundedText::TooLarge => Ok(Held::TooLarge),
+                BoundedText::Text(plain) if plain.is_empty() => Ok(Held::Other),
+                BoundedText::Text(plain) => {
+                    let remaining = MAX_BYTES - plain.len();
+                    let html = html.filter(|_| remaining > 0).and_then(|mut pipe| {
+                        // UTF-16 HTML can take twice as many raw bytes as its UTF-8 text.
+                        let limit = remaining.saturating_mul(2).min(MAX_BYTES);
+                        let bytes = read_from(&mut pipe, limit, deadline).ok()?;
+                        (bytes.len() <= limit)
+                            .then(|| decode_html(&bytes))
+                            .flatten()
+                    });
+                    Ok(classify_text(Some(plain), html).unwrap_or(Held::Other))
+                }
+            },
+            Self::Image(mut pipe) => {
+                let bytes = read_from(&mut pipe, MAX_BYTES, deadline)?;
+                if bytes.len() > MAX_BYTES {
+                    return Ok(Held::TooLarge);
+                }
+                png_held(Png::from_bytes(bytes))
+            }
+            Self::Other => Ok(Held::Other),
+        }
     }
 }
 
@@ -85,18 +201,53 @@ fn watcher(selection: ClipboardType) -> Result<Watcher, Error> {
     Watcher::new(selection.into(), seat).map_err(desktop)
 }
 
-fn text(mut pipe: impl Read + AsFd) -> Result<String, Error> {
-    let bytes = read_from(&mut pipe, LARGEST_TEXT)?;
-    // One byte more than fits tells that it is too long, whichever character that cuts.
-    if bytes.len() > LARGEST_TEXT {
-        return Ok(String::from_utf8_lossy(&bytes).into_owned());
+fn find_mime<'a>(types: &'a [String], wanted: &str) -> Option<&'a str> {
+    types
+        .iter()
+        .find(|ty| ty.eq_ignore_ascii_case(wanted))
+        .map(String::as_str)
+}
+
+fn find_plain(types: &[String]) -> Option<&str> {
+    PLAIN
+        .into_iter()
+        .find_map(|wanted| find_mime(types, wanted))
+}
+
+enum BoundedText {
+    Text(String),
+    TooLarge,
+}
+
+impl BoundedText {
+    fn into_string(self) -> Option<String> {
+        match self {
+            Self::Text(text) => Some(text),
+            Self::TooLarge => None,
+        }
     }
-    String::from_utf8(bytes).map_err(|_| Error::Damaged)
+}
+
+fn read_text(
+    pipe: &mut (impl Read + AsFd),
+    most: usize,
+    deadline: Instant,
+) -> Result<BoundedText, Error> {
+    let bytes = read_from(pipe, most, deadline)?;
+    if bytes.len() > most {
+        return Ok(BoundedText::TooLarge);
+    }
+    String::from_utf8(bytes)
+        .map(BoundedText::Text)
+        .map_err(|_| Error::Damaged)
 }
 
 /// Reads up to `most` bytes, and one more if there are, as a program can write without end.
-fn read_from(pipe: &mut (impl Read + AsFd), most: usize) -> Result<Vec<u8>, Error> {
-    let deadline = Instant::now() + PATIENCE;
+fn read_from(
+    pipe: &mut (impl Read + AsFd),
+    most: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, Error> {
     let mut bytes = Vec::new();
     let mut part = vec![0; 64 << 10];
     while bytes.len() <= most {
@@ -195,26 +346,96 @@ impl Dispatch<wl_seat::WlSeat, ()> for Seats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Content;
     use googletest::prelude::*;
     use std::io::Write as _;
 
-    /// The mark can come last, after all the text formats.
+    fn tiny_png() -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut out, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[1, 2, 3, 255]).unwrap();
+        }
+        out
+    }
+
+    fn bomb_png_header() -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        out.extend_from_slice(&(13u32).to_be_bytes());
+        out.extend_from_slice(b"IHDR");
+        out.extend_from_slice(&100_000u32.to_be_bytes());
+        out.extend_from_slice(&100_000u32.to_be_bytes());
+        out.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut crc = u32::MAX;
+        for &byte in &out[12..] {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        out.extend_from_slice(&(!crc).to_be_bytes());
+        out
+    }
+
     #[gtest]
-    fn only_a_requested_secret_opens_a_pipe() -> googletest::Result<()> {
-        let types = ["text/plain", "text/plain;charset=UTF-8", MARK].map(str::to_owned);
+    fn peek_classification_follows_priority_and_secret_rules() {
+        let types = |list: &[&str]| list.iter().map(|&item| item.to_owned()).collect::<Vec<_>>();
+        expect_that!(
+            classify_types(&types(&["text/plain", "text/html", "image/png", MARK])),
+            eq(Offered::Secret)
+        );
+        expect_that!(
+            classify_types(&types(&["image/png", MARK])),
+            eq(Offered::Secret)
+        );
+        expect_that!(
+            classify_types(&types(&["text/plain", "image/png"])),
+            eq(Offered::Text { html: false })
+        );
+        expect_that!(
+            classify_types(&types(&["text/plain", "text/html", "image/png"])),
+            eq(Offered::Text { html: true })
+        );
+        expect_that!(classify_types(&types(&["image/png"])), eq(Offered::Image));
+        expect_that!(
+            classify_types(&types(&["text/uri-list", "image/png"])),
+            eq(Offered::Other)
+        );
+        expect_that!(
+            classify_types(&types(&["application/pdf"])),
+            eq(Offered::Other)
+        );
+    }
+
+    /// The mark can come last, after text, HTML and picture formats.
+    #[gtest]
+    fn only_a_requested_secret_opens_a_plain_pipe() -> googletest::Result<()> {
+        let types = [
+            "text/plain",
+            "text/plain;charset=UTF-8",
+            "text/html",
+            "image/png",
+            MARK,
+        ]
+        .map(str::to_owned);
         let no_pipe = |_: &str| Err::<std::io::PipeReader, _>(Error::Unmarked);
         let hidden = offered(&types, false, no_pipe)?.finish()?;
         expect_that!(hidden == Held::Secret(None), eq(true));
 
+        // Even with secrets requested, only the plain-text pipe is opened, never HTML or PNG.
         let copy = {
             let (reader, mut writer) = std::io::pipe()?;
+            let mut opened = Vec::new();
             let copy = offered(&types, true, |format| {
-                expect_that!(format, eq("text/plain;charset=UTF-8"));
-                Ok(reader)
+                opened.push(format.to_owned());
+                reader.try_clone().map_err(desktop)
             })?;
-            // A later offer cannot change the pending read or remove its mark.
-            let other = offered(&["image/png".into()], false, no_pipe)?.finish()?;
-            expect_that!(other == Held::Other, eq(true));
+            expect_that!(opened, elements_are![eq("text/plain;charset=UTF-8")]);
             writer.write_all(b"private")?;
             copy
         };
@@ -222,17 +443,130 @@ mod tests {
             copy.finish()? == Held::Secret(Some("private".into())),
             eq(true)
         );
+
+        // A secret picture never opens a pipe, even when secrets are requested.
+        let secret_image = ["image/png", MARK].map(str::to_owned);
+        let hidden = offered(&secret_image, true, no_pipe)?.finish()?;
+        expect_that!(hidden == Held::Secret(None), eq(true));
+
+        // A secret longer than 64 KiB never leaves the crate as text or as TooLarge.
+        let copy = {
+            let (reader, mut writer) = std::io::pipe()?;
+            let mut reader = Some(reader);
+            let copy = offered(&types, true, |_| reader.take().ok_or(Error::Unmarked))?;
+            let writer_thread = std::thread::spawn(move || {
+                let _ = writer.write_all(&vec![b's'; LARGEST_SECRET + 1024]);
+            });
+            let result = copy.finish()?;
+            writer_thread.join().unwrap();
+            result
+        };
+        expect_that!(copy == Held::Secret(None), eq(true));
+        Ok(())
+    }
+
+    /// Unmarked text longer than 64 KiB succeeds up to `MAX_BYTES`.
+    #[gtest]
+    fn longer_plain_text_passes_over_wayland_pipe() -> googletest::Result<()> {
+        let long = "x".repeat(LARGEST_SECRET + 4096);
+        let payload = long.as_bytes().to_vec();
+        let (reader, mut writer) = std::io::pipe()?;
+        let mut reader = Some(reader);
+        let copy = offered(&["text/plain".into()], false, |_| {
+            reader.take().ok_or(Error::Unmarked)
+        })?;
+        let writer_thread = std::thread::spawn(move || {
+            writer.write_all(&payload).unwrap();
+        });
+        let held = copy.finish()?;
+        writer_thread.join().unwrap();
+        expect_that!(held == Held::Content(Content::plain(long)), eq(true));
+        Ok(())
+    }
+
+    /// Unmarked formatted text reads plain text and HTML together, including UTF-16LE HTML.
+    #[gtest]
+    fn formatted_text_reads_plain_and_html_pipes() -> googletest::Result<()> {
+        let types = ["text/plain;charset=utf-8", "text/html"].map(str::to_owned);
+        let (plain_r, mut plain_w) = std::io::pipe()?;
+        let (html_r, mut html_w) = std::io::pipe()?;
+        let mut plain_r = Some(plain_r);
+        let mut html_r = Some(html_r);
+        let transfer = offered(&types, false, |format| match format {
+            "text/plain;charset=utf-8" => Ok(plain_r.take().unwrap()),
+            "text/html" => Ok(html_r.take().unwrap()),
+            _ => Err(Error::Unmarked),
+        })?;
+        plain_w.write_all(b"hello")?;
+        let mut utf16_html = vec![0xff, 0xfe];
+        for unit in "<b>hello</b>".encode_utf16() {
+            utf16_html.extend_from_slice(&unit.to_le_bytes());
+        }
+        html_w.write_all(&utf16_html)?;
+        let copy = {
+            let _close = (plain_w, html_w);
+            transfer
+        };
+        expect_that!(
+            copy.finish()?
+                == Held::Content(Content::Text {
+                    plain: "hello".into(),
+                    html: Some("<b>hello</b>".into()),
+                }),
+            eq(true)
+        );
+        Ok(())
+    }
+
+    /// Pictures validate PNG headers before allocating pixels and are ignored beside file lists.
+    #[gtest]
+    fn pictures_validate_headers_and_ignore_file_lists() -> googletest::Result<()> {
+        // File lists suppress icons offered alongside them without opening a pipe.
+        let no_pipe = |_: &str| Err::<std::io::PipeReader, _>(Error::Unmarked);
+        let files = ["text/uri-list", "image/png"].map(str::to_owned);
+        expect_that!(
+            offered(&files, false, no_pipe)?.finish()? == Held::Other,
+            eq(true)
+        );
+
+        // A valid PNG is returned untouched.
+        let png = tiny_png();
+        let copy = {
+            let (reader, mut writer) = std::io::pipe()?;
+            let mut reader = Some(reader);
+            let copy = offered(&["image/png".into()], false, |_| {
+                reader.take().ok_or(Error::Unmarked)
+            })?;
+            writer.write_all(&png)?;
+            copy
+        };
+        let expected = Held::Content(Content::Image(Png::from_bytes(png)?));
+        expect_that!(copy.finish()? == expected, eq(true));
+
+        // A PNG claiming huge dimensions is refused as too large.
+        let copy = {
+            let (reader, mut writer) = std::io::pipe()?;
+            let mut reader = Some(reader);
+            let copy = offered(&["image/png".into()], false, |_| {
+                reader.take().ok_or(Error::Unmarked)
+            })?;
+            writer.write_all(&bomb_png_header())?;
+            copy
+        };
+        expect_that!(copy.finish()? == Held::TooLarge, eq(true));
         Ok(())
     }
 
     #[gtest]
     fn invalid_text_is_never_pasted() -> googletest::Result<()> {
-        let reader = {
+        let mut reader = Some({
             let (reader, mut writer) = std::io::pipe()?;
             writer.write_all(&[0xff])?;
             reader
-        };
-        let copy = offered(&["text/plain".into()], false, |_| Ok(reader))?;
+        });
+        let copy = offered(&["text/plain".into()], false, |_| {
+            reader.take().ok_or(Error::Unmarked)
+        })?;
         expect_that!(matches!(copy.finish(), Err(Error::Damaged)), eq(true));
         Ok(())
     }
@@ -240,11 +574,15 @@ mod tests {
     /// A program that writes without end, or never, does not hold the read up.
     #[gtest]
     fn a_read_ends_whatever_the_program_does() {
+        let deadline = Instant::now() + PATIENCE;
         let endless = {
             let (mut reader, mut writer) = std::io::pipe().unwrap();
             let endless =
                 std::thread::spawn(move || while writer.write_all(&[b'a'; 4096]).is_ok() {});
-            expect_that!(read_from(&mut reader, 10_000).unwrap().len(), eq(10_001));
+            expect_that!(
+                read_from(&mut reader, 10_000, deadline).unwrap().len(),
+                eq(10_001)
+            );
             endless
         };
         endless.join().unwrap();
@@ -254,7 +592,7 @@ mod tests {
             writer.write_all(b"text").unwrap();
             reader
         };
-        expect_that!(read_from(&mut reader, 10).unwrap(), eq(b"text"));
+        expect_that!(read_from(&mut reader, 10, deadline).unwrap(), eq(b"text"));
     }
 
     /// Where a computer has several seats, every read is of the same one.
