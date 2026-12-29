@@ -41,8 +41,11 @@ jobs:
                   key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/jetkvm-desktop-ffmpeg-sys/build-ffmpeg.sh') }}
             - name: Install system libraries
               run: task deps:linux
+            # That of 28 December 2026 does not build asn1-rs 0.7.2, which the feature `fairplay` needs.
             - name: Install Rust nightly
-              uses: dtolnay/rust-toolchain@nightly
+              uses: dtolnay/rust-toolchain@master
+              with:
+                  toolchain: nightly-2026-12-27
             - name: Install Rust stable
               uses: dtolnay/rust-toolchain@stable
               with:
@@ -63,6 +66,8 @@ jobs:
               run: task audit
             - name: Check for unused dependencies
               run: task unused-dependencies
+              env:
+                  NIGHTLY: nightly-2026-12-27
             - name: Check the shared ast-grep rules
               run: task ast-grep:shared:check
             - name: Lint (all feature combinations × targets)
