@@ -46,7 +46,7 @@ use crate::cursor::Cursor;
 use crate::displays::Displays;
 use crate::drawing::Ended;
 use crate::graphics::{Canvas, Device, Devices};
-use crate::guard::Guard;
+use crate::guard::{self, Guard};
 use crate::guest::{self, ClipboardSync, FileDrop, Problem, Services, Transfer};
 use crate::hud::Hud;
 use crate::input::{Keys, Scroll, Stroke, mouse_button};
@@ -167,6 +167,8 @@ pub struct App {
     scroll: Scroll,
     keys: Keys,
     send_all_keys: bool,
+    follow_mouse: bool,
+    focus_follow: FocusFollow,
     keep_shortcuts: Vec<Shortcut>,
     /// This computer's clipboard, and what shares it with the target.
     local_clipboard: LocalClipboard,
@@ -217,6 +219,21 @@ pub struct App {
     /// The user's microphone, which is on only for the current session and while the side window is
     /// open.
     microphone: Microphone,
+}
+
+/// Tracks when a pointer move onto an unfocused full-screen picture asks for focus.
+#[derive(Default)]
+struct FocusFollow {
+    on_picture: bool,
+    moved: bool,
+    touched: bool,
+}
+
+impl FocusFollow {
+    fn reset(&mut self) {
+        self.on_picture = false;
+        self.moved = false;
+    }
 }
 
 /// What exists only while the window does.
@@ -562,6 +579,7 @@ impl App {
             tv,
             share_clipboard_passwords,
             send_all_keys,
+            follow_mouse,
             keep_shortcuts,
         } = preferences;
         let mut streaming = Tv::new(proxy.clone());
@@ -572,6 +590,8 @@ impl App {
             machine: Machine::default(),
             keys: Keys::default(),
             send_all_keys,
+            follow_mouse,
+            focus_follow: FocusFollow::default(),
             keep_shortcuts,
             clipboard: None,
             shares_secrets: share_clipboard_passwords,
@@ -659,6 +679,7 @@ impl App {
         self.keys.end_session();
         self.drag = Drag::default();
         self.touches.cancel();
+        self.focus_follow.reset();
         self.pointer_source = PointerSource::Mouse;
         self.scroll.reset();
         self.device_state = None;
@@ -1509,6 +1530,7 @@ impl App {
         if focused {
             self.keys.begin();
         } else {
+            self.focus_follow.reset();
             self.release_all();
             self.keys = Keys::default();
         }
@@ -1537,6 +1559,28 @@ impl App {
         } else if let Some(position) = self.view.as_ref().and_then(|view| view.facts.pointer) {
             self.wake_pointer(PointerSource::Mouse, position);
         }
+    }
+
+    fn follow_focus(&mut self, is_full: bool) {
+        let moved = std::mem::take(&mut self.focus_follow.moved);
+        let touched = std::mem::take(&mut self.focus_follow.touched);
+        if !moved || touched || self.touches.owns_pointer() {
+            return;
+        }
+        let Some(view) = &self.view else {
+            return;
+        };
+        let on_picture = !self.drag.is_over_panel(&view.egui, view.facts.pointer)
+            && self.picture_at_pointer().is_some();
+        if self.follow_mouse
+            && is_full
+            && !view.facts.is_focused
+            && !self.focus_follow.on_picture
+            && on_picture
+        {
+            guard::take_focus(&view.guard);
+        }
+        self.focus_follow.on_picture = on_picture;
     }
 
     fn wake_pointer(&mut self, source: PointerSource, position: PhysicalPosition<f64>) {
@@ -1680,6 +1724,7 @@ impl App {
         let changed_full_screen = view.facts.follow_viewer(is_full, event);
         if changed_full_screen {
             view.hint_until = None;
+            self.focus_follow.reset();
         }
         if changed_full_screen
             || matches!(
@@ -2979,6 +3024,8 @@ impl App {
         self.deliver_captured(None);
         let is_full = self.is_full();
         self.follow_window(is_full, None);
+        // X11 reports `CursorMoved` before `Touch(Started)`, so decide after the event batch.
+        self.follow_focus(is_full);
         let now = Instant::now();
         if self.frame_reports.due().is_some_and(|due| due <= now) {
             self.report_frames(now);
@@ -3314,6 +3361,9 @@ impl App {
         {
             return None;
         }
+        if matches!(event, WindowEvent::Touch(_)) {
+            self.focus_follow.touched = true;
+        }
         if !self.is_active() && is_input(&event) {
             return None;
         }
@@ -3353,11 +3403,15 @@ impl App {
             }
             WindowEvent::CursorMoved { .. } if !touch_owns_pointer => {
                 self.cursor.on_move();
+                self.focus_follow.moved = true;
                 if !over_panel && facts.is_focused {
                     self.on_pointer_move();
                 }
             }
-            WindowEvent::CursorLeft { .. } if !touch_owns_pointer => self.scroll.reset(),
+            WindowEvent::CursorLeft { .. } if !touch_owns_pointer => {
+                self.focus_follow.reset();
+                self.scroll.reset();
+            }
             WindowEvent::MouseInput { state, button, .. } if !touch_owns_pointer => {
                 let local_pointer = self.shown().is_some_and(|picture| picture.local_pointer);
                 if state == ElementState::Released

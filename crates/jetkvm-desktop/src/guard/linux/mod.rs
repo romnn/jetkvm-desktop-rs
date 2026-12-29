@@ -43,6 +43,12 @@ impl Guard {
         }
     }
 
+    pub fn take_focus(&self) {
+        if let Self::X11(guard) = self {
+            guard.take_focus();
+        }
+    }
+
     pub fn set(&mut self, on: bool, pointed_at: bool) {
         match self {
             // With the pointer elsewhere, the keyboard is wanted there too.

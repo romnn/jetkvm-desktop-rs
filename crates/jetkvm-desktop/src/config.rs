@@ -76,6 +76,8 @@ pub struct Settings {
     pub share_clipboard_passwords: Option<bool>,
     /// Whether the desktop also leaves its shortcuts to the viewer outside full screen.
     pub send_all_keys: Option<bool>,
+    /// Whether the keyboard follows the mouse between full-screen viewers.
+    pub follow_mouse: Option<bool>,
     /// The shortcuts to keep on this computer in either window size.
     pub keep_shortcuts: Option<Vec<Shortcut>>,
 }
@@ -108,6 +110,7 @@ impl Settings {
             side_window: self.side_window.or(other.side_window),
             tv: self.tv.or(other.tv),
             send_all_keys: self.send_all_keys.or(other.send_all_keys),
+            follow_mouse: self.follow_mouse.or(other.follow_mouse),
             keep_shortcuts: self.keep_shortcuts.or(other.keep_shortcuts),
             share_clipboard_passwords: self
                 .share_clipboard_passwords
@@ -1657,14 +1660,20 @@ mod tests {
     #[gtest]
     fn shortcuts_can_be_replaced_for_one_connection() -> eyre::Result<()> {
         let defaults = Contents::parse(r#"keep-shortcuts = ["Alt+D"]"#)?.settings;
-        let window = Contents::parse("send-all-keys = true")?
-            .settings
-            .or(defaults);
+        let window = Contents::parse(indoc! {"
+            send-all-keys = true
+            follow-mouse = false
+        "})?
+        .settings
+        .or(defaults);
         expect_that!(window.send_all_keys, some(eq(true)));
         expect_that!(window.keep_shortcuts.as_ref(), some(len(eq(1))));
         let cleared = Contents::parse("keep-shortcuts = []")?.settings.or(window);
         expect_that!(cleared.keep_shortcuts, some(is_empty()));
         expect_that!(cleared.send_all_keys, some(eq(true)));
+        expect_that!(cleared.follow_mouse, some(eq(false)));
+        let enabled = Contents::parse("follow-mouse = true")?.settings.or(cleared);
+        expect_that!(enabled.follow_mouse, some(eq(true)));
         expect_that!(
             Contents::parse(r#"keep-shortcuts = ["Alt+Oops"]"#).is_err(),
             eq(true)

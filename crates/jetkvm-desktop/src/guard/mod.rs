@@ -1,19 +1,28 @@
-//! Selects desktop shortcuts before the system acts on them (ADR 62).
+//! Selects desktop shortcuts before the system acts on them (ADR 62) and moves focus between
+//! full-screen viewers (ADR 84).
 
 cfg_select! {
     target_os = "linux" => {
         mod linux;
         pub use linux::Guard;
+
+        pub fn take_focus(guard: &Guard) {
+            guard.take_focus();
+        }
     }
     target_os = "macos" => {
         #[expect(unsafe_code, reason = "AppKit hands events over as pointers")]
         mod macos;
         pub use macos::Guard;
+
+        pub fn take_focus(_guard: &Guard) {}
     }
     windows => {
         #[expect(unsafe_code, reason = "the hook of the keyboard is a C interface")]
         mod windows;
         pub use windows::Guard;
+
+        pub fn take_focus(_guard: &Guard) {}
     }
 }
 
