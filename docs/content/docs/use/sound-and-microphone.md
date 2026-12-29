@@ -227,5 +227,4 @@ Your system has to allow it too:
 - **On Windows 11,** **Let desktop apps access your microphone** has to be on under **Settings → Privacy & security → Microphone**.
   On Windows 10 from version 1903 on, it is **Allow desktop apps to access your microphone** under **Settings → Privacy → Microphone**.
 
-When the viewer plays through local or Bluetooth speakers and records from a local or Bluetooth microphone, it cancels the echo of its own sound from your voice.
-A virtual input or output can already belong to an echo canceller, so the viewer leaves that processing to your system.
+In a call on speakers, the program there that makes the call cancels the echo, as it does on any computer.

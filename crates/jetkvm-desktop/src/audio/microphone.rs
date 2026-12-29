@@ -191,7 +191,7 @@ impl Microphone {
             return;
         };
         let session = session.clone();
-        let audio = Arc::clone(audio);
+        let claims = audio.microphone.subscribe();
         let Some(voice) = session.open_voice() else {
             return;
         };
@@ -200,7 +200,7 @@ impl Microphone {
         let window = self.window.clone();
         // Give the recording job time to close the device when leaving.
         tasks.spawn_to_its_end(async move {
-            let ended = job(&session, voice, audio, permission, open, window.clone()).await;
+            let ended = job(&session, voice, claims, permission, open, window.clone()).await;
             let problem = ended.err().map(|err| format!("{err:#}"));
             tracing::info!(problem = problem.as_deref(), "the microphone is off");
             window.tell(UserEvent::Microphone(News::Ended(problem)));
@@ -285,7 +285,7 @@ impl Microphone {
 async fn job<I: Input>(
     session: &Session,
     voice: Voice,
-    audio: Arc<SessionAudio>,
+    mut claims: watch::Receiver<MicrophoneClaim>,
     permission: impl Future<Output = eyre::Result<()>>,
     open: impl FnOnce(Sink, Guard) -> eyre::Result<Opened<I>> + Send + 'static,
     window: WindowProxy,
@@ -301,7 +301,6 @@ async fn job<I: Input>(
         Kind::Computer => Guard::Nothing,
         Kind::JetKvm => check_jetkvm(session).await?,
     };
-    let mut claims = audio.microphone.subscribe();
     let (enabled, mut sending) = watch::channel(None);
     let mut requested = None;
     let recorded = {
@@ -320,7 +319,7 @@ async fn job<I: Input>(
                 let recording = voice.clone();
                 let claims = claims.clone();
                 let mut device = tokio::task::spawn_blocking(move || {
-                    record(&recording, &audio, |sink| open(sink, guard), &window, |packet| {
+                    record(&recording, |sink| open(sink, guard), &window, |packet| {
                         if *sending.borrow() == Some(*claims.borrow()) {
                             recording.send(packet);
                         }
@@ -428,7 +427,6 @@ struct Opened<I> {
     name: String,
     /// Its samples per second.
     rate: u32,
-    physical: bool,
 }
 
 /// Opens the default microphone, which hands what it records to `sink`.
@@ -438,17 +436,12 @@ fn open(sink: Sink, guard: Guard) -> eyre::Result<Opened<system::Recording>> {
     let system = System::connect()?;
     let microphone = safety::select_microphone(system.default_microphone()?, guard)
         .map_err(|reason| eyre::eyre!(reason))?;
-    let Endpoint {
-        name,
-        rate,
-        hardware,
-        ..
-    } = microphone.endpoint();
+    let Endpoint { name, rate, .. } = microphone.endpoint();
+    let (name, rate) = (name.clone(), *rate);
     Ok(Opened {
         input: system.record(&microphone, sink)?,
-        name: name.clone(),
-        rate: *rate,
-        physical: hardware.is_physical(),
+        name,
+        rate,
     })
 }
 
@@ -456,7 +449,6 @@ fn open(sink: Sink, guard: Guard) -> eyre::Result<Opened<system::Recording>> {
 /// more.
 fn record<I: Input>(
     voice: &Voice,
-    audio: &SessionAudio,
     open: impl FnOnce(Sink) -> eyre::Result<Opened<I>>,
     window: &WindowProxy,
     mut send: impl FnMut(VoicePacket),
@@ -466,12 +458,7 @@ fn record<I: Input>(
     }
     let (ring, mut recorded) = rtrb::RingBuffer::new(BLOCKS);
     let signs = Arc::new(Signs::default());
-    let Opened {
-        input,
-        name,
-        rate,
-        physical,
-    } = open(Sink {
+    let Opened { input, name, rate } = open(Sink {
         ring,
         signs: Arc::clone(&signs),
         job: std::thread::current(),
@@ -482,9 +469,6 @@ fn record<I: Input>(
     }
     signs.delivered();
     input.start()?;
-    let mut echo = (physical && audio.may_play())
-        .then(|| audio.echo.listen(voice.codec().sample_rate()))
-        .transpose()?;
     tracing::info!(microphone = %name, rate, "the microphone is on");
 
     let mut last_loud = Instant::now();
@@ -508,12 +492,7 @@ fn record<I: Input>(
         if block.samples().iter().any(|&sample| sample != 0.0) {
             last_loud = Instant::now();
         }
-        packets.take(&block, |mut packet| {
-            if let Some(echo) = &mut echo {
-                echo.cancel(&mut packet);
-            }
-            send(packet);
-        });
+        packets.take(&block, &mut send);
         let silent = last_loud.elapsed() >= SILENT;
         if told != Some(silent) {
             told = Some(silent);
@@ -858,10 +837,6 @@ mod tests {
         }
 
         fn turn_on(&mut self) {
-            self.turn_on_as(false);
-        }
-
-        fn turn_on_as(&mut self, physical: bool) {
             let (steps, sink) = (self.steps.clone(), self.sink.clone());
             let permission = steps.reach_later(Step::Ask);
             self.microphone
@@ -872,7 +847,6 @@ mod tests {
                         input: FakeInput(steps),
                         name: "Test".into(),
                         rate: RATE,
-                        physical,
                     })
                 });
         }
@@ -1242,148 +1216,6 @@ mod tests {
                 assert_that!(off, le(Duration::from_millis(3)), "{rate} Hz, {index}");
             }
         }
-        Ok(())
-    }
-
-    /// Speaks as a microphone does, without a pause, until a packet arrives.
-    ///
-    /// The recording drops what is too old or may not be sent yet, so a single block may never arrive.
-    async fn speak_until_heard<T>(
-        sink: &mut Sink,
-        heard: &mut mpsc::UnboundedReceiver<T>,
-    ) -> eyre::Result<T> {
-        let mut block = tokio::time::interval(Duration::from_millis(10));
-        tokio::time::timeout(STEP_LIMIT, async {
-            loop {
-                tokio::select! {
-                    packet = heard.recv() => return packet.ok_or_eyre("the recording ended"),
-                    _ = block.tick() => sink.write(RATE, None, std::iter::repeat_n(0.5, 480)),
-                }
-            }
-        })
-        .await?
-    }
-
-    /// A physical microphone in a session that plays no sound opens no echo canceller and sends
-    /// the first packet unmodified with no framing delay.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_recording_without_playback_skips_echo_cancellation() -> eyre::Result<()> {
-        struct PlainInput;
-        impl Input for PlainInput {
-            fn start(&self) -> eyre::Result<()> {
-                Ok(())
-            }
-        }
-        let trial = Trial::new(true).await?;
-        let offer = trial
-            .microphone
-            .offer
-            .as_ref()
-            .ok_or_eyre("no microphone offer")?;
-        let voice = offer.session.open_voice().ok_or_eyre("no voice")?;
-        let audio = Arc::new(SessionAudio::default());
-        let stream = super::super::echo::RenderStream {
-            rate: RATE,
-            opened: Instant::now(),
-        };
-        let (sent_tx, mut sent_rx) = mpsc::unbounded_channel();
-        let (sink_tx, mut sink_rx) = mpsc::unbounded_channel();
-        let recording_voice = voice.clone();
-        let recording_audio = Arc::clone(&audio);
-        let window = WindowProxy::new(|_| Ok(()));
-        let handle = tokio::task::spawn_blocking(move || {
-            record(
-                &recording_voice,
-                &recording_audio,
-                move |sink| {
-                    sink_tx.send(sink).ok();
-                    Ok(Opened {
-                        input: PlainInput,
-                        name: "Test".into(),
-                        rate: RATE,
-                        physical: true,
-                    })
-                },
-                &window,
-                |packet| {
-                    sent_tx.send(packet).ok();
-                },
-            )
-        });
-        let mut sink = tokio::time::timeout(STEP_LIMIT, sink_rx.recv())
-            .await?
-            .ok_or_eyre("no sink")?;
-        let first = speak_until_heard(&mut sink, &mut sent_rx).await?;
-        // Without playback, no reference queue exists and the very first packet has zero delay.
-        assert_that!(audio.echo.writer(stream, 0), none());
-        assert_that!(first.samples, eq(&vec![0.5; 480]));
-        voice.end();
-        tokio::time::timeout(STEP_LIMIT, handle).await???;
-        Ok(())
-    }
-
-    /// With playback enabled, a physical microphone attaches echo cancellation while the claim
-    /// still gates packet delivery and blocks recording when unavailable.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn echo_cancellation_and_claims_hold_together() -> eyre::Result<()> {
-        // An unavailable claim ends the job before the microphone device is ever opened.
-        let mut blocked = Trial::new(true).await?;
-        let blocked_audio = Arc::clone(
-            &blocked
-                .microphone
-                .offer
-                .as_ref()
-                .ok_or_eyre("no offer")?
-                .audio,
-        );
-        blocked_audio
-            .microphone
-            .send_replace(MicrophoneClaim::Unavailable);
-        blocked.turn_on_as(true);
-        blocked.go_on_to(Step::Ask).await?.send(()).ok();
-        assert_that!(blocked.hear().await?, eq(true));
-        assert_that!(blocked.microphone.light(), eq(Light::Off));
-        assert_that!(blocked.reached.try_recv(), err(anything()));
-
-        // With playback enabled and an active claim, the reference tap is live and claim expiry
-        // stops packets from going out until a renewed claim succeeds.
-        let mut trial = Trial::new(true).await?;
-        let audio = Arc::clone(
-            &trial
-                .microphone
-                .offer
-                .as_ref()
-                .ok_or_eyre("no offer")?
-                .audio,
-        );
-        audio.enable_playback();
-        audio.microphone.send_replace(MicrophoneClaim::Ready(0));
-        trial.turn_on_as(true);
-        trial.go_on_to(Step::Start).await?.send(()).ok();
-        let mut sink = trial.sinks.recv().await.ok_or_eyre("it was opened")?;
-        // The first packet comes once the recording thread has attached the echo tap.
-        speak_until_heard(&mut sink, &mut trial.voice).await?;
-        let stream = super::super::echo::RenderStream {
-            rate: RATE,
-            opened: Instant::now(),
-        };
-        assert_that!(audio.echo.writer(stream, 0), some(anything()));
-
-        // While the claim is pending renewal, nothing is sent to the target.
-        audio.awaits_claim();
-        while trial.voice.try_recv().is_ok() {}
-        for _ in 0..5 {
-            sink.write(RATE, None, std::iter::repeat_n(0.5, 480));
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let sent = std::iter::from_fn(|| trial.voice.try_recv().ok()).count();
-        // The recording thread may have been sending one when the claim ended.
-        assert_that!(sent, le(1));
-
-        // Once renewed, packets flow again.
-        audio.microphone.send_replace(MicrophoneClaim::Ready(1));
-        trial.go_on_to(Step::AddToTarget).await?.send(()).ok();
-        speak_until_heard(&mut sink, &mut trial.voice).await?;
         Ok(())
     }
 }

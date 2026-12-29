@@ -386,9 +386,7 @@ fn classify(endpoint: Described<'_>, sysfs: &Path, cards: &str) -> Hardware {
         _ => Hardware::Unidentified(reason),
     };
     let Some(card) = card else {
-        return if bus == Some("bluetooth") && is_hardware {
-            Hardware::Bluetooth
-        } else if bus.is_none() && !is_hardware {
+        return if bus.is_none() && !is_hardware {
             Hardware::Other("it is no sound card, but a virtual or network device".into())
         } else {
             unidentified(format!(
@@ -728,45 +726,32 @@ mod tests {
     /// filters does.
     #[test]
     fn a_virtual_source_is_no_hardware() {
-        let source = |class: &CStr, bus: Option<&CStr>| {
+        let source = |class: &CStr| {
             let mut properties = Props::new();
             properties.set_bytes(c"media.class", class.to_bytes_with_nul());
-            if let Some(bus) = bus {
-                properties.set_bytes(c"device.bus", bus.to_bytes_with_nul());
-            }
             hardware(&properties, true)
         };
         assert_that!(
-            source(c"Audio/Source/Virtual", None),
+            source(c"Audio/Source/Virtual"),
             matches_pattern!(Hardware::Other(anything()))
         );
         assert_that!(
-            source(c"Audio/Source", None),
+            source(c"Audio/Source"),
             matches_pattern!(Hardware::Unidentified(anything()))
-        );
-        assert_that!(
-            source(c"Audio/Sink", Some(c"bluetooth")),
-            eq(&Hardware::Bluetooth)
-        );
-        assert_that!(
-            source(c"Audio/Sink/Virtual", Some(c"bluetooth")),
-            matches_pattern!(Hardware::Other(anything()))
         );
     }
 
     /// Without a card, only what the sound server calls virtual, or puts on a bus that no JetKVM is on,
     /// is known to be no USB device.
-    /// A physical Bluetooth endpoint is distinguished from virtual devices for echo cancellation.
     #[test]
     fn what_names_no_card_may_be_on_usb() -> eyre::Result<()> {
         let root = sysfs()?;
-        for (bus, is_hardware, may_be_usb, is_bluetooth) in [
-            (None, false, false, false),
-            (None, true, true, false),
-            (Some("usb"), true, true, false),
-            (Some("usb"), false, true, false),
-            (Some("bluetooth"), true, false, true),
-            (Some("bluetooth"), false, false, false),
+        for (bus, is_hardware, may_be_usb) in [
+            (None, false, false),
+            (None, true, true),
+            (Some("usb"), true, true),
+            (Some("usb"), false, true),
+            (Some("bluetooth"), true, false),
         ] {
             let endpoint = Described {
                 card: None,
@@ -775,9 +760,7 @@ mod tests {
                 is_hardware,
             };
             let found = classify(endpoint, root.path(), CARDS);
-            let expected = if is_bluetooth {
-                matches!(found, Hardware::Bluetooth)
-            } else if may_be_usb {
+            let expected = if may_be_usb {
                 matches!(found, Hardware::Unidentified(_))
             } else {
                 matches!(found, Hardware::Other(_))

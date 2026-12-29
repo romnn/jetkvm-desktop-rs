@@ -21,8 +21,3 @@ templates of [Implib.so](https://github.com/yugr/Implib.so) and licensed under t
 
 The binaries for every system contain [tvpipe](https://github.com/mitsuhiko/tvpipe), licensed under the
 Apache License 2.0 in [`tvpipe-LICENSE.txt`](tvpipe-LICENSE.txt), without its FairPlay part.
-
-The binaries for every system contain the [Rust port of WebRTC AEC3](https://crates.io/crates/aec3) with the
-MIT licence for the port and the BSD licence and patent grant for the derived WebRTC code in
-[`aec3-LICENSE.txt`](aec3-LICENSE.txt).
-Its numeric dependencies use the MIT licences in [`aec3-dependencies-LICENSE.txt`](aec3-dependencies-LICENSE.txt).

@@ -161,7 +161,10 @@ a call on it.
 - On Windows laptops whose USB audio goes through Intel's Smart Sound driver, a USB headset cannot be told
   from a JetKVM and is refused; the laptop's own microphones and Bluetooth ones work.
 - Opening the microphone of a Bluetooth headset can turn its sound to telephone quality.
-- Echo from the speakers into the microphone is not removed.
+- **The viewer does not cancel the echo from the speakers into the microphone, as the call does.**
+  A program there that makes calls plays into the computer's output and records from its microphone, so it has both sounds.
+  Measured with the canceller of WebRTC, as browsers have it: 47 to 64 dB of the echo are gone for a way there and back of up to 500 ms, also with clocks 60 ppm apart.
+  One of our own would add 10 ms to the voice for nothing.
 
 ## References
 

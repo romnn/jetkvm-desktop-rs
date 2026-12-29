@@ -248,9 +248,6 @@ impl Switch {
             .as_ref()
             .map(|sound| Arc::clone(&sound.shared))
             .unwrap_or_default();
-        if self.player.is_some() && sound.is_some() {
-            audio.enable_playback();
-        }
         if session.kind() == Kind::Computer && (sound.is_some() || session.voice_codec().is_some())
         {
             audio.awaits_claim();

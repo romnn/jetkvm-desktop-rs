@@ -19,7 +19,8 @@
 //! - A packet that waited longer than the largest reserve since it arrived, as while the
 //!   player stalled, is dropped before decoding, and the stream starts over after it.
 //!
-//! The callback moves samples and updates atomics without allocating, logging or waiting.
+//! The callback only moves samples and updates atomics: it never allocates, locks, logs or
+//! waits.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -29,9 +30,7 @@ use jetkvm_desktop_client::audio::{AudioCodec, EncodedAudio};
 use rtrb::{Consumer, Producer, RingBuffer};
 use rubato::ResamplerConstructionError;
 
-use super::SessionAudio;
 use super::codec::Decoder;
-use super::echo::RenderStream;
 use super::resample::Resampler;
 
 /// The gain of playback, about −12 dB, so the target's audio starts at a moderate volume.
@@ -134,19 +133,11 @@ impl Shared {
 pub struct Feed {
     stereo: Consumer<[f32; 2]>,
     shared: Arc<Shared>,
-    reference: Option<(Arc<SessionAudio>, RenderStream)>,
     /// Frames taken from the ring, as `Shared::taken` publishes them.
     taken: u64,
-    /// Output frames written since this feed opened, for detecting reference drops.
-    played: u64,
 }
 
 impl Feed {
-    pub fn with_reference(mut self, audio: Arc<SessionAudio>, rate: u32, opened: Instant) -> Self {
-        self.reference = Some((audio, RenderStream { rate, opened }));
-        self
-    }
-
     /// The state this feed shares with the player.
     #[cfg_attr(
         not(windows),
@@ -200,58 +191,28 @@ impl Feed {
         let available = self.stereo.slots().min(frames);
         let mut stereo = self.stereo.read_chunk(available).ok().into_iter().flatten();
         let mut starved = 0_u64;
-        let next = || {
-            stereo.next().unwrap_or_else(|| {
+        let mut frames = output.chunks_exact_mut(channels);
+        for frame in &mut frames {
+            let [left, right] = stereo.next().unwrap_or_else(|| {
                 starved += 1;
                 [0.0; 2]
-            })
-        };
-        let first_frame = self.played;
-        self.played += frames as u64;
-        let reference = self
-            .reference
-            .as_ref()
-            .and_then(|(audio, stream)| audio.echo.writer(*stream, first_frame));
-        if let Some(mut writer) = reference {
-            write_output(output, channels, gain, convert, next, |frame| {
-                writer.push(frame);
             });
-        } else {
-            write_output(output, channels, gain, convert, next, |_| {});
+            if let [only] = frame {
+                *only = convert(f32::midpoint(left, right) * gain);
+                continue;
+            }
+            let samples = [left, right].into_iter().chain(std::iter::repeat(0.0));
+            for (output, sample) in frame.iter_mut().zip(samples) {
+                *output = convert(sample * gain);
+            }
         }
+        frames.into_remainder().fill(convert(0.0));
         self.taken += (skip + available) as u64;
         self.shared.taken.store(self.taken, Ordering::Relaxed);
         if starved > 0 {
             self.shared.starved.fetch_add(starved, Ordering::Relaxed);
         }
     }
-}
-
-fn write_output<T: Copy>(
-    output: &mut [T],
-    channels: usize,
-    gain: f32,
-    convert: impl Fn(f32) -> T,
-    mut next: impl FnMut() -> [f32; 2],
-    mut reference: impl FnMut([f32; 2]),
-) {
-    let mut frames = output.chunks_exact_mut(channels);
-    for frame in &mut frames {
-        let [left, right] = next();
-        if let [only] = frame {
-            let mono = f32::midpoint(left, right) * gain;
-            *only = convert(mono);
-            reference([mono, mono]);
-        } else {
-            let stereo = [left * gain, right * gain];
-            let samples = stereo.into_iter().chain(std::iter::repeat(0.0));
-            for (output, sample) in frame.iter_mut().zip(samples) {
-                *output = convert(sample);
-            }
-            reference(stereo);
-        }
-    }
-    frames.into_remainder().fill(convert(0.0));
 }
 
 /// How the playback buffer fared, for the status and the log.
@@ -342,9 +303,7 @@ impl Playout {
         let feed = Feed {
             stereo,
             shared,
-            reference: None,
             taken: 0,
-            played: 0,
         };
         Ok((playout, feed))
     }
