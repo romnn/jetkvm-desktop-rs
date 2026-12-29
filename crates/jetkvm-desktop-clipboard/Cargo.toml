@@ -22,6 +22,7 @@ workspace = true
 googletest = "0.14.4"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+parking_lot = "0.12"
 rustix = { version = "1.1.2", default-features = false, features = ["event", "std"] }
 wayland-client = "0.31"
 wl-clipboard-rs = "0.9.5"

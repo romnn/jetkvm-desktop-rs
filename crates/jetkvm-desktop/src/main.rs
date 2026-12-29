@@ -253,8 +253,8 @@ pub enum UserEvent {
     PowerReading(jetkvm_desktop_client::power::Reading),
     /// News of the search for machines to connect to.
     Search(picker::Finding),
-    /// Wakes the window to collect how a pairing ended.
-    PairingEnded,
+    /// Wakes the window to collect a pairing result or a paste into a field.
+    Redraw,
     /// The user had a computer forgotten, so the list may have changed.
     Forgotten,
     /// The settings and the paired computers, as the [`crate::config::Reader`] has read them with this number.

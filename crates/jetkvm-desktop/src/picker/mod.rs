@@ -31,7 +31,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowId};
 
 use crate::app::after;
-use crate::clipboard::{Asked, LocalClipboard};
+use crate::clipboard::{Asked, Fields, LocalClipboard};
 use crate::computers::Computers;
 use crate::config::{Config, Identity, Listed, Reader, Target};
 use crate::connection::{brief, error_chain};
@@ -180,7 +180,7 @@ struct Open {
     access: accesskit_winit::Adapter,
     reader: bool,
     drawing: Drawing,
-    input: egui_winit::State,
+    fields: Fields,
     painted: Arc<Mutex<Option<Painted>>>,
     facts: Facts,
 }
@@ -455,13 +455,14 @@ impl Picker {
             match event {
                 WindowEvent::InitialTreeRequested => {
                     open.reader = true;
-                    open.input.egui_ctx().enable_accesskit();
+                    open.fields.input.egui_ctx().enable_accesskit();
                 }
                 WindowEvent::AccessibilityDeactivated => {
                     open.reader = false;
-                    open.input.egui_ctx().disable_accesskit();
+                    open.fields.input.egui_ctx().disable_accesskit();
                 }
                 WindowEvent::ActionRequested(request) => open
+                    .fields
                     .input
                     .egui_input_mut()
                     .events
@@ -497,7 +498,9 @@ impl Picker {
         // egui answers every redraw with a request for the next.
         if !matches!(event, WindowEvent::RedrawRequested) {
             let window = &open.drawing.window;
-            redraws |= open.input.on_window_event(window, event).repaint;
+            redraws |= open
+                .fields
+                .on_event(&self.clipboard, window, event, &self.proxy);
         }
         if redraws {
             self.redraw();
@@ -522,8 +525,8 @@ impl Picker {
             return Next::Ask;
         };
         let window = &open.drawing.window;
-        let input = open.input.take_egui_input(window);
-        let context = open.input.egui_ctx().clone();
+        let input = open.fields.take(window);
+        let context = open.fields.input.egui_ctx().clone();
         let mut picked = None;
         let mut outcome = None;
         let mut computers = self.machines.listed();
@@ -548,11 +551,13 @@ impl Picker {
                 picked = self.view.show(ui, &computers).or(picked.take());
             }
         });
+        #[cfg(target_os = "linux")]
+        self.clipboard.copy_field(&mut output.platform_output);
         let mut platform = std::mem::take(&mut output.platform_output);
         if let Some(tree) = platform.accesskit_update.take() {
             open.access.update_if_active(|| tree);
         }
-        open.input.handle_platform_output(window, platform);
+        open.fields.input.handle_platform_output(window, platform);
         let viewports = std::mem::take(&mut output.viewport_output);
         let delays = viewports.values().map(|viewport| viewport.repaint_delay);
         // The thread draws at the pace of the display, and nothing more often than that is worth it here.
@@ -730,7 +735,7 @@ impl Open {
             access,
             reader: false,
             drawing: devices.draw(Role::List, window, gate, artist)?,
-            input,
+            fields: Fields::new(input),
             painted,
             facts,
         })

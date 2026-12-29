@@ -35,7 +35,7 @@ use crate::audio::SessionAudio;
 use crate::audio::controls::{self, Change};
 use crate::audio::microphone::{Light, Microphone};
 use crate::bars;
-use crate::clipboard::{Asked, LocalClipboard};
+use crate::clipboard::{Asked, Fields, LocalClipboard};
 use crate::computers::{Computers, Go};
 use crate::config::{Config, Edits, Identity, Reader, Saving, Target, Writer};
 use crate::connection::{self, Answer, Decision, Pending, Status, Why};
@@ -239,7 +239,7 @@ struct View {
     reconfigures: u32,
     video: VideoRenderer,
     egui: egui::Context,
-    egui_input: egui_winit::State,
+    fields: Fields,
     egui_renderer: egui_wgpu::Renderer,
     passes: Passes,
     bars: bars::Layer,
@@ -1878,12 +1878,18 @@ impl App {
     /// Gives egui what has happened since its last pass, or returns nothing without a window.
     fn run_pass(&mut self, now: Instant) -> Option<Pass> {
         let view = self.view.as_mut()?;
-        let raw_input = view.egui_input.take_egui_input(&view.window);
+        let raw_input = view.fields.take(&view.window);
         let egui = view.egui.clone();
         let mut choice = None;
         let output = egui.run_pass(raw_input, |context| {
             choice = self.panels(context, now);
         });
+        #[cfg(target_os = "linux")]
+        let output = {
+            let mut output = output;
+            self.local_clipboard.copy_field(&mut output.platform_output);
+            output
+        };
         // What the viewer asks has the window for itself, also where there is a picture on the other way.
         let picture = self.presented().ok().filter(|_| !self.is_asking());
         Some(Pass {
@@ -1951,7 +1957,7 @@ impl App {
                 let scale = f64::from(viewport.width) / f64::from(picture.size.width);
                 Some(self.cursor.over_picture(picture.local_pointer, scale))
             });
-        let is_here = view.egui_input.is_pointer_in_window();
+        let is_here = view.fields.input.is_pointer_in_window();
         self.cursor
             .show(&view.window, event_loop, is_here.then_some(icon), pointer);
     }
@@ -2395,7 +2401,7 @@ impl View {
             reconfigures: 0,
             video,
             egui,
-            egui_input,
+            fields: Fields::new(egui_input),
             egui_renderer,
             passes: Passes::default(),
             bars: bars::Layer::default(),
@@ -2517,7 +2523,8 @@ impl View {
         output: egui::FullOutput,
         look: Option<Look>,
     ) -> bool {
-        self.egui_input
+        self.fields
+            .input
             .handle_platform_output(&self.window, output.platform_output);
         let jobs = self.egui.tessellate(output.shapes, output.pixels_per_point);
         self.update_textures(&output.textures_delta);
@@ -2589,7 +2596,8 @@ impl View {
 
     /// Takes the output of a pass that nothing is drawn of.
     fn take_undrawn(&mut self, output: egui::FullOutput) {
-        self.egui_input
+        self.fields
+            .input
             .handle_platform_output(&self.window, output.platform_output);
         self.update_textures(&output.textures_delta);
         self.free_textures(output.textures_delta);
@@ -2925,8 +2933,7 @@ impl App {
                 }
             }
             UserEvent::Status(way, status) => self.on_status(way, status),
-            // The dialog takes the end of a pairing as it is drawn.
-            UserEvent::PairingEnded | UserEvent::Audio => {}
+            UserEvent::Redraw | UserEvent::Audio => {}
             #[cfg(target_os = "linux")]
             UserEvent::Drop(news) => return self.on_drop(news),
             UserEvent::Clipboard(problem) => self.on_clipboard(problem),
@@ -3047,9 +3054,8 @@ impl App {
         let over_panel = self.drag.is_over_panel(&view.egui, view.facts.pointer);
         if is_for_egui(&event, over_panel)
             && view
-                .egui_input
-                .on_window_event(&view.window, &event)
-                .repaint
+                .fields
+                .on_event(&self.local_clipboard, &view.window, &event, &self.proxy)
         {
             view.passes.on_input(Instant::now());
         }

@@ -74,7 +74,7 @@ impl Work {
             Task::Pair(options) => tasks.spawn(async move {
                 let outcome = keyring.pair(options).await;
                 if end.send(outcome.map(Done::Paired)).is_ok() {
-                    window.tell(UserEvent::PairingEnded);
+                    window.tell(UserEvent::Redraw);
                 }
             }),
             Task::Forget(key) => tasks.spawn_blocking({

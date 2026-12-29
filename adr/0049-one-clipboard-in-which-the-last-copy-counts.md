@@ -4,6 +4,7 @@
 
 Extends [ADR 10](0010-recovery-and-input-have-one-owner-each.md) on the order of input and
 [ADR 48](0048-one-computer-has-the-input-at-a-time.md) on which computer gets it.
+[ADR 83](0083-the-focused-wayland-window-shares-the-clipboard.md) describes the limits when Wayland shares the clipboard only with a focused window.
 
 ## Context
 

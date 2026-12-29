@@ -3,7 +3,9 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use jetkvm_desktop_clipboard::{Changes, Clipboard, Error, Held as Read};
+#[cfg(target_os = "linux")]
+use jetkvm_desktop_clipboard::window;
+use jetkvm_desktop_clipboard::{Changes, Clipboard, Error, Held as Read, Version};
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex, oneshot, watch};
 use tokio::task::block_in_place;
@@ -28,8 +30,8 @@ pub enum Held {
     Kept,
     /// The copy is too large to share.
     TooLarge,
-    /// A password, which it keeps to itself.
-    Withheld,
+    /// A password, with a fingerprint when the viewer could read it.
+    Withheld(Option<u64>),
     /// What could not be read, and may be a password.
     Unknown,
     /// The desktop has no clipboard for this app.
@@ -38,25 +40,27 @@ pub enum Held {
 
 /// The clipboard as the system has it.
 pub trait System: Send + 'static {
-    /// The shortcut needs the change count even while a read waits for the owner.
-    fn counter(&self) -> Arc<dyn Fn() -> u64 + Send + Sync>;
+    /// The shortcut needs the version even while a read waits for the owner.
+    fn counter(&self) -> Arc<dyn Fn() -> Version + Send + Sync>;
 
     /// Returns what it holds, of a secret only that there is one unless `secrets` are wanted too.
     fn read(&mut self, secrets: bool) -> impl Future<Output = Result<Held, Error>> + Send;
 
-    /// Puts `content` there.
-    fn put(&mut self, content: &str) -> Result<(), Error>;
+    /// Replaces the copy at `version` and returns the new version if the system confirms it.
+    fn put(&mut self, content: &str, version: Version) -> Result<Option<Version>, Error>;
 }
 
 /// The owner of this computer's clipboard, whichever computer the viewer is for.
 ///
 /// Text copied for a viewer prompt stays here across switches until the next copy.
 /// It waits for the program that the content is from, for seconds if that hangs, so only tasks use it.
-pub struct LocalClipboard<S = Desktop> {
+pub struct LocalClipboard<S = Backend> {
     kept: Arc<Mutex<Kept<S>>>,
-    count: Arc<dyn Fn() -> u64 + Send + Sync>,
+    version: Arc<dyn Fn() -> Version + Send + Sync>,
     notes: watch::Sender<Notes>,
     runtime: Handle,
+    #[cfg(target_os = "linux")]
+    window: Option<window::Clipboard>,
 }
 
 /// The clipboard, and the content on it that stays here.
@@ -93,13 +97,27 @@ impl Notes {
 }
 
 impl LocalClipboard {
-    pub fn new(runtime: Handle) -> Self {
-        Self::with(Desktop::default(), runtime)
+    pub fn new(
+        runtime: Handle,
+        #[cfg(target_os = "linux")] window: Option<window::Clipboard>,
+    ) -> Self {
+        #[cfg(target_os = "linux")]
+        if let Some(window) = window {
+            return Self {
+                window: Some(window.clone()),
+                ..Self::with(Backend::Window(window), runtime)
+            };
+        }
+        Self::with(Backend::Desktop(Desktop::default()), runtime)
     }
 
     /// Lets go of it as the app ends, for the system to keep a text that came from a computer.
     pub async fn close(&self) {
-        self.kept.lock().await.system.opened = None;
+        match &mut self.kept.lock().await.system {
+            Backend::Desktop(desktop) => desktop.opened = None,
+            #[cfg(target_os = "linux")]
+            Backend::Window(_) => {}
+        }
     }
 }
 
@@ -107,9 +125,11 @@ impl<S> Clone for LocalClipboard<S> {
     fn clone(&self) -> Self {
         Self {
             kept: Arc::clone(&self.kept),
-            count: Arc::clone(&self.count),
+            version: Arc::clone(&self.version),
             notes: self.notes.clone(),
             runtime: self.runtime.clone(),
+            #[cfg(target_os = "linux")]
+            window: self.window.clone(),
         }
     }
 }
@@ -121,10 +141,12 @@ impl<S: System> LocalClipboard<S> {
             content: None,
         };
         Self {
-            count: kept.system.counter(),
+            version: kept.system.counter(),
             kept: Arc::new(Mutex::new(kept)),
             notes: watch::Sender::default(),
             runtime,
+            #[cfg(target_os = "linux")]
+            window: None,
         }
     }
 
@@ -157,14 +179,15 @@ impl<S: System> LocalClipboard<S> {
 
     async fn read(&self, secrets: bool) -> Snapshot {
         let mut kept = self.kept.lock().await;
-        let count = (self.count)();
+        let version = (self.version)();
         let held = self.read_held(&mut kept, secrets).await;
-        Snapshot { count, held }
+        Snapshot { version, held }
     }
 
     async fn read_held(&self, kept: &mut Kept<S>, secrets: bool) -> Held {
         let Notes { keeps, count, .. } = *self.notes.borrow();
-        let read = kept.system.read(secrets || keeps != Keeps::Before).await;
+        let read_secrets = secrets || keeps != Keeps::Before;
+        let read = kept.system.read(read_secrets).await;
         let held = read.unwrap_or_else(|err| {
             let reason = crate::connection::error_chain(&err);
             tracing::warn!(%reason, "reading the local clipboard failed");
@@ -178,7 +201,7 @@ impl<S: System> LocalClipboard<S> {
             // The next look decides what stays here.
             Held::Unknown | Held::Missing => return held,
             Held::Text(content) | Held::Secret(content) => Some(content),
-            Held::Nothing | Held::Other | Held::Kept | Held::TooLarge | Held::Withheld => None,
+            Held::Nothing | Held::Other | Held::Kept | Held::TooLarge | Held::Withheld(_) => None,
         };
         let stays = match keeps {
             Keeps::Everything => true,
@@ -195,14 +218,14 @@ impl<S: System> LocalClipboard<S> {
         match held {
             Held::Text(_) | Held::Secret(_) if stays => Held::Kept,
             Held::Secret(_) if secrets => held,
-            Held::Secret(_) => Held::Withheld,
+            Held::Secret(_) => Held::Withheld(None),
             held => held,
         }
     }
 }
 
 /// A question that stands in the viewer, for whose answer the user may copy something.
-pub struct Asked<S: System = Desktop>(LocalClipboard<S>);
+pub struct Asked<S: System = Backend>(LocalClipboard<S>);
 
 impl<S: System> Drop for Asked<S> {
     fn drop(&mut self) {
@@ -215,14 +238,14 @@ impl<S: System> Drop for Asked<S> {
     }
 }
 
-/// The change count belongs to the start of the read so a later copy still gets noticed.
+/// The version belongs to the start of the read so a later copy still gets noticed.
 pub struct Snapshot {
-    pub count: u64,
+    pub version: Version,
     pub held: Held,
 }
 
 /// The clipboard as it is shared with one computer.
-pub struct Share<S = Desktop> {
+pub struct Share<S = Backend> {
     clipboard: LocalClipboard<S>,
     notes: watch::Receiver<Notes>,
     secrets: bool,
@@ -237,36 +260,36 @@ impl<S: System> Share<S> {
     /// Pin the copy at the key press and read it independently of outstanding transfers.
     pub fn capture(&self, deadline: Instant) -> oneshot::Receiver<Snapshot> {
         let (send, receive) = oneshot::channel();
-        let count = self.count();
+        let version = self.version();
         let clipboard = self.clipboard.clone();
         let secrets = self.secrets;
         self.clipboard.runtime.spawn(async move {
             let Ok(mut kept) = timeout_at(deadline, clipboard.kept.lock()).await else {
                 return;
             };
-            if send.is_closed() || (clipboard.count)() != count {
+            if send.is_closed() || (clipboard.version)() != version {
                 return;
             }
             let held = clipboard.read_held(&mut kept, secrets).await;
-            if (clipboard.count)() == count {
-                let _ = send.send(Snapshot { count, held });
+            if (clipboard.version)() == version {
+                let _ = send.send(Snapshot { version, held });
             }
         });
         receive
     }
 
     /// A remote read can take long enough for the user to copy another text here.
-    pub async fn put(&self, content: &str, count: u64) -> Result<Option<u64>, Error> {
-        let mut kept = self.clipboard.kept.lock().await;
-        if self.count() != count {
-            return Ok(None);
-        }
-        kept.system.put(content)?;
-        Ok(Some(self.count()))
+    pub async fn put(&self, content: &str, version: Version) -> Result<Option<Version>, Error> {
+        self.clipboard
+            .kept
+            .lock()
+            .await
+            .system
+            .put(content, version)
     }
 
-    pub fn count(&self) -> u64 {
-        (self.clipboard.count)()
+    pub fn version(&self) -> Version {
+        (self.clipboard.version)()
     }
 
     /// Returns what tells of each question that the viewer begins or ends to ask.
@@ -301,6 +324,12 @@ impl Questions {
     }
 }
 
+pub enum Backend {
+    Desktop(Desktop),
+    #[cfg(target_os = "linux")]
+    Window(window::Clipboard),
+}
+
 /// The clipboard of the desktop, opened the first time that it is used.
 #[derive(Default)]
 pub struct Desktop {
@@ -317,13 +346,6 @@ impl Desktop {
         let _ = self.changes.set(clipboard.watch()?);
         Ok(self.opened.insert(clipboard))
     }
-}
-
-impl System for Desktop {
-    fn counter(&self) -> Arc<dyn Fn() -> u64 + Send + Sync> {
-        let changes = Arc::clone(&self.changes);
-        Arc::new(move || changes.get().map_or(0, Changes::count))
-    }
 
     async fn read(&mut self, secrets: bool) -> Result<Held, Error> {
         let mut retries = 0..RETRIES;
@@ -338,18 +360,349 @@ impl System for Desktop {
                 }
                 held => held?,
             };
-            return Ok(match held {
-                Read::Nothing => Held::Nothing,
-                Read::Other => Held::Other,
-                Read::Text(plain) => Held::Text(plain),
-                Read::Secret(Some(plain)) => Held::Secret(plain),
-                Read::Secret(None) => Held::Withheld,
-                Read::TooLarge(_) => Held::TooLarge,
+            return Ok(held.into());
+        }
+    }
+}
+
+impl System for Backend {
+    fn counter(&self) -> Arc<dyn Fn() -> Version + Send + Sync> {
+        match self {
+            Self::Desktop(desktop) => {
+                let changes = Arc::clone(&desktop.changes);
+                Arc::new(move || changes.get().map_or(0, Changes::count).into())
+            }
+            #[cfg(target_os = "linux")]
+            Self::Window(window) => {
+                let window = window.clone();
+                Arc::new(move || window.version())
+            }
+        }
+    }
+
+    async fn read(&mut self, secrets: bool) -> Result<Held, Error> {
+        match self {
+            Self::Desktop(desktop) => desktop.read(secrets).await,
+            #[cfg(target_os = "linux")]
+            Self::Window(window) => block_in_place(|| window.read(secrets)).map(Held::from),
+        }
+    }
+
+    fn put(&mut self, content: &str, version: Version) -> Result<Option<Version>, Error> {
+        block_in_place(|| match self {
+            Self::Desktop(desktop) => {
+                if desktop.changes.get().map_or(0, Changes::count) != version.copies {
+                    return Ok(None);
+                }
+                desktop.open()?.copy(content)?;
+                Ok(desktop.changes.get().map(|changes| changes.count().into()))
+            }
+            #[cfg(target_os = "linux")]
+            Self::Window(window) => {
+                window.copy(content, version)?;
+                // Only the offer on return tells whether the compositor accepted a background copy.
+                Ok(None)
+            }
+        })
+    }
+}
+
+impl From<Read> for Held {
+    fn from(held: Read) -> Self {
+        match held {
+            Read::Nothing => Held::Nothing,
+            Read::Other => Held::Other,
+            Read::Text(plain) => Held::Text(plain),
+            Read::Secret(Some(plain)) => Held::Secret(plain),
+            Read::Secret(None) => Held::Withheld(None),
+            Read::TooLarge(_) => Held::TooLarge,
+        }
+    }
+}
+
+/// A window keeps each paste and the keys behind it until the clipboard owner answers.
+pub struct Fields {
+    pub input: egui_winit::State,
+    #[cfg(target_os = "linux")]
+    pastes: fields::Pastes,
+}
+
+impl Fields {
+    pub fn new(input: egui_winit::State) -> Self {
+        Self {
+            input,
+            #[cfg(target_os = "linux")]
+            pastes: fields::Pastes::default(),
+        }
+    }
+
+    pub fn on_event(
+        &mut self,
+        clipboard: &LocalClipboard,
+        window: &winit::window::Window,
+        event: &winit::event::WindowEvent,
+        proxy: &crate::WindowProxy,
+    ) -> bool {
+        cfg_select! {
+            target_os = "linux" => {
+                if let Some(device) = &clipboard.window {
+                    self.input.set_clipboard_shortcuts(false);
+                    let start = self.input.egui_input().events.len();
+                    let response = self.input.on_window_event(window, event);
+                    let context = self.input.egui_ctx().clone();
+                    let events = &mut self.input.egui_input_mut().events;
+                    if let Some(send) = self.pastes.translate(&context, events, start) {
+                        clipboard.paste(device, proxy, send);
+                    }
+                    return response.repaint;
+                }
+            }
+            _ => { let _ = (clipboard, proxy); }
+        }
+        self.input.on_window_event(window, event).repaint
+    }
+
+    pub fn take(&mut self, window: &winit::window::Window) -> egui::RawInput {
+        #[cfg(target_os = "linux")]
+        {
+            let context = self.input.egui_ctx().clone();
+            self.pastes.deliver(&context, self.input.egui_input_mut());
+        }
+        self.input.take_egui_input(window)
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod fields {
+    use std::collections::VecDeque;
+
+    use super::LocalClipboard;
+    use crate::{UserEvent, WindowProxy};
+    use egui::{Event, Key};
+    use jetkvm_desktop_clipboard::{Held, window};
+    use tokio::sync::oneshot;
+
+    #[derive(Default)]
+    pub(super) struct Pastes(VecDeque<Paste>);
+
+    struct Paste {
+        field: egui::Id,
+        text: oneshot::Receiver<String>,
+        following: Vec<Event>,
+    }
+
+    fn moves_focus(event: &Event) -> bool {
+        matches!(
+            event,
+            Event::PointerButton { pressed: true, .. }
+                | Event::Key {
+                    key: Key::Tab | Key::Escape,
+                    pressed: true,
+                    ..
+                }
+        )
+    }
+
+    impl Pastes {
+        pub(super) fn translate(
+            &mut self,
+            context: &egui::Context,
+            events: &mut Vec<Event>,
+            start: usize,
+        ) -> Option<oneshot::Sender<String>> {
+            if takes_paste(events, start) {
+                let field = context.memory(egui::Memory::focused)?;
+                // A held shortcut must not start a thread for every repeat while the owner stalls.
+                if self.0.len() == 16 {
+                    tracing::warn!("too many pending pastes");
+                    return None;
+                }
+                let (send, text) = oneshot::channel();
+                self.0.push_back(Paste {
+                    field,
+                    text,
+                    following: Vec::new(),
+                });
+                return Some(send);
+            }
+
+            let paste = self.0.back_mut()?;
+            let event = events.get(start)?;
+            if matches!(event, Event::WindowFocused(false))
+                || !context.memory(|memory| memory.has_focus(paste.field))
+            {
+                self.0.clear();
+            } else if !moves_focus(event)
+                && matches!(
+                    event,
+                    Event::Key { .. } | Event::Text(_) | Event::Ime(_) | Event::Cut | Event::Copy
+                )
+            {
+                if paste.following.len() < 1024 {
+                    paste.following.extend(events.drain(start..));
+                } else {
+                    events.truncate(start);
+                    tracing::warn!("too many keys waiting for a paste");
+                }
+            }
+            None
+        }
+
+        pub(super) fn deliver(&mut self, context: &egui::Context, input: &mut egui::RawInput) {
+            while let Some(paste) = self.0.front_mut() {
+                if !input.focused || !context.memory(|memory| memory.has_focus(paste.field)) {
+                    self.0.pop_front();
+                    continue;
+                }
+                // Give egui a pass to settle a click or Tab before handing it a password.
+                if input.events.iter().any(moves_focus) {
+                    context.request_repaint();
+                    break;
+                }
+                match paste.text.try_recv() {
+                    Ok(text) => {
+                        input.events.push(Event::Paste(text));
+                        input.events.append(&mut paste.following);
+                    }
+                    Err(oneshot::error::TryRecvError::Empty) => break,
+                    // Enter must never submit the old text after a failed paste.
+                    Err(oneshot::error::TryRecvError::Closed) => {}
+                }
+                self.0.pop_front();
+            }
+        }
+    }
+
+    /// Keep egui's layout mapping, including its physical key for non-Latin layouts.
+    fn takes_paste(events: &mut Vec<Event>, start: usize) -> bool {
+        let Some(Event::Key {
+            key,
+            modifiers,
+            pressed: true,
+            ..
+        }) = events.get(start)
+        else {
+            return false;
+        };
+        let replacement = match (key, modifiers.command_only()) {
+            (Key::Cut, _) | (Key::X, true) => Some(Event::Cut),
+            (Key::Copy, _) | (Key::C, true) => Some(Event::Copy),
+            (Key::Paste, _) | (Key::V, true) => None,
+            (Key::Insert, _) if modifiers.shift_only() => None,
+            _ => return false,
+        };
+        let paste = replacement.is_none();
+        events.splice(start.., replacement);
+        paste
+    }
+
+    impl LocalClipboard {
+        /// A paste into the viewer itself can include a marked password.
+        pub(super) fn paste(
+            &self,
+            window: &window::Clipboard,
+            proxy: &WindowProxy,
+            send: oneshot::Sender<String>,
+        ) {
+            let window = window.clone();
+            let version = window.version();
+            let proxy = proxy.clone();
+            self.runtime.spawn_blocking(move || {
+                let held = window.read(true);
+                {
+                    let send = send;
+                    if let Ok(Held::Text(text) | Held::Secret(Some(text))) = held
+                        && version == window.version()
+                    {
+                        let _ = send.send(text.replace("\r\n", "\n"));
+                    }
+                }
+                proxy.tell(UserEvent::Redraw);
+            });
+        }
+
+        pub fn copy_field(&self, output: &mut egui::PlatformOutput) {
+            let Some(window) = &self.window else { return };
+            output.commands.retain(|command| {
+                let egui::OutputCommand::CopyText(text) = command else {
+                    return true;
+                };
+                let window = window.clone();
+                let version = window.version();
+                let text = text.clone();
+                self.runtime.spawn_blocking(move || {
+                    if let Err(err) = window.copy(&text, version) {
+                        tracing::debug!(%err, "copying from a field failed");
+                    }
+                });
+                false
             });
         }
     }
 
-    fn put(&mut self, content: &str) -> Result<(), Error> {
-        block_in_place(|| self.open()?.copy(content))
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::picker::preview::press;
+        use googletest::prelude::*;
+
+        #[gtest]
+        fn enter_waits_for_the_paste_even_across_frames() {
+            let context = egui::Context::default();
+            context.memory_mut(|memory| memory.request_focus(egui::Id::unique("address")));
+            let mut pastes = Pastes::default();
+            let mut input = egui::RawInput::default();
+            for succeeds in [true, false] {
+                input.events.push(press(Key::Paste));
+                {
+                    let send = pastes.translate(&context, &mut input.events, 0).unwrap();
+                    for event in [Event::Text("x".into()), press(Key::Enter)] {
+                        input.events.push(event);
+                        assert_that!(pastes.translate(&context, &mut input.events, 0), none());
+                        pastes.deliver(&context, &mut input);
+                        expect_that!(input.events, is_empty());
+                    }
+
+                    if succeeds {
+                        send.send("new".into()).unwrap();
+                    }
+                }
+                pastes.deliver(&context, &mut input);
+                if succeeds {
+                    expect_that!(
+                        input.events,
+                        elements_are![
+                            eq(&Event::Paste("new".into())),
+                            eq(&Event::Text("x".into())),
+                            eq(&press(Key::Enter))
+                        ]
+                    );
+                    input.events.clear();
+                } else {
+                    expect_that!(input.events, is_empty());
+                }
+            }
+        }
+
+        #[gtest]
+        fn a_late_password_cannot_land_in_another_field() {
+            let context = egui::Context::default();
+            let field = egui::Id::unique("prompt");
+            let mut pastes = Pastes::default();
+            let mut input = egui::RawInput::default();
+            for focused in [false, true] {
+                context.memory_mut(|memory| memory.request_focus(field));
+                input.events.push(press(Key::Paste));
+                let send = pastes.translate(&context, &mut input.events, 0).unwrap();
+                send.send("private".into()).unwrap();
+                input.focused = focused;
+                if focused {
+                    context.memory_mut(|memory| memory.request_focus(egui::Id::unique("address")));
+                }
+                pastes.deliver(&context, &mut input);
+                expect_that!(input.events.is_empty(), eq(true));
+                expect_that!(pastes.0.is_empty(), eq(true));
+            }
+        }
     }
 }
