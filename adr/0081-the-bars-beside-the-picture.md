@@ -1,6 +1,6 @@
 # 81. The bars beside the picture in full screen
 
-**Status:** proposed, partly superseded by [ADR 82](0082-the-bars-travel-with-the-picture.md) · **Date:** 2026-12-29
+**Status:** proposed, partly superseded by [ADR 82](0082-the-bars-travel-with-the-picture.md) and [ADR 86](0086-the-full-screen-bars-can-go-beside-the-camera.md) · **Date:** 2026-12-29
 
 Extends [ADR 47](0047-full-screen-is-the-desktops-own.md) and [ADR 58](0058-the-side-window-is-read-at-a-glance.md).
 
