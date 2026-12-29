@@ -77,8 +77,7 @@ The mouse works only if OS Services can verify that just one display is active.
 With several active displays, use the keyboard to sign in.
 
 If you [use both ways]({{< ref "/docs/jetkvm/both.md#when-the-jetkvm-takes-over" >}}), the JetKVM takes over when OS Services shows the sign-in screen but cannot accept mouse input for two seconds.
-The viewer stops trying to connect directly.
-Sign in through the JetKVM, then press <kbd>Reconnect</kbd> beside **Direct** in **Settings**.
+Sign in through the JetKVM, and the viewer goes back to the direct connection by itself.
 
 Before sign-in, the direct connection offers no pairing, display selection, clipboard, files, sound, microphone or power controls.
 There is no terminal even with `allow-terminal = true`.

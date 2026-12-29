@@ -131,6 +131,7 @@ pub struct Offer {
     signed: String,
     sdp: String,
     take_over: Option<PublicKey>,
+    if_free: bool,
     paired: Option<Paired>,
 }
 
@@ -403,14 +404,18 @@ impl UncheckedOffer {
         if !is_known(&viewer) || !viewer.signed(message::OFFER, &parts, &signature) {
             return Err(OfferError::NotKnown);
         }
-        let message::Offered { sdp, take_over } =
-            serde_json::from_str(&signed).map_err(MessageError::from)?;
+        let message::Offered {
+            sdp,
+            take_over,
+            if_free,
+        } = serde_json::from_str(&signed).map_err(MessageError::from)?;
         Ok(Offer {
             introduction,
             viewer,
             signed,
             sdp,
             take_over,
+            if_free,
             paired: None,
         })
     }
@@ -435,11 +440,11 @@ impl Offer {
         self.paired.as_ref()
     }
 
-    /// Whether the viewer gets the place that `connected` has: it is the same one, or its user
-    /// agreed to replace exactly that one.
+    /// Whether the viewer gets the place that `connected` has: it did not ask to leave the place
+    /// alone, and is the same one or its user agreed to replace exactly that one.
     #[must_use]
     pub fn may_replace(&self, connected: &PublicKey) -> bool {
-        self.viewer == *connected || self.take_over.as_ref() == Some(connected)
+        !self.if_free && (self.viewer == *connected || self.take_over.as_ref() == Some(connected))
     }
 
     /// The message that accepts the viewer, with the session description of the service.

@@ -466,6 +466,9 @@ pub enum ConnectError {
     /// [`Acquaintance::take_over`] takes it.
     #[error("{} is connected", .0.name())]
     Occupied(Occupied),
+    /// OS Services 1.0.0 cannot be asked for a free place only, so it is left alone.
+    #[error("OS Services 1.0.0 cannot be asked for a free place only")]
+    CannotAskIfFree,
     /// A message of the computer does not follow the protocol, or it did not sign its answer.
     #[error("the computer did not answer as OS Services does")]
     Pairing(#[from] MessageError),

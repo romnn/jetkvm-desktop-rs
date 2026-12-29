@@ -48,7 +48,8 @@ If somebody else is connected directly when you start the viewer, it asks whethe
 ## When the JetKVM takes over
 
 One of the two is in use at a time, and has the picture, the sound, your input, the clipboard and files.
-Unless you choose, that is the direct one whenever it works.
+Unless you choose, that is the direct one whenever it works, as it is the faster one.
+The JetKVM only stands in.
 
 The JetKVM takes over:
 
@@ -58,8 +59,10 @@ The JetKVM takes over:
 - when OS Services shows a picture but cannot take your keyboard or mouse for two seconds, as when the foreground window on Windows [runs as an administrator]({{< ref "/docs/direct/windows.md#programs-that-run-as-an-administrator" >}})
 - when another viewer takes over the direct connection
 
-In the last two cases, the direct connection waits until you press <kbd>Reconnect</kbd> in the settings.
-Otherwise it comes back by itself, such as one to two seconds after somebody unlocks Windows.
+The direct connection comes back by itself as soon as it can, such as one to two seconds after somebody unlocks Windows or closes the administrator's program.
+Until then the viewer tries it again at least every ten seconds.
+It does not take the place of another viewer by itself: it comes back once that one has left, or when you press <kbd>Reconnect</kbd> and choose to take over.
+With OS Services 1.0.0, it waits for <kbd>Reconnect</kbd> then.
 
 Each change cancels file transfers and turns the microphone off, and the viewer says briefly which connection it is.
 
@@ -70,7 +73,7 @@ Each change cancels file transfers and turns the microphone off, and the viewer 
 - **Preferred** chooses the JetKVM by hand.
   This lasts until you change it back or close the viewer.
 - **Direct** and **JetKVM** say how each connection is doing, and what is wrong with it.
-  If somebody else had the direct one when the viewer last tried, it says who, such as **Direct: laptop was connected**, and <kbd>Reconnect</kbd> asks whether to take over.
+  If somebody else has the direct one, it says who, such as **Direct: laptop is connected**, and <kbd>Reconnect</kbd> asks whether to take over.
 
 OS Services 1.0.0 on Windows cannot tell the viewer when an administrator's program is in front.
 Choose **JetKVM** under **Preferred** to control it, then **Direct** to switch back.

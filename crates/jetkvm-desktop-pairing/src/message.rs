@@ -115,6 +115,8 @@ pub(crate) struct Offered {
     pub sdp: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub take_over: Option<PublicKey>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub if_free: bool,
 }
 
 /// The answer, from the service.

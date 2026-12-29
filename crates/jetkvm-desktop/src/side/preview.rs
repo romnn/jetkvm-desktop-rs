@@ -722,7 +722,7 @@ fn draw_the_side_window() -> eyre::Result<()> {
         write("settings-launch", &[settings], &next_launch(&normal))?;
         let taken = without_direct(&normal, "Another client took over the device.");
         write("settings-ways", &[settings], &taken)?;
-        let occupied = without_direct(&normal, "laptop was connected.");
+        let occupied = without_direct(&normal, "laptop is connected.");
         write("settings-ways-occupied", &[settings], &occupied)?;
         let mut unpaired = without_direct(&normal, "not paired yet.");
         if let Some(ways) = &mut unpaired.ways {

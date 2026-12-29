@@ -124,7 +124,7 @@ A click on its window also does nothing when another program is in front.
 With OS Services newer than 1.0.0, the viewer reports **The target takes no keyboard or mouse yet** while the administrator's program is in front.
 
 - **If you [use both ways]({{< ref "/docs/jetkvm/both.md#when-the-jetkvm-takes-over" >}}),** the viewer then switches to the JetKVM after two seconds.
-  After you close the program or bring another window to the front, press <kbd>Reconnect</kbd> beside **Direct** in **Settings**.
+  Close the program or bring another window to the front, and it goes back to the direct connection by itself.
   With OS Services 1.0.0, [switch both ways by hand]({{< ref "/docs/jetkvm/both.md#choose-by-hand" >}}).
 - **Without a JetKVM,** someone at the computer has to change windows or close the program.
 
