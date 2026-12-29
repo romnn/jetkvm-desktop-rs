@@ -53,10 +53,7 @@ pub fn run(
             }
         }
     };
-    let ended = tell.clone();
-    let devices = Devices::new(event_loop.owned_display_handle(), runtime, move |window| {
-        ended(Envelope::WindowEnded(window));
-    });
+    let devices = Devices::new(event_loop.owned_display_handle(), runtime, events.clone());
     let start = Start {
         options,
         events,
@@ -100,6 +97,13 @@ pub enum Envelope {
     Menu(MenuPick),
     /// The thread that drew a window has let go of it.
     WindowEnded(Ended),
+    Access(accesskit_winit::Event),
+}
+
+impl From<accesskit_winit::Event> for Envelope {
+    fn from(event: accesskit_winit::Event) -> Self {
+        Self::Access(event)
+    }
 }
 
 struct Stages<'a> {
@@ -596,6 +600,16 @@ impl ApplicationHandler<Envelope> for Stages<'_> {
             Envelope::For(id, event) => self.on_event(event_loop, id, event),
             Envelope::Menu(pick) => self.on_menu(event_loop, pick),
             Envelope::WindowEnded(ended) => self.on_window_ended(event_loop, ended),
+            Envelope::Access(event) => {
+                let id = event.window_id;
+                if let Some(list) = self.stage.list().filter(|list| list.picker.is(id)) {
+                    list.picker.on_access(event.window_event);
+                } else if let Stage::View(viewer) = &mut self.stage {
+                    viewer.app.on_access(event);
+                } else if let Stage::Leaving(leaving) = &mut self.stage {
+                    leaving.windows.on_access(event);
+                }
+            }
         }
     }
 

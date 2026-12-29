@@ -7,7 +7,7 @@ use std::time::Duration;
 use egui::{Align2, CornerRadius, Id, Key, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
 use crate::side::theme::{Face, Palette, mix};
-use crate::side::view::{INSET, PADDING, TEXT, after_arrow, list, write, write_short};
+use crate::side::view::{INSET, PADDING, TEXT, after_arrow, announce, list, write, write_short};
 
 /// The height of the part with the field for an address, below the computers.
 const FOOTER_HEIGHT: f32 = 68.0;
@@ -125,11 +125,11 @@ impl View {
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .show(ui, |ui| {
                     if let Some(report) = &self.report {
-                        trouble(ui, &report.text, &palette);
+                        trouble(ui, "Unfinished work", &report.text, &palette);
                     }
                     // What is wrong with the address scrolls with the list, as it can take many lines.
                     if let Some(problem) = &self.problem {
-                        let place = trouble(ui, problem, &palette);
+                        let place = trouble(ui, "Cannot connect", problem, &palette);
                         if self.shown.as_ref() != Some(problem) {
                             ui.scroll_to_rect(place, Some(egui::Align::TOP));
                         }
@@ -203,6 +203,8 @@ impl View {
         let response = ui
             .new_child(egui::UiBuilder::new().max_rect(inside))
             .add_sized(inside.size(), field);
+        ui.ctx()
+            .accesskit_node_builder(response.id, |node| node.set_label("Name or address"));
         if response.changed() {
             self.report.take_if(|report| report.is_shown());
             self.problem = None;
@@ -277,7 +279,7 @@ fn show(
         return None;
     }
     if let Some(problem) = problem {
-        trouble(ui, problem, palette);
+        trouble(ui, "Some computers are missing", problem, palette);
     }
     let mut picked = None;
     for (title, computers) in [
@@ -300,8 +302,8 @@ fn show(
         }
     }
     if *searching {
-        let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
-        looking(ui, line.center(), "Looking for more…", palette);
+        let (_, line) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+        looking(ui, &line, "Looking for more…", palette);
     }
     picked
 }
@@ -309,8 +311,8 @@ fn show(
 /// Says in the middle that there is no computer, and what helps once all were asked.
 fn nothing(ui: &mut Ui, computers: &Computers, palette: &Palette) {
     if computers.searching {
-        let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
-        looking(ui, rect.center(), "Looking for computers…", palette);
+        let (_, area) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+        looking(ui, &area, "Looking for computers…", palette);
         return;
     }
     let help = "A computer with OS Services, or a JetKVM, appears here once it is in the same network. \
@@ -332,12 +334,14 @@ fn centered(text: &str, ink: egui::Color32) -> egui::text::LayoutJob {
 }
 
 /// Says above the computers what is wrong, in as many lines as it takes, and returns where.
-fn trouble(ui: &mut Ui, problem: &str, palette: &Palette) -> Rect {
+fn trouble(ui: &mut Ui, summary: &'static str, problem: &str, palette: &Palette) -> Rect {
     let mut text = centered(problem, palette.trouble_ink);
     text.wrap.max_width = ui.available_width() - 2.0 * (INSET + PADDING);
     let text = ui.painter().layout_job(text);
     let room = vec2(ui.available_width(), text.size().y + 24.0);
-    let (place, _) = ui.allocate_exact_size(room, Sense::hover());
+    let (place, response) = ui.allocate_exact_size(room, Sense::hover());
+    announce(ui, place, Id::unique(summary), summary);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, problem));
     let top = place.center_top() + vec2(0.0, 12.0);
     ui.painter().galley(top, text, palette.trouble_ink);
     place
@@ -345,7 +349,10 @@ fn trouble(ui: &mut Ui, problem: &str, palette: &Palette) -> Rect {
 
 /// Says in the middle why there is no list, in `text` below a `title`.
 fn explain(ui: &mut Ui, title: &str, text: &str, palette: &Palette) {
-    let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Label, true, format!("{title}. {text}"))
+    });
     let middle = rect.center();
     let (at, anchor) = (middle - vec2(0.0, 14.0), Align2::CENTER_BOTTOM);
     write(ui, at, anchor, title, Face::Medium, 15.0, palette.ink);
@@ -357,7 +364,9 @@ fn explain(ui: &mut Ui, title: &str, text: &str, palette: &Palette) {
 }
 
 /// Writes `text` around `at`, after spokes that light up one after the other as long as this is drawn.
-fn looking(ui: &Ui, at: egui::Pos2, text: &str, palette: &Palette) {
+fn looking(ui: &Ui, area: &egui::Response, text: &str, palette: &Palette) {
+    area.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+    let at = area.rect.center();
     let aside = vec2(SPOKE_END + 0.5 * BESIDE_SPOKES, 0.0);
     let anchor = Align2::CENTER_CENTER;
     let text = write(
@@ -441,6 +450,23 @@ impl Computer {
         let id = row_id(self.row);
         let whole = frame.expand2(vec2(PADDING, 0.0));
         let response = ui.interact(whole, id, Sense::click());
+        ui.ctx().accesskit_node_builder(id, |node| {
+            let action = if self.access == Access::Unknown {
+                "Pair with"
+            } else {
+                "Connect to"
+            };
+            node.set_role(egui::Role::Button);
+            node.set_label(format!("{action} {}", self.name));
+            if chosen.is_some() {
+                node.set_aria_current(egui::accesskit::AriaCurrent::True);
+            }
+            if !self.reachable {
+                node.set_description(NOT_REACHABLE);
+            } else if self.access == Access::JetKvm {
+                node.set_description("JetKVM");
+            }
+        });
         if response.gained_focus() || chosen.is_some_and(|chosen| chosen.moved) {
             response.scroll_to_me(None);
         }
@@ -453,7 +479,11 @@ impl Computer {
         let forget = (self.access == Access::Known).then(|| {
             let at = frame.right_center() + vec2(0.5 * (FORGET - CROSS), 0.0);
             let at = Align2::RIGHT_CENTER.anchor_size(at, vec2(FORGET, FORGET));
-            ui.interact(at, forget_id(id), Sense::click())
+            let response = ui.interact(at, forget_id(id), Sense::click());
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Forget {}", self.name))
+            });
+            response
         });
         let forget_chosen = forget
             .as_ref()
@@ -480,14 +510,15 @@ impl Computer {
             frame.width() * 0.68,
             ink,
         );
-        match forget {
-            Some(forget) if pointed_at => {
-                cross(ui, forget.rect, forget_chosen, palette);
-                if forget.clicked() {
-                    return Some(Pick::Forget(self.row));
-                }
-            }
-            _ => self.state(ui, frame, palette),
+        if let Some(forget) = &forget
+            && pointed_at
+        {
+            cross(ui, forget.rect, forget_chosen, palette);
+        } else {
+            self.state(ui, frame, palette);
+        }
+        if forget.is_some_and(|forget| forget.clicked()) {
+            return Some(Pick::Forget(self.row));
         }
         response.clicked().then(|| self.pick())
     }
@@ -534,6 +565,83 @@ mod tests {
 
     use super::*;
     use crate::picker::preview::{Pages, press};
+
+    #[gtest]
+    fn a_reader_can_forget_a_computer_without_pointing_at_it() -> googletest::Result<()> {
+        use egui::accesskit::{Action, ActionRequest, Role, TreeId};
+
+        let saved = RowId(1);
+        let computers = Computers {
+            saved: vec![Computer {
+                name: "Desktop".into(),
+                row: saved,
+                access: Access::Known,
+                reachable: true,
+            }],
+            found: vec![Computer {
+                name: "Laptop".into(),
+                row: RowId(2),
+                access: Access::Unknown,
+                reachable: true,
+            }],
+            ..Computers::default()
+        };
+        let context = egui::Context::default();
+        crate::side::theme::dress(&context);
+        let mut view = View {
+            problem: Some("Two computers match the address you entered.".into()),
+            chosen: Some(saved),
+            ..View::default()
+        };
+        let mut draw = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(340.0, 480.0))),
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut pick = None;
+            let mut output = context.run_ui(input, |ui| {
+                pick = view.show(ui, &computers).or(pick.take());
+            });
+            output.textures_delta.clear();
+            (output.platform_output.accesskit_update, pick)
+        };
+        let (without_reader, _) = draw(vec![]);
+        expect_that!(without_reader, none());
+        context.enable_accesskit();
+        let (tree, _) = draw(vec![]);
+        let tree = tree.or_fail()?;
+        let named = |role, name| {
+            tree.nodes
+                .iter()
+                .find(|(_, node)| node.role() == role && node.label() == Some(name))
+        };
+        let (field, _) = named(Role::TextInput, "Name or address").or_fail()?;
+        expect_that!(tree.focus, eq(*field));
+        for name in ["Connect to Desktop", "Pair with Laptop"] {
+            let (_, button) = named(Role::Button, name).or_fail()?;
+            expect_that!(button.supports_action(Action::Click), eq(true));
+            expect_that!(button.is_selected(), none());
+        }
+        let (_, status) = named(Role::Status, "Cannot connect").or_fail()?;
+        expect_that!(status.live(), some(eq(egui::accesskit::Live::Polite)));
+        let (_, details) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.value() == Some("Two computers match the address you entered."))
+            .or_fail()?;
+        expect_that!(details.live(), none());
+        let (forget, _) = named(Role::Button, "Forget Desktop").or_fail()?;
+        let click = egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: *forget,
+            data: None,
+        });
+        let (_, pick) = draw(vec![click]);
+        expect_that!(pick, some(eq(&Pick::Forget(saved))));
+        Ok(())
+    }
 
     /// A click on the right edge forgets a computer that this viewer knows, and is one on the computer
     /// everywhere else.

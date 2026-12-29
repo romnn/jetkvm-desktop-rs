@@ -177,6 +177,7 @@ enum Waiting {
 
 /// The window while it is open.
 struct Open {
+    access: accesskit_winit::Adapter,
     drawing: Drawing,
     input: egui_winit::State,
     painted: Arc<Mutex<Option<Painted>>>,
@@ -447,11 +448,28 @@ impl Picker {
         }
     }
 
+    pub fn on_access(&mut self, event: accesskit_winit::WindowEvent) {
+        use accesskit_winit::WindowEvent;
+        if let Some(open) = &mut self.window {
+            match event {
+                WindowEvent::InitialTreeRequested => open.input.egui_ctx().enable_accesskit(),
+                WindowEvent::AccessibilityDeactivated => open.input.egui_ctx().disable_accesskit(),
+                WindowEvent::ActionRequested(request) => open
+                    .input
+                    .egui_input_mut()
+                    .events
+                    .push(egui::Event::AccessKitActionRequest(request)),
+            }
+            self.redraw();
+        }
+    }
+
     /// Takes an event of the window; returns whether the user closed it.
     pub fn on_window_event(&mut self, event: &WindowEvent) -> Next {
         let Some(open) = &mut self.window else {
             return Next::Ask;
         };
+        open.access.process_event(&open.drawing.window, event);
         open.facts.take(event);
         let mut redraws = false;
         match event {
@@ -513,7 +531,10 @@ impl Picker {
                 picked = self.view.show(ui, &computers).or(picked.take());
             }
         });
-        let platform = std::mem::take(&mut output.platform_output);
+        let mut platform = std::mem::take(&mut output.platform_output);
+        if let Some(tree) = platform.accesskit_update.take() {
+            open.access.update_if_active(|| tree);
+        }
         open.input.handle_platform_output(window, platform);
         let viewports = std::mem::take(&mut output.viewport_output);
         let delays = viewports.values().map(|viewport| viewport.repaint_delay);
@@ -662,7 +683,7 @@ impl Open {
             .with_title(title)
             .with_inner_size(SIZE)
             .with_min_inner_size(LEAST_SIZE);
-        let window = Arc::new(event_loop.create_window(attributes)?);
+        let (window, access) = devices.egui_window(event_loop, attributes)?;
         let context = egui::Context::default();
         theme::dress(&context);
         let facts = Facts::default();
@@ -675,6 +696,7 @@ impl Open {
         };
         let gate = Arc::new(Gate::new(window.inner_size()));
         Ok(Self {
+            access,
             drawing: devices.draw(Role::List, window, gate, artist)?,
             input,
             painted,

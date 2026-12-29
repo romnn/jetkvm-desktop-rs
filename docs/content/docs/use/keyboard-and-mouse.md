@@ -76,6 +76,22 @@ You can reopen the side window or bring it to the front in full screen.
 - **On macOS,** choose **View → Controls** in the menu bar.
 - **On Linux and Windows,** move the pointer to the top edge of the viewer, and click <kbd>Controls</kbd>.
 
+## Screen readers
+
+On Linux, macOS and Windows, your screen reader can read the [list of computers]({{< ref "/docs/use/choose.md" >}}) and the **Controls** window.
+In **Metrics**, you can read the current latency, hear which times it leaves out and follow the path of the picture.
+When the warning changes, the viewer announces the new message, such as **Slow network**, without reading every new number aloud.
+
+If a connection fails, the viewer announces a short message such as **Not reachable**.
+You can read the full explanation separately.
+It may include an address, as can the list of computers, the address field, **Settings** and **Power**.
+Check the address in **Power** before you turn a computer off.
+
+The viewer hides the digits of pairing codes and TV PINs on screen and from screen readers.
+
+The other computer sends its screen as a picture.
+Your screen reader cannot read the windows inside that picture.
+
 ## Keyboard and mouse
 
 Both go to the other computer while the viewer has the focus.

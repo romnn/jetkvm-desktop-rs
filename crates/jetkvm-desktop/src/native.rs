@@ -45,6 +45,23 @@ impl Facts {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub fn appkit_window(
+    window: &Window,
+) -> color_eyre::eyre::Result<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
+    use color_eyre::eyre::{self, OptionExt as _};
+    use objc2_app_kit::NSView;
+    use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+
+    let RawWindowHandle::AppKit(handle) = window.window_handle()?.as_raw() else {
+        eyre::bail!("the window has no AppKit view");
+    };
+    // SAFETY: winit lends its live NSView on the main thread for the lifetime of the window.
+    #[expect(unsafe_code, reason = "winit hands out the view as a pointer")]
+    let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    view.window().ok_or_eyre("the view has no window")
+}
+
 /// Returns what translates the input of `window` for `egui`, which knows these `facts` from the start.
 pub fn egui_input(
     egui: egui::Context,

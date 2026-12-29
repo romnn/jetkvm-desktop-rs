@@ -8,7 +8,7 @@ use jetkvm_desktop_video::Scaling;
 
 use super::snapshot::{Action, Snapshot, Stream};
 use super::theme::{self, Face, Palette, mix};
-use super::view::{INSET, TEXT, floating, list, write, write_short};
+use super::view::{INSET, TEXT, list, menu, read, write, write_short};
 use crate::NAME;
 use crate::audio::controls::{Change, Control};
 use crate::guest::{Delivery, LOW_VIDEO_RATE, Services, video_rate_name};
@@ -32,7 +32,7 @@ enum Value<'a> {
     Switch {
         id: Id,
         on: bool,
-        /// A disabled switch has no action or hit area.
+        /// A disabled switch has no action.
         action: Option<Action>,
     },
     Choice(Vec<Choice>),
@@ -451,7 +451,7 @@ fn group(
     actions: &mut Vec<Action>,
 ) {
     let frames = list(ui, title, rows.len(), palette);
-    for (Row { name, value }, row) in rows.into_iter().zip(frames) {
+    for (index, (Row { name, value }, row)) in rows.into_iter().zip(frames).enumerate() {
         let label = write_short(
             ui,
             row.left_center(),
@@ -466,6 +466,7 @@ fn group(
         );
         match value {
             Value::Text(text) => {
+                read(ui, row, (title, index), || format!("{name}, {text}"));
                 write(
                     ui,
                     row.right_center(),
@@ -477,13 +478,25 @@ fn group(
                 );
             }
             Value::Switch { id, on, action } => {
-                switch(ui, row, id, on, action, palette, actions);
+                actions.extend(switch(ui, row, id, name, on, action, palette));
             }
             Value::Choice(choices) => {
                 choose(ui, row, name, label.right(), choices, palette, actions);
             }
             Value::Button { id, label, action } => {
-                if button(ui, row, id, label, palette) {
+                let response = button(ui, row, id, label, palette);
+                ui.ctx().accesskit_node_builder(id, |node| {
+                    node.set_role(egui::Role::Button);
+                    node.set_label(match action {
+                        Action::Paste(_) => label.to_owned(),
+                        Action::StopPaste(_) => "Stop receiving files".to_owned(),
+                        Action::PlayOnTv(_) => format!("Play on {name}"),
+                        Action::StopTv => format!("{label} streaming to {name}"),
+                        Action::ForgetTvs => "Forget paired TVs".to_owned(),
+                        _ => format!("{name}, {label}"),
+                    });
+                });
+                if response.clicked() {
                     actions.push(action);
                 }
             }
@@ -496,8 +509,8 @@ fn group(
     }
 }
 
-/// Draws `label` at the right edge of `row`; returns whether the user clicked it.
-fn button(ui: &Ui, row: Rect, id: Id, label: &str, palette: &Palette) -> bool {
+/// Draws `label` at the right edge of `row`.
+fn button(ui: &Ui, row: Rect, id: Id, label: &str, palette: &Palette) -> egui::Response {
     let response = ui.interact(row, id, Sense::click());
     // Its color tells it from the plain text of other rows.
     let ink = if response.hovered() {
@@ -507,7 +520,7 @@ fn button(ui: &Ui, row: Rect, id: Id, label: &str, palette: &Palette) -> bool {
     };
     let (at, align) = (row.right_center(), Align2::RIGHT_CENTER);
     write(ui, at, align, label, Face::Regular, TEXT, ink);
-    response.clicked()
+    response
 }
 
 /// The digits the user has typed of a PIN, and the request they are for.
@@ -533,6 +546,7 @@ fn pin(ui: &mut Ui, row: Rect, request: PinRequest, palette: &Palette) -> Option
         mix(palette.raised, palette.ink, 0.08),
     );
     let field = egui::TextEdit::singleline(&mut digits)
+        .password(true)
         .id(id)
         .frame(egui::Frame::NONE)
         .font(egui::FontId::monospace(TEXT))
@@ -541,6 +555,8 @@ fn pin(ui: &mut Ui, row: Rect, request: PinRequest, palette: &Palette) -> Option
     // A part of its own, as the rows lie where the layout has already been.
     let inside = egui::UiBuilder::new().max_rect(rect.shrink2(vec2(6.0, 4.0)));
     let response = ui.new_child(inside).add(field);
+    ui.ctx()
+        .accesskit_node_builder(id, |node| node.set_label("PIN on the TV"));
     if appeared {
         response.request_focus();
     }
@@ -558,24 +574,25 @@ fn switch(
     ui: &Ui,
     row: Rect,
     id: Id,
+    name: &str,
     on: bool,
     action: Option<Action>,
     palette: &Palette,
-    actions: &mut Vec<Action>,
-) {
+) -> Option<Action> {
     let size = vec2(34.0, 20.0);
     let rect = Align2::RIGHT_CENTER.anchor_size(row.right_center(), size);
-    let (slide, knob_color) = if let Some(action) = action {
-        if ui.interact(rect.expand(4.0), id, Sense::click()).clicked() {
-            actions.push(action);
-        }
+    let enabled = action.is_some();
+    let (sense, slide, knob_color) = if enabled {
         (
+            Sense::click(),
             ui.ctx().animate_bool_with_time(id, on, 0.15),
             Color32::WHITE,
         )
     } else {
-        (0.0, palette.idle)
+        (Sense::hover(), 0.0, palette.idle)
     };
+    let response = ui.interact(rect.expand(4.0), id, sense);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, enabled, on, name));
     let off = mix(palette.raised, palette.ink, 0.18);
     ui.painter().rect_filled(
         rect,
@@ -585,6 +602,7 @@ fn switch(
     let knob = egui::lerp(rect.left() + 10.0..=rect.right() - 10.0, slide);
     ui.painter()
         .circle_filled(pos2(knob, rect.center().y), 8.0, knob_color);
+    action.filter(|_| response.clicked())
 }
 
 /// Draws the current choice at the right edge of `row`, which opens the others.
@@ -598,6 +616,14 @@ fn choose(
     actions: &mut Vec<Action>,
 ) {
     let response = ui.interact(row, Id::unique(("choice", name)), Sense::click());
+    let current = choices.iter().find(|choice| choice.current);
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_role(egui::Role::ComboBox);
+        node.set_label(name);
+        if let Some(current) = current {
+            node.set_value(current.name.as_str());
+        }
+    });
     let ink = if response.hovered() {
         palette.ink
     } else {
@@ -612,7 +638,7 @@ fn choose(
         TEXT,
         ink,
     );
-    if let Some(current) = choices.iter().find(|choice| choice.current) {
+    if let Some(current) = current {
         let text = match &current.action {
             Action::ShowDisplay(display) => &display.name,
             _ => &current.name,
@@ -627,38 +653,39 @@ fn choose(
             ink,
         );
     }
-    egui::Popup::menu(&response)
-        .align(egui::RectAlign::BOTTOM_END)
-        .frame(floating(palette).corner_radius(10).inner_margin(5))
-        .show(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for choice in choices {
-                let (face, ink) = if choice.current {
-                    (Face::Medium, palette.accent)
-                } else {
-                    (Face::Regular, palette.ink)
-                };
-                let job =
-                    egui::text::LayoutJob::single_section(choice.name, face.format(TEXT, ink));
-                let galley = ui.painter().layout_job(job);
-                let size = vec2(galley.size().x.max(CHOICE_MIN_WIDTH) + 20.0, 28.0);
-                let (row, response) = ui.allocate_at_least(size, Sense::click());
-                if response.hovered() {
-                    ui.painter().rect_filled(
-                        row,
-                        CornerRadius::same(6),
-                        palette.on_floating().raised,
-                    );
-                }
-                let left = row.left_center() + vec2(10.0, -galley.size().y / 2.0);
-                ui.painter().galley(left, galley, ink);
-                // The display that is shown can stand in for the one that the user chose before.
-                let counts = !choice.current || matches!(choice.action, Action::ShowDisplay(_));
-                if response.clicked() && counts {
+    menu(&response, egui::RectAlign::BOTTOM_END, palette, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for choice in choices {
+            let (face, ink) = if choice.current {
+                (Face::Medium, palette.accent)
+            } else {
+                (Face::Regular, palette.ink)
+            };
+            let job = egui::text::LayoutJob::single_section(choice.name, face.format(TEXT, ink));
+            let galley = ui.painter().layout_job(job);
+            let size = vec2(galley.size().x.max(CHOICE_MIN_WIDTH) + 20.0, 28.0);
+            let (row, response) = ui.allocate_at_least(size, Sense::click());
+            ui.ctx().accesskit_node_builder(response.id, |node| {
+                node.set_role(egui::Role::MenuItemRadio);
+                node.set_label(galley.text());
+                node.set_toggled(choice.current.into());
+            });
+            if response.hovered() {
+                ui.painter()
+                    .rect_filled(row, CornerRadius::same(6), palette.on_floating().raised);
+            }
+            let left = row.left_center() + vec2(10.0, -galley.size().y / 2.0);
+            ui.painter().galley(left, galley, ink);
+            // The display that is shown can stand in for the one that the user chose before.
+            let counts = !choice.current || matches!(choice.action, Action::ShowDisplay(_));
+            if response.clicked() {
+                ui.close();
+                if counts {
                     actions.push(choice.action);
                 }
             }
-        });
+        }
+    });
 }
 
 fn note(ui: &mut Ui, text: &str, palette: &Palette) {

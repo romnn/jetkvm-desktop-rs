@@ -57,8 +57,10 @@ pub fn full_screen_label(is_full: bool) -> &'static str {
 
 /// The side window, until it is dropped.
 pub struct SideWindow {
+    access: accesskit_winit::Adapter,
     drawing: Drawing,
     input: egui_winit::State,
+    reader: bool,
     /// What the viewer that has it now shows there.
     inbox: Arc<Mutex<Arc<Inbox>>>,
     /// Whether it has its Metrics tab open, with which it begins.
@@ -85,15 +87,23 @@ impl SideWindow {
         if let Some(position) = beside(viewer) {
             attributes = attributes.with_position(position);
         }
-        let window = Arc::new(event_loop.create_window(attributes)?);
+        let (window, access) = devices.egui_window(event_loop, attributes)?;
         let gate = Arc::new(Gate::new(window.inner_size()));
-        let inbox = Inbox::new(snapshot, proxy.clone(), window.id(), Arc::clone(&gate));
+        let inbox = Inbox::new(
+            snapshot,
+            proxy.clone(),
+            window.id(),
+            Arc::clone(&gate),
+            false,
+        );
         let inbox = Arc::new(Mutex::new(Arc::new(inbox)));
         let input = input_of(&window, Facts::default());
         let artist = Artist::new(Arc::clone(&inbox));
         let mut side = Self {
+            access,
             drawing: devices.draw(Role::Side, window, gate, artist)?,
             input,
+            reader: false,
             inbox,
             is_on_metrics: true,
             facts: Facts::default(),
@@ -105,7 +115,7 @@ impl SideWindow {
     /// Belongs to another viewer from now on, of which it shows `snapshot`, and nothing of the last one.
     pub fn hand_over(&mut self, snapshot: Snapshot, proxy: &WindowProxy) {
         let gate = Arc::clone(&self.drawing.gate);
-        let inbox = Inbox::new(snapshot, proxy.clone(), self.id(), gate);
+        let inbox = Inbox::new(snapshot, proxy.clone(), self.id(), gate, self.reader);
         *self.inbox.lock() = Arc::new(inbox);
         self.input = input_of(&self.drawing.window, self.facts);
         self.is_on_metrics = true;
@@ -150,12 +160,37 @@ impl SideWindow {
 
     /// Takes from `event` what it tells of the window, whoever has that.
     pub fn on_change(&mut self, event: &WindowEvent) {
+        self.access.process_event(&self.drawing.window, event);
         self.facts.take(event);
         match event {
             WindowEvent::Resized(size) => self.drawing.put_size(*size),
             WindowEvent::RedrawRequested if self.drawing.on_redraw() => self.drawing.gate.wake(),
             WindowEvent::Occluded(false) => self.drawing.gate.wake(),
             _ => {}
+        }
+    }
+
+    pub fn on_access(&mut self, event: accesskit_winit::WindowEvent) {
+        use accesskit_winit::WindowEvent;
+        match event {
+            WindowEvent::ActionRequested(request) => {
+                self.input
+                    .egui_input_mut()
+                    .events
+                    .push(egui::Event::AccessKitActionRequest(request));
+                self.hand_over_input();
+            }
+            WindowEvent::InitialTreeRequested | WindowEvent::AccessibilityDeactivated => {
+                self.reader = event == WindowEvent::InitialTreeRequested;
+                self.inbox.lock().read(self.reader);
+            }
+        }
+    }
+
+    pub fn publish_tree(&mut self) {
+        let tree = self.inbox.lock().take_tree();
+        if let Some(tree) = tree {
+            self.access.update_if_active(|| tree);
         }
     }
 

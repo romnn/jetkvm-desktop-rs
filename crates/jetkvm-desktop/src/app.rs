@@ -276,6 +276,18 @@ struct Still {
 }
 
 impl Windows {
+    pub fn on_access(&mut self, event: accesskit_winit::Event) {
+        if let Side::Open(side) = &mut self.side
+            && side.id() == event.window_id
+            && !matches!(
+                event.window_event,
+                accesskit_winit::WindowEvent::ActionRequested(_)
+            )
+        {
+            side.on_access(event.window_event);
+        }
+    }
+
     /// Takes them off the screen.
     pub fn hide(&mut self) {
         self.side = Side::Closed;
@@ -2508,6 +2520,7 @@ impl App {
             | UserEvent::Side(..)
             | UserEvent::Left(..) => return,
             UserEvent::SideOutdated => return self.update_side(),
+            UserEvent::SideTree(id) => return self.publish_side_tree(id),
             UserEvent::Session {
                 way,
                 session,
@@ -2608,6 +2621,22 @@ impl App {
         self.share_clipboard();
         if let Some(view) = &mut self.view {
             view.request_redraw();
+        }
+    }
+
+    fn publish_side_tree(&mut self, id: WindowId) {
+        if let Some(side) = self.side.as_mut().filter(|side| side.id() == id) {
+            side.publish_tree();
+        }
+    }
+
+    pub fn on_access(&mut self, event: accesskit_winit::Event) {
+        if let Some(side) = self
+            .side
+            .as_mut()
+            .filter(|side| side.id() == event.window_id)
+        {
+            side.on_access(event.window_event);
         }
     }
 

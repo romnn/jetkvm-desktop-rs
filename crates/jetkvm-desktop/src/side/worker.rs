@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use egui::RawInput;
+use egui::accesskit::TreeUpdate;
 use parking_lot::Mutex;
 use winit::window::WindowId;
 
@@ -24,9 +25,12 @@ pub struct Inbox {
     window: WindowId,
     waiting: Mutex<Waiting>,
     gate: Arc<Gate>,
+    /// A slow reader gets the newest tree without queuing a copy per frame.
+    tree: Mutex<Option<TreeUpdate>>,
 }
 
 struct Waiting {
+    reader: Option<bool>,
     snapshot: Arc<Snapshot>,
     input: RawInput,
     /// What is on the screen that a click must not be meant for by mistake, once anything of the viewer is
@@ -36,6 +40,7 @@ struct Waiting {
 
 /// What a frame is drawn from.
 struct Content {
+    reader: Option<bool>,
     snapshot: Arc<Snapshot>,
     input: RawInput,
 }
@@ -48,17 +53,34 @@ struct Shown {
 }
 
 impl Inbox {
-    pub fn new(snapshot: Snapshot, viewer: WindowProxy, window: WindowId, gate: Arc<Gate>) -> Self {
+    pub fn new(
+        snapshot: Snapshot,
+        viewer: WindowProxy,
+        window: WindowId,
+        gate: Arc<Gate>,
+        reader: bool,
+    ) -> Self {
         Self {
             viewer,
             window,
+            tree: Mutex::default(),
             waiting: Mutex::new(Waiting {
+                reader: Some(reader),
                 snapshot: Arc::new(snapshot),
                 input: RawInput::default(),
                 shown: None,
             }),
             gate,
         }
+    }
+
+    pub fn read(&self, enabled: bool) {
+        self.waiting.lock().reader = Some(enabled);
+        self.gate.wake();
+    }
+
+    pub fn take_tree(&self) -> Option<TreeUpdate> {
+        self.tree.lock().take()
     }
 
     pub fn put_snapshot(&self, snapshot: Snapshot) {
@@ -97,6 +119,7 @@ impl Inbox {
             }
         }
         Content {
+            reader: waiting.reader.take(),
             snapshot: Arc::clone(&waiting.snapshot),
             input,
         }
@@ -132,6 +155,7 @@ fn forget_presses(events: &mut Vec<egui::Event>) {
         egui::Event::PointerButton { pressed: true, .. }
         | egui::Event::Key { pressed: true, .. }
         | egui::Event::MouseWheel { .. }
+        | egui::Event::AccessKitActionRequest(_)
         | egui::Event::Text(_) => false,
         egui::Event::PointerButton { pressed: false, .. } => {
             !std::mem::replace(&mut released, true)
@@ -168,8 +192,15 @@ struct Scene {
     context: egui::Context,
     view: View,
     started: Instant,
-    /// What the last frame shows, and what the user did in it.
-    drawn: Option<(Arc<Snapshot>, Vec<Action>)>,
+    /// An animation that leaves the tree unchanged need not wake the viewer.
+    last_tree: Option<TreeUpdate>,
+    drawn: Option<Drawn>,
+}
+
+struct Drawn {
+    snapshot: Arc<Snapshot>,
+    actions: Vec<Action>,
+    tree: Option<TreeUpdate>,
 }
 
 impl Artist {
@@ -188,6 +219,7 @@ impl Scene {
             context,
             view: View::new(),
             started: Instant::now(),
+            last_tree: None,
             drawn: None,
         }
     }
@@ -204,18 +236,32 @@ impl drawing::Artist for Artist {
             context,
             view,
             started,
+            last_tree,
             drawn,
         } = &mut self.scene;
         let Content {
+            reader,
             snapshot,
             mut input,
         } = inbox.take();
+        if let Some(enabled) = reader {
+            *last_tree = None;
+            if enabled {
+                context.enable_accesskit();
+            } else {
+                context.disable_accesskit();
+            }
+        }
         input.time = Some(started.elapsed().as_secs_f64());
         let mut actions = Vec::new();
-        let output = context.run_ui(input, |ui| {
+        let mut output = context.run_ui(input, |ui| {
             actions = view.show(ui, &snapshot, Instant::now());
         });
-        *drawn = Some((snapshot, actions));
+        *drawn = Some(Drawn {
+            snapshot,
+            actions,
+            tree: output.platform_output.accesskit_update.take(),
+        });
         Frame {
             context: context.clone(),
             output,
@@ -223,12 +269,32 @@ impl drawing::Artist for Artist {
     }
 
     fn presented(&mut self) {
-        let Scene { inbox, drawn, .. } = &mut self.scene;
-        if let Some((snapshot, actions)) = drawn.take() {
-            inbox.shown(&snapshot);
-            for action in actions {
-                inbox.viewer.tell(UserEvent::Side(inbox.window, action));
+        let Scene {
+            inbox,
+            drawn,
+            last_tree,
+            ..
+        } = &mut self.scene;
+        let Some(Drawn {
+            snapshot,
+            actions,
+            tree,
+        }) = drawn.take()
+        else {
+            return;
+        };
+        inbox.shown(&snapshot);
+        if let Some(tree) = tree
+            && last_tree.as_ref() != Some(&tree)
+        {
+            let update = tree.clone();
+            *last_tree = Some(tree);
+            if inbox.tree.lock().replace(update).is_none() {
+                inbox.viewer.tell(UserEvent::SideTree(inbox.window));
             }
+        }
+        for action in actions {
+            inbox.viewer.tell(UserEvent::Side(inbox.window, action));
         }
     }
 
@@ -255,6 +321,7 @@ mod tests {
             WindowProxy::new(|_| Ok(())),
             WindowId::dummy(),
             Arc::new(Gate::new(PhysicalSize::new(312, 834 + u32::from(HEADER)))),
+            false,
         )
     }
 
@@ -263,6 +330,113 @@ mod tests {
         let inbox = new_inbox();
         inbox.shown(&preview::snapshot(preview::State::Normal, Instant::now()));
         inbox
+    }
+
+    #[gtest]
+    fn a_reader_can_follow_the_side_window_and_change_tabs() -> googletest::Result<()> {
+        use crate::drawing::Artist as _;
+        use crate::measure::Part;
+        use egui::accesskit::{self, Live, Role, Toggled};
+
+        let inbox = Arc::new(new_inbox());
+        let mut artist = Artist::new(Arc::new(Mutex::new(Arc::clone(&inbox))));
+        let mut draw = |events| {
+            inbox.put_input(RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(312.0, 834.0 + f32::from(HEADER)),
+                )),
+                events,
+                ..RawInput::default()
+            });
+            artist.draw().output.textures_delta.clear();
+            artist.presented();
+            inbox.take_tree()
+        };
+        expect_that!(draw(vec![]), none());
+        inbox.read(true);
+        let now = Instant::now();
+        let slow = preview::snapshot(preview::State::Slow(Part::Network), now);
+        let route = slow.path.tell(slow.computer().or_fail()?);
+        inbox.put_snapshot(slow);
+        let tree = draw(vec![]).or_fail()?;
+        let named = |tree: &TreeUpdate, role, name: &str| {
+            tree.nodes
+                .iter()
+                .find(|(_, node)| node.role() == role && node.label() == Some(name))
+                .cloned()
+        };
+        named(&tree, Role::Image, &route).or_fail()?;
+        let (_, tab) = named(&tree, Role::Tab, "Metrics").or_fail()?;
+        expect_that!(tab.is_selected(), some(eq(true)));
+        let (_, jitter) = named(&tree, Role::Button, "Network, Jitter").or_fail()?;
+        expect_that!(jitter.description(), some(contains_substring("ms")));
+
+        // The number changes while the one live message stays the same.
+        let latency = |tree: &TreeUpdate| {
+            tree.nodes
+                .iter()
+                .filter_map(|(_, node)| node.value())
+                .find(|value| value.starts_with("End-to-end latency"))
+                .map(str::to_owned)
+        };
+        let announcements = |tree: &TreeUpdate| {
+            tree.nodes
+                .iter()
+                .filter(|(_, node)| node.live() == Some(Live::Polite))
+                .map(|(id, node)| (*id, node.label().map(str::to_owned)))
+                .collect::<Vec<_>>()
+        };
+        let mut bad = preview::snapshot(preview::State::Bad(Part::Network), now);
+        bad.machine.enabled = false;
+        bad.audio.microphone = Control::Denied(By::Viewer);
+        inbox.put_snapshot(bad);
+        let later = draw(vec![]).or_fail()?;
+        expect_that!(
+            latency(&tree).or_fail()?,
+            not(eq(&latency(&later).or_fail()?))
+        );
+        expect_that!(announcements(&later), eq(&announcements(&tree)));
+        let (_, status) = named(&later, Role::Status, "Slow network").or_fail()?;
+        expect_that!(status.live(), some(eq(Live::Polite)));
+
+        let click = |role, name| -> googletest::Result<Event> {
+            let (id, node) = named(&later, role, name).or_fail()?;
+            expect_that!(node.supports_action(accesskit::Action::Click), eq(true));
+            Ok(Event::AccessKitActionRequest(accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: id,
+                data: None,
+            }))
+        };
+        let metrics = draw(vec![click(Role::Button, "Network, Loss")?]).or_fail()?;
+        for name in ["Bitrate", "Round trip", "Jitter", "Loss"] {
+            let (_, button) =
+                named(&metrics, Role::Button, &format!("Network, {name}")).or_fail()?;
+            expect_that!(button.toggled(), some(eq(Toggled::from(name == "Loss"))));
+            expect_that!(button.is_selected(), none());
+        }
+        let settings = draw(vec![click(Role::Tab, "Settings")?]).or_fail()?;
+        for name in ["Metrics", "Power", "Settings"] {
+            let (_, tab) = named(&settings, Role::Tab, name).or_fail()?;
+            expect_that!(tab.is_selected(), some(eq(name == "Settings")));
+        }
+        let (_, audio) = named(&settings, Role::Switch, "Audio").or_fail()?;
+        expect_that!(audio.toggled(), some(eq(Toggled::True)));
+        expect_that!(audio.supports_action(accesskit::Action::Click), eq(true));
+        let (_, mic) = named(&settings, Role::Switch, "Microphone").or_fail()?;
+        expect_that!(mic.is_disabled(), eq(true));
+        expect_that!(mic.toggled(), some(eq(Toggled::False)));
+        expect_that!(mic.supports_action(accesskit::Action::Click), eq(false));
+        named(&settings, Role::ComboBox, "Scaling").or_fail()?;
+        named(&settings, Role::PasswordInput, "PIN on the TV").or_fail()?;
+        let power = draw(vec![click(Role::Tab, "Power")?]).or_fail()?;
+        let (_, reset) = named(&power, Role::Button, "Reset").or_fail()?;
+        expect_that!(reset.is_disabled(), eq(true));
+        inbox.read(false);
+        expect_that!(draw(vec![]), none());
+        Ok(())
     }
 
     /// What the user presses before anything of a viewer is on the screen was not meant for it.
@@ -274,7 +448,9 @@ mod tests {
             ..RawInput::default()
         };
         inbox.put_input(press(1.0));
-        let Content { snapshot, input } = inbox.take();
+        let Content {
+            snapshot, input, ..
+        } = inbox.take();
         expect_that!(
             input.events,
             elements_are![eq(&button(pos2(1.0, 0.0), false))]
@@ -433,6 +609,7 @@ mod tests {
                 let Content {
                     snapshot,
                     mut input,
+                    ..
                 } = self.inbox.take();
                 input.screen_rect = Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,

@@ -351,11 +351,13 @@ impl Pairing {
         let asking = matches!(self.state, State::Asking(_));
         let ink = if asking { palette.ink } else { palette.quiet };
 
-        let whole = digits(ui, &"0".repeat(DIGITS), ink);
+        let whole = masked(ui, DIGITS, ink);
         let place = Align2::CENTER_CENTER.anchor_size(rect.center(), whole.size());
-        let mut layouter =
-            |ui: &Ui, text: &dyn egui::TextBuffer, _: f32| digits(ui, text.as_str(), ink);
+        let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, _: f32| {
+            masked(ui, text.as_str().chars().count(), ink)
+        };
         let field = egui::TextEdit::singleline(&mut self.typed)
+            .password(true)
             .id(id)
             .frame(egui::Frame::NONE)
             .margin(egui::Margin::ZERO)
@@ -366,6 +368,8 @@ impl Pairing {
         // The caret of egui would touch the digit before it, so another one is drawn below.
         inside.visuals_mut().text_cursor.stroke = Stroke::NONE;
         let shown = field.show(&mut inside);
+        ui.ctx()
+            .accesskit_node_builder(id, |node| node.set_label("Pairing code"));
         if asking && ui.memory(|memory| memory.focused().is_none()) {
             shown.response.request_focus();
         }
@@ -433,17 +437,17 @@ impl Pairing {
     }
 }
 
-/// Lays out the digits of a code in two groups.
-fn digits(ui: &Ui, text: &str, ink: Color32) -> Arc<Galley> {
+/// A custom layouter gets the clear text, and egui gives its glyphs to screen readers.
+fn masked(ui: &Ui, count: usize, ink: Color32) -> Arc<Galley> {
     let mut job = LayoutJob::default();
-    for (index, digit) in text.chars().enumerate() {
+    for index in 0..count {
         let space = match index {
             0 => 0.0,
             GROUP => GAP,
             _ => SPACE,
         };
         let format = Face::Number.format(DIGIT, ink);
-        job.append(digit.encode_utf8(&mut [0; 4]), space, format);
+        job.append("•", space, format);
     }
     ui.painter().layout_job(job)
 }
@@ -488,7 +492,7 @@ fn push(ui: &Ui, rect: Rect, id: Id, label: &str, palette: &Palette) -> bool {
 
 /// Draws a button in `rect`, faded and dead unless `enabled`; returns whether it was clicked.
 fn press(ui: &Ui, rect: Rect, id: Id, label: &str, enabled: bool, palette: &Palette) -> bool {
-    let clicked = button(ui, rect, id, 8, enabled, palette).clicked();
+    let clicked = button(ui, rect, id, label, 8, enabled, palette).clicked();
     let (at, anchor) = (rect.center(), Align2::CENTER_CENTER);
     let ink = fade(palette.ink, enabled);
     write(ui, at, anchor, label, Face::Regular, TEXT, ink);

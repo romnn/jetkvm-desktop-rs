@@ -218,6 +218,8 @@ pub enum UserEvent {
     Statistics,
     /// The side window has something else to show, which it learns apart from drawing a picture.
     SideOutdated,
+    /// The side window has a new tree for the screen reader.
+    SideTree(winit::window::WindowId),
     /// The current session takes input from now on.
     InputReady,
     /// The current session ended, and none is in use.

@@ -4,7 +4,7 @@ use egui::text::{LayoutJob, TextWrapping};
 use egui::{Align2, CornerRadius, Id, Rect, RectAlign, Response, Sense, Stroke, Ui, vec2};
 
 use super::theme::{self, Face, Palette};
-use super::view::{MARGIN, TEXT, after_arrow, floating, write};
+use super::view::{MARGIN, MENU_PADDING, TEXT, after_arrow, menu, write};
 use crate::computers::{ADD, Computers, DISCONNECT, Go, Known};
 
 const NAME_HEIGHT: f32 = 30.0;
@@ -16,7 +16,6 @@ const GAP: f32 = 4.0;
 const ICON: f32 = 16.0;
 
 const MENU_WIDTH: f32 = 284.0;
-const MENU_PADDING: i8 = 5;
 const ROW_HEIGHT: f32 = 26.0;
 
 /// The space before the text of a row, which the check mark is in.
@@ -41,7 +40,24 @@ pub fn show(ui: &mut Ui, header: Rect, computers: &Computers, palette: &Palette)
         vec2(width, NAME_HEIGHT),
     );
     let response = ui.interact(button, Id::unique("computers"), Sense::click());
-    if response.hovered() || response.has_focus() || egui::Popup::is_id_open(ui.ctx(), menu_id()) {
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_role(egui::Role::Button);
+        node.set_label(format!("Computers, {}", computers.title()));
+    });
+    let room = ui.ctx().content_rect().bottom() - button.bottom();
+    let mut picked = None;
+    let expanded = menu(&response, RectAlign::BOTTOM_START, palette, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.set_width(MENU_WIDTH - 2.0 * f32::from(MENU_PADDING));
+        egui::ScrollArea::vertical()
+            .max_height(room - 40.0)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| picked = rows(ui, computers, palette));
+        if picked.is_some() {
+            ui.close();
+        }
+    });
+    if response.hovered() || response.has_focus() || expanded {
         ui.painter()
             .rect_filled(button, CornerRadius::same(8), palette.raised);
     }
@@ -56,7 +72,7 @@ pub fn show(ui: &mut Ui, header: Rect, computers: &Computers, palette: &Palette)
         ICON,
         palette.quiet,
     );
-    menu(ui, &response, computers, palette)
+    picked
 }
 
 /// Returns whether the user clicked the full screen button at the right edge of `header`.
@@ -89,49 +105,20 @@ pub fn full_screen(ui: &Ui, header: Rect, is_full: bool, palette: &Palette) -> b
     response.clicked()
 }
 
-fn menu_id() -> Id {
-    Id::unique("menu of the computers")
-}
-
-/// Opens the menu below its `button` with a click on that; returns what the user picked.
-fn menu(ui: &Ui, button: &Response, computers: &Computers, palette: &Palette) -> Option<Go> {
-    let room = ui.ctx().content_rect().bottom() - button.rect.bottom();
-    let mut picked = None;
-    egui::Popup::menu(button)
-        .id(menu_id())
-        .align(RectAlign::BOTTOM_START)
-        .frame(
-            floating(palette)
-                .corner_radius(10)
-                .inner_margin(MENU_PADDING),
-        )
-        .show(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            ui.set_width(MENU_WIDTH - 2.0 * f32::from(MENU_PADDING));
-            egui::ScrollArea::vertical()
-                .max_height(room - 40.0)
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .show(ui, |ui| picked = rows(ui, computers, palette));
-        });
-    // egui closes it by itself only after a click.
-    if picked.is_some() {
-        egui::Popup::close_id(ui.ctx(), menu_id());
-    }
-    picked
-}
-
 /// Draws the rows of the menu, and returns what the user picked.
 fn rows(ui: &mut Ui, computers: &Computers, palette: &Palette) -> Option<Go> {
     let mut picked = None;
     let mut ids = Vec::new();
     let mut row = |ui: &mut Ui, text: &str, go: Go| {
-        let is_marked = matches!(&go, Go::To(identity) if computers.is_current(identity));
         // Two computers can have one name, and one can come in between while a button is held.
-        let id = match &go {
-            Go::To(identity) => Id::unique(("entry", identity)),
-            Go::Add | Go::ToList | Go::Quit => Id::unique(("entry", text)),
+        let (id, current) = match &go {
+            Go::To(identity) => (
+                Id::unique(("entry", identity)),
+                Some(computers.is_current(identity)),
+            ),
+            Go::Add | Go::ToList | Go::Quit => (Id::unique(("entry", text)), None),
         };
-        if entry(ui, id, text, is_marked, palette).clicked() {
+        if entry(ui, id, text, current, palette).clicked() {
             picked = Some(go);
         }
         ids.push(id);
@@ -166,9 +153,18 @@ fn follow_arrows(ui: &Ui, ids: &[Id]) {
 }
 
 /// Draws a row of the menu.
-fn entry(ui: &mut Ui, id: Id, text: &str, is_marked: bool, palette: &Palette) -> Response {
+fn entry(ui: &mut Ui, id: Id, text: &str, current: Option<bool>, palette: &Palette) -> Response {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::hover());
     let response = ui.interact(rect, id, Sense::click());
+    ui.ctx().accesskit_node_builder(id, |node| {
+        node.set_label(text);
+        if let Some(current) = current {
+            node.set_role(egui::Role::MenuItemRadio);
+            node.set_toggled(current.into());
+        } else {
+            node.set_role(egui::Role::MenuItem);
+        }
+    });
     if response.gained_focus() {
         response.scroll_to_me(None);
     }
@@ -179,7 +175,7 @@ fn entry(ui: &mut Ui, id: Id, text: &str, is_marked: bool, palette: &Palette) ->
     } else {
         palette.ink
     };
-    if is_marked {
+    if current == Some(true) {
         let tick = rect.left_center() + vec2(8.0, 0.0);
         let points = [vec2(0.0, 0.5), vec2(3.0, 3.5), vec2(8.5, -3.5)].map(|to| tick + to);
         ui.painter().line(points.to_vec(), Stroke::new(1.5, ink));
@@ -225,9 +221,7 @@ mod tests {
         if let Some(y) = click {
             picked = pages.click(pos2(100.0, y), draw).or(picked);
         }
-        let is_open = pages.show(vec![], |ui| {
-            Some(egui::Popup::is_id_open(ui.ctx(), menu_id()))
-        });
+        let is_open = pages.show(vec![], |ui| Some(egui::Popup::is_any_open(ui.ctx())));
         expect_that!(is_open, some(eq(false)), "after {keys:?} {click:?}");
         picked
     }
