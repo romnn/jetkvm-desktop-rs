@@ -23,6 +23,7 @@ Both need OS Services on the other computer:
 
 - **A text that your password manager marks as secret** stays on your computer, and the settings say so.
   To send it too, turn on [`share-clipboard-passwords`]({{< ref "/docs/settings/reference.md#in-the-settings-file" >}}).
+  Even then, a marked secret already on the clipboard when the viewer first draws a computer stays here.
 - **What a password manager marks as secret on the other computer** never leaves that one over a direct connection.
 - **A text that you copied for the viewer itself,** such as a code or the password of a JetKVM, stays on your computer.
   What you copy after you have answered the viewer is shared again.
@@ -42,8 +43,10 @@ On Sway and other desktops that are built on wlroots, a program that runs throug
 
 Drop files on the viewer, and they are saved in the other computer's Downloads folder.
 The viewer says briefly when they are on their way, and when they arrived or did not.
+On Wayland, if the viewer cannot read the list of dropped files, it tells you that none were sent.
 
 **Settings** in the side window lists them under **Files**, with how far each one is, where it was saved, or why it was not sent.
+**Unconfirmed** means that the viewer lost the answer and the file may already be there.
 Folders are refused, and so is every file while the viewer asks you something.
 
 Over a direct connection:

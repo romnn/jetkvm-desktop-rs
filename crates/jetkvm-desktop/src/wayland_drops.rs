@@ -11,10 +11,12 @@
 use std::convert::Infallible;
 use std::os::fd::AsFd as _;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use color_eyre::eyre;
+use parking_lot::Mutex;
 use tokio::io::AsyncReadExt as _;
 use tokio::net::unix::pipe;
 use tokio::runtime::Handle;
@@ -52,23 +54,60 @@ pub enum News {
     /// The user has dropped something that offers files.
     Began,
     /// These are the files, once the app that they come from has told.
-    Files(Vec<PathBuf>),
+    Files(eyre::Result<Vec<PathBuf>>),
 }
 
-/// Tells `proxy` of each file that is dropped on `window` from now on, if that is on Wayland.
+/// The one viewer that takes files, which can change while the thread waits for them.
+#[derive(Clone, Default)]
+pub struct Taker(Arc<Mutex<Option<Viewer>>>);
+
+struct Viewer {
+    /// The address of its window's surface.
+    surface: usize,
+    proxy: WindowProxy,
+}
+
+impl Taker {
+    /// Lets `window` take the files from now on, and `proxy` hear of them.
+    pub fn set(&self, window: &Window, proxy: WindowProxy) {
+        let Self(viewer) = self;
+        let handle = window.window_handle().map(|handle| handle.as_raw());
+        if let Ok(RawWindowHandle::Wayland(handle)) = handle {
+            let surface = handle.surface.addr().get();
+            *viewer.lock() = Some(Viewer { surface, proxy });
+        }
+    }
+
+    /// Lets nobody take files any more.
+    pub fn clear(&self) {
+        let Self(viewer) = self;
+        *viewer.lock() = None;
+    }
+
+    /// Returns who hears of the files that come in over `surface`.
+    fn at(&self, surface: usize) -> Option<WindowProxy> {
+        let Self(viewer) = self;
+        let viewer = viewer.lock();
+        let viewer = viewer.as_ref().filter(|viewer| viewer.surface == surface)?;
+        Some(viewer.proxy.clone())
+    }
+}
+
+/// Tells the viewer that takes them of the files dropped on it, until the app ends, if that is on Wayland.
 ///
 /// A thread waits for them, as winit's loop does not wake for the events of others.
-pub fn watch(window: &Window, event_loop: &ActiveEventLoop, runtime: Handle, proxy: WindowProxy) {
-    let Ok(RawWindowHandle::Wayland(handle)) = window.window_handle().map(|it| it.as_raw()) else {
-        return;
-    };
+pub fn watch(event_loop: &ActiveEventLoop, runtime: Handle) -> Taker {
+    let viewer = Taker::default();
+    let display = event_loop.owned_display_handle();
+    let handle = display.display_handle().map(|it| it.as_raw());
+    if !matches!(handle, Ok(RawDisplayHandle::Wayland(_))) {
+        return viewer;
+    }
     let drops = Drops {
-        viewer: handle.surface.addr().get(),
+        viewer: viewer.clone(),
         runtime,
-        proxy,
         drag: None,
     };
-    let display = event_loop.owned_display_handle();
     let started = std::thread::Builder::new()
         .name("dropped files".into())
         .spawn(move || {
@@ -78,13 +117,12 @@ pub fn watch(window: &Window, event_loop: &ActiveEventLoop, runtime: Handle, pro
     if let Err(err) = started {
         tracing::warn!(%err, "the window takes no dropped files");
     }
+    viewer
 }
 
 struct Drops {
-    /// The address of the viewer's surface, the only one that takes files.
-    viewer: usize,
+    viewer: Taker,
     runtime: Handle,
-    proxy: WindowProxy,
     /// The drag that is over one of the app's windows.
     drag: Option<Drag>,
 }
@@ -93,8 +131,8 @@ struct Drag {
     offer: WlDataOffer,
     /// The number of the event that brought it.
     serial: u32,
-    /// Whether it has files and is over the viewer.
-    wanted: bool,
+    /// The viewer that it came in over, which hears of it to the end, if it has files.
+    viewer: Option<WindowProxy>,
     /// Whether the desktop settled on a copy, without which `finish` is an error that ends the
     /// whole app.
     copies: bool,
@@ -106,7 +144,7 @@ impl Drag {
     /// Mutter, GNOME's compositor, applies a late answer of the window that the drag was over before
     /// to the whole drag, so the viewer's answer is repeated.
     fn accept(&self) {
-        if !self.wanted {
+        if self.viewer.is_none() {
             return;
         }
         self.offer.accept(self.serial, Some(FILE_LIST.into()));
@@ -146,20 +184,16 @@ impl Drops {
         }
     }
 
-    /// Takes the files of a drag that was dropped.
-    fn take(&self, drag: &Drag, connection: &Connection) -> eyre::Result<()> {
+    /// Takes the files of a drag that was dropped on `viewer`.
+    fn take(&self, drag: &Drag, viewer: &WindowProxy, connection: &Connection) {
         // What the viewer does as they are dropped counts, and the list may take a while.
-        self.proxy.tell(UserEvent::Drop(News::Began));
-        let list = self.runtime.block_on(read_list(&drag.offer, connection))?;
+        viewer.tell(UserEvent::Drop(News::Began));
+        let list = self.runtime.block_on(read_list(&drag.offer, connection));
         // The other window may have answered during the read.
         drag.accept();
         drag.offer.finish();
-        let files: Vec<_> = files(&list).collect();
-        // A link from a browser names no file here, so nothing was dropped.
-        if !files.is_empty() {
-            self.proxy.tell(UserEvent::Drop(News::Files(files)));
-        }
-        Ok(())
+        let paths = list.map(|list| files(&list).collect());
+        viewer.tell(UserEvent::Drop(News::Files(paths)));
     }
 }
 
@@ -212,14 +246,14 @@ impl Dispatch<WlDataDevice, ()> for Drops {
                 id: Some(offer),
                 ..
             } => {
-                let over_viewer = surface.id().as_ptr().addr() == drops.viewer;
+                let viewer = drops.viewer.at(surface.id().as_ptr().addr());
                 let has_files = offer
                     .data()
                     .is_some_and(|HasFiles(files)| files.load(Ordering::Relaxed));
                 let drag = Drag {
                     offer,
                     serial,
-                    wanted: over_viewer && has_files,
+                    viewer: viewer.filter(|_| has_files),
                     copies: false,
                 };
                 drag.accept();
@@ -238,11 +272,10 @@ impl Dispatch<WlDataDevice, ()> for Drops {
             wl_data_device::Event::Drop => {
                 if let Some(drag) = drops.drag.take() {
                     // Mutter can drop files that only the window before accepted.
-                    if drag.wanted
+                    if let Some(viewer) = &drag.viewer
                         && drag.copies
-                        && let Err(err) = drops.take(&drag, connection)
                     {
-                        tracing::warn!(%err, "taking the dropped files failed");
+                        drops.take(&drag, viewer, connection);
                     }
                     drag.offer.destroy();
                 }

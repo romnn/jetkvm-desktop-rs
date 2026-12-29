@@ -21,39 +21,41 @@ impl Reader {
         Ok(Self(arboard::Clipboard::new()?))
     }
 
-    /// Reads the text, which is withheld if it is marked, unless `passwords` are wanted too.
+    /// Reads the text, of which one that is marked is withheld unless `secrets` are wanted too.
     ///
     /// # Errors
     ///
     /// Fails when the clipboard cannot be read, or nothing tells whether what it holds is marked.
-    pub fn read(&mut self, passwords: bool) -> impl Future<Output = eyre::Result<Held>> {
-        ready(block_in_place(|| autoreleasepool(|_| self.held(passwords))))
+    pub fn read(&mut self, secrets: bool) -> impl Future<Output = eyre::Result<Held>> {
+        ready(block_in_place(|| autoreleasepool(|_| self.held(secrets))))
     }
 
-    /// Looks for the marks, and reads the text if there is none and nothing else was copied
+    /// Looks for the marks, and reads the text if that may be read and nothing else was copied
     /// meanwhile.
-    fn held(&mut self, passwords: bool) -> eyre::Result<Held> {
+    fn held(&mut self, secrets: bool) -> eyre::Result<Held> {
         let pasteboard = NSPasteboard::generalPasteboard();
         let copied = pasteboard.changeCount();
-        if !passwords {
-            let types = pasteboard
-                .types()
-                .ok_or_eyre("it does not list its types")?;
-            if types
-                .iter()
-                .any(|listed| MARKS.contains(&listed.to_string().as_str()))
-            {
-                return Ok(Held::Withheld);
-            }
+        let types = pasteboard
+            .types()
+            .ok_or_eyre("it does not list its types")?;
+        let is_marked = types
+            .iter()
+            .any(|listed| MARKS.contains(&listed.to_string().as_str()));
+        if is_marked && !secrets {
+            return Ok(Held::Withheld);
         }
         let text = match self.0.get_text() {
             Err(arboard::Error::ContentNotAvailable) => String::new(),
             text => text?,
         };
         eyre::ensure!(
-            passwords || pasteboard.changeCount() == copied,
+            pasteboard.changeCount() == copied,
             "another program copied something meanwhile"
         );
-        Ok(Held::Text(text))
+        Ok(if is_marked {
+            Held::Secret(text)
+        } else {
+            Held::Text(text)
+        })
     }
 }

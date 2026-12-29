@@ -2,9 +2,10 @@
 //! viewer.
 //!
 //! The thread of the windows owns the window, its input and everything it tells, and hands
-//! each to the thread of [`worker`], which draws it.
+//! each to [`worker`], which draws it on a thread of its own.
 
 pub mod canvas;
+mod computers;
 mod counter;
 mod diagram;
 mod graph;
@@ -25,66 +26,45 @@ mod worker;
 use std::sync::Arc;
 
 use color_eyre::eyre;
+use parking_lot::Mutex;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{MouseButton, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
+use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{UserAttentionType, Window, WindowId, WindowLevel};
 
+use self::computers::HEADER;
 use self::snapshot::Snapshot;
-use self::worker::{Inbox, Worker};
-use crate::{UserEvent, graphics};
+use self::worker::{Artist, Inbox};
+use crate::WindowProxy;
+use crate::drawing::{Drawing, Gate};
+use crate::graphics::{Devices, Role};
+use crate::native::{self, Facts};
 
-const TITLE: &str = concat!(env!("CARGO_PKG_NAME"), " Statistics");
-const SIZE: LogicalSize<f64> = LogicalSize::new(312.0, 834.0);
-const LEAST_SIZE: LogicalSize<f64> = LogicalSize::new(312.0, 418.0);
+/// What the window is called, also in the menu bar and where the viewer offers it.
+pub const TITLE: &str = "Controls";
+const SIZE: LogicalSize<f64> = LogicalSize::new(312.0, 834.0 + HEADER as f64);
+const LEAST_SIZE: LogicalSize<f64> = LogicalSize::new(312.0, 418.0 + HEADER as f64);
 
-/// What the viewer is drawn with, which the side window shares unless it is OpenGL.
-pub struct Graphics<'a> {
-    pub instance: &'a wgpu::Instance,
-    pub adapter: &'a wgpu::Adapter,
-}
-
-/// Where the one side window there is at a time stands.
-#[derive(Default)]
-pub enum Side {
-    #[default]
-    Closed,
-    Open(SideWindow),
-    /// Its thread has not let go of its surface yet.
-    Closing {
-        side: SideWindow,
-        next: Next,
-    },
-}
-
-/// What follows once a closing side window is gone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Next {
-    Nothing,
-    Open,
-    Quit,
-}
-
-/// The side window, from opening it until its thread has let go of its surface.
+/// The side window, until it is dropped.
 pub struct SideWindow {
-    window: Arc<Window>,
+    drawing: Drawing,
     input: egui_winit::State,
-    inbox: Arc<Inbox>,
+    /// What the viewer that has it now shows there.
+    inbox: Arc<Mutex<Arc<Inbox>>>,
     /// Whether it has its Metrics tab open, with which it begins.
     is_on_metrics: bool,
-    /// Whether nothing of it is on the screen, where the platform says so.
-    is_occluded: bool,
+    facts: Facts,
 }
 
 impl SideWindow {
-    /// Opens the window, which shows `snapshot` until [`Self::show`] brings a newer one.
+    /// Opens the window beside that of the `viewer`, which shows `snapshot` until
+    /// [`Self::show`] brings a newer one.
     pub fn open(
         event_loop: &ActiveEventLoop,
-        graphics: &Graphics<'_>,
-        runtime: &tokio::runtime::Handle,
-        proxy: &EventLoopProxy<UserEvent>,
+        devices: &Devices,
         viewer: &Window,
+        proxy: &WindowProxy,
         snapshot: Snapshot,
     ) -> eyre::Result<Self> {
         let mut attributes = Window::default_attributes()
@@ -97,58 +77,30 @@ impl SideWindow {
             attributes = attributes.with_position(position);
         }
         let window = Arc::new(event_loop.create_window(attributes)?);
-        // Its context only translates input, so the thread that draws, which locks its own
-        // for a whole frame, never holds up this one.
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "display scale factors are small numbers"
-        )]
-        let input = egui_winit::State::new(
-            egui::Context::default(),
-            egui::ViewportId::ROOT,
-            &window,
-            Some(window.scale_factor() as f32),
-            window.theme(),
-            None,
-        );
-        let inbox = Arc::new(Inbox::new(snapshot, window.inner_size()));
-        // The surface is created here, as macOS allows it on the main thread only.
-        let (surface, adapter) = if graphics.adapter.get_info().backend == wgpu::Backend::Gl {
-            let instance = graphics::opengl(event_loop.owned_display_handle());
-            let surface = instance.create_surface(Arc::clone(&window))?;
-            let options = wgpu::RequestAdapterOptions {
-                compatible_surface: Some(&surface),
-                ..wgpu::RequestAdapterOptions::default()
-            };
-            let adapter = runtime.block_on(instance.request_adapter(&options))?;
-            (surface, adapter)
-        } else {
-            let surface = graphics.instance.create_surface(Arc::clone(&window))?;
-            (surface, graphics.adapter.clone())
-        };
-        Worker {
-            inbox: Arc::clone(&inbox),
-            redraws: graphics::needs_frame_callbacks(&adapter, &window)
-                .then(|| Arc::clone(&window)),
-            surface,
-            adapter,
-            runtime: runtime.clone(),
-            proxy: proxy.clone(),
-        }
-        .spawn()?;
+        let gate = Arc::new(Gate::new(window.inner_size()));
+        let inbox = Inbox::new(snapshot, proxy.clone(), window.id(), Arc::clone(&gate));
+        let inbox = Arc::new(Mutex::new(Arc::new(inbox)));
+        let input = input_of(&window, Facts::default());
+        let artist = Artist::new(Arc::clone(&inbox));
         let mut side = Self {
-            window,
+            drawing: devices.draw(Role::Side, window, gate, artist)?,
             input,
             inbox,
             is_on_metrics: true,
-            is_occluded: false,
+            facts: Facts::default(),
         };
         side.hand_over_input();
         Ok(side)
     }
 
-    pub fn id(&self) -> WindowId {
-        self.window.id()
+    /// Belongs to another viewer from now on, of which it shows `snapshot`, and nothing of the last one.
+    pub fn hand_over(&mut self, snapshot: Snapshot, proxy: &WindowProxy) {
+        let gate = Arc::clone(&self.drawing.gate);
+        let inbox = Inbox::new(snapshot, proxy.clone(), self.id(), gate);
+        *self.inbox.lock() = Arc::new(inbox);
+        self.input = input_of(&self.drawing.window, self.facts);
+        self.is_on_metrics = true;
+        self.hand_over_input();
     }
 
     pub fn look_at_metrics(&mut self, is_on_metrics: bool) {
@@ -159,48 +111,51 @@ impl SideWindow {
     ///
     /// Some do not tell of a window that is hidden, such as Wayland and Windows, and it counts as seen there.
     pub fn shows_metrics(&self) -> bool {
-        self.is_on_metrics && !self.is_occluded
+        self.is_on_metrics && !self.facts.is_occluded
+    }
+
+    pub fn id(&self) -> WindowId {
+        self.drawing.id()
     }
 
     pub fn show(&self, snapshot: Snapshot) {
-        self.inbox.put_snapshot(snapshot);
+        self.inbox.lock().put_snapshot(snapshot);
     }
 
     pub fn focus(&self) {
-        self.window.set_minimized(false);
-        self.window.focus_window();
+        let window = &self.drawing.window;
+        window.set_minimized(false);
+        window.focus_window();
         // Wayland lets no app take the focus, so there this points the user at the window.
-        self.window
-            .request_user_attention(Some(UserAttentionType::Informational));
+        window.request_user_attention(Some(UserAttentionType::Informational));
     }
 
     pub fn keep_on_top(&self, on_top: bool) {
-        self.window.set_window_level(if on_top {
+        self.drawing.window.set_window_level(if on_top {
             WindowLevel::AlwaysOnTop
         } else {
             WindowLevel::Normal
         });
     }
 
-    /// Takes the window off the screen; [`UserEvent::SideEnded`] says when it can be dropped.
-    pub fn close(&self) {
-        self.window.set_visible(false);
-        self.inbox.close();
+    /// Takes from `event` what it tells of the window, whoever has that.
+    pub fn on_change(&mut self, event: &WindowEvent) {
+        self.facts.take(event);
+        match event {
+            WindowEvent::Resized(size) => self.drawing.put_size(*size),
+            WindowEvent::RedrawRequested if self.drawing.on_redraw() => self.drawing.gate.wake(),
+            WindowEvent::Occluded(false) => self.drawing.gate.wake(),
+            _ => {}
+        }
     }
 
     /// Hands `event` to the thread that draws.
     pub fn on_event(&mut self, event: &WindowEvent) {
+        self.on_change(event);
         match event {
-            WindowEvent::Resized(size) => self.inbox.put_size(*size),
-            WindowEvent::Occluded(is_occluded) => self.is_occluded = *is_occluded,
-            WindowEvent::RedrawRequested => {
-                if self.inbox.take_redraw() {
-                    self.window.request_redraw();
-                }
-                return;
-            }
             // The viewer takes the files.
-            WindowEvent::HoveredFile(_)
+            WindowEvent::RedrawRequested
+            | WindowEvent::HoveredFile(_)
             | WindowEvent::HoveredFileCancelled
             | WindowEvent::DroppedFile(_) => return,
             // The window has no use for the other buttons and keys, some of which make
@@ -214,18 +169,30 @@ impl SideWindow {
             }
             _ => {}
         }
-        if self.input.on_window_event(&self.window, event).repaint {
+        if self
+            .input
+            .on_window_event(&self.drawing.window, event)
+            .repaint
+        {
             self.hand_over_input();
         }
     }
 
     fn hand_over_input(&mut self) {
-        self.inbox
-            .put_input(self.input.take_egui_input(&self.window));
+        let input = self.input.take_egui_input(&self.drawing.window);
+        self.inbox.lock().put_input(input);
     }
 }
 
-/// Whether `key` moves between the window's controls or uses one, such as the field for a TV's
+/// Returns what translates the input of `window`.
+///
+/// Its context does no more than that, so the thread that draws, which locks its own for a whole frame, never
+/// holds up this one.
+fn input_of(window: &Window, facts: Facts) -> egui_winit::State {
+    native::egui_input(egui::Context::default(), window, facts, window.theme())
+}
+
+/// Whether `key` moves between the window's controls or uses one, such as a menu or the field for a TV's
 /// PIN.
 fn operates(key: &Key) -> bool {
     match key {
@@ -236,6 +203,8 @@ fn operates(key: &Key) -> bool {
                 | NamedKey::Space
                 | NamedKey::Escape
                 | NamedKey::Backspace
+                | NamedKey::ArrowUp
+                | NamedKey::ArrowDown
         ),
         Key::Character(text) => text.chars().all(|character| character.is_ascii_digit()),
         Key::Unidentified(_) | Key::Dead(_) => false,

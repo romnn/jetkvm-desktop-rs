@@ -6,9 +6,11 @@
 mod app;
 mod audio;
 mod clipboard;
+mod computers;
 mod config;
 mod connection;
 mod cursor;
+mod drawing;
 #[cfg(windows)]
 mod error_window;
 mod graphics;
@@ -18,6 +20,7 @@ mod input;
 mod keymap;
 mod machine;
 mod measure;
+mod native;
 mod network;
 mod notices;
 mod pairing;
@@ -31,7 +34,9 @@ mod reach;
 mod route;
 mod side;
 mod stages;
+mod tasks;
 mod tv;
+mod unfinished;
 mod verdict;
 #[cfg(target_os = "linux")]
 mod wayland_drops;
@@ -51,16 +56,16 @@ use jetkvm_desktop_client::state::DeviceState;
 use jetkvm_desktop_client::system_state::{Broker, Feed, Login};
 use jetkvm_desktop_video::{Acceleration, Scaling};
 use tokio::sync::watch;
-use winit::event_loop::{DeviceEvents, EventLoop, EventLoopProxy};
+use winit::event_loop::{DeviceEvents, EventLoop};
 
 use crate::audio::SessionAudio;
 use crate::config::{Config, Settings, Target};
 use crate::connection::Status;
 use crate::guest::{Problem, TransferUpdate};
-use crate::machine::MenuPick;
 use crate::machine::command::MachineOptions;
 use crate::pairing::Folder;
 use crate::pipeline::DecoderOutput;
+use crate::stages::Envelope;
 use crate::ways::Way;
 
 /// The name of the app in the windows, the menu bar and the list of a TV.
@@ -120,9 +125,6 @@ struct Options {
     /// neither, and looks at no sound device.
     #[arg(long)]
     no_audio: bool,
-    /// Lists the machines although there is an address, for [`start_with_list`].
-    #[arg(long, hide = true, overrides_with = "list")]
-    list: bool,
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -130,7 +132,7 @@ enum Command {
     Machine(MachineOptions),
 }
 
-/// Hands the window what other threads tell it.
+/// Hands a window what other threads tell it, for as long as it is there.
 #[derive(Clone)]
 pub struct WindowProxy(Arc<dyn Fn(UserEvent) -> Result<(), WindowGone> + Send + Sync>);
 
@@ -140,6 +142,13 @@ pub struct WindowProxy(Arc<dyn Fn(UserEvent) -> Result<(), WindowGone> + Send + 
 pub struct WindowGone;
 
 impl WindowProxy {
+    /// Whether both send to the same stage of the app.
+    #[must_use]
+    pub fn same(&self, other: &Self) -> bool {
+        let (Self(this), Self(other)) = (self, other);
+        Arc::ptr_eq(this, other)
+    }
+
     /// Hands every event to `send`.
     pub fn new(send: impl Fn(UserEvent) -> Result<(), WindowGone> + Send + Sync + 'static) -> Self {
         Self(Arc::new(send))
@@ -155,18 +164,11 @@ impl WindowProxy {
         send(event)
     }
 
-    /// Hands `event` to the window, for those who need not know that it is gone: the app ends
-    /// with it.
+    /// Hands `event` to the window, for those who need not know that it is gone.
     pub fn tell(&self, event: UserEvent) {
         if self.send_event(event).is_err() {
             tracing::debug!("the window is gone");
         }
-    }
-}
-
-impl From<EventLoopProxy<UserEvent>> for WindowProxy {
-    fn from(proxy: EventLoopProxy<UserEvent>) -> Self {
-        Self::new(move |event| proxy.send_event(event).map_err(|_| WindowGone))
     }
 }
 
@@ -238,10 +240,8 @@ pub enum UserEvent {
     PairingEnded,
     /// The user had a computer forgotten, so the list may have changed.
     Forgotten,
-    /// The user pressed Caps Lock, whose release goes unreported.
-    CapsLock,
-    /// The user picked an item of the Machine menu.
-    Menu(MenuPick),
+    /// The settings and the paired computers, as the [`crate::config::Reader`] has read them with this number.
+    Read(u64, Result<Arc<Config>, String>),
     /// Streaming to TVs has news, which wait where the window looks for them.
     TvNews,
     /// The TV that plays needs a keyframe to start or go on.
@@ -252,15 +252,12 @@ pub enum UserEvent {
     SettingsSaved(Result<(), String>),
     /// The power action sent last ended: sent, or why its outcome is unknown.
     PowerSent(Result<(), String>),
-    /// The user did something in the side window.
-    Side(crate::side::snapshot::Action),
-    /// The side window's thread ended, and let go of the window's surface.
-    SideEnded {
-        /// Whether it could not draw the window.
-        failed: bool,
-    },
-    /// Quitting has waited long enough for the side window.
-    Quit,
+    /// The user did something in this side window.
+    Side(winit::window::WindowId, crate::side::snapshot::Action),
+    /// The user pressed Caps Lock, whose release goes unreported.
+    CapsLock,
+    /// The next stage can start with this list, or show why the old list could not be refreshed.
+    Left(Arc<Config>, Option<String>),
 }
 
 fn main() -> eyre::Result<()> {
@@ -297,7 +294,7 @@ fn run(mut options: Options) -> eyre::Result<()> {
     let config = Config::read(
         options.config.take(),
         Folder::of_user()?,
-        &options.settings(),
+        options.settings(),
     )?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -309,7 +306,7 @@ fn run(mut options: Options) -> eyre::Result<()> {
         // Looked up only here, so a `JETKVM_ADDRESS` set for the window cannot fail a subcommand.
         None => {
             let target = options.target(&config)?;
-            stages::run(event_loop()?, target, &options, &config, &runtime)
+            stages::run(event_loop()?, target, &options, config, &runtime)
         }
     };
     runtime.shutdown_timeout(QUIT_PATIENCE);
@@ -319,7 +316,7 @@ fn run(mut options: Options) -> eyre::Result<()> {
 impl Options {
     /// Takes what the window is started for, if the command line names it.
     fn target(&mut self, config: &Config) -> eyre::Result<Option<Target>> {
-        let Some(address) = self.address.take().filter(|_| !self.list) else {
+        let Some(address) = self.address.take() else {
             return Ok(None);
         };
         let target = config.find(&address)?;
@@ -396,27 +393,6 @@ pub fn end(failed: bool) -> ! {
     unsafe {
         libc::_exit(i32::from(failed))
     }
-}
-
-/// Starts the app once more, as this one was started but with the list of machines, once a viewer has
-/// closed.
-///
-/// The list never comes back in the same process, as some of a viewer lasts as long as that:
-///
-/// - With OpenGL, the list and the viewer draw through one context, and wgpu panics when a surface goes
-///   while a thread compiles shaders, as one of the viewer's may.
-/// - GNOME tells only one receiver on winit's connection about dropped files, and the viewer's has no end.
-/// - On a Mac, neither the menu nor the watcher for Caps Lock has one.
-///
-/// # Errors
-///
-/// Fails when the program does not start, such as when an update has moved it.
-pub fn start_with_list() -> std::io::Result<()> {
-    std::process::Command::new(std::env::current_exe()?)
-        .arg("--list")
-        .args(std::env::args_os().skip(1))
-        .spawn()?;
-    Ok(())
 }
 
 /// Where the device's own state comes from.
@@ -503,7 +479,7 @@ pub struct Preferences {
     pub share_clipboard_passwords: bool,
 }
 
-fn event_loop() -> eyre::Result<EventLoop<UserEvent>> {
+fn event_loop() -> eyre::Result<EventLoop<Envelope>> {
     let mut event_loop = EventLoop::with_user_event();
     machine::prepare_event_loop(&mut event_loop);
     let event_loop = event_loop.build()?;
@@ -568,33 +544,13 @@ mod tests {
                 let options = [&["jetkvm-desktop"], arguments.as_slice()].concat();
                 let mut options = Options::try_parse_from(options)?;
                 let data = Folder::for_test(folder.path());
-                let config = Config::read(Some(path.clone()), data, &options.settings())?;
+                let config = Config::read(Some(path.clone()), data, options.settings())?;
                 let target = match &options.command {
                     Some(Command::Machine(machine)) => config.find(machine.address())?,
                     None => options.target(&config)?.ok_or_eyre("no target")?,
                 };
                 expect_that!(target.settings.cipher, some(eq(cipher)), "{arguments:?}");
             }
-        }
-        Ok(())
-    }
-
-    /// The way back to the list keeps what the viewer was started with, also when it is taken again.
-    #[gtest]
-    fn the_list_opens_with_the_same_arguments() -> eyre::Result<()> {
-        let started = [
-            "-c",
-            "file.toml",
-            "--direct",
-            "office",
-            "--",
-            "jetkvm.local",
-        ];
-        for list in [["--list"].as_slice(), &["--list", "--list"]] {
-            let options = Options::try_parse_from([&["jetkvm-desktop"], list, &started].concat())?;
-            expect_that!(options.list, eq(true));
-            expect_that!(options.config, some(eq("file.toml")));
-            expect_that!(options.address, some(eq("jetkvm.local")));
         }
         Ok(())
     }
@@ -612,7 +568,7 @@ mod tests {
             std::fs::write(&path, text)?;
             let options = Options::try_parse_from(["jetkvm-desktop"])?;
             let data = Folder::for_test(folder.path());
-            let mut config = Config::read(Some(path.clone()), data, &options.settings())?;
+            let mut config = Config::read(Some(path.clone()), data, options.settings())?;
             config.found_locally = found_locally;
             let settings = config.find("192.168.1.50")?.settings;
             let preferences = options.preferences(settings, &config)?;

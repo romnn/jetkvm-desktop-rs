@@ -10,10 +10,11 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre;
+use futures_util::future::OptionFuture;
 use jetkvm_desktop_client::address::Endpoint;
 use jetkvm_desktop_client::audio;
 use jetkvm_desktop_client::auth::{self, Login, LoginError, Refusal};
-use jetkvm_desktop_client::discovery::{Kind, NotFound};
+use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::guest;
 use jetkvm_desktop_client::pairing::viewer::Occupied;
 use jetkvm_desktop_client::pairing::{Name, PublicKey};
@@ -31,7 +32,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::audio::{AudioWorker, DeviceSettings, Sound};
 use crate::pairing::{Before, Failure, Keyring, KnownKey, Partner};
 use crate::password_file::PasswordFile;
-use crate::pipeline::{DecoderAttempt, DecoderOutput, DecoderWorker, VIDEO_QUEUE};
+use crate::pipeline::{DecoderAttempt, DecoderEnd, DecoderOutput, DecoderWorker, VIDEO_QUEUE};
 use crate::route::{Goal, Route, Whom};
 use crate::tv::{Outlet, SessionTap};
 use crate::ways::{News, Preference, Standby, Switch, Way};
@@ -83,7 +84,7 @@ pub enum Status {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Setback {
     pub reason: String,
-    /// Whether nothing answered at the address.
+    /// Whether nothing answered at the address, or that leads nowhere.
     pub is_unanswered: bool,
 }
 
@@ -194,7 +195,7 @@ enum Cause {
 /// What the connections are to do.
 pub struct Options {
     pub route: Route,
-    /// Which of the two the user wants.
+    /// Which of the two the user wants, until they leave the computer, which drops the sender.
     pub preference: watch::Receiver<Preference>,
     /// The weakest encryption that a session takes.
     pub cipher: Cipher,
@@ -206,7 +207,9 @@ pub struct Options {
     pub tv: crate::tv::Link,
 }
 
-/// Runs the connections on the current tokio runtime until the event loop goes away.
+/// Runs the connections on the current tokio runtime until the user leaves the computer.
+///
+/// By its end, the target has let go of every key and button, and nothing decodes any more.
 pub async fn run(options: Options, video_context: VideoContext, window: WindowProxy) {
     let Options {
         route,
@@ -220,7 +223,7 @@ pub async fn run(options: Options, video_context: VideoContext, window: WindowPr
     // keeps the connection from reconnecting.
     let decoder = |way| {
         DecoderWorker::spawn(video_context.clone(), window.clone())
-            .map(Arc::new)
+            .map(|(worker, end)| (Arc::new(worker), end))
             .inspect_err(|err| {
                 tracing::error!(?way, %err, "failed to start the decoder thread");
                 let status = Status::Stopped {
@@ -231,7 +234,7 @@ pub async fn run(options: Options, video_context: VideoContext, window: WindowPr
             })
             .ok()
     };
-    let Some(jetkvm) = decoder(Way::JetKvm) else {
+    let Some((jetkvm, jetkvm_end)) = decoder(Way::JetKvm) else {
         return;
     };
     let Route {
@@ -242,6 +245,9 @@ pub async fn run(options: Options, video_context: VideoContext, window: WindowPr
         ..
     } = route;
     let direct = direct.and_then(|direct| Some((direct, decoder(Way::Direct)?)));
+    let (direct, direct_end) = direct
+        .map(|(goal, (worker, end))| ((goal, worker), end))
+        .unzip();
     let player = audio.and_then(|muted| {
         AudioWorker::spawn(muted, window.clone())
             .inspect_err(|err| tracing::error!(%err, "failed to start the audio thread"))
@@ -275,18 +281,13 @@ pub async fn run(options: Options, video_context: VideoContext, window: WindowPr
         Switch::new(player, window.clone(), in_use).run(news, preference.clone(), direct.is_some());
     let jetkvm = link(Way::JetKvm, main, password_file, jetkvm);
     let direct = direct.map(|(direct, decoder)| link(Way::Direct, direct, None, decoder));
-    let direct = async {
-        match direct {
-            Some(direct) => direct.run().await,
-            None => std::future::pending().await,
-        }
-    };
-    // Whichever ends first does because the window is gone.
-    tokio::select! {
-        () = jetkvm.run() => {}
-        () = direct => {}
-        () = switch => {}
-    }
+    let direct = OptionFuture::from(direct.map(Link::run));
+    // Each ends as the user leaves, and none of them before.
+    tokio::join!(jetkvm.run(), direct, switch);
+    tokio::join!(
+        jetkvm_end.wait(),
+        OptionFuture::from(direct_end.map(DecoderEnd::wait))
+    );
 }
 
 /// What the connections of both ways share.
@@ -332,7 +333,7 @@ struct Link<'a> {
 }
 
 impl Link<'_> {
-    /// Keeps a session on this way until the event loop goes away.
+    /// Keeps a session on this way until the user leaves the computer.
     ///
     /// The login lives only here, in memory, and is used again for every reconnect until the
     /// device refuses it.
@@ -346,7 +347,7 @@ impl Link<'_> {
                 reconnect: None,
             };
             if self.show(stopped).is_ok() {
-                std::future::pending::<()>().await;
+                Self::left(self.preference).await;
             }
             return;
         }
@@ -361,7 +362,10 @@ impl Link<'_> {
                 self.cause = Cause::User;
                 consent = None;
             }
-            if self.preference.wait_for(wanted).await.is_err() || self.show_connecting().is_err() {
+            if self.has_left()
+                || self.preference.wait_for(wanted).await.is_err()
+                || self.show_connecting().is_err()
+            {
                 return;
             }
             let Ended { stable, next } = self.attempt(&mut login, consent.take()).await;
@@ -408,9 +412,15 @@ impl Link<'_> {
                 Next::Stop(why) => {
                     let (reconnect, wanted_again) = oneshot::channel();
                     let reconnect = Some(reconnect);
-                    if self.show(Status::Stopped { why, reconnect }).is_err()
-                        || wanted_again.await.is_err()
-                    {
+                    if self.show(Status::Stopped { why, reconnect }).is_err() {
+                        return;
+                    }
+                    // The window may never hear of the question, nor drop it, once the user leaves.
+                    let wanted_again = tokio::select! {
+                        again = wanted_again => again.is_ok(),
+                        () = Self::left(self.preference.clone()) => false,
+                    };
+                    if !wanted_again {
                         return;
                     }
                     self.cause = Cause::User;
@@ -419,6 +429,30 @@ impl Link<'_> {
                     retry = FIRST_RETRY;
                 }
             }
+        }
+    }
+
+    /// Whether the user has left the computer.
+    fn has_left(&self) -> bool {
+        self.preference.has_changed().is_err()
+    }
+
+    /// Waits until the user has left the computer.
+    async fn left(mut preference: watch::Receiver<Preference>) {
+        while preference.changed().await.is_ok() {}
+    }
+
+    /// Does `step` unless the user leaves the computer first, or wants this way no more.
+    ///
+    /// It is dropped then, so it must be none that has a session.
+    async fn while_wanted<T>(
+        way: Way,
+        mut preference: watch::Receiver<Preference>,
+        step: impl Future<Output = T>,
+    ) -> Option<T> {
+        tokio::select! {
+            done = step => Some(done),
+            _ = preference.wait_for(|preference| !way.is_wanted(*preference)) => None,
         }
     }
 
@@ -463,8 +497,8 @@ impl Link<'_> {
         }))?;
         let decision = tokio::select! {
             biased;
-            // The user chose the JetKVM instead, which counts also when both come at once.
-            Ok(_) = self.preference.wait_for(|preference| !way.is_wanted(*preference)) => {
+            // The user chose the JetKVM instead, which counts also when both come at once, or left.
+            _ = self.preference.wait_for(|preference| !way.is_wanted(*preference)) => {
                 Decision::Cancelled
             }
             decision = decision => decision.map_err(|_| WindowGone)?,
@@ -493,9 +527,12 @@ impl Link<'_> {
         let mut session = self.session(self.goal.clone(), consent, login).await;
         if let Err(Failure::NoSession(ConnectError::PasswordRequired { device })) = &session {
             self.failure = None;
-            match self.log_in(device).await {
-                Ok(new) => *login = new,
-                Err(err) => {
+            let logs_in =
+                Self::while_wanted(self.way, self.preference.clone(), self.log_in(device));
+            match logs_in.await {
+                None => return Ended::AGAIN,
+                Some(Ok(new)) => *login = new,
+                Some(Err(err)) => {
                     let next = Next::Retry(error_chain(err.as_ref()).into());
                     return Ended {
                         stable: false,
@@ -547,7 +584,7 @@ impl Link<'_> {
                 reason: text,
                 is_unanswered: matches!(
                     err,
-                    ConnectError::Connect(_) | ConnectError::NotFound(NotFound::Silent { .. })
+                    ConnectError::Connect(_) | ConnectError::Resolve(_) | ConnectError::NotFound(_)
                 ),
             })),
         }
@@ -665,9 +702,11 @@ impl Link<'_> {
             tap: Some(Arc::<SessionTap>::clone(&tap)),
         };
         let keyring = &self.shared.keyring;
-        let connected = keyring
-            .connect(&mut options, video_sender, audio_sender)
-            .await;
+        let connects = keyring.connect(&mut options, video_sender, audio_sender);
+        let connects = Self::while_wanted(self.way, self.preference.clone(), connects);
+        let Some(connected) = connects.await else {
+            return Ok(Ended::AGAIN);
+        };
         if let Expected::Computer(Some(key)) = options.destination.expected {
             self.expect(key);
         }
@@ -701,6 +740,10 @@ impl Link<'_> {
             .follow(&session, events, media, audio_settings, only_h264)
             .await;
         self.decoder.end(&output);
+        // What comes next here takes over from it, but another computer begins once nothing is left.
+        if self.has_left() {
+            session.closed().await;
+        }
         if self.way == Way::JetKvm {
             self.shared.window.tell(UserEvent::Hardware(None));
         }
@@ -801,7 +844,8 @@ impl Link<'_> {
                     session.close();
                     continue;
                 }
-                Ok(_) = self.preference.wait_for(unwanted), if !closing => {
+                // This also tells that the user has left.
+                _ = self.preference.wait_for(unwanted), if !closing => {
                     closing = true;
                     session.close();
                     continue;
@@ -897,6 +941,14 @@ struct Ended {
     stable: bool,
     /// What follows, or else what the user has to decide on.
     next: Result<Next, Finding>,
+}
+
+impl Ended {
+    /// The user changed their mind before there was a session.
+    const AGAIN: Self = Self {
+        stable: false,
+        next: Ok(Next::Again),
+    };
 }
 
 /// Wakes the window for what the session has to tell besides its events.
@@ -1379,22 +1431,12 @@ mod tests {
         /// Where they go for a TV.
         outlet: Arc<Outlet>,
         preference: watch::Sender<Preference>,
-        #[expect(
-            dead_code,
-            reason = "held, never read: dropping it ends the TV's wishes"
-        )]
+        /// What the TV wishes, until this is dropped.
         needs_h264: watch::Sender<bool>,
         /// Has the decoder thread panic as it hands over its next picture.
         decoder_panics: Arc<AtomicBool>,
-        #[expect(
-            dead_code,
-            reason = "held, never read: dropping the set ends the connections"
-        )]
         connections: JoinSet<()>,
-        #[expect(
-            dead_code,
-            reason = "held, never read: dropping it deletes the viewer's files"
-        )]
+        /// The viewer's files, which go with it.
         data: TempDir,
     }
 
@@ -1484,6 +1526,21 @@ mod tests {
                 connections,
                 data,
             }
+        }
+
+        /// Leaves the computer as the user does, and waits until nothing acts for it any more.
+        async fn leave(self) -> googletest::Result<()> {
+            let Self {
+                preference,
+                mut connections,
+                events: _events,
+                needs_h264: _needs_h264,
+                data: _data,
+                ..
+            } = self;
+            // ast-grep-ignore: no-explicit-drop
+            drop(preference);
+            Ok(within(connections.join_next()).await?.or_fail()??)
         }
 
         /// Waits for an event, and keeps one that says something of the JetKVM.
@@ -1679,6 +1736,152 @@ mod tests {
         expect_that!(jetkvm.next().await?, eq(&Seen::Left));
         expect_that!(jetkvm.next().await?, eq(&Seen::Viewer));
         expect_that!(jetkvm.next().await?, eq(&Seen::VideoPaused(true)));
+        Ok(())
+    }
+
+    /// A computer that the user leaves lets go of every key, and is left alone from then on, also where a
+    /// peer only stands by, a TV shows the picture, and the window still has the session.
+    #[gtest]
+    #[tokio::test]
+    async fn a_computer_is_left_with_all_its_peers() -> googletest::Result<()> {
+        for (shows_picture, watched) in [(true, false), (false, false), (false, true)] {
+            let mut jetkvm = StandIn::jetkvm().await?;
+            let mut direct = StandIn::os_services(any_port(), shows_picture, true).await?;
+            let mut app = App::connect(jetkvm.address, Some(direct.address))?;
+            app.outlet.watched.send_replace(watched);
+            // Without a picture, the direct one waits for that, and so does its decoder.
+            for peer in [&mut jetkvm, &mut direct] {
+                peer.sees(&Seen::Viewer).await?;
+            }
+            let (used, way) = if shows_picture {
+                (&mut direct, Way::Direct)
+            } else {
+                (&mut jetkvm, Way::JetKvm)
+            };
+            let session = app.session(way).await?;
+            press(&session, SHIFT);
+            used.sees(&Seen::Key(SHIFT)).await?;
+
+            app.leave().await?;
+            // What the user presses now is meant for the next computer.
+            press(&session, FREEZE);
+            used.sees(&Seen::Released).await?;
+            for left in [&mut jetkvm, &mut direct] {
+                left.sees(&Seen::Left).await?;
+                let again = tokio::time::timeout(Duration::from_millis(700), left.next()).await;
+                expect_that!(again.is_err(), eq(true), "{shows_picture} {watched}");
+            }
+        }
+        Ok(())
+    }
+
+    /// The user can leave before there is a session, whatever the connection waits for.
+    #[gtest]
+    #[tokio::test]
+    async fn a_computer_is_left_before_it_answers() -> googletest::Result<()> {
+        // Somebody accepts and never answers, asks for a password, and does not listen at all.
+        let silent = tokio::net::TcpListener::bind(any_port()).await?;
+        let app = App::connect(silent.local_addr()?, None)?;
+        let _asked = within(silent.accept()).await??;
+        let begun = Instant::now();
+        app.leave().await?;
+
+        let (locked, _file) = locked_device("open sesame").await?;
+        let mut app = App::connect(locked.address(), None)?;
+        let _prompt = app.next(question).await?;
+        app.leave().await?;
+
+        let mut app = App::connect(StandIn::jetkvm().await?.stop(), None)?;
+        app.next(|event| match event {
+            UserEvent::Status(_, Status::Connecting { failure }) => failure,
+            _ => None,
+        })
+        .await?;
+        app.leave().await?;
+        expect_that!(begun.elapsed(), lt(Duration::from_secs(5)));
+        Ok(())
+    }
+
+    /// The user can leave while the connection asks something or has given up, also where the window never
+    /// gets to hear of that, as when the system ends the app.
+    #[gtest]
+    #[tokio::test]
+    async fn a_computer_is_left_with_a_question_unheard() -> googletest::Result<()> {
+        for asks_again in [false, true] {
+            let (device, _) = strict(["laptop", "tablet"], None).await?;
+            let mut app = App::connect(device.address(), None)?;
+            // Held until the end, as an event is that nobody takes any more.
+            let mut unheard = vec![app.next(asked_or_stopped).await?];
+            if asks_again {
+                let Status::Asking(pending) = &mut unheard[0] else {
+                    return fail!("expected a question and got {unheard:?}");
+                };
+                pending
+                    .answer
+                    .take()
+                    .or_fail()?
+                    .send(Decision::Cancelled)
+                    .ok();
+                unheard.push(app.next(asked_or_stopped).await?);
+                expect_that!(unheard[1], matches_pattern!(Status::Stopped { .. }));
+            }
+            app.leave().await?;
+        }
+        Ok(())
+    }
+
+    fn asked_or_stopped(event: UserEvent) -> Option<Status> {
+        match event {
+            UserEvent::Status(_, status @ (Status::Asking(_) | Status::Stopped { .. })) => {
+                Some(status)
+            }
+            _ => None,
+        }
+    }
+
+    /// However often the user goes from one computer to another, nothing of those before is left.
+    #[cfg(target_os = "linux")]
+    #[gtest]
+    #[tokio::test]
+    async fn twenty_computers_leave_nothing() -> googletest::Result<()> {
+        // The runtime keeps its own threads for the next blocking call.
+        let open = || -> std::io::Result<_> {
+            let threads = std::fs::read_dir("/proc/self/task")?
+                .filter_map(|thread| std::fs::read_to_string(thread.ok()?.path().join("comm")).ok())
+                .filter(|name| !name.starts_with("tokio"));
+            Ok((
+                std::fs::read_dir("/proc/self/fd")?.count(),
+                threads.count(),
+                tokio::runtime::Handle::current()
+                    .metrics()
+                    .num_alive_tasks(),
+            ))
+        };
+        let mut jetkvm = StandIn::jetkvm().await?;
+        let mut direct = StandIn::os_services(any_port(), false, true).await?;
+        let before = open()?;
+        for _ in 0..20 {
+            let mut app = App::connect(jetkvm.address, Some(direct.address))?;
+            for peer in [&mut jetkvm, &mut direct] {
+                peer.sees(&Seen::Viewer).await?;
+            }
+            app.next(|event| match event {
+                UserEvent::Status(Way::Direct, Status::Connected { .. }) => Some(()),
+                _ => None,
+            })
+            .await?;
+            app.leave().await?;
+        }
+        // The devices end their side a moment later.
+        let settled = async {
+            while open()? != before {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            std::io::Result::Ok(())
+        };
+        if within(settled).await.is_err() {
+            expect_that!(open()?, eq(before));
+        }
         Ok(())
     }
 

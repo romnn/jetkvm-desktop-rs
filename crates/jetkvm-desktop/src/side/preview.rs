@@ -1,6 +1,7 @@
 //! Draws the side window in its states to image files, to look at without a device.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre;
@@ -13,6 +14,7 @@ use jetkvm_desktop_client::state::GuestInput;
 use jetkvm_desktop_offscreen::{Gpu, Target};
 use jetkvm_desktop_video::Scaling;
 
+use super::computers::HEADER;
 use super::history::{History, Values};
 use super::path::{Cable, Flow, Jetkvm, Link, Path as Way, Standby};
 use super::snapshot::{Absence, Picture, Snapshot, Stream, WayState, Ways};
@@ -20,17 +22,18 @@ use super::theme;
 use super::view::View;
 use crate::audio::microphone::{Light, MicrophoneId, MicrophoneView, Switch};
 use crate::audio::{AudioStatus, Output};
-use crate::guest::{Services, TOO_LONG_THERE, Transfer, input_problem};
+use crate::computers::Computers;
+use crate::guest::{Delivery, Services, TOO_LONG_THERE, Transfer, input_problem};
 use crate::machine::{Controls, Question, QuestionId};
 use crate::measure::{Latency, Part};
 use crate::tv;
 use crate::ways::Preference;
 
 /// The side window's size, in points.
-const SIZE: [u16; 2] = [312, 834];
+const SIZE: [u16; 2] = [312, 834 + HEADER];
 
 /// The smallest size it can have.
-const LEAST_SIZE: [u16; 2] = [312, 418];
+const LEAST_SIZE: [u16; 2] = [312, 418 + HEADER];
 
 /// The pixels to a point.
 const SCALE: u8 = 2;
@@ -259,6 +262,15 @@ pub(super) fn paths(start: Instant) -> Vec<(&'static str, Snapshot)> {
     shown.into_iter().chain(absent).collect()
 }
 
+/// Names the computer, or only the address of its JetKVM.
+pub fn rename(snapshot: &mut Snapshot, name: Result<&str, &str>) {
+    let mut computers = Computers::for_test(&[], name.unwrap_or_else(|address| address));
+    if let Some(current) = &mut computers.current {
+        current.names_computer = name.is_ok();
+    }
+    snapshot.computers = Arc::new(computers);
+}
+
 pub fn snapshot(state: State, start: Instant) -> Snapshot {
     let offers = Power {
         extension: Some(Extension::Atx),
@@ -271,6 +283,10 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
     .offers();
     let connected = state != State::Disconnected;
     Snapshot {
+        computers: Arc::new(Computers::for_test(
+            &["attic", "office", "studio"],
+            "office",
+        )),
         history: history(state, start),
         stream: if connected {
             Stream::Picture(Picture {
@@ -319,7 +335,6 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         decoder: Some("vulkan"),
         address: "192.168.1.50".into(),
         has_jetkvm: state != State::WithoutJetkvm,
-        computer: Some("workbench".into()),
         path: path(state),
         ways: None,
         device_problem: None,
@@ -467,12 +482,17 @@ fn with_files(normal: &Snapshot) -> Snapshot {
     snapshot.input_problem = input_problem(GuestInput::default()).map(|problem| problem.reason);
     snapshot.transfers = vec![
         file(0, "photos.zip", 42, None),
-        file(1, "report.pdf", 10, Some(Err("the disk is full".into()))),
+        file(
+            1,
+            "report.pdf",
+            10,
+            Some(Delivery::Failed("the disk is full".into())),
+        ),
         file(
             2,
             "letter.txt",
             100,
-            Some(Ok("/home/max/Downloads/letter.txt".into())),
+            Some(Delivery::Saved("Downloads/letter.txt".into())),
         ),
     ];
     snapshot
@@ -505,8 +525,8 @@ fn draw_the_side_window() -> eyre::Result<()> {
     std::fs::create_dir_all(&directory)?;
     let gpu = Gpu::new(wgpu::Features::empty())?;
     let start = Instant::now();
-    let power = pos2(156.0, 22.0);
-    let settings = pos2(250.0, 22.0);
+    let tab = |x| pos2(x, f32::from(HEADER) + 22.0);
+    let (power, settings) = (tab(156.0), tab(250.0));
     let normal = snapshot(State::Normal, start);
     let on_tv = |change: fn(&mut TvStatus)| {
         let mut snapshot = normal.clone();
@@ -595,7 +615,45 @@ fn draw_the_side_window() -> eyre::Result<()> {
         write("settings-microphone-blocked", &[settings], &blocked)?;
         write("confirmation", &[], &with_question(&normal))?;
         write("without-jetkvm", &[], &computer)?;
-        write("settings-without-jetkvm", &[pos2(215.0, 22.0)], &computer)?;
+        write("settings-without-jetkvm", &[tab(215.0)], &computer)?;
+    }
+    Ok(())
+}
+
+/// Writes the name of the computer at the top and the menu below it, light and dark, to
+/// `target/side-window`.
+#[test]
+#[ignore = "draws on a GPU, for a person to look at"]
+fn draw_the_computers() -> eyre::Result<()> {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/side-window");
+    std::fs::create_dir_all(&directory)?;
+    let gpu = Gpu::new(wgpu::Features::empty())?;
+    let start = Instant::now();
+    let mut snapshot = snapshot(State::Normal, start);
+    let on_the_name = [pos2(60.0, 19.0)];
+    let long = "build-server-frankfurt-02.internal.example.ts.net";
+    let twins = ["office", "studio (192.0.2.21)", "studio (192.0.2.22)"];
+    let many: Vec<_> = (1..=30).map(|number| format!("rack-{number:02}")).collect();
+    let many: Vec<_> = many.iter().map(String::as_str).collect();
+    let three = ["attic", "office", "studio"];
+    for (what, size, saved, current) in [
+        ("computers", SIZE, &three[..], "office"),
+        ("computers-one", SIZE, &["office"], "office"),
+        ("computers-typed", SIZE, &three, "192.0.2.90"),
+        ("computers-twins", SIZE, &twins, "studio (192.0.2.21)"),
+        ("computers-long", SIZE, &[long, "office"], long),
+        ("computers-many", LEAST_SIZE, &many, "rack-02"),
+    ] {
+        snapshot.computers = Arc::new(Computers::for_test(saved, current));
+        for (theme, name) in [(egui::Theme::Light, "light"), (egui::Theme::Dark, "dark")] {
+            for (clicks, suffix) in [(&[][..], ""), (&on_the_name, "-menu")] {
+                let file = directory.join(format!("{name}-{what}{suffix}.png"));
+                let mut view = View::new();
+                draw(&gpu, &file, size, theme, clicks, |ui, elapsed| {
+                    view.show(ui, &snapshot, start + elapsed);
+                })?;
+            }
+        }
     }
     Ok(())
 }
@@ -609,9 +667,9 @@ fn draw_the_paths() -> eyre::Result<()> {
     let gpu = Gpu::new(wgpu::Features::empty())?;
     let start = Instant::now();
     let mut long = snapshot(State::Normal, start);
-    long.computer = Some("build-server-frankfurt-02.example.internal".into());
+    rename(&mut long, Ok("build-server-frankfurt-02.example.internal"));
     let mut found = snapshot(State::Overheating, start);
-    found.computer = None;
+    rename(&mut found, Err("192.0.2.50"));
     for (theme, name) in [(egui::Theme::Light, "light"), (egui::Theme::Dark, "dark")] {
         let write = |size, what: &str, snapshot: &Snapshot| {
             let file = directory.join(format!("{name}-path-{what}.png"));

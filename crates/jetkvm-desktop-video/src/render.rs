@@ -4,6 +4,7 @@
 //! hands it each new frame, and records the draw into its own render pass.
 
 use std::sync::{Arc, OnceLock};
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 use strum::VariantArray as _;
@@ -315,21 +316,28 @@ impl VideoRenderer {
     /// Lets a thread create every pipeline, as a driver can take seconds to compile them: those for
     /// `first`, then those for area, which the blur needs, then the others.
     ///
+    /// Without the renderer, the thread ends once it has created the pipeline that it is at.
     /// A process that returns from `main` meanwhile can crash in the driver's exit handlers.
-    pub fn create_ahead(&self, first: Scaling) {
-        let layouts = [Arc::clone(&self.nv12), Arc::clone(&self.planar)];
+    #[must_use = "whoever closes the surface has to wait for the thread with OpenGL"]
+    pub fn create_ahead(&self, first: Scaling) -> Option<JoinHandle<()>> {
+        let layouts = [Arc::downgrade(&self.nv12), Arc::downgrade(&self.planar)];
         let started = std::thread::Builder::new()
             .name("shaders".into())
             .spawn(move || {
                 for scaling in [first, Scaling::Area].iter().chain(Scaling::all()) {
                     for pipelines in &layouts {
+                        let Some(pipelines) = pipelines.upgrade() else {
+                            return;
+                        };
                         pipelines.scaled(*scaling);
                     }
                 }
             });
-        if let Err(err) = started {
-            tracing::warn!(%err, "the video pipelines are created only as they are needed");
-        }
+        started
+            .inspect_err(|err| {
+                tracing::warn!(%err, "the video pipelines are created only as they are needed");
+            })
+            .ok()
     }
 
     /// Returns the size of the picture drawn, once one has arrived.

@@ -19,13 +19,17 @@ With `JETKVM_ADDRESS` set, it connects there and does not open this window.
 - **Saved** has the computers that you paired, and the connections of your [settings file]({{< ref "/docs/settings/file.md" >}}).
   A click connects.
   One is **Not reachable** when nothing answers at its addresses.
+  Two with the same name have their addresses beside it.
 - **Found** has what answered since the window opened, in your local network and in Tailscale:
   - **Pair** stands beside a computer with OS Services that does not know this viewer yet.
     A click asks for [the code]({{< ref "/docs/direct/who-can-connect.md#pair-a-viewer" >}}) that the other computer shows.
   - **JetKVM** stands beside a JetKVM.
 - **The field at the bottom** takes any other address, such as one in another network or with another port.
 
-The viewer looks again every 30 seconds.
+With the keyboard, the arrow keys choose a computer, and <kbd>Enter</kbd> connects there, or to the address when you typed that last.
+
+The viewer looks again each time you come back to the window.
+While it stays open, the viewer also looks after 30 seconds, and then less and less often, down to once an hour.
 What you turn off stays under **Found**, and the next search marks it **Not reachable**.
 A computer that is in both networks is there once.
 
@@ -42,6 +46,33 @@ This changes only your side.
 [Remove the viewer]({{< ref "/docs/direct/who-can-connect.md#see-and-remove-viewers" >}}) on the other computer too, if it is not to connect any more.
 A computer whose key is in your settings goes only from there, and the viewer names the file.
 
+## Switch to another computer
+
+The menu of the computers has all that you saved, and a check mark at the one that is connected:
+
+- **On macOS,** it is **Computers** in the menu bar.
+- **On Linux and Windows,** click the name of the computer at the top of [the side window]({{< ref "/docs/use/keyboard-and-mouse.md#the-side-window" >}}).
+
+Choose another one, and both windows stay where they are and show that one instead.
+**Add Computer…** opens a window with what the viewer finds in your networks, and a field for an address.
+
+If you choose again while the viewer reads the list, only the last choice counts.
+This includes opening **Pair** or **Forget**.
+If the viewer cannot read the settings again, or the entry has disappeared or leads to another computer, the viewer returns to the list and says why.
+
+The next window tells you about interrupted file drops, power actions and settings changes, even while it connects.
+If you switch before a warning about a failed or unconfirmed file transfer has fully faded in, the next window reports it too.
+If you switch again before that report appears, it follows you to the next window.
+If delivery is unconfirmed, check the Downloads folder on the computer you left before sending the file again.
+The microphone is off until you turn it on again.
+
+### Disconnect
+
+**Disconnect** at the end of that menu ends the connection and leads back to the list, with the computer that you left chosen there.
+<kbd>Enter</kbd> or a click connects again, faster than a new start.
+
+So the viewer can stay open while you do not need it: no picture comes any more, and the list hardly uses the processor and the network.
+
 ## Addresses
 
 An address in the command skips the list.
@@ -54,6 +85,10 @@ jetkvm-desktop office
 The viewer finds out by itself whether OS Services answers there, at port 8080, or a JetKVM, at port 80.
 It asks each time it connects, so the computer may still be off when you start the viewer.
 When a connection fails, **Choose Another Computer** below the reason leads to the list.
+
+The title of the window is the name that the list shows, or else the address you gave.
+If two saved connections lead to the same computer, the viewer saves changes under the one you chose.
+If you entered an unsaved address and the computer proves the key of a saved connection, the viewer saves changes under that connection from then on.
 
 **A JetKVM that is not in your Tailscale network** goes by the address of its web page:
 

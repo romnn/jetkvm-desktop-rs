@@ -7,7 +7,7 @@ description: "Switch the other computer on and off through a JetKVM, with its AT
 # Power and Wake-on-LAN
 
 The **Power** tab of the side window switches the other computer on and off.
-On macOS, the **Machine** menu in the menu bar does too.
+On macOS, the **Power** menu in the menu bar does too.
 The JetKVM needs an extension for that, or a computer that takes Wake-on-LAN.
 
 The settings of the JetKVM itself stay on its web page.

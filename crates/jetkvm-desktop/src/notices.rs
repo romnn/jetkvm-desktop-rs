@@ -22,8 +22,10 @@ use egui::{
 use jetkvm_desktop_client::state::VideoState;
 
 use crate::audio::microphone::Light;
+use crate::guest::Transfer;
 use crate::side::path::Cable;
 use crate::side::theme::{Face, Palette, ink_on, mix};
+use crate::unfinished::Missed;
 use crate::ways::Way;
 
 const FADE_IN: Duration = Duration::from_millis(300);
@@ -136,6 +138,10 @@ impl Message {
         line: Cow::Borrowed("File not sent"),
         quiet: Some("The other computer cannot receive files"),
     };
+    pub const UNCONFIRMED: Self = Self {
+        line: Cow::Borrowed("File delivery unconfirmed"),
+        quiet: Some("Settings says why"),
+    };
     pub const FILE_FAILED: Self = Self {
         line: Cow::Borrowed("File not sent"),
         quiet: Some("Settings says why"),
@@ -189,6 +195,14 @@ impl Message {
         Self {
             line: format!("Not paired with {name}").into(),
             quiet: Some("Pair in the side window, under Settings"),
+        }
+    }
+
+    /// Says this of the computer that the user has left.
+    fn left(line: String) -> Self {
+        Self {
+            line: line.into(),
+            quiet: None,
         }
     }
 
@@ -258,6 +272,10 @@ impl Message {
 /// What the viewer says now, and what it last knew, to tell what is new.
 #[derive(Default)]
 pub struct Notices {
+    departure: Option<Departure>,
+    /// The outcome of the last drop until its own banner is on the screen.
+    delivery: Option<Message>,
+    missed: Missed,
     banner: Option<Banner>,
     way: Option<Way>,
     /// Where the last picture that the user has seen in this session came from, or the one that was
@@ -269,6 +287,12 @@ pub struct Notices {
     light: Light,
     /// What the microphone's label says since its light changed last.
     label: Option<Label>,
+}
+
+/// The report from the last computer has its own place below any question.
+struct Departure {
+    message: Message,
+    shown: Option<Words>,
 }
 
 /// The message in the middle of the picture.
@@ -322,6 +346,65 @@ struct Label {
 }
 
 impl Notices {
+    pub fn report(&mut self, line: String) {
+        let line = match self.unseen() {
+            Some(previous) => format!("{previous} {line}"),
+            None => line,
+        };
+        self.departure = Some(Departure {
+            message: Message::left(line),
+            shown: None,
+        });
+    }
+
+    /// A pass that only measures the panels cannot start the time to read the report.
+    pub fn presented(&mut self) {
+        if let Some(Departure { message, shown }) = &mut self.departure {
+            shown.get_or_insert_with(|| Words::new(message.characters(), 1.0, Instant::now()));
+        }
+        if let Some(Banner {
+            message,
+            stage: Stage::Shown { last, .. },
+        }) = &self.banner
+            && last.level >= 1.0
+            && last.turned >= 1.0
+            && self.delivery.as_ref() == Some(message)
+        {
+            self.delivery = None;
+        }
+    }
+
+    pub fn delivery(&mut self, message: Message, now: Instant) {
+        self.delivery = (message != Message::SENT).then(|| message.clone());
+        self.say(message, now);
+    }
+
+    /// Keeps the outcome when another drop or another computer takes its place.
+    pub fn finish_drop(&mut self, transfers: &mut Vec<Transfer>) {
+        if transfers.iter().all(|file| file.outcome.is_some()) {
+            if self.delivery.take().is_some() {
+                self.missed.count(transfers);
+            }
+            transfers.clear();
+        }
+    }
+
+    pub fn missed(self) -> Missed {
+        self.missed
+    }
+
+    /// Hands an unseen report on if the viewer never presented a frame.
+    pub fn unseen(&self) -> Option<String> {
+        let Departure {
+            message,
+            shown: None,
+        } = self.departure.as_ref()?
+        else {
+            return None;
+        };
+        Some(message.line.to_string())
+    }
+
     /// Says `message` at `now`, in the place of the one that shows.
     ///
     /// The same one said again does not stay for longer, and where the picture comes from is left out while
@@ -442,7 +525,27 @@ impl Notices {
         if let Some(text) = text
             && let Some(Stage::Shown { last, .. }) = self.banner.as_ref().map(|banner| banner.stage)
         {
-            paint_banner(&mut painter(last.level), window, text, last);
+            paint_banner(
+                &mut painter(last.level),
+                window,
+                text,
+                last,
+                window.center(),
+            );
+        }
+        if let Some(report) = &self.departure {
+            let level = report.shown.map_or(1.0, |words| words.level(now));
+            let mut painter = painter(level);
+            let text = report.message.layout(&painter, window);
+            let size = text.size() / scale(window);
+            let plate = Plate {
+                level,
+                turned: 1.0,
+                size,
+            };
+            let height = scale(window) * (size.y + PADDING.sum().y);
+            let center = window.center_bottom() - vec2(0.0, 0.5 * height + MARGIN);
+            paint_banner(&mut painter, window, text, plate, center);
         }
     }
 
@@ -452,6 +555,8 @@ impl Notices {
     /// The banner's time begins with the first draw that has a place for it.
     /// Without one, a message that nobody saw waits, and one that was shown is over.
     fn begin_draw(&mut self, now: Instant, text: Option<Vec2>) {
+        self.departure
+            .take_if(|report| report.shown.is_some_and(|words| now >= words.gone));
         self.label = self.label.filter(|label| now < label.words.gone);
         if let Some(Label { words, last, .. }) = &mut self.label {
             *last = words.level(now);
@@ -524,7 +629,11 @@ impl Notices {
             }
         });
         let label = self.label.and_then(|label| label.words.next_change(now));
-        let change = [banner, label].into_iter().flatten().min()?;
+        let departure = self
+            .departure
+            .as_ref()
+            .and_then(|report| report.shown?.next_change(now));
+        let change = [banner, label, departure].into_iter().flatten().min()?;
         let step = if showed_new {
             STEP_OF_A_STREAM
         } else {
@@ -534,13 +643,19 @@ impl Notices {
     }
 }
 
-/// Paints the banner in the middle of `window` as `plate` says, which `painter` has the opacity of.
-fn paint_banner(painter: &mut Painter, window: Rect, text: Arc<Galley>, plate: Plate) {
+/// Paints the banner at `center` with the size and opacity of `plate`.
+fn paint_banner(
+    painter: &mut Painter,
+    window: Rect,
+    text: Arc<Galley>,
+    plate: Plate,
+    center: egui::Pos2,
+) {
     let Plate { size, turned, .. } = plate;
     let scale = scale(window);
     let palette = Palette::of(egui::Theme::Dark);
     let padding = PADDING * scale;
-    let plate = Rect::from_center_size(window.center(), scale * size + padding.sum());
+    let plate = Rect::from_center_size(center, scale * size + padding.sum());
 
     let radius = scale * RADIUS;
     painter.add(shadow(plate, radius));
@@ -626,6 +741,56 @@ mod tests {
 
     use super::*;
     use crate::side::{hero, preview};
+
+    #[gtest]
+    fn a_report_waits_for_presentation_but_needs_no_video() {
+        let now = Instant::now();
+        let waiting = || {
+            let mut notices = Notices::default();
+            notices.report("Earlier report".into());
+            notices.say(Message::PAIRED, now);
+            notices.begin_draw(now, None);
+            notices
+        };
+        expect_that!(waiting().unseen(), some(eq("Earlier report")));
+        let mut notices = waiting();
+        notices.presented();
+        expect_that!(notices.next_draw(now, false, || REFRESH), some(anything()));
+        expect_that!(notices.unseen(), none());
+    }
+
+    #[gtest]
+    fn only_a_visible_delivery_banner_finishes_a_drop() {
+        let now = Instant::now();
+        let mut notices = Notices::default();
+        notices.delivery(Message::UNCONFIRMED, now);
+        // The connection error takes the middle of the window.
+        notices.begin_draw(now, None);
+        notices.presented();
+        expect_that!(notices.delivery.is_some(), eq(true));
+
+        // Even the second frame at 120 Hz can be completely transparent.
+        for elapsed in [Duration::ZERO, Duration::from_secs(1) / 120] {
+            notices.begin_draw(now + elapsed, Some(WINDOW));
+            notices.presented();
+            expect_that!(notices.delivery.is_some(), eq(true));
+        }
+        let full = now + FADE_IN;
+        notices.begin_draw(full, Some(WINDOW));
+        expect_that!(notices.delivery.is_some(), eq(true));
+        notices.presented();
+        expect_that!(notices.delivery.is_some(), eq(false));
+
+        // A banner already at full opacity still has to turn to show the new text.
+        notices.delivery(Message::FILE_FAILED, full);
+        notices.begin_draw(full, Some(WINDOW));
+        notices.begin_draw(full + TURN / 2, Some(WINDOW));
+        notices.presented();
+        expect_that!(notices.delivery.is_some(), eq(true));
+        notices.begin_draw(full + TURN, Some(WINDOW));
+        notices.presented();
+        expect_that!(notices.delivery.is_some(), eq(false));
+    }
 
     /// The notices of a window that is drawn at times after its start, in milliseconds.
     struct Window {

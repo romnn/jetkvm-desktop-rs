@@ -37,6 +37,16 @@
   the viewer tries OpenGL on the graphics card and says what it needs if neither driver works.
 - **From a connection that fails back to the list:** below the reason, such as a mistyped name, the viewer
   offers **Choose Another Computer**.
+- **Switch between computers and disconnect without closing the app:** **Computers** in the menu bar on
+  macOS, or the computer's name at the top of the side window, leads to every saved computer, to a new one
+  and back to the list.
+  The list can stay open, as it hardly uses anything then, and works with the arrow keys and Enter.
+  Held keys and marked passwords stay behind, and the next window reports unfinished work even without video.
+  Only the latest choice counts, and settings stay with that connection even if another reaches the same computer.
+  The next window reports failed or unconfirmed file transfers if you switch before the message is fully visible.
+  If the graphics device is lost, **Controls** reopens even during a switch and the list avoids a restart loop.
+- **The window's title names the computer,** and the side window is called **Controls** instead of
+  Statistics.
 - `jetkvm-desktop machine terminal` through a JetKVM says which two settings to look at when there is no
   shell: the JetKVM's, and `allow-terminal` of OS Services, which versions after 1.0.0 need there too.
 - **The sound of a JetKVM plays on more laptops:** on the speakers of those with Intel Smart Sound on Windows, and

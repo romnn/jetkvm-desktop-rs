@@ -24,11 +24,12 @@ cfg_select! {
 
 use jetkvm_desktop_client::power::{Action, AtxState, DcState, Offer, Power, Reading};
 use jetkvm_desktop_client::session::Session;
-use winit::event_loop::EventLoopProxy;
 
-use crate::UserEvent;
+use crate::computers::Go;
+use crate::tasks::Tasks;
+use crate::{UserEvent, WindowProxy};
 
-pub use self::menu::{MenuPick, prepare_event_loop};
+pub use self::menu::{Menu, MenuPick, prepare_event_loop};
 
 /// What the user picked in the menu bar.
 #[derive(Debug)]
@@ -37,9 +38,9 @@ pub use self::menu::{MenuPick, prepare_event_loop};
     expect(dead_code, reason = "only macOS has a menu bar to pick from")
 )]
 pub enum Picked {
+    Go(Go),
     Offer(Offer),
     SideWindow,
-    Quit,
 }
 
 /// The power controls of the current session, and what the user asked of them.
@@ -56,7 +57,6 @@ pub struct Machine {
     next_question: QuestionId,
     /// The last action sent.
     sent: Option<Sent>,
-    menu: menu::Menu,
 }
 
 /// An action waiting for the user's answer.
@@ -96,14 +96,14 @@ pub struct Controls {
 }
 
 /// An action sent to the device.
-struct Sent {
-    label: String,
+pub struct Sent {
+    pub label: String,
     /// `None` while the call is in flight, then the reason the outcome is unknown, if it is.
-    outcome: Option<Result<(), String>>,
+    pub outcome: Option<Result<(), String>>,
 }
 
 impl Machine {
-    pub fn new(address: String, proxy: &EventLoopProxy<UserEvent>) -> Self {
+    pub fn new(address: String) -> Self {
         Self {
             address,
             offers: None,
@@ -111,21 +111,12 @@ impl Machine {
             pending: None,
             next_question: QuestionId::default(),
             sent: None,
-            menu: menu::Menu::new(proxy),
         }
-    }
-
-    /// Puts the menu in place, once the event loop runs.
-    pub fn install_menu(&self) {
-        self.menu.install();
     }
 
     /// Takes what the device offers, read once in a session.
     pub fn set_power(&mut self, power: &Power) {
-        let offers = power.offers();
-        self.menu.set_offers(&offers);
-        self.offers = Some(offers);
-        self.update_menu();
+        self.offers = Some(power.offers());
     }
 
     /// Takes the reading made as the session connected, unless the device pushed a newer
@@ -144,13 +135,6 @@ impl Machine {
         self.offers = None;
         self.reading = None;
         self.pending = None;
-        self.menu.set_offers(&[]);
-        self.update_menu();
-    }
-
-    /// What the user picked in the menu bar, if it is still on offer.
-    pub fn picked(&self, pick: MenuPick) -> Option<Picked> {
-        self.menu.picked(pick)
     }
 
     /// Asks for confirmation of `offer`, unless a confirmation is open or a call is in
@@ -166,7 +150,11 @@ impl Machine {
         let id = self.next_question;
         self.next_question = QuestionId(id.0 + 1);
         self.pending = Some(Confirmation { id, offer });
-        self.update_menu();
+    }
+
+    /// Returns the call that is in flight, as the user leaves.
+    pub fn into_sending(self) -> Option<Sent> {
+        self.sent.filter(|sent| sent.outcome.is_none())
     }
 
     /// Records how the call sent last ended.
@@ -174,7 +162,6 @@ impl Machine {
         if let Some(sent) = &mut self.sent {
             sent.outcome = Some(outcome);
         }
-        self.update_menu();
     }
 
     /// Takes the answer to `question`; returns the action to send once the user confirmed it.
@@ -182,14 +169,12 @@ impl Machine {
     /// An answer to any other question than the open one does nothing.
     pub fn answer(&mut self, question: QuestionId, send: bool) -> Option<Offer> {
         let Confirmation { offer, .. } = self.pending.take_if(|pending| pending.id == question)?;
-        self.update_menu();
         send.then_some(offer)
     }
 
     /// Closes the confirmation, if one is open, without sending.
     pub fn cancel(&mut self) {
         self.pending = None;
-        self.update_menu();
     }
 
     /// Returns the controls as they are now.
@@ -236,17 +221,17 @@ impl Machine {
         &mut self,
         offer: Offer,
         session: &Session,
-        runtime: &tokio::runtime::Handle,
-        proxy: &EventLoopProxy<UserEvent>,
+        tasks: &mut Tasks,
+        window: &WindowProxy,
     ) {
         self.sent = Some(Sent {
             label: label(&offer),
             outcome: None,
         });
-        self.update_menu();
-        runtime.spawn({
+        // Its outcome counts also where the user leaves meanwhile, which ends the session and so the call.
+        tasks.spawn_to_its_end({
             let session = session.clone();
-            let proxy = proxy.clone();
+            let window = window.clone();
             async move {
                 let outcome = offer
                     .take(&session)
@@ -255,9 +240,7 @@ impl Machine {
                 if let Err(reason) = &outcome {
                     tracing::warn!(%reason, action = ?offer.action(), "power action outcome unknown");
                 }
-                if proxy.send_event(UserEvent::PowerSent(outcome)).is_err() {
-                    tracing::debug!("power action ended after the window closed");
-                }
+                window.tell(UserEvent::PowerSent(outcome));
             }
         });
     }
@@ -268,14 +251,10 @@ impl Machine {
             .is_some_and(|sent| sent.outcome.is_none())
     }
 
-    /// Whether the menu takes clicks: not while a confirmation is open or a call is in
+    /// Whether the controls take clicks: not while a confirmation is open or a call is in
     /// flight.
     fn enabled(&self) -> bool {
         self.pending.is_none() && !self.sending()
-    }
-
-    fn update_menu(&self) {
-        self.menu.set_enabled(self.enabled());
     }
 }
 

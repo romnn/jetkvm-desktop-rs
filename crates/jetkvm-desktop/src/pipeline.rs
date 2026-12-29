@@ -3,6 +3,7 @@
 //!
 //! See [ADR 5](../../../adr/0005-the-newest-frame-wins.md).
 
+use std::convert::Infallible;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,7 +17,7 @@ use jetkvm_desktop_client::session::{
 };
 use jetkvm_desktop_video::{AccessUnit, Codec, DecodedFrame, Decoder, FrameSize, VideoContext};
 use parking_lot::{Condvar, Mutex};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 
 use crate::{UserEvent, WindowProxy};
 
@@ -39,6 +40,9 @@ pub const VIDEO_QUEUE: usize = 30;
 /// The wait starts when the unit is complete rather than at its first packet, since the
 /// device paces a 4K keyframe out over about 200 milliseconds.
 pub const MAX_UNIT_WAIT: Duration = Duration::from_millis(250);
+
+/// How long a viewer that ends waits for a call to the decoder's driver, of which some never return.
+const DRIVER_PATIENCE: Duration = Duration::from_secs(1);
 
 /// A decoded frame waiting to be drawn.
 pub struct ReadyFrame {
@@ -330,6 +334,19 @@ pub struct DecoderWorker {
     next: Arc<NextAttempt<DecoderAttempt>>,
 }
 
+/// Tells of the end of a [`DecoderWorker`]'s thread, by when nothing of it uses the graphics device.
+pub struct DecoderEnd(oneshot::Receiver<Infallible>);
+
+impl DecoderEnd {
+    /// Waits for it, but not for a thread that a driver never gives back.
+    pub async fn wait(self) {
+        let Self(ended) = self;
+        if tokio::time::timeout(DRIVER_PATIENCE, ended).await.is_err() {
+            tracing::warn!("the decoder is stuck in its driver, which it keeps a thread for");
+        }
+    }
+}
+
 /// One connection attempt's video, for the [`DecoderWorker`].
 pub struct DecoderAttempt {
     /// The session's access units.
@@ -410,11 +427,18 @@ impl DecoderWorker {
     /// # Errors
     ///
     /// Returns the error of starting the thread.
-    pub fn spawn(video_context: VideoContext, window: WindowProxy) -> std::io::Result<Self> {
+    pub fn spawn(
+        video_context: VideoContext,
+        window: WindowProxy,
+    ) -> std::io::Result<(Self, DecoderEnd)> {
+        let (running, ended) = oneshot::channel();
         let next: Arc<NextAttempt<DecoderAttempt>> = Arc::default();
         std::thread::Builder::new().name("decoder".into()).spawn({
             let next = Arc::clone(&next);
             move || {
+                // It goes after everything else of the thread.
+                let _running: oneshot::Sender<Infallible> = running;
+                let video_context = video_context;
                 while let Some(attempt) = next.take() {
                     let output = Arc::clone(&attempt.output);
                     // An attempt that ended while it waited opens no decoder.
@@ -448,7 +472,7 @@ impl DecoderWorker {
                 }
             }
         })?;
-        Ok(Self { next })
+        Ok((Self { next }, DecoderEnd(ended)))
     }
 
     /// Hands `attempt` to the thread, in place of an attempt still waiting for it.

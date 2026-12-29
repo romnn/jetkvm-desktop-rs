@@ -22,6 +22,7 @@ use super::resample::Resampler;
 use super::safety::{self, Endpoint, Guard};
 use super::system::{self, System};
 use crate::connection::error_chain;
+use crate::tasks::Tasks;
 use crate::{UserEvent, WindowProxy};
 
 /// How long the job sleeps at most while the system records nothing.
@@ -47,7 +48,6 @@ pub struct Microphone {
     /// What the user has to know about it.
     note: Option<String>,
     window: WindowProxy,
-    runtime: tokio::runtime::Handle,
 }
 
 enum State {
@@ -134,21 +134,20 @@ pub enum News {
 }
 
 impl Microphone {
-    pub fn new(window: WindowProxy, runtime: tokio::runtime::Handle) -> Self {
+    pub fn new(window: WindowProxy) -> Self {
         Self {
             state: State::Off,
             offer: None,
             note: None,
             window,
-            runtime,
         }
     }
 
     /// Asks the device of `session` whether its target can have a microphone, to offer it if so.
-    pub fn offer(&mut self, session: Session) {
+    pub fn offer(&mut self, session: Session, tasks: &mut Tasks) {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = MicrophoneId(NEXT.fetch_add(1, Ordering::Relaxed));
-        self.runtime.spawn({
+        tasks.spawn({
             let (session, window) = (session.clone(), self.window.clone());
             async move {
                 let answer = microphone::offer(&session).await;
@@ -172,9 +171,9 @@ impl Microphone {
     }
 
     /// Turns it on for the session whose switch has this `id`.
-    pub fn turn_on(&mut self, id: MicrophoneId) {
+    pub fn turn_on(&mut self, id: MicrophoneId, tasks: &mut Tasks) {
         if self.offer.as_ref().is_some_and(|offer| offer.id == id) {
-            self.start(system::permission(), open);
+            self.start(tasks, system::permission(), open);
         } else {
             tracing::debug!(?id, "the switch of a session that is gone");
         }
@@ -184,6 +183,7 @@ impl Microphone {
     /// `permission`.
     fn start<I: Input>(
         &mut self,
+        tasks: &mut Tasks,
         permission: impl Future<Output = eyre::Result<()>> + Send + 'static,
         open: impl FnOnce(Sink, Guard) -> eyre::Result<Opened<I>> + Send + 'static,
     ) {
@@ -197,7 +197,8 @@ impl Microphone {
         self.state = State::On(Stop(voice.clone()));
         self.note = None;
         let window = self.window.clone();
-        self.runtime.spawn(async move {
+        // Give the recording job time to close the device when leaving.
+        tasks.spawn_to_its_end(async move {
             let ended = job(&session, voice, permission, open, window.clone()).await;
             let problem = ended.err().map(|err| format!("{err:#}"));
             tracing::info!(problem = problem.as_deref(), "the microphone is off");
@@ -680,6 +681,7 @@ mod tests {
 
     /// The app's microphone in a session.
     struct Trial {
+        tasks: Tasks,
         microphone: Microphone,
         news: mpsc::UnboundedReceiver<News>,
         steps: Steps,
@@ -745,10 +747,12 @@ mod tests {
                 }
                 Ok(())
             });
-            let mut microphone = Microphone::new(window, tokio::runtime::Handle::current());
-            microphone.offer(session);
+            let mut microphone = Microphone::new(window);
+            let mut tasks = Tasks::new(tokio::runtime::Handle::current());
+            microphone.offer(session, &mut tasks);
             let (sink, sinks) = mpsc::unbounded_channel();
             let mut trial = Self {
+                tasks,
                 microphone,
                 news,
                 steps,
@@ -769,15 +773,16 @@ mod tests {
         fn turn_on(&mut self) {
             let (steps, sink) = (self.steps.clone(), self.sink.clone());
             let permission = steps.reach_later(Step::Ask);
-            self.microphone.start(permission, move |recorded, _| {
-                sink.send(recorded).ok();
-                steps.reach(Step::Open).blocking_recv()?;
-                Ok(Opened {
-                    input: FakeInput(steps),
-                    name: "Test".into(),
-                    rate: RATE,
-                })
-            });
+            self.microphone
+                .start(&mut self.tasks, permission, move |recorded, _| {
+                    sink.send(recorded).ok();
+                    steps.reach(Step::Open).blocking_recv()?;
+                    Ok(Opened {
+                        input: FakeInput(steps),
+                        name: "Test".into(),
+                        rate: RATE,
+                    })
+                });
         }
 
         /// Waits until the job reaches its next step.
@@ -939,7 +944,7 @@ mod tests {
         trial.answer.send(Err("Install the driver"))?;
         let offer = trial.microphone.offer.as_ref();
         let session = offer.ok_or_eyre("there is a session")?.session.clone();
-        trial.microphone.offer(session);
+        trial.microphone.offer(session, &mut trial.tasks);
         trial.hear().await?;
         let MicrophoneView { switch, note, .. } = trial.microphone.view();
         assert_that!(switch, matches_pattern!(Switch::Offered(anything())));

@@ -1,15 +1,22 @@
 //! The list of the computers there are to connect to, and the field for the address of another.
 
 use std::f32::consts::TAU;
+use std::sync::Arc;
 use std::time::Duration;
 
 use egui::{Align2, CornerRadius, Id, Key, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
 use crate::side::theme::{Face, Palette, mix};
-use crate::side::view::{INSET, PADDING, TEXT, list, write, write_short};
+use crate::side::view::{INSET, PADDING, TEXT, after_arrow, list, write, write_short};
 
 /// The height of the part with the field for an address, below the computers.
 const FOOTER_HEIGHT: f32 = 68.0;
+
+/// What the app says of a computer that does not answer.
+pub const NOT_REACHABLE: &str = "Not reachable";
+
+/// The corners of a group of computers, as [`list`] draws them.
+const GROUP_RADIUS: u8 = 10;
 
 /// The size of the button that forgets a computer, and of the cross in it.
 const FORGET: f32 = 24.0;
@@ -28,12 +35,16 @@ const STEP: Duration = Duration::from_millis(50);
 /// The computers to choose from.
 #[derive(Debug, Clone, Default)]
 pub struct Computers {
+    /// The one that was connected last, where it is none of the others.
+    pub recent: Option<Computer>,
     /// Those that the user or a code made known to this viewer.
     pub saved: Vec<Computer>,
     /// What was found besides.
     pub found: Vec<Computer>,
     /// Whether the first search is under way.
     pub searching: bool,
+    /// Whether they are for the menu of the computers, which has the others.
+    pub adds: bool,
     /// Why some of those that are saved may be missing.
     pub problem: Option<String>,
 }
@@ -84,12 +95,16 @@ pub enum Pick {
 pub struct View {
     /// The address the user typed.
     pub typed: String,
+    pub(super) report: Option<Arc<super::Report>>,
     /// What is wrong with the last one.
     pub problem: Option<String>,
     /// What of that the list has scrolled to.
-    shown: Option<String>,
-    /// Whether the field was given the keyboard as the window opened.
-    opened: bool,
+    pub shown: Option<String>,
+    /// The computer that Enter chooses, or none for what the field says.
+    ///
+    /// What the user did last decides: typing, an arrow key, or the Tab key, which gives a computer the
+    /// keyboard.
+    pub chosen: Option<RowId>,
 }
 
 impl View {
@@ -100,6 +115,8 @@ impl View {
         ui.painter()
             .rect_filled(window, CornerRadius::ZERO, palette.surface);
         let (above, footer) = window.split_top_bottom_at_y(window.bottom() - FOOTER_HEIGHT);
+        let moved = self.choose(ui, computers);
+        let chosen = self.chosen.map(|row| Chosen { row, moved });
         let mut picked = None;
         ui.scope_builder(egui::UiBuilder::new().max_rect(above), |ui| {
             ui.set_clip_rect(above);
@@ -107,6 +124,9 @@ impl View {
                 .auto_shrink(false)
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .show(ui, |ui| {
+                    if let Some(report) = &self.report {
+                        trouble(ui, &report.text, &palette);
+                    }
                     // What is wrong with the address scrolls with the list, as it can take many lines.
                     if let Some(problem) = &self.problem {
                         let place = trouble(ui, problem, &palette);
@@ -115,14 +135,44 @@ impl View {
                         }
                     }
                     self.shown.clone_from(&self.problem);
-                    picked = choose(ui, computers, &palette);
+                    picked = show(ui, computers, chosen, &palette);
                 });
         });
-        let address = self.address(ui, footer, &palette);
-        picked.or_else(|| address.map(Pick::Typed))
+        let focused = ui.memory(egui::Memory::focused);
+        let mut rows = computers.rows().map(|computer| computer.row);
+        let focused = rows.find(|row| {
+            let id = row_id(*row);
+            focused.is_some_and(|focused| focused == id || focused == forget_id(id))
+        });
+        self.chosen = focused.or(self.chosen);
+        let entered = self.address(ui, footer, &palette);
+        picked.or_else(|| {
+            let text = entered?;
+            let mut rows = computers.rows();
+            match rows.find(|computer| Some(computer.row) == self.chosen) {
+                Some(chosen) => Some(chosen.pick()),
+                None => (!text.trim().is_empty()).then_some(Pick::Typed(text)),
+            }
+        })
     }
 
-    /// Draws the field for an address in `footer`; returns the address once the user entered it.
+    /// Lets the arrow keys go from one computer to the next; returns whether they did.
+    fn choose(&mut self, ui: &Ui, computers: &Computers) -> bool {
+        let rows: Vec<_> = computers.rows().map(|computer| computer.row).collect();
+        let Some(row) = after_arrow(ui, &rows, self.chosen.as_ref()) else {
+            return false;
+        };
+        self.chosen = Some(*row);
+        // The field has the keyboard, also where the Tab key had given it to a computer.
+        ui.memory_mut(|memory| {
+            memory.request_focus(field_id());
+            memory.move_focus(egui::FocusDirection::None);
+        });
+        true
+    }
+
+    /// Draws the field for a name or an address in `footer`; returns what is in it once the user pressed
+    /// Enter.
     fn address(&mut self, ui: &mut Ui, footer: Rect, palette: &Palette) -> Option<String> {
         let rect = Rect::from_min_size(
             footer.min + vec2(INSET, 8.0),
@@ -138,7 +188,7 @@ impl View {
             inside.min.x -= 3.0;
         }
         let field = egui::TextEdit::singleline(&mut self.typed)
-            .id(Id::unique("address"))
+            .id(field_id())
             .frame(egui::Frame::NONE)
             .font(egui::FontId::proportional(TEXT))
             .text_color(palette.ink)
@@ -147,29 +197,75 @@ impl View {
             .new_child(egui::UiBuilder::new().max_rect(inside))
             .add_sized(inside.size(), field);
         if response.changed() {
+            self.report.take_if(|report| report.is_shown());
             self.problem = None;
+            self.chosen = None;
         }
         let entered = response.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
-        // It keeps the keyboard after an address, to correct one that is wrong.
-        if entered || !std::mem::replace(&mut self.opened, true) {
+        // It has the keyboard unless Tab gave that to a computer, so one can type at any time.
+        if ui.memory(|memory| memory.focused().is_none()) {
             response.request_focus();
         }
-        (entered && !self.typed.trim().is_empty()).then(|| self.typed.clone())
+        entered.then(|| self.typed.clone())
+    }
+}
+
+fn field_id() -> Id {
+    Id::unique("address")
+}
+
+fn row_id(row: RowId) -> Id {
+    Id::unique(("computer", row))
+}
+
+/// Returns the ID of the cross in the row with this `id`.
+fn forget_id(id: Id) -> Id {
+    id.with("forget")
+}
+
+/// The computer that the arrow keys chose, and whether they just did.
+#[derive(Debug, Clone, Copy)]
+struct Chosen {
+    row: RowId,
+    moved: bool,
+}
+
+impl Computers {
+    /// Returns them without those that the menu of the computers has.
+    pub fn without_known(self) -> Self {
+        Self {
+            recent: None,
+            saved: Vec::new(),
+            adds: true,
+            ..self
+        }
+    }
+
+    /// Returns all of them, from the top to the bottom.
+    fn rows(&self) -> impl Iterator<Item = &Computer> {
+        self.recent.iter().chain(&self.saved).chain(&self.found)
     }
 }
 
 /// Draws the computers, and returns what the user did with one.
-fn choose(ui: &mut Ui, computers: &Computers, palette: &Palette) -> Option<Pick> {
+fn show(
+    ui: &mut Ui,
+    computers: &Computers,
+    chosen: Option<Chosen>,
+    palette: &Palette,
+) -> Option<Pick> {
     let Computers {
+        recent,
         saved,
         found,
         searching,
         problem,
+        ..
     } = computers;
-    if saved.is_empty() && found.is_empty() {
+    if computers.rows().next().is_none() {
         match problem {
             Some(problem) => explain(ui, "The list cannot be read", problem, palette),
-            None => nothing(ui, *searching, palette),
+            None => nothing(ui, computers, palette),
         }
         return None;
     }
@@ -177,13 +273,23 @@ fn choose(ui: &mut Ui, computers: &Computers, palette: &Palette) -> Option<Pick>
         trouble(ui, problem, palette);
     }
     let mut picked = None;
-    for (title, computers) in [("Saved", saved), ("Found", found)] {
+    for (title, computers) in [
+        ("Recent", recent.as_slice()),
+        ("Saved", saved),
+        ("Found", found),
+    ] {
         if computers.is_empty() {
             continue;
         }
         let frames = list(ui, title, computers.len(), palette);
-        for (computer, frame) in computers.iter().zip(frames) {
-            picked = computer.show(ui, frame, palette).or(picked);
+        for (index, (computer, frame)) in computers.iter().zip(frames).enumerate() {
+            let place = Place {
+                frame,
+                is_first: index == 0,
+                is_last: index + 1 == computers.len(),
+            };
+            let chosen = chosen.filter(|chosen| chosen.row == computer.row);
+            picked = computer.show(ui, place, chosen, palette).or(picked);
         }
     }
     if *searching {
@@ -194,15 +300,20 @@ fn choose(ui: &mut Ui, computers: &Computers, palette: &Palette) -> Option<Pick>
 }
 
 /// Says in the middle that there is no computer, and what helps once all were asked.
-fn nothing(ui: &mut Ui, searching: bool, palette: &Palette) {
-    if searching {
+fn nothing(ui: &mut Ui, computers: &Computers, palette: &Palette) {
+    if computers.searching {
         let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
         looking(ui, rect.center(), "Looking for computers…", palette);
         return;
     }
     let help = "A computer with OS Services, or a JetKVM, appears here once it is in the same network. \
                 Or enter its name below.";
-    explain(ui, "No computer found", help, palette);
+    let title = if computers.adds {
+        "No other computer found"
+    } else {
+        "No computer found"
+    };
+    explain(ui, title, help, palette);
 }
 
 /// Lays out `text` around its position.
@@ -270,29 +381,84 @@ fn looking(ui: &Ui, at: egui::Pos2, text: &str, palette: &Palette) {
     ui.ctx().request_repaint_after(STEP);
 }
 
+/// Where a computer stands in its group.
+#[derive(Debug, Clone, Copy)]
+struct Place {
+    frame: Rect,
+    is_first: bool,
+    is_last: bool,
+}
+
+impl Place {
+    /// Fills it to the edges of the group, whose corners are round.
+    fn fill(&self, ui: &Ui, color: egui::Color32) {
+        let corner = |is_outer| if is_outer { GROUP_RADIUS } else { 0 };
+        let (top, bottom) = (corner(self.is_first), corner(self.is_last));
+        let radius = CornerRadius {
+            nw: top,
+            ne: top,
+            sw: bottom,
+            se: bottom,
+        };
+        // Over the lines between it and its neighbours
+        let mut whole = self.frame.expand2(vec2(PADDING, 0.0));
+        if !self.is_first {
+            whole.min.y -= 0.5;
+        }
+        if !self.is_last {
+            whole.max.y += 0.5;
+        }
+        ui.painter().rect_filled(whole, radius, color);
+    }
+}
+
 impl Computer {
-    /// Draws the computer in `frame`; returns what the user did with it.
-    fn show(&self, ui: &Ui, frame: Rect, palette: &Palette) -> Option<Pick> {
-        let id = Id::unique(("computer", self.row));
+    /// Returns what a click on it is.
+    fn pick(&self) -> Pick {
+        match self.access {
+            Access::Unknown => Pick::Pair(self.row),
+            Access::Open | Access::JetKvm | Access::Known => Pick::Connect(self.row),
+        }
+    }
+
+    /// Draws the computer in its `place`, on the accent's color if it is the `chosen` one; returns what
+    /// the user did with it.
+    fn show(
+        &self,
+        ui: &Ui,
+        place: Place,
+        chosen: Option<Chosen>,
+        palette: &Palette,
+    ) -> Option<Pick> {
+        let Place { frame, .. } = place;
+        let id = row_id(self.row);
         let whole = frame.expand2(vec2(PADDING, 0.0));
         let response = ui.interact(whole, id, Sense::click());
-        if response.gained_focus() {
+        if response.gained_focus() || chosen.is_some_and(|chosen| chosen.moved) {
             response.scroll_to_me(None);
         }
+        let palette = &if chosen.is_some() {
+            place.fill(ui, palette.accent);
+            on_accent(palette)
+        } else {
+            *palette
+        };
         let forget = (self.access == Access::Known).then(|| {
             let at = frame.right_center() + vec2(0.5 * (FORGET - CROSS), 0.0);
             let at = Align2::RIGHT_CENTER.anchor_size(at, vec2(FORGET, FORGET));
-            ui.interact(at, id.with("forget"), Sense::click())
+            ui.interact(at, forget_id(id), Sense::click())
         });
         let forget_chosen = forget
             .as_ref()
             .is_some_and(|forget| forget.hovered() || forget.has_focus());
-        let chosen = response.hovered() || response.has_focus() || forget_chosen;
-        let shade = ui.ctx().animate_bool_with_time(id, chosen, 0.12);
-        let highlight = whole.shrink2(vec2(4.0, 3.0));
-        let fill = mix(palette.raised, palette.hovered, shade);
-        ui.painter()
-            .rect_filled(highlight, CornerRadius::same(7), fill);
+        let pointed_at = response.hovered() || response.has_focus() || forget_chosen;
+        let shade = ui.ctx().animate_bool_with_time(id, pointed_at, 0.12);
+        if chosen.is_none() {
+            let highlight = whole.shrink2(vec2(4.0, 3.0));
+            let fill = mix(palette.raised, palette.hovered, shade);
+            ui.painter()
+                .rect_filled(highlight, CornerRadius::same(7), fill);
+        }
 
         let ink = if self.reachable {
             palette.ink
@@ -307,7 +473,7 @@ impl Computer {
             ink,
         );
         match forget {
-            Some(forget) if chosen => {
+            Some(forget) if pointed_at => {
                 cross(ui, forget.rect, forget_chosen, palette);
                 if forget.clicked() {
                     return Some(Pick::Forget(self.row));
@@ -315,23 +481,29 @@ impl Computer {
             }
             _ => self.state(ui, frame, palette),
         }
-        let target = || self.row;
-        response.clicked().then(|| match self.access {
-            Access::Unknown => Pick::Pair(target()),
-            Access::Open | Access::JetKvm | Access::Known => Pick::Connect(target()),
-        })
+        response.clicked().then(|| self.pick())
     }
 
     /// Writes what is worth knowing before a click, which is nothing where that connects.
     fn state(&self, ui: &Ui, frame: Rect, palette: &Palette) {
         let (state, ink) = match self.access {
-            _ if !self.reachable => ("Not reachable", palette.quiet),
+            _ if !self.reachable => (NOT_REACHABLE, palette.quiet),
             Access::Unknown => ("Pair", palette.accent),
             Access::JetKvm => ("JetKVM", palette.quiet),
             Access::Open | Access::Known => return,
         };
         let (at, anchor) = (frame.right_center(), Align2::RIGHT_CENTER);
         write(ui, at, anchor, state, Face::Regular, TEXT, ink);
+    }
+}
+
+/// The colors for what stands on the accent's.
+fn on_accent(palette: &Palette) -> Palette {
+    Palette {
+        ink: palette.on_accent,
+        quiet: palette.on_accent.gamma_multiply(0.75),
+        accent: palette.on_accent.gamma_multiply(0.75),
+        ..*palette
     }
 }
 
@@ -353,7 +525,7 @@ mod tests {
     use googletest::prelude::*;
 
     use super::*;
-    use crate::picker::preview::Pages;
+    use crate::picker::preview::{Pages, press};
 
     /// A click on the right edge forgets a computer that this viewer knows, and is one on the computer
     /// everywhere else.
@@ -380,6 +552,108 @@ mod tests {
             let pick = Pages::new().click(pos2(x, 53.0), |ui| view.show(ui, &computers));
             expect_that!(pick, some(eq(&picked)), "{access:?} at {x}");
         }
+    }
+
+    fn row(name: &str, row: u32, access: Access) -> Computer {
+        Computer {
+            name: name.into(),
+            row: RowId(row),
+            access,
+            reachable: true,
+        }
+    }
+
+    /// The arrow keys go through all the groups and stop at both ends, and Enter does what a click on the
+    /// chosen computer does.
+    #[gtest]
+    fn the_keyboard_chooses_a_computer() {
+        use Key::{ArrowDown, ArrowUp, Enter, Tab};
+
+        let computers = Computers {
+            recent: Some(row("192.0.2.90", 1, Access::Open)),
+            saved: vec![row("office", 2, Access::Known)],
+            found: vec![row("living-room", 3, Access::Unknown)],
+            ..Computers::default()
+        };
+        let office = Some(RowId(2));
+        for (chosen, keys, picked) in [
+            (office, &[Enter][..], Some(Pick::Connect(RowId(2)))),
+            (office, &[ArrowDown, Enter], Some(Pick::Pair(RowId(3)))),
+            (
+                office,
+                &[ArrowDown, ArrowDown, Enter],
+                Some(Pick::Pair(RowId(3))),
+            ),
+            (
+                office,
+                &[ArrowUp, ArrowUp, Enter],
+                Some(Pick::Connect(RowId(1))),
+            ),
+            (None, &[ArrowDown, Enter], Some(Pick::Connect(RowId(1)))),
+            (None, &[ArrowUp, Enter], Some(Pick::Pair(RowId(3)))),
+            (None, &[Enter], None),
+        ] {
+            let pages = Pages::new();
+            let mut view = View {
+                chosen,
+                ..View::default()
+            };
+            let mut show = |events| pages.show(events, |ui| view.show(ui, &computers));
+            // The field gets the keyboard in the first frame.
+            show(vec![]);
+            let picks = keys.iter().filter_map(|key| show(vec![press(*key)]));
+            expect_that!(picks.last(), eq(&picked), "{chosen:?} {keys:?}");
+        }
+
+        // What the user did last counts, whatever the field says.
+        let attic = || egui::Event::Text("attic".into());
+        let typed = Some(Pick::Typed("attic".into()));
+        for (events, picked) in [
+            (vec![attic()], typed.clone()),
+            (
+                vec![attic(), press(ArrowDown)],
+                Some(Pick::Connect(RowId(1))),
+            ),
+            (vec![press(ArrowDown), attic()], typed),
+            (vec![attic(), press(Tab)], Some(Pick::Connect(RowId(1)))),
+            (
+                vec![attic(), press(Tab), press(ArrowDown)],
+                Some(Pick::Connect(RowId(2))),
+            ),
+        ] {
+            let pages = Pages::new();
+            let mut view = View {
+                chosen: office,
+                ..View::default()
+            };
+            let mut show = |events| pages.show(events, |ui| view.show(ui, &computers));
+            show(vec![]);
+            for event in &events {
+                show(vec![event.clone()]);
+                show(vec![]);
+            }
+            expect_that!(show(vec![press(Enter)]), eq(&picked), "{events:?}");
+        }
+    }
+
+    #[gtest]
+    fn forgetting_a_different_computer_keeps_the_recent_one_selected() {
+        let pages = Pages::new();
+        let mut computers = Computers {
+            recent: Some(row("recent", 1, Access::Open)),
+            saved: vec![row("saved", 2, Access::Known)],
+            ..Computers::default()
+        };
+        let mut view = View {
+            chosen: Some(RowId(1)),
+            ..View::default()
+        };
+        let pick = pages.click(pos2(306.0, 125.0), |ui| view.show(ui, &computers));
+        expect_that!(pick, some(eq(&Pick::Forget(RowId(2)))));
+        computers.saved.clear();
+        pages.show(vec![], |ui| view.show(ui, &computers));
+        let pick = pages.show(vec![press(Key::Enter)], |ui| view.show(ui, &computers));
+        expect_that!(pick, some(eq(&Pick::Connect(RowId(1)))));
     }
 
     /// The computers that are there can be chosen also where the list of the paired ones is broken.

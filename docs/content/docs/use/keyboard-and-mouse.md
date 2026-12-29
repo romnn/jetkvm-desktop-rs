@@ -27,8 +27,8 @@ What lasts is in the side window.
 Closing it leaves the viewer open.
 To get it back:
 
-- **On macOS,** choose **View → Statistics** in the menu bar.
-- **On Linux and Windows,** move the pointer to the top edge of the viewer, and click <kbd>Statistics</kbd>.
+- **On macOS,** choose **View → Controls** in the menu bar.
+- **On Linux and Windows,** move the pointer to the top edge of the viewer, and click <kbd>Controls</kbd>.
 
 ## Keyboard and mouse
 

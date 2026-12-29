@@ -21,7 +21,7 @@ pub(crate) const OS_SERVICES_PORT: u16 = 8080;
 /// It displays as the host, with the port only when one was given.
 ///
 /// Without a port, it can be that of a JetKVM or of OS Services, and each connection finds out.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DeviceAddress {
     /// The host name or IP address, an IPv6 address in brackets.
     host: String,
@@ -29,7 +29,7 @@ pub struct DeviceAddress {
 }
 
 /// Where at its host a device listens, as far as that is known.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Port {
     /// At the port that was given with the address.
     Given(u16),

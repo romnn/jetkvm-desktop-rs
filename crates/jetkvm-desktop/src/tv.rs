@@ -12,12 +12,11 @@ use jetkvm_desktop_client::audio::EncodedAudio;
 use jetkvm_desktop_client::session::{EncodedFrame, Tap, VideoCodec};
 use parking_lot::Mutex;
 use tokio::sync::watch;
-use winit::event_loop::EventLoopProxy;
 
 use crate::audio::codec::Decoder;
 use crate::audio::resample::Resampler;
 use crate::pairing::Folder;
-use crate::{NAME, UserEvent};
+use crate::{NAME, UserEvent, WindowProxy};
 
 /// This computer's identity to the TVs and the paired ones, in the [`Folder`] of this program, and the
 /// folder there for the same of the TVs that need no app.
@@ -71,11 +70,11 @@ pub struct Tv {
     unforgotten: Option<String>,
     /// Whether the TV that plays needs H.264.
     needs_h264: watch::Sender<bool>,
-    proxy: EventLoopProxy<UserEvent>,
+    window: WindowProxy,
 }
 
 impl Tv {
-    pub fn new(proxy: EventLoopProxy<UserEvent>) -> Self {
+    pub fn new(window: WindowProxy) -> Self {
         Self {
             outlet: Arc::default(),
             cast: None,
@@ -84,7 +83,7 @@ impl Tv {
             news: Arc::default(),
             unforgotten: None,
             needs_h264: watch::Sender::new(false),
-            proxy,
+            window,
         }
     }
 
@@ -98,6 +97,11 @@ impl Tv {
 
     pub fn state(&self) -> &State {
         &self.state
+    }
+
+    /// Whether it asks for the PIN that a TV shows.
+    pub fn asks_pin(&self) -> bool {
+        matches!(&self.state, State::On(status) if status.pairing.is_some())
     }
 
     /// Whether its switch is on: the user wants it, and it has not failed since.
@@ -121,7 +125,7 @@ impl Tv {
     }
 
     fn start(&self) -> eyre::Result<Cast> {
-        let (news, proxy) = (Arc::clone(&self.news), self.proxy.clone());
+        let (news, window) = (Arc::clone(&self.news), self.window.clone());
         let folder = Folder::of_user()?;
         let kept = folder.open()?;
         let options = Options {
@@ -131,11 +135,7 @@ impl Tv {
         };
         let mut decoding = Decoding::default();
         let decode = move |packet, follows, rate| decoding.decode(&packet, follows, rate);
-        let wake = move |event| {
-            if proxy.send_event(event).is_err() {
-                tracing::debug!("the window closed before the TV's stream");
-            }
-        };
+        let wake = move |event| window.tell(event);
         let (cast, feed) = Cast::start(options, decode, move |event| {
             let state = match event {
                 Event::KeyframeWanted => return wake(UserEvent::TvNeedsKeyframe),
@@ -201,11 +201,6 @@ impl Tv {
         if let Some(cast) = &self.cast {
             cast.forget_tvs();
         }
-    }
-
-    /// Ends the stream for good, and waits a moment for the TV to hear that.
-    pub fn end(&mut self) {
-        self.cast = None;
     }
 }
 

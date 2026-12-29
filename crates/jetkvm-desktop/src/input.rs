@@ -1,7 +1,140 @@
-//! Turns local scroll input into reports for the target.
+//! Tracks which viewer owns each key press and turns scrolling into reports for the target.
 
-use jetkvm_desktop_client::hid::ClientMessage;
-use winit::event::MouseScrollDelta;
+use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage};
+use winit::event::{ElementState, KeyEvent, MouseScrollDelta};
+use winit::keyboard::KeyCode;
+
+use crate::keymap;
+
+/// Returns the physical key and its USB usage, if it has one.
+pub fn code_and_usage(event: &KeyEvent) -> Option<(KeyCode, KeyUsage)> {
+    let code = keymap::code(event.physical_key)?;
+    Some((code, keymap::usage(code)?))
+}
+
+/// The keys held in a window and who took each press.
+#[derive(Debug)]
+pub struct Keys {
+    /// By the usage of the key.
+    held: [Held; 256],
+}
+
+/// Who took the press of a key.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Held {
+    /// Nobody here, so its repeats and its release are none of the viewer's business.
+    #[default]
+    No,
+    /// Its press belongs elsewhere, even if the system calls its first repeat a press.
+    Elsewhere,
+    /// The viewer itself.
+    Here,
+    /// The target.
+    There,
+}
+
+impl Default for Keys {
+    fn default() -> Self {
+        Self {
+            held: [Held::No; 256],
+        }
+    }
+}
+
+impl Keys {
+    /// Windows reports only the release of Print Screen, so ask at each handover of the keyboard.
+    pub fn begin(&mut self) {
+        if keymap::print_screen_is_down()
+            && let Some(key) = keymap::usage(KeyCode::PrintScreen)
+        {
+            self.inherit(key, ElementState::Pressed);
+        }
+    }
+
+    /// On X11 a synthetic press can precede a repeat without the repeat flag.
+    pub fn inherit_event(&mut self, event: &KeyEvent) {
+        if let Some((_, key)) = code_and_usage(event) {
+            self.inherit(key, event.state);
+        }
+    }
+
+    fn inherit(&mut self, key: KeyUsage, state: ElementState) {
+        *self.held(key) = match state {
+            ElementState::Pressed => Held::Elsewhere,
+            ElementState::Released => Held::No,
+        };
+    }
+
+    /// A reused window can still receive events for presses from either the old prompt or its target.
+    pub fn leave(&mut self) {
+        for held in &mut self.held {
+            if *held != Held::No {
+                *held = Held::Elsewhere;
+            }
+        }
+    }
+
+    /// Forgets which keys the target has, as the session with it has ended.
+    pub fn end_session(&mut self) {
+        for held in &mut self.held {
+            if *held == Held::There {
+                *held = Held::Elsewhere;
+            }
+        }
+    }
+
+    /// Returns whether this event belongs to the viewer, before a local prompt sees it.
+    pub fn take(&mut self, key: KeyUsage, state: ElementState, repeats: bool) -> bool {
+        let held = self.held(key);
+        if *held == Held::Elsewhere {
+            if state == ElementState::Released {
+                *held = Held::No;
+            }
+            return false;
+        }
+        match (state, repeats) {
+            (ElementState::Pressed, false) => {
+                *held = Held::Here;
+                true
+            }
+            (ElementState::Pressed, true) => *held != Held::No,
+            (ElementState::Released, _) => true,
+        }
+    }
+
+    /// Returns the changes of a key that the target gets, in their order, of which it takes a press only if it
+    /// `takes_input`.
+    pub fn send(
+        &mut self,
+        code: KeyCode,
+        key: KeyUsage,
+        state: ElementState,
+        takes_input: bool,
+    ) -> &'static [bool] {
+        // Windows tells only of its release, which stands for the press too.
+        if cfg!(windows) && code == KeyCode::PrintScreen {
+            let is_whole = state == ElementState::Released && takes_input;
+            return if is_whole { &[true, false] } else { &[] };
+        }
+        let held = self.held(key);
+        match state {
+            ElementState::Pressed if takes_input => {
+                *held = Held::There;
+                &[true]
+            }
+            ElementState::Pressed => &[],
+            ElementState::Released => match std::mem::take(held) {
+                Held::There => &[false],
+                Held::No | Held::Here | Held::Elsewhere => &[],
+            },
+        }
+    }
+
+    fn held(&mut self, KeyUsage(usage): KeyUsage) -> &mut Held {
+        #[expect(clippy::indexing_slicing, reason = "there is one for every byte")]
+        &mut self.held[usize::from(usage)]
+    }
+}
 
 /// The parts of a wheel's notch, as the systems and the reports count them.
 const NOTCH: f64 = 120.0;
@@ -116,6 +249,79 @@ mod tests {
     use super::*;
     use googletest::prelude::*;
     use winit::dpi::PhysicalPosition;
+
+    /// A key belongs to the viewer and the session that took its press, whoever is there by its release.
+    #[gtest]
+    fn a_release_belongs_to_whoever_took_the_press() {
+        use ElementState::{Pressed, Released};
+        const A: KeyUsage = KeyUsage(4);
+        let send = |keys: &mut Keys, state, takes_input| {
+            expect_that!(keys.take(A, state, false), eq(true));
+            keys.send(KeyCode::KeyA, A, state, takes_input)
+        };
+        let mut last = Keys::default();
+        expect_that!(send(&mut last, Pressed, true), eq(&[true]));
+
+        // The window keeps the held key across a switch, even when the first repeat has no flag.
+        last.leave();
+        expect_that!(last.take(A, Pressed, false), eq(false));
+        expect_that!(last.take(A, Released, false), eq(false));
+
+        // A new window gets neither its repeats nor its release.
+        let mut keys = Keys::default();
+        keys.begin();
+        expect_that!(keys.take(A, Pressed, true), eq(false));
+        expect_that!(send(&mut keys, Released, true), is_empty());
+
+        // A press of its own repeats, and is released once.
+        expect_that!(send(&mut keys, Pressed, true), eq(&[true]));
+        expect_that!(keys.take(A, Pressed, true), eq(true));
+        expect_that!(send(&mut keys, Released, true), eq(&[false]));
+        expect_that!(send(&mut keys, Released, true), is_empty());
+
+        // Pressed before the target takes input
+        expect_that!(send(&mut keys, Pressed, false), is_empty());
+        expect_that!(send(&mut keys, Released, true), is_empty());
+
+        // Held while one session follows on the other
+        expect_that!(send(&mut keys, Pressed, true), eq(&[true]));
+        keys.end_session();
+        expect_that!(keys.take(A, Pressed, true), eq(false));
+        expect_that!(keys.take(A, Released, false), eq(false));
+        expect_that!(send(&mut keys, Pressed, true), eq(&[true]));
+    }
+
+    /// X11 first reports a held key synthetically, then repeats it without the repeat flag.
+    #[gtest]
+    fn a_key_held_on_focus_cannot_type_in_a_prompt() {
+        use ElementState::{Pressed, Released};
+        let digit = KeyUsage(30);
+        let mut keys = Keys::default();
+        keys.inherit(digit, Pressed);
+        keys.begin();
+        expect_that!(keys.take(digit, Pressed, false), eq(false));
+        expect_that!(keys.take(digit, Pressed, true), eq(false));
+        expect_that!(keys.take(digit, Released, false), eq(false));
+        expect_that!(keys.take(digit, Pressed, false), eq(true));
+    }
+
+    /// The release of Print Screen, of which alone Windows tells, is a press only if it was not held before.
+    #[gtest]
+    fn print_screen_counts_from_its_press() {
+        let mut keys = Keys::default();
+        let key = KeyUsage(70);
+        keys.inherit(key, ElementState::Pressed);
+        let mut release = |takes_input| {
+            let released = ElementState::Released;
+            keys.take(key, released, false)
+                && !keys
+                    .send(KeyCode::PrintScreen, key, released, takes_input)
+                    .is_empty()
+        };
+        for (takes_input, is_sent) in [(true, false), (false, false), (true, cfg!(windows))] {
+            expect_that!(release(takes_input), eq(is_sent));
+        }
+    }
 
     fn wheel(x: f32, y: f32) -> MouseScrollDelta {
         MouseScrollDelta::LineDelta(x, y)

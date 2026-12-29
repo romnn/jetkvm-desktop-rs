@@ -4,9 +4,9 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use jetkvm_desktop_client::network::{self, Network, Road};
-use tokio::runtime::Handle;
 use tokio::sync::watch;
 
+use crate::tasks::Tasks;
 use crate::{UserEvent, WindowProxy};
 
 /// How long an answer holds, which takes about 10 ms of processor time over Tailscale.
@@ -21,7 +21,6 @@ const NOT_STRAIGHT: Duration = Duration::from_secs(5);
 
 /// The one question that is asked at a time, if any.
 pub struct Inquiry {
-    runtime: Handle,
     window: WindowProxy,
     asking: Option<Asking>,
 }
@@ -34,22 +33,22 @@ struct Asking {
 
 impl Inquiry {
     /// Returns one that asks nothing yet, and will tell the `window` of each new answer.
-    pub fn new(runtime: Handle, window: WindowProxy) -> Self {
+    pub fn new(window: WindowProxy) -> Self {
         Self {
-            runtime,
             window,
             asking: None,
         }
     }
 
     /// Asks about `address` from now on, beginning without an answer unless it did so already.
-    pub fn follow(&mut self, address: Option<IpAddr>) {
-        self.follow_with(address, network::find);
+    pub fn follow(&mut self, address: Option<IpAddr>, tasks: &mut Tasks) {
+        self.follow_with(address, tasks, network::find);
     }
 
     fn follow_with<F>(
         &mut self,
         address: Option<IpAddr>,
+        tasks: &mut Tasks,
         find: impl Fn(IpAddr) -> F + Send + Sync + 'static,
     ) where
         F: Future<Output = Option<Network>> + Send,
@@ -60,7 +59,7 @@ impl Inquiry {
         self.asking = address.map(|address| {
             let (found, answer) = watch::channel(None);
             let window = self.window.clone();
-            self.runtime.spawn(async move {
+            tasks.spawn(async move {
                 let ask = async {
                     loop {
                         let network = find(address).await;
@@ -100,6 +99,7 @@ mod tests {
     use googletest::prelude::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use tokio::runtime::Handle;
     use tokio::sync::mpsc;
     use tokio::time::sleep;
 
@@ -108,11 +108,11 @@ mod tests {
     const RELAY: Option<Network> = Some(Network::Tailscale(Some(Road::Relay)));
     const INTERNET: Option<Network> = Some(Network::Tailscale(Some(Road::Internet)));
 
-    /// Returns one, and what the window is told.
-    fn inquiry() -> (Inquiry, mpsc::UnboundedReceiver<UserEvent>) {
+    /// Returns one with the tasks that it runs in, and what the window is told.
+    fn inquiry() -> (Inquiry, Tasks, mpsc::UnboundedReceiver<UserEvent>) {
         let (told, events) = mpsc::unbounded_channel();
         let window = WindowProxy::new(move |event| told.send(event).map_err(|_| crate::WindowGone));
-        (Inquiry::new(Handle::current(), window), events)
+        (Inquiry::new(window), Tasks::new(Handle::current()), events)
     }
 
     /// It is asked at once and then as often as the last answer says, and the window hears only of another
@@ -120,7 +120,7 @@ mod tests {
     #[gtest]
     #[tokio::test(start_paused = true)]
     async fn an_answer_holds_as_long_as_it_is_likely_to() {
-        let (mut inquiry, mut events) = inquiry();
+        let (mut inquiry, mut tasks, mut events) = inquiry();
         let asked = Arc::new(AtomicUsize::new(0));
         let find = {
             let asked = Arc::clone(&asked);
@@ -130,7 +130,7 @@ mod tests {
             }
         };
         let start = tokio::time::Instant::now();
-        inquiry.follow_with(Some(HERE), find);
+        inquiry.follow_with(Some(HERE), &mut tasks, find);
         for (until, count, answer, told) in [
             (1, 1, None, 0),
             (4, 1, None, 0),
@@ -159,7 +159,7 @@ mod tests {
                 self.0.fetch_sub(1, Ordering::Relaxed);
             }
         }
-        let (mut inquiry, _events) = inquiry();
+        let (mut inquiry, mut tasks, _events) = inquiry();
         let running = Arc::new(AtomicU32::new(0));
         // Takes a second to answer.
         let slow = |network| {
@@ -174,9 +174,9 @@ mod tests {
                 }
             }
         };
-        inquiry.follow_with(Some(HERE), slow(INTERNET));
+        inquiry.follow_with(Some(HERE), &mut tasks, slow(INTERNET));
         sleep(Duration::from_millis(900)).await;
-        inquiry.follow_with(Some(THERE), slow(RELAY));
+        inquiry.follow_with(Some(THERE), &mut tasks, slow(RELAY));
         sleep(Duration::from_millis(900)).await;
         expect_that!(inquiry.answer(HERE), none());
         expect_that!(inquiry.answer(THERE), none());
@@ -186,12 +186,12 @@ mod tests {
         expect_that!(inquiry.answer(THERE), eq(RELAY));
 
         // To another tab and back before anything else happens
-        inquiry.follow(None);
-        inquiry.follow_with(Some(THERE), slow(INTERNET));
+        inquiry.follow(None, &mut tasks);
+        inquiry.follow_with(Some(THERE), &mut tasks, slow(INTERNET));
         expect_that!(inquiry.answer(THERE), none());
         sleep(Duration::from_millis(900)).await;
         expect_that!(inquiry.answer(THERE), none());
-        inquiry.follow(None);
+        inquiry.follow(None, &mut tasks);
         sleep(Duration::from_millis(1)).await;
         expect_that!(running.load(Ordering::Relaxed), eq(0));
     }

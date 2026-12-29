@@ -2,17 +2,37 @@
 
 use std::time::Duration;
 
-use color_eyre::eyre;
 use winit::dpi::PhysicalSize;
 
+use crate::drawing::FRAME;
 use crate::graphics;
+
+/// How long a window that got no texture for an unknown reason waits before it asks again.
+const RETRY: Duration = Duration::from_secs(1);
 
 /// What there is to draw on.
 pub enum Acquired {
     Texture(wgpu::SurfaceTexture),
-    /// The window shows nothing at the moment.
-    NotNow,
+    /// The window shows nothing at the moment, and is to be asked `again` after this time.
+    NotNow {
+        again: Duration,
+    },
     Lost,
+}
+
+/// Opens a device for such windows.
+pub async fn request_device(
+    adapter: &wgpu::Adapter,
+) -> Result<(wgpu::Device, wgpu::Queue), wgpu::RequestDeviceError> {
+    let descriptor = wgpu::DeviceDescriptor {
+        label: Some("egui windows"),
+        // A window draws a few thousand triangles, so memory counts more than speed.
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
+        // An old GPU with OpenGL has less than the default.
+        required_limits: wgpu::Limits::default().or_worse_values_from(&adapter.limits()),
+        ..wgpu::DeviceDescriptor::default()
+    };
+    adapter.request_device(&descriptor).await
 }
 
 /// A window's surface and what draws on it.
@@ -27,20 +47,10 @@ pub struct Canvas {
 impl Canvas {
     pub fn create(
         surface: wgpu::Surface<'static>,
-        adapter: &wgpu::Adapter,
-        size: PhysicalSize<u32>,
-        runtime: &tokio::runtime::Handle,
-    ) -> eyre::Result<Self> {
-        let (device, queue) =
-            runtime.block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                label: Some("egui window"),
-                // The window draws a few thousand triangles, so memory counts more than speed.
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
-                // An old GPU with OpenGL has less than the default.
-                required_limits: wgpu::Limits::default().or_worse_values_from(&adapter.limits()),
-                ..wgpu::DeviceDescriptor::default()
-            }))?;
-        let config = graphics::configure(runtime, &surface, adapter, &device, size, false)?;
+        config: wgpu::SurfaceConfiguration,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+    ) -> Self {
         let renderer = egui_wgpu::Renderer::new(
             &device,
             config.format,
@@ -49,19 +59,13 @@ impl Canvas {
                 ..egui_wgpu::RendererOptions::default()
             },
         );
-        Ok(Self {
+        Self {
             surface,
             device,
             queue,
             config,
             renderer,
-        })
-    }
-
-    pub fn replace_surface(&mut self, surface: wgpu::Surface<'static>) {
-        // The old one goes first: a window has only one at a time.
-        self.surface = surface;
-        self.surface.configure(&self.device, &self.config);
+        }
     }
 
     pub fn resize(&mut self, size: PhysicalSize<u32>) {
@@ -80,12 +84,17 @@ impl Canvas {
             | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => Acquired::Texture(texture),
             wgpu::CurrentSurfaceTexture::Outdated => {
                 self.surface.configure(&self.device, &self.config);
-                Acquired::NotNow
+                Acquired::NotNow { again: FRAME }
             }
             wgpu::CurrentSurfaceTexture::Lost => Acquired::Lost,
+            // The window tells once it is visible again.
+            wgpu::CurrentSurfaceTexture::Occluded => Acquired::NotNow {
+                again: Duration::MAX,
+            },
+            // Some systems do not say that the window is covered, and have let this wait for a second.
             other => {
                 tracing::trace!(?other, "no texture for the window this time");
-                Acquired::NotNow
+                Acquired::NotNow { again: RETRY }
             }
         }
     }

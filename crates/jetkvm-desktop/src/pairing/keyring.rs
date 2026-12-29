@@ -15,7 +15,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use super::{
-    Before, Folder, Forgotten, KnownBy, KnownKey, PairFailure, PairOptions, PairedComputer, Partner,
+    Before, Change, Folder, Forgotten, KnownBy, KnownKey, PairFailure, PairOptions, PairedComputer,
+    Partner,
 };
 use crate::connection::{brief, error_chain};
 
@@ -123,7 +124,9 @@ impl Keyring {
 
     /// Remembers that the computer with this key proved it at `address`.
     fn remember(&self, key: PublicKey, address: DeviceAddress) {
+        let change = self.folder.begin_change();
         self.on_disk(move |keyring| {
+            let _change = change;
             let remembered = keyring.folder.remember(&key, &address);
             if let Err(err) = &remembered {
                 tracing::warn!("the new address of the computer is not saved: {err:#}");
@@ -206,12 +209,25 @@ impl Keyring {
             addresses: vec![address],
         };
         let saved = self.on_disk({
-            let computer = computer.clone();
-            move |keyring| keyring.folder.save(computer, replaces)
+            let (computer, change) = (computer.clone(), self.folder.begin_change());
+            move |keyring| {
+                let _change = change;
+                keyring.folder.save(computer, replaces)
+            }
         });
         let saved = saved.await.map_err(eyre::Report::from).flatten();
         saved.map_err(|err| failure(&err))?;
         Ok(computer)
+    }
+
+    /// Announces that a computer is to be forgotten, until this is dropped.
+    pub fn begin_change(&self) -> Change {
+        self.folder.begin_change()
+    }
+
+    /// Waits until every computer that was paired, moved or forgotten is so on the disk.
+    pub async fn settled(&self) {
+        self.folder.settled().await;
     }
 
     /// Whether the computer with this `key` is still paired, which another viewer can end.
@@ -275,6 +291,34 @@ mod tests {
             .pair(options)
             .await;
         expect_that!(paired, err(matches_pattern!(PairFailure::NoAnswer(_))));
+        Ok(())
+    }
+
+    /// Whoever reads the computers after what has settled sees all that was begun before, also where nobody
+    /// waits for it any more, through whichever keyring that was.
+    #[gtest]
+    #[tokio::test]
+    async fn what_was_begun_settles_first() -> eyre::Result<()> {
+        let data = tempfile::tempdir()?;
+        let folder = Folder::for_test(data.path());
+        let key = KeyPair::generate().public();
+        let computer = PairedComputer {
+            name: Name::new("office")?,
+            key,
+            addresses: vec!["192.0.2.50".parse()?],
+        };
+        folder.save(computer, None)?;
+        let keyring = Keyring::new(folder.clone(), Vec::new(), "config.toml".as_ref());
+        let change = keyring.begin_change();
+        keyring.remember(key, "192.0.2.51".parse()?);
+        let next = Keyring::new(folder.clone(), Vec::new(), "config.toml".as_ref());
+        let mut settled = std::pin::pin!(next.settled());
+        expect_that!(futures_util::poll!(settled.as_mut()).is_pending(), eq(true));
+
+        drop(change);
+        settled.await;
+        let addresses = folder.paired()?.remove(0).addresses;
+        expect_that!(addresses, contains(eq(&"192.0.2.51".parse()?)));
         Ok(())
     }
 }
