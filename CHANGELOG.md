@@ -22,11 +22,17 @@
 - **The pointer no longer lags behind the mouse** in a direct connection to a Mac: only your own one is left,
   in the shape that it has on the Mac.
   It takes a newer OS Services than 1.0.0 there; an older one works as before.
+- On a Retina display, the pointer over the picture is as sharp as elsewhere.
+- On Wayland and Windows, a high-resolution mouse wheel no longer loses a notch when you turn it back.
 - The picture no longer stutters while the mouse moves, which on X11 with an NVIDIA card showed only every fourth one.
+- **Starts on more computers with Linux:** where Vulkan cannot draw into the window, or only with the processor,
+  the viewer tries OpenGL on the graphics card and says what it needs if neither driver works.
 - **From a connection that fails back to the list:** below the reason, such as a mistyped name, the viewer
   offers **Choose Another Computer**.
 - `jetkvm-desktop machine terminal` through a JetKVM says which two settings to look at when there is no
   shell: the JetKVM's, and `allow-terminal` of OS Services, which versions after 1.0.0 need there too.
+- **The sound of a JetKVM plays on more laptops:** on the speakers of those with Intel Smart Sound on Windows, and
+  of those whose sound goes through a signal processor on Linux.
 - **Pictures no longer wait for the display,** so they can come up to a refresh earlier.
   Fast motion can show a tear, mostly in full screen; `tearing = false` in the settings file waits as before.
 - **What you drag follows the mouse more closely** over a direct connection, which now takes 250 positions a

@@ -26,6 +26,7 @@ use winit::window::Window;
 
 use crate::config::{Config, Listed, Target};
 use crate::connection::{brief, error_chain};
+use crate::graphics::{Drawing, Driver};
 use crate::pairing::{Before, KnownBy, KnownKey, Partner};
 use crate::question::{Dialog, Forgetting, Outcome, Question, Work};
 use crate::side::canvas::{Acquired, Canvas};
@@ -68,7 +69,7 @@ pub enum Next {
 pub struct Picker<'a> {
     config: &'a Config,
     runtime: tokio::runtime::Handle,
-    instance: wgpu::Instance,
+    driver: Driver,
     machines: Machines,
     view: View,
     /// What stands in place of the list.
@@ -99,6 +100,7 @@ struct Open {
     canvas: Canvas,
     input: egui_winit::State,
     window: Arc<Window>,
+    instance: wgpu::Instance,
     /// See [`graphics::needs_frame_callbacks`].
     needs_frame_callbacks: bool,
     /// While nothing of it shows, a frame could wait for the display without an end.
@@ -109,7 +111,7 @@ impl<'a> Picker<'a> {
     pub fn new(
         config: &'a Config,
         runtime: tokio::runtime::Handle,
-        instance: wgpu::Instance,
+        driver: Driver,
         proxy: EventLoopProxy<UserEvent>,
     ) -> Self {
         let mut picker = Self {
@@ -121,7 +123,7 @@ impl<'a> Picker<'a> {
             search: None,
             proxy,
             runtime,
-            instance,
+            driver,
         };
         picker.look_again();
         picker
@@ -130,7 +132,7 @@ impl<'a> Picker<'a> {
     /// Opens the window, unless it is open.
     pub fn open(&mut self, event_loop: &ActiveEventLoop) -> eyre::Result<()> {
         if self.window.is_none() {
-            self.window = Some(Open::new(event_loop, &self.runtime, &self.instance)?);
+            self.window = Some(Open::new(event_loop, &self.runtime, &self.driver)?);
         }
         Ok(())
     }
@@ -211,7 +213,7 @@ impl<'a> Picker<'a> {
                 return Next::Ask;
             }
             Acquired::Lost => {
-                match self.instance.create_surface(Arc::clone(&open.window)) {
+                match open.instance.create_surface(Arc::clone(&open.window)) {
                     Ok(surface) => open.canvas.replace_surface(surface),
                     Err(err) => tracing::warn!(%err, "creating the lost surface again failed"),
                 }
@@ -376,18 +378,28 @@ impl Open {
     fn new(
         event_loop: &ActiveEventLoop,
         runtime: &tokio::runtime::Handle,
-        instance: &wgpu::Instance,
+        driver: &Driver,
     ) -> eyre::Result<Self> {
         let attributes = Window::default_attributes()
             .with_title(crate::NAME)
             .with_inner_size(SIZE)
             .with_min_inner_size(LEAST_SIZE);
-        let window = Arc::new(event_loop.create_window(attributes)?);
-        let surface = instance.create_surface(Arc::clone(&window))?;
-        let adapter = runtime.block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            compatible_surface: Some(&surface),
-            ..wgpu::RequestAdapterOptions::default()
-        }))?;
+        driver.open(
+            event_loop,
+            runtime,
+            attributes,
+            wgpu::PowerPreference::LowPower,
+            |drawing| Self::create(drawing, runtime),
+        )
+    }
+
+    fn create(drawing: Drawing, runtime: &tokio::runtime::Handle) -> eyre::Result<Self> {
+        let Drawing {
+            window,
+            instance,
+            surface,
+            adapter,
+        } = drawing;
         let canvas = Canvas::create(surface, &adapter, window.inner_size(), runtime)?;
         let context = egui::Context::default();
         theme::dress(&context);
@@ -409,6 +421,7 @@ impl Open {
             input,
             needs_frame_callbacks: graphics::needs_frame_callbacks(&adapter, &window),
             window,
+            instance,
             occluded: false,
         })
     }

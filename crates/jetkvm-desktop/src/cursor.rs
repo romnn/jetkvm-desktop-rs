@@ -10,7 +10,9 @@ use image::imageops::{self, FilterType};
 use image::{ImageFormat, ImageReader, ImageResult, Limits, RgbaImage};
 use jetkvm_desktop_client::pointer::{Look, Shape};
 use winit::event_loop::ActiveEventLoop;
-use winit::window::{CustomCursor, Window};
+#[cfg(target_os = "macos")]
+use winit::platform::macos::CustomCursorSourceExtMacOS as _;
+use winit::window::{CustomCursor, CustomCursorSource, Window};
 
 use crate::graphics;
 
@@ -31,11 +33,20 @@ pub struct Cursor {
     image: Option<Image>,
     /// Whether the target hid it, and the user has not moved it since.
     hidden: bool,
-    /// The image in the size that the window needs, as far as it takes that.
-    fitted: Option<((u32, u32), Option<CustomCursor>)>,
+    /// The image as the window needs it, as far as it takes that.
+    fitted: Option<(Fit, Option<CustomCursor>)>,
     /// The icon that egui gave the window last; `None` once the mouse has left, as egui sets it anew then.
     egui: Option<CursorIcon>,
     set: Set,
+}
+
+/// What the image is made for.
+#[derive(Clone, Copy, PartialEq)]
+struct Fit {
+    size: (u32, u32),
+    /// How many pixels the display has for a point, which macOS wants to know.
+    #[cfg(target_os = "macos")]
+    pixels_per_point: f64,
 }
 
 /// What the window's cursor is.
@@ -117,15 +128,17 @@ impl Cursor {
         scale: f64,
     ) -> Option<CustomCursor> {
         let image = self.image.as_ref()?;
-        // winit counts the pixels of an image as points there.
-        let scale = if cfg!(target_os = "macos") {
-            scale / window.scale_factor()
-        } else {
-            scale
+        let fit = Fit {
+            size: image.size_at(scale),
+            #[cfg(target_os = "macos")]
+            pixels_per_point: window.scale_factor(),
         };
-        let size = image.size_at(scale);
-        if self.fitted.as_ref().is_none_or(|(at, _)| *at != size) {
-            let mut image = image.resized(size);
+        if self
+            .fitted
+            .as_ref()
+            .is_none_or(|(before, _)| *before != fit)
+        {
+            let mut image = image.resized(fit.size);
             // winit passes the pixels on as they are: X11 and macOS want them premultiplied, these not.
             let is_on_wayland = graphics::is_on_wayland(window);
             if cfg!(windows) || is_on_wayland {
@@ -134,7 +147,11 @@ impl Cursor {
             if is_on_wayland {
                 image = image.padded();
             }
-            self.fitted = Some((size, image.into_cursor(event_loop)));
+            let source = image.into_source();
+            #[cfg(target_os = "macos")]
+            let source = source.map(|source| source.with_scale_factor(fit.pixels_per_point));
+            let cursor = source.map(|source| event_loop.create_custom_cursor(source));
+            self.fitted = Some((fit, cursor));
         }
         self.fitted.as_ref()?.1.clone()
     }
@@ -215,7 +232,7 @@ impl Image {
     }
 
     /// Returns `None` where it is too large for a cursor.
-    fn into_cursor(self, event_loop: &ActiveEventLoop) -> Option<CustomCursor> {
+    fn into_source(self) -> Option<CustomCursorSource> {
         let (width, height) = self.pixels.dimensions();
         let (x, y) = self.hot_spot;
         let [width, height, x, y] =
@@ -223,7 +240,6 @@ impl Image {
         CustomCursor::from_rgba(self.pixels.into_raw(), width, height, x, y)
             .inspect_err(|err| tracing::warn!(%err, "the target's pointer does not fit"))
             .ok()
-            .map(|source| event_loop.create_custom_cursor(source))
     }
 }
 

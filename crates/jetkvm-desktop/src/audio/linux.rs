@@ -3,11 +3,13 @@
 //!
 //! The client speaks the protocol itself, so it links no audio library, and plays through
 //! the sound server instead of taking the hardware from it.
-//! The default sink qualifies only as an ALSA card of this computer on PCI, or on a USB device
-//! whose identity sysfs gives, and the stream is pinned to that sink and checked after it opens.
+//! The default sink qualifies only as an ALSA card of this computer that is on PCI, also behind
+//! a driver on the platform bus, or on a USB device whose identity sysfs gives, and the stream is
+//! pinned to that sink and checked after it opens.
 //! The sound server may run on another computer, behind a forwarded socket, so its card
-//! numbers count only when the card's long name, which the kernel writes with the card's
-//! bus address, matches this computer's card of that number.
+//! numbers count only when the card's long name matches this computer's card of that number.
+//! The kernel writes the bus address into that name, but for a card behind a driver on the platform bus, whose
+//! name says which computer model it is in; one of the same model has the same card there.
 
 use std::ffi::CStr;
 use std::net::Shutdown;
@@ -364,7 +366,7 @@ struct Described<'a> {
 
 /// Decides what sound hardware of this computer an `endpoint` is: a card that `cards`, this
 /// computer's `/proc/asound/cards`, lists under the same number and long name, and whose device
-/// under `sysfs` is on PCI, or on a USB device, which identifies it.
+/// under `sysfs` is on PCI or on a USB device, which identifies it.
 fn classify(endpoint: Described<'_>, sysfs: &Path, cards: &str) -> Hardware {
     let Described {
         card,
@@ -420,9 +422,13 @@ fn classify(endpoint: Described<'_>, sysfs: &Path, cards: &str) -> Hardware {
             Hardware::LocalUsb,
         );
     }
-    // Platform devices include virtual cards, such as a loopback card.
+    let on_pci = |directory: &Path| subsystem(directory).as_deref() == Some("pci");
     match subsystem(&device).as_deref() {
         Some("pci") => Hardware::LocalNotUsb,
+        // The signal processor of a laptop is a device on PCI, and its card one of the platform bus below that.
+        // Other cards on that bus stay silent: some are virtual, such as a loopback card, and that of a board
+        // can also play to a USB device.
+        Some("platform") if device.ancestors().any(on_pci) => Hardware::LocalNotUsb,
         Some(other) => Hardware::Other(format!("its sound card is on the {other} bus")),
         None => unidentified(format!(
             "sysfs does not say which bus its sound card {card} is on"
@@ -476,6 +482,10 @@ mod tests {
                               Acme 1
          4 [Speaker        ]: USB-Audio - Desktop Speaker
                               Acme Desktop Speaker at usb-0000:00:14.0-6.2, full speed
+         5 [HDMI           ]: simple-card - Board HDMI
+                              Board HDMI
+         6 [Laptop         ]: Acme-Laptop - Acme-Laptop
+                              Acme-Laptop-1
         10 [NVidia         ]: HDA-Intel - HDA NVidia
                               HDA NVidia at 0x98080000 irq 185
     "};
@@ -491,8 +501,8 @@ mod tests {
     }
 
     /// Lays out a sysfs tree with a PCI card 0, a platform card 1, a card 2 on an interface of
-    /// a JetKVM, a card 3 on a bus of its own, and a card 4 on an interface of a speaker
-    /// behind a hub.
+    /// a JetKVM, a card 3 on a bus of its own, a card 4 on an interface of a speaker behind a hub, a
+    /// card 5 of a board, and a card 6 of a driver for the PCI device of card 0.
     fn sysfs() -> eyre::Result<tempfile::TempDir> {
         let root = tempfile::tempdir()?;
         let path = root.path();
@@ -520,7 +530,9 @@ mod tests {
         };
         let (pci, platform, usb, other) =
             (bus("pci")?, bus("platform")?, bus("usb")?, bus("acme")?);
+        device("platform/hdmi-sound", &platform)?;
         device("pci0000:00/0000:00:1f.3", &pci)?;
+        device("pci0000:00/0000:00:1f.3/acme-laptop", &platform)?;
         device("platform/sound", &platform)?;
         device("pci0000:00/0000:00:14.0/usb1", &usb)?;
         usb_device(
@@ -552,6 +564,8 @@ mod tests {
             "pci0000:00/0000:00:14.0/usb1/1-4/1-4:1.0",
             "acme/sound",
             "pci0000:00/0000:00:14.0/usb1/1-6/1-6.2/1-6.2:1.0",
+            "platform/hdmi-sound",
+            "pci0000:00/0000:00:1f.3/acme-laptop",
         ]
         .into_iter()
         .enumerate()
@@ -563,9 +577,9 @@ mod tests {
         Ok(root)
     }
 
-    /// A card on PCI is hardware off USB, and a card on USB is the USB device its interface
-    /// belongs to; one on the platform bus, such as a loopback card, on another bus, missing
-    /// from sysfs, or no card at all is neither.
+    /// A card on PCI is hardware off USB, also behind a driver, and a card on USB is the USB device its
+    /// interface belongs to; one of a board, a loopback card, one on another bus, one missing from sysfs, or
+    /// no card at all is neither.
     #[test]
     fn cards_on_pci_or_usb_are_this_computers_hardware() -> eyre::Result<()> {
         let root = sysfs()?;
@@ -576,14 +590,18 @@ mod tests {
                 manufacturer: Some(manufacturer.into()),
             })
         };
-        assert_that!(
-            classify(local("0"), sysfs, CARDS),
-            eq(&Hardware::LocalNotUsb)
-        );
-        assert_that!(
-            classify(local("1"), sysfs, CARDS),
-            matches_pattern!(Hardware::Other(contains_substring("platform")))
-        );
+        for card in ["0", "6"] {
+            assert_that!(
+                classify(local(card), sysfs, CARDS),
+                eq(&Hardware::LocalNotUsb)
+            );
+        }
+        for card in ["1", "5"] {
+            assert_that!(
+                classify(local(card), sysfs, CARDS),
+                matches_pattern!(Hardware::Other(contains_substring("platform")))
+            );
+        }
 
         // The JetKVM on the root hub, and the speaker behind a hub, not the hub
         assert_that!(
@@ -707,7 +725,7 @@ mod tests {
             local_long_name(CARDS, "10"),
             some(eq("HDA NVidia at 0x98080000 irq 185"))
         );
-        assert_that!(local_long_name(CARDS, "5"), none());
+        assert_that!(local_long_name(CARDS, "8"), none());
     }
 
     /// Accepts `connections` at `path` and completes each handshake, then keeps them open

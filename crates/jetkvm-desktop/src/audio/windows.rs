@@ -1,11 +1,11 @@
 //! Audio output and the microphone on Windows, through WASAPI.
 //!
 //! The default endpoint qualifies only when the device it belongs to is a codec on the
-//! computer's High Definition Audio link, onboard or the GPU's HDMI and DisplayPort, whose
-//! instance ID starts with `HDAUDIO\`, or a USB device, whose instance ID starts with `USB\`
-//! and names its vendor and product IDs.
-//! Intel Smart Sound devices, `INTELAUDIO\`, do not, as they include USB audio that cannot be
-//! told apart.
+//! computer's High Definition Audio link, onboard or the GPU's HDMI and DisplayPort, or a USB
+//! device, whose instance ID starts with `USB\` and names its vendor and product IDs.
+//! The instance ID of such a codec starts with `HDAUDIO\`, or with `INTELAUDIO\FUNC_` where Intel's
+//! Smart Sound drives the link.
+//! Its other devices are on other links, USB and Bluetooth among them, and do not qualify.
 //! The stream is opened on that endpoint itself, so a later change of the default cannot
 //! move it.
 
@@ -28,8 +28,10 @@ use super::microphone::{Input, Sink};
 use super::playout::Feed;
 use super::safety::{Descriptor, Endpoint, Hardware, SafeEndpoint, UsbIds, usb_id};
 
-/// The instance ID prefix of devices on the computer's own audio controller.
-const LOCAL_NOT_USB: &str = r"HDAUDIO\";
+/// The instance ID prefixes of codecs on the computer's own High Definition Audio link.
+///
+/// A codec has several functions, whose number `FUNC_` begins with.
+const LOCAL_NOT_USB: [&str; 2] = [r"HDAUDIO\", r"INTELAUDIO\FUNC_"];
 
 /// The instance ID prefix of Intel's Smart Sound devices, and what those have in it that are on USB; the
 /// others are the computer's own, such as the microphones of a laptop.
@@ -242,7 +244,7 @@ where
 /// `parent` is.
 fn classify(parent: &str) -> Hardware {
     let upper = parent.to_ascii_uppercase();
-    if upper.starts_with(LOCAL_NOT_USB) {
+    if LOCAL_NOT_USB.iter().any(|link| upper.starts_with(link)) {
         return Hardware::LocalNotUsb;
     }
     if let Some(device) = upper.strip_prefix(USB) {
@@ -315,15 +317,17 @@ mod tests {
     use super::*;
     use googletest::prelude::*;
 
-    /// Endpoints of High Definition Audio codecs are hardware off USB, and those of USB
-    /// devices are those devices; Intel Smart Sound, Bluetooth and software ones, and USB ones
-    /// without IDs, are neither.
+    /// Endpoints of High Definition Audio codecs are hardware off USB, also behind Intel Smart Sound, and
+    /// those of USB devices are those devices; others of Intel Smart Sound, Bluetooth and software ones,
+    /// and USB ones without IDs, are neither.
     #[test]
     fn audio_controller_and_usb_endpoints_are_this_computers_hardware() {
-        assert_that!(
-            classify(r"HDAUDIO\FUNC_01&VEN_10EC&DEV_0256&SUBSYS_1028097D&REV_1000\4&1f4d&0&0001"),
-            eq(&Hardware::LocalNotUsb)
-        );
+        for codec in [
+            r"HDAUDIO\FUNC_01&VEN_10EC&DEV_0256&SUBSYS_1028097D&REV_1000\4&1f4d&0&0001",
+            r"INTELAUDIO\FUNC_01&VEN_10EC&DEV_0257&SUBSYS_17AA22F1&REV_1000\5&2b5a&0&0001",
+        ] {
+            assert_that!(classify(codec), eq(&Hardware::LocalNotUsb));
+        }
         let usb = |vendor, product| {
             Hardware::LocalUsb(Descriptor {
                 ids: UsbIds { vendor, product },
