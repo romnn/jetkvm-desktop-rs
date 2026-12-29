@@ -1,6 +1,6 @@
 //! Turns local scroll input into whole wheel notches.
 
-/// Wayland and Windows report wheel movement in 120ths of a notch.
+/// Wayland and Windows report wheel movement in parts of a notch, 120 to each.
 const UNITS_PER_NOTCH: f64 = 120.0;
 
 /// The trackpad distance, in logical pixels, that equals one wheel notch.
