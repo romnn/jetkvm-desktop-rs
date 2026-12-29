@@ -74,9 +74,9 @@ codegen-units = 1
 # of the click under Wayland (ADR 40).
 [patch.crates-io]
 dimpl = { git = "https://github.com/romnn/dimpl", rev = "8527a98032b76c3ccc6f455bc5256162b44d32a0" }
-str0m = { git = "https://github.com/romnn/str0m", rev = "235f7b07094c16ef3d2c4184ffc2fadcd7e0c351" }
-str0m-aws-lc-rs = { git = "https://github.com/romnn/str0m", rev = "235f7b07094c16ef3d2c4184ffc2fadcd7e0c351" }
-str0m-proto = { git = "https://github.com/romnn/str0m", rev = "235f7b07094c16ef3d2c4184ffc2fadcd7e0c351" }
+str0m = { git = "https://github.com/romnn/str0m", rev = "2f5da40f871716aac6a7d776fe811e819cfaff45" }
+str0m-aws-lc-rs = { git = "https://github.com/romnn/str0m", rev = "2f5da40f871716aac6a7d776fe811e819cfaff45" }
+str0m-proto = { git = "https://github.com/romnn/str0m", rev = "2f5da40f871716aac6a7d776fe811e819cfaff45" }
 winit = { git = "https://github.com/romnn/winit", rev = "c295cec7ad7b4718c1466297216b48f0426121bc" }
 
 # The resampler runs its filter for every output sample: optimized, the tests that replay minutes of
