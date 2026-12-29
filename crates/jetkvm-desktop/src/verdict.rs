@@ -56,6 +56,14 @@ pub enum Verdict {
 }
 
 impl Verdict {
+    /// The words shown with a latency reading.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Good => "Normal",
+            Self::Slow(part) | Self::Bad(part) => words(part),
+        }
+    }
+
     /// Takes consecutive measurements from one source, newest first.
     pub fn judge(self, latencies: impl Iterator<Item = Latency> + Clone) -> Option<Live> {
         let latest = latencies.take(usize::from(PATIENCE));

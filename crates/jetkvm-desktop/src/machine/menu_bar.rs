@@ -3,20 +3,30 @@
 use std::sync::Arc;
 
 use muda::accelerator::{Accelerator, Code, Modifiers};
-use muda::{CheckMenuItem, IsMenuItem, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
+use muda::{
+    CheckMenuItem, ContextMenu, IsMenuItem, MenuEvent, MenuId, MenuItem, PredefinedMenuItem,
+    Submenu,
+};
+use objc2::rc::Retained;
 use objc2::{MainThreadMarker, sel};
-use objc2_app_kit::NSApplication;
-use objc2_foundation::ns_string;
+use objc2_app_kit::{
+    NSApplication, NSCellImagePosition, NSImage, NSMenu, NSStatusBar, NSStatusBarButton,
+    NSStatusItem, NSVariableStatusItemLength,
+};
+use objc2_foundation::{NSString, ns_string};
 use winit::event_loop::EventLoopBuilder;
 use winit::platform::macos::EventLoopBuilderExtMacOS as _;
 
 use super::{Direct, HardwareOffer, Machine, Offer, Picked};
 use crate::NAME;
+use crate::app::App;
 use crate::audio::controls::Control;
 use crate::computers::{ADD, Computers, DISCONNECT, Go, Known};
 use crate::config::Identity;
 use crate::press::{Press, Shortcuts};
 use crate::stages::Envelope;
+
+const NO_LATENCY: &str = "Latency unavailable";
 
 /// A click on an item of the menu bar.
 #[derive(Debug)]
@@ -40,6 +50,9 @@ pub struct Menu {
     /// Whether a viewer is open, and whether with its side window, as the items show it.
     viewer: Option<(bool, bool)>,
     power: Submenu,
+    status: Option<StatusItem>,
+    status_actions: Submenu,
+    status_verdict: MenuItem,
     keyboard: Submenu,
     presses: Vec<(Press, MenuId)>,
     view: Submenu,
@@ -59,10 +72,65 @@ struct Listed {
     id: MenuId,
 }
 
-/// An offer and the menu item that shows it.
+/// An offer and the item that shows it in both menus.
 struct Item {
     offer: Offer,
     item: MenuItem,
+}
+
+/// Removes the system status item when the viewer closes or the setting is turned off.
+struct StatusItem {
+    item: Retained<NSStatusItem>,
+    button: Retained<NSStatusBarButton>,
+    /// The rounded latency and verdict label keep native updates tied to visible changes.
+    reading: Option<(f64, &'static str)>,
+    computer: String,
+}
+
+impl StatusItem {
+    fn new(menu: &Submenu, reading: Option<(f64, &'static str)>, computer: &str) -> Option<Self> {
+        let main = MainThreadMarker::new()?;
+        let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            ns_string!("display"),
+            Some(ns_string!("JetKVM Desktop")),
+        )?;
+        image.setTemplate(true);
+        let bar = NSStatusBar::systemStatusBar();
+        let item = bar.statusItemWithLength(NSVariableStatusItemLength);
+        let Some(button) = item.button(main) else {
+            bar.removeStatusItem(&item);
+            return None;
+        };
+        // SAFETY: Muda owns this NSMenu on the main thread and AppKit retains it in setMenu.
+        #[expect(
+            unsafe_code,
+            reason = "muda exposes its retained NSMenu as an opaque pointer"
+        )]
+        let native_menu = unsafe { &*menu.ns_menu().cast::<NSMenu>() };
+        item.setMenu(Some(native_menu));
+        button.setImage(Some(&image));
+        button.setImagePosition(NSCellImagePosition::ImageLeading);
+        let mut status = Self {
+            item,
+            button,
+            reading,
+            computer: computer.to_owned(),
+        };
+        status.show(reading);
+        Some(status)
+    }
+
+    fn show(&mut self, reading: Option<(f64, &'static str)>) {
+        let title = reading.map_or_else(String::new, |(millis, _)| format!("{millis:.0} ms"));
+        self.button.setTitle(&NSString::from_str(&title));
+        self.reading = reading;
+    }
+}
+
+impl Drop for StatusItem {
+    fn drop(&mut self) {
+        NSStatusBar::systemStatusBar().removeStatusItem(&self.item);
+    }
 }
 
 impl Menu {
@@ -76,6 +144,8 @@ impl Menu {
         let app = Submenu::new(NAME, true);
         let computers = Submenu::new("Computers", true);
         let power = Submenu::new("Power", false);
+        let status_actions = Submenu::new("Power", true);
+        let status_verdict = MenuItem::new(NO_LATENCY, false, None);
         let keyboard = Submenu::new("Keyboard", false);
         let view = Submenu::new("View", true);
         let side_window = CheckMenuItem::new(crate::side::TITLE, false, false, None);
@@ -104,7 +174,8 @@ impl Menu {
                     &PredefinedMenuItem::fullscreen(Some("Enter Full Screen")),
                 ])
             })
-            .and_then(|()| bar.append_items(&[&app, &computers, &power, &keyboard, &view]));
+            .and_then(|()| bar.append_items(&[&app, &computers, &power, &keyboard, &view]))
+            .and_then(|()| status_actions.append(&status_verdict));
         if let Err(err) = built {
             tracing::error!(%err, "building the menu bar failed");
         }
@@ -117,6 +188,9 @@ impl Menu {
             disconnect: MenuItem::new(DISCONNECT, false, None),
             viewer: None,
             power,
+            status: None,
+            status_actions,
+            status_verdict,
             keyboard,
             presses: Vec::new(),
             view,
@@ -172,6 +246,42 @@ impl Menu {
         self.set_shortcuts(shortcuts);
         self.set_offers(machine.direct, machine.hardware_offers());
         self.set_enabled(machine.enabled());
+    }
+
+    /// Shows the active viewer's latency in the system menu bar if enabled.
+    pub fn show_status(&mut self, app: &App) {
+        if !app.shows_menu_bar_icon() {
+            self.status = None;
+            return;
+        }
+        let computer = app.computers().title();
+        let reading = app.menu_bar_latency().map(|reading| {
+            (
+                reading.latency.sum().round_ties_even(),
+                reading.verdict.label(),
+            )
+        });
+        if let Some(status) = &mut self.status {
+            if status.reading == reading && status.computer == computer {
+                return;
+            }
+            status.show(reading);
+            computer.clone_into(&mut status.computer);
+        } else {
+            let Some(status) = StatusItem::new(&self.status_actions, reading, computer) else {
+                return;
+            };
+            self.status = Some(status);
+        }
+        let verdict = reading.map_or(NO_LATENCY, |(_, verdict)| verdict);
+        self.status_verdict
+            .set_text(format!("{computer} — {verdict}"));
+    }
+
+    /// Retires the power item IDs before another viewer can take clicks.
+    pub fn leave_viewer(&mut self) {
+        self.status = None;
+        self.set_offers(None, &[]);
     }
 
     fn set_shortcuts(&mut self, shortcuts: Shortcuts) {
@@ -270,6 +380,7 @@ impl Menu {
     fn set_offers(&mut self, direct: Option<Direct>, hardware: &[HardwareOffer]) {
         let Self {
             power,
+            status_actions,
             items,
             enabled,
             ..
@@ -286,13 +397,19 @@ impl Menu {
         }
         // Clicks on removed items find no item, so a click from an ended session is dropped.
         for Item { item, .. } in items.drain(..) {
-            if let Err(err) = power.remove(&item) {
+            for err in [power.remove(&item), status_actions.remove(&item)]
+                .into_iter()
+                .filter_map(Result::err)
+            {
                 tracing::warn!(%err, "removing a menu item failed");
             }
         }
         for offer in direct.chain(hardware.iter().cloned().map(Offer::JetKvm)) {
             let item = MenuItem::new(format!("{}…", offer.label()), *enabled, None);
-            if let Err(err) = power.append(&item) {
+            for err in [power.append(&item), status_actions.append(&item)]
+                .into_iter()
+                .filter_map(Result::err)
+            {
                 tracing::warn!(%err, "adding a menu item failed");
             }
             items.push(Item { offer, item });

@@ -54,6 +54,8 @@ pub struct Snapshot {
     pub audio: controls::Controls,
     pub scaling: Scaling,
     pub full_screen_bars: crate::bars::Theme,
+    #[cfg(target_os = "macos")]
+    pub menu_bar_icon: bool,
     /// The backend that decodes, once it decoded a picture.
     pub decoder: Option<&'static str>,
     /// The next launch uses these choices unless the command line sets them.
@@ -171,6 +173,8 @@ pub fn may_wake(source: &VideoState) -> bool {
 pub enum Setting {
     Scaling(Scaling),
     FullScreenBars(crate::bars::Theme),
+    #[cfg(target_os = "macos")]
+    MenuBarIcon(bool),
     SendAllKeys(bool),
     AlwaysOnTop(bool),
     OpenAtLaunch(bool),

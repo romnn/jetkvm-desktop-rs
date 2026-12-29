@@ -185,6 +185,12 @@ fn window(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut Vec
             Setting::SendAllKeys,
         ),
     ];
+    #[cfg(target_os = "macos")]
+    rows.push(toggle(
+        "Menu bar icon",
+        snapshot.menu_bar_icon,
+        Setting::MenuBarIcon,
+    ));
     if let Some(on) = snapshot.on_top {
         rows.push(toggle("Always on top", on, Setting::AlwaysOnTop));
     }

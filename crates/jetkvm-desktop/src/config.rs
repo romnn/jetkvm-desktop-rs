@@ -49,6 +49,8 @@ pub struct Settings {
     pub scaling: Option<Scaling>,
     /// What to show beside the picture in full screen.
     pub full_screen_bars: Option<crate::bars::Theme>,
+    /// Whether macOS shows the viewer's icon and latency in the system menu bar.
+    pub menu_bar_icon: Option<bool>,
     /// Whether the viewer starts unmuted.
     pub audio: Option<bool>,
     /// Whether to receive sound, including for a TV.
@@ -84,11 +86,17 @@ impl Settings {
         self.side_window.unwrap_or(true)
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    pub fn show_menu_bar_icon(&self) -> bool {
+        self.menu_bar_icon.unwrap_or(true)
+    }
+
     /// Fills what is not set here from `other`.
     pub fn or(self, other: Self) -> Self {
         Self {
             scaling: self.scaling.or(other.scaling),
             full_screen_bars: self.full_screen_bars.or(other.full_screen_bars),
+            menu_bar_icon: self.menu_bar_icon.or(other.menu_bar_icon),
             audio: self.audio.or(other.audio),
             allow_sound: self.allow_sound.or(other.allow_sound),
             allow_microphone: self.allow_microphone.or(other.allow_microphone),
@@ -2706,6 +2714,38 @@ mod tests {
         expect_that!(
             now.find("homelab")?.settings.full_screen_bars,
             some(eq(Theme::Path))
+        );
+        Ok(())
+    }
+
+    #[gtest]
+    fn menu_bar_icon_can_be_saved_for_one_connection() -> eyre::Result<()> {
+        expect_that!(Settings::default().show_menu_bar_icon(), eq(true));
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("config.toml");
+        std::fs::write(&path, format!("menu-bar-icon = false\n{FILE}"))?;
+        let config = Config::read(
+            Some(path),
+            Folder::for_test(folder.path()),
+            Settings::default(),
+        )?;
+        let target = config.find("office")?;
+        expect_that!(target.settings.show_menu_bar_icon(), eq(false));
+        target.place.save(
+            &Settings {
+                menu_bar_icon: Some(true),
+                ..Settings::default()
+            },
+            None,
+        )?;
+        let saved = config.read_again()?;
+        expect_that!(
+            saved.find("office")?.settings.show_menu_bar_icon(),
+            eq(true)
+        );
+        expect_that!(
+            saved.find("homelab")?.settings.show_menu_bar_icon(),
+            eq(false)
         );
         Ok(())
     }

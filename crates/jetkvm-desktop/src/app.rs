@@ -204,6 +204,8 @@ pub struct App {
     /// How the video is scaled to the window.
     scaling: Scaling,
     full_screen_bars: bars::Theme,
+    #[cfg(target_os = "macos")]
+    menu_bar_icon: bool,
     /// The weakest encryption that a session takes.
     cipher: Cipher,
     /// What the current session's audio player reports.
@@ -556,36 +558,31 @@ impl App {
         if tv {
             streaming.switch(true);
         }
-        let Resources {
-            devices,
-            clipboard: local_clipboard,
-            writer,
-            #[cfg(target_os = "linux")]
-            screen_lock,
-        } = resources;
         Self {
             #[cfg(target_os = "linux")]
-            screen_lock,
+            screen_lock: resources.screen_lock,
             machine: Machine::default(),
             keys: Keys::default(),
             send_all_keys,
             keep_shortcuts,
             clipboard: None,
             shares_secrets: share_clipboard_passwords,
-            local_clipboard,
+            local_clipboard: resources.clipboard,
             asked: None,
             clipboard_problem: None,
-            writer,
+            writer: resources.writer,
             saving: Saving::default(),
             microphone: Microphone::new(proxy.clone()),
             inquiry: Inquiry::new(proxy.clone()),
             tasks,
-            devices,
+            devices: resources.devices,
             proxy,
             has_jetkvm: target.route.direct.is_some() || target.route.main.whom == Whom::JetKvm,
             computers: Arc::new(Computers::of(&config.connections().targets, Some(&target))),
             reader: Reader::default(),
             config,
+            #[cfg(target_os = "macos")]
+            menu_bar_icon: target.settings.show_menu_bar_icon(),
             target,
             preference: watch::Sender::default(),
             statuses: ByWay {
@@ -1031,6 +1028,8 @@ impl App {
             audio: self.audio_controls(),
             scaling: self.scaling,
             full_screen_bars: self.full_screen_bars,
+            #[cfg(target_os = "macos")]
+            menu_bar_icon: self.menu_bar_icon,
             decoder: self.shown().and_then(|picture| picture.backend),
             software_decoding: command
                 .software_decoding
@@ -1358,6 +1357,18 @@ impl App {
     /// Returns the power controls, which the menu bar shows too.
     pub fn machine(&self) -> &Machine {
         &self.machine
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn shows_menu_bar_icon(&self) -> bool {
+        self.menu_bar_icon
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn menu_bar_latency(&self) -> Option<crate::verdict::Live> {
+        let reading = self.history.reading()?;
+        self.presented().ok()?;
+        Some(reading)
     }
 
     /// Whether the user has begun to type the JetKVM's password in the viewer.
@@ -2024,6 +2035,11 @@ impl App {
             Setting::FullScreenBars(theme) => {
                 self.full_screen_bars = theme;
                 settings.full_screen_bars = Some(theme);
+            }
+            #[cfg(target_os = "macos")]
+            Setting::MenuBarIcon(on) => {
+                self.menu_bar_icon = on;
+                settings.menu_bar_icon = Some(on);
             }
             Setting::SendAllKeys(on) => {
                 self.send_all_keys = on;
