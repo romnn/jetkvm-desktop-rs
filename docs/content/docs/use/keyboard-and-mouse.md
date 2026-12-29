@@ -61,8 +61,14 @@ If you hold Control longer before pressing Escape, the Start menu may open on th
 The side window stays open behind the picture, or beside it on another monitor.
 On Sway, leave full screen to reach [the side window](#the-side-window).
 
+### Two full-screen viewers
+
 With two monitors, two viewers can each fill one, and the mouse moves from one to the other.
-A click gives the keyboard to the viewer that you click.
+On X11, moving the pointer onto the other viewer's picture moves focus there, so the keyboard and clipboard follow without a click.
+To every other window a click decides as always, a drag stays where it began, and a touch moves nothing.
+A key held while the mouse crosses over is released on the first computer.
+Set `follow-mouse = false` in [the settings file]({{< ref "/docs/settings/file.md" >}}) to require a click again.
+On macOS, Wayland and Windows, a click moves focus between viewers as before.
 
 ### The bars beside the picture
 

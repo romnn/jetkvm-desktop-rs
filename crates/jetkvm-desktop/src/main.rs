@@ -382,6 +382,7 @@ impl Options {
             tv,
             share_clipboard_passwords,
             send_all_keys,
+            follow_mouse,
             keep_shortcuts,
         } = settings;
         let share_clipboard_passwords = share_clipboard_passwords.unwrap_or(false);
@@ -412,6 +413,7 @@ impl Options {
             tv: tv.unwrap_or(false),
             share_clipboard_passwords: share_clipboard_passwords && trusted,
             send_all_keys: send_all_keys.unwrap_or(false),
+            follow_mouse: follow_mouse.unwrap_or(true),
             keep_shortcuts: keep_shortcuts.unwrap_or_default(),
         })
     }
@@ -514,6 +516,8 @@ pub struct Preferences {
     pub share_clipboard_passwords: bool,
     /// Whether the desktop leaves its shortcuts to the viewer outside full screen too.
     pub send_all_keys: bool,
+    /// Whether the keyboard follows the mouse between full-screen viewers.
+    pub follow_mouse: bool,
     /// The shortcuts the other computer never gets.
     pub keep_shortcuts: Vec<shortcut::Shortcut>,
 }
