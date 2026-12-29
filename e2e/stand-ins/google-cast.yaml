@@ -1,0 +1,38 @@
+name: jetkvm-desktop-google-cast
+
+services:
+    clip:
+        extends: { file: clip.yaml, service: clip }
+        environment: { CLIP: /clip.h264, TV: Stand-in }
+
+    trial:
+        build:
+            context: .
+            target: google-cast
+            additional_contexts:
+                receiver: ../../target/stand-ins/cast-receiver
+        depends_on: [clip]
+        volumes: [./screen.sh:/screen.sh:ro]
+        environment: { SDL_AUDIODRIVER: dummy }
+        command:
+            - /screen.sh
+            - 1280:720:0:0
+            - bash
+            - -ec
+            - |
+                cast_receiver --generate-credentials eth0
+                cast_receiver --disable-discovery --developer-certificate generated_root_cast_receiver.crt \
+                    --private-key generated_root_cast_receiver.key eth0 &
+
+                # Open Screen cannot announce itself on Linux, and the clip connects only once.
+                dbus-daemon --system
+                avahi-daemon --daemonize
+                until ss -ltn 'sport = :8010' | grep -q LISTEN; do
+                    kill -0 "$$!"
+                    sleep 0.1
+                done
+                avahi-publish --service Stand-in _googlecast._tcp 8010 fn=Stand-in ca=5 &
+                wait -n
+
+# Reaches nothing else, and lets a TV announce itself, which a bridge without a way out does not.
+networks: { default: { driver: macvlan, internal: true } }

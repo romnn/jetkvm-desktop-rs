@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# `run.sh moonlight|airplay|tailnet` tries the programs against one stand-in.
+# `run.sh moonlight|airplay|google-cast|tailnet` tries the programs against one stand-in.
 # The last line says `passed` or `failed`, and the exit code is 0 only for the first.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 case "$*" in
-    moonlight | airplay | tailnet) name=$1 ;;
-    *) echo "name one of moonlight, airplay and tailnet, not '$*'" >&2 && exit 2 ;;
+    moonlight | airplay | google-cast | tailnet) name=$1 ;;
+    *) echo "name one of moonlight, airplay, google-cast and tailnet, not '$*'" >&2 && exit 2 ;;
 esac
 
 compose() {
@@ -15,6 +15,11 @@ compose() {
 
 # From the first container on, `finish` takes the place of this.
 trap 'echo failed' EXIT
+
+if [ "$name" = google-cast ] && [ ! -x target/stand-ins/cast-receiver/usr/local/bin/cast_receiver ]; then
+    echo "build the receiver first with 'task stand-in:cast-receiver'" >&2
+    exit 1
+fi
 
 # UxPlay insists on FairPlay, which no release has (ADR 24).
 [ "$name" != airplay ] || fairplay=(--features jetkvm-desktop-cast/fairplay)

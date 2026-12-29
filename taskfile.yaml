@@ -87,6 +87,13 @@ tasks:
         cmds:
             - e2e/stand-ins/run.sh {{.CLI_ARGS}}
 
+    stand-in:cast-receiver:
+        desc: "build the Google Cast receiver once for the TV stand-in"
+        cmds:
+            - >-
+                docker buildx build --target cast-receiver
+                --output type=local,dest=target/stand-ins/cast-receiver e2e/stand-ins
+
     lint:
         desc: "lint the workspace with clippy, ast-grep and depfence"
         cmds:
