@@ -17,7 +17,7 @@ OS Services on the other computer has [a few of its own]({{< ref "/docs/settings
 |---|---|---|
 | `scaling` | `"bilinear"` | [how the picture is fitted to the window]({{< ref "/docs/settings/picture.md#scaling" >}}) |
 | `audio` | `true` | `false` starts muted |
-| `always-on-top` | `false` | keeps the side window on top, but not under Wayland |
+| `always-on-top` | `false` | keeps the side window on top, but not under Wayland, and not over a picture in full screen |
 | `side-window` | `true` | opens the side window at the start |
 | `tv` | `false` | lets [a TV]({{< ref "/docs/use/tv.md" >}}) play the stream |
 | `share-clipboard-passwords` | `false` | also sends [what is marked as secret]({{< ref "/docs/use/clipboard-and-files.md#what-is-not-shared" >}}) on your clipboard |

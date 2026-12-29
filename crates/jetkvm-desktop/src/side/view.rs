@@ -72,6 +72,9 @@ impl View {
         if HEADER != 0 {
             let picked = computers::show(ui, header, &snapshot.computers, &palette);
             actions.extend(picked.map(Action::Go));
+            if computers::full_screen(ui, header, snapshot.is_full, &palette) {
+                actions.push(Action::FillScreen(!snapshot.is_full));
+            }
         }
         let tabs = Rect::from_min_size(
             below.min + vec2(INSET, 8.0),

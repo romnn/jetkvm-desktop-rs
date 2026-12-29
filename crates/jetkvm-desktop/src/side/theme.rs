@@ -12,6 +12,8 @@ pub const POWER: &str = "\u{e3da}";
 pub const RESET: &str = "\u{e036}";
 pub const FORCE_OFF: &str = "\u{e2e0}";
 pub const CHOICES: &str = "\u{e140}";
+pub const FULL_SCREEN: &str = "\u{e1d0}";
+pub const EXIT_FULL_SCREEN: &str = "\u{e1ce}";
 
 /// The colors of one theme.
 ///

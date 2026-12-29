@@ -458,7 +458,7 @@ impl Stages<'_> {
         match (picked, &mut self.stage) {
             (Some(Picked::Go(go)), _) => self.go(event_loop, go),
             (Some(Picked::Offer(offer)), Stage::View(viewer)) => viewer.app.ask(event_loop, offer),
-            (Some(Picked::SideWindow), Stage::View(viewer)) => viewer.app.toggle_side(event_loop),
+            (Some(Picked::SideWindow), Stage::View(viewer)) => viewer.app.show_side(event_loop),
             _ => {}
         }
     }

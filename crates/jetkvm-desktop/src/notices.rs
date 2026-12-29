@@ -179,6 +179,12 @@ impl Message {
         quiet: Some("Settings says why"),
     };
 
+    /// Said as the picture begins to fill the screen.
+    pub const FULL_SCREEN: Self = Self {
+        line: Cow::Borrowed("Full screen"),
+        quiet: Some("To exit, press Ctrl+Escape or move the pointer to the top edge"),
+    };
+
     pub const MICROPHONE_STOPPED: Self = Self {
         line: Cow::Borrowed("Microphone stopped"),
         quiet: Some("Settings says why"),
@@ -407,19 +413,25 @@ impl Notices {
 
     /// Says `message` at `now`, in the place of the one that shows.
     ///
-    /// The same one said again does not stay for longer, and where the picture comes from is left out while
-    /// anything else is said.
+    /// Repeating a message never extends its time.
+    /// A change of source never displaces a different kind of message.
     pub fn say(&mut self, message: Message, now: Instant) {
-        let over = match &self.banner {
-            None => None,
-            Some(banner) => match banner.stage {
-                Stage::Shown { words, .. } if now >= words.gone => None,
-                _ if banner.message == message => return,
-                _ if message.names_source() && !banner.message.names_source() => return,
-                Stage::Shown { last, .. } => Some(last),
-                Stage::Waiting { over } => over,
-            },
-        };
+        if let Some(banner) = &self.banner
+            && !matches!(banner.stage, Stage::Shown { words, .. } if now >= words.gone)
+            && (banner.message == message
+                || (message.names_source() && !banner.message.names_source()))
+        {
+            return;
+        }
+        self.say_anew(message, now);
+    }
+
+    /// Starts a fresh reading time even if the same message is still fading.
+    pub fn say_anew(&mut self, message: Message, now: Instant) {
+        let over = self.banner.as_ref().and_then(|banner| match banner.stage {
+            Stage::Shown { words, last, .. } => (now < words.gone).then_some(last),
+            Stage::Waiting { over } => over,
+        });
         let stage = Stage::Waiting { over };
         self.banner = Some(Banner { message, stage });
     }
@@ -1001,6 +1013,25 @@ mod tests {
         expect_that!(window.draw(73_500), eq(NOTHING));
     }
 
+    /// Entering full screen again while the hint fades gives it the full reading time.
+    #[gtest]
+    fn a_message_can_come_anew() {
+        let mut window = Window::new();
+        window.say(0, Message::FULL_SCREEN);
+        window.draw(0);
+        window.draw(1000);
+        window
+            .notices
+            .withdraw(&Message::FULL_SCREEN, window.at(1000));
+        window.draw(1200);
+        window
+            .notices
+            .say_anew(Message::FULL_SCREEN, window.at(1200));
+        window.draw(1200);
+        let (opacity, _) = window.draw(2500);
+        expect_that!(opacity, near(1.0, 1e-3));
+    }
+
     /// A message that was shown is over once something else takes the middle, and does not come back.
     #[gtest]
     fn a_message_is_shown_once() {
@@ -1165,7 +1196,11 @@ mod tests {
     #[gtest]
     fn the_source_pushes_nothing_out() {
         let connected = Message::connected(Way::JetKvm);
-        for other in [Message::FILE_NOT_SENT, connected.clone()] {
+        for other in [
+            Message::FILE_NOT_SENT,
+            connected.clone(),
+            Message::FULL_SCREEN,
+        ] {
             let mut window = Window::new();
             window.say(0, other.clone());
             window.report(0, false, "physical");

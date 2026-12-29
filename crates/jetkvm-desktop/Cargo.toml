@@ -88,6 +88,8 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
   "block2",
   "NSApplication",
   "NSEvent",
+  "NSMenu",
+  "NSMenuItem",
   "NSPasteboard",
   "NSResponder",
 ] }
@@ -116,6 +118,12 @@ objc2-core-audio-types = { version = "0.3.2", default-features = false, features
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
   "std",
   "CFString",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "NSArray",
+  "NSEnumerator",
+  "NSString",
 ] }
 
 [target.'cfg(windows)'.dependencies]

@@ -1,11 +1,13 @@
-//! The macOS menu bar, through muda: the Computers menu to go from one to another, the Power menu, and the
-//! View menu with the side window.
+//! The macOS menu bar offers computers, power actions, the side window and full screen.
 
 use std::sync::Arc;
 
 use jetkvm_desktop_client::power::Offer;
 use muda::accelerator::{Accelerator, Code, Modifiers};
 use muda::{CheckMenuItem, IsMenuItem, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
+use objc2::{MainThreadMarker, sel};
+use objc2_app_kit::NSApplication;
+use objc2_foundation::ns_string;
 use winit::event_loop::EventLoopBuilder;
 use winit::platform::macos::EventLoopBuilderExtMacOS as _;
 
@@ -85,7 +87,14 @@ impl Menu {
                 &PredefinedMenuItem::separator(),
                 &quit,
             ])
-            .and_then(|()| view.append(&side_window))
+            .and_then(|()| {
+                view.append_items(&[
+                    &side_window,
+                    &PredefinedMenuItem::separator(),
+                    // AppKit gives it the name of what it does now.
+                    &PredefinedMenuItem::fullscreen(Some("Enter Full Screen")),
+                ])
+            })
             .and_then(|()| bar.append_items(&[&app, &computers, &power, &view]));
         if let Err(err) = built {
             tracing::error!(%err, "building the menu bar failed");
@@ -109,6 +118,20 @@ impl Menu {
     /// Puts the menu bar in place, once the app has finished launching.
     pub fn install(&self) {
         self.bar.init_for_nsapp();
+        // Keep AppKit's action but leave Control+Command+F for the other computer.
+        if let Some(main) = MainThreadMarker::new()
+            && let Some(bar) = NSApplication::sharedApplication(main).mainMenu()
+        {
+            let menus = bar
+                .itemArray()
+                .into_iter()
+                .filter_map(|item| item.submenu());
+            for item in menus.flat_map(|menu| menu.itemArray()) {
+                if item.action() == Some(sel!(toggleFullScreen:)) {
+                    item.setKeyEquivalent(ns_string!(""));
+                }
+            }
+        }
     }
 
     /// Shows the `computers` where no viewer is open.

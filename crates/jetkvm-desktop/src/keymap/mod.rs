@@ -38,7 +38,7 @@ cfg_select! {
 /// its Super key, so that shortcuts such as Cmd+C work as a Mac user expects.
 ///
 /// winit reports Command as Super.
-const COMMAND_IS_CONTROL: bool = cfg!(target_os = "macos");
+pub const COMMAND_IS_CONTROL: bool = cfg!(target_os = "macos");
 
 /// Returns the HID usage (page 7) of `key`, or `None` for keys a USB keyboard lacks.
 ///

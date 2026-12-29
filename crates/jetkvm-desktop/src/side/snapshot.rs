@@ -65,6 +65,8 @@ pub struct Snapshot {
     pub network_hint: Option<&'static str>,
     /// Whether the side window stays on top, or `None` where the platform has no such thing.
     pub on_top: Option<bool>,
+    /// Whether the viewer fills the screen.
+    pub is_full: bool,
     /// Whether the switch for streaming to TVs is on.
     pub tv_on: bool,
     pub tv: tv::State,
@@ -157,6 +159,8 @@ pub enum Action {
     TurnMicrophoneOn(MicrophoneId),
     TurnMicrophoneOff,
     KeepOnTop(bool),
+    /// Fills the screen with the viewer, or gives it back its window.
+    FillScreen(bool),
     /// Changes which way to the target the user wants.
     Prefer(Preference),
     /// Has the connection on this way, which gave up, try again.

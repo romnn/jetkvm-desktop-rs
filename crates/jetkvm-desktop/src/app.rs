@@ -1,7 +1,7 @@
 //! The windows: the viewer draws the newest frame and forwards keyboard and mouse input to
 //! the target, and [`crate::side`] shows the metrics, the power controls and the settings.
 //!
-//! Keys in the viewer go to the target unless a prompt there has keyboard focus.
+//! The viewer takes Ctrl+Escape to leave full screen and sends other keys on unless a prompt has focus.
 //! The target hears of the release of each key whose press it got, as long as the session lasts.
 
 use std::net::IpAddr;
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::guest::VideoRate;
-use jetkvm_desktop_client::hid::{ClientMessage, Modifiers, MouseButtons};
+use jetkvm_desktop_client::hid::{AbsoluteCoordinate, ClientMessage, Modifiers, MouseButtons};
 use jetkvm_desktop_client::numbers::Load;
 use jetkvm_desktop_client::pairing::PublicKey;
 use jetkvm_desktop_client::pointer;
@@ -24,11 +24,11 @@ use jetkvm_desktop_client::state::{DeviceState, GuestInput, VideoState};
 use jetkvm_desktop_client::system_state::{self, Broker, Feed, SystemState};
 use jetkvm_desktop_video::{GraphicsDevice, Scaling, TooLarge, VideoRenderer, Viewport};
 use tokio::sync::watch;
-use winit::dpi::PhysicalSize;
+use winit::dpi::{LogicalPosition, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::KeyCode;
-use winit::window::{CursorIcon, Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 use crate::audio::SessionAudio;
 use crate::audio::microphone::{Light, Microphone};
@@ -50,6 +50,7 @@ use crate::network::Inquiry;
 use crate::notices::{Message, Notices};
 use crate::passes::Passes;
 use crate::pipeline::{DecoderOutput, Fate, PictureReport, ReadyFrame};
+use crate::prompts::AtTop;
 use crate::question::{Dialog, Gate, Outcome, Password, Question, Work};
 use crate::reach::Drag;
 use crate::route::Whom;
@@ -142,8 +143,8 @@ pub struct App {
     side_at_start: bool,
     /// Whether the side window stays above other windows.
     side_on_top: bool,
-    /// Whether the viewer offers to open the side window again.
-    side_offered: bool,
+    /// Whether the buttons at the top edge show.
+    offers_buttons: bool,
     tv: Tv,
     pointer: Pointer,
     scroll: Scroll,
@@ -295,7 +296,9 @@ impl Windows {
         else {
             return false;
         };
-        viewer.facts.take(event);
+        viewer
+            .facts
+            .follow_viewer(viewer.window.fullscreen().is_some(), Some(event));
         match event {
             WindowEvent::RedrawRequested => viewer.clear(),
             WindowEvent::Focused(false) => self.keys = Keys::default(),
@@ -385,6 +388,47 @@ enum SurfaceRepair {
 struct Pointer {
     buttons: MouseButtons,
     drag: Drag,
+    /// The last position sent to the target, independent of the window's size.
+    sent: Option<(AbsoluteCoordinate, AbsoluteCoordinate)>,
+}
+
+impl Pointer {
+    fn report(&mut self, shown: Reach, (x, y): (f64, f64)) -> ClientMessage {
+        let buttons = self.buttons;
+        let reach = self.drag.reach(buttons, shown);
+        let (x, y) = reach.position(x, y);
+        self.sent = Some((x, y));
+        ClientMessage::Pointer { x, y, buttons }
+    }
+
+    /// Ends a drag at the last position sent, even if the window has already moved.
+    fn release(&mut self) -> Option<ClientMessage> {
+        let Self { buttons, sent, .. } = std::mem::take(self);
+        // A report without a button to release would only wake a sleeping target.
+        if buttons == MouseButtons::default() {
+            return None;
+        }
+        let (x, y) = sent?;
+        Some(ClientMessage::Pointer {
+            x,
+            y,
+            buttons: MouseButtons::default(),
+        })
+    }
+
+    /// Whether a panel is under the pointer or still holds it after a press.
+    ///
+    /// A click can arrive before egui sees the move in its next pass.
+    fn is_over_panel(&self, egui: &egui::Context, position: Option<PhysicalPosition<f64>>) -> bool {
+        let is_dragging = self.buttons != MouseButtons::default();
+        let panel = position.filter(|_| !is_dragging).and_then(|position| {
+            let scale = f64::from(egui.pixels_per_point());
+            let LogicalPosition { x, y } = position.to_logical(scale);
+            egui.layer_id_at(egui::pos2(x, y))
+        });
+        egui.egui_is_using_pointer()
+            || panel.is_some_and(|layer| layer.order != egui::Order::Background)
+    }
 }
 
 /// The current session's frames shown, and the frame rate of each second, which is logged.
@@ -503,7 +547,7 @@ impl App {
             side: None,
             side_at_start: side_window,
             side_on_top: always_on_top,
-            side_offered: false,
+            offers_buttons: false,
             tv: streaming,
             pointer: Pointer::default(),
             scroll: Scroll::default(),
@@ -531,8 +575,7 @@ impl App {
         self.way = None;
         self.input_ready = false;
         self.keys.end_session();
-        self.pointer.buttons = MouseButtons::default();
-        self.pointer.drag = Drag::default();
+        self.pointer = Pointer::default();
         self.scroll.reset();
         self.device_state = None;
         self.statistics = None;
@@ -825,6 +868,7 @@ impl App {
                 // On Wayland, no window can stay above the others.
                 .filter(|view| !graphics::is_on_wayland(&view.window))
                 .map(|_| self.side_on_top),
+            is_full: self.is_full(),
             tv_on: self.tv.is_switched_on(),
             tv: self.tv.state().clone(),
             tvs_unforgotten: self.tv.unforgotten().map(ToOwned::to_owned),
@@ -849,16 +893,17 @@ impl App {
         }
     }
 
-    /// Opens the side window, or brings it to the front.
-    fn show_side(&mut self, event_loop: &ActiveEventLoop, focus: bool) {
-        match &self.side {
-            None => self.open_side(event_loop, focus),
-            Some(side) if focus => side.focus(),
-            Some(_) => {}
+    /// Brings the side window to the front, opening it if needed.
+    pub fn show_side(&mut self, event_loop: &ActiveEventLoop) {
+        if self.side.is_none() {
+            self.open_side(event_loop);
+        }
+        if let (Some(side), Some(view)) = (&self.side, &self.view) {
+            side.focus(&view.window);
         }
     }
 
-    fn open_side(&mut self, event_loop: &ActiveEventLoop, focus: bool) {
+    fn open_side(&mut self, event_loop: &ActiveEventLoop) {
         let Some(view) = &self.view else {
             return;
         };
@@ -871,16 +916,20 @@ impl App {
         );
         match opened {
             Ok(side) => {
-                side.keep_on_top(self.side_on_top);
-                if focus {
-                    side.focus();
-                }
                 self.side = Some(Box::new(side));
+                self.keep_side_on_top();
             }
             Err(err) => {
                 tracing::error!(%err, "opening the side window failed");
                 self.machine.cancel();
             }
+        }
+    }
+
+    /// Suspends the side window's always-on-top setting while the viewer fills the screen.
+    fn keep_side_on_top(&self) {
+        if let Some(side) = &self.side {
+            side.keep_on_top(self.side_on_top && !self.is_full());
         }
     }
 
@@ -890,15 +939,6 @@ impl App {
         self.end_microphone();
         self.side = None;
         self.update_side();
-    }
-
-    /// Opens the side window, or closes it if it is open.
-    pub fn toggle_side(&mut self, event_loop: &ActiveEventLoop) {
-        if self.side.is_some() {
-            self.close_side();
-        } else {
-            self.show_side(event_loop, true);
-        }
     }
 
     pub fn has_side(&self) -> bool {
@@ -911,7 +951,7 @@ impl App {
         if lost.is_some() {
             self.close_side();
             if ended.failure.is_none() {
-                self.open_side(event_loop, false);
+                self.open_side(event_loop);
             }
         }
     }
@@ -1067,7 +1107,7 @@ impl App {
     /// Asks in the side window whether to power the target as `offer` says.
     pub fn ask(&mut self, event_loop: &ActiveEventLoop, offer: Offer) {
         self.machine.ask(offer);
-        self.show_side(event_loop, true);
+        self.show_side(event_loop);
         self.update_side();
     }
 
@@ -1113,9 +1153,11 @@ impl App {
         self.input_ready && self.is_active() && !self.is_asking()
     }
 
-    fn send(&self, message: ClientMessage) {
+    fn send(&mut self, message: ClientMessage) {
         if let Some(session) = self.session.as_ref().filter(|_| self.takes_input()) {
-            session.send_hid(message);
+            for report in self.keys.reports(message) {
+                session.send_hid(report);
+            }
         }
     }
 
@@ -1130,12 +1172,9 @@ impl App {
         self.release_buttons();
     }
 
-    /// Releases every button on the target, on the picture where it was pressed.
     fn release_buttons(&mut self) {
-        let held = std::mem::take(&mut self.pointer.buttons);
-        // Without a button to release, the report would only wake a target that sleeps.
-        if held != MouseButtons::default() {
-            self.send_release();
+        if let Some(release) = self.pointer.release() {
+            self.send(release);
         }
     }
 
@@ -1175,19 +1214,12 @@ impl App {
 
     /// Sends the pointer's buttons, and its position in `viewport` or at the nearest edge of it.
     fn send_pointer(&mut self, viewport: Viewport) {
-        let facts = self.view.as_ref().map(|view| view.facts);
-        let Some(position) = facts.and_then(|facts| facts.pointer) else {
+        let Some(position) = self.view.as_ref().and_then(|view| view.facts.pointer) else {
             return;
         };
-        let shown = self.shown_reach();
-        let reach = self.pointer.drag.reach(self.pointer.buttons, shown);
-        let (fraction_x, fraction_y) = viewport.fraction_at(position.x, position.y);
-        let (x, y) = reach.position(fraction_x, fraction_y);
-        self.send(ClientMessage::Pointer {
-            x,
-            y,
-            buttons: self.pointer.buttons,
-        });
+        let point = viewport.fraction_at(position.x, position.y);
+        let report = self.pointer.report(self.shown_reach(), point);
+        self.send(report);
     }
 
     /// Shares the clipboard as the viewer's focus, the session or what the target allows changed.
@@ -1267,8 +1299,51 @@ impl App {
         }
     }
 
+    /// Whether the window fills the screen, which the desktop decides.
+    fn is_full(&self) -> bool {
+        let window = self.view.as_ref().map(|view| &view.window);
+        window.is_some_and(|window| window.fullscreen().is_some())
+    }
+
+    /// Requests full screen or restores the window.
+    fn fill_screen(&self, fills: bool, clicked: &Window) {
+        if let Some(View { window, .. }) = &self.view {
+            if fills {
+                // Windows cannot put a minimized window in full screen.
+                graphics::bring_to_front(window, clicked);
+            }
+            window.set_fullscreen(fills.then_some(Fullscreen::Borderless(None)));
+        }
+    }
+
+    /// Ends a drag before a queued move can use the new window size.
+    fn follow_window(&mut self, is_full: bool, event: Option<&WindowEvent>) {
+        let Some(view) = &mut self.view else {
+            return;
+        };
+        if !view.facts.follow_viewer(is_full, event) {
+            return;
+        }
+        self.release_buttons();
+        self.offers_buttons = false;
+        if is_full {
+            self.notices.say_anew(Message::FULL_SCREEN, Instant::now());
+        } else {
+            let now = Instant::now();
+            self.notices.withdraw(&Message::FULL_SCREEN, now);
+        }
+        if self.side_on_top && self.side.is_some() {
+            self.keep_side_on_top();
+            // GNOME puts a window in front of all others as it stops being on top.
+            if let (true, Some(view)) = (is_full, &self.view) {
+                view.window.focus_window();
+            }
+        }
+        self.show_news();
+    }
+
     /// Forwards a key to its owner and returns whether a prompt can see it.
-    fn on_key(&mut self, event: &KeyEvent, synthetic: bool) -> bool {
+    fn on_key(&mut self, event: &KeyEvent, synthetic: bool, is_full: bool) -> bool {
         if synthetic || !self.is_active() {
             self.keys.inherit_event(event);
             return false;
@@ -1283,10 +1358,26 @@ impl App {
         if !self.keys.take(key, event.state, event.repeat) {
             return false;
         }
+        if is_full && let Some(controls) = self.keys.take_exit(key, event.state, event.repeat) {
+            for key in controls {
+                self.send(ClientMessage::Keypress {
+                    key,
+                    pressed: false,
+                });
+            }
+            if let Some(view) = &self.view {
+                self.fill_screen(false, &view.window);
+            }
+            return false;
+        }
         // The target repeats held keys itself and gets its releases even if a prompt has opened.
         if !event.repeat && (!panel || event.state == ElementState::Released) {
             let takes_input = self.session.is_some() && self.takes_input();
-            for pressed in self.keys.send(code, key, event.state, takes_input) {
+            let defer_control = is_full && keymap::COMMAND_IS_CONTROL;
+            for pressed in self
+                .keys
+                .send(code, key, event.state, takes_input, defer_control)
+            {
                 self.send(ClientMessage::Keypress {
                     key,
                     pressed: *pressed,
@@ -1297,7 +1388,7 @@ impl App {
     }
 
     /// Presses and releases Caps Lock on the target, if the viewer has the keyboard.
-    fn on_caps_lock(&self) {
+    fn on_caps_lock(&mut self) {
         let is_wanted = |view: &View| view.egui.egui_wants_keyboard_input();
         if self.is_focused() && !self.view.as_ref().is_some_and(is_wanted) {
             let key = keymap::usage(KeyCode::CapsLock);
@@ -1552,7 +1643,12 @@ impl App {
             }
             Choice::Decide(outcome) => self.decide(outcome),
             Choice::Power(offer) => self.ask(event_loop, offer),
-            Choice::ShowSide => self.show_side(event_loop, true),
+            Choice::AtTop(AtTop::Controls) => self.show_side(event_loop),
+            Choice::AtTop(AtTop::FillScreen(fills)) => {
+                if let Some(View { window, .. }) = &self.view {
+                    self.fill_screen(fills, window);
+                }
+            }
             Choice::AnotherComputer => return Some(Go::ToList),
         }
         self.update_side();
@@ -1671,13 +1767,16 @@ impl App {
             Action::TurnMicrophoneOff => self.end_microphone(),
             Action::KeepOnTop(on_top) => {
                 self.side_on_top = on_top;
-                if let Some(side) = &self.side {
-                    side.keep_on_top(on_top);
-                }
+                self.keep_side_on_top();
                 self.save(Settings {
                     always_on_top: Some(on_top),
                     ..Settings::default()
                 });
+            }
+            Action::FillScreen(fills) => {
+                if let Some(side) = &self.side {
+                    self.fill_screen(fills, side.window());
+                }
             }
             Action::StreamToTvs(on) => {
                 self.tv.switch(on);
@@ -1743,12 +1842,12 @@ impl App {
         } else {
             middle_is_free = true;
         }
-        // On macOS, the View menu opens the side window.
-        if !cfg!(target_os = "macos")
-            && self.side.is_none()
-            && prompts::side_window_button(context, &mut self.side_offered)
-        {
-            choice = Some(Choice::ShowSide);
+        // On macOS, the menu bar comes at the edge, also in full screen.
+        if !cfg!(target_os = "macos") {
+            let (has_side, is_full) = (self.side.is_some(), self.is_full());
+            let offered = &mut self.offers_buttons;
+            let clicked = prompts::top_buttons(context, offered, has_side, is_full);
+            choice = clicked.map(Choice::AtTop).or(choice);
         }
         self.notices.use_microphone(self.microphone.light(), now);
         self.notices.paint(context, now, middle_is_free);
@@ -1822,7 +1921,7 @@ enum Choice {
     Decide(Outcome),
     LogIn(String),
     Power(Offer),
-    ShowSide,
+    AtTop(AtTop),
     /// Leaves this computer for the list.
     AnotherComputer,
 }
@@ -2141,7 +2240,7 @@ fn is_input(event: &WindowEvent) -> bool {
 }
 
 /// Whether egui gets `event`, which can be meant for the target alone.
-fn is_for_egui(egui: &egui::Context, event: &WindowEvent) -> bool {
+fn is_for_egui(event: &WindowEvent, over_panel: bool) -> bool {
     match event {
         // egui-winit pastes at such a press, for which it waits for the program that owns this
         // computer's selection.
@@ -2149,7 +2248,7 @@ fn is_for_egui(egui: &egui::Context, event: &WindowEvent) -> bool {
             button: MouseButton::Middle,
             state: ElementState::Pressed,
             ..
-        } => egui.egui_wants_pointer_input(),
+        } => over_panel,
         // The app takes dropped files itself, and egui would want a pass after the other for as long as
         // some are held over the window.
         WindowEvent::HoveredFile(_)
@@ -2188,6 +2287,13 @@ impl App {
 
     /// Does what is due once all that has happened by now is taken in, and returns where the user wants to go.
     pub fn on_idle(&mut self, event_loop: &ActiveEventLoop) -> Option<Go> {
+        self.follow_window(self.is_full(), None);
+        // Give Escape and releases already in this batch their turn before sending a hold.
+        if let Some(session) = self.session.as_ref().filter(|_| self.takes_input()) {
+            for report in self.keys.controls_due(self.round) {
+                session.send_hid(report);
+            }
+        }
         // By now, winit has told about every file of a drop.
         if let Some(dropped) = self.dropped.take_if(|dropped| !dropped.paths.is_empty()) {
             self.on_dropped_files(dropped);
@@ -2212,7 +2318,8 @@ impl App {
         // one from since then, as when drawing held it up.
         let session = self.session.as_ref();
         let confirm_at = session.and_then(|session| session.confirm_keys(self.round));
-        let due = [self.redraw_at, self.pass_at(), confirm_at];
+        let control_at = self.keys.control_at().filter(|_| self.takes_input());
+        let due = [self.redraw_at, self.pass_at(), confirm_at, control_at];
         due.into_iter().flatten().min()
     }
 
@@ -2262,12 +2369,12 @@ impl App {
         self.view = Some(view);
         match side {
             Side::Open(mut side) => {
-                side.keep_on_top(self.side_on_top);
                 side.hand_over(self.snapshot(), &self.proxy);
                 self.side = Some(side);
+                self.keep_side_on_top();
             }
             Side::Closed if !self.side_at_start => {}
-            Side::Closed | Side::Reopen => self.show_side(event_loop, false),
+            Side::Closed | Side::Reopen => self.open_side(event_loop),
         }
         Ok(())
     }
@@ -2413,6 +2520,8 @@ impl App {
             }
             return None;
         }
+        let is_full = self.is_full();
+        self.follow_window(is_full, Some(&event));
         // egui answers every redraw with a request for the next, so the redraws stay the app's.
         if matches!(event, WindowEvent::RedrawRequested) {
             return self.redraw(event_loop);
@@ -2423,16 +2532,16 @@ impl App {
             is_synthetic,
             ..
         } = &event
-            && !self.on_key(event, *is_synthetic)
+            && !self.on_key(event, *is_synthetic, is_full)
         {
             return None;
         }
         let view = self.view.as_mut()?;
-        view.facts.take(&event);
         if !view.is_active && is_input(&event) {
             return None;
         }
-        if is_for_egui(&view.egui, &event)
+        let over_panel = self.pointer.is_over_panel(&view.egui, view.facts.pointer);
+        if is_for_egui(&event, over_panel)
             && view
                 .egui_input
                 .on_window_event(&view.window, &event)
@@ -2440,7 +2549,6 @@ impl App {
         {
             view.passes.on_input(Instant::now());
         }
-        let over_panel = view.egui.egui_wants_pointer_input();
         let facts = view.facts;
         match event {
             WindowEvent::CloseRequested => return Some(Go::Quit),
@@ -2504,6 +2612,92 @@ mod tests {
     use googletest::prelude::*;
     use winit::event::DeviceId;
 
+    /// The desktop can resize, move the pointer and report the release before the next idle event.
+    #[gtest]
+    fn a_drag_ends_in_place() -> googletest::Result<()> {
+        let mut facts = Facts::default();
+        let device_id = DeviceId::dummy();
+        let moved = |position| WindowEvent::CursorMoved {
+            device_id,
+            position,
+        };
+        let old = moved(PhysicalPosition::new(200.0, 450.0));
+        facts.follow_viewer(false, Some(&old));
+        let first = Reach::named([0, 0, 0x3f, 0xff, 0, 0, 0x3f, 0xff]).or_fail()?;
+        let mut pointer = Pointer {
+            buttons: MouseButtons::PRIMARY.with(MouseButtons::SECONDARY, true),
+            ..Pointer::default()
+        };
+        pointer.report(first, (0.0, 0.0));
+        pointer.report(Reach::ALL, (0.25, 0.75));
+        let (x, y) = first.position(0.25, 0.75);
+        let release = ClientMessage::Pointer {
+            x,
+            y,
+            buttons: MouseButtons::default(),
+        };
+        let resized = WindowEvent::Resized(PhysicalSize::new(1600, 1200));
+        assert_that!(facts.follow_viewer(true, Some(&resized)), eq(true));
+        assert_that!(facts.pointer, none());
+        assert_that!(pointer.release(), some(eq(&release)));
+        assert_that!(pointer.buttons, eq(MouseButtons::default()));
+        assert_that!(pointer.drag.is_from_another(Reach::ALL), eq(false));
+
+        let new = PhysicalPosition::new(800.0, 600.0);
+        assert_that!(facts.follow_viewer(true, Some(&moved(new))), eq(false));
+        let (x, y) = Reach::ALL.position(0.5, 0.5);
+        let movement = ClientMessage::Pointer {
+            x,
+            y,
+            buttons: MouseButtons::default(),
+        };
+        assert_that!(pointer.report(Reach::ALL, (0.5, 0.5)), eq(&movement));
+        let up = WindowEvent::MouseInput {
+            device_id,
+            state: ElementState::Released,
+            button: MouseButton::Left,
+        };
+        assert_that!(facts.follow_viewer(true, Some(&up)), eq(false));
+        assert_that!(pointer.release(), none());
+        assert_that!(facts.follow_viewer(true, None), eq(false));
+        assert_that!(facts.pointer, some(eq(new)));
+        Ok(())
+    }
+
+    /// A press belongs to what is under the pointer even before egui sees the move.
+    /// A drag on the picture continues over a panel.
+    #[test]
+    fn a_press_belongs_to_what_is_under_the_pointer() {
+        let egui = egui::Context::default();
+        // The first pass that has the button only measures it.
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                events: vec![egui::Event::PointerMoved(egui::pos2(400.0, 1.0))],
+                ..Default::default()
+            };
+            let output = egui.run_pass(input, |context| {
+                prompts::top_buttons(context, &mut false, true, false);
+            });
+            output.drop_without_applying_deltas();
+        }
+
+        let mut pointer = Pointer::default();
+        let at = |y| Some(PhysicalPosition::new(400.0, y));
+        for (y, on_the_button) in [(1.0, false), (22.0, true), (300.0, false)] {
+            assert_that!(
+                pointer.is_over_panel(&egui, at(y)),
+                eq(on_the_button),
+                "at {y}"
+            );
+        }
+        pointer.buttons = MouseButtons::PRIMARY;
+        assert_that!(pointer.is_over_panel(&egui, at(22.0)), eq(false));
+    }
+
     /// A middle click on the picture stays away from egui, which would paste with it, while other
     /// clicks reach egui and take the focus from its panels.
     #[test]
@@ -2513,8 +2707,8 @@ mod tests {
             state: ElementState::Pressed,
             button,
         };
-        let egui = egui::Context::default();
-        assert_that!(is_for_egui(&egui, &click(MouseButton::Middle)), eq(false));
-        assert_that!(is_for_egui(&egui, &click(MouseButton::Left)), eq(true));
+        assert_that!(is_for_egui(&click(MouseButton::Middle), false), eq(false));
+        assert_that!(is_for_egui(&click(MouseButton::Middle), true), eq(true));
+        assert_that!(is_for_egui(&click(MouseButton::Left), false), eq(true));
     }
 }

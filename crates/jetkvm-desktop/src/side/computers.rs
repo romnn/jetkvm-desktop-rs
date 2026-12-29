@@ -1,5 +1,4 @@
-//! The name of the computer at the top of the side window, which opens the menu of all of them where there
-//! is no menu bar for that.
+//! The side window offers the computer menu and full screen where there is no menu bar.
 
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{Align2, CornerRadius, Id, Rect, RectAlign, Response, Sense, Stroke, Ui, vec2};
@@ -23,13 +22,13 @@ const ROW_HEIGHT: f32 = 26.0;
 /// The space before the text of a row, which the check mark is in.
 const MARK_WIDTH: f32 = 24.0;
 
-/// The part of the window at the top that has the name, or none where the menu bar has the computers.
+/// Height of the header in points, or zero where the menu bar offers both actions.
 pub const HEADER: u16 = if cfg!(target_os = "macos") { 0 } else { 38 };
 
 /// Draws the name of the current computer in `header`; returns what the user picked in its menu.
 pub fn show(ui: &mut Ui, header: Rect, computers: &Computers, palette: &Palette) -> Option<Go> {
     let left = header.left() + MARGIN - NAME_PADDING;
-    let most = header.width() - 2.0 * (MARGIN - NAME_PADDING);
+    let most = header.width() - 2.0 * (MARGIN - NAME_PADDING) - NAME_HEIGHT - GAP;
     let mut name = LayoutJob::single_section(
         computers.title().to_owned(),
         Face::Medium.format(NAME_SIZE, palette.ink),
@@ -58,6 +57,36 @@ pub fn show(ui: &mut Ui, header: Rect, computers: &Computers, palette: &Palette)
         palette.quiet,
     );
     menu(ui, &response, computers, palette)
+}
+
+/// Returns whether the user clicked the full screen button at the right edge of `header`.
+///
+/// The direction is part of its identity, so a press is no click if that has changed by the release.
+pub fn full_screen(ui: &Ui, header: Rect, is_full: bool, palette: &Palette) -> bool {
+    let side = NAME_HEIGHT;
+    let right = header.right() - MARGIN + NAME_PADDING;
+    let button = Rect::from_min_size(
+        egui::pos2(right - side, header.top() + 4.0),
+        vec2(side, side),
+    );
+    let response = ui.interact(button, Id::unique(("full screen", is_full)), Sense::click());
+    let name = super::full_screen_label(is_full);
+    let icon = if is_full {
+        theme::EXIT_FULL_SCREEN
+    } else {
+        theme::FULL_SCREEN
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+    let ink = if response.hovered() || response.has_focus() {
+        ui.painter()
+            .rect_filled(button, CornerRadius::same(8), palette.raised);
+        palette.ink
+    } else {
+        palette.quiet
+    };
+    let (center, align) = (button.center(), Align2::CENTER_CENTER);
+    write(ui, center, align, icon, Face::Icon, 18.0, ink);
+    response.clicked()
 }
 
 fn menu_id() -> Id {
@@ -257,5 +286,26 @@ mod tests {
         };
         let picked = Go::To(office.identity.clone());
         expect_that!(show(vec![button(false)], &after), some(eq(&picked)));
+    }
+
+    /// The button at the right edge is for full screen, beside a name that fills the rest.
+    #[gtest]
+    fn the_button_beside_the_name_is_for_full_screen() {
+        let pages = Pages::new();
+        let palette = Palette::of(egui::Theme::Light);
+        let header = Rect::from_min_size(egui::Pos2::ZERO, vec2(312.0, 38.0));
+        let long = "a computer with a name wider than the whole header";
+        let computers = Computers::for_test(&[long], long);
+        for (x, clicked) in [(285.0, true), (240.0, false)] {
+            let draw = |ui: &mut Ui| {
+                show(ui, header, &computers, &palette);
+                full_screen(ui, header, false, &palette).then_some(())
+            };
+            expect_that!(
+                pages.click(pos2(x, 19.0), draw).is_some(),
+                eq(clicked),
+                "at {x}"
+            );
+        }
     }
 }

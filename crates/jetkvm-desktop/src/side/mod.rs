@@ -31,20 +31,29 @@ use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{MouseButton, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, NamedKey};
-use winit::window::{UserAttentionType, Window, WindowId, WindowLevel};
+use winit::window::{Window, WindowId, WindowLevel};
 
 use self::computers::HEADER;
 use self::snapshot::Snapshot;
 use self::worker::{Artist, Inbox};
 use crate::WindowProxy;
 use crate::drawing::{Drawing, Gate};
-use crate::graphics::{Devices, Role};
+use crate::graphics::{self, Devices, Role};
 use crate::native::{self, Facts};
 
 /// What the window is called, also in the menu bar and where the viewer offers it.
 pub const TITLE: &str = "Controls";
 const SIZE: LogicalSize<f64> = LogicalSize::new(312.0, 834.0 + HEADER as f64);
 const LEAST_SIZE: LogicalSize<f64> = LogicalSize::new(312.0, 418.0 + HEADER as f64);
+
+/// The same action appears at the viewer's top edge and in the side window.
+pub fn full_screen_label(is_full: bool) -> &'static str {
+    if is_full {
+        "Exit Full Screen"
+    } else {
+        "Full Screen"
+    }
+}
 
 /// The side window, until it is dropped.
 pub struct SideWindow {
@@ -122,12 +131,13 @@ impl SideWindow {
         self.inbox.lock().put_snapshot(snapshot);
     }
 
-    pub fn focus(&self) {
-        let window = &self.drawing.window;
-        window.set_minimized(false);
-        window.focus_window();
-        // Wayland lets no app take the focus, so there this points the user at the window.
-        window.request_user_attention(Some(UserAttentionType::Informational));
+    /// Brings the window to the front, for a click in the `viewer` or its menu.
+    pub fn focus(&self, viewer: &Window) {
+        graphics::bring_to_front(&self.drawing.window, viewer);
+    }
+
+    pub fn window(&self) -> &Window {
+        &self.drawing.window
     }
 
     pub fn keep_on_top(&self, on_top: bool) {

@@ -360,6 +360,7 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         device_problem: None,
         network_hint: None,
         on_top: Some(false),
+        is_full: false,
         tv_on: true,
         tv: tv::State::On(TvStatus {
             pairing: Some(PinRequest(1)),
@@ -675,6 +676,32 @@ fn draw_the_computers() -> eyre::Result<()> {
                     view.show(ui, &snapshot, start + elapsed);
                 })?;
             }
+        }
+    }
+    Ok(())
+}
+
+/// Writes the top of the window with the button for full screen, light and dark, to `target/side-window`.
+#[test]
+#[ignore = "draws on a GPU, for a person to look at"]
+fn draw_the_full_screen_button() -> eyre::Result<()> {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/side-window");
+    std::fs::create_dir_all(&directory)?;
+    let gpu = Gpu::new(wgpu::Features::empty())?;
+    let start = Instant::now();
+    let mut snapshot = snapshot(State::Normal, start);
+    for (theme, name) in [(egui::Theme::Light, "light"), (egui::Theme::Dark, "dark")] {
+        for (what, is_full, clicks) in [
+            ("full-screen", false, &[][..]),
+            ("full-screen-pointer", false, &[pos2(285.0, 19.0)]),
+            ("full-screen-exit", true, &[]),
+        ] {
+            snapshot.is_full = is_full;
+            let file = directory.join(format!("{name}-{what}.png"));
+            let mut view = View::new();
+            draw(&gpu, &file, SIZE, theme, clicks, |ui, elapsed| {
+                view.show(ui, &snapshot, start + elapsed);
+            })?;
         }
     }
     Ok(())

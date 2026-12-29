@@ -15,9 +15,24 @@ pub struct Facts {
     pub pointer: Option<PhysicalPosition<f64>>,
     /// Whether the pointer is over it.
     pub is_pointed_at: bool,
+    /// Whether the viewer filled the screen when it last looked.
+    was_full: bool,
 }
 
 impl Facts {
+    /// Returns whether the desktop changed full screen before this viewer event or the end of the batch.
+    pub fn follow_viewer(&mut self, is_full: bool, event: Option<&WindowEvent>) -> bool {
+        let changed = std::mem::replace(&mut self.was_full, is_full) != is_full;
+        if changed {
+            // Only a move in the new window tells us where a click would land.
+            self.pointer = None;
+        }
+        if let Some(event) = event {
+            self.take(event);
+        }
+        changed
+    }
+
     pub fn take(&mut self, event: &WindowEvent) {
         match event {
             WindowEvent::Focused(is_focused) => self.is_focused = *is_focused,
@@ -94,6 +109,7 @@ mod tests {
             is_occluded: true,
             pointer: Some(position),
             is_pointed_at: true,
+            was_full: false,
         };
         expect_that!(facts, eq(all));
         facts.take(&WindowEvent::CursorLeft { device_id });

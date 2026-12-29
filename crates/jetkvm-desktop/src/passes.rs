@@ -104,7 +104,7 @@ mod tests {
                 ..Default::default()
             };
             self.egui.run_pass(input, |context| {
-                prompts::side_window_button(context, &mut self.offered);
+                prompts::top_buttons(context, &mut self.offered, true, false);
             })
         }
 
