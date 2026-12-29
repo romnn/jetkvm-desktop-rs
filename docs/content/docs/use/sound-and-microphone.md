@@ -18,12 +18,36 @@ It plays about 12 dB quieter than there, so you may have to turn your computer u
 
 ### Directly
 
-You hear it in stereo, on any output, and the other computer's own speakers go on playing.
+You hear the other computer in stereo, on any output.
 Its own microphone is never sent.
 
-- **On Linux,** it is what goes to the default output there.
-  When another output becomes the default, such as headphones that somebody plugs in, the sound follows after a moment.
-  Turning that computer's volume down or muting it can change what you hear too, depending on its sound card.
+On supported computers, OS Services silences the speakers when the viewer starts playing.
+They come back when you leave, the viewer loses its output or the other computer stops hearing from the viewer for four seconds.
+If OS Services cannot capture the sound with the speakers off, it leaves them on for the rest of the connection.
+
+- **On Linux,** silencing the speakers requires PipeWire and WirePlumber 0.5 or later.
+- **On a Mac,** it takes macOS 15 or later and [permission to record system audio]({{< ref "/docs/direct/mac.md#set-it-up" >}}).
+- **Everywhere else,** including Windows and Linux with PulseAudio, the speakers stay on because the system cannot reliably turn them back on after a crash.
+- **Both the viewer and OS Services** must be newer than 1.0.0.
+  With an older version of either, you hear the sound and the speakers stay on.
+
+**Muting the viewer** does not turn the other computer's speakers back on.
+To keep both outputs on, set [`keep-speakers-on = true`]({{< ref "/docs/settings/os-services.md#keep-speakers-on" >}}) on the other computer.
+
+> [!WARNING]
+> Even with the viewer muted, people at the other computer may hear a private call.
+> Its speakers can stay on or come back on if capture, playback or the connection fails.
+
+#### What you hear
+
+- **On Linux,** you hear what goes to the default output there.
+  A program set to a particular output keeps playing there and you do not hear it.
+  While the speakers are silent, you receive the sound at full volume and an output named **jetkvm-desktop** appears in the sound settings there.
+
+  If a program goes silent when you disconnect, restart playback in that program.
+
+  When the speakers stay on, the sound follows a change of default output after a moment.
+  Turning that computer's volume down or muting it can then change what you hear too, depending on its sound card.
 - **On Windows,** it is what goes to the default output there, and the sound follows when another one becomes that.
   It includes the programs of other users who are signed in too.
   Once one of them uses the screen, the sound ends about a second later.

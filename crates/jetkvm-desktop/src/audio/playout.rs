@@ -93,8 +93,8 @@ pub struct Shared {
     skipped: AtomicU64,
     /// Frames of silence the callback played because the ring was empty.
     starved: AtomicU64,
-    /// Frames the callback was asked for, which shows that the output runs.
-    played: AtomicU64,
+    /// How often the output has asked for frames since it opened.
+    requests: AtomicU64,
     /// Whether the callback plays silence instead of the audio, which it still drains.
     muted: AtomicBool,
     /// Whether the output reported a failure.
@@ -123,9 +123,8 @@ impl Shared {
         self.failed.load(Ordering::Relaxed)
     }
 
-    /// Returns how many frames the output has been asked for so far.
-    pub fn played(&self) -> u64 {
-        self.played.load(Ordering::Relaxed)
+    pub fn requests(&self) -> u64 {
+        self.requests.load(Ordering::Relaxed)
     }
 }
 
@@ -161,9 +160,9 @@ impl Feed {
     pub fn fill<T: Copy>(&mut self, output: &mut [T], channels: usize, convert: impl Fn(f32) -> T) {
         let channels = channels.max(1);
         let frames = output.len() / channels;
-        self.shared
-            .played
-            .fetch_add(frames as u64, Ordering::Relaxed);
+        if frames > 0 {
+            self.shared.requests.fetch_add(1, Ordering::Relaxed);
+        }
 
         // Audio the player found too far behind goes first, unplayed; the frame to skip to
         // is absolute, so a request that comes after the callback moved on drops only what
@@ -784,7 +783,7 @@ mod tests {
         feed.fill(&mut output, 2, |sample| sample);
         assert_that!(output, eq([GAIN, GAIN, 0.0, 0.0]));
         assert_that!(playout.shared().starved.load(Ordering::Relaxed), eq(1));
-        assert_that!(playout.shared().played(), eq(4));
+        assert_that!(playout.shared().requests(), eq(2));
         assert_that!(playout.counts().skipped, eq(1));
     }
 

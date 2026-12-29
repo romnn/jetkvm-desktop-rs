@@ -138,7 +138,7 @@ From outside your home, you need [Tailscale]({{< ref "/docs/direct" >}}).
    ipkvm-os-services --install-service --serve
    ```
 
-   Go on with [the two permissions]({{< ref "/docs/direct/mac.md#set-it-up" >}}) in step 3 there, and then come back with the code.
+   Go on with [the permissions]({{< ref "/docs/direct/mac.md#set-it-up" >}}) in step 3 there, and then come back with the code.
 
    If macOS asks on that Mac whether the app may find devices on your local network, such as when the first viewer connects, allow it.
    From version 15 on, macOS may let no picture out without that.

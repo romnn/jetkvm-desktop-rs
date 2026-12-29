@@ -27,6 +27,7 @@ If you do, say how it went, also when it works: in an issue [of the viewer](http
 
 ## The other computer
 
+- **A real Mac whose [sound moves to the viewer]({{< ref "/docs/use/sound-and-microphone.md#directly" >}}).**
 - **A real Windows computer, shown directly.**
   It works in virtual machines with one display, where the processor encodes the picture.
   Nobody has tried a graphics card that encodes it, or several displays.

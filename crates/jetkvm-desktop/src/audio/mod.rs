@@ -41,10 +41,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::time::Duration;
 
-use jetkvm_desktop_client::audio::{AudioCodec, EncodedAudio, UsbIdentity};
+use jetkvm_desktop_client::audio::{self, AudioCodec, EncodedAudio, UsbIdentity};
 use jetkvm_desktop_client::session::Session;
-use parking_lot::Mutex;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use crate::WindowProxy;
 use crate::connection::error_chain;
@@ -53,6 +52,9 @@ use crate::pipeline::NextAttempt;
 /// How many encoded packets wait for the player at most: 160 ms from a JetKVM, and 80 ms of the
 /// shorter packets of Opus.
 const PACKET_QUEUE: usize = 8;
+
+/// The computer can lose contact for four seconds while packets still reach us.
+const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 
 /// What the connected device's settings say about its audio, as read once per session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,7 +92,7 @@ pub enum Identity {
 /// Where the audio goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Output {
-    /// No output is open yet, until the device's settings are read and audio arrives.
+    /// The output has yet to run past its initial buffer fill.
     Waiting,
     /// Playing on this output, with this much buffered against jitter.
     Playing { name: String, buffer: Duration },
@@ -98,6 +100,20 @@ pub enum Output {
     Silent(String),
     /// Off for the rest of the session, for this reason.
     Off(String),
+}
+
+impl Output {
+    fn open(name: &str, playout: &playout::Playout) -> Self {
+        // Even a suspended output can ask for its initial buffer.
+        // A running output asks for more even while muted.
+        if playout.shared().requests() < 2 {
+            return Self::Waiting;
+        }
+        Self::Playing {
+            name: name.into(),
+            buffer: playout.target(),
+        }
+    }
 }
 
 /// The state of a session's audio, for the settings.
@@ -146,15 +162,58 @@ pub struct Sound {
 /// What the player shares with the window for one session.
 #[derive(Debug, Default)]
 pub struct SessionAudio {
-    status: Mutex<Option<AudioStatus>>,
+    status: watch::Sender<Option<AudioStatus>>,
     /// Whether the session is over, which ends its audio at the player's next step.
     ended: AtomicBool,
 }
 
 impl SessionAudio {
-    /// Returns what the player last reported, `None` until it plays the session.
+    /// Returns the last report while the player handles this session.
     pub fn status(&self) -> Option<AudioStatus> {
-        self.status.lock().clone()
+        self.status.borrow().clone()
+    }
+
+    /// Reports playback to the computer while the session is in use.
+    pub async fn tell(&self, session: &Session) {
+        if !session.supports_playback_reports() {
+            return;
+        }
+        let mut status = self.status.subscribe();
+        let mut played = false;
+        let mut next = None;
+        loop {
+            let report = async {
+                let Some(at) = next else {
+                    return std::future::pending().await;
+                };
+                tokio::time::sleep_until(at).await;
+                let refresh = tokio::time::Instant::now() + REPORT_INTERVAL;
+                let call = audio::set_played(session, played);
+                (refresh, tokio::time::timeout_at(refresh, call).await)
+            };
+            // A change cancels even a call still waiting for its reply.
+            tokio::select! {
+                () = session.closed() => return,
+                _ = status.wait_for(|current| {
+                    let output = current.as_ref().map(|s| &s.output);
+                    matches!(output, Some(Output::Playing { .. })) != played
+                }) => {
+                    played = !played;
+                    next = Some(tokio::time::Instant::now());
+                }
+                (refresh, answer) = report => {
+                    next = match answer {
+                        Ok(Ok(false)) => return,
+                        Ok(Ok(true)) => played.then_some(refresh),
+                        Ok(Err(err)) => {
+                            tracing::warn!(%err, "could not report audio playback");
+                            Some(refresh)
+                        }
+                        Err(_) => Some(refresh),
+                    };
+                }
+            }
+        }
     }
 }
 
@@ -218,6 +277,15 @@ impl Drop for AudioWorker {
 mod tests {
     use super::*;
     use googletest::prelude::*;
+    use jetkvm_desktop_client::pairing::KeyPair;
+    use jetkvm_desktop_client::session::{
+        Acquaintance, Cipher, Destination, SessionOptions, VideoCodecs,
+    };
+    use jetkvm_desktop_device::{Computer, Device, DeviceOptions, Event};
+    use serde_json::json;
+
+    /// How long a step of a test may take before it counts as failed.
+    const STEP_LIMIT: Duration = Duration::from_secs(10);
 
     /// A session is played once the one before has ended, the newest in place of one that waited,
     /// and each reports for itself.
@@ -243,26 +311,149 @@ mod tests {
             (session, shared)
         };
         let reports = async |shared: &SessionAudio, within: Duration| {
-            let report = async {
-                while shared.status().is_none() {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            };
-            tokio::time::timeout(within, report).await.is_ok()
+            let mut status = shared.status.subscribe();
+            tokio::time::timeout(within, status.wait_for(Option::is_some))
+                .await
+                .is_ok()
         };
-        let soon = Duration::from_secs(10);
         let a_while = Duration::from_millis(200);
 
         let (_first_session, first) = play();
-        expect_that!(reports(&first, soon).await, eq(true));
+        expect_that!(reports(&first, STEP_LIMIT).await, eq(true));
         let (_second_session, second) = play();
         let (_third_session, third) = play();
         expect_that!(reports(&third, a_while).await, eq(false));
 
         // Its session is still there, but not in use any more.
         worker.end(&first);
-        expect_that!(reports(&third, soon).await, eq(true));
+        expect_that!(reports(&third, STEP_LIMIT).await, eq(true));
+        expect_that!(first.status(), none());
         expect_that!(reports(&second, a_while).await, eq(false));
+        Ok(())
+    }
+
+    async fn connect(
+        computer: Option<Computer>,
+        version: &str,
+    ) -> googletest::Result<(Device, Session)> {
+        let device = Device::start(DeviceOptions {
+            computer,
+            version: version.into(),
+            ..DeviceOptions::default()
+        })
+        .await?;
+        let acquaintance = Acquaintance {
+            own: Some(Arc::new(KeyPair::generate())),
+            known: device.key().into_iter().collect(),
+            ..Acquaintance::default()
+        };
+        let mut options = SessionOptions {
+            destination: Destination::any(device.address().to_string().parse()?),
+            acquaintance,
+            codecs: VideoCodecs {
+                h265: true,
+                h264: true,
+            },
+            video_from_computer: false,
+            cipher: Cipher::default(),
+            login: None,
+            statistics: false,
+            tap: None,
+        };
+        let (frames, _) = std::sync::mpsc::sync_channel(1);
+        let (sender, _) = packets();
+        let (session, _events) = Session::connect(&mut options, frames, Some(sender)).await?;
+        Ok((device, session))
+    }
+
+    fn status(output: Output) -> AudioStatus {
+        AudioStatus {
+            enabled: Some(true),
+            codec: Some(AudioCodec::Opus),
+            output,
+        }
+    }
+
+    #[gtest]
+    #[tokio::test]
+    async fn a_jetkvm_and_an_older_computer_get_no_playback_reports() -> googletest::Result<()> {
+        for (computer, version) in [(None, "1.1.0"), (Some(Computer::default()), "1.0.0")] {
+            let (_device, session) = connect(computer, version).await?;
+            expect_that!(session.supports_playback_reports(), eq(false));
+            session.close();
+        }
+        Ok(())
+    }
+
+    /// The computer can forget playback while the viewer still has a working output.
+    #[gtest]
+    #[tokio::test]
+    async fn a_computer_knows_whether_its_audio_plays() -> googletest::Result<()> {
+        let (mut device, session) = connect(Some(Computer::default()), "1.0.1").await?;
+        let mut viewer = tokio::time::timeout(STEP_LIMIT, device.accept())
+            .await?
+            .or_fail()?;
+        let mut told = async || {
+            let next = async {
+                while let Some(event) = viewer.next().await {
+                    if let Event::Call(call) = event
+                        && call.method() == "guestSoundSet"
+                    {
+                        return Some(call);
+                    }
+                }
+                None
+            };
+            let call = tokio::time::timeout(STEP_LIMIT, next).await;
+            call.or_fail()?.or_fail()
+        };
+
+        // A suspended output can fill its initial buffer without ever consuming it.
+        let (playout, mut feed) = playout::Playout::new(48_000, true, std::time::Instant::now());
+        let output = || status(Output::open("Headphones", &playout));
+        feed.fill(&mut [0.0; 1920], 2, |sample| sample);
+        expect_that!(output().output, matches_pattern!(Output::Waiting));
+        let shared: Arc<SessionAudio> = Arc::default();
+        shared.status.send_replace(Some(output()));
+        let teller = tokio::spawn({
+            let (session, shared) = (session.clone(), Arc::clone(&shared));
+            async move { shared.tell(&session).await }
+        });
+        let shortly = Duration::from_millis(200);
+        expect_that!(
+            tokio::time::timeout(shortly, told()).await.is_err(),
+            eq(true)
+        );
+
+        // The next request counts even though the viewer is muted.
+        feed.fill(&mut [0.0; 2], 2, |sample| sample);
+        shared.status.send_replace(Some(output()));
+        let first = told().await?;
+        expect_that!(*first.params(), eq(&json!({"played": true})));
+        first.fail(-32603, "not now");
+        let retry = told().await?;
+        expect_that!(*retry.params(), eq(&json!({"played": true})));
+        retry.succeed(&json!(null));
+
+        // An unanswered report must allow both a refresh and an immediate stop.
+        let refresh = told().await?;
+        expect_that!(*refresh.params(), eq(&json!({"played": true})));
+        let repeated = tokio::time::timeout(REPORT_INTERVAL * 3, told()).await??;
+        expect_that!(*repeated.params(), eq(&json!({"played": true})));
+
+        for (report, played) in [
+            (Some(status(Output::Silent("stopped".into()))), false),
+            (Some(output()), true),
+            (None, false),
+        ] {
+            shared.status.send_replace(report);
+            let call = told().await?;
+            expect_that!(*call.params(), eq(&json!({"played": played})));
+            call.succeed(&json!(null));
+        }
+
+        session.close();
+        tokio::time::timeout(STEP_LIMIT, teller).await??;
         Ok(())
     }
 }

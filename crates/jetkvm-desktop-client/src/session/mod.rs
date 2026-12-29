@@ -70,10 +70,10 @@ pub use self::channel::{
     Delivery,
 };
 pub use self::cipher::Cipher;
-use self::computer::Known;
 pub use self::computer::{
     Acquaintance, Destination, Expected, PairError, PairOptions, PairedAt, pair,
 };
+use self::computer::{Known, Service};
 use self::input::{HidQueue, KEEP_ALIVE_INTERVAL};
 use self::intake::Arrivals;
 pub use self::intake::{Intake, LATENCY_LOG};
@@ -535,9 +535,7 @@ enum Command {
 /// Cloning the handle does not clone the session; every clone talks to the same task.
 #[derive(Debug, Clone)]
 pub struct Session {
-    kind: Kind,
-    /// The key of a computer.
-    computer: Option<PublicKey>,
+    computer: Option<Service>,
     passed_over: Vec<DeviceAddress>,
     commands: mpsc::UnboundedSender<Command>,
     /// Asks for a keyframe, once however often it is asked before the task sends the request.
@@ -704,7 +702,6 @@ impl Session {
         tokio::spawn(peer.run(socket, udp, command_receiver));
         Ok((
             Self {
-                kind,
                 computer,
                 passed_over,
                 commands,
@@ -723,13 +720,24 @@ impl Session {
     /// Returns what the session is with.
     #[must_use]
     pub fn kind(&self) -> Kind {
-        self.kind
+        if self.computer.is_some() {
+            Kind::Computer
+        } else {
+            Kind::JetKvm
+        }
     }
 
     /// Returns the key that a computer proved to have.
     #[must_use]
     pub fn computer(&self) -> Option<PublicKey> {
+        self.computer.map(|service| service.key)
+    }
+
+    /// Whether this computer understands playback reports from the viewer.
+    #[must_use]
+    pub fn supports_playback_reports(&self) -> bool {
         self.computer
+            .is_some_and(|service| service.playback_reports)
     }
 
     /// Returns the addresses of the [`Destination`] where something else answered before this device did.
@@ -906,7 +914,6 @@ impl Session {
         let (commands, _) = mpsc::unbounded_channel();
         let (_, statistics) = watch::channel(None);
         Self {
-            kind: Kind::JetKvm,
             computer: None,
             passed_over: Vec::new(),
             commands,
@@ -2103,7 +2110,7 @@ impl<'a> Candidates<'a> {
                     if let Some(known) = &known
                         && !matches!(self.expected, Expected::Computer(Some(_)))
                     {
-                        self.expected = Expected::Computer(Some(known.key));
+                        self.expected = Expected::Computer(Some(known.service.key));
                         // It was about somebody else.
                         self.failure = None;
                     }
@@ -2138,7 +2145,7 @@ struct Joined {
     socket: WebSocket,
     setup: Setup,
     kind: Kind,
-    computer: Option<PublicKey>,
+    computer: Option<Service>,
     rtc: Rtc,
     udp: UdpSocket,
     local_address: SocketAddr,
@@ -2162,7 +2169,7 @@ async fn join(
         mut setup,
         ..
     } = opened;
-    let computer = known.as_ref().map(|known| known.key);
+    let computer = known.as_ref().map(|known| known.service);
 
     // Offer, with the one host candidate inside it
     // Media goes the way signaling works, whichever address the name lists first.

@@ -224,7 +224,7 @@ A JetKVM can do both.
 <details>
 <summary>{{< def "mac-permission" >}}direct: macOS does not let this program … yet{{< /def >}}</summary>
 
-**Cause:** One of the two permissions is missing.
+**Cause:** A permission is missing.
 
 **Fix:** Do steps 3 and 4 of [the guide]({{< ref "/docs/direct/mac.md#set-it-up" >}}).
 If the app is already in the list, remove it and add it again.
