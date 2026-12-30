@@ -50,7 +50,7 @@ laptop = "pair_u7Xc…"
 | {{< def "reachable-from-local-network" >}}reachable-from-local-network{{< /def >}} | `false` | lets paired viewers connect [from the local network]({{< ref "/docs/direct/local-network.md" >}}) too, in every network that the computer joins |
 | {{< def "allow-sound" >}}allow-sound{{< /def >}} | `true` | lets directly connected viewers hear what this computer plays |
 | {{< def "allow-microphone" >}}allow-microphone{{< /def >}} | `true` | lets programs on Linux and macOS hear a directly connected viewer's microphone when the viewer turns it on |
-| {{< def "audio" >}}[audio]{{< /def >}} | the defaults when you installed them | the speakers and the microphone behind [the two devices on Linux]({{< ref "/docs/use/sound-and-microphone.md#directly-to-linux" >}}), each by its `node.name` in `pw-dump` |
+| {{< def "audio" >}}[audio]{{< /def >}} | the original PipeWire defaults | the speakers and the microphone behind [the two devices on Linux]({{< ref "/docs/use/sound-and-microphone.md#directly-to-linux" >}}), each by its `node.name` in `pw-dump` |
 | {{< def "video.direct" >}}[video.direct]{{< /def >}} | uncapped | caps `resolution` (`"WIDTHxHEIGHT"`), `frame-rate` (pictures a second) and `bitrate` (Mbit/s) on a direct connection; omit a key to leave it uncapped so viewers may ask above 60 pictures a second or 50 Mbit/s |
 | {{< def "viewers" >}}[viewers]{{< /def >}} | none | a name and [the public key]({{< ref "/docs/direct/without-codes.md" >}}) of each viewer that needs no code |
 

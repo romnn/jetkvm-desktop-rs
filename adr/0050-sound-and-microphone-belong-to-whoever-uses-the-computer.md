@@ -23,7 +23,7 @@ It is the whole design: whatever needs an exception from it is wrong.
   A call that goes on then hears the room.
   The computer cannot tell a viewer that is done from one whose network broke, and a microphone that stays silent would be broken for whoever sits there next.
 - **The settings file of OS Services can name the real speakers and the real microphone.**
-  Without that, they are the ones that were the default when the devices were installed.
+  Without that, they are the defaults PipeWire reports before the user selects the virtual devices.
   A named device that is gone is not replaced by another one.
 
 ## Who uses the computer
@@ -38,9 +38,9 @@ It is the whole design: whatever needs an exception from it is wrong.
 
 ## On each system
 
-- **Linux with PipeWire:** a module inside the sound server owns both devices and what is behind them, and OS Services lends it the connection to a viewer.
-  A service that crashes gives everything back without doing anything, as the sound server sees it go.
-  The module is built on the computer for its version of PipeWire.
+- **Linux with PipeWire:** OS Services opens the system PipeWire library at runtime and creates the two devices as a client.
+  PipeWire keeps the devices and local links across service restarts.
+  A filter in OS Services handles audio while a viewer is connected, and a restarted service restores any missing local links.
 - **Linux without PipeWire:** no such devices.
   The viewer hears the computer, its speakers stay on, and there is no microphone.
 - **A Mac, the microphone:** a driver of our own, as [ADR 51](0051-a-microphone-of-a-driver.md) says.
@@ -57,4 +57,3 @@ It is the whole design: whatever needs an exception from it is wrong.
 - An output that somebody chose for one program goes past ours, plays there, and the viewer does not hear it.
 - Without the devices, the viewer hears a Linux computer, whose speakers stay on, and with PipeWire programs there do not hear the viewer.
 - After a lost network, the computer can be silent for up to four seconds.
-- After an update of PipeWire, the module is built again.
