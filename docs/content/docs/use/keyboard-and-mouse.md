@@ -198,33 +198,32 @@ On Windows, **Send all keys** and full screen leave unsupported playback keys wi
 
 ### Shortcuts to keep here
 
-If you use the same shortcut for dictation on both computers, you can keep it on this one.
-Put the shortcut in [the settings file]({{< ref "/docs/settings/file.md" >}}) above the connections, or under just one of them.
+Every key goes to the other computer until you say otherwise.
+To keep some for this one, such as the volume keys, name them in [the settings file]({{< ref "/docs/settings/file.md" >}}) above the connections, or under just one of them:
 
 ```toml
-keep-shortcuts = ["Alt+D", "Ctrl+Shift+Space"]
+keep-shortcuts = ["VolumeUp", "VolumeDown", "Mute", "Alt+D"]
 ```
 
-The list applies on every system, even in a plain window.
+They never reach the other computer, in full screen and in a window.
 A list for one connection replaces the general list, so `[]` clears it for that computer.
-
-With `Alt+D` in the list, the viewer waits to see what follows Alt.
-It sends neither key for Alt+D and both for Alt+E.
-If your desktop takes D, the viewer sees only Alt go down and up.
-For that reason the viewer normally keeps a lone Alt, Super or modifier from your list here too.
-On Linux the viewer also sends a Super tap while it has the desktop’s shortcuts.
-On Wayland it can send the tap even before it asks for those shortcuts.
-If the desktop takes the other key of a shortcut and leaves the viewer focused, that can look like a tap and open the overview on the other computer.
-A click or scroll with Alt held still gets Alt first.
 
 - Name one key, such as `D`, `Tab`, `F5`, `VolumeUp`, `VolumeDown` or `Mute`, with any combination of `Ctrl`, `Alt`, `Shift` and `Super`.
   `Win` and `Cmd` also mean `Super`.
 - Letters follow your own keyboard layout. Other keys go by position.
   Use the exact modifiers. For instance, keeping `Alt+D` still sends `Alt+Shift+D`.
-- On Linux, keeping a shortcut here stops the viewer from sending it.
-  While the viewer has the keyboard, the desktop may still be unable to act on it.
-- A program that listens to every key can hear a shortcut even when the viewer gets it too.
-  If it runs on both computers, list its shortcut here or give it a different shortcut on each computer.
+
+In full screen, they work here like this:
+
+- **On Windows and macOS,** as always.
+- **On Linux with X11,** once for each press.
+  A volume key that you hold changes the volume by one step.
+- **On Linux with Wayland,** only in programs that listen to every key.
+  The desktop itself gets none of them, as it lets no program press a key for it.
+  Press <kbd>Ctrl</kbd>+<kbd>Escape</kbd> first.
+
+A program that listens to every key can hear a shortcut even when the other computer gets it too.
+If it runs on both computers, list its shortcut here or give it a different shortcut on each computer.
 
 ### The pointer
 

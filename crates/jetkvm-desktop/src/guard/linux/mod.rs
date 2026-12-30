@@ -3,7 +3,10 @@
 mod wayland;
 mod x11;
 
+use std::time::Instant;
+
 use winit::event_loop::ActiveEventLoop;
+use winit::keyboard::KeyCode;
 use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 use winit::window::Window;
 
@@ -46,6 +49,23 @@ impl Guard {
     pub fn take_focus(&self) {
         if let Self::X11(guard) = self {
             guard.take_focus();
+        }
+    }
+
+    /// Returns when the keyboard should be grabbed again after handing over a shortcut.
+    pub fn wake_at(&self) -> Option<Instant> {
+        match self {
+            Self::X11(guard) => guard.wake_at(),
+            Self::Wayland(_) | Self::Missing => None,
+        }
+    }
+
+    /// Lets the desktop have a key that stays here.
+    ///
+    /// Under Wayland, nobody can press a key for the desktop.
+    pub fn press_again(&mut self, key: KeyCode) {
+        if let Self::X11(guard) = self {
+            guard.press_again(key);
         }
     }
 
