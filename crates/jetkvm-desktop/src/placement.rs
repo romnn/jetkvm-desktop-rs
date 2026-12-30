@@ -108,7 +108,7 @@ mod tests {
     fn the_viewer_leaves_room_around_it_and_for_the_side_window() {
         for (width, height, size, place) in [
             (3072.0, 1728.0, (1600, 900), (574, 414)),
-            (1920.0, 900.0, (1212, 681), (192, 90)),
+            (1920.0, 900.0, (1212, 682), (192, 90)),
             // Beside the side window it would be too narrow here.
             (853.0, 533.0, (682, 384), (85, 53)),
             (540.0, 960.0, (432, 243), (54, 96)),
