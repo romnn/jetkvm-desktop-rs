@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.1.0
+
 - The viewer, command-line help and documentation use the same names for the computer, this computer, the JetKVM and the viewer. ([#318](https://github.com/romnn/jetkvm-desktop-rs/pull/318))
 - **Keys that stay here work here.** In full screen under X11, a key in `keep-shortcuts`, such as `"VolumeUp"`, now does its work on this computer and still never reaches the other one. ([#311](https://github.com/romnn/jetkvm-desktop-rs/pull/311))
 - **The direct connection always comes back by itself.** The JetKVM only stands in while a program of an administrator is in front on Windows or another viewer has the place, and you no longer press **Reconnect** afterwards. After another viewer, that needs OS Services newer than 1.0.0. ([#310](https://github.com/romnn/jetkvm-desktop-rs/pull/310))
