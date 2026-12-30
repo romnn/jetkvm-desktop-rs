@@ -77,7 +77,9 @@ use crate::touch::{self, Touches};
 use crate::tv::Tv;
 use crate::unfinished::Unfinished;
 use crate::ways::{ByWay, Preference, Way};
-use crate::{Hardware, Playback, Preferences, UserEvent, WindowProxy, graphics, prompts};
+use crate::{
+    Hardware, Playback, Preferences, UserEvent, WindowProxy, graphics, placement, prompts,
+};
 
 /// How long a redraw that has to wait for the GPU lets pass before it looks again.
 const GPU_POLL_INTERVAL: Duration = Duration::from_millis(1);
@@ -3272,7 +3274,7 @@ impl App {
             (window, shape, facts)
         } else {
             let attributes = Window::default_attributes().with_title(self.computers.title());
-            let window = event_loop.create_window(attributes)?;
+            let window = event_loop.create_window(placement::viewer(event_loop, attributes))?;
             let size = window.inner_size();
             (Arc::new(window), Shape::Opening(size), Facts::new(size))
         };

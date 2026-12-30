@@ -104,6 +104,8 @@ Choose **Settings → Window → Full screen bars** in the side window, or set `
   At the end, it has the [versions]({{< ref "/docs/run/update.md#versions" >}}) of the viewer and of OS Services.
   Most changes [are saved]({{< ref "/docs/settings/file.md#what-the-side-window-saves" >}}).
 
+It opens to the right of the viewer if there is room, both in the middle of the main screen.
+On Wayland, the desktop decides where they open.
 Closing it leaves the viewer open.
 You can reopen the side window or bring it to the front in full screen.
 

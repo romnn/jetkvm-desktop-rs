@@ -44,7 +44,7 @@ use crate::side::snapshot::sentence;
 use crate::side::theme::{self, Palette};
 use crate::tasks::Tasks;
 use crate::unfinished::Unfinished;
-use crate::{UserEvent, WindowProxy};
+use crate::{UserEvent, WindowProxy, placement};
 pub use list::NOT_REACHABLE;
 use list::{Pick, View};
 use machines::{Machines, Selected};
@@ -707,8 +707,8 @@ impl Open {
     fn new(event_loop: &ActiveEventLoop, devices: &Devices, title: &str) -> eyre::Result<Self> {
         let attributes = Window::default_attributes()
             .with_title(title)
-            .with_inner_size(SIZE)
             .with_min_inner_size(LEAST_SIZE);
+        let attributes = placement::center(event_loop, attributes, SIZE);
         let (window, access) = devices.egui_window(event_loop, attributes)?;
         let context = egui::Context::default();
         theme::dress(&context);

@@ -40,11 +40,14 @@ use crate::clipboard::LocalClipboard;
 use crate::drawing::{Drawing, Gate};
 use crate::graphics::{self, Devices, Role};
 use crate::native::{self, Facts};
+use crate::placement;
 
 /// What the window is called, also in the menu bar and where the viewer offers it.
 pub const TITLE: &str = "Controls";
-const SIZE: LogicalSize<f64> = LogicalSize::new(312.0, 834.0 + HEADER as f64);
+pub const SIZE: LogicalSize<f64> = LogicalSize::new(312.0, 834.0 + HEADER as f64);
 const LEAST_SIZE: LogicalSize<f64> = LogicalSize::new(312.0, 418.0 + HEADER as f64);
+/// The space between the viewer and the side window.
+pub const GAP: f64 = 12.0;
 
 /// The same action appears at the viewer's top edge and in the side window.
 pub fn full_screen_label(is_full: bool) -> &'static str {
@@ -80,7 +83,7 @@ impl SideWindow {
     ) -> eyre::Result<Self> {
         let mut attributes = Window::default_attributes()
             .with_title(TITLE)
-            .with_inner_size(SIZE)
+            .with_inner_size(placement::side_window(viewer))
             .with_min_inner_size(LEAST_SIZE)
             // The viewer keeps the keyboard.
             .with_active(false);
@@ -233,7 +236,6 @@ fn input_of(window: &Window, facts: Facts) -> egui_winit::State {
 /// Where the side window stands to the right of the `viewer`, if the platform tells where that
 /// is and its screen has the room.
 fn beside(viewer: &Window) -> Option<PhysicalPosition<i32>> {
-    const GAP: f64 = 12.0;
     let scale = viewer.scale_factor();
     let position = viewer.outer_position().ok()?.cast::<f64>();
     let left = position.x + f64::from(viewer.outer_size().width) + GAP * scale;
