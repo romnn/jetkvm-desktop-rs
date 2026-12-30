@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **The windows open in the middle and at a comfortable size.** The viewer takes 1600 by 900 points, or less on a smaller screen so that the side window fits beside it. Under X11 it was 800 by 600 pixels, which is tiny on a screen with a high resolution. On Wayland, the desktop decides where they open.
+- **The windows open in the middle and at a comfortable size.** The viewer takes 1600 by 900 points, or less on a smaller screen so that the side window fits beside it. Under X11 it was 800 by 600 pixels, which is tiny on a screen with a high resolution. On Wayland, the desktop decides where they open. ([#336](https://github.com/romnn/jetkvm-desktop-rs/pull/336))
 - **Both versions at a glance.** **Settings** in the side window and the HUD (`--hud`) show the version of the viewer and that of OS Services on the other computer, directly and through a JetKVM. ([#334](https://github.com/romnn/jetkvm-desktop-rs/pull/334))
 
 ## v1.1.0
