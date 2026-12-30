@@ -170,7 +170,7 @@ impl<S: System> LocalClipboard<S> {
         let read = kept.system.read(read_secrets).await;
         let held = read.unwrap_or_else(|err| {
             let reason = crate::connection::error_chain(&err);
-            tracing::warn!(%reason, "reading the local clipboard failed");
+            tracing::warn!(%reason, "reading the clipboard on this computer failed");
             if matches!(err, Error::Unavailable(_)) {
                 Held::Missing
             } else {

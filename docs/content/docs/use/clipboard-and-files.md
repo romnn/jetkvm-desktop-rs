@@ -67,7 +67,7 @@ This keeps a terminal from running an older command.
 
 - <kbd>Shift</kbd>+<kbd>Insert</kbd> also waits on Windows and Linux.
   A Linux terminal can paste the primary selection, so on Linux or an unknown system the viewer needs confirmation that OS Services sets both selections.
-- If the viewer has no access to a local clipboard, you can still copy and paste on the other computer.
+- If the viewer has no access to the clipboard on this computer, you can still copy and paste on the other computer.
 - If a dictation program puts the previous text back after a paste, that counts as another copy.
   It replaces whatever was on the other clipboard with plain text.
 - After a restart, a direct connection can put the shared text back if the other clipboard is entirely empty.

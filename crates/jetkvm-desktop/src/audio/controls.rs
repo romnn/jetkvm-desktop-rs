@@ -161,7 +161,7 @@ impl AudioStatus {
             Output::Silent(reason) => Some(format!("Audio is silent: {reason}.")),
             // The target may start sending later, so the user can mute it now.
             Output::Ready if self.enabled == Some(false) && self.codec.is_none() => Some(
-                "The target sends no audio. On a JetKVM, check Audio & Camera in the web interface."
+                "The computer sends no audio. On a JetKVM, check Audio & Camera in the web interface."
                     .into(),
             ),
             Output::Ready => None,

@@ -7,8 +7,8 @@ weight: 5
 
 # Connect directly to a Mac
 
-This page sets up OS Services, the service, on a Mac with macOS 12.3 or later, so that you see and control it from your computer.
-**The Mac** is the computer that you want to see, and **your computer** is the one that you sit at.
+This page sets up OS Services, the service, on a Mac with macOS 12.3 or later, so that you see and control it from this computer.
+**The Mac** is the computer that you want to see, and **this computer** is the one that you sit at.
 
 The service starts when you sign in at the Mac, so nobody can connect before that.
 The Mac has to be awake and needs a display for the picture.
@@ -17,7 +17,7 @@ The Mac has to be awake and needs a display for the picture.
 
 1. Install [Tailscale](https://tailscale.com/download) on both computers, and sign in to the same network.
    Without Tailscale, two computers [in the same home network]({{< ref "/docs/direct/local-network.md" >}}) reach each other too.
-2. On your computer, install the viewer with [Homebrew](https://brew.sh), or [without it]({{< ref "/docs/getting-started/install.md" >}}):
+2. On this computer, install the viewer with [Homebrew](https://brew.sh), or [without it]({{< ref "/docs/getting-started/install.md" >}}):
 
    ```sh
    brew install romnn/tap/jetkvm-desktop
@@ -68,7 +68,7 @@ Do steps 1 to 4 on the Mac.
    The code is 4821 5093
    ```
 
-5. On your computer, start the viewer:
+5. On this computer, start the viewer:
 
    ```sh
    jetkvm-desktop

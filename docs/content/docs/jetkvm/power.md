@@ -22,7 +22,7 @@ A [direct connection to Linux]({{< ref "/docs/use/power.md" >}}) has its own con
   - <kbd>Force Off</kbd> holds the power button for 5 seconds.
     On some computers, this starts one that is off.
 - **With the DC extension:** <kbd>Power On</kbd> and <kbd>Power Off</kbd> switch the supply.
-- **With Wake-on-LAN** in the JetKVM's settings: <kbd>Wake</kbd> for each machine there.
+- **With Wake-on-LAN** in the JetKVM's settings: <kbd>Wake</kbd> for each computer there.
 
 Every action asks first, with <kbd>Cancel</kbd> chosen, so <kbd>Enter</kbd> cancels.
 None has a keyboard shortcut.

@@ -36,7 +36,7 @@ rm -r "${XDG_DATA_HOME:-$HOME/.local/share}/jetkvm-desktop"
 On Windows, all of this is in the folder `%APPDATA%\jetkvm-desktop`.
 
 The other computers still know this viewer.
-[Remove it]({{< ref "/docs/direct/who-can-connect.md#see-and-remove-viewers" >}}) there too, for example before you sell your computer.
+[Remove it]({{< ref "/docs/direct/who-can-connect.md#see-and-remove-viewers" >}}) there too, for example before you sell this computer.
 
 ## OS Services
 

@@ -218,7 +218,7 @@ fn render(
 /// Writes the device's rows as of `now`: its state while the newest report is fresh,
 /// otherwise why there is none.
 fn device_rows(feed: Option<&Feed>, now: Instant) -> Vec<String> {
-    let line = |text: &str| vec![format!("device     {text}")];
+    let line = |text: &str| vec![format!("JetKVM     {text}")];
     let state = match feed {
         None => return Vec::new(),
         Some(Feed::Waiting) => return line("waiting for its first MQTT report"),
@@ -247,7 +247,7 @@ fn device_rows(feed: Option<&Feed>, now: Instant) -> Vec<String> {
     let used = cell(memory.map(|memory| mebibytes(memory.used)), "MiB used");
     let total = cell(memory.map(|memory| mebibytes(memory.total)), "MiB total");
     vec![
-        format!("device     {temperature}{load}"),
+        format!("JetKVM     {temperature}{load}"),
         format!("memory     {used}{total}"),
     ]
 }
@@ -340,7 +340,7 @@ mod tests {
         assert_that!(
             fresh,
             elements_are![
-                eq("device       51.2 °C            0.42 1-min load  "),
+                eq("JetKVM       51.2 °C            0.42 1-min load  "),
                 eq("memory      100.0 MiB used     200.0 MiB total   "),
             ]
         );
@@ -348,7 +348,7 @@ mod tests {
         assert_that!(
             stale,
             elements_are![
-                eq("device          – °C               – 1-min load  "),
+                eq("JetKVM          – °C               – 1-min load  "),
                 eq("memory          – MiB used         – MiB total   "),
             ]
         );

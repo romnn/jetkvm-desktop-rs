@@ -1073,7 +1073,14 @@ impl App {
                 Err(absence) => Stream::Absent(absence),
             },
             tells_load: self.target_load().is_some(),
-            machine: self.machine.controls(self.computers.title(), &address),
+            machine: self.machine.controls(
+                self.computers
+                    .current
+                    .as_ref()
+                    .filter(|current| current.names_computer)
+                    .map_or("the computer", |current| &current.name),
+                &address,
+            ),
             services: self
                 .session
                 .as_ref()
@@ -2017,7 +2024,7 @@ impl App {
             return;
         }
         if let Err(err) = picture {
-            tracing::warn!(%err, "the target's picture is not shown");
+            tracing::warn!(%err, "the computer's picture is not shown");
         }
         self.picture = Some(picture);
         if picture.is_err() || self.shown_reach().is_empty() {

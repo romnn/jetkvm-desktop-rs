@@ -100,7 +100,7 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
         && let Some(current) = &snapshot.video_rate
     {
         stream.push(Row {
-            name: "Target video",
+            name: "Computer video",
             value: video_rate(current),
         });
     }

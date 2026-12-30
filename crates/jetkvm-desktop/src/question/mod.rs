@@ -420,7 +420,7 @@ impl Pairing {
         let (text, ink) = match again {
             None => (format!("No code? Show one on {name}."), palette.quiet),
             Some(Again::Reason(Reason::Forgotten)) => {
-                let text = format!("{name} does not know this computer any more.");
+                let text = format!("{name} does not know this viewer any more.");
                 (text, palette.quiet)
             }
             Some(Again::Reason(Reason::Wrong)) => ("Wrong code".to_owned(), palette.trouble_ink),

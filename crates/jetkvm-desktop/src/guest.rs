@@ -55,12 +55,12 @@ impl Services {
     /// Returns what keeps OS Services from doing anything, or `None` while it is connected.
     pub fn problem(&self) -> Option<String> {
         match self {
-            Self::Off => Some("OS Services is off in the device's settings".into()),
+            Self::Off => Some("OS Services is off in the JetKVM's settings".into()),
             Self::AwaitingApproval { fingerprint } => Some(format!(
-                "OS Services waits for approval on the target, for the device with the \
+                "OS Services waits for approval on the computer, for the JetKVM with the \
                  fingerprint {fingerprint}"
             )),
-            Self::NotConnected => Some("OS Services is not connected to the device".into()),
+            Self::NotConnected => Some("OS Services is not connected to the JetKVM".into()),
             Self::Connected => None,
         }
     }
@@ -72,10 +72,10 @@ fn takes_files(state: &VideoState) -> Result<(), String> {
         return Ok(());
     }
     if *state == VideoState::default() {
-        return Err("the target has not said yet whether it takes files".into());
+        return Err("the computer has not said yet whether it takes files".into());
     }
     let problem = Services::of(state).problem();
-    Err(problem.unwrap_or_else(|| "OS Services on the target takes no files".into()))
+    Err(problem.unwrap_or_else(|| "OS Services on the computer takes no files".into()))
 }
 
 pub const DROPPED: &str = "The dropped files were not sent.";
@@ -215,8 +215,8 @@ pub fn input_problem(input: GuestInput) -> Option<Problem> {
         GuestInput {
             keyboard: false, ..
         } => Some(Problem {
-            reason: "The target takes no keyboard or mouse yet. On Linux, run OS Services there \
-                     with sudo and --install-linux-input-access, then restart the target. On a \
+            reason: "The computer takes no keyboard or mouse yet. On Linux, run OS Services there \
+                     with sudo and --install-linux-input-access, then restart the computer. On a \
                      Mac, allow it under Privacy & Security: System & App Protection Override, \
                      which is Device Control and Data Access before macOS 27.3 and Accessibility \
                      before macOS 27.",
@@ -227,7 +227,7 @@ pub fn input_problem(input: GuestInput) -> Option<Problem> {
 
 /// Why a text that was copied here does not reach the target.
 const TOO_LONG_HERE: Problem = Problem {
-    reason: "The text copied on this computer is too long to share, so the target keeps its own. \
+    reason: "The text copied on this computer is too long to share, so the computer keeps its own. \
              About 64 KB fit.",
     message: Message::TEXT_TOO_LONG,
 };
@@ -239,7 +239,7 @@ const PASSWORD_HERE: Problem = Problem {
 };
 /// Why a text that was copied on the target does not come back.
 pub const TOO_LONG_THERE: Problem = Problem {
-    reason: "The text copied on the target is too long to share, so this computer keeps its own. \
+    reason: "The text copied on the computer is too long to share, so this computer keeps its own. \
              About 64 KB fit.",
     message: Message::TEXT_TOO_LONG,
 };
@@ -251,7 +251,7 @@ const NO_CLIPBOARD_HERE: Problem = Problem {
 };
 /// The same for a computer that is connected directly.
 const NO_CLIPBOARD_THERE: Problem = Problem {
-    reason: "OS Services cannot use the clipboard of the target, so nothing is shared. On GNOME, \
+    reason: "OS Services cannot use the clipboard of the computer, so nothing is shared. On GNOME, \
              install Xwayland there and sign in again.",
     message: Message::NO_CLIPBOARD,
 };
@@ -607,7 +607,7 @@ impl Clipboard for Session {
     async fn read(&mut self) -> Option<Held> {
         let content = guest::clipboard_get(self)
             .await
-            .inspect_err(|err| tracing::warn!(%err, "reading the target's clipboard failed"))
+            .inspect_err(|err| tracing::warn!(%err, "reading the computer's clipboard failed"))
             .ok()?;
         match content.status {
             ClipboardStatus::Empty if content.holds_nothing() => Some(Held::Nothing),
@@ -625,11 +625,11 @@ impl Clipboard for Session {
     async fn put(&mut self, plain: &str) -> Put {
         match guest::clipboard_set(self, plain).await {
             Ok(ClipboardStatus::Ok) => {
-                tracing::debug!("clipboard sent to the target");
+                tracing::debug!("clipboard sent to the computer");
                 return Put::Taken;
             }
             Err(CallError::TooLarge { .. }) => return Put::TooLong,
-            Ok(status) => tracing::info!(?status, "the target did not take the clipboard"),
+            Ok(status) => tracing::info!(?status, "the computer did not take the clipboard"),
             Err(err) => tracing::warn!(%err, "sending the clipboard failed"),
         }
         Put::Failed
@@ -805,7 +805,7 @@ impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
                     Ok(None) => return,
                     Err(err) => {
                         let reason = crate::connection::error_chain(&err);
-                        tracing::warn!(%reason, "setting the local clipboard failed");
+                        tracing::warn!(%reason, "setting the clipboard on this computer failed");
                         return;
                     }
                 }
@@ -852,7 +852,7 @@ pub fn set_video_rate(rate: VideoRate, session: &Session, tasks: &mut Tasks) {
             if let Err(err) = guest::set_video_rate(&session, &rate).await {
                 tracing::warn!(
                     reason = %crate::connection::error_chain(&err),
-                    "setting the rate of the target's video failed"
+                    "setting the rate of the computer's video failed"
                 );
             }
         }
@@ -1633,24 +1633,24 @@ mod tests {
         for (state, reason) in [
             (
                 VideoState::default(),
-                Some("the target has not said yet whether it takes files"),
+                Some("the computer has not said yet whether it takes files"),
             ),
             (direct(true), None),
             (
                 direct(false),
-                Some("OS Services on the target takes no files"),
+                Some("OS Services on the computer takes no files"),
             ),
             (
                 jetkvm(OsServices::default()),
-                Some("OS Services is off in the device's settings"),
+                Some("OS Services is off in the JetKVM's settings"),
             ),
             (
                 jetkvm(services(false)),
-                Some("OS Services is not connected to the device"),
+                Some("OS Services is not connected to the JetKVM"),
             ),
             (
                 jetkvm(services(true)),
-                Some("OS Services on the target takes no files"),
+                Some("OS Services on the computer takes no files"),
             ),
         ] {
             expect_that!(

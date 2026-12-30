@@ -17,7 +17,7 @@ The large number is the **end-to-end latency:** the time that a picture takes fr
 It is the sum of three parts, which the bar and the graph below show in three colors:
 
 - **Encode:** from the screen of the other computer to the network, with waiting, converting and encoding.
-- **Network:** from there to a whole picture on your computer.
+- **Network:** from there to a whole picture on this computer.
   It is half of the round trip, and the time from the first packet of a picture to the last.
 - **Decode:** from there to your window, with waiting, decoding and drawing.
 
@@ -72,7 +72,7 @@ If any of the three readings lacks an encode time, the viewer leaves encoding ou
 | **Normal** | the latency is good | |
 | **Slow encoder** | capturing and encoding add the most delay | [the other computer](#when-the-other-computer-is-slow) |
 | **Slow network** | the network adds the most delay | [the network](#when-the-network-is-slow) |
-| **Slow decoder** | decoding and drawing add the most delay | [your computer](#when-your-computer-is-slow) |
+| **Slow decoder** | decoding and drawing add the most delay | [this computer](#when-this-computer-is-slow) |
 | **High JetKVM temperature** | three viewer samples in a row over [78 °C](#each-number) | [the JetKVM](#when-the-jetkvm-is-busy) |
 
 ### To the right of the latency
@@ -95,7 +95,7 @@ Below the latency, a small drawing shows the way that the picture takes now, fro
   Where you know only the address of the JetKVM, that is below it, and the computer is called **Computer**.
 - **A thin line** with **JetKVM standby** is the way that takes over when the direct one fails.
   **JetKVM offline** did not answer, and **JetKVM not ready** has another problem, which **Settings** names.
-- **The yellow device** encodes the picture, and the purple one decodes it, as in the bar below.
+- **Yellow** marks the computer or JetKVM encoding the picture, and purple marks this computer decoding it, as in the bar below.
 - **Gray** is cut off, such as a JetKVM with **JetKVM offline**, or a computer whose screen is off.
 - **Red** means trouble.
   The network line is red while [**Slow network** is red](#when-latency-turns-red).
@@ -104,7 +104,7 @@ The name on the line says which network it is:
 
 | Name | What it is |
 |---|---|
-| **Local network** | your computer is in the same network |
+| **Local network** | this computer is in the same network |
 | **Tailscale · local** | Tailscale, straight through the local network |
 | **Tailscale · internet** | Tailscale, straight through the internet |
 | **Tailscale · relay** | Tailscale through a relay, as it found no way straight there, which is [slower](#when-the-network-is-slow) |
@@ -175,13 +175,13 @@ Without a fresh reading the number disappears and the graph has a gap.
 
 ## When the network is slow
 
-- **From far away,** a long round trip is normal, and nothing on your computer makes it shorter.
+- **From far away,** a long round trip is normal, and nothing on this computer makes it shorter.
 - **Over Tailscale,** look at whether [the drawing](#the-way-of-the-picture) says **Tailscale · relay**, which is slower than a way straight to the other side.
 - **On a Mac, with a JetKVM in the same local network,** the video may go through a VPN although it need not.
   **Network** then says so, and [a permission]({{< ref "/docs/jetkvm/connect.md#local-network-on-macos" >}}) can help.
 - **Through a JetKVM that is far away,** a [lower rate]({{< ref "/docs/settings/picture.md#a-lower-rate-for-a-slow-path" >}}) can keep the picture and your input from falling behind.
 
-## When your computer is slow
+## When this computer is slow
 
 - **Look at the decoder** in **Settings**.
   When the processor decodes, [Picture quality]({{< ref "/docs/settings/picture.md#decoders" >}}) says what the graphics card needs to do it.
@@ -200,7 +200,7 @@ A JetKVM works less when it does not have to encode the picture itself:
 
 A JetKVM only tells its temperature, load and memory over MQTT, so they need a broker:
 
-1. Turn on MQTT in the JetKVM's settings, with a broker that your computer reaches too.
+1. Turn on MQTT in the JetKVM's settings, with a broker that this computer reaches too.
 2. Connect again.
 
 The JetKVM reports every 15 seconds.

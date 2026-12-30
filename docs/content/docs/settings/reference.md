@@ -6,7 +6,7 @@ description: "Every key of the settings file with its default, every option of t
 
 # All settings and options
 
-These are the ones of the viewer, on your computer.
+These are the ones of the viewer, on this computer.
 OS Services on the other computer has [a few of its own]({{< ref "/docs/settings/os-services.md" >}}).
 
 ## In the settings file

@@ -96,7 +96,7 @@ struct Options {
     /// The name of a connection in the settings file, or the address of a computer that runs OS
     /// Services, such as `office`, or of a JetKVM, such as `jetkvm.local` or the URL of its web page.
     /// Without a port, either is found at its own, 8080 or 80.
-    /// Without an address, a window lists the machines that it finds.
+    /// Without an address, a window lists the computers that it finds.
     #[arg(env = "JETKVM_ADDRESS")]
     address: Option<String>,
     /// Prints the public key of this viewer and ends, for the settings of a computer that is to know it.
@@ -108,13 +108,13 @@ struct Options {
     #[arg(long, value_name = "ADDRESS", requires = "address")]
     direct: Option<DeviceAddress>,
     /// Shows a heads-up display of the stream's frame rates, latency and network
-    /// statistics in a corner of the video, and of the device's temperature, load and
+    /// statistics in a corner of the video, and of the JetKVM's temperature, load and
     /// memory when it publishes them over MQTT.
     #[arg(long)]
     hud: bool,
-    /// Reads the device's temperature, load and memory from this MQTT broker, as
-    /// `host[:port]`, instead of the one in the device's settings; only a broker named here or
-    /// in your own settings file gets the login in `JETKVM_MQTT_USERNAME` and
+    /// Reads the JetKVM's temperature, load and memory from this MQTT broker, as
+    /// `host[:port]`, instead of the one in the JetKVM's settings.
+    /// Only a broker named here or in your own settings file gets the login in `JETKVM_MQTT_USERNAME` and
     /// `JETKVM_MQTT_PASSWORD`, in cleartext.
     #[arg(long, env = "JETKVM_MQTT_BROKER")]
     mqtt_broker: Option<String>,

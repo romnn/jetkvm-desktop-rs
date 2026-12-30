@@ -93,7 +93,7 @@ The [pictures a second in Metrics]({{< ref "/docs/use/metrics.md#to-the-right-of
 ### A lower rate for a slow path
 
 This is for a JetKVM with OS Services behind it.
-**Target video** in the settings of the side window sets the rate of the picture from OS Services: **Automatic**, or 2.5 Mbit/s at 30 pictures a second.
+**Computer video** in the settings of the side window sets the rate of the picture from OS Services: **Automatic**, or 2.5 Mbit/s at 30 pictures a second.
 
 The lower one can keep the picture and your input from falling behind on a slow path, such as the JetKVM's own Tailscale.
 This is a setting of the JetKVM, so it stays until you change it, for its web page too.

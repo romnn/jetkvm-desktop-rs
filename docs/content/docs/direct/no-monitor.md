@@ -24,7 +24,7 @@ The processor encodes the picture, as [most virtual machines have no encoder]({{
 
 ### With Linux
 
-Such a machine is set up as [any other computer]({{< ref "/docs/direct/linux.md" >}}).
+The virtual machine is set up as [any other computer]({{< ref "/docs/direct/linux.md" >}}).
 It needs a display that has a DRM driver, which you see in this folder:
 
 ```console

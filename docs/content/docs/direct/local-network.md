@@ -7,13 +7,13 @@ weight: 6
 # At home, without Tailscale
 
 Two computers in the same home network, by cable or Wi-Fi, reach each other without Tailscale and without an account.
-**The other computer** is the one that you want to see, and **your computer** is the one that you sit at.
+**The other computer** is the one that you want to see, and **this computer** is the one that you sit at.
 
 From outside your home, you need [Tailscale]({{< ref "/docs/direct" >}}).
 
 ## Set it up
 
-1. On your computer, [install the viewer]({{< ref "/docs/getting-started/install.md" >}}).
+1. On this computer, [install the viewer]({{< ref "/docs/getting-started/install.md" >}}).
 
 2. On the other computer, install OS Services as its page says, but leave out Tailscale, and come back here before the step that starts the service:
 
@@ -152,7 +152,7 @@ From outside your home, you need [Tailscale]({{< ref "/docs/direct" >}}).
    The code is 4821 5093
    ```
 
-6. On your computer, start the viewer:
+6. On this computer, start the viewer:
 
    ```sh
    jetkvm-desktop

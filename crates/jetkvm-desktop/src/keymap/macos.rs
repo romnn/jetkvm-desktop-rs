@@ -97,7 +97,7 @@ pub fn watch_caps_lock(pressed: impl Fn() + 'static) {
         NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::FlagsChanged, &handler)
     };
     if monitor.is_none() {
-        tracing::warn!("caps lock does not reach the target");
+        tracing::warn!("caps lock does not reach the computer");
     }
 }
 

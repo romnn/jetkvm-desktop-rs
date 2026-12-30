@@ -8,7 +8,7 @@ weight: 2
 # Connect directly to a Linux computer
 
 This page sets up OS Services, the service, on a computer with Linux, so that you see and control it from yours.
-**The other computer** is the one with Linux that you want to see, and **your computer** is the one that you sit at.
+**The other computer** is the one with Linux that you want to see, and **this computer** is the one that you sit at.
 
 The other computer needs:
 
@@ -31,7 +31,7 @@ The other computer needs:
 
    Without Tailscale, two computers [in the same home network]({{< ref "/docs/direct/local-network.md" >}}) reach each other too.
 
-2. On your computer, install the viewer with [Homebrew](https://brew.sh), or [without it]({{< ref "/docs/getting-started/install.md" >}}):
+2. On this computer, install the viewer with [Homebrew](https://brew.sh), or [without it]({{< ref "/docs/getting-started/install.md" >}}):
 
    ```sh
    brew install romnn/tap/jetkvm-desktop
@@ -96,7 +96,7 @@ With 1.0.0, you still need steps 2 and 4 unless NVIDIA's own driver runs both th
    The code is 4821 5093
    ```
 
-6. On your computer, start the viewer:
+6. On this computer, start the viewer:
 
    ```sh
    jetkvm-desktop

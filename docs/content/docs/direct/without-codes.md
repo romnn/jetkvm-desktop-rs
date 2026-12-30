@@ -146,8 +146,8 @@ studio = "pair_m1Rv…"
 ## What does not belong into the dotfiles
 
 - **The file `key`** of each program.
-  It is the private key, and all computers with the same one count as one device.
+  It is the private key, and copies of the same key share one identity.
 - **The file `paired.toml`,** which the programs write themselves.
 
 [Keys and files]({{< ref "/docs/direct/who-can-connect.md#keys-and-files" >}}) says where both are.
-Codes go on working beside the files, for a device that you do not manage this way.
+Codes go on working beside the files, for a computer that you do not manage this way.

@@ -334,7 +334,7 @@ impl Offer {
 
     fn question(&self, name: &str, address: &str) -> (String, String) {
         match self {
-            Self::JetKvm(offer) => question(offer, address),
+            Self::JetKvm(offer) => question(offer, name, address),
             Self::Computer(DirectAction::Sleep) => (
                 format!("Put {name} to sleep?"),
                 "The connection will close. Make sure you can wake the computer.".into(),
@@ -363,38 +363,39 @@ fn label(offer: &HardwareOffer) -> String {
 }
 
 /// The confirmation question for `offer`, and what the user should know before answering it.
-fn question(offer: &HardwareOffer, address: &str) -> (String, String) {
-    match offer.action() {
+fn question(offer: &HardwareOffer, name: &str, address: &str) -> (String, String) {
+    let (title, text) = match offer.action() {
         Action::PowerButton => (
-            format!("Press the power button of {address}?"),
+            format!("Press the power button of {name}?"),
             "Depending on its state, this starts it, puts it to sleep or shuts it down.".into(),
         ),
         Action::ForceOff => (
-            format!("Force off {address}?"),
+            format!("Force off {name}?"),
             "This holds its power button for 5 seconds. Unsaved work on it is lost. \
              On some computers, the hold starts a computer that is off."
                 .into(),
         ),
         Action::Reset => (
-            format!("Reset {address}?"),
+            format!("Reset {name}?"),
             "Unsaved work on it is lost.".into(),
         ),
         Action::DcOn => (
-            format!("Switch on {address}?"),
+            format!("Switch on {name}?"),
             "This turns its power supply on.".into(),
         ),
         Action::DcOff => (
-            format!("Switch off {address}?"),
+            format!("Switch off {name}?"),
             "This cuts its power at once, and unsaved work on it is lost.".into(),
         ),
         Action::Wake(device) => (
             format!("Wake {}?", device.name),
-            format!(
-                "The JetKVM at {address} sends a Wake-on-LAN packet to {}.",
-                device.mac_address
-            ),
+            format!("This sends a Wake-on-LAN packet to {}.", device.mac_address),
         ),
-    }
+    };
+    (
+        title,
+        format!("{text} The command goes to the JetKVM at {address}."),
+    )
 }
 
 #[cfg(test)]
@@ -462,8 +463,15 @@ mod tests {
             .or_fail()?;
         let button = Offer::JetKvm(button);
         machine.ask(button.clone());
-        let question = machine.controls("Computer", "Device").question.or_fail()?;
-        assert_eq!(question.title, "Force off Device?");
+        let question = machine
+            .controls("the computer", "jetkvm.local")
+            .question
+            .or_fail()?;
+        assert_eq!(question.title, "Force off the computer?");
+        assert_that!(
+            question.text,
+            contains_substring("the JetKVM at jetkvm.local")
+        );
         machine.set_direct(Some(Direct::Connected(None)));
         machine.disconnected();
         assert_eq!(machine.answer(question.id, true), Some(button.clone()));
@@ -492,7 +500,7 @@ mod tests {
         );
     }
 
-    /// Every question names the device or the machine, and a destructive one says what is lost.
+    /// Every question names the computer and the JetKVM address, and a destructive one says what is lost.
     #[test]
     fn questions_name_the_device_and_the_risk() {
         let address = "192.168.1.50";
@@ -500,7 +508,8 @@ mod tests {
             .offers()
             .iter()
             .map(|offer| {
-                let (title, text) = question(offer, address);
+                let (title, text) = question(offer, "workbench", address);
+                assert!(text.contains(address), "{title} {text}");
                 format!("{title} {text}")
             })
             .collect();
@@ -508,15 +517,15 @@ mod tests {
             questions,
             elements_are![
                 all![
-                    contains_substring("192.168.1.50?"),
+                    contains_substring("Press the power button of workbench?"),
                     contains_substring("puts it to sleep or shuts it down")
                 ],
                 all![
-                    contains_substring("192.168.1.50?"),
+                    contains_substring("Force off workbench?"),
                     contains_substring("Unsaved work on it is lost")
                 ],
                 all![
-                    contains_substring("192.168.1.50?"),
+                    contains_substring("Reset workbench?"),
                     contains_substring("Unsaved work on it is lost")
                 ],
                 all![

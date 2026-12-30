@@ -889,9 +889,7 @@ impl Config {
                     (Err(_), Err(broken)) => eyre::bail!("{broken:#}"),
                     (Err(err), Ok(_)) => {
                         return Err(err).wrap_err_with(|| {
-                            format!(
-                                "{text:?} is no connection in the settings and no device address"
-                            )
+                            format!("{text:?} is no connection in the settings and no address")
                         });
                     }
                 };
@@ -989,7 +987,7 @@ impl Config {
         let ways = several.iter().map(|target| self.way(target));
         let ways: Vec<_> = ways.collect();
         let ways = ways.join(", or ");
-        format!("{text:?} names more than one machine: {ways}")
+        format!("{text:?} is ambiguous: {ways}")
     }
 
     /// Returns the computer to pair with that `text` names.
@@ -2498,7 +2496,7 @@ mod tests {
 
         let refused: [(&str, &[&str]); 7] = [
             // Two connections to one JetKVM, and a JetKVM where a computer was paired
-            ("192.0.2.61", &["`fast`", "`sharp`"]),
+            ("192.0.2.61", &["is ambiguous", "`fast`", "`sharp`"]),
             ("192.0.2.62:8080", &["`closet`", "`tower`"]),
             // The address of a connection that another computer is called by
             ("laptop", &["`attic`", "`192.0.2.31`"]),

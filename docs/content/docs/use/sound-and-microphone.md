@@ -20,8 +20,8 @@ At the other computer's sign-in screen, both stay off.
 
 ## Sound
 
-The viewer plays what the other computer plays, on the default output of your computer.
-Through a JetKVM it plays about 12 dB quieter than there, so you may have to turn your computer up.
+The viewer plays what the other computer plays, on the default output of this computer.
+Through a JetKVM it plays about 12 dB quieter than there, so you may have to turn this computer up.
 
 - **To mute it,** click the speaker in **Metrics** or switch off **Audio** in **Settings**.
   You can mute the viewer before the other computer starts sending sound.
@@ -32,7 +32,7 @@ Through a JetKVM it plays about 12 dB quieter than there, so you may have to tur
 ### Directly
 
 You hear the other computer in stereo, as loud as it is there and on any output.
-A viewer that shows the computer it runs on plays nothing, as it would hear itself again and again.
+When the viewer shows this computer, it plays nothing, as it would hear itself again and again.
 Through a JetKVM, that is so whenever a JetKVM is plugged into this computer, also when you look at another one.
 Its own microphone is never sent.
 
@@ -83,7 +83,7 @@ You hear what the computer plays into the JetKVM's USB sound card.
 First, turn the audio on under **Audio & Camera** on the JetKVM's web page.
 
 It is speech quality, G.722 at 16 kHz, so music sounds dull.
-If the JetKVM is attached to your computer by USB, sound and microphone stay off so your computer does not hear itself.
+If the JetKVM is attached to this computer by USB, sound and microphone stay off so this computer does not hear itself.
 
 ## Microphone
 
@@ -198,12 +198,12 @@ Programs on Windows cannot hear your microphone over a direct connection, and yo
 
 ### Which microphone it records
 
-The viewer records the default microphone of your computer, and stays with that one until you turn it off.
-It stays off when the viewer shows the computer it runs on, and on Linux it refuses a source that repeats what your computer plays.
+The viewer records the default microphone of this computer, and stays with that one until you turn it off.
+It stays off when the viewer shows this computer, and on Linux it refuses a source that repeats what this computer plays.
 
 Your system has to allow it too:
 
-- **On a Mac,** the system asks once whether the app may use the microphone.
+- **On a Mac,** the system asks once whether the viewer may use the microphone.
   If you started the viewer in a terminal, it asks for the terminal.
 - **On Windows 11,** **Let desktop apps access your microphone** has to be on under **Settings → Privacy & security → Microphone**.
   On Windows 10 from version 1903 on, it is **Allow desktop apps to access your microphone** under **Settings → Privacy → Microphone**.

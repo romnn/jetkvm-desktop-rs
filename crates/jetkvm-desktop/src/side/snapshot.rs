@@ -268,7 +268,7 @@ impl WayState {
                     Why::AnotherKey => gave_up("something else may answer there".to_owned()),
                     Why::Occupied { by } => gave_up(format!("{by} is connected")),
                     Why::TakenOver { by: Some(by) } => gave_up(format!("{by} took over")),
-                    Why::TakenOver { by: None } => gave_up("another client took over".to_owned()),
+                    Why::TakenOver { by: None } => gave_up("another viewer took over".to_owned()),
                 };
                 let label = match why {
                     Why::NotPaired => "Pair",
@@ -333,7 +333,7 @@ pub fn presented(
             Why::AnotherKey => absent("Disconnected", "Something else may answer there."),
             Why::Occupied { by } => absent("Disconnected", &format!("{by} is connected.")),
             Why::TakenOver { by: Some(by) } => absent("Disconnected", &format!("{by} took over.")),
-            Why::TakenOver { by: None } => absent("Disconnected", "Another client took over."),
+            Why::TakenOver { by: None } => absent("Disconnected", "Another viewer took over."),
         },
         Status::PasswordRequired { .. } => absent("Locked", "The JetKVM requires a password."),
         Status::Connected { failure } => match (Absence::of(source), picture, failure) {
@@ -341,7 +341,7 @@ pub fn presented(
             (None, Some(Ok(picture)), _) => Ok(*picture),
             (None, Some(Err(too_large)), _) => {
                 let reason = sentence(&too_large.to_string());
-                let text = format!("{reason} Choose a lower resolution on the target.");
+                let text = format!("{reason} Choose a lower resolution on the computer.");
                 absent("No picture", &text)
             }
             (None, None, Some(setback)) => after_failure("Reconnecting", &setback.reason),
@@ -639,16 +639,16 @@ mod tests {
             headline(&CONNECTED, &live, Some(&too_large)),
             some(eq(
                 "No picture: The picture has 10240 × 1440 pixels, and at most 8192 × 8192 \
-                 can be drawn here. Choose a lower resolution on the target."
+                 can be drawn here. Choose a lower resolution on the computer."
             ))
         );
         let taken = Status::Stopped {
-            why: Why::Failed("another client took over the device".into()),
+            why: Why::Failed("another viewer took over".into()),
             reconnect: None,
         };
         expect_that!(
             headline(&taken, &live, Some(&last)),
-            some(eq("Disconnected: Another client took over the device."))
+            some(eq("Disconnected: Another viewer took over."))
         );
     }
 }

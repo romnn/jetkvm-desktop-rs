@@ -7,7 +7,7 @@ description: "The guides to jetkvm-desktop and OS Services: see and control anot
 
 Start with what you want to do:
 
-- **See another computer over the network, without a device:** [Connect directly]({{< ref "/docs/direct" >}}) to [Linux]({{< ref "/docs/direct/linux.md" >}}), [Windows]({{< ref "/docs/direct/windows.md" >}}) or [a Mac]({{< ref "/docs/direct/mac.md" >}}).
+- **See another computer over the network, without a JetKVM:** [Connect directly]({{< ref "/docs/direct" >}}) to [Linux]({{< ref "/docs/direct/linux.md" >}}), [Windows]({{< ref "/docs/direct/windows.md" >}}) or [a Mac]({{< ref "/docs/direct/mac.md" >}}).
 - **Do that at home, without Tailscale:** [At home, without Tailscale]({{< ref "/docs/direct/local-network.md" >}}).
 - **See a computer that a JetKVM is plugged into:** [Connect through a JetKVM]({{< ref "/docs/jetkvm/connect.md" >}}).
 - **Give a JetKVM a clipboard, files and a sharper picture,** also for the browser: [OS Services behind a JetKVM]({{< ref "/docs/behind-jetkvm" >}}).
@@ -19,7 +19,7 @@ Nobody sees or controls a computer directly before you paired the two: [Who can 
 
 Two programs do this together:
 
-- **`jetkvm-desktop`,** the viewer, runs on your computer.
+- **`jetkvm-desktop`,** the viewer, runs on this computer.
 - **OS Services** runs on the other computer, for a direct connection or behind a JetKVM.
 
 ## Once it works

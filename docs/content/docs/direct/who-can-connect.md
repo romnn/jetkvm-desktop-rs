@@ -14,7 +14,7 @@ From then on, they recognize each other.
 
 > [!WARNING]
 > A paired viewer can do nearly all that you can do at that computer.
-> So pair only devices of people whom you would let sit at it.
+> So pair only viewers of people whom you would let sit at it.
 
 It can:
 
@@ -62,7 +62,7 @@ The [log]({{< ref "/docs/run/logs.md" >}}) has each connection.
 
    It prints a code of eight digits, such as `4821 5093`, which is valid for two minutes, three tries and one viewer.
 
-2. On your computer, start `jetkvm-desktop`, choose the other computer under **Found**, and type the code.
+2. On this computer, start `jetkvm-desktop`, choose the other computer under **Found**, and type the code.
 
 The picture appears, and next time one click connects.
 
@@ -106,7 +106,7 @@ The computer still knows the viewer then, so remove it there too.
 
 ### A viewer that you no longer trust
 
-A laptop that was stolen is one, or a device that somebody else used while it was paired.
+A laptop that was stolen is one, or a computer where somebody else used a paired viewer.
 
 1. Remove it, as above, on every computer that knows it.
 
@@ -154,13 +154,13 @@ Each of the two programs makes a key pair for itself when it first needs one, an
 Neither touches your SSH keys.
 
 - **The private key** proves who the program is, and stays in the file `key`.
-  Whoever has a copy of it is that device for all others, so never copy it to another computer: each makes its own.
+  Whoever has a copy of it can act as that computer or viewer, so never copy it to another computer: each makes its own.
 - **The public key** is a text such as `pair_u7Xc…`, and no secret.
   `--print-key` prints it, in both programs.
 
 Each has a folder of its own, which only you can open:
 
-| System | `jetkvm-desktop`, on your computer | OS Services, on the other one |
+| System | `jetkvm-desktop`, on this computer | OS Services, on the other one |
 | --- | --- | --- |
 | Linux | `~/.local/share/jetkvm-desktop` | `~/.local/share/ipkvm-os-services` |
 | Mac | `~/.local/share/jetkvm-desktop` | `~/Library/Application Support/ipkvm-os-services` |

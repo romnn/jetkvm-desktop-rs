@@ -35,7 +35,7 @@ A computer that is in both networks is there once.
 
 - **In the local network,** a computer with OS Services answers only if [its owner allowed that]({{< ref "/docs/direct/local-network.md" >}}).
   In a large network, the viewer asks only the 254 addresses around its own.
-- **In Tailscale,** the viewer finds something only if `tailscale status --json` works on your computer.
+- **In Tailscale,** the viewer finds something only if `tailscale status --json` works on this computer.
 
 ### Forget a computer
 

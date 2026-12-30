@@ -66,22 +66,22 @@ pub enum LoginError {
     #[error(transparent)]
     Refused(#[from] Refusal),
     /// The device has no password, so it needs no login.
-    #[error("the device has no password")]
+    #[error("the JetKVM has no password")]
     NoPassword,
     /// The device answered with a status a login does not expect.
-    #[error("the device answered the login with status {status}")]
+    #[error("the JetKVM answered the login with status {status}")]
     Unexpected {
         /// The HTTP status code.
         status: u16,
     },
     /// The device accepted the password but set no login cookie.
-    #[error("the device set no login cookie")]
+    #[error("the JetKVM set no login cookie")]
     NoCookie,
     /// The device did not answer in time.
-    #[error("the device did not answer the login in time")]
+    #[error("the JetKVM did not answer the login in time")]
     Timeout,
     /// The address does not make a valid request.
-    #[error("invalid device address")]
+    #[error("invalid JetKVM address")]
     Address(#[source] tungstenite::http::Error),
     /// The device could not be reached, or its answer broke off.
     #[error(transparent)]

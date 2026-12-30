@@ -8,7 +8,7 @@ weight: 4
 # Connect directly to a Windows computer
 
 This page sets up OS Services, the service, on a computer with Windows 11, so that you see and control it from yours.
-**The other computer** is the one with Windows that you want to see, and **your computer** is the one that you sit at.
+**The other computer** is the one with Windows that you want to see, and **this computer** is the one that you sit at.
 
 The other computer needs:
 
@@ -24,7 +24,7 @@ The other computer needs:
 
 1. Install [Tailscale](https://tailscale.com/download) on both computers, and sign in to the same network.
    Without Tailscale, two computers [in the same home network]({{< ref "/docs/direct/local-network.md" >}}) reach each other too.
-2. On your computer, install the viewer with [Homebrew](https://brew.sh), or [without it]({{< ref "/docs/getting-started/install.md" >}}):
+2. On this computer, install the viewer with [Homebrew](https://brew.sh), or [without it]({{< ref "/docs/getting-started/install.md" >}}):
 
    ```sh
    brew install romnn/tap/jetkvm-desktop
@@ -62,7 +62,7 @@ Do steps 1 and 2 on the other computer.
 
    PowerShell may show its next prompt before that.
 
-3. On your computer, start the viewer:
+3. On this computer, start the viewer:
 
    ```sh
    jetkvm-desktop
@@ -121,7 +121,7 @@ While it is in front:
 
 A click on its window also does nothing when another program is in front.
 
-With OS Services newer than 1.0.0, the viewer reports **The target takes no keyboard or mouse yet** while the administrator's program is in front.
+With OS Services newer than 1.0.0, the viewer reports **The computer takes no keyboard or mouse yet** while the administrator's program is in front.
 
 - **If you [use both ways]({{< ref "/docs/jetkvm/both.md#when-the-jetkvm-takes-over" >}}),** the viewer then switches to the JetKVM after two seconds.
   Close the program or bring another window to the front, and it goes back to the direct connection by itself.

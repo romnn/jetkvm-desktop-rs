@@ -94,7 +94,7 @@ Choose **Settings → Window → Full screen bars** in the side window, or set `
 
 ## The side window
 
-- **Metrics** shows [the latency]({{< ref "/docs/use/metrics.md" >}}) of the last 30 seconds, then the other computer, the JetKVM, the network and your computer.
+- **Metrics** shows [the latency]({{< ref "/docs/use/metrics.md" >}}) of the last 30 seconds, then the other computer, the JetKVM, the network and this computer.
   Bad values turn red.
   The buttons beside the latency switch [your microphone and the sound]({{< ref "/docs/use/sound-and-microphone.md" >}}).
 - **Power** lets you [restart, put to sleep or wake a Linux computer directly]({{< ref "/docs/use/power.md" >}}) or [use the controls of a JetKVM]({{< ref "/docs/jetkvm/power.md" >}}).

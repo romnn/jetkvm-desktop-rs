@@ -4,7 +4,7 @@ description: "Show and control another computer, with or without a JetKVM: a vie
 intro:
   lead: Show and control another computer, with or without a JetKVM.
   about: >-
-    A desktop app for Linux, macOS and Windows. Connect directly over your network, or through a
+    A viewer for Linux, macOS and Windows. Connect directly over your network, or through a
     JetKVM, a small device that you plug into the other computer.
   install:
     command: brew install romnn/tap/jetkvm-desktop
@@ -13,7 +13,7 @@ intro:
     name: hero
     alt: >-
       Another computer's desktop in the viewer, and beside it the side window with the latency, the
-      target, the JetKVM and the network
+      computer, the JetKVM and the network
   does: >-
     You see its screen, [hear its sound]({{< ref "docs/use/sound-and-microphone.md" >}}), and use your
     own keyboard and mouse there.
@@ -23,7 +23,7 @@ intro:
   ways:
     - name: Directly
       between: Network
-      why: It is the fast way, with no device in between, and lets in only viewers that you paired.
+      why: It is the fast way, with no JetKVM in between, and lets in only viewers that you paired.
       facts:
         - name: Works with
           text: Linux, Windows 11 and macOS, once you have signed in there

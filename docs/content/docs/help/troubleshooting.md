@@ -51,9 +51,9 @@ Until `key` says so, neither of the two is in the list by itself.
 Write [the `key`]({{< ref "/docs/direct/without-codes.md#the-keys" >}}) of the right one into the connection, and start the viewer anew.
 A JetKVM in the same connection works meanwhile.
 
-### "… names more than one machine"
+### "… is ambiguous"
 
-What you gave can mean two of the machines that the viewer knows, and it does not guess which one you mean.
+The name or address matches more than one choice.
 It may be an address that two connections in your settings have, or the address of a connection and the name of another computer that you paired.
 
 The message says what starts each of them alone.
@@ -67,12 +67,12 @@ Give the JetKVM first, or leave out `--direct`.
 
 ### "Nothing called … was found"
 
-Your computer does not find [the name]({{< ref "/docs/use/choose.md#names" >}}):
+This computer does not find [the name]({{< ref "/docs/use/choose.md#names" >}}):
 
 - **Check the name,** which may be mistyped.
 - **Check whether it is on.** In many home networks, a name is only found while the computer is on.
-- **Check your own network,** without which your computer finds no name at all.
-  For a name in your tailnet, Tailscale has to be connected on your computer.
+- **Check your own network,** without which this computer finds no name at all.
+  For a name in your tailnet, Tailscale has to be connected on this computer.
 
 The viewer goes on trying, and connects once it finds the name.
 **Choose Another Computer** below the message opens [the list]({{< ref "/docs/use/choose.md#the-list" >}}) instead.
@@ -80,17 +80,17 @@ The viewer goes on trying, and connects once it finds the name.
 ### "Neither a JetKVM nor OS Services answers"
 
 Nothing at that address is a computer that the viewer can show.
-With a port in the address, or with both addresses, it says "Failed to reach the device" instead.
+With a port in the address, or with both addresses, it says "Failed to connect" instead.
 
 - **Directly,** check that the other computer is on and awake.
   Someone must be signed in unless you [enabled access before sign-in on Linux]({{< ref "/docs/direct/sign-in-screen.md" >}}).
   Then go on with [The viewer does not get through]({{< ref "/docs/help/direct-messages.md#the-viewer-does-not-get-through" >}}).
-- **Through a JetKVM,** check that its web page opens in a browser on your computer.
+- **Through a JetKVM,** check that its web page opens in a browser on this computer.
 - **With "No route to host" on a Mac,** the app that you started the viewer in may lack [the Local Network permission]({{< ref "/docs/jetkvm/connect.md#local-network-on-macos" >}}).
 
 ### "The connection setup stalled for 10s"
 
-Mostly, a firewall is in the way, also with "Failed to reach the device: … deadline has elapsed":
+Mostly, a firewall is in the way, also with "Failed to connect: … deadline has elapsed":
 
 - **On Windows,** look at the other computer whether its firewall asks about the program, and choose **Allow**.
   If it does not ask, [look at its rules]({{< ref "/docs/help/direct-messages.md#the-firewall-of-windows" >}}).
@@ -106,12 +106,12 @@ Somebody else sees and controls that computer at the moment, or you do from anot
 The user of `laptop` was asked, and wanted the computer.
 **Take Back** connects again, and asks first if somebody is still connected.
 
-### "Another client took over"
+### "Another viewer took over"
 
 Another viewer or a browser connected to the JetKVM, and the last one wins there.
 **Take Back** takes the computer back without a question.
 
-### "OS Services on the target is version …"
+### "OS Services on the computer is version …"
 
 The two programs have different major versions.
 [Update]({{< ref "/docs/run/update.md#versions" >}}) the one that the message names, and press <kbd>Reconnect</kbd>.
@@ -188,7 +188,7 @@ If new codes are over at once, somebody else in the network may be using up thei
 The command `--pair` says this on the other computer.
 [Start the service]({{< ref "/docs/run/start.md#restart" >}}) there, and run it again.
 
-### "office does not know this computer any more"
+### "office does not know this viewer any more"
 
 Somebody removed this viewer there, or deleted the list of viewers.
 Show a code there, and type it here.
@@ -230,7 +230,7 @@ The line below says why:
   With [both ways]({{< ref "/docs/jetkvm/both.md" >}}), the viewer changes to the JetKVM.
 - **Another user has the screen.**
   The picture comes back with your desktop.
-- **"Choose a lower resolution on the target":** the picture is larger than your graphics card can draw.
+- **"Choose a lower resolution on the computer":** the picture is larger than your graphics card can draw.
 - **Anything else** has its fix in the messages [of a direct connection]({{< ref "/docs/help/direct-messages.md#what-the-log-says" >}}) or [behind a JetKVM]({{< ref "/docs/help/jetkvm-messages.md" >}}).
 
 ### "Waiting for a picture"
@@ -262,25 +262,25 @@ Choose [another scaling]({{< ref "/docs/settings/picture.md#scaling" >}}), such 
 
 ## The keyboard or the mouse does not work
 
-- **"The target takes no keyboard or mouse yet"** can mean that OS Services lacks a permission on [Linux]({{< ref "/docs/direct/linux.md" >}}) or [a Mac]({{< ref "/docs/direct/mac.md" >}}).
+- **"The computer takes no keyboard or mouse yet"** can mean that OS Services lacks a permission on [Linux]({{< ref "/docs/direct/linux.md" >}}) or [a Mac]({{< ref "/docs/direct/mac.md" >}}).
   On Windows, check whether [a program running as an administrator]({{< ref "/docs/direct/windows.md#programs-that-run-as-an-administrator" >}}) is in front.
 - **"The mouse does not work on this display"** can mean the display is rotated under Wayland.
   At the [Linux sign-in screen]({{< ref "/docs/direct/sign-in-screen.md" >}}), use the keyboard if several displays are active.
 - **One window on Windows takes nothing:** its program [runs as an administrator]({{< ref "/docs/direct/windows.md#what-does-not-work" >}}).
-- **A shortcut stays on your computer:** [your own system takes it]({{< ref "/docs/use/keyboard-and-mouse.md#keyboard-and-mouse" >}}).
+- **A shortcut stays on this computer:** [your own system takes it]({{< ref "/docs/use/keyboard-and-mouse.md#keyboard-and-mouse" >}}).
 - **The wrong letters appear:** the viewer sends keys, so [the keyboard layout of the other computer]({{< ref "/docs/use/keyboard-and-mouse.md#keyboard-and-mouse" >}}) counts.
 
 ## There is no sound
 
 - **A gray switch** can mean that the [viewer settings]({{< ref "/docs/settings/file.md#sound-and-microphone" >}}), `--no-audio` or OS Services on the other computer rules out sound.
   Check the line under **Stream** in the side window.
-- **"The target sends no audio"** can mean the other computer has no audio output connected.
+- **"The computer sends no audio"** can mean the other computer has no audio output connected.
   On a direct connection, sound can start when the output returns.
   On a JetKVM, turn the audio on under **Audio & Camera** on its web page.
 - **"Audio is silent" or "Audio is off for this connection":** the message goes on with the reason.
-  Sound and microphone stay off when the viewer shows the computer it runs on.
+  Sound and microphone stay off when the viewer shows this computer.
 - **It plays on the wrong output:** choose the right one as the default of your system, and connect again.
-- **It is only quiet:** [turn your computer up]({{< ref "/docs/use/sound-and-microphone.md#sound" >}}).
+- **It is only quiet:** [turn this computer up]({{< ref "/docs/use/sound-and-microphone.md#sound" >}}).
 
 There is no microphone switch [on a direct connection to Windows]({{< ref "/docs/use/sound-and-microphone.md#directly-to-windows" >}}).
 For other connections, see [where there is a switch]({{< ref "/docs/use/sound-and-microphone.md#where-there-is-a-switch" >}}).

@@ -208,7 +208,7 @@ impl Message {
         quiet: Some("Settings says why"),
     };
     pub const NO_INPUT: Self = Self {
-        line: Cow::Borrowed("The target takes no keyboard or mouse yet"),
+        line: Cow::Borrowed("The computer takes no keyboard or mouse yet"),
         quiet: Some("Settings says why"),
     };
 
