@@ -15,16 +15,18 @@ corner.
 - **The viewer opens at 1600 by 900 points,** which is large enough to work in, and about as high as the side
   window.
 - **It is smaller where the two windows would take more than four fifths of the screen's width or height.**
-  So the desktop stays visible around them, and neither covers a panel or a dock.
+  So the desktop stays visible around them.
   The side window gets lower for the same reason.
-- **The viewer and the side window are in the middle as a pair.**
-  The place beside the viewer stays free if the side window is closed, as it can be opened later.
-- **The list of computers is in the middle too.**
-- **The next window opens on the screen where the last one was,** and the first one on the main screen.
+  Where the viewer would be narrower than the side window, as on a screen turned upright, it takes the width of both.
+- **The viewer and the side window are in the middle of the main screen as a pair,** and the list of computers is
+  in the middle too.
 - **A window that is open keeps its size and place** when the user goes to another computer.
   The height still follows the shape of the picture.
-
-On Wayland, only the desktop can place a window, so there it is the size alone.
+- **Everything is reckoned in points.**
+  Two screens can differ in how many pixels one has, and a window is created before it is on its screen.
+- **On Wayland, the viewer opens at 1280 by 720 points, and the desktop decides where.**
+  A program cannot place a window there, and does not learn which screen it will be on.
+  The scale that it is told is rounded up, so at 125 % the screen would seem much smaller than it is.
 
 ## What was left out
 
@@ -32,6 +34,8 @@ On Wayland, only the desktop can place a window, so there it is the size alone.
   It is known only once the first picture is there, and is often larger than this screen.
 - **The size and place of the last time.**
   Whoever wants all of the screen has full screen.
+- **The screen where the last window was.**
+  It would have to be handed from one window to the next, for the few seconds between the list and the viewer.
 
 ## References
 

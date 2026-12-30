@@ -2,94 +2,127 @@
 //!
 //! See [ADR 89](../../../adr/0089-the-windows-open-in-the-middle.md).
 
-use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event_loop::ActiveEventLoop;
 use winit::monitor::MonitorHandle;
 use winit::window::{Window, WindowAttributes};
 
-use crate::side;
+use crate::{graphics, side};
 
 const VIEWER: LogicalSize<f64> = LogicalSize::new(1600.0, 900.0);
+
+/// The size of the viewer where nothing is known of the screen.
+const VIEWER_ANYWHERE: LogicalSize<f64> = LogicalSize::new(1280.0, 720.0);
 
 /// How much of the screen's width and height the windows take at most.
 const SHARE: f64 = 0.8;
 
-/// The screen that a window opens on.
+/// A screen, in points, as monitors can differ in how many pixels one has.
 #[derive(Debug, Clone, Copy)]
 pub struct Screen {
-    position: PhysicalPosition<i32>,
-    size: PhysicalSize<u32>,
-    scale: f64,
+    position: LogicalPosition<f64>,
+    size: LogicalSize<f64>,
 }
 
 impl From<MonitorHandle> for Screen {
     fn from(monitor: MonitorHandle) -> Self {
+        let scale = monitor.scale_factor();
         Self {
-            position: monitor.position(),
-            size: monitor.size(),
-            scale: monitor.scale_factor(),
+            position: monitor.position().to_logical(scale),
+            size: monitor.size().to_logical(scale),
         }
     }
 }
 
 impl Screen {
-    pub fn of(window: &Window) -> Option<Self> {
-        window.current_monitor().map(Self::from)
+    /// Returns the main screen, which Wayland does not tell.
+    fn main(event_loop: &ActiveEventLoop) -> Option<Self> {
+        let main = event_loop.primary_monitor()?;
+        let mut screens = event_loop.available_monitors();
+        // Under X11, winit makes one up where none is the main one.
+        let is_real = screens.any(|screen| screen == main);
+        let screen = if is_real {
+            main
+        } else {
+            event_loop.available_monitors().next()?
+        };
+        Some(screen.into())
     }
 
-    /// Returns the screen of the `last` window, or else the main one.
-    pub fn next(event_loop: &ActiveEventLoop, last: Option<Self>) -> Option<Self> {
-        last.or_else(|| {
-            let main = event_loop.primary_monitor();
-            // Wayland does not say which one that is.
-            let screen = main.or_else(|| event_loop.available_monitors().next());
-            screen.map(Self::from)
-        })
+    /// Returns the size that the viewer opens with, and that of the side window beside it.
+    fn windows(self) -> [LogicalSize<f64>; 2] {
+        let room = LogicalSize::new(self.size.width * SHARE, self.size.height * SHARE);
+        let beside = room.width - side::GAP - side::SIZE.width;
+        // On a narrow screen, the viewer matters more than what is beside it.
+        let width = if beside < side::SIZE.width {
+            room.width
+        } else {
+            beside
+        };
+        let part = (width / VIEWER.width).min(room.height / VIEWER.height);
+        let part = part.min(1.0);
+        [
+            LogicalSize::new(VIEWER.width * part, VIEWER.height * part),
+            LogicalSize::new(side::SIZE.width, side::SIZE.height.min(room.height)),
+        ]
     }
 
-    /// Gives the viewer its size and place, with the side window to the right of it in mind.
-    pub fn center_viewer(self, window: WindowAttributes) -> WindowAttributes {
-        let viewer = self.viewer();
-        let both = LogicalSize::new(
-            viewer.width + side::GAP + side::SIZE.width,
-            viewer.height.max(self.side().height),
-        );
-        window
-            .with_inner_size(viewer)
-            .with_position(self.middle(both))
+    /// Returns where the viewer is when it and the side window are in the middle as a pair.
+    fn place_of_viewer(self) -> LogicalPosition<f64> {
+        let [viewer, side] = self.windows();
+        let both = viewer.width + side::GAP + side.width;
+        self.middle(LogicalSize::new(
+            if both > self.size.width {
+                viewer.width
+            } else {
+                both
+            },
+            viewer.height.max(side.height),
+        ))
     }
 
-    /// Returns the size that the side window opens with.
-    pub fn side(self) -> LogicalSize<f64> {
-        let height = side::SIZE.height.min(self.room().height);
-        LogicalSize::new(side::SIZE.width, height)
-    }
-
-    fn viewer(self) -> LogicalSize<f64> {
-        let room = self.room();
-        let width = room.width - side::GAP - side::SIZE.width;
-        let part = (width / VIEWER.width)
-            .min(room.height / VIEWER.height)
-            .min(1.0);
-        LogicalSize::new(VIEWER.width * part, VIEWER.height * part)
-    }
-
-    fn room(self) -> LogicalSize<f64> {
-        let size = self.size.to_logical::<f64>(self.scale);
-        LogicalSize::new(size.width * SHARE, size.height * SHARE)
-    }
-
-    /// Returns where a `window` of this size is in the middle of the screen.
-    pub fn middle(self, window: LogicalSize<f64>) -> PhysicalPosition<i32> {
-        let window = window.to_physical::<f64>(self.scale);
-        let position = self.position.cast::<f64>();
-        let size = self.size.cast::<f64>();
-        PhysicalPosition::new(
-            position.x + (size.width - window.width) / 2.0,
-            position.y + (size.height - window.height) / 2.0,
+    fn middle(self, window: LogicalSize<f64>) -> LogicalPosition<f64> {
+        LogicalPosition::new(
+            self.position.x + (self.size.width - window.width) / 2.0,
+            self.position.y + (self.size.height - window.height) / 2.0,
         )
-        .cast()
     }
+}
+
+/// Puts a `window` of this size in the middle of the main screen.
+pub fn center(
+    event_loop: &ActiveEventLoop,
+    window: WindowAttributes,
+    size: LogicalSize<f64>,
+) -> WindowAttributes {
+    let window = window.with_inner_size(size);
+    match Screen::main(event_loop) {
+        Some(screen) => window.with_position(screen.middle(size)),
+        None => window,
+    }
+}
+
+/// Gives the viewer its size and place, with the side window beside it in mind.
+pub fn viewer(event_loop: &ActiveEventLoop, window: WindowAttributes) -> WindowAttributes {
+    let Some(screen) = Screen::main(event_loop) else {
+        return window.with_inner_size(VIEWER_ANYWHERE);
+    };
+    let [size, _] = screen.windows();
+    window
+        .with_inner_size(size)
+        .with_position(screen.place_of_viewer())
+}
+
+/// Returns the size that the side window of this `viewer` opens with.
+pub fn side_window(viewer: &Window) -> LogicalSize<f64> {
+    // Wayland rounds the scale up, which makes the screen look smaller than it is.
+    let screen = (!graphics::is_on_wayland(viewer))
+        .then(|| viewer.current_monitor())
+        .flatten();
+    screen.map_or(side::SIZE, |screen| {
+        let [_, size] = Screen::from(screen).windows();
+        size
+    })
 }
 
 #[cfg(test)]
@@ -97,37 +130,31 @@ mod tests {
     use super::*;
     use googletest::prelude::*;
 
-    fn screen(width: u32, height: u32, scale: f64) -> Screen {
+    fn screen(width: f64, height: f64) -> Screen {
         Screen {
-            position: PhysicalPosition::new(100, 0),
-            size: PhysicalSize::new(width, height),
-            scale,
+            position: LogicalPosition::new(100.0, 0.0),
+            size: LogicalSize::new(width, height),
         }
     }
 
-    /// The scale changes no size in points, and both windows leave a tenth of the screen on each side.
     #[gtest]
-    fn both_windows_fit_on_the_screen() {
+    fn the_viewer_is_as_large_as_the_screen_allows() {
         for (screen, width, height) in [
-            (screen(6144, 3456, 2.0), 1600, 900),
-            (screen(3840, 2160, 2.0), 1212, 682),
-            (screen(1920, 1080, 1.0), 1212, 682),
-            (screen(1366, 768, 1.0), 769, 432),
+            (screen(3072.0, 1728.0), 1600, 900),
+            (screen(1920.0, 1080.0), 1212, 682),
+            (screen(1366.0, 768.0), 769, 432),
+            // Beside the side window it would be tiny here.
+            (screen(540.0, 960.0), 432, 243),
         ] {
-            let viewer = screen.viewer();
+            let [viewer, _] = screen.windows();
             expect_that!(viewer.cast::<u32>(), eq(LogicalSize::new(width, height)));
-            let room = screen.room();
-            expect_that!(
-                viewer.width + side::GAP + side::SIZE.width,
-                le(room.width + 0.001)
-            );
-            expect_that!(screen.side().height, le(room.height));
         }
     }
 
     #[gtest]
-    fn a_window_is_in_the_middle_of_its_own_screen() {
-        let middle = screen(3840, 2160, 2.0).middle(LogicalSize::new(340.0, 480.0));
-        expect_that!(middle, eq(PhysicalPosition::new(1680, 600)));
+    fn both_windows_are_in_the_middle_as_a_pair() {
+        let place = screen(1920.0, 1080.0).place_of_viewer();
+        expect_that!(place.x, near(100.0 + 192.0, 0.01));
+        expect_that!(place.y, near(108.0, 0.01));
     }
 }

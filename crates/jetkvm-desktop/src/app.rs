@@ -57,7 +57,6 @@ use crate::network::Inquiry;
 use crate::notices::{Message, Notices};
 use crate::passes::Passes;
 use crate::pipeline::{DecoderOutput, Fate, PictureReport, ReadyFrame};
-use crate::placement::Screen;
 use crate::press::{KeyboardId, Press, Shortcuts};
 use crate::prompts::AtTop;
 use crate::question::{Dialog, Gate, Outcome, Password, Question, Work};
@@ -78,7 +77,9 @@ use crate::touch::{self, Touches};
 use crate::tv::Tv;
 use crate::unfinished::Unfinished;
 use crate::ways::{ByWay, Preference, Way};
-use crate::{Hardware, Playback, Preferences, UserEvent, WindowProxy, graphics, prompts};
+use crate::{
+    Hardware, Playback, Preferences, UserEvent, WindowProxy, graphics, placement, prompts,
+};
 
 /// How long a redraw that has to wait for the GPU lets pass before it looks again.
 const GPU_POLL_INTERVAL: Duration = Duration::from_millis(1);
@@ -295,8 +296,6 @@ pub struct Windows {
     keys: Keys,
     viewer: Option<Still>,
     side: Side,
-    /// The screen of the last window, where the next one opens.
-    pub screen: Option<Screen>,
 }
 
 #[derive(Default)]
@@ -1364,7 +1363,6 @@ impl App {
     pub fn leave(mut self) -> (Left, Tasks) {
         // Nothing that is said from now on goes there.
         self.microphone.withdraw();
-        let screen = self.screen();
         self.notices.finish_drop(&mut self.transfers);
         let unfinished = Unfinished {
             name: self.computers.title().to_owned(),
@@ -1393,7 +1391,6 @@ impl App {
                 viewer,
                 side: side.map_or(Side::Closed, Side::Open),
                 keys: self.keys,
-                screen,
             },
             tv: Some(tv),
             unfinished,
@@ -3252,11 +3249,6 @@ impl App {
         due.into_iter().flatten().min()
     }
 
-    /// Returns the screen that shows the viewer.
-    pub fn screen(&self) -> Option<Screen> {
-        Screen::of(&self.view.as_ref()?.window)
-    }
-
     /// Opens the window unless it is open, or takes over the `last` ones, and starts to connect.
     pub fn open(
         &mut self,
@@ -3266,12 +3258,7 @@ impl App {
         if self.view.is_some() {
             return Ok(());
         }
-        let Windows {
-            viewer,
-            side,
-            keys,
-            screen,
-        } = last;
+        let Windows { viewer, side, keys } = last;
         self.keys = keys;
         let (window, shape, facts) = if let Some(last) = viewer {
             // Its surface goes at the end of this block, as a window has one at a time.
@@ -3286,11 +3273,8 @@ impl App {
             window.set_cursor_visible(true);
             (window, shape, facts)
         } else {
-            let mut attributes = Window::default_attributes().with_title(self.computers.title());
-            if let Some(screen) = Screen::next(event_loop, screen) {
-                attributes = screen.center_viewer(attributes);
-            }
-            let window = event_loop.create_window(attributes)?;
+            let attributes = Window::default_attributes().with_title(self.computers.title());
+            let window = event_loop.create_window(placement::viewer(event_loop, attributes))?;
             let size = window.inner_size();
             (Arc::new(window), Shape::Opening(size), Facts::new(size))
         };

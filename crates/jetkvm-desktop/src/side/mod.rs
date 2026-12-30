@@ -40,7 +40,7 @@ use crate::clipboard::LocalClipboard;
 use crate::drawing::{Drawing, Gate};
 use crate::graphics::{self, Devices, Role};
 use crate::native::{self, Facts};
-use crate::placement::Screen;
+use crate::placement;
 
 /// What the window is called, also in the menu bar and where the viewer offers it.
 pub const TITLE: &str = "Controls";
@@ -83,7 +83,7 @@ impl SideWindow {
     ) -> eyre::Result<Self> {
         let mut attributes = Window::default_attributes()
             .with_title(TITLE)
-            .with_inner_size(Screen::of(viewer).map_or(SIZE, Screen::side))
+            .with_inner_size(placement::side_window(viewer))
             .with_min_inner_size(LEAST_SIZE)
             // The viewer keeps the keyboard.
             .with_active(false);
