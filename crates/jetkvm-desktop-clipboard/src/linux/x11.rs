@@ -18,7 +18,7 @@ use x11rb::wrapper::ConnectionExt as _;
 use x11rb::{COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, CURRENT_TIME, NONE};
 
 use super::{FILES, MARK, PATIENCE, PNG, Watch, desktop};
-use crate::{Error, Held, LARGEST_PNG, Reading, classify, if_there};
+use crate::{CapturedPicture, Error, Held, LARGEST_PNG, Reading, classify, if_there};
 
 pub fn read(
     clipboard: &mut arboard::Clipboard,
@@ -46,7 +46,11 @@ pub fn read(
     if held == Held::Other {
         let target = owner.atom(PNG)?;
         if types.contains(&target) && !types.contains(&owner.atom(FILES)?) {
-            held = read.picture(|| owner.read_bytes(target, LARGEST_PNG))?;
+            held = read.picture(|| {
+                owner
+                    .read_bytes(target, LARGEST_PNG)
+                    .map(CapturedPicture::png)
+            })?;
         }
     }
     owner.check_unchanged()?;

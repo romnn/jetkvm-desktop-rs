@@ -1,14 +1,17 @@
-//! The viewer shares clipboard text and transfers files through OS Services.
+//! The viewer shares the clipboard and transfers files through OS Services.
 //!
-//! Text goes to the target while the viewer has focus and comes back when it loses focus.
+//! Clipboard content goes to the target while the viewer has focus and comes back when it loses focus.
 //! Files move only when the user drops them on the viewer or chooses Paste here.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fluent_uri::Uri;
+use jetkvm_desktop_client::discovery::Kind;
+use jetkvm_desktop_client::download;
 use jetkvm_desktop_client::guest::{self, ClipboardStatus, FileDropError, Progress, VideoRate};
 use jetkvm_desktop_client::hid::KeyUsage;
 use jetkvm_desktop_client::session::{CallError, Session};
@@ -331,6 +334,7 @@ struct PasteRequest {
     generation: u64,
     questions: Questions,
     shortcut: PasteShortcut,
+    count: u64,
     copy: oneshot::Receiver<Snapshot>,
     deadline: tokio::time::Instant,
     answer: oneshot::Sender<PasteResult>,
@@ -349,11 +353,13 @@ impl PasteRequest {
         if !questions.stand()
             && let Ok(slot) = pastes.try_reserve()
         {
+            let count = local.count();
             slot.send(Self {
                 generation: usage.borrow().generation,
                 questions,
                 shortcut,
-                copy: local.capture(deadline),
+                count,
+                copy: local.capture(count, deadline),
                 deadline,
                 answer,
             });
@@ -456,7 +462,7 @@ impl ClipboardSync {
 }
 
 /// One task orders clipboard transfers and releases each paste before considering another copy.
-async fn share_clipboard<T: Clipboard + Clone + PartialEq>(
+async fn share_clipboard<T: Clipboard + Clone + PartialEq + Send + Sync + 'static>(
     local: Arc<Share<impl System>>,
     mut usage: watch::Receiver<Usage<T>>,
     mut pastes: mpsc::Receiver<PasteRequest>,
@@ -467,6 +473,7 @@ async fn share_clipboard<T: Clipboard + Clone + PartialEq>(
     let mut was_focused = false;
     let mut is_used = false;
     loop {
+        let mut finished = false;
         let request = tokio::select! {
             biased;
             request = pastes.recv() => {
@@ -476,10 +483,15 @@ async fn share_clipboard<T: Clipboard + Clone + PartialEq>(
             }
             changed = usage.changed() => if changed.is_err() { return } else { None },
             () = questions.changed() => None,
-            () = tokio::time::sleep(LOOK_INTERVAL), if is_used => {
+            () = tokio::time::sleep(LOOK_INTERVAL), if is_used || exchange.sending_picture() => {
                 if exchange.looked == Some(local.count()) {
                     continue;
                 }
+                None
+            }
+            result = exchange.picture_result(), if exchange.sending_picture() => {
+                exchange.picture_finished(result);
+                finished = true;
                 None
             }
         };
@@ -492,6 +504,15 @@ async fn share_clipboard<T: Clipboard + Clone + PartialEq>(
         let left = was_focused && !focused;
         was_focused = focused;
         let asks = questions.stand();
+        if exchange.sending_picture()
+            && (asks
+                || target != exchange.last
+                || allows.is_none()
+                || exchange.looked != Some(local.count()))
+        {
+            exchange.picture = None;
+            exchange.refused = Some(Message::NOT_PASTED_FAILED);
+        }
         is_used = focused
             && !asks
             && target.is_some()
@@ -518,22 +539,17 @@ async fn share_clipboard<T: Clipboard + Clone + PartialEq>(
         if focused {
             let moot = || usage.has_changed().unwrap_or(true) || questions.has_changed();
             if let Some(request) = request {
-                let result = exchange
-                    .paste(request.shortcut, request.copy, &mut target, || {
-                        moot() || request.answer.is_closed()
-                    })
+                exchange
+                    .answer_paste(request, &local, &mut target, moot)
                     .await;
-                if !moot() {
-                    let (released, wait) = oneshot::channel();
-                    if request.answer.send(result.map(|()| released)).is_ok() {
-                        let _ = tokio::time::timeout_at(deadline, wait).await;
-                    }
-                }
-            } else if is_used {
+            } else if is_used
+                && !finished
+                && !(exchange.sending_picture() && exchange.looked == Some(local.count()))
+            {
                 let copy = local.read().await;
-                let _ = exchange.begin(copy, &mut target, moot, false).await;
+                let _ = exchange.begin(copy, &local, &mut target, moot, false).await;
             }
-        } else if left {
+        } else if (left || finished) && !exchange.sending_picture() {
             let count = local.count();
             let (mut newer, mut asked) = (usage.clone(), questions.clone());
             tokio::select! {
@@ -566,12 +582,43 @@ impl Put {
     }
 }
 
+/// The target's clipboard can identify a picture by its change count.
+#[derive(PartialEq, Eq)]
+struct Remote {
+    held: Held,
+    count: Option<u64>,
+}
+
+impl Remote {
+    fn text(held: Held) -> Self {
+        Self { held, count: None }
+    }
+
+    fn same_copy(&self, other: &Self) -> bool {
+        self.held == other.held
+            && self
+                .count
+                .zip(other.count)
+                .is_none_or(|(here, there)| here == there)
+    }
+}
+
 /// The target's clipboard.
 trait Clipboard {
     /// Returns what it holds, or `None` when it cannot be read.
-    async fn read(&mut self) -> Option<Held>;
+    fn read(&mut self) -> impl Future<Output = Option<Remote>> + Send;
 
     async fn put(&mut self, plain: &str) -> Put;
+
+    fn shares_pictures(&self) -> bool;
+
+    async fn read_picture(&self, count: u64) -> Option<Vec<u8>>;
+
+    fn write_picture(
+        &self,
+        count: u64,
+        png: &[u8],
+    ) -> impl Future<Output = std::io::Result<Option<u64>>> + Send;
 }
 
 /// Each transfer has one deadline, including any read it needs before a write.
@@ -582,7 +629,7 @@ struct Target<T> {
 }
 
 impl<T: Clipboard> Target<T> {
-    async fn read(&mut self) -> Option<Held> {
+    async fn read(&mut self) -> Option<Remote> {
         if !self.allows.read || tokio::time::Instant::now() >= self.deadline {
             return None;
         }
@@ -603,22 +650,39 @@ impl<T: Clipboard> Target<T> {
 }
 
 impl Clipboard for Session {
-    async fn read(&mut self) -> Option<Held> {
+    async fn read(&mut self) -> Option<Remote> {
         let content = guest::clipboard_get(self)
             .await
             .inspect_err(|err| tracing::warn!(%err, "reading the computer's clipboard failed"))
             .ok()?;
-        match content.status {
-            ClipboardStatus::Empty if content.holds_nothing() => Some(Held::Nothing),
-            ClipboardStatus::Ok if content.truncated => Some(Held::TooLarge),
-            ClipboardStatus::Ok if !content.text.is_empty() => Some(Held::Text(content.text)),
-            ClipboardStatus::Ok | ClipboardStatus::Empty => Some(Held::Other),
-            ClipboardStatus::Denied => Some(Held::Withheld),
+        let count = content.count.filter(|_| self.shares_pictures());
+        let held = match content.status {
+            ClipboardStatus::Empty if content.holds_nothing() => Held::Nothing,
+            ClipboardStatus::Ok if content.truncated => Held::TooLarge,
+            ClipboardStatus::Ok if !content.text.is_empty() => Held::Text(content.text),
+            ClipboardStatus::Ok | ClipboardStatus::Empty if content.picture && count.is_some() => {
+                Held::Picture
+            }
+            ClipboardStatus::Ok | ClipboardStatus::Empty => Held::Other,
+            ClipboardStatus::Denied => Held::Withheld,
             status => {
                 tracing::debug!(?status, "no clipboard text");
-                None
+                return None;
             }
-        }
+        };
+        Some(Remote { held, count })
+    }
+
+    fn shares_pictures(&self) -> bool {
+        self.kind() == Kind::Computer && !self.is_this_computer()
+    }
+
+    async fn read_picture(&self, count: u64) -> Option<Vec<u8>> {
+        download::read_picture(self, count).await.ok()
+    }
+
+    async fn write_picture(&self, count: u64, png: &[u8]) -> std::io::Result<Option<u64>> {
+        download::write_picture(self, count, png).await
     }
 
     async fn put(&mut self, plain: &str) -> Put {
@@ -635,12 +699,24 @@ impl Clipboard for Session {
     }
 }
 
+// A failed transfer keeps the snapshot from before the write so a later copy can still win.
+type UploadResult = Result<Remote, Option<Remote>>;
+type Upload = Pin<Box<dyn Future<Output = UploadResult> + Send>>;
+
+enum PictureUpload {
+    Sending(Upload),
+    Ready,
+    Failed,
+    Unsupported,
+}
+
 /// What the exchanges so far left on the two clipboards.
 struct Exchange<T> {
     /// The local copy we accounted for, with any secret left out.
     here: Held,
     /// What the target held before the user copied there.
-    before: Option<Held>,
+    before: Option<Remote>,
+    picture: Option<PictureUpload>,
     /// The local change count at the last read or write.
     looked: Option<u64>,
     last: Option<T>,
@@ -649,11 +725,12 @@ struct Exchange<T> {
     problem: Option<Problem>,
 }
 
-impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
+impl<T: Clipboard + Clone + PartialEq + Send + Sync + 'static> Exchange<T> {
     fn new() -> Self {
         Self {
             here: Held::Unknown,
             before: None,
+            picture: None,
             looked: None,
             last: None,
             refused: None,
@@ -661,10 +738,65 @@ impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
         }
     }
 
+    fn sending_picture(&self) -> bool {
+        matches!(self.picture, Some(PictureUpload::Sending(_)))
+    }
+
+    async fn picture_result(&mut self) -> UploadResult {
+        match &mut self.picture {
+            Some(PictureUpload::Sending(upload)) => upload.await,
+            _ => std::future::pending().await,
+        }
+    }
+
+    fn picture_finished(&mut self, result: UploadResult) {
+        self.picture = Some(match result {
+            Ok(there) => {
+                self.before = Some(there);
+                PictureUpload::Ready
+            }
+            Err(before) => {
+                let unsupported = before.as_ref().is_some_and(|before| before.count.is_none());
+                self.before = before;
+                if unsupported {
+                    self.refused = Some(Message::NOT_PASTED_KIND);
+                    PictureUpload::Unsupported
+                } else {
+                    self.refused = Some(Message::NOT_PASTED_FAILED);
+                    PictureUpload::Failed
+                }
+            }
+        });
+    }
+
+    async fn answer_paste(
+        &mut self,
+        request: PasteRequest,
+        local: &Arc<Share<impl System>>,
+        target: &mut Target<T>,
+        moot: impl Fn() -> bool,
+    ) {
+        let result = if self.sending_picture() && self.looked == Some(request.count) {
+            Err(Message::NOT_PASTED_PICTURE)
+        } else {
+            self.paste(request.shortcut, request.copy, local, target, || {
+                moot() || request.answer.is_closed()
+            })
+            .await
+        };
+        if !moot() {
+            let (released, wait) = oneshot::channel();
+            if request.answer.send(result.map(|()| released)).is_ok() {
+                let _ = tokio::time::timeout_at(request.deadline, wait).await;
+            }
+        }
+    }
+
     async fn paste(
         &mut self,
         shortcut: PasteShortcut,
         copy: oneshot::Receiver<Snapshot>,
+        local: &Arc<Share<impl System>>,
         target: &mut Target<T>,
         moot: impl Fn() -> bool,
     ) -> Result<(), Message> {
@@ -678,17 +810,25 @@ impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
         if copy.held != Held::Missing
             && shortcut == PasteShortcut::ShiftInsert
             && target.allows.os != GuestOs::Windows
-            && !target.allows.primary
         {
-            return Err(Message::NOT_PASTED_PRIMARY);
+            if matches!(copy.held, Held::Picture | Held::ReceivedPicture)
+                && target.session.shares_pictures()
+            {
+                let _ = self.begin(copy, local, target, moot, false).await;
+                return Err(Message::NOT_PASTED_PRIMARY);
+            }
+            if !target.allows.primary {
+                return Err(Message::NOT_PASTED_PRIMARY);
+            }
         }
-        self.begin(copy, target, moot, true).await
+        self.begin(copy, local, target, moot, true).await
     }
 
     /// Shares a local copy and decides whether a paste may follow it.
     async fn begin(
         &mut self,
         Snapshot { count, held }: Snapshot,
+        local: &Arc<Share<impl System>>,
         target: &mut Target<T>,
         moot: impl Fn() -> bool,
         requested: bool,
@@ -701,16 +841,23 @@ impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
             Held::Secret(content) => (Held::Withheld, Some(content)),
             held => (held, None),
         };
-        let new_copy = self.looked.replace(count) != Some(count) || self.here != here;
-        let new_session = self.last.as_ref() != Some(&target.session);
+        let copied = self.looked.replace(count) != Some(count);
+        let new_copy = copied || self.here != here;
         self.here = here;
+        if self.here == Held::Picture && target.session.shares_pictures() {
+            return self
+                .share_picture(count, copied, requested, local, target)
+                .await;
+        }
+        let new_session = self.last.as_ref() != Some(&target.session);
         if new_copy {
+            self.picture = None;
             self.before = None;
             self.problem = None;
             self.refused = match &self.here {
                 Held::Text(text) => match target.put(text).await {
                     Put::Taken => {
-                        self.before = Some(self.here.clone());
+                        self.before = Some(Remote::text(self.here.clone()));
                         None
                     }
                     Put::TooLong => {
@@ -735,13 +882,13 @@ impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
                     }
                     Some(Message::NOT_PASTED_PASSWORD)
                 }
-                Held::Other => Some(Message::NOT_PASTED_KIND),
+                Held::Other | Held::Picture => Some(Message::NOT_PASTED_KIND),
                 Held::Kept => Some(Message::NOT_PASTED_PRIVATE),
                 Held::Missing => {
                     self.problem = Some(NO_CLIPBOARD_HERE);
                     None
                 }
-                Held::Nothing | Held::Unknown => None,
+                Held::Nothing | Held::Unknown | Held::ReceivedPicture => None,
             };
         }
 
@@ -752,23 +899,8 @@ impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
         let restart = new_session && !new_copy && self.refused.is_none();
         let check_newer = requested && self.refused.is_some() && self.before.is_some();
         if self.before.is_none() || restart || check_newer {
-            let there = target.read().await;
-            if (requested || restart) && target.allows.read && there.is_none() {
-                return Err(Message::NOT_PASTED_FAILED);
-            }
-            if restart
-                && there == Some(Held::Nothing)
-                && let Held::Text(content) = &self.here
-                && !moot()
-            {
-                target.put(content).await.pasted()?;
-                self.before = Some(self.here.clone());
-            } else if check_newer && there.is_some() && self.before != there {
-                // A newer copy on the target wins even when the last local one was withheld.
-                self.refused = None;
-            } else if self.before.is_none() {
-                self.before = there;
-            }
+            self.remember_target(target, restart, check_newer, requested, &moot)
+                .await?;
         }
         // A failed restart write still needs the empty clipboard check on the next paste.
         if new_session {
@@ -780,13 +912,113 @@ impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
                 && target.allows.os != GuestOs::Unknown
             {
                 target.put(&content).await.pasted()?;
-                self.before = Some(Held::Text(content));
+                self.before = Some(Remote::text(Held::Text(content)));
                 self.refused = None;
             } else if let Some(message) = self.refused.take() {
                 return Err(message);
             }
         }
         Ok(())
+    }
+
+    async fn remember_target(
+        &mut self,
+        target: &mut Target<T>,
+        restart: bool,
+        check_newer: bool,
+        requested: bool,
+        moot: impl Fn() -> bool,
+    ) -> Result<(), Message> {
+        let there = target.read().await;
+        if (requested || restart) && target.allows.read && there.is_none() {
+            return Err(Message::NOT_PASTED_FAILED);
+        }
+        if restart
+            && there
+                .as_ref()
+                .is_some_and(|there| there.held == Held::Nothing)
+            && let Held::Text(content) = &self.here
+            && !moot()
+        {
+            target.put(content).await.pasted()?;
+            self.before = Some(Remote::text(self.here.clone()));
+        } else if check_newer
+            && there
+                .as_ref()
+                .zip(self.before.as_ref())
+                .is_some_and(|(there, before)| !there.same_copy(before))
+        {
+            // A newer copy on the target wins even when the last local one was withheld.
+            self.refused = None;
+        } else if self.before.is_none() {
+            self.before = there;
+        }
+        Ok(())
+    }
+
+    async fn share_picture(
+        &mut self,
+        count: u64,
+        copied: bool,
+        requested: bool,
+        local: &Arc<Share<impl System>>,
+        target: &mut Target<T>,
+    ) -> Result<(), Message> {
+        if copied || self.last.as_ref() != Some(&target.session) || self.picture.is_none() {
+            let local = Arc::clone(local);
+            let mut remote = Target {
+                session: target.session.clone(),
+                allows: target.allows,
+                deadline: tokio::time::Instant::now() + PASTE_PATIENCE,
+            };
+            let previous = self.before.take().filter(|_| !copied);
+            let ready = matches!(self.picture, Some(PictureUpload::Ready));
+            self.refused = None;
+            self.problem = None;
+            self.last = Some(target.session.clone());
+            self.picture = Some(PictureUpload::Sending(Box::pin(async move {
+                let Some(before) = remote.read().await else {
+                    return Err(previous);
+                };
+                if !copied && before.held != Held::Nothing {
+                    // Reconnecting alone cannot make a failed upload safe to paste.
+                    if ready || previous.is_some_and(|old| !before.same_copy(&old)) {
+                        return Ok(before);
+                    }
+                    return Err(Some(before));
+                }
+                if let Some(expected) = before.count
+                    && remote.allows.write
+                    && let Some(png) = local.picture(count).await
+                    && let Ok(Some(written)) = remote.session.write_picture(expected, &png).await
+                {
+                    return Ok(Remote {
+                        held: Held::Picture,
+                        count: Some(written),
+                    });
+                }
+                Err(Some(before))
+            })));
+        }
+        match self.picture {
+            Some(PictureUpload::Sending(_)) => Err(Message::NOT_PASTED_PICTURE),
+            Some(PictureUpload::Failed) if requested => {
+                if self.refused.is_some() && self.before.is_some() {
+                    self.remember_target(target, false, true, true, || false)
+                        .await?;
+                }
+                self.refused.clone().map_or(Ok(()), Err)
+            }
+            Some(PictureUpload::Unsupported) if requested => {
+                self.refused.take().map_or(Ok(()), Err)
+            }
+            _ => {
+                if !requested && self.before.is_none() {
+                    self.before = target.read().await;
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Fetch what changed there on focus loss unless a newer copy here would be overwritten.
@@ -796,9 +1028,37 @@ impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
         };
         match target.read().await {
             None => return,
-            Some(Held::TooLarge) => self.problem = Some(TOO_LONG_THERE),
-            Some(held) if held == *before || held == self.here => {}
-            Some(Held::Text(content)) => {
+            Some(Remote {
+                held: Held::TooLarge,
+                ..
+            }) => self.problem = Some(TOO_LONG_THERE),
+            Some(there)
+                if there.same_copy(before)
+                    || (there.held == self.here && there.held != Held::Picture) => {}
+            Some(Remote {
+                held: Held::Picture,
+                count: Some(remote),
+            }) => {
+                let png = tokio::select! {
+                    biased;
+                    () = local.changed_since(count) => None,
+                    png = target.session.read_picture(remote) => png,
+                };
+                if let Some(png) = png
+                    && let Ok(Some(written)) = local.put_picture(png, count).await
+                {
+                    self.looked = Some(written);
+                    self.here = Held::ReceivedPicture;
+                    self.picture = None;
+                    self.last = Some(target.session.clone());
+                    self.refused = None;
+                    self.problem = None;
+                }
+            }
+            Some(Remote {
+                held: Held::Text(content),
+                ..
+            }) => {
                 match local.put(&content, count).await {
                     Ok(Some(written)) => self.looked = Some(written),
                     Ok(None) => return,
@@ -809,12 +1069,15 @@ impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
                     }
                 }
                 self.here = Held::Text(content);
+                self.picture = None;
                 self.refused = None;
                 self.problem = None;
             }
             Some(_) => {}
         }
-        self.before = None;
+        if !matches!(self.picture, Some(PictureUpload::Failed)) {
+            self.before = None;
+        }
     }
 }
 
@@ -1185,6 +1448,10 @@ mod tests {
         slow: Arc<tokio::sync::Mutex<()>>,
         /// The number of its session.
         session: u32,
+        direct: bool,
+        png: Arc<Mutex<Option<Vec<u8>>>>,
+        transfer: Arc<tokio::sync::Mutex<()>>,
+        transferring: Arc<tokio::sync::Notify>,
     }
 
     impl PartialEq for Text {
@@ -1203,13 +1470,26 @@ mod tests {
                 limit: usize::MAX,
                 slow: Arc::default(),
                 session: 0,
+                direct: false,
+                png: Arc::default(),
+                transfer: Arc::default(),
+                transferring: Arc::default(),
             }
         }
 
         fn copy(&self, text: &str) {
+            *self.png.lock() = None;
             *self.content.lock() = Some(text.into());
             self.nothing.store(false, Ordering::Relaxed);
             self.secret.store(false, Ordering::Relaxed);
+            self.copies.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn copy_image(&self, bytes: &[u8], secret: bool) {
+            *self.content.lock() = Some(String::new());
+            *self.png.lock() = Some(bytes.to_vec());
+            self.nothing.store(false, Ordering::Relaxed);
+            self.secret.store(secret, Ordering::Relaxed);
             self.copies.fetch_add(1, Ordering::Relaxed);
         }
 
@@ -1235,6 +1515,13 @@ mod tests {
         fn get(&self) -> Option<String> {
             self.content.lock().clone()
         }
+
+        fn picture_at(&self, count: u64) -> Option<Vec<u8>> {
+            if self.copies.load(Ordering::Relaxed) != count || self.secret.load(Ordering::Relaxed) {
+                return None;
+            }
+            self.png.lock().clone()
+        }
     }
 
     /// As this computer's clipboard.
@@ -1247,6 +1534,13 @@ mod tests {
         async fn read(&mut self, secrets: bool) -> Result<Held, Error> {
             let _answered = self.slow.lock().await;
             let is_secret = self.secret.load(Ordering::Relaxed);
+            if self.png.lock().is_some() {
+                return Ok(if is_secret {
+                    Held::Withheld
+                } else {
+                    Held::Picture
+                });
+            }
             let held = self.get().map(|text| match (Self::held(text), is_secret) {
                 (Held::Text(content), true) if secrets => Held::Secret(content),
                 (_, true) => Held::Withheld,
@@ -1259,22 +1553,72 @@ mod tests {
             self.copy(plain);
             Ok(())
         }
+
+        type Decoded = Vec<u8>;
+
+        fn picture_reader(
+            &self,
+        ) -> impl FnOnce(u64) -> Result<Option<Vec<u8>>, Error> + Send + 'static {
+            let text = self.clone();
+            move |count| {
+                text.transferring.notify_one();
+                let _reading = text.transfer.blocking_lock();
+                Ok(text.picture_at(count))
+            }
+        }
+
+        fn decode_picture(png: Vec<u8>) -> Result<Self::Decoded, Error> {
+            Ok(png)
+        }
+
+        fn put_picture(&mut self, png: Vec<u8>, count: u64) -> Result<Option<u64>, Error> {
+            if self.copies.load(Ordering::Relaxed) != count {
+                return Ok(None);
+            }
+            self.copy_image(&png, false);
+            Ok(Some(count + 1))
+        }
     }
 
     /// As the target's.
     impl Clipboard for Text {
-        async fn read(&mut self) -> Option<Held> {
+        async fn read(&mut self) -> Option<Remote> {
             let _answered = self.slow.lock().await;
             let is_empty = self.nothing.load(Ordering::Relaxed);
+            let count = self.direct.then(|| self.copies.load(Ordering::Relaxed));
             self.get().map(|text| {
-                if is_empty {
+                let held = if self.png.lock().is_some() && self.secret.load(Ordering::Relaxed) {
+                    Held::Withheld
+                } else if self.png.lock().is_some() {
+                    Held::Picture
+                } else if is_empty {
                     Held::Nothing
                 } else if text.len() > self.limit {
                     Held::TooLarge
                 } else {
                     Self::held(text)
-                }
+                };
+                Remote { held, count }
             })
+        }
+
+        fn shares_pictures(&self) -> bool {
+            self.direct
+        }
+
+        async fn read_picture(&self, count: u64) -> Option<Vec<u8>> {
+            self.transferring.notify_one();
+            let _waiting = self.transfer.lock().await;
+            self.picture_at(count)
+        }
+
+        async fn write_picture(&self, count: u64, png: &[u8]) -> std::io::Result<Option<u64>> {
+            self.transferring.notify_one();
+            let _waiting = self.transfer.lock().await;
+            if png.len() > self.limit {
+                return Err(std::io::Error::other("picture is too large"));
+            }
+            Ok(self.clone().put_picture(png.to_vec(), count).ok().flatten())
         }
 
         async fn put(&mut self, plain: &str) -> Put {
@@ -1639,6 +1983,180 @@ mod tests {
                 "{state:?}"
             );
         }
+    }
+
+    async fn until(mut done: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_picture_crosses_in_both_directions_without_coming_back() {
+        let mut shared = Shared::new("here", "there");
+        shared.target.direct = true;
+        let upload = shared.target.transfer.lock().await;
+        shared.local.copy_image(b"first", false);
+        shared.set(true, true).await;
+        assert_eq!(shared.paste().await, Some(Message::NOT_PASTED_PICTURE));
+        drop(upload);
+        until(|| shared.target.png.lock().as_deref() == Some(b"first")).await;
+        assert_eq!(shared.paste().await, None);
+
+        shared.target.copy_image(b"second", false);
+        shared.set(false, true).await;
+        until(|| shared.local.png.lock().as_deref() == Some(b"second")).await;
+        let remote = shared.target.copies.load(Ordering::Relaxed);
+        shared.set(true, true).await;
+        assert_eq!(shared.paste().await, None);
+        assert_eq!(shared.target.copies.load(Ordering::Relaxed), remote);
+    }
+
+    #[tokio::test]
+    async fn a_new_target_copy_can_be_pasted_after_a_picture_upload_fails() {
+        let local = Shared::new("", "old");
+        local.local.copy_image(b"oversized", false);
+        let mut target = Target {
+            session: Text {
+                direct: true,
+                limit: 3,
+                ..local.target.clone()
+            },
+            allows: ALLOWS,
+            deadline: tokio::time::Instant::now() + PASTE_PATIENCE,
+        };
+        let mut exchange = Exchange::new();
+        let copy = || Snapshot {
+            count: local.share.count(),
+            held: Held::Picture,
+        };
+        // A reconnect alone cannot make the old text safe to paste.
+        for session in [0, 1] {
+            target.session.session = session;
+            assert_eq!(
+                exchange
+                    .begin(copy(), &local.share, &mut target, || false, false)
+                    .await,
+                Err(Message::NOT_PASTED_PICTURE)
+            );
+            let result = exchange.picture_result().await;
+            exchange.picture_finished(result);
+            assert_eq!(
+                exchange
+                    .begin(copy(), &local.share, &mut target, || false, true)
+                    .await,
+                Err(Message::NOT_PASTED_FAILED)
+            );
+        }
+        // Copying that very same text again changes its count.
+        target.session.copy("old");
+        assert_eq!(
+            exchange
+                .begin(copy(), &local.share, &mut target, || false, true)
+                .await,
+            Ok(())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_preserves_a_target_copy_and_resends_to_an_empty_clipboard() {
+        let mut shared = Shared::new("here", "there");
+        shared.target.direct = true;
+        shared.local.copy_image(b"screenshot", false);
+        shared.set(true, true).await;
+        until(|| shared.target.png.lock().as_deref() == Some(b"screenshot")).await;
+        assert_eq!(shared.paste().await, None);
+
+        let upload = shared.target.transfer.lock().await;
+        shared.target.session += 1;
+        shared.target.copy("replacement");
+        shared.set(true, true).await;
+        assert_eq!(shared.paste().await, None);
+
+        shared.target.session += 1;
+        shared.target.direct = false;
+        shared.set(true, true).await;
+        shared.target.session += 1;
+        shared.target.direct = true;
+        shared.set(true, true).await;
+        assert_eq!(shared.paste().await, None);
+        assert_eq!(shared.target.get().as_deref(), Some("replacement"));
+        assert!(shared.target.png.lock().is_none());
+
+        shared.target.session += 1;
+        shared.target.empty();
+        shared.set(true, true).await;
+        assert_eq!(shared.paste().await, Some(Message::NOT_PASTED_PICTURE));
+        drop(upload);
+        until(|| shared.target.png.lock().as_deref() == Some(b"screenshot")).await;
+        assert_eq!(shared.paste().await, None);
+    }
+
+    #[tokio::test]
+    async fn a_text_paste_goes_through_while_the_viewer_is_fetching_picture_bytes() {
+        let mut shared = Shared::new("here", "there");
+        shared.target.direct = true;
+        let reading = shared.local.transfer.lock().await;
+        shared.local.copy_image(b"screenshot", false);
+        shared.set(true, true).await;
+        tokio::time::timeout(Duration::from_secs(3), shared.local.transferring.notified())
+            .await
+            .unwrap();
+
+        shared.local.copy("newer");
+        assert_eq!(shared.paste().await, None);
+        assert_eq!(shared.target.get().as_deref(), Some("newer"));
+        drop(reading);
+    }
+
+    #[tokio::test]
+    async fn a_marked_picture_stays_local_and_a_later_copy_wins() {
+        let mut shared = Shared::new("here", "there");
+        shared.target.direct = true;
+        shared.local.copy_image(b"secret", true);
+        shared.set(true, true).await;
+        assert_eq!(shared.paste().await, Some(Message::NOT_PASTED_PASSWORD));
+        assert!(shared.target.png.lock().is_none());
+
+        let upload = shared.target.transfer.lock().await;
+        shared.local.copy_image(b"old", false);
+        assert_eq!(shared.paste().await, Some(Message::NOT_PASTED_PICTURE));
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            shared.target.transferring.notified(),
+        )
+        .await
+        .unwrap();
+        shared.target.copy("newer");
+        drop(upload);
+        shared.set(false, true).await;
+        until(|| shared.local.get().as_deref() == Some("newer")).await;
+        assert_eq!(shared.target.get().as_deref(), Some("newer"));
+    }
+
+    #[tokio::test]
+    async fn a_new_local_copy_cancels_the_picture_coming_back() {
+        let mut shared = Shared::new("here", "there");
+        shared.target.direct = true;
+        shared.set(true, true).await;
+        let download = shared.target.transfer.lock().await;
+        shared.target.copy_image(b"old", false);
+        shared.set(false, true).await;
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            shared.target.transferring.notified(),
+        )
+        .await
+        .unwrap();
+        shared.local.copy("newer");
+        drop(download);
+        shared.settle().await;
+        assert!(shared.local.png.lock().is_none());
+        assert_eq!(shared.local.get().as_deref(), Some("newer"));
     }
 
     /// The local text goes to a target that comes up while the viewer has the focus, and none of
@@ -2041,12 +2559,14 @@ mod tests {
             exchange.looked = Some(1);
             // It is looked at before the question, and again after the answer.
             let ended = Cell::new(!asks);
+            let local = Shared::new("here", "");
             let _ = exchange
                 .begin(
                     Snapshot {
                         count: 1,
                         held: Text::held("here".into()),
                     },
+                    &local.share,
                     &mut target,
                     || ended.replace(true),
                     false,
@@ -2055,7 +2575,13 @@ mod tests {
             assert_that!(target.session.get(), some(eq("")));
             let held = Text::held("here".into());
             let _ = exchange
-                .begin(Snapshot { count: 1, held }, &mut target, || false, false)
+                .begin(
+                    Snapshot { count: 1, held },
+                    &local.share,
+                    &mut target,
+                    || false,
+                    false,
+                )
                 .await;
             assert_that!(target.session.get(), some(eq(after)));
         }
@@ -2110,7 +2636,7 @@ mod tests {
         let _slow = shared.local.slow.lock().await;
         shared.set(true, true).await;
         let deadline = tokio::time::Instant::now() + PASTE_PATIENCE;
-        let mut copy = shared.share.capture(deadline);
+        let mut copy = shared.share.capture(shared.share.count(), deadline);
         shared.settle().await;
         tokio::time::advance(PASTE_PATIENCE).await;
         shared.settle().await;
@@ -2130,13 +2656,16 @@ mod tests {
             deadline: tokio::time::Instant::now() + PASTE_PATIENCE,
         };
         let _slow = target.session.slow.clone().lock_owned().await;
+        let local = Shared::new("here", "");
         for shortcut in [PasteShortcut::ControlV, PasteShortcut::ShiftInsert] {
             let (send, copy) = oneshot::channel();
             let _ = send.send(Snapshot {
                 count: 0,
                 held: Held::Missing,
             });
-            let result = exchange.paste(shortcut, copy, &mut target, || false).await;
+            let result = exchange
+                .paste(shortcut, copy, &local.share, &mut target, || false)
+                .await;
             assert_that!(result.is_ok(), eq(true));
         }
         assert_that!(exchange.problem, some(eq(&NO_CLIPBOARD_HERE)));

@@ -3,7 +3,9 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use jetkvm_desktop_clipboard::{Changes, Clipboard, Error, Held as Read};
+use jetkvm_desktop_clipboard::{
+    CapturedPicture, Changes, Clipboard, DecodedPicture, Error, Held as Read,
+};
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex, oneshot, watch};
 use tokio::task::block_in_place;
@@ -12,7 +14,7 @@ use tokio::time::{Instant, timeout_at};
 pub use fields::Pastes;
 
 /// Retry a busy clipboard, but leave a different copy for the next read.
-const RETRIES: usize = 3;
+const RETRIES: u32 = 3;
 const RETRY: Duration = Duration::from_millis(30);
 
 /// What a clipboard says it holds.
@@ -22,6 +24,10 @@ pub enum Held {
     Nothing,
     /// Something that is not shared, such as files.
     Other,
+    /// An unmarked picture at the snapshot's count.
+    Picture,
+    /// A picture received from another computer.
+    ReceivedPicture,
     /// The two clipboard calls carry only plain text.
     Text(String),
     /// A marked password that the user allows a paste shortcut to send.
@@ -48,6 +54,16 @@ pub trait System: Send + 'static {
 
     /// Puts `content` there.
     fn put(&mut self, content: &str) -> Result<(), Error>;
+
+    type Decoded: Send;
+
+    /// Fetches picture bytes independently so text can be read while the picture owner responds.
+    fn picture_reader(&self)
+    -> impl FnOnce(u64) -> Result<Option<Vec<u8>>, Error> + Send + 'static;
+
+    fn decode_picture(png: Vec<u8>) -> Result<Self::Decoded, Error>;
+
+    fn put_picture(&mut self, picture: Self::Decoded, count: u64) -> Result<Option<u64>, Error>;
 }
 
 /// The owner of this computer's clipboard, whichever computer the viewer is for.
@@ -65,6 +81,13 @@ pub struct LocalClipboard<S = Desktop> {
 struct Kept<S> {
     system: S,
     content: Option<String>,
+    picture: Option<(u64, PictureOrigin)>,
+}
+
+#[derive(Clone, Copy)]
+enum PictureOrigin {
+    Prompt,
+    Remote,
 }
 
 /// What the next look at the clipboard has to know.
@@ -121,6 +144,7 @@ impl<S: System> LocalClipboard<S> {
         let kept = Kept {
             system,
             content: None,
+            picture: None,
         };
         Self {
             count: kept.system.counter(),
@@ -160,12 +184,16 @@ impl<S: System> LocalClipboard<S> {
     async fn read(&self, secrets: bool) -> Snapshot {
         let mut kept = self.kept.lock().await;
         let count = (self.count)();
-        let held = self.read_held(&mut kept, secrets).await;
+        let held = self.read_held(&mut kept, count, secrets).await;
         Snapshot { count, held }
     }
 
-    async fn read_held(&self, kept: &mut Kept<S>, secrets: bool) -> Held {
-        let Notes { keeps, count, .. } = *self.notes.borrow();
+    async fn read_held(&self, kept: &mut Kept<S>, copy: u64, secrets: bool) -> Held {
+        let Notes {
+            keeps,
+            count,
+            questions,
+        } = *self.notes.borrow();
         let read_secrets = secrets || keeps != Keeps::Before;
         let read = kept.system.read(read_secrets).await;
         let held = read.unwrap_or_else(|err| {
@@ -181,13 +209,30 @@ impl<S: System> LocalClipboard<S> {
             // The next look decides what stays here.
             Held::Unknown | Held::Missing => return held,
             Held::Text(content) | Held::Secret(content) => Some(content),
-            Held::Nothing | Held::Other | Held::Kept | Held::TooLarge | Held::Withheld => None,
+            Held::Nothing
+            | Held::Other
+            | Held::Picture
+            | Held::ReceivedPicture
+            | Held::Kept
+            | Held::TooLarge
+            | Held::Withheld => None,
         };
         let stays = match keeps {
             Keeps::Everything => true,
             Keeps::Secrets if matches!(held, Held::Secret(_)) => true,
             Keeps::Secrets | Keeps::Before => kept.content.as_ref() == content,
         };
+        let picture = if held == Held::Picture {
+            if keeps == Keeps::Everything || questions > 0 {
+                // The first read can open the desktop clipboard and establish its count.
+                Some(((self.count)(), PictureOrigin::Prompt))
+            } else {
+                kept.picture.filter(|(count, _)| *count == copy)
+            }
+        } else {
+            None
+        };
+        kept.picture = picture;
         kept.content = content.filter(|_| stays).cloned();
         self.notes.send_if_modified(|notes| {
             if notes.count == count {
@@ -197,6 +242,11 @@ impl<S: System> LocalClipboard<S> {
         });
         match held {
             Held::Text(_) | Held::Secret(_) if stays => Held::Kept,
+            Held::Picture => match picture.map(|(_, origin)| origin) {
+                Some(PictureOrigin::Prompt) => Held::Kept,
+                Some(PictureOrigin::Remote) => Held::ReceivedPicture,
+                None => Held::Picture,
+            },
             Held::Secret(_) if secrets => held,
             Held::Secret(_) => Held::Withheld,
             held => held,
@@ -238,9 +288,8 @@ impl<S: System> Share<S> {
     }
 
     /// Pin the copy at the key press and read it independently of outstanding transfers.
-    pub fn capture(&self, deadline: Instant) -> oneshot::Receiver<Snapshot> {
+    pub fn capture(&self, count: u64, deadline: Instant) -> oneshot::Receiver<Snapshot> {
         let (send, receive) = oneshot::channel();
-        let count = self.count();
         let clipboard = self.clipboard.clone();
         let secrets = self.secrets;
         self.clipboard.runtime.spawn(async move {
@@ -250,7 +299,7 @@ impl<S: System> Share<S> {
             if send.is_closed() || (clipboard.count)() != count {
                 return;
             }
-            let held = clipboard.read_held(&mut kept, secrets).await;
+            let held = clipboard.read_held(&mut kept, count, secrets).await;
             if (clipboard.count)() == count {
                 let _ = send.send(Snapshot { count, held });
             }
@@ -266,6 +315,48 @@ impl<S: System> Share<S> {
         }
         kept.system.put(content)?;
         Ok(Some(self.count()))
+    }
+
+    pub async fn picture(&self, count: u64) -> Option<Vec<u8>> {
+        let mut questions = self.questions();
+        let capture = {
+            let kept = self.clipboard.kept.lock().await;
+            if questions.stand() || kept.picture.is_some_and(|(copy, _)| copy == count) {
+                return None;
+            }
+            kept.system.picture_reader()
+        };
+        let current = Arc::clone(&self.clipboard.count);
+        tokio::task::spawn_blocking(move || {
+            let png = capture(count).ok()??;
+            (!questions.has_changed() && current() == count).then_some(png)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    pub async fn put_picture(&self, png: Vec<u8>, count: u64) -> Result<Option<u64>, Error> {
+        let mut questions = self.questions();
+        if questions.stand() {
+            return Ok(None);
+        }
+        let picture = tokio::task::spawn_blocking(|| S::decode_picture(png))
+            .await
+            .map_err(|_| Error::Changed)??;
+        let mut kept = self.clipboard.kept.lock().await;
+        if questions.has_changed() {
+            return Ok(None);
+        }
+        let written = kept.system.put_picture(picture, count)?;
+        kept.picture = written.map(|written| (written, PictureOrigin::Remote));
+        Ok(written)
+    }
+
+    pub async fn changed_since(&self, count: u64) {
+        while self.count() == count {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     pub fn count(&self) -> u64 {
@@ -343,7 +434,8 @@ impl System for Desktop {
             };
             return Ok(match held {
                 Read::Nothing => Held::Nothing,
-                Read::Other | Read::Picture => Held::Other,
+                Read::Other => Held::Other,
+                Read::Picture => Held::Picture,
                 Read::Text(plain) => Held::Text(plain),
                 Read::Secret(Some(plain)) => Held::Secret(plain),
                 Read::Secret(None) => Held::Withheld,
@@ -354,6 +446,46 @@ impl System for Desktop {
 
     fn put(&mut self, content: &str) -> Result<(), Error> {
         block_in_place(|| self.open()?.copy(content))
+    }
+
+    type Decoded = DecodedPicture;
+
+    fn picture_reader(
+        &self,
+    ) -> impl FnOnce(u64) -> Result<Option<Vec<u8>>, Error> + Send + 'static {
+        let changes = Arc::clone(&self.changes);
+        move |count| {
+            let changes = changes.get().ok_or(Error::Changed)?;
+            Clipboard::open()?
+                .capture_picture(changes, count)?
+                .map(CapturedPicture::into_png)
+                .transpose()
+        }
+    }
+
+    fn decode_picture(png: Vec<u8>) -> Result<Self::Decoded, Error> {
+        DecodedPicture::from_png(&png)
+    }
+
+    fn put_picture(&mut self, picture: Self::Decoded, count: u64) -> Result<Option<u64>, Error> {
+        block_in_place(|| {
+            self.open()?;
+            let changes = self.changes.get().ok_or(Error::Changed)?;
+            if changes.count() != count {
+                return Ok(None);
+            }
+            self.opened
+                .as_mut()
+                .ok_or(Error::Changed)?
+                .copy_picture(picture)?;
+            // Linux reports our write on the clipboard watcher's connection.
+            let until = std::time::Instant::now() + RETRY * RETRIES;
+            while changes.count() == count && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let written = changes.count();
+            Ok((written != count).then_some(written))
+        })
     }
 }
 

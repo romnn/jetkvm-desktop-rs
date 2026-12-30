@@ -11,7 +11,7 @@ use clipboard_win::{
 };
 use image::codecs::bmp::BmpDecoder;
 
-use crate::{Error, Held, Reading, classify, picture};
+use crate::{CapturedPicture, Error, Held, Reading, classify, picture};
 
 /// How often to try again, 5 ms apart, while another program has the clipboard open.
 const RETRIES: usize = 5;
@@ -74,10 +74,11 @@ impl Reader {
             let read = raw::get(format, &mut bytes).map_err(desktop)?;
             drop(open);
             bytes.truncate(read);
-            if is_png {
-                return Ok(bytes);
-            }
-            picture::encode(dib_decoder(bytes)?)
+            Ok(if is_png {
+                CapturedPicture::png(bytes)
+            } else {
+                CapturedPicture::native(bytes, |bytes| picture::encode(dib_decoder(bytes)?))
+            })
         })
     }
 

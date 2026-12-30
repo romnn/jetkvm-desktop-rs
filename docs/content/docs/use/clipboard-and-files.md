@@ -1,7 +1,7 @@
 ---
 title: Clipboard and files
 weight: 3
-description: "Share text, send files and bring back files and folders from the other computer."
+description: "Share text and screenshots, send files and bring back files and folders from the other computer."
 ---
 
 # Clipboard and files
@@ -26,13 +26,21 @@ An ordinary copy makes no announcement.
 > [!WARNING]
 > The viewer shares unmarked text automatically, including passwords that have no secret mark.
 
+### Screenshots
+
+On a direct connection, copy a screenshot here, then focus the viewer and paste on the other computer. To bring a screenshot back, copy it there and switch to a local window before pasting. Use the usual paste shortcut or menu. The viewer also sends a picture copied here while it already has focus.
+
+Pictures up to 12 MiB as PNG and up to 16,777,216 pixels can cross the clipboard. Marked pictures stay on the computer where you copied them. When a copy holds both plain text and a picture, the viewer shares the text.
+
+If a paste shortcut says **Not pasted** while the picture is on its way, try again. A menu or local application can still paste the previous contents until the picture arrives. On Linux, use the regular paste shortcut for pictures, since <kbd>Shift</kbd>+<kbd>Insert</kbd> can paste the primary selection.
+
 ### What is not shared
 
 - **Marked passwords** stay on the computer where you copied them.
   To send one from here, enable [`share-clipboard-passwords`]({{< ref "/docs/settings/reference.md#in-the-settings-file" >}}), copy it after the viewer shows the computer and press a paste shortcut in the viewer.
   Even with that setting, a marked password already on your clipboard when the viewer first shows a computer stays here.
-- **Text copied for the viewer itself,** such as a pairing code or the password of a JetKVM, stays here even when you switch computers.
-- **Pictures, files and formatting** stay on their own computer.
+- **Content copied for the viewer itself,** such as a pairing code or the password of a JetKVM, stays here even when you switch computers.
+- **Files and formatting** stay on their own computer.
   To bring back files, use [Paste here](#get-files-and-folders).
 - **Text longer than about 64 KB** stays where it is.
   The side window says why under **Settings**.

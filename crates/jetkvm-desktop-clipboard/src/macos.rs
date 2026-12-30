@@ -4,7 +4,7 @@ use objc2::rc::autoreleasepool;
 use objc2_app_kit::NSPasteboard;
 use objc2_foundation::NSString;
 
-use crate::{Error, Held, Reading, classify, if_there, picture};
+use crate::{CapturedPicture, Error, Held, Reading, classify, if_there, picture};
 
 /// The common secret mark and the one from 1Password, listed at <https://nspasteboard.org>.
 const MARKS: [&str; 2] = [
@@ -73,12 +73,14 @@ fn held(clipboard: &mut arboard::Clipboard, read: Reading<'_>) -> Result<Held, E
             let is_png = format == "public.png";
             picture::check_size(data.len(), is_png)?;
             let bytes = data.to_vec();
-            if is_png {
-                return Ok(bytes);
-            }
-            picture::encode(image::codecs::tiff::TiffDecoder::new(
-                std::io::Cursor::new(bytes),
-            )?)
+            Ok(if is_png {
+                CapturedPicture::png(bytes)
+            } else {
+                CapturedPicture::native(bytes, |bytes| {
+                    let tiff = image::codecs::tiff::TiffDecoder::new(std::io::Cursor::new(bytes))?;
+                    picture::encode(tiff)
+                })
+            })
         })?;
     }
     if pasteboard.changeCount() != before {

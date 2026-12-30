@@ -11,7 +11,7 @@ use wl_clipboard_rs::paste::{ClipboardType, Seat};
 use wl_clipboard_rs::watch::{ClipboardEvent, Watcher};
 
 use super::{FILES, MARK, PATIENCE, PNG, Watch, desktop};
-use crate::{Error, Held, LARGEST_PNG, LARGEST_TEXT, Reading, classify};
+use crate::{CapturedPicture, Error, Held, LARGEST_PNG, LARGEST_TEXT, Reading, classify};
 
 /// The types of a plain text, the best first.
 const PLAIN: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
@@ -55,7 +55,8 @@ fn read_offer<P: Read + AsFd>(
         && find(FILES).is_none()
         && let Some(format) = find(PNG)
     {
-        return read.picture(|| read_from(&mut receive(format)?, LARGEST_PNG));
+        return read
+            .picture(|| read_from(&mut receive(format)?, LARGEST_PNG).map(CapturedPicture::png));
     }
     Ok(held)
 }
@@ -202,10 +203,10 @@ mod tests {
 
         let picture = read_offer(&[PNG.into()], Reading::Held { secrets: false }, no_pipe)?;
         expect_that!(picture == Held::Picture, eq(true));
-        let mut bytes = Vec::new();
+        let mut captured = None;
         let marked = read_offer(
             &[PNG.into(), MARK.into()],
-            Reading::Picture(&mut bytes),
+            Reading::Picture(&mut captured),
             no_pipe,
         )?;
         expect_that!(marked == Held::Secret(None), eq(true));

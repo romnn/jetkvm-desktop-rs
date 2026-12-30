@@ -19,7 +19,7 @@ pub fn check_size(size: usize, png: bool) -> Result<(), Error> {
 
 pub enum Reading<'a> {
     Held { secrets: bool },
-    Picture(&'a mut Vec<u8>),
+    Picture(&'a mut Option<CapturedPicture>),
 }
 
 impl Reading<'_> {
@@ -27,12 +27,63 @@ impl Reading<'_> {
         matches!(self, Self::Held { secrets: true })
     }
 
-    pub fn picture(self, read: impl FnOnce() -> Result<Vec<u8>, Error>) -> Result<Held, Error> {
-        if let Self::Picture(png) = self {
-            *png = read()?;
-            check_png(png)?;
+    pub fn picture(
+        self,
+        read: impl FnOnce() -> Result<CapturedPicture, Error>,
+    ) -> Result<Held, Error> {
+        if let Self::Picture(picture) = self {
+            *picture = Some(read()?);
         }
         Ok(Held::Picture)
+    }
+}
+
+/// Picture bytes captured while the clipboard copy and its marks could still be checked.
+pub struct CapturedPicture {
+    bytes: Vec<u8>,
+    encode: fn(Vec<u8>) -> Result<Vec<u8>, Error>,
+}
+
+impl CapturedPicture {
+    pub(crate) fn png(bytes: Vec<u8>) -> Self {
+        Self { bytes, encode: Ok }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(crate) fn native(bytes: Vec<u8>, encode: fn(Vec<u8>) -> Result<Vec<u8>, Error>) -> Self {
+        Self { bytes, encode }
+    }
+
+    /// Converts the owned bytes to a bounded PNG without holding the clipboard.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the picture is damaged or exceeds the byte or pixel limit.
+    pub fn into_png(self) -> Result<Vec<u8>, Error> {
+        let png = (self.encode)(self.bytes)?;
+        check_png(&png)?;
+        Ok(png)
+    }
+}
+
+/// A bounded PNG decoded before checking whether it can replace the clipboard.
+pub struct DecodedPicture(pub(crate) arboard::ImageData<'static>);
+
+impl DecodedPicture {
+    /// Decodes the incoming picture.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the PNG is damaged or exceeds the byte or pixel limit.
+    pub fn from_png(bytes: &[u8]) -> Result<Self, Error> {
+        check_png(bytes)?;
+        let decoder = PngDecoder::with_limits(Cursor::new(bytes), image::Limits::default())?;
+        let image = DynamicImage::from_decoder(decoder)?.into_rgba8();
+        Ok(Self(arboard::ImageData {
+            width: image.width() as usize,
+            height: image.height() as usize,
+            bytes: image.into_raw().into(),
+        }))
     }
 }
 
@@ -41,17 +92,6 @@ fn check_png(bytes: &[u8]) -> Result<(), Error> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     let info = decoder.read_header_info().map_err(|_| Error::Damaged)?;
     dimensions(info.width, info.height)
-}
-
-pub fn decode_png(bytes: &[u8]) -> Result<arboard::ImageData<'static>, Error> {
-    check_png(bytes)?;
-    let decoder = PngDecoder::with_limits(Cursor::new(bytes), image::Limits::default())?;
-    let image = DynamicImage::from_decoder(decoder)?.into_rgba8();
-    Ok(arboard::ImageData {
-        width: image.width() as usize,
-        height: image.height() as usize,
-        bytes: image.into_raw().into(),
-    })
 }
 
 fn dimensions(width: u32, height: u32) -> Result<(), Error> {

@@ -185,16 +185,16 @@ impl Message {
 
     /// Said instead of a paste, which would have pasted something older.
     pub const NOT_PASTED_YET: Self = Self::not_pasted("The copied text is still on its way");
+    pub const NOT_PASTED_PICTURE: Self = Self::not_pasted("The copied picture is still on its way");
     pub const NOT_PASTED_TOO_LONG: Self = Self::not_pasted("The copied text is too long");
     pub const NOT_PASTED_PASSWORD: Self =
         Self::not_pasted("A copied password stays on this computer");
     pub const NOT_PASTED_PRIVATE: Self =
-        Self::not_pasted("Text copied for the viewer stays on this computer");
-    pub const NOT_PASTED_KIND: Self = Self::not_pasted("Only text goes to the other computer");
+        Self::not_pasted("Content copied for the viewer stays on this computer");
+    pub const NOT_PASTED_KIND: Self = Self::not_pasted("This copy cannot go to the other computer");
     pub const NOT_PASTED_PRIMARY: Self =
         Self::not_pasted("The other computer cannot confirm Shift+Insert");
-    pub const NOT_PASTED_FAILED: Self =
-        Self::not_pasted("The other computer did not get the copied text");
+    pub const NOT_PASTED_FAILED: Self = Self::not_pasted("The other computer did not get the copy");
 
     const fn not_pasted(why: &'static str) -> Self {
         Self {

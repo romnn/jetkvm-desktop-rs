@@ -28,7 +28,7 @@ const TERMINAL_CHUNK_BYTES: usize = 16 * 1024;
 const TERMINAL_CREDIT_BYTES: usize = 16 * 1024;
 
 /// The largest file message: the device forwards each one as one USB chunk.
-const FILE_CHUNK_BYTES: usize = 32 * 1024;
+pub(crate) const FILE_CHUNK_BYTES: usize = 32 * 1024;
 
 /// How long a file transfer may go without sending a chunk or hearing from the target.
 const FILE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -50,7 +50,7 @@ pub enum ClipboardStatus {
     Failed,
 }
 
-/// The target's clipboard text.
+/// The target's clipboard contents.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ClipboardContent {
     /// Whether the read succeeded; `text` is empty unless it is [`ClipboardStatus::Ok`].
@@ -63,6 +63,11 @@ pub struct ClipboardContent {
     pub truncated: bool,
     #[serde(default)]
     nothing: bool,
+    /// A direct clipboard's change count, absent through a JetKVM.
+    pub count: Option<u64>,
+    /// Whether an unmarked picture is available at this count.
+    #[serde(default)]
+    pub picture: bool,
 }
 
 impl ClipboardContent {
