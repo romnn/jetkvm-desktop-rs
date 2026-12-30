@@ -6,6 +6,7 @@ use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::display::GuestDisplay;
 use jetkvm_desktop_client::guest::{Progress, VideoRate};
 use jetkvm_desktop_client::system_state::Broker;
+use jetkvm_desktop_client::video::Resolution;
 use jetkvm_desktop_video::Scaling;
 use strum::VariantArray as _;
 
@@ -136,6 +137,7 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
         );
     }
     problems(ui, snapshot, palette);
+    direct_video(ui, snapshot, palette, actions);
     let shortcuts: Vec<_> = snapshot
         .shortcuts
         .presses()
@@ -483,6 +485,62 @@ fn video_rate(current: &VideoRate) -> Value<'static> {
             })
             .collect(),
     )
+}
+
+/// Shows the viewer's resolution, frame rate and bitrate wishes for a direct connection.
+fn direct_video(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut Vec<Action>) {
+    fn row<T: Copy + PartialEq>(
+        name: &'static str,
+        (current, inherited): (Option<T>, Option<T>),
+        presets: &[T],
+        label: impl Fn(T) -> String,
+        setting: fn(Option<T>) -> Setting,
+    ) -> Row<'static> {
+        let mut values: Vec<_> = inherited.is_none().then_some(None).into_iter().collect();
+        values.extend(presets.iter().copied().map(Some));
+        for extra in [inherited, current].into_iter().flatten() {
+            if !values.contains(&Some(extra)) {
+                values.push(Some(extra));
+            }
+        }
+        let choices = values.into_iter().map(|value| Choice {
+            name: value.map_or_else(|| "Automatic".into(), &label),
+            current: value == current,
+            action: Action::Change(setting(value)),
+        });
+        Row {
+            name,
+            value: Value::Choice(choices.collect()),
+        }
+    }
+
+    use Setting::{DirectBitrate, DirectFrameRate, DirectResolution};
+    let Some(video) = snapshot.direct_video else {
+        return;
+    };
+    let base = snapshot.inherited_direct_video;
+    let sizes = [(3840, 2160), (2560, 1440), (1920, 1080)]
+        .map(|(width, height)| Resolution { width, height });
+    let size = |r: Resolution| match (r.width, r.height) {
+        (3840, 2160) => "4K".into(),
+        (2560, 1440) => "1440p".into(),
+        (1920, 1080) => "1080p".into(),
+        _ => r.to_string(),
+    };
+    let (res, fps, mbps) = (
+        (video.resolution, base.resolution),
+        (video.frame_rate, base.frame_rate),
+        (video.bitrate, base.bitrate),
+    );
+    let (rates, bits) = (&[120, 60, 30], &[100, 50, 20, 5]);
+    let fmt_fps = |rate| format!("{rate} fps");
+    let fmt_mbps = |rate| format!("{rate} Mbit/s");
+    let rows = vec![
+        row("Resolution", res, &sizes, size, DirectResolution),
+        row("Frame rate", fps, rates, fmt_fps, DirectFrameRate),
+        row("Bitrate", mbps, bits, fmt_mbps, DirectBitrate),
+    ];
+    group(ui, "Direct connection", rows, palette, actions);
 }
 
 /// The user can keep the only remaining display when the chosen one is missing.

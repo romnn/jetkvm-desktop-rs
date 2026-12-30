@@ -83,8 +83,6 @@ pub struct VideoState {
     pub height: u32,
     /// The source frame rate, `0` when the device names none, as OS Services 1.0.0 itself does.
     pub fps: f64,
-    /// Whether a direct viewer can report how it handles the pictures.
-    pub guest_frame_stats: bool,
     /// Where the picture comes from: `physical` for HDMI capture, `guest` for OS Services,
     /// or a `switching_to_*` state between the two.
     pub source: String,

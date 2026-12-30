@@ -23,6 +23,7 @@ use jetkvm_desktop_client::reach::Reach;
 use jetkvm_desktop_client::session::{Cipher, Session, Statistics};
 use jetkvm_desktop_client::state::{DeviceState, GuestInput, GuestOs, VideoState};
 use jetkvm_desktop_client::system_state::{self, Broker, Feed, SystemState};
+use jetkvm_desktop_client::video::DirectVideo;
 use jetkvm_desktop_video::{GraphicsDevice, Scaling, TooLarge, VideoRenderer, Viewport};
 use tokio::sync::watch;
 use winit::dpi::{LogicalPosition, PhysicalPosition, PhysicalSize};
@@ -52,7 +53,7 @@ use crate::hud::Hud;
 use crate::input::{Keys, Scroll, Stroke, mouse_button};
 use crate::keymap;
 use crate::machine::{Direct, Machine, Offer};
-use crate::measure::{self, Counts, FrameReports, Meter, Timing, milliseconds};
+use crate::measure::{self, Counts, Meter, Timing, milliseconds};
 use crate::native::{self, Facts};
 use crate::network::Inquiry;
 use crate::notices::{Message, Notices};
@@ -110,6 +111,8 @@ pub struct App {
     reader: Reader,
     /// Which of the two the user wants, for as long as they want either.
     preference: watch::Sender<Preference>,
+    /// The video limits requested on a direct connection.
+    direct_video: watch::Sender<DirectVideo>,
     /// How the connection on each way is doing.
     statuses: ByWay<Status>,
     /// The way in use.
@@ -150,7 +153,6 @@ pub struct App {
     /// window says for another reason why it shows none.
     picture: Option<Result<PictureReport, TooLarge>>,
     meter: Meter,
-    frame_reports: FrameReports,
     /// What the side window's graphs show, across its closing and opening again.
     history: History,
     side: Option<Box<SideWindow>>,
@@ -611,6 +613,7 @@ impl App {
             config,
             #[cfg(target_os = "macos")]
             menu_bar_icon: target.settings.show_menu_bar_icon(),
+            direct_video: watch::Sender::new(target.settings.video.direct),
             target,
             preference: watch::Sender::default(),
             statuses: ByWay {
@@ -637,7 +640,6 @@ impl App {
             stats: Stats::default(),
             picture: None,
             meter: Meter::begin(Instant::now()),
-            frame_reports: FrameReports::default(),
             history: History::default(),
             side: None,
             next_address: None,
@@ -684,7 +686,6 @@ impl App {
         self.scroll.reset();
         self.device_state = None;
         self.statistics = None;
-        self.frame_reports = FrameReports::default();
         self.set_video_state(VideoState::default());
         self.video_rate = None;
         self.picture = None;
@@ -707,7 +708,6 @@ impl App {
         let now = Instant::now();
         self.stats = Stats::default();
         self.meter = Meter::begin(now);
-        self.frame_reports.end_capture(now);
         // The graphs break here instead of joining the one source to the next, and the numbers show
         // nothing until the new one is measured.
         self.history.push(now, Values::default());
@@ -794,8 +794,7 @@ impl App {
                 // The new picture may have come before this report, and a still screen sends no other.
                 self.request_keyframe();
             }
-            let ended = measure::ends(&self.video_state, &video);
-            if ended {
+            if measure::ends(&self.video_state, &video) {
                 self.measure_anew();
             }
             if let Some(session) = self.session.as_ref().filter(|s| s.kind() == Kind::Computer) {
@@ -804,11 +803,7 @@ impl App {
                     .map(|power| Direct::Connected(power.wake(session)));
                 self.machine.set_direct(direct);
             }
-            let reported_frames = self.offers_frame_reports();
             self.set_video_state(video);
-            if ended || reported_frames != self.offers_frame_reports() {
-                self.report_frames(Instant::now());
-            }
             self.video_rate = video_rate;
             self.say_input_problem();
         }
@@ -839,39 +834,6 @@ impl App {
                 .guest_input
                 .is_some_and(|input| input.media_keys))
         .then_some(self.video_state.guest_system)
-    }
-
-    fn offers_frame_reports(&self) -> bool {
-        self.video_state.guest_frame_stats
-            && self.video_state.ready
-            && self.video_state.fps > 60.0
-            && self
-                .session
-                .as_ref()
-                .is_some_and(|session| session.kind() == Kind::Computer)
-    }
-
-    fn report_frames(&mut self, now: Instant) {
-        let offered = self.offers_frame_reports();
-        let Some(session) = self
-            .session
-            .as_ref()
-            .filter(|_| offered || self.frame_reports.due().is_some())
-        else {
-            return;
-        };
-        let hz = self
-            .view
-            .as_ref()
-            .filter(|view| view.facts.drawable_size().is_some())
-            .and_then(|view| graphics::refresh_millihertz(&view.window))
-            .map_or(0, |rate| rate.saturating_add(500) / 1000);
-        let misses = session.video_queue_drops()
-            + self.output.skipped.load(Ordering::Relaxed)
-            + self.output.slot.replaced();
-        if let Some(report) = self.frame_reports.sample(now, offered, hz, misses) {
-            session.report_frame_stats(report);
-        }
     }
 
     /// Returns which input OS Services takes, which it can say only while it shows a picture: the
@@ -1096,6 +1058,14 @@ impl App {
             paste_offer: self.paste_offer(),
             transfers: self.transfers.clone(),
             video_rate: self.video_rate.clone(),
+            direct_video: (self.target.route.direct.is_some()
+                || matches!(self.target.route.main.whom, Whom::Computer(_))
+                || self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.kind() == Kind::Computer))
+            .then(|| *self.direct_video.borrow()),
+            inherited_direct_video: self.config.inherited_direct_video(&self.target),
             displays: self.video_state.guest_displays.clone(),
             missing_display: self.displays.missing(&self.video_state.guest_displays),
             audio: self.audio_controls(),
@@ -1719,27 +1689,11 @@ impl App {
         let Some(view) = &mut self.view else {
             return;
         };
-        let changed_full_screen = view.facts.follow_viewer(is_full, event);
-        if changed_full_screen {
-            view.hint_until = None;
-            self.focus_follow.reset();
-        }
-        if changed_full_screen
-            || matches!(
-                event,
-                Some(
-                    WindowEvent::Moved(_)
-                        | WindowEvent::Occluded(_)
-                        | WindowEvent::Resized(_)
-                        | WindowEvent::ScaleFactorChanged { .. }
-                )
-            )
-        {
-            self.report_frames(Instant::now());
-        }
-        if !changed_full_screen {
+        if !view.facts.follow_viewer(is_full, event) {
             return;
         }
+        view.hint_until = None;
+        self.focus_follow.reset();
         self.release_buttons();
         self.offers_buttons = false;
         if is_full {
@@ -2113,18 +2067,14 @@ impl App {
                 let presented = Instant::now();
                 let timing = unit.as_ref().map(|unit| Timing {
                     received: unit.received,
-                    rtp_time: unit.rtp_time,
                     encode: unit.message.encode,
                     complete: unit.handed_over.saturating_duration_since(unit.received),
                     handed_out: handed_out.saturating_duration_since(unit.received),
                     submitted: presented.saturating_duration_since(unit.received),
                 });
                 self.stats.record(timing, presented);
-                if let Some(timing) = timing
-                    && self.meter.record(timing)
-                    && drew_picture
-                {
-                    self.frame_reports.record(timing);
+                if let Some(timing) = timing {
+                    self.meter.record(timing);
                 }
                 if let Some(unit) = unit {
                     unit.log(Fate::Presented {
@@ -2319,6 +2269,27 @@ impl App {
                     Some(broker.clone())
                 };
                 settings.mqtt_broker = Some(broker);
+            }
+            Setting::DirectResolution(v) => {
+                let b = self.config.inherited_direct_video(&self.target).resolution;
+                self.direct_video.send_modify(|d| d.resolution = v.or(b));
+                edits
+                    .direct_video
+                    .insert("resolution", v.map(|r| r.to_string().into()));
+            }
+            Setting::DirectFrameRate(v) => {
+                let b = self.config.inherited_direct_video(&self.target).frame_rate;
+                self.direct_video.send_modify(|d| d.frame_rate = v.or(b));
+                edits
+                    .direct_video
+                    .insert("frame-rate", v.map(|f| i64::from(f).into()));
+            }
+            Setting::DirectBitrate(v) => {
+                let b = self.config.inherited_direct_video(&self.target).bitrate;
+                self.direct_video.send_modify(|d| d.bitrate = v.or(b));
+                edits
+                    .direct_video
+                    .insert("bitrate", v.map(|m| i64::from(m).into()));
             }
         }
         self.save(edits);
@@ -3030,10 +3001,6 @@ impl App {
         self.follow_window(is_full, None);
         // X11 reports `CursorMoved` before `Touch(Started)`, so decide after the event batch.
         self.follow_focus(is_full);
-        let now = Instant::now();
-        if self.frame_reports.due().is_some_and(|due| due <= now) {
-            self.report_frames(now);
-        }
         if let Some(start) = self.touches.target() {
             let target = self.touch_target();
             self.check_touches(target);
@@ -3092,7 +3059,6 @@ impl App {
         let control_at = self.keys.control_at().filter(|_| self.takes_input());
         let due = [
             self.redraw_at,
-            self.frame_reports.due(),
             self.pass_at(),
             confirm_at,
             control_at,
@@ -3143,6 +3109,7 @@ impl App {
             let options = connection::Options {
                 route: self.target.route.clone(),
                 preference: self.preference.subscribe(),
+                direct_video: self.direct_video.subscribe(),
                 cipher: self.cipher,
                 broker,
                 audio: self.playback.allow_sound.then(|| Arc::clone(&self.muted)),

@@ -28,6 +28,7 @@ use jetkvm_desktop_client::session::{
 };
 use jetkvm_desktop_client::state::DeviceState;
 use jetkvm_desktop_client::system_state::{self, Broker, Feed};
+use jetkvm_desktop_client::video::{self, DirectVideo};
 use jetkvm_desktop_video::VideoContext;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -205,6 +206,8 @@ pub struct Options {
     pub route: Route,
     /// Which of the two the user wants, until they leave the computer, which drops the sender.
     pub preference: watch::Receiver<Preference>,
+    /// The video limits requested for a direct connection.
+    pub direct_video: watch::Receiver<DirectVideo>,
     /// The weakest encryption that a session takes.
     pub cipher: Cipher,
     /// Where the JetKVM's own state comes from.
@@ -223,6 +226,7 @@ pub async fn run(options: Options, video_context: VideoContext, window: WindowPr
     let Options {
         route,
         preference,
+        direct_video,
         cipher,
         broker,
         audio,
@@ -275,6 +279,7 @@ pub async fn run(options: Options, video_context: VideoContext, window: WindowPr
         outlet: tv.outlet,
         reports,
         in_use: in_use.subscribe(),
+        direct_video,
         keyring,
     };
     let link = |way, goal, password_file, decoder| Link {
@@ -319,6 +324,8 @@ struct Shared {
     reports: mpsc::UnboundedSender<News>,
     /// The way in use, as the [`Switch`] says.
     in_use: watch::Receiver<Option<Way>>,
+    /// The video limits requested for a direct connection.
+    direct_video: watch::Receiver<DirectVideo>,
     keyring: Keyring,
 }
 
@@ -1080,8 +1087,43 @@ async fn announce_news(shared: &Shared, session: &Session, displays: Requests) {
         draw_pointer(shared, session),
         announce_pointer(&shared.window, session),
         ask_for_numbers(session),
+        set_direct_video(shared, session),
         displays.follow(session)
     );
+}
+
+/// Sends the viewer's direct video limits when the control channel opens and whenever they change.
+async fn set_direct_video(shared: &Shared, session: &Session) {
+    if session.kind() != Kind::Computer {
+        return;
+    }
+    let mut wanted = shared.direct_video.clone();
+    loop {
+        let video = *wanted.borrow_and_update();
+        let changed = tokio::select! {
+            changed = wanted.changed() => changed,
+            result = video::set(session, video) => match result {
+                Ok(false) => {
+                    tracing::debug!("the computer does not take direct video limits");
+                    return;
+                }
+                Err(CallError::SessionClosed) => return,
+                Ok(true) => wanted.changed().await,
+                Err(CallError::Rpc(err)) => {
+                    tracing::warn!(%err, "the computer refused direct video limits");
+                    wanted.changed().await
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "the computer did not take direct video limits");
+                    tokio::time::sleep(FIRST_RETRY).await;
+                    continue;
+                }
+            }
+        };
+        if changed.is_err() {
+            return;
+        }
+    }
 }
 
 /// The window reads the load as it measures the session.
@@ -1556,7 +1598,6 @@ mod tests {
                 | Event::KeyframeRequest
                 | Event::TerminalInput(_)
                 | Event::TerminalText(_)
-                | Event::Notification { .. }
                 | Event::FileData(_)
                 | Event::Voice(_) => {}
             }
@@ -1582,6 +1623,7 @@ mod tests {
         /// Which display that session shows.
         displays: Displays,
         preference: watch::Sender<Preference>,
+        direct_video: watch::Sender<DirectVideo>,
         /// What the TV wishes, until this is dropped.
         needs_h264: watch::Sender<bool>,
         /// Has the decoder thread panic as it hands over its next picture.
@@ -1640,11 +1682,13 @@ mod tests {
         fn follow(route: Route, data: TempDir) -> Self {
             let (sender, events) = unbounded_channel();
             let preference = watch::Sender::default();
+            let direct_video = watch::Sender::default();
             let needs_h264 = watch::Sender::new(false);
             let outlet = Arc::<Outlet>::default();
             let options = Options {
                 route,
                 preference: preference.subscribe(),
+                direct_video: direct_video.subscribe(),
                 cipher: Cipher::default(),
                 broker: Broker::Device,
                 audio: None,
@@ -1674,6 +1718,7 @@ mod tests {
                 outlet,
                 displays: Displays::default(),
                 preference,
+                direct_video,
                 needs_h264,
                 decoder_panics,
                 connections,
@@ -3611,6 +3656,49 @@ mod tests {
         press(&session, FREEZE);
         app.next(|event| matches!(event, UserEvent::SessionEnded).then_some(()))
             .await?;
+        Ok(())
+    }
+
+    /// Direct video limits are sent when the control channel opens and again when changed.
+    #[gtest]
+    #[tokio::test]
+    async fn direct_video_limits_are_sent_on_open_and_change() -> googletest::Result<()> {
+        use jetkvm_desktop_client::video::Resolution;
+
+        let mut computer = Device::start(DeviceOptions {
+            computer: Some(os_services()),
+            ..DeviceOptions::default()
+        })
+        .await?;
+        let app = App::connect(computer.address(), None)?;
+        let mut viewer = within(computer.accept()).await?.or_fail()?;
+        let next = async |viewer: &mut Viewer| -> googletest::Result<Call> {
+            within(async {
+                loop {
+                    if let Event::Call(call) = viewer.next().await.or_fail()?
+                        && call.method() == "guestVideoSet"
+                    {
+                        return Ok(call);
+                    }
+                }
+            })
+            .await?
+        };
+        let first = next(&mut viewer).await?;
+        expect_that!(*first.params(), eq(&json!({})));
+        first.succeed(&json!(null));
+        app.direct_video.send_replace(DirectVideo {
+            resolution: Some(Resolution {
+                width: 2560,
+                height: 1440,
+            }),
+            frame_rate: Some(120),
+            bitrate: Some(100),
+        });
+        let updated = next(&mut viewer).await?;
+        let expected = json!({"width": 2560, "height": 1440, "fps": 120, "kbps": 100_000});
+        expect_that!(*updated.params(), eq(&expected));
+        updated.succeed(&json!(null));
         Ok(())
     }
 }

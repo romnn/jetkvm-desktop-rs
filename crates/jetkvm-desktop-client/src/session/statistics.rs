@@ -67,6 +67,7 @@ pub struct ReceiverReport {
 #[derive(Debug)]
 pub(super) struct Collector {
     pub(super) received: u64,
+    pub(super) dropped: u64,
     statistics: Statistics,
     /// The device's address that a packet last found no route to.
     unreachable: Option<SocketAddr>,
@@ -79,6 +80,7 @@ impl Collector {
     pub(super) fn new(published: watch::Sender<Option<Statistics>>) -> Self {
         Self {
             received: 0,
+            dropped: 0,
             statistics: Statistics {
                 remote: None,
                 ice_round_trip: None,
@@ -123,7 +125,7 @@ impl Collector {
 
     /// Takes str0m's report on the video's incoming stream, with the session's counts as of
     /// now.
-    pub(super) fn on_video(&mut self, video: &MediaIngressStats, dropped: u64) {
+    pub(super) fn on_video(&mut self, video: &MediaIngressStats) {
         // str0m fills loss and jitter in together, from each receiver report it sends.
         let receiver_report = video.loss.map(|loss| ReceiverReport {
             loss,
@@ -133,7 +135,7 @@ impl Collector {
             at: video.timestamp,
             bytes: video.bytes,
             received: self.received,
-            dropped,
+            dropped: self.dropped,
             nacks_sent: video.nacks,
             plis_sent: video.plis,
             receiver_report,

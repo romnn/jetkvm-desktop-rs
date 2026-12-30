@@ -102,7 +102,6 @@ async fn main() -> eyre::Result<()> {
                 // It offers no terminal and takes no files.
                 Some(
                     Event::Input(HidInput::KeepAlive)
-                    | Event::Notification { .. }
                     | Event::Voice(_)
                     | Event::TerminalInput(_)
                     | Event::TerminalText(_)
