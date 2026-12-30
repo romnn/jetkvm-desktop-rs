@@ -39,7 +39,7 @@ Its own microphone is never sent.
 On supported computers, the other computer's sound and microphone belong to the viewer while it is connected directly, as far as the connection carries them.
 The other computer gets them back when the direct connection ends, when you choose the JetKVM, or four seconds after the last word from the viewer.
 
-- **On Linux,** it takes PipeWire and [two devices that you install once](#directly-to-linux).
+- **On Linux,** select [the two devices that OS Services creates in PipeWire](#directly-to-linux).
   Without them, you hear the sound and the speakers stay on.
 - **On a Mac,** it takes macOS 15 or later and [permission to record system audio]({{< ref "/docs/direct/mac.md#set-it-up" >}}).
 - **Everywhere else,** including Windows and Linux without PipeWire, the speakers stay on because the system cannot reliably turn them back on after a crash.
@@ -72,7 +72,7 @@ On Linux with the two devices, choose the speakers as the output there to play o
 
 It needs:
 
-- **on Linux,** PipeWire with its PulseAudio server, which nearly all desktops have, or PulseAudio
+- **on Linux,** PipeWire or PulseAudio
 - **on a Mac,** macOS 13 or newer
 
 Without these, you see the screen without sound.
@@ -101,17 +101,14 @@ Turning it on opens **Controls** if it was closed.
   The microphone stays red until then.
 
 > [!WARNING]
-> On Linux with PulseAudio, a program that goes on recording after you turn it off can get that computer's own microphone.
-> So mute the call itself if you must not be heard.
-
-Which microphone a program gets then is up to the sound server there, which also remembers the one that you chose for a program.
-On a Mac and on Linux with [the two devices](#directly-to-linux), the program hears silence instead.
+> A call that stays open after you disconnect can hear the other computer’s microphone.
+> Mute or end the call before you leave if the room needs to stay private.
 
 ### Where there is a switch
 
 - **Directly to Linux or a Mac:** yes.
-  [Linux](#directly-to-linux) with PipeWire and [a Mac](#directly-to-a-mac) need something that you install once.
-  Linux with PulseAudio needs nothing more.
+  On [Linux with PipeWire](#directly-to-linux), select the devices that OS Services creates.
+  On [a Mac](#directly-to-a-mac), install the microphone driver once.
   If something is missing, the settings say what to do.
   If the microphone stops working for five seconds, OS Services newer than 1.0.0 tells the viewer.
   The viewer then stops recording and says why.
@@ -123,52 +120,23 @@ On a Mac and on Linux with [the two devices](#directly-to-linux), the program he
 
 ### Directly to Linux
 
-**With PipeWire,** the other computer gets an output and a microphone, both named **jetkvm-desktop**, which you choose once:
+With PipeWire, OS Services creates an output and a microphone, both called **jetkvm-desktop**.
+[Start OS Services]({{< ref "/docs/run/start.md" >}}), then choose **jetkvm-desktop**
+as both output and microphone in the other computer’s sound settings.
 
-- **While a viewer is connected directly,** they are the viewer's.
-  The speakers there are silent, and programs hear your microphone, or silence while it is off.
-- **Otherwise,** they play on the speakers and record from the microphone of that computer, as before.
-
-This installs them there:
-
-1. Install what builds them.
-   On Debian and Ubuntu:
-
-   ```sh
-   sudo apt install gcc libc6-dev pkg-config pipewire-bin libpipewire-0.3-dev
-   ```
-
-2. Build and install them, once for the computer:
-
-   ```sh
-   sudo ipkvm-os-services --install-sound
-   ```
-
-3. Run the command again that [starts the service with the desktop]({{< ref "/docs/run/start.md" >}}).
-   It writes down which speakers and which microphone were the default.
-4. Restart the sound, which stops for a moment.
-   Some programs need a restart too.
-
-   ```sh
-   systemctl --user restart pipewire pipewire-pulse wireplumber
-   ```
-
-5. Choose **jetkvm-desktop** as the output and as the microphone in the sound settings, and connect the viewer again.
-
-- **After an update of PipeWire,** repeat steps 2 and 4.
-- **For other speakers or another microphone,** name them [in the settings of OS Services]({{< ref "/docs/settings/os-services.md#audio" >}}) and repeat steps 3 and 4.
-- **A call that goes on after you disconnect** hears the room there again at once.
-  So end or mute the call before you leave, if it must not.
+- **While a viewer is connected directly,** its audio goes to the viewer and programs hear the viewer’s microphone, or silence while it is off.
+- **When the viewer disconnects,** sound returns to the speakers and even an open call hears the room again.
 
 > [!NOTE]
 > This was tested with PipeWire 0.3.65, 1.0.5 and 1.6.2, but not with real speakers and microphones yet.
 
-**With PulseAudio 16,** choose the microphone **jetkvm-desktop** in the program there.
-It is in the list only while your microphone is on, and the speakers stay on.
-A program hears you about 50 ms late, besides the time that your microphone and the network take.
+To use different speakers or a different microphone behind the virtual devices,
+[name them in the OS Services settings]({{< ref "/docs/settings/os-services.md#audio" >}})
+and restart OS Services. If the desktop switches to another device when you plug in headphones,
+select **jetkvm-desktop** again.
 
-If the network varies a lot, your voice is later than that.
-Once the network is even again, it catches up within seconds.
+With PulseAudio alone, the viewer hears the other computer, its speakers stay on,
+and its programs cannot hear the viewer’s microphone.
 
 ### Directly to a Mac
 

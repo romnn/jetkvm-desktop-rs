@@ -29,6 +29,7 @@
 - Switch the microphone and sound in **Metrics**, or use **View → Microphone** on macOS. A red microphone means the viewer may be recording. ([#274](https://github.com/romnn/jetkvm-desktop-rs/pull/274))
 - You can mute **Audio** before sound arrives, and **Microphone** shows **Turning off** until recording ends. ([#268](https://github.com/romnn/jetkvm-desktop-rs/pull/268))
 - **Sound moves to the viewer** when connected directly to OS Services newer than 1.0.0 on macOS 15 or later with audio recording permission, or on Linux with PipeWire and the two `jetkvm-desktop` sound devices. ([#253](https://github.com/romnn/jetkvm-desktop-rs/pull/253), [#309](https://github.com/romnn/jetkvm-desktop-rs/pull/309))
+- On Linux with PipeWire, OS Services creates both **jetkvm-desktop** devices at startup. Select them once in the other computer’s sound settings. ([#322](https://github.com/romnn/jetkvm-desktop-rs/pull/322))
 - **Direct sound and microphone** use the other computer's audio devices only while the direct connection is selected. **Settings** says when its speakers are still on. ([#288](https://github.com/romnn/jetkvm-desktop-rs/pull/288))
 - **Settings** says when sound is silent because the viewer could not set up audio conversion. ([#290](https://github.com/romnn/jetkvm-desktop-rs/pull/290))
 - **The pointer no longer lags behind the mouse** in a direct connection to a Mac: only your own one is left,
