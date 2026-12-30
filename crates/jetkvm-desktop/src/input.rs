@@ -518,7 +518,9 @@ impl Keys {
         kept: &[Shortcut],
     ) -> impl Iterator<Item = ClientMessage> + use<> {
         let needs_modifiers = match message {
-            ClientMessage::Pointer { buttons, .. } => buttons != MouseButtons::default(),
+            ClientMessage::Pointer { buttons, .. } | ClientMessage::Move { buttons, .. } => {
+                buttons != MouseButtons::default()
+            }
             ClientMessage::Keypress { pressed: true, .. }
             | ClientMessage::Wheel { .. }
             | ClientMessage::Scroll { .. } => true,
@@ -563,6 +565,83 @@ impl Keys {
             self.part_shortcuts(kept, reports);
             reports.push(ClientMessage::Keypress { key, pressed: true });
         }
+    }
+}
+
+/// Holds the local pointer and turns raw mouse motion into relative reports.
+#[derive(Debug, Default)]
+pub struct Hold {
+    pub remote: bool,
+    pub manual: bool,
+    pub active: bool,
+    pub held: bool,
+    buttons: MouseButtons,
+    dx: f64,
+    dy: f64,
+}
+
+impl Hold {
+    pub fn set_remote(&mut self, caught: bool) {
+        if std::mem::replace(&mut self.remote, caught) != caught {
+            self.active = caught || (self.manual && self.active);
+        }
+    }
+
+    pub fn click(&mut self) -> bool {
+        let takes = !self.active && (self.manual || self.remote);
+        self.active |= takes;
+        takes
+    }
+
+    pub fn escape(&mut self) {
+        (self.active, self.manual) = (false, false);
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self {
+            held: self.held,
+            ..Self::default()
+        };
+    }
+
+    pub fn release(&mut self) -> Option<ClientMessage> {
+        let buttons = MouseButtons::default();
+        let had = std::mem::take(&mut self.buttons) != buttons;
+        had.then_some(ClientMessage::Move {
+            x: 0,
+            y: 0,
+            buttons,
+        })
+    }
+
+    pub fn sync(&mut self, can_hold: bool) -> bool {
+        let want = can_hold && self.active;
+        let changed = std::mem::replace(&mut self.held, want) != want;
+        if changed {
+            (self.dx, self.dy) = (0.0, 0.0);
+        }
+        changed
+    }
+
+    pub fn motion(&mut self, (dx, dy): (f64, f64)) {
+        if self.held && dx.is_finite() && dy.is_finite() {
+            (self.dx, self.dy) = (self.dx + dx, self.dy + dy);
+        }
+    }
+
+    pub fn report(&mut self, button: Option<(MouseButtons, bool)>) -> Option<ClientMessage> {
+        let buttons = button.map_or(self.buttons, |(bit, down)| self.buttons.with(bit, down));
+        if !self.held || (button.is_some() && buttons == self.buttons) {
+            return None;
+        }
+        self.buttons = buttons;
+        #[expect(clippy::cast_possible_truncation, reason = "clamped to i16")]
+        let [x, y] = [&mut self.dx, &mut self.dy].map(|v| {
+            let n = v.trunc().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+            *v -= f64::from(n);
+            n
+        });
+        (button.is_some() || x != 0 || y != 0).then_some(ClientMessage::Move { x, y, buttons })
     }
 }
 
@@ -1669,5 +1748,37 @@ pub(crate) mod tests {
             ])
         );
         expect_that!(scroll.add(touchpad(0.0, 0.0), 1.0, true).next(), none());
+    }
+
+    #[gtest]
+    fn hold_sends_relative_moves_only_while_held() {
+        let (up, down) = (MouseButtons::default(), MouseButtons::PRIMARY);
+        let rel = |x, y, buttons| ClientMessage::Move { x, y, buttons };
+        let mut h = Hold::default();
+        h.motion((10.0, 5.0));
+        assert_eq!((h.report(None), h.click()), (None, false));
+        h.set_remote(true);
+        assert!(h.sync(true));
+        for d in [(2.6, -1.4), (3.7, -0.8)] {
+            h.motion(d);
+        }
+        assert_eq!(h.report(None), Some(rel(6, -2, up)));
+        h.motion((0.8, -0.9));
+        assert_eq!(h.report(Some((down, true))), Some(rel(1, -1, down)));
+        h.escape();
+        assert_eq!((h.sync(true), h.release()), (true, Some(rel(0, 0, up))));
+        assert_eq!((h.sync(true), h.click(), h.sync(true)), (false, true, true));
+        assert_eq!((h.sync(false), h.sync(true)), (true, true));
+        h.escape();
+        assert!(h.sync(true));
+        for (c, want) in [(false, false), (true, true), (false, true)] {
+            h.set_remote(c);
+            assert_eq!(h.sync(true), want);
+        }
+        h.manual = true;
+        assert_eq!((h.sync(true), h.click(), h.sync(true)), (false, true, true));
+        assert_eq!(h.report(Some((down, false))), None);
+        h.escape();
+        assert_eq!((h.sync(true), h.manual), (true, false));
     }
 }

@@ -241,6 +241,13 @@ When you click back into the viewer from another window, that first click only m
 Wait for it to catch up before you click again, since clicks land at the current position of your mouse.
 If you switch back with the keyboard, you can click without moving the mouse first.
 
+### 3D programs
+
+When a 3D program or game on the other computer hides and traps the pointer, the viewer holds your pointer in place, hides it and sends unaccelerated mouse movements instead of positions.
+This works automatically over a direct connection to Linux with X11 or Windows; elsewhere, turn on **Settings → Window → Hold the mouse** (not saved) and click into the picture.
+Press <kbd>Ctrl</kbd>+<kbd>Escape</kbd> to get your pointer back; afterwards it holds again only on a new catch or a click into the picture.
+Switching windows or losing the connection also lets go, and relative movements are not available through a JetKVM.
+
 ### Scrolling
 
 Directly to a computer, a page there glides as it does on your own one, with a touchpad and with a wheel that turns in fine steps.

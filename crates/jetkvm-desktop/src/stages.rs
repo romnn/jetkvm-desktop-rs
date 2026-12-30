@@ -16,7 +16,8 @@ use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, timeout_at};
 use winit::application::ApplicationHandler;
-use winit::event::{DropEvent, StartCause, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, DropEvent, StartCause, WindowEvent};
+use winit::event_loop::DeviceEvents::{Never, WhenFocused};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::WindowId;
 
@@ -78,6 +79,7 @@ pub fn run(
         active: Rc::default(),
         tvs: JoinSet::new(),
         start,
+        device_events: false,
         failure: None,
     };
     event_loop.run_app(&mut stages)?;
@@ -117,6 +119,8 @@ struct Stages<'a> {
     /// The TVs that still have to hear that the stream of a computer has ended.
     tvs: JoinSet<()>,
     start: Start<'a>,
+    /// Whether raw device events are enabled for a held mouse.
+    device_events: bool,
     /// Why the app ended before its time.
     failure: Option<eyre::Report>,
 }
@@ -632,6 +636,14 @@ impl ApplicationHandler<Envelope> for Stages<'_> {
         }
     }
 
+    fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
+        if let Stage::View(viewer) = &mut self.stage
+            && let DeviceEvent::MouseMotion { delta } = event
+        {
+            viewer.app.hold.motion(delta);
+        }
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let list = self.stage.list().filter(|list| list.picker.is(id));
         if let Some(List { picker, .. }) = list {
@@ -655,6 +667,10 @@ impl ApplicationHandler<Envelope> for Stages<'_> {
             && let Some(go) = viewer.app.on_idle(event_loop)
         {
             self.go(event_loop, go);
+        }
+        let held = matches!(&self.stage, Stage::View(viewer) if viewer.app.hold.held);
+        if std::mem::replace(&mut self.device_events, held) != held {
+            event_loop.listen_device_events(if held { WhenFocused } else { Never });
         }
         if let Some(list) = self.stage.list() {
             let next = list.picker.draw_if_due();

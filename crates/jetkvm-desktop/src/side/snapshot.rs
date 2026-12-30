@@ -90,6 +90,8 @@ pub struct Snapshot {
     pub is_full: bool,
     /// Whether the viewer sends all keys outside full screen too.
     pub send_all_keys: bool,
+    /// Whether the manual "Hold the mouse" switch is on, or `None` when relative mouse is unavailable.
+    pub hold_mouse: Option<bool>,
     /// Whether the switch for streaming to TVs is on.
     pub tv_on: bool,
     pub tv: tv::State,
@@ -203,6 +205,8 @@ pub enum Action {
     Audio(controls::Change),
     /// Fills the screen with the viewer, or gives it back its window.
     FillScreen(bool),
+    /// Turns the unsaved "Hold the mouse" switch on or off.
+    HoldMouse(bool),
     /// Changes which way to the target the user wants.
     Prefer(Preference),
     /// Has the connection on this way, which gave up, try again.

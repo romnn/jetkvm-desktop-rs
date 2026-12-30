@@ -69,10 +69,10 @@ enum Set {
 impl Cursor {
     /// Takes how the pointer looks on the target.
     pub fn take(&mut self, look: &Look) {
-        self.hidden = matches!(look, Look::Hidden);
+        self.hidden = matches!(look, Look::Hidden | Look::Caught);
         let shape = match look {
             // It comes back with the shape it had.
-            Look::Hidden => return,
+            Look::Hidden | Look::Caught => return,
             Look::Unknown => None,
             Look::Shape(shape) => Some(shape),
         };
@@ -111,19 +111,25 @@ impl Cursor {
         event_loop: &ActiveEventLoop,
         icon: Option<CursorIcon>,
         pointer: Option<Pointer>,
+        held: bool,
     ) {
+        let was_hidden = self.set == Set::Hidden;
         if self.egui != icon {
             self.egui = icon;
             self.set = Set::Egui;
         }
-        let wanted = match pointer.filter(|_| icon == Some(CursorIcon::Default)) {
+        let wanted = match pointer.filter(|_| !held && icon == Some(CursorIcon::Default)) {
             Some(Pointer::Local(scale)) => self
                 .fitted(window, event_loop, scale)
                 .map_or(Set::Egui, Set::Image),
             Some(Pointer::Hidden) => Set::Hidden,
+            None if held => Set::Hidden,
             None => Set::Egui,
         };
         if wanted == self.set {
+            if was_hidden && wanted != Set::Hidden {
+                window.set_cursor_visible(true);
+            }
             return;
         }
         match &wanted {

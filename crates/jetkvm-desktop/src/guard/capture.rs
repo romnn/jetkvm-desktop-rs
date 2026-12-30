@@ -18,8 +18,10 @@ const PRESS_LIMIT: usize = 256;
 
 #[derive(Default)]
 pub(super) struct Capture {
-    /// The window size for new presses, or none while finishing earlier presses.
-    pub full_screen: Option<bool>,
+    /// Whether desktop shortcuts go to the target.
+    pub shortcuts: bool,
+    /// Whether `Ctrl+Escape` exits full screen or lets go of the mouse.
+    pub can_exit: bool,
     pub media_key_system: Option<GuestOs>,
     /// Windows owns a press without a captured stroke, including its repeats.
     down: HashMap<Usage, Option<Stroke>>,
@@ -80,7 +82,8 @@ impl Capture {
             if let Some(owner) = self.down.get(&key) {
                 return owner.is_some();
             }
-            let owner = self.full_screen.filter(|_| foreground).and_then(|full| {
+            let active = (foreground && (self.shortcuts || self.can_exit)).then_some(self.can_exit);
+            let owner = active.and_then(|full| {
                 if !key.supported(self.media_key_system)
                     || self.pending.len() >= PRESS_LIMIT
                     || MODIFIERS.iter().any(|&(place, _)| place == code)
@@ -90,7 +93,7 @@ impl Capture {
                     return None;
                 }
                 let to = destination(kept, held, logical.unwrap_or(code), full);
-                (to != Destination::Desktop)
+                (to == Destination::Exit || (self.shortcuts && to != Destination::Desktop))
                     .then(|| Stroke::from_hook(code, key, logical, to == Destination::Exit))
             });
             self.down.insert(key, owner);
@@ -160,7 +163,7 @@ mod tests {
     fn start(keys: &Keys) -> Capture {
         let mut capture = Capture::default();
         capture.begin(keys);
-        capture.full_screen = Some(true);
+        (capture.shortcuts, capture.can_exit) = (true, true);
         capture
     }
 
@@ -305,7 +308,7 @@ mod tests {
         expect_that!(capture.pop(Some(u32::MAX - 1), None), none());
         let press = capture.pop(Some(0), None).or_fail()?;
         expect_that!(deliver(&mut keys, press, &[]), len(eq(1)));
-        capture.full_screen = None;
+        (capture.shortcuts, capture.can_exit) = (false, false);
         expect_that!(capture.has_presses(&keys), eq(true));
         expect_that!(capture.take(event(KeyD, Pressed, 0), &[], true), eq(true));
         expect_that!(capture.take(event(KeyD, Released, 2), &[], true), eq(true));
@@ -431,6 +434,29 @@ mod tests {
             deliver(&mut keys, stroke(ControlLeft, Released), &[]),
             is_empty()
         );
+        Ok(())
+    }
+
+    #[gtest]
+    fn windowed_hold_captures_only_ctrl_escape() -> googletest::Result<()> {
+        let mut c = Capture {
+            can_exit: true,
+            ..Capture::default()
+        };
+        let hit = |c: &mut Capture, held, code| {
+            c.take(
+                Key {
+                    held,
+                    ..event(code, Pressed, 1)
+                },
+                &[],
+                true,
+            )
+        };
+        assert!(!hit(&mut c, ModifiersState::ALT, KeyCode::Tab));
+        assert!(!hit(&mut c, ModifiersState::empty(), KeyD));
+        assert!(hit(&mut c, ModifiersState::CONTROL, Escape));
+        expect_that!(c.pop(None, None).or_fail()?.code, some(eq(Escape)));
         Ok(())
     }
 }

@@ -407,6 +407,7 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         on_top: Some(false),
         is_full: false,
         send_all_keys: false,
+        hold_mouse: None,
         tv_on: true,
         tv: tv::State::On(TvStatus {
             pairing: Some(PinRequest(1)),

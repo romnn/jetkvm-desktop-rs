@@ -75,16 +75,17 @@ impl Guard {
         }
     }
 
-    pub fn set(&mut self, on: bool, full: bool, keys: &Keys) {
+    pub fn set(&mut self, on: bool, can_exit: bool, keys: &Keys) {
+        let active = on || can_exit;
         let mut capture = self.capture.lock();
-        capture.full_screen = on.then_some(full);
-        if on && self.hook.is_none() {
+        (capture.shortcuts, capture.can_exit) = (on, can_exit);
+        if active && self.hook.is_none() {
             capture.begin(keys);
             drop(capture);
             self.hook = Some(self.begin().inspect_err(|err| {
                 tracing::warn!(%err, "the shortcuts of Windows stay here");
             }));
-        } else if !on && !capture.has_presses(keys) && !capture.has_pending() {
+        } else if !active && !capture.has_presses(keys) && !capture.has_pending() {
             drop(capture);
             self.end();
         }

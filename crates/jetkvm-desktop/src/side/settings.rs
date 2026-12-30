@@ -187,6 +187,16 @@ fn window(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut Vec
             Setting::SendAllKeys,
         ),
     ];
+    if let Some(on) = snapshot.hold_mouse {
+        rows.push(Row {
+            name: "Hold the mouse",
+            value: Value::Switch {
+                id: Id::unique("Hold the mouse"),
+                on,
+                action: Some(Action::HoldMouse(!on)),
+            },
+        });
+    }
     #[cfg(target_os = "macos")]
     rows.push(toggle(
         "Menu bar icon",

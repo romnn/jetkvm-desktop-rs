@@ -19,6 +19,8 @@ pub enum Look {
     Unknown,
     /// A program there hides it, as while the user types.
     Hidden,
+    /// A program hides and holds it, as a 3D program or game does.
+    Caught,
     /// It has this image.
     Shape(Shape),
 }
@@ -42,7 +44,11 @@ impl Look {
             x: u32,
             y: u32,
         }
+        let caught = params.get("caught") == Some(&Value::Bool(true));
         let Message { hidden, png, x, y } = serde_json::from_value(params)?;
+        if caught {
+            return Ok(Self::Caught);
+        }
         if hidden {
             return Ok(Self::Hidden);
         }

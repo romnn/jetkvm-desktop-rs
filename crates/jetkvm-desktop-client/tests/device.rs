@@ -722,8 +722,10 @@ async fn the_look_of_the_pointer_is_followed() -> googletest::Result<()> {
     for (message, look) in [
         (json!({"x": 5, "y": 7, "png": "aW1hZ2U="}), &shape),
         (json!({"hidden": true}), &Look::Hidden),
+        (json!({"hidden": true, "caught": true}), &Look::Caught),
         (json!({"png": "?"}), &Look::Unknown),
         (json!({"hidden": true}), &Look::Hidden),
+        (json!({"hidden": true, "caught": true}), &Look::Caught),
         (json!({}), &Look::Unknown),
         (json!({"x": 5, "y": 7, "png": "aW1hZ2U=", "new": 1}), &shape),
     ] {

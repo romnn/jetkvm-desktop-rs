@@ -143,6 +143,20 @@ impl Waiting {
                 }
                 previous.map(|(_, _, held)| held).unwrap_or_default() == *buttons
             }
+            ClientMessage::Move { buttons, .. } => {
+                let held =
+                    self.reports.iter().rev().find_map(|q| match q {
+                        Queued::Report {
+                            message:
+                                ClientMessage::Move { buttons, .. }
+                                | ClientMessage::Pointer { buttons, .. },
+                            ..
+                        } => Some(*buttons),
+                        _ => None,
+                    });
+                let delivered = self.delivered.pointer.map(|(_, _, held)| held);
+                held.or(delivered).unwrap_or(self.delivered.move_buttons) == *buttons
+            }
             _ => false,
         };
         track_keys(&mut self.keys, &message, now);
@@ -158,8 +172,20 @@ impl Waiting {
         }) = self.reports.back_mut()
         {
             if motion && *last_motion {
-                *last = message;
-                return;
+                match (&mut *last, &message) {
+                    (
+                        ClientMessage::Move { x, y, .. },
+                        ClientMessage::Move { x: dx, y: dy, .. },
+                    ) if let (Some(nx), Some(ny)) = (x.checked_add(*dx), y.checked_add(*dy)) => {
+                        (*x, *y) = (nx, ny);
+                        return;
+                    }
+                    (ClientMessage::Pointer { .. }, ClientMessage::Pointer { .. }) => {
+                        *last = message;
+                        return;
+                    }
+                    _ => {}
+                }
             }
             if let Some(sum) = add_scrolls(last, &message) {
                 *last = sum;
@@ -303,6 +329,7 @@ struct InputState {
     keys: HashMap<KeyUsage, Instant>,
     modifiers: Modifiers,
     pointer: Option<(AbsoluteCoordinate, AbsoluteCoordinate, MouseButtons)>,
+    move_buttons: MouseButtons,
 }
 
 /// The usages of the eight modifier keys, from left control to right GUI, in the order of
@@ -485,7 +512,10 @@ impl HidQueue {
                 break;
             }
             if let Some(Queued::Report { message, .. }) = waiting.reports.pop_front() {
-                if matches!(message, ClientMessage::Pointer { .. }) {
+                if matches!(
+                    message,
+                    ClientMessage::Pointer { .. } | ClientMessage::Move { .. }
+                ) {
                     waiting.pointer_sent = Some(now);
                 }
                 waiting.delivered.apply(&message, now);
@@ -523,6 +553,14 @@ impl HidQueue {
                 x,
                 y,
                 buttons: MouseButtons::default(),
+            })
+        });
+        let up = MouseButtons::default();
+        let pointer = pointer.or_else(|| {
+            (held.move_buttons != up).then_some(ClientMessage::Move {
+                x: 0,
+                y: 0,
+                buttons: up,
             })
         });
         waiting.reports = keyboard
@@ -596,6 +634,11 @@ impl InputState {
             ClientMessage::KeyboardReport { modifiers, .. } => self.modifiers = *modifiers,
             ClientMessage::Pointer { x, y, buttons } => {
                 self.pointer = Some((*x, *y, *buttons));
+                self.move_buttons = MouseButtons::default();
+            }
+            ClientMessage::Move { buttons, .. } => {
+                self.pointer = None;
+                self.move_buttons = *buttons;
             }
             ClientMessage::Handshake
             | ClientMessage::TapMediaKey(_)
@@ -796,6 +839,27 @@ mod tests {
             eq(&vec![pointer(0.5, 0.5, up).encode()])
         );
         assert_that!(take_all(&queue, now + JETKVM_MOTION_INTERVAL), is_empty());
+    }
+
+    #[gtest]
+    fn relative_moves_add_up_and_release_buttons() {
+        let (up, down) = (MouseButtons::default(), MouseButtons::PRIMARY);
+        let rel = |x, y, buttons| ClientMessage::Move { x, y, buttons };
+        let (queue, now) = (open_queue(Kind::Computer), Instant::now());
+        for m in [rel(5, -3, up), rel(7, 1, up)] {
+            queue.admit(m);
+        }
+        expect_that!(take_all(&queue, now), eq(&[rel(12, -2, up).encode()]));
+        for m in [rel(4, 2, up), rel(-1, 8, up)] {
+            queue.admit(m);
+        }
+        expect_that!(take_all(&queue, now), is_empty());
+        let later = now + COMPUTER_MOTION_INTERVAL;
+        expect_that!(take_all(&queue, later), eq(&[rel(3, 10, up).encode()]));
+        queue.admit(rel(1, 1, down));
+        expect_that!(take_all(&queue, later), eq(&[rel(1, 1, down).encode()]));
+        queue.release_all();
+        expect_that!(take_all(&queue, later), eq(&[rel(0, 0, up).encode()]));
     }
 
     /// Moves go out at most once per interval, each the newest position, while a button
