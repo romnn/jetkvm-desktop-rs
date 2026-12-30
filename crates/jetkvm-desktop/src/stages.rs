@@ -304,11 +304,13 @@ impl Stages<'_> {
             Stage::List(list) => {
                 let List { id, picker } = *list;
                 let config = Arc::clone(picker.config());
+                let screen = picker.screen();
                 let (unfinished, tasks) = picker.leave();
-                let left = Left {
+                let mut left = Left {
                     unfinished,
                     ..Left::default()
                 };
+                left.windows.screen = screen;
                 (id, config, left, tasks)
             }
             stage @ (Stage::Leaving(_) | Stage::Over) => {
@@ -427,7 +429,7 @@ impl Stages<'_> {
                 if let Some(files) = &self.files {
                     files.clear();
                 }
-                stage.picker.open(event_loop)?;
+                stage.picker.open(event_loop, last.screen)?;
             }
             Stage::View(viewer) => {
                 viewer.app.open(event_loop, last)?;
@@ -450,7 +452,7 @@ impl Stages<'_> {
             let current = viewer.app.target().clone();
             let config = Arc::clone(viewer.app.config());
             let mut list = self.start.list(Purpose::Add { current }, config);
-            match list.picker.open(event_loop) {
+            match list.picker.open(event_loop, viewer.app.screen()) {
                 Ok(()) => viewer.adding = Some(list),
                 // The viewer goes on.
                 Err(err) => tracing::error!("the window to add a computer did not open: {err:#}"),
@@ -518,7 +520,7 @@ impl Stages<'_> {
             // One that lost its surface gets it back with a new window.
             let opened = match ended.failure {
                 Some(err) => Err(err),
-                None => list.picker.open(event_loop),
+                None => list.picker.open(event_loop, None),
             };
             match (&mut self.stage, opened) {
                 (_, Ok(())) => {}

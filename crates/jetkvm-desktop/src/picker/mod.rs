@@ -39,6 +39,7 @@ use crate::drawing::{Artist, Drawing, FRAME, Frame, Gate};
 use crate::graphics::{Devices, Role};
 use crate::native::{self, Facts};
 use crate::pairing::{Before, KnownBy, KnownKey, PairedComputer, Partner};
+use crate::placement::Screen;
 use crate::question::{Dialog, Forgetting, Outcome, Question, Work};
 use crate::side::snapshot::sentence;
 use crate::side::theme::{self, Palette};
@@ -289,14 +290,14 @@ impl Picker {
         picker
     }
 
-    /// Opens the window, unless it is open.
-    pub fn open(&mut self, event_loop: &ActiveEventLoop) -> eyre::Result<()> {
+    /// Opens the window, unless it is open, on the screen where the `last` one was.
+    pub fn open(&mut self, event_loop: &ActiveEventLoop, last: Option<Screen>) -> eyre::Result<()> {
         if self.window.is_none() {
             let title = match self.purpose {
                 Purpose::Start { .. } => crate::NAME,
                 Purpose::Add { .. } => "Add Computer",
             };
-            self.window = Some(Open::new(event_loop, &self.devices, title)?);
+            self.window = Some(Open::new(event_loop, &self.devices, title, last)?);
             self.redraw();
         }
         Ok(())
@@ -308,6 +309,11 @@ impl Picker {
             open.drawing.window.set_minimized(false);
             open.drawing.window.focus_window();
         }
+    }
+
+    /// Returns the screen that shows the window.
+    pub fn screen(&self) -> Option<Screen> {
+        Screen::of(&self.window.as_ref()?.drawing.window)
     }
 
     /// Whether the window has this `id`.
@@ -704,11 +710,19 @@ fn connect(target: Target) -> Next {
 }
 
 impl Open {
-    fn new(event_loop: &ActiveEventLoop, devices: &Devices, title: &str) -> eyre::Result<Self> {
-        let attributes = Window::default_attributes()
+    fn new(
+        event_loop: &ActiveEventLoop,
+        devices: &Devices,
+        title: &str,
+        last: Option<Screen>,
+    ) -> eyre::Result<Self> {
+        let mut attributes = Window::default_attributes()
             .with_title(title)
             .with_inner_size(SIZE)
             .with_min_inner_size(LEAST_SIZE);
+        if let Some(screen) = Screen::next(event_loop, last) {
+            attributes = attributes.with_position(screen.middle(SIZE));
+        }
         let (window, access) = devices.egui_window(event_loop, attributes)?;
         let context = egui::Context::default();
         theme::dress(&context);
