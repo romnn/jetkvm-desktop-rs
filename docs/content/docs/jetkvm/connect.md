@@ -35,7 +35,7 @@ If there is no picture, go on with [Troubleshooting]({{< ref "/docs/help/trouble
 ## What to turn on in the JetKVM
 
 - **For the sound,** turn on the audio under **Audio & Camera** on the JetKVM's web page.
-  It has speech quality, and [does not play on Bluetooth]({{< ref "/docs/help/jetkvm-sound.md" >}}).
+  It has speech quality.
 - **For the clipboard and files,** turn on [OS Services]({{< ref "/docs/behind-jetkvm" >}}), and install it on the other computer.
 - **To switch the computer on and off,** the JetKVM needs [an extension or Wake-on-LAN]({{< ref "/docs/jetkvm/power.md" >}}).
 

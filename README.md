@@ -74,9 +74,8 @@ Not for:
   make changes, and input to programs that run as an administrator.
   [The guide for Windows](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/windows/#what-does-not-work)
   has the details.
-- **Music through a JetKVM**, whose sound has speech quality and
-  [does not play on Bluetooth](https://romnn.github.io/jetkvm-desktop-rs/docs/help/jetkvm-sound/).
-  The direct way has neither limit.
+- **Music through a JetKVM**, whose sound has speech quality.
+  The direct way carries stereo audio at full quality.
 - **Several viewers at once.**
   Each of the two ways has one.
   A new one asks before it takes over, except on a JetKVM.

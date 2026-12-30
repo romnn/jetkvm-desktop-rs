@@ -1331,17 +1331,17 @@ async fn read_settings(session: &Session, window: &WindowProxy) {
 ///
 /// A device that cannot answer leaves a setting unknown, which never fails the session.
 async fn read_audio_settings(session: &Session, settings: oneshot::Sender<DeviceSettings>) {
-    let (enabled, identity) = tokio::join!(
+    let (enabled, target) = tokio::join!(
         audio::playback_enabled(session),
-        crate::audio::identity(session)
+        crate::audio::target(session)
     );
     let enabled = enabled
         .inspect_err(
             |err| tracing::warn!(reason = %error_chain(err), "reading the audio setting failed"),
         )
         .ok();
-    tracing::debug!(?enabled, ?identity, "read the audio settings");
-    if settings.send(DeviceSettings { enabled, identity }).is_err() {
+    tracing::debug!(?enabled, ?target, "read the audio settings");
+    if settings.send(DeviceSettings { enabled, target }).is_err() {
         tracing::debug!("the player ended before the audio settings were read");
     }
 }

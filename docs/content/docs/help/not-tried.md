@@ -20,8 +20,6 @@ If you do, say how it went, also when it works: in an issue [of the viewer](http
   The tests run on x86-64 there.
 - **OpenGL with a graphics card.**
   It was tried with Mesa's software OpenGL.
-- **The sound of a JetKVM on a Windows laptop with Intel Smart Sound**, or on a laptop with Linux whose sound goes through a signal processor.
-  If there is none, the settings of the side window say why, and that line helps us.
 - **The sound on macOS and Windows**, and your microphone there.
   `--no-audio` leaves both out.
 

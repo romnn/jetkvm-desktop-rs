@@ -278,7 +278,7 @@ Choose [another scaling]({{< ref "/docs/settings/picture.md#scaling" >}}), such 
   On a direct connection, sound can start when the output returns.
   On a JetKVM, turn the audio on under **Audio & Camera** on its web page.
 - **"Audio is silent" or "Audio is off for this connection":** the message goes on with the reason.
-  Through a JetKVM, the sound plays [only on some outputs]({{< ref "/docs/help/jetkvm-sound.md" >}}).
+  Sound and microphone stay off when the viewer shows the computer it runs on.
 - **It plays on the wrong output:** choose the right one as the default of your system, and connect again.
 - **It is only quiet:** [turn your computer up]({{< ref "/docs/use/sound-and-microphone.md#sound" >}}).
 

@@ -33,6 +33,7 @@ Through a JetKVM it plays about 12 dB quieter than there, so you may have to tur
 
 You hear the other computer in stereo, as loud as it is there and on any output.
 A viewer that shows the computer it runs on plays nothing, as it would hear itself again and again.
+Through a JetKVM, that is so whenever a JetKVM is plugged into this computer, also when you look at another one.
 Its own microphone is never sent.
 
 On supported computers, the other computer's sound and microphone belong to the viewer while it is connected directly, as far as the connection carries them.
@@ -82,7 +83,7 @@ You hear what the computer plays into the JetKVM's USB sound card.
 First, turn the audio on under **Audio & Camera** on the JetKVM's web page.
 
 It is speech quality, G.722 at 16 kHz, so music sounds dull.
-It does not play on every output of your computer: if you hear nothing, see [No sound through a JetKVM]({{< ref "/docs/help/jetkvm-sound.md" >}}).
+If the JetKVM is attached to your computer by USB, sound and microphone stay off so your computer does not hear itself.
 
 ## Microphone
 
@@ -210,12 +211,7 @@ To remove VB-CABLE, run its setup again.
 ### Which microphone it records
 
 The viewer records the default microphone of your computer, and stays with that one until you turn it off.
-It refuses:
-
-- a USB microphone that may be a JetKVM's, which would send your voice in circles
-- one that it cannot identify.
-  On some Windows laptops, Intel Smart Sound reports the controller alone and Windows cannot identify the USB headset behind it.
-- on Linux, a source that repeats what your computer plays
+It stays off when the viewer shows the computer it runs on, and on Linux it refuses a source that repeats what your computer plays.
 
 Your system has to allow it too:
 

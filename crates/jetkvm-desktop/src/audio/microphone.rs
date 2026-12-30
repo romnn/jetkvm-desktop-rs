@@ -12,15 +12,17 @@ use std::sync::{Arc, OnceLock};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
 
-use color_eyre::eyre::{self, WrapErr as _};
+use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
+use jetkvm_desktop_client::audio::UsbIdentity;
 use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::microphone::{self, GAP, MOST_AGE, Voice, VoiceCodec, VoicePacket};
 use jetkvm_desktop_client::rpc::RpcError;
 use jetkvm_desktop_client::session::{CallError, Session};
 
 use super::resample::Resampler;
-use super::safety::{self, Endpoint, Guard};
 use super::system::{self, System};
+use super::usb::Usb;
+use super::{ATTACHED, Endpoint, THIS_COMPUTER, Target};
 use crate::connection::error_chain;
 use crate::tasks::Tasks;
 use crate::{UserEvent, WindowProxy};
@@ -125,8 +127,12 @@ impl Light {
 #[derive(Debug)]
 pub enum News {
     /// The device answered whether the target of the session with this switch can have a microphone,
-    /// or why that is unknown.
-    Answered(MicrophoneId, Result<microphone::Offer, String>),
+    /// or why that is unknown, and whether the session shows this computer.
+    Answered {
+        id: MicrophoneId,
+        answer: Result<microphone::Offer, String>,
+        blocked: Option<&'static str>,
+    },
     /// The device of this `name` records, but has given nothing but zeros for a while if it is
     /// `silent`.
     Records { name: String, silent: bool },
@@ -146,14 +152,31 @@ impl Microphone {
 
     /// Asks the device of `session` whether its target can have a microphone, to offer it if so.
     pub fn offer(&mut self, session: Session, tasks: &mut Tasks) {
+        let same = {
+            let session = session.clone();
+            async move { super::same_computer(&session).await }
+        };
+        self.offer_checked(session, tasks, same);
+    }
+
+    fn offer_checked(
+        &mut self,
+        session: Session,
+        tasks: &mut Tasks,
+        same_computer: impl Future<Output = Option<&'static str>> + Send + 'static,
+    ) {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = MicrophoneId(NEXT.fetch_add(1, Ordering::Relaxed));
         tasks.spawn({
             let (session, window) = (session.clone(), self.window.clone());
             async move {
-                let answer = microphone::offer(&session).await;
+                let (answer, blocked) = tokio::join!(microphone::offer(&session), same_computer);
                 let answer = answer.map_err(|err| error_chain(&err));
-                window.tell(UserEvent::Microphone(News::Answered(id, answer)));
+                window.tell(UserEvent::Microphone(News::Answered {
+                    id,
+                    answer,
+                    blocked,
+                }));
             }
         });
         self.offer = Some(Offer {
@@ -172,16 +195,21 @@ impl Microphone {
     }
 
     pub fn turn_on(&mut self, tasks: &mut Tasks) {
-        self.start(tasks, system::permission(), open);
+        let Some(Offer { session, .. }) = &self.offer else {
+            return;
+        };
+        let watch = watch_same_computer(session.clone());
+        self.start(tasks, system::permission(), watch, open);
     }
 
     /// Starts the job, unless one still runs, for the device that `open` opens once there is
-    /// `permission`.
+    /// `permission` and `watch` confirms the session does not show this computer.
     fn start<I: Input>(
         &mut self,
         tasks: &mut Tasks,
         permission: impl Future<Output = eyre::Result<()>> + Send + 'static,
-        open: impl FnOnce(Sink, Guard) -> eyre::Result<Opened<I>> + Send + 'static,
+        watch: impl Future<Output = eyre::Result<Option<UsbWatch>>> + Send + 'static,
+        open: impl FnOnce(Sink) -> eyre::Result<Opened<I>> + Send + 'static,
     ) {
         let (State::Off, Some(Offer { session, .. })) = (&self.state, &self.offer) else {
             return;
@@ -195,7 +223,7 @@ impl Microphone {
         let window = self.window.clone();
         // Give the recording job time to close the device when leaving.
         tasks.spawn_to_its_end(async move {
-            let ended = job(&session, voice, permission, open, window.clone()).await;
+            let ended = job(&session, voice, permission, watch, open, window.clone()).await;
             let problem = ended.err().map(|err| format!("{err:#}"));
             tracing::info!(problem = problem.as_deref(), "the microphone is off");
             window.tell(UserEvent::Microphone(News::Ended(problem)));
@@ -231,20 +259,33 @@ impl Microphone {
                 self.state = State::Off;
                 return self.note.is_some();
             }
-            (News::Answered(id, answer), _) => {
+            (
+                News::Answered {
+                    id,
+                    answer,
+                    blocked,
+                },
+                _,
+            ) => {
                 if let Some(offer) = self.offer.as_mut().filter(|offer| offer.id == id) {
-                    (offer.switch, offer.reason) = match answer {
+                    (offer.switch, offer.reason) = match (answer, blocked) {
+                        (Ok(microphone::Offer::Nothing), _) => (Switch::Missing, None),
+                        (_, Some(reason)) => (
+                            Switch::Blocked,
+                            Some(format!(
+                                "The microphone is off for this connection: {reason}."
+                            )),
+                        ),
                         // Turning it on asks again, as the target may have it by then.
-                        Ok(microphone::Offer::Takes | microphone::Offer::Inactive) => {
+                        (Ok(microphone::Offer::Takes | microphone::Offer::Inactive), None) => {
                             (Switch::Offered(id), None)
                         }
-                        Ok(microphone::Offer::Needs(remedy)) => {
+                        (Ok(microphone::Offer::Needs(remedy)), None) => {
                             (Switch::Offered(id), Some(format!("{remedy}.")))
                         }
-                        Ok(microphone::Offer::Nothing) => (Switch::Missing, None),
                         // The web interface, which can change this, takes over the session.
-                        Ok(microphone::Offer::Off) => (Switch::Blocked, Some(OFF.into())),
-                        Err(problem) => (Switch::Offered(id), Some(problem)),
+                        (Ok(microphone::Offer::Off), None) => (Switch::Blocked, Some(OFF.into())),
+                        (Err(problem), None) => (Switch::Offered(id), Some(problem)),
                     };
                 }
             }
@@ -274,6 +315,34 @@ impl Microphone {
     }
 }
 
+/// Watches whether a connected JetKVM is attached to this computer by USB.
+struct UsbWatch {
+    usb: Usb,
+    configured: Option<UsbIdentity>,
+}
+
+impl UsbWatch {
+    fn is_attached(&mut self) -> bool {
+        self.usb.poll();
+        self.usb.has_jetkvm(self.configured)
+    }
+}
+
+/// Checks whether `session` shows this computer, returning a USB watch for a JetKVM session.
+async fn watch_same_computer(session: Session) -> eyre::Result<Option<UsbWatch>> {
+    match super::target(&session).await {
+        Target::ThisComputer => eyre::bail!("{THIS_COMPUTER}"),
+        Target::Computer => Ok(None),
+        Target::JetKvm(configured) => {
+            let Ok(usb) = tokio::task::spawn_blocking(Usb::open).await else {
+                return Ok(None);
+            };
+            eyre::ensure!(!usb.has_jetkvm(configured), "{ATTACHED}");
+            Ok(Some(UsbWatch { usb, configured }))
+        }
+    }
+}
+
 /// Gives the target of `session` a microphone and records for it, until the `voice` ends.
 ///
 /// The device is closed and the target's microphone removed once this returns.
@@ -281,7 +350,8 @@ async fn job<I: Input>(
     session: &Session,
     voice: Voice,
     permission: impl Future<Output = eyre::Result<()>>,
-    open: impl FnOnce(Sink, Guard) -> eyre::Result<Opened<I>> + Send + 'static,
+    watch: impl Future<Output = eyre::Result<Option<UsbWatch>>>,
+    open: impl FnOnce(Sink) -> eyre::Result<Opened<I>> + Send + 'static,
     window: WindowProxy,
 ) -> eyre::Result<()> {
     tokio::select! {
@@ -291,25 +361,26 @@ async fn job<I: Input>(
     if !voice.is_open() {
         return Ok(());
     }
-    let guard = match session.kind() {
-        Kind::Computer => Guard::Nothing,
-        Kind::JetKvm => check_jetkvm(session).await?,
-    };
+    let watch = watch.await?;
+    if session.kind() == Kind::JetKvm {
+        check_jetkvm(session).await?;
+    }
+    if !voice.is_open() {
+        return Ok(());
+    }
     // The target first, so that nothing is recorded for one that has no use for it.
     let recorded = match microphone::switch(session, true).await {
         Ok(()) => {
             let recording = voice.clone();
-            tokio::task::spawn_blocking(move || {
-                record(&recording, |sink| open(sink, guard), &window)
-            })
-            .await
-            .unwrap_or_else(|_| Err(eyre::eyre!("it crashed")))
-            // The computer can end it too.
-            .and_then(|()| {
-                voice
-                    .problem()
-                    .map_or(Ok(()), |problem| Err(eyre::eyre!("{problem}")))
-            })
+            tokio::task::spawn_blocking(move || record(&recording, open, watch, &window))
+                .await
+                .unwrap_or_else(|_| Err(eyre::eyre!("it crashed")))
+                // The computer can end it too.
+                .and_then(|()| {
+                    voice
+                        .problem()
+                        .map_or(Ok(()), |problem| Err(eyre::eyre!("{problem}")))
+                })
         }
         // The computer says in its own words why.
         Err(CallError::Rpc(RpcError {
@@ -331,18 +402,19 @@ async fn job<I: Input>(
     recorded
 }
 
-/// Asks the JetKVM of `session` whether the target has its USB microphone now, and returns what the
-/// recording has to keep away from.
-async fn check_jetkvm(session: &Session) -> eyre::Result<Guard> {
-    let (offer, identity) = tokio::join!(microphone::offer(session), super::identity(session));
-    match offer.wrap_err("the JetKVM does not say whether the target has its USB microphone")? {
-        microphone::Offer::Takes => Guard::new(identity).map_err(eyre::Report::msg),
-        microphone::Offer::Inactive => Err(eyre::eyre!(
+/// Asks the JetKVM of `session` whether the target has its USB microphone now.
+async fn check_jetkvm(session: &Session) -> eyre::Result<()> {
+    let offer = microphone::offer(session)
+        .await
+        .wrap_err("the JetKVM does not say whether the target has its USB microphone")?;
+    match offer {
+        microphone::Offer::Takes => Ok(()),
+        microphone::Offer::Inactive => eyre::bail!(
             "the JetKVM's USB microphone is on in its settings, but the target does not have it"
-        )),
-        microphone::Offer::Needs(_) | microphone::Offer::Off | microphone::Offer::Nothing => Err(
-            eyre::eyre!("the JetKVM's USB microphone is off in its settings"),
         ),
+        microphone::Offer::Needs(_) | microphone::Offer::Off | microphone::Offer::Nothing => {
+            eyre::bail!("the JetKVM's USB microphone is off in its settings");
+        }
     }
 }
 
@@ -361,13 +433,12 @@ struct Opened<I> {
 }
 
 /// Opens the default microphone, which hands what it records to `sink`.
-///
-/// The `guard` keeps it away from the one of the JetKVM that the session is with.
-fn open(sink: Sink, guard: Guard) -> eyre::Result<Opened<system::Recording>> {
+fn open(sink: Sink) -> eyre::Result<Opened<system::Recording>> {
     let system = System::connect()?;
-    let microphone = safety::select_microphone(system.default_microphone()?, guard)
-        .map_err(|reason| eyre::eyre!(reason))?;
-    let Endpoint { name, rate, .. } = microphone.endpoint();
+    let microphone = system
+        .default_microphone()?
+        .ok_or_eyre("this computer has no microphone")?;
+    let Endpoint { name, rate, .. } = &microphone;
     let (name, rate) = (name.clone(), *rate);
     Ok(Opened {
         input: system.record(&microphone, sink)?,
@@ -381,6 +452,7 @@ fn open(sink: Sink, guard: Guard) -> eyre::Result<Opened<system::Recording>> {
 fn record<I: Input>(
     voice: &Voice,
     open: impl FnOnce(Sink) -> eyre::Result<Opened<I>>,
+    mut watch: Option<UsbWatch>,
     window: &WindowProxy,
 ) -> eyre::Result<()> {
     if !voice.is_open() {
@@ -404,6 +476,9 @@ fn record<I: Input>(
     let mut last_loud = Instant::now();
     let mut told = None;
     while voice.is_open() {
+        if let Some(watch) = &mut watch {
+            eyre::ensure!(!watch.is_attached(), "{ATTACHED}");
+        }
         if let Some(reason) = signs.failure.get() {
             eyre::bail!("{name} failed: {reason}");
         }
@@ -617,7 +692,6 @@ impl Packets {
 
 #[cfg(test)]
 mod tests {
-    use color_eyre::eyre::OptionExt as _;
     use googletest::prelude::*;
     use jetkvm_desktop_client::pairing::KeyPair;
     use jetkvm_desktop_client::session::{
@@ -745,7 +819,7 @@ mod tests {
             });
             let mut microphone = Microphone::new(window);
             let mut tasks = Tasks::new(tokio::runtime::Handle::current());
-            microphone.offer(session, &mut tasks);
+            microphone.offer_checked(session, &mut tasks, std::future::ready(None));
             let (sink, sinks) = mpsc::unbounded_channel();
             let mut trial = Self {
                 tasks,
@@ -769,8 +843,11 @@ mod tests {
         fn turn_on(&mut self) {
             let (steps, sink) = (self.steps.clone(), self.sink.clone());
             let permission = steps.reach_later(Step::Ask);
-            self.microphone
-                .start(&mut self.tasks, permission, move |recorded, _| {
+            self.microphone.start(
+                &mut self.tasks,
+                permission,
+                std::future::ready(Ok(None)),
+                move |recorded| {
                     sink.send(recorded).ok();
                     steps.reach(Step::Open).blocking_recv()?;
                     Ok(Opened {
@@ -778,7 +855,8 @@ mod tests {
                         name: "Test".into(),
                         rate: RATE,
                     })
-                });
+                },
+            );
         }
 
         /// Waits until the job reaches its next step.
@@ -940,7 +1018,9 @@ mod tests {
         trial.answer.send(Err("Install the driver"))?;
         let offer = trial.microphone.offer.as_ref();
         let session = offer.ok_or_eyre("there is a session")?.session.clone();
-        trial.microphone.offer(session, &mut trial.tasks);
+        trial
+            .microphone
+            .offer_checked(session, &mut trial.tasks, std::future::ready(None));
         trial.hear().await?;
         let MicrophoneView { switch, note, .. } = trial.microphone.view();
         assert_that!(switch, matches_pattern!(Switch::Offered(anything())));
@@ -998,6 +1078,41 @@ mod tests {
         trial.answer.send(Ok(active))?;
         trial.turn_on();
         trial.go_on_to(Step::Start).await?.send(()).ok();
+        Ok(())
+    }
+
+    /// A session that shows this computer blocks the microphone switch and refuses to record.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn it_stays_off_when_showing_this_computer() -> eyre::Result<()> {
+        let mut trial = Trial::new(true).await?;
+        let session = trial
+            .microphone
+            .offer
+            .as_ref()
+            .ok_or_eyre("there is a session")?
+            .session
+            .clone();
+        // The stand-in runs on loopback, so the real check sees that this is the same computer.
+        trial.microphone.offer(session.clone(), &mut trial.tasks);
+        trial.hear().await?;
+        let MicrophoneView { switch, note, .. } = trial.microphone.view();
+        assert_that!(switch, eq(Switch::Blocked));
+        assert_that!(note, some(contains_substring(THIS_COMPUTER)));
+
+        // Starting directly also refuses before adding a microphone to the target.
+        trial.microphone.start::<FakeInput>(
+            &mut trial.tasks,
+            std::future::ready(Ok(())),
+            watch_same_computer(session),
+            |_| eyre::bail!("should not open"),
+        );
+        assert_that!(trial.hear().await?, eq(true));
+        assert_that!(trial.microphone.light(), eq(Light::Off));
+        assert_that!(
+            trial.microphone.view().note,
+            some(contains_substring(THIS_COMPUTER))
+        );
+        assert_that!(trial.reached.try_recv(), err(anything()));
         Ok(())
     }
 

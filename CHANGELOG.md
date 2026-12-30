@@ -6,6 +6,7 @@
 - **The direct connection always comes back by itself.** The JetKVM only stands in while a program of an administrator is in front on Windows or another viewer has the place, and you no longer press **Reconnect** afterwards. After another viewer, that needs OS Services newer than 1.0.0. ([#310](https://github.com/romnn/jetkvm-desktop-rs/pull/310))
 - **An older version can read the settings of a newer one.** It ignores the keys that it does not know and names them in its log, instead of not starting. ([#312](https://github.com/romnn/jetkvm-desktop-rs/pull/312))
 - **Music and films sound as they do there** over a direct connection: at full volume instead of 12 dB quieter, and in twice the quality with OS Services newer than 1.0.0. Through a JetKVM the sound stays quieter. A viewer that shows the computer it runs on now plays nothing. ([#306](https://github.com/romnn/jetkvm-desktop-rs/pull/306))
+- **JetKVM sound and microphone work on every output and microphone**, Bluetooth, AirPlay, USB and virtual devices included, and stay off only when the viewer shows the computer it runs on. ([#249](https://github.com/romnn/jetkvm-desktop-rs/pull/249), [#271](https://github.com/romnn/jetkvm-desktop-rs/pull/271), [#315](https://github.com/romnn/jetkvm-desktop-rs/pull/315))
 - **Breaking: the viewer takes no weaker encryption than the `cipher` you choose.**
   `aes256-gcm`, the strongest, now also counts for a direct connection, and for your input, the clipboard, files
   and the shell, which stayed at AES-128 without a word.
@@ -83,7 +84,6 @@
   Statistics. ([#205](https://github.com/romnn/jetkvm-desktop-rs/pull/205))
 - `jetkvm-desktop machine terminal` through a JetKVM says which two settings to look at when there is no
   shell: the JetKVM's, and `allow-terminal` of OS Services, which versions after 1.0.0 need there too. ([#192](https://github.com/romnn/jetkvm-desktop-rs/pull/192))
-- **JetKVM sound plays on more computers**, including Windows laptops with Intel Smart Sound or Snapdragon X, USB headsets that Windows can identify behind Smart Sound, and Linux laptops and ARM boards with supported built-in audio. ([#249](https://github.com/romnn/jetkvm-desktop-rs/pull/249), [#271](https://github.com/romnn/jetkvm-desktop-rs/pull/271))
 - **Pictures no longer wait for the display,** so they can come up to a refresh earlier.
   Fast motion can show a tear, mostly in full screen; `tearing = false` in the settings file waits as before. ([#197](https://github.com/romnn/jetkvm-desktop-rs/pull/197))
 - **What you drag follows the mouse more closely** over a direct connection, which now takes 250 positions a
