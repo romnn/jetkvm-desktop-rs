@@ -83,7 +83,7 @@ Nothing at that address is a computer that the viewer can show.
 With a port in the address, or with both addresses, it says "Failed to connect" instead.
 
 - **Directly,** check that the other computer is on and awake.
-  Someone must be signed in unless you [enabled access before sign-in on Linux]({{< ref "/docs/direct/sign-in-screen.md" >}}).
+  Someone must be signed in unless you [enabled access before sign-in on Linux]({{< ref "/docs/direct/sign-in-screen.md" >}}) or [on a Mac]({{< ref "/docs/direct/mac.md#before-you-sign-in" >}}).
   Then go on with [The viewer does not get through]({{< ref "/docs/help/direct-messages.md#the-viewer-does-not-get-through" >}}).
 - **Through a JetKVM,** check that its web page opens in a browser on this computer.
 - **With "No route to host" on a Mac,** the app that you started the viewer in may lack [the Local Network permission]({{< ref "/docs/jetkvm/connect.md#local-network-on-macos" >}}).

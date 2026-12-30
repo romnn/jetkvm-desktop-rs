@@ -27,7 +27,7 @@ A [JetKVM has its own controls]({{< ref "/docs/jetkvm/power.md" >}}), also when 
 
 Leave the viewer open.
 It connects again as soon as OS Services is back, usually after someone signs in.
-On Linux you can [set up the sign-in screen]({{< ref "/docs/direct/sign-in-screen.md" >}}) so you can sign in yourself.
+[On Linux]({{< ref "/docs/direct/sign-in-screen.md" >}}) and [on a Mac]({{< ref "/docs/direct/mac.md#before-you-sign-in" >}}) you can set up the sign-in screen so you can sign in yourself.
 With a JetKVM you can also see the computer start.
 
 **Sent** means that the computer accepted the request.
