@@ -5,8 +5,6 @@
 mod linux;
 #[cfg(target_os = "linux")]
 use linux as platform;
-#[cfg(target_os = "linux")]
-pub use linux::window;
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -111,21 +109,6 @@ impl Clipboard {
     /// Returns [`Error`] when the desktop cannot be reached.
     pub fn watch(&self) -> Result<Changes, Error> {
         Ok(Changes(self.reader.watch()?))
-    }
-}
-
-/// A clipboard version pins a read or write to the offer it started with.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Version {
-    /// A known copy counts even if its text is the same as before.
-    pub copies: u64,
-    /// Wayland can replace the offer on focus without telling us whether anyone copied.
-    offers: u64,
-}
-
-impl From<u64> for Version {
-    fn from(copies: u64) -> Self {
-        Self { copies, offers: 0 }
     }
 }
 

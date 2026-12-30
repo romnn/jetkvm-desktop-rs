@@ -4,7 +4,6 @@
 //! Files move only when the user drops them on the viewer or chooses Paste here.
 
 use std::collections::HashMap;
-use std::hash::{BuildHasher as _, RandomState};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,7 +14,6 @@ use jetkvm_desktop_client::guest::{self, ClipboardStatus, FileDropError, Progres
 use jetkvm_desktop_client::hid::KeyUsage;
 use jetkvm_desktop_client::session::{CallError, Session};
 use jetkvm_desktop_client::state::{GuestClipboard, GuestInput, GuestOs, VideoState};
-use jetkvm_desktop_clipboard::Version;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use winit::event::{DropEntry, DropEvent};
 
@@ -245,9 +243,10 @@ pub const TOO_LONG_THERE: Problem = Problem {
              About 64 KB fit.",
     message: Message::TEXT_TOO_LONG,
 };
-/// Why nothing is shared when the viewer cannot reach a local clipboard.
+/// Why nothing is shared where this computer lets no app at its clipboard, as only GNOME does.
 const NO_CLIPBOARD_HERE: Problem = Problem {
-    reason: "The clipboard of this computer cannot be used, so nothing is shared.",
+    reason: "The clipboard of this computer cannot be used, so nothing is shared. On GNOME, install \
+             Xwayland and sign in again.",
     message: Message::NO_CLIPBOARD,
 };
 /// The same for a computer that is connected directly.
@@ -479,7 +478,7 @@ async fn share_clipboard<T: Clipboard + Clone + PartialEq>(
             changed = usage.changed() => if changed.is_err() { return } else { None },
             () = questions.changed() => None,
             () = tokio::time::sleep(LOOK_INTERVAL), if is_used => {
-                if exchange.looked == Some(local.version()) {
+                if exchange.looked == Some(local.count()) {
                     continue;
                 }
                 None
@@ -536,12 +535,13 @@ async fn share_clipboard<T: Clipboard + Clone + PartialEq>(
                 let _ = exchange.begin(copy, &mut target, moot, false).await;
             }
         } else if left {
+            let count = local.count();
             let (mut newer, mut asked) = (usage.clone(), questions.clone());
             tokio::select! {
                 biased;
                 _ = newer.changed() => {}
                 () = asked.changed() => {}
-                () = exchange.end(&local, &mut target) => {}
+                () = exchange.end(count, &local, &mut target) => {}
             }
         }
         if exchange.problem != told {
@@ -614,7 +614,7 @@ impl Clipboard for Session {
             ClipboardStatus::Ok if content.truncated => Some(Held::TooLarge),
             ClipboardStatus::Ok if !content.text.is_empty() => Some(Held::Text(content.text)),
             ClipboardStatus::Ok | ClipboardStatus::Empty => Some(Held::Other),
-            ClipboardStatus::Denied => Some(Held::Withheld(None)),
+            ClipboardStatus::Denied => Some(Held::Withheld),
             status => {
                 tracing::debug!(?status, "no clipboard text");
                 None
@@ -640,12 +640,10 @@ impl Clipboard for Session {
 struct Exchange<T> {
     /// The local copy we accounted for, with any secret left out.
     here: Held,
-    /// Recognize a returning password without keeping its text in the local history.
-    fingerprints: RandomState,
     /// What the target held before the user copied there.
     before: Option<Held>,
-    /// The local version at the last read or write.
-    looked: Option<Version>,
+    /// The local change count at the last read or write.
+    looked: Option<u64>,
     last: Option<T>,
     /// Why the first paste of a local copy must be left out.
     refused: Option<Message>,
@@ -656,7 +654,6 @@ impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
     fn new() -> Self {
         Self {
             here: Held::Unknown,
-            fingerprints: RandomState::new(),
             before: None,
             looked: None,
             last: None,
@@ -692,7 +689,7 @@ impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
     /// Shares a local copy and decides whether a paste may follow it.
     async fn begin(
         &mut self,
-        Snapshot { version, held }: Snapshot,
+        Snapshot { count, held }: Snapshot,
         target: &mut Target<T>,
         moot: impl Fn() -> bool,
         requested: bool,
@@ -702,16 +699,10 @@ impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
             return Err(Message::NOT_PASTED_FAILED);
         }
         let (here, secret) = match held {
-            Held::Secret(content) => {
-                let fingerprint = self.fingerprints.hash_one(&content);
-                (Held::Withheld(Some(fingerprint)), Some(content))
-            }
+            Held::Secret(content) => (Held::Withheld, Some(content)),
             held => (held, None),
         };
-        // A fresh offer on focus can still be the same copy.
-        let previous = self.looked.replace(version);
-        let new_copy =
-            previous.is_none_or(|last| last.copies != version.copies) || self.here != here;
+        let new_copy = self.looked.replace(count) != Some(count) || self.here != here;
         let new_session = self.last.as_ref() != Some(&target.session);
         self.here = here;
         if new_copy {
@@ -739,7 +730,7 @@ impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
                     self.problem = Some(TOO_LONG_HERE);
                     Some(Message::NOT_PASTED_TOO_LONG)
                 }
-                Held::Withheld(_) | Held::Secret(_) => {
+                Held::Withheld | Held::Secret(_) => {
                     if secret.is_none() {
                         self.problem = Some(PASSWORD_HERE);
                     }
@@ -800,13 +791,8 @@ impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
     }
 
     /// Fetch what changed there on focus loss unless a newer copy here would be overwritten.
-    async fn end(&mut self, local: &Share<impl System>, target: &mut Target<T>) {
-        let version = local.version();
-        let Some(before) = self
-            .before
-            .as_ref()
-            .filter(|_| self.looked == Some(version))
-        else {
+    async fn end(&mut self, count: u64, local: &Share<impl System>, target: &mut Target<T>) {
+        let Some(before) = self.before.as_ref().filter(|_| self.looked == Some(count)) else {
             return;
         };
         match target.read().await {
@@ -814,7 +800,7 @@ impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
             Some(Held::TooLarge) => self.problem = Some(TOO_LONG_THERE),
             Some(held) if held == *before || held == self.here => {}
             Some(Held::Text(content)) => {
-                match local.put(&content, version).await {
+                match local.put(&content, count).await {
                     Ok(Some(written)) => self.looked = Some(written),
                     Ok(None) => return,
                     Err(err) => {
@@ -1273,9 +1259,9 @@ mod tests {
 
     /// As this computer's clipboard.
     impl System for Text {
-        fn counter(&self) -> Arc<dyn Fn() -> Version + Send + Sync> {
+        fn counter(&self) -> Arc<dyn Fn() -> u64 + Send + Sync> {
             let copies = Arc::clone(&self.copies);
-            Arc::new(move || copies.load(Ordering::Relaxed).into())
+            Arc::new(move || copies.load(Ordering::Relaxed))
         }
 
         async fn read(&mut self, secrets: bool) -> Result<Held, Error> {
@@ -1283,18 +1269,15 @@ mod tests {
             let is_secret = self.secret.load(Ordering::Relaxed);
             let held = self.get().map(|text| match (Self::held(text), is_secret) {
                 (Held::Text(content), true) if secrets => Held::Secret(content),
-                (_, true) => Held::Withheld(None),
+                (_, true) => Held::Withheld,
                 (held, false) => held,
             });
             held.ok_or(Error::Silent)
         }
 
-        fn put(&mut self, plain: &str, version: Version) -> Result<Option<Version>, Error> {
-            if self.copies.load(Ordering::Relaxed) != version.copies || self.get().is_none() {
-                return Ok(None);
-            }
+        fn put(&mut self, plain: &str) -> Result<(), Error> {
             self.copy(plain);
-            Ok(Some(self.copies.load(Ordering::Relaxed).into()))
+            Ok(())
         }
     }
 
@@ -1711,26 +1694,6 @@ mod tests {
         shared.assert("copied", "later");
     }
 
-    #[tokio::test]
-    async fn a_refused_background_copy_survives_the_return_to_the_viewer() {
-        let shared = Shared::new("here", "old");
-        shared.set(true, true).await;
-        shared.target.copy("there");
-
-        // The desktop refuses the write and offers the same text on return.
-        let local = shared.local.content.lock().take();
-        shared.set(false, true).await;
-        *shared.local.content.lock() = local;
-        shared.set(true, true).await;
-        assert_that!(shared.paste().await, none());
-        shared.assert("here", "there");
-
-        // A real copy of the same text still wins.
-        shared.local.copy("here");
-        assert_that!(shared.paste().await, none());
-        shared.assert("here", "here");
-    }
-
     /// A text that is too long stays where it was copied, on either side, and the user is told why until
     /// one is shared again.
     #[tokio::test]
@@ -1934,30 +1897,6 @@ mod tests {
         shared.assert("another", "another");
     }
 
-    #[tokio::test]
-    async fn a_different_password_on_return_needs_its_own_paste() {
-        let shared = Shared::new("here", "old").switch("there", true);
-        shared.set(true, true).await;
-        shared.local.copy_password("password");
-        assert_that!(shared.paste().await, none());
-        shared.assert("password", "password");
-
-        // Wayland offers a different secret on entry without reporting a copy.
-        shared.set(false, true).await;
-        *shared.local.content.lock() = Some("one-time code".into());
-        shared.set(true, true).await;
-        shared.assert("one-time code", "password");
-        assert_that!(shared.paste().await, none());
-        shared.assert("one-time code", "one-time code");
-
-        // The same offer on the next entry must leave a newer remote copy alone.
-        shared.set(false, true).await;
-        shared.target.copy("newer");
-        shared.set(true, true).await;
-        assert_that!(shared.paste().await, none());
-        shared.assert("one-time code", "newer");
-    }
-
     /// A text that cannot be read as the question closes, as while another program has the clipboard open,
     /// is not sent once it can.
     #[tokio::test]
@@ -2119,13 +2058,13 @@ mod tests {
             };
             let mut exchange = Exchange::new();
             exchange.here = Text::held("here".into());
-            exchange.looked = Some(1.into());
+            exchange.looked = Some(1);
             // It is looked at before the question, and again after the answer.
             let ended = Cell::new(!asks);
             let _ = exchange
                 .begin(
                     Snapshot {
-                        version: 1.into(),
+                        count: 1,
                         held: Text::held("here".into()),
                     },
                     &mut target,
@@ -2136,15 +2075,7 @@ mod tests {
             assert_that!(target.session.get(), some(eq("")));
             let held = Text::held("here".into());
             let _ = exchange
-                .begin(
-                    Snapshot {
-                        version: 1.into(),
-                        held,
-                    },
-                    &mut target,
-                    || false,
-                    false,
-                )
+                .begin(Snapshot { count: 1, held }, &mut target, || false, false)
                 .await;
             assert_that!(target.session.get(), some(eq(after)));
         }
@@ -2222,7 +2153,7 @@ mod tests {
         for shortcut in [PasteShortcut::ControlV, PasteShortcut::ShiftInsert] {
             let (send, copy) = oneshot::channel();
             let _ = send.send(Snapshot {
-                version: 0.into(),
+                count: 0,
                 held: Held::Missing,
             });
             let result = exchange.paste(shortcut, copy, &mut target, || false).await;

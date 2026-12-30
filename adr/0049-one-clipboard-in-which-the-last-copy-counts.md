@@ -4,7 +4,6 @@
 
 Extends [ADR 10](0010-recovery-and-input-have-one-owner-each.md) on the order of input and
 [ADR 48](0048-one-computer-has-the-input-at-a-time.md) on which computer gets it.
-[ADR 83](0083-the-focused-wayland-window-shares-the-clipboard.md) describes the limits when Wayland shares the clipboard only with a focused window.
 
 ## Context
 
@@ -75,6 +74,9 @@ To avoid an echo between clipboard bridges, the sender leaves a selection alone 
   That would have to repeat what the session knows about releases, held keys and closing.
 - **Asking the other computer about every copy.**
   A JetKVM offers no notifications, and only leaving the viewer makes its text useful here.
+- **Sharing through a focused Wayland window without Xwayland.**
+  Under Wayland, both programs use `data-control` where the desktop offers it and X11 otherwise, which GNOME provides through Xwayland.
+  On GNOME without Xwayland there is no clipboard, and the side window says what to install.
 
 ## What is not known
 

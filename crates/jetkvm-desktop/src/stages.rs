@@ -54,20 +54,13 @@ pub fn run(
         }
     };
     let devices = Devices::new(event_loop.owned_display_handle(), runtime, events.clone());
-    #[cfg(target_os = "linux")]
-    let (files, window_clipboard) =
-        crate::wayland_drops::watch(event_loop.owned_display_handle(), runtime.handle().clone());
     let start = Start {
         options,
         events,
         runtime: runtime.handle().clone(),
         resources: Resources {
             devices: Rc::new(devices),
-            clipboard: LocalClipboard::new(
-                runtime.handle().clone(),
-                #[cfg(target_os = "linux")]
-                window_clipboard,
-            ),
+            clipboard: LocalClipboard::new(runtime.handle().clone()),
             writer: Writer::new(runtime.handle()),
         },
         stages: Cell::new(0),
@@ -81,7 +74,7 @@ pub fn run(
         stage,
         menu: Menu::new(move |pick| tell(Envelope::Menu(pick))),
         #[cfg(target_os = "linux")]
-        files,
+        files: None,
         active: Rc::default(),
         tvs: JoinSet::new(),
         start,
@@ -116,9 +109,9 @@ impl From<accesskit_winit::Event> for Envelope {
 struct Stages<'a> {
     stage: Stage,
     menu: Menu,
-    /// Says which window takes dropped files.
+    /// Says which window takes dropped files, once there was a viewer.
     #[cfg(target_os = "linux")]
-    files: crate::wayland_drops::Taker,
+    files: Option<crate::wayland_drops::Taker>,
     /// The viewer that takes what the user does, for a watcher outside of winit to name it.
     active: Rc<Cell<Option<StageId>>>,
     /// The TVs that still have to hear that the stream of a computer has ended.
@@ -427,13 +420,17 @@ impl Stages<'_> {
         match &mut self.stage {
             Stage::List(stage) => {
                 #[cfg(target_os = "linux")]
-                self.files.clear();
+                if let Some(files) = &self.files {
+                    files.clear();
+                }
                 stage.picker.open(event_loop)?;
             }
             Stage::View(viewer) => {
                 viewer.app.open(event_loop, last)?;
                 #[cfg(target_os = "linux")]
-                viewer.app.take_files(&self.files);
+                viewer.app.take_files(self.files.get_or_insert_with(|| {
+                    crate::wayland_drops::watch(event_loop, self.start.runtime.clone())
+                }));
             }
             Stage::Leaving(_) | Stage::Over => {}
         }
