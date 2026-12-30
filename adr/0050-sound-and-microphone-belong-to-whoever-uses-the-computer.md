@@ -50,7 +50,7 @@ It is the whole design: whatever needs an exception from it is wrong.
   It needs the permission "System Audio Recording Only".
   Without that, and before macOS 15, the viewer hears the computer and its speakers stay on.
 - **A Mac with another user at the screen:** no sound and no microphone, as they would be that user's.
-- **Windows:** the viewer hears the computer, its speakers stay on, and there is no microphone.
+- **Windows:** the viewer hears the computer, its speakers stay on, and programs there cannot hear the viewer's microphone.
 
 ## Consequences
 

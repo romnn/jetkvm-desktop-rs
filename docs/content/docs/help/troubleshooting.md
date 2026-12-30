@@ -282,7 +282,8 @@ Choose [another scaling]({{< ref "/docs/settings/picture.md#scaling" >}}), such 
 - **It plays on the wrong output:** choose the right one as the default of your system, and connect again.
 - **It is only quiet:** [turn your computer up]({{< ref "/docs/use/sound-and-microphone.md#sound" >}}).
 
-For a microphone without a switch, see [where there is one]({{< ref "/docs/use/sound-and-microphone.md#where-there-is-a-switch" >}}).
+There is no microphone switch [on a direct connection to Windows]({{< ref "/docs/use/sound-and-microphone.md#directly-to-windows" >}}).
+For other connections, see [where there is a switch]({{< ref "/docs/use/sound-and-microphone.md#where-there-is-a-switch" >}}).
 
 ## The clipboard or a file does not arrive
 

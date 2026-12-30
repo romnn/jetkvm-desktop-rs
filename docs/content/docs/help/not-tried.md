@@ -20,7 +20,7 @@ If you do, say how it went, also when it works: in an issue [of the viewer](http
   The tests run on x86-64 there.
 - **OpenGL with a graphics card.**
   It was tried with Mesa's software OpenGL.
-- **The sound on macOS and Windows**, and your microphone there.
+- **Sound and microphone in the viewer on macOS and Windows.**
   `--no-audio` leaves both out.
 
 ## The other computer
@@ -45,7 +45,7 @@ If you do, say how it went, also when it works: in an issue [of the viewer](http
 - **Through a real JetKVM.**
 - **Directly to a real Linux computer.**
   It was tried in virtual machines only.
-- **[Directly to a Mac]({{< ref "/docs/use/sound-and-microphone.md#directly-to-a-mac" >}}) or [to Windows]({{< ref "/docs/use/sound-and-microphone.md#directly-to-windows" >}}).**
+- **[Directly to a Mac]({{< ref "/docs/use/sound-and-microphone.md#directly-to-a-mac" >}}).**
   Nobody knows yet whether a normal Mac loads the driver for it.
 - **With older sound servers** on the other computer than PipeWire 1.0 and PulseAudio 16.
 

@@ -105,12 +105,12 @@ Turning it on opens **Controls** if it was closed.
 > So mute the call itself if you must not be heard.
 
 Which microphone a program gets then is up to the sound server there, which also remembers the one that you chose for a program.
-On a Mac and on Linux with [the two devices](#directly-to-linux), the program hears silence instead, and on Windows too, after what is still on its way through VB-CABLE, about 150 ms.
+On a Mac and on Linux with [the two devices](#directly-to-linux), the program hears silence instead.
 
 ### Where there is a switch
 
-- **Directly to Linux, a Mac or Windows:** yes.
-  [Linux](#directly-to-linux) with PipeWire, [a Mac](#directly-to-a-mac) and [Windows](#directly-to-windows) need something that you install once.
+- **Directly to Linux or a Mac:** yes.
+  [Linux](#directly-to-linux) with PipeWire and [a Mac](#directly-to-a-mac) need something that you install once.
   Linux with PulseAudio needs nothing more.
   If something is missing, the settings say what to do.
   If the microphone stops working for five seconds, OS Services newer than 1.0.0 tells the viewer.
@@ -194,19 +194,7 @@ It stays in the list and is silent while nobody speaks.
 
 ### Directly to Windows
 
-Programs hear you through [VB-CABLE](https://vb-audio.com/Cable/), a driver from VB-Audio, which is not a part of OS Services.
-It is free for private use, and its maker asks for a donation.
-At work, it needs [a licence](https://vb-audio.com/Services/licensing.htm).
-
-1. On the other computer, download VB-CABLE, unpack all of it, and run `VBCABLE_Setup_x64.exe` as an administrator.
-2. Restart Windows.
-3. Under **Settings → System → Sound**, choose your speakers as the output again.
-   The setup can have made **CABLE Input** the output, and then programs hear everything that the computer plays, also while no viewer is connected.
-   Until you change that, your microphone does not turn on, and it turns off if you choose the cable while you speak.
-4. Choose the microphone **CABLE Output** in the program there.
-   It stays in the list and is silent while nobody speaks and nothing else plays into the cable.
-
-To remove VB-CABLE, run its setup again.
+Programs on Windows cannot hear your microphone over a direct connection, and you still hear what the computer plays.
 
 ### Which microphone it records
 

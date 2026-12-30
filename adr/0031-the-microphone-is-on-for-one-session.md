@@ -5,7 +5,7 @@
 Makes the audio line of [ADR 13](0013-audio-plays-only-where-it-cannot-loop.md) `sendrecv`, as that
 record expected, and extends its rules to recording.
 Adds to what the side window of [ADR 21](0021-a-viewer-and-a-side-window.md) shows.
-[ADR 51](0051-a-microphone-of-a-driver.md) adds macOS and Windows, on which this record knows no microphone.
+[ADR 51](0051-a-microphone-of-a-driver.md) describes the microphone driver on macOS.
 
 **Nobody has tried the microphone through a real JetKVM yet**, only through the stand-in of
 `crates/jetkvm-desktop-device`.
@@ -87,8 +87,7 @@ a call on it.
   as it sends them itself.
 - **OS Services answers `getMicrophoneState` as a JetKVM does**, where it can add a microphone, and adds
   or removes it with `guestMicrophoneSet`.
-  A device that does not know the first call has no microphone, and the window offers no switch: a Mac,
-  an older OS Services, older firmware.
+  The window offers no switch on a direct connection to Windows or when a device does not know the first call.
   `getMicrophoneState` is only read; the JetKVM's setting is the user's to change.
   It is read as the session begins, for the switch, and again when the user turns the microphone on, so
   that nothing records for a target that does not have it.
