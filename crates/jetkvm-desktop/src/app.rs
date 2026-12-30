@@ -2423,11 +2423,14 @@ impl App {
                 self.video
                     .send_modify(|video| video.chosen.resolution = resolution);
                 let to = self.video.borrow().direct().resolution;
-                self.resolution_change = display::shown_size(&self.video_state.guest_displays)
-                    .zip(self.shown())
-                    .and_then(|(display, picture)| {
-                        resolution::Change::new(display, picture.size, (from, to), Instant::now())
-                    });
+                if from != to {
+                    let now = Instant::now();
+                    self.resolution_change = display::shown_size(&self.video_state.guest_displays)
+                        .zip(self.shown())
+                        .and_then(|(display, picture)| {
+                            resolution::Change::new(display, picture.size, (from, to), now)
+                        });
+                }
                 edits.video.insert(
                     (Way::Direct, "resolution"),
                     resolution.map(|size| size.to_string().into()),

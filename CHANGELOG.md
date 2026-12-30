@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **See why 4K changes nothing.** **Settings → Direct connection** greys out **4K**, **1440p** and **1080p** where they would look the same as a smaller one, and says how large the other computer's display is. After a change, a small circle turns until the picture has another size, for five seconds at most. ([#340](https://github.com/romnn/jetkvm-desktop-rs/pull/340))
+- **See why 4K changes nothing.** **Settings → Direct connection** greys out **4K** and **1440p** where they would look the same as a smaller one, and says how large the other computer's display is. After a change, a small circle turns until the picture has another size, for about five seconds at most. ([#340](https://github.com/romnn/jetkvm-desktop-rs/pull/340))
 - **Full screen always shows the way out.** The black bar that was empty now says that Ctrl+Esc leaves full screen, for as long as it lasts. Beside the camera of a MacBook, it still says so for the first five seconds. ([#337](https://github.com/romnn/jetkvm-desktop-rs/pull/337))
 - **The windows open in the middle and at a comfortable size.** The viewer takes 1600 by 900 points, or less on a smaller screen so that the side window fits beside it. Under X11 it was 800 by 600 pixels, which is tiny on a screen with a high resolution. On Wayland, it takes 1024 by 576 points, and the desktop decides where it opens. ([#336](https://github.com/romnn/jetkvm-desktop-rs/pull/336))
 - **Both versions at a glance.** **Settings** in the side window and the HUD (`--hud`) show the version of the viewer and that of OS Services on the other computer, directly and through a JetKVM. ([#334](https://github.com/romnn/jetkvm-desktop-rs/pull/334))

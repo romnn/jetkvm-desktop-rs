@@ -15,7 +15,8 @@ pub struct Change {
 }
 
 impl Change {
-    /// Returns the change from one limit to another, or `None` when a `display` looks the same under both.
+    /// Returns the change from one limit to another, or `None` when a `display` looks the same under both, or
+    /// the `picture` has the new size already.
     pub fn new(
         display: Resolution,
         picture: FrameSize,
@@ -23,7 +24,9 @@ impl Change {
         now: Instant,
     ) -> Option<Self> {
         let size = |limit: Option<Resolution>| display.within(limit.unwrap_or(DEFAULT_RESOLUTION));
-        (size(from) != size(to)).then(|| Self {
+        let after = size(to);
+        let is_there = (picture.width, picture.height) == (after.width, after.height);
+        (size(from) != after && !is_there).then(|| Self {
             before: picture,
             until: now + PATIENCE,
         })
@@ -48,6 +51,9 @@ mod tests {
         let (small, large) = (size(1920, 1080), size(3840, 2160));
         let (now, full) = (Instant::now(), picture(3840, 2160));
         let change = |display, limits| Change::new(display, full, limits, now);
+        // The computer's own limit gave this size before the user asked for it.
+        let capped = Change::new(large, picture(1920, 1080), (None, Some(small)), now);
+        expect_that!(capped.is_none(), eq(true));
 
         expect_that!(change(large, (None, Some(large))).is_none(), eq(true));
         expect_that!(change(small, (None, Some(small))).is_none(), eq(true));
