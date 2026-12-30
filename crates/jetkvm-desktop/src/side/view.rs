@@ -1169,6 +1169,34 @@ mod tests {
         Ok(())
     }
 
+    #[gtest]
+    fn a_resolution_that_changes_nothing_says_why() {
+        let now = Instant::now();
+        let mut snapshot = preview::snapshot(State::WithoutJetkvm, now);
+        let reasons = |snapshot: &Snapshot| {
+            let texts = texts_of(snapshot, Tab::Settings, now);
+            let says = |text: &String| text.starts_with("The other computer's display is");
+            texts.into_iter().filter(says).collect::<Vec<_>>()
+        };
+        for (width, height, reason) in [
+            (1920, 1080, Some("1080p")),
+            (1920, 1200, Some("1920x1200")),
+            // Only 4K shows all of this one.
+            (2560, 1600, None),
+            (3840, 2160, None),
+        ] {
+            snapshot.displays = vec![preview::display_of(width, height)];
+            let expected = reason.map(|size| {
+                format!(
+                    "The other computer's display is {size}, so a higher resolution looks the same."
+                )
+            });
+            expect_that!(reasons(&snapshot), eq(&Vec::from_iter(expected)));
+        }
+        snapshot.displays.clear();
+        expect_that!(reasons(&snapshot), is_empty());
+    }
+
     /// The names in the diagram leave each other their room: a long one of the computer is cut, and is whole
     /// in the section below, and the address of a JetKVM whose computer has no name is between the two others.
     #[gtest]

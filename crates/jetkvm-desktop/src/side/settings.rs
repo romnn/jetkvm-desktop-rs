@@ -1,9 +1,9 @@
 //! The Settings tab: what is streamed and how it is shown.
 
-use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Ui, pos2, vec2};
+use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Ui, Vec2, pos2, vec2};
 use jetkvm_desktop_cast::{Failure, PinRequest, Playing, Stage, Status};
 use jetkvm_desktop_client::address::DeviceAddress;
-use jetkvm_desktop_client::display::GuestDisplay;
+use jetkvm_desktop_client::display::{self, GuestDisplay};
 use jetkvm_desktop_client::guest::Progress;
 use jetkvm_desktop_client::system_state::Broker;
 use jetkvm_desktop_client::video::{Bitrate, Rates, Resolution};
@@ -55,7 +55,18 @@ enum Value<'a> {
 struct Choice {
     name: String,
     current: bool,
+    state: ChoiceState,
     action: Action,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum ChoiceState {
+    #[default]
+    Ready,
+    /// It would change nothing, and a note below says why.
+    Useless,
+    /// The user chose it, and it does not show yet.
+    Pending,
 }
 
 /// Says that the settings are not saved, if that is so.
@@ -107,6 +118,7 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
                 .map(|&scaling| Choice {
                     name: capitalized(scaling.name()),
                     current: scaling == snapshot.scaling,
+                    state: ChoiceState::default(),
                     action: Action::Change(Setting::Scaling(scaling)),
                 })
                 .collect(),
@@ -175,6 +187,7 @@ fn window(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut Vec
                     .map(|&theme| Choice {
                         name: <&str>::from(theme).to_owned(),
                         current: theme == snapshot.full_screen_bars,
+                        state: ChoiceState::default(),
                         action: Action::Change(Setting::FullScreenBars(theme)),
                     })
                     .collect(),
@@ -340,6 +353,7 @@ fn connection(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut
         let choice = |name: &str, preference| Choice {
             name: name.into(),
             current: ways.preference == preference,
+            state: ChoiceState::default(),
             action: Action::Prefer(preference),
         };
         rows.push(Row {
@@ -503,7 +517,16 @@ fn video(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut Vec<
             (1920, 1080) => "1080p".into(),
             _ => r.to_string(),
         };
-        let mut rows = vec![video_choice(
+        let display = display::shown_size(&snapshot.displays);
+        // A smaller one of them already holds the whole display.
+        let is_useless = |wanted: Resolution| {
+            display.is_some_and(|display| {
+                sizes
+                    .iter()
+                    .any(|&other| other != wanted && wanted.holds(other) && other.holds(display))
+            })
+        };
+        let mut resolution = video_choice(
             "Resolution",
             unset(Way::Direct),
             (
@@ -513,9 +536,33 @@ fn video(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut Vec<
             &sizes,
             size,
             Setting::DirectResolution,
-        )];
+        );
+        if let Value::Choice(choices) = &mut resolution.value {
+            for choice in choices {
+                choice.state = match choice.action {
+                    _ if choice.current && snapshot.resolution_pending => ChoiceState::Pending,
+                    Action::Change(Setting::DirectResolution(Some(wanted)))
+                        if is_useless(wanted) =>
+                    {
+                        ChoiceState::Useless
+                    }
+                    _ => ChoiceState::Ready,
+                };
+            }
+        }
+        let mut rows = vec![resolution];
         rows.extend(rate_rows(snapshot, Way::Direct, unset(Way::Direct)));
         group(ui, "Direct connection", rows, palette, actions);
+        if let Some(display) = display.filter(|_| sizes.into_iter().any(is_useless)) {
+            note(
+                ui,
+                &format!(
+                    "The other computer's display is {}, so a higher resolution looks the same.",
+                    size(display)
+                ),
+                palette,
+            );
+        }
     }
     if snapshot.has_jetkvm {
         let mut rows = Vec::from(rate_rows(snapshot, Way::JetKvm, unset(Way::JetKvm)));
@@ -591,6 +638,7 @@ fn video_choice<T: Copy + PartialEq>(
     let choices = values.into_iter().map(|value| Choice {
         name: value.map_or_else(|| unset.into(), &label),
         current: value == current,
+        state: ChoiceState::default(),
         action: Action::Change(setting(value)),
     });
     Row {
@@ -617,6 +665,7 @@ fn displays(snapshot: &Snapshot) -> Option<Row<'static>> {
         Choice {
             name: format!("{name}, {width} × {height}"),
             current: *shown,
+            state: ChoiceState::default(),
             action: Action::ShowDisplay(ChosenDisplay {
                 id: id.clone(),
                 name: name.clone(),
@@ -954,7 +1003,7 @@ fn choose(
             _ => &current.name,
         };
         let right = icon.left() - 4.0;
-        write_short(
+        let written = write_short(
             ui,
             pos2(right, row.center().y),
             Align2::RIGHT_CENTER,
@@ -962,25 +1011,41 @@ fn choose(
             right - label_end - 8.0,
             ink,
         );
+        if current.state == ChoiceState::Pending {
+            let place = Align2::RIGHT_CENTER
+                .anchor_size(written.left_center() - vec2(8.0, 0.0), Vec2::splat(TEXT));
+            egui::Spinner::new()
+                .color(palette.quiet)
+                .paint_at(ui, place);
+        }
     }
     menu(&response, egui::RectAlign::BOTTOM_END, palette, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         for choice in choices {
-            let (face, ink) = if choice.current {
-                (Face::Medium, palette.accent)
-            } else {
-                (Face::Regular, palette.ink)
+            let useless = choice.state == ChoiceState::Useless;
+            let (face, ink) = match (choice.current, useless) {
+                (_, true) => (Face::Regular, palette.idle),
+                (true, false) => (Face::Medium, palette.accent),
+                (false, false) => (Face::Regular, palette.ink),
             };
             let job = egui::text::LayoutJob::single_section(choice.name, face.format(TEXT, ink));
             let galley = ui.painter().layout_job(job);
             let size = vec2(galley.size().x.max(CHOICE_MIN_WIDTH) + 20.0, 28.0);
-            let (row, response) = ui.allocate_at_least(size, Sense::click());
+            let sense = if useless {
+                Sense::hover()
+            } else {
+                Sense::click()
+            };
+            let (row, response) = ui.allocate_at_least(size, sense);
             ui.ctx().accesskit_node_builder(response.id, |node| {
                 node.set_role(egui::Role::MenuItemRadio);
+                if useless {
+                    node.set_disabled();
+                }
                 node.set_label(galley.text());
                 node.set_toggled(choice.current.into());
             });
-            if response.hovered() {
+            if response.hovered() && !useless {
                 ui.painter()
                     .rect_filled(row, CornerRadius::same(6), palette.on_floating().raised);
             }

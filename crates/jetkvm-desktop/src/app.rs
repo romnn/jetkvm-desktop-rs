@@ -13,6 +13,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use jetkvm_desktop_client::discovery::Kind;
+use jetkvm_desktop_client::display;
 use jetkvm_desktop_client::hid::{AbsoluteCoordinate, ClientMessage, MouseButtons};
 use jetkvm_desktop_client::numbers::Load;
 use jetkvm_desktop_client::pairing::PublicKey;
@@ -22,6 +23,7 @@ use jetkvm_desktop_client::reach::Reach;
 use jetkvm_desktop_client::session::{Cipher, Session, Statistics};
 use jetkvm_desktop_client::state::{DeviceState, GuestInput, GuestOs, VideoState};
 use jetkvm_desktop_client::system_state::{self, Broker, Feed, SystemState};
+use jetkvm_desktop_client::video::DEFAULT_RESOLUTION;
 use jetkvm_desktop_video::{GraphicsDevice, Scaling, TooLarge, VideoRenderer, Viewport};
 use tokio::sync::watch;
 use winit::dpi::{LogicalPosition, PhysicalPosition, PhysicalSize};
@@ -87,6 +89,9 @@ const GPU_POLL_INTERVAL: Duration = Duration::from_millis(1);
 /// How long a redraw that could not create the lost surface again lets pass before it
 /// tries again.
 const SURFACE_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How long the side window waits for pictures of the resolution that the user chose.
+const RESOLUTION_PATIENCE: Duration = Duration::from_secs(5);
 
 /// The resources shared by successive viewers.
 #[derive(Clone)]
@@ -157,6 +162,8 @@ pub struct App {
     side: Option<Box<SideWindow>>,
     /// The next launch can use a new address while power controls still name this JetKVM.
     next_address: Option<String>,
+    /// When the user chose the resolution that a direct connection asks for.
+    resolution_chosen: Option<Instant>,
     /// Whether the side window stays above other windows.
     side_on_top: bool,
     /// Whether the buttons at the top edge show.
@@ -649,6 +656,7 @@ impl App {
             history: History::default(),
             side: None,
             next_address: None,
+            resolution_chosen: None,
             side_on_top: always_on_top,
             offers_buttons: false,
             tv: streaming,
@@ -869,6 +877,22 @@ impl App {
         self.picture?.ok()
     }
 
+    /// Whether the pictures do not have the size yet that the chosen resolution gives them.
+    ///
+    /// The computer can have a lower limit of its own, so this ends after a while either way.
+    fn is_resolution_pending(&self) -> bool {
+        let display = display::shown_size(&self.video_state.guest_displays);
+        let waits = self
+            .resolution_chosen
+            .is_some_and(|chosen| chosen.elapsed() < RESOLUTION_PATIENCE);
+        waits
+            && display.zip(self.shown()).is_some_and(|(display, picture)| {
+                let limit = self.video.borrow().direct().resolution;
+                let wanted = display.within(limit.unwrap_or(DEFAULT_RESOLUTION));
+                (picture.size.width, picture.size.height) != (wanted.width, wanted.height)
+            })
+    }
+
     /// Measures the session as of its new `statistics`, for the HUD and the side window.
     fn measure(&mut self, statistics: Statistics) {
         let measurement = self.meter.measure(
@@ -1073,6 +1097,7 @@ impl App {
                     .session
                     .as_ref()
                     .is_some_and(|session| session.kind() == Kind::Computer),
+            resolution_pending: self.is_resolution_pending(),
             displays: self.video_state.guest_displays.clone(),
             missing_display: self.displays.missing(&self.video_state.guest_displays),
             audio: self.audio_controls(),
@@ -2413,6 +2438,7 @@ impl App {
             Setting::DirectResolution(resolution) => {
                 self.video
                     .send_modify(|video| video.chosen.resolution = resolution);
+                self.resolution_chosen = Some(Instant::now());
                 edits.video.insert(
                     (Way::Direct, "resolution"),
                     resolution.map(|size| size.to_string().into()),
