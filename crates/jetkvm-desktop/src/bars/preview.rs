@@ -110,7 +110,7 @@ impl State {
     }
 }
 
-/// Which side of the picture is free, and how thick the bar there is.
+/// Which two sides of the picture are free, and how thick each bar is.
 #[derive(Debug, Clone, Copy)]
 pub enum Free {
     Below(f32),
@@ -118,18 +118,16 @@ pub enum Free {
 }
 
 impl Free {
-    /// Returns a screen of `size` at `corner`, whose bar is where `theme` has it.
-    pub fn place(self, theme: Theme, corner: egui::Pos2, size: Vec2) -> Place {
+    /// Returns a screen of `size` at `corner`, with the picture in its middle.
+    pub fn place(self, corner: egui::Pos2, size: Vec2) -> Place {
         let screen = Rect::from_min_size(corner, size);
-        let mut picture = screen;
-        match self {
-            Self::Below(thickness) => picture.max.y -= thickness,
-            Self::Beside(thickness) if theme == Theme::Terminal => picture.min.x += thickness,
-            Self::Beside(thickness) => picture.max.x -= thickness,
-        }
+        let free = match self {
+            Self::Below(thickness) => vec2(0.0, thickness),
+            Self::Beside(thickness) => vec2(thickness, 0.0),
+        };
         Place {
             screen,
-            picture,
+            picture: screen.shrink2(free),
             camera: None,
             is_looked_at: false,
         }
@@ -207,7 +205,8 @@ fn draw_the_bars() -> eyre::Result<()> {
                     eyre::bail!("unexpected window event");
                 };
                 let changed = layer.take(*ready);
-                assert_eq!(changed, theme != Theme::Alert || state == State::Bad);
+                let is_black = camera.is_some() && theme == Theme::Alert && state == State::Well;
+                assert_eq!(changed, !is_black);
                 let camera_images = camera_textures(&context, &mut layer);
                 layer.present(&context);
                 // Presenting another picture with the same measurements starts no job.

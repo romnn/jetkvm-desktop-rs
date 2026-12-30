@@ -187,24 +187,31 @@ impl Bars {
             self.layout = None;
             return Vec::new();
         };
-        let keys;
-        let marks = if hint {
-            self.layout = None;
+        if hint {
             self.light.aim([1.0, 0.0], now, AT_ONCE);
-            let painter = context.layer_painter(LayerId::background());
-            keys = themes::hint(&painter, region, self.theme);
-            &keys
         } else {
             self.shine(place.is_looked_at, now);
-            self.lay_out(context, region, now);
-            let Some(layout) = &self.layout else {
-                return Vec::new();
-            };
-            &layout.marks
+        }
+        let painter = context.layer_painter(LayerId::background());
+        let way_out = match region {
+            Region::BesidePicture([_, other], shape) => {
+                self.lay_out(context, region, now);
+                themes::hint(&painter, other, shape)
+            }
+            // The theme needs both areas.
+            Region::BesideCamera(areas) if hint => {
+                self.layout = None;
+                themes::hint_at_camera(&painter, areas, self.theme)
+            }
+            Region::BesideCamera(_) => {
+                self.lay_out(context, region, now);
+                Vec::new()
+            }
         };
         let colors = Colors::new(self, now);
-        marks
-            .iter()
+        let theme = self.layout.iter().flat_map(|layout| &layout.marks);
+        theme
+            .chain(&way_out)
             .filter_map(|mark| {
                 let color = colors.color(mark);
                 (color != Color32::TRANSPARENT).then(|| (mark.clone(), color))
@@ -282,13 +289,15 @@ impl Bars {
 
     /// Whether the bars look different after `now` by themselves.
     pub fn moves(&self, now: Instant) -> bool {
+        if self.light.moves(now) {
+            return true;
+        }
         let Some(layout) = &self.layout else {
             return false;
         };
         let lengths = self.theme == Theme::Widget
             || self.theme == Theme::Path && layout.region.shape().lies();
-        self.light.moves(now)
-            || matches!(self.theme, Theme::Widget | Theme::Path) && self.alarms.moves(now)
+        matches!(self.theme, Theme::Widget | Theme::Path) && self.alarms.moves(now)
             || lengths && self.lengths.moves(now)
             || layout
                 .marks
@@ -328,7 +337,8 @@ impl Place {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Region {
-    BesidePicture(Rect, Shape),
+    /// The bar of the theme, and the one on the other side of the picture.
+    BesidePicture([Rect; 2], Shape),
     BesideCamera([Rect; 2]),
 }
 
@@ -342,8 +352,7 @@ impl Region {
 
     fn clips(self) -> [Rect; 2] {
         match self {
-            Self::BesidePicture(rect, _) => [rect, Rect::NOTHING],
-            Self::BesideCamera(areas) => areas,
+            Self::BesidePicture(areas, _) | Self::BesideCamera(areas) => areas,
         }
     }
 }
@@ -372,18 +381,24 @@ fn region(theme: Theme, place: &Place) -> Option<Region> {
     } = *place;
     let below = Rect::from_min_max(pos2(screen.left(), picture.bottom()), screen.max);
     let lies = below.height() > screen.right() - picture.right();
-    let (area, thickness, Room { least, thick }, shapes) = if lies {
-        (below, below.height(), LYING, [Shape::Low, Shape::Tall])
+    let (areas, thickness, Room { least, thick }, shapes) = if lies {
+        let above = Rect::from_min_max(screen.min, pos2(screen.right(), picture.top()));
+        (
+            [below, above],
+            below.height(),
+            LYING,
+            [Shape::Low, Shape::Tall],
+        )
     } else {
         let left = Rect::from_min_max(screen.min, pos2(picture.left(), screen.bottom()));
         let right = Rect::from_min_max(pos2(picture.right(), screen.top()), screen.max);
         // What has the most to say is out of the way of what the picture ends with.
-        let area = if theme == Theme::Terminal {
-            left
+        let areas = if theme == Theme::Terminal {
+            [left, right]
         } else {
-            right
+            [right, left]
         };
-        (area, area.width(), STANDING, [Shape::Slim, Shape::Wide])
+        (areas, right.width(), STANDING, [Shape::Slim, Shape::Wide])
     };
     let [thin_shape, thick_shape] = shapes;
     let shape = if thickness < thick {
@@ -391,7 +406,7 @@ fn region(theme: Theme, place: &Place) -> Option<Region> {
     } else {
         thick_shape
     };
-    (thickness >= least).then_some(Region::BesidePicture(area, shape))
+    (thickness >= least).then_some(Region::BesidePicture(areas, shape))
 }
 
 /// The color of everything at one moment.
@@ -516,7 +531,7 @@ mod tests {
             Self {
                 context,
                 bars: Bars::new(theme),
-                place: free.place(theme, egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0)),
+                place: free.place(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0)),
                 now: Instant::now(),
             }
         }

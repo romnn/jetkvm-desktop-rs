@@ -9,10 +9,10 @@ use std::sync::LazyLock;
 use egui::{CornerRadius, Painter, Rect, Vec2, pos2, vec2};
 use strum::VariantArray as _;
 
+use super::Theme;
 use super::facts::{Facts, Jetkvm, Numbers, Stopped};
 use super::sheet::{Align, Ink, Mark, Pen, Piece, Slot, frame, icon, microphone};
 use super::table::{self, Type, path, quiet, sentence, terminal, widget};
-use super::{Region, Theme};
 use crate::measure::Part;
 use crate::side::theme::Face;
 use crate::verdict::{self, Verdict};
@@ -46,60 +46,56 @@ pub struct Scene<'a> {
     pub right_of_camera: Option<Rect>,
 }
 
-/// The first five seconds in full screen belong to the way out.
-pub fn hint(painter: &Painter, region: Region, theme: Theme) -> Vec<Mark> {
-    let shape = region.shape();
-    let [area, _] = region.clips();
+/// Shows the way out of full screen in the bar on the other side of the picture.
+pub fn hint(painter: &Painter, area: Rect, shape: Shape) -> Vec<Mark> {
     let pen = Pen::new(painter, Face::Tabular, table::SLIM);
+    if shape.lies() {
+        let area = area.shrink2(vec2(table::SIDE, 0.0));
+        return hint_in_a_row(pen).placed(area, Align::Start, Align::Middle);
+    }
+    let (words_pen, side) = if shape == Shape::Slim {
+        (pen, table::SIDE_SLIM)
+    } else {
+        (pen.sized(table::TEXT), table::SIDE)
+    };
+    let mut room = area.shrink2(vec2(side, table::BOTTOM));
+    room.min.y = area.min.y;
+    let words = words_pen.write(HINT, Ink::Quiet);
+    let words = if words.size.x <= room.width() {
+        words
+    } else {
+        let lines = ["leaves full", "screen"];
+        Piece::column(0.0, lines.map(|line| words_pen.write(line, Ink::Quiet)))
+    };
+    Piece::column(10.0, [hint_keys(pen), words]).placed(room, Align::Start, Align::End)
+}
+
+/// Shows it in the place of the theme, which needs both areas beside the camera.
+pub fn hint_at_camera(painter: &Painter, areas: [Rect; 2], theme: Theme) -> Vec<Mark> {
+    let row = hint_in_a_row(Pen::new(painter, Face::Tabular, table::SLIM));
+    let pieces = if matches!(theme, Theme::Widget | Theme::Path) {
+        [Piece::default(), row]
+    } else {
+        [row, Piece::default()]
+    };
+    at_the_camera(areas, pieces)
+}
+
+const HINT: &str = "leaves full screen";
+
+fn hint_in_a_row(pen: Pen<'_>) -> Piece {
+    let words = pen.sized(table::TEXT).write(HINT, Ink::Quiet);
+    Piece::row(8.0, [hint_keys(pen), words])
+}
+
+fn hint_keys(pen: Pen<'_>) -> Piece {
     let keys = ["Ctrl", "Esc"].map(|key| {
         let text = pen.write(key, Ink::Strong).padded(6.0, 0.0, 6.0, 0.0);
         Piece::outline(text.size + Vec2::splat(2.0), 4, Ink::Key)
             .moved(Vec2::splat(-1.0))
             .with(text)
     });
-    let keys = Piece::row(4.0, keys);
-    let pen = if shape == Shape::Slim {
-        pen
-    } else {
-        pen.sized(table::TEXT)
-    };
-    let words = pen.write("leaves full screen", Ink::Quiet);
-    if shape.lies() {
-        let row = Piece::row(8.0, [keys, words]);
-        if let Region::BesideCamera(areas) = region {
-            let pieces = if matches!(theme, Theme::Widget | Theme::Path) {
-                [Piece::default(), row]
-            } else {
-                [row, Piece::default()]
-            };
-            return at_the_camera(areas, pieces);
-        }
-        let mut room = area.shrink2(vec2(table::SIDE, 0.0));
-        return match theme {
-            Theme::Widget | Theme::Path => row.placed(room, Align::End, Align::Middle),
-            Theme::Quiet | Theme::Alert if shape == Shape::Tall => {
-                room.max.y -= table::BOTTOM;
-                row.placed(room, Align::Start, Align::End)
-            }
-            _ => row.placed(room, Align::Start, Align::Middle),
-        };
-    }
-    let side = if shape == Shape::Slim {
-        table::SIDE_SLIM
-    } else {
-        table::SIDE
-    };
-    let mut room = area.shrink2(vec2(side, table::BOTTOM));
-    room.min.y = area.min.y;
-    let words = if words.size.x <= room.width() {
-        words
-    } else {
-        Piece::column(
-            0.0,
-            ["leaves full", "screen"].map(|word| pen.write(word, Ink::Quiet)),
-        )
-    };
-    Piece::column(10.0, [keys, words]).placed(room, Align::Start, Align::End)
+    Piece::row(4.0, keys)
 }
 
 fn whole(value: f64) -> String {

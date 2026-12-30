@@ -75,7 +75,8 @@ Set `follow-mouse = false` in [the settings file]({{< ref "/docs/settings/file.m
 
 When the picture leaves enough room in full screen, the viewer shows the computer's name and the [latency]({{< ref "/docs/use/metrics.md" >}}) in the black space beside or below it.
 On a MacBook display with a camera cutout, the bars use the strip beside the camera even when the picture fills the area below.
-For the first five seconds, the bar shows how to leave full screen.
+The black space on the other side always shows how to leave full screen.
+Beside a camera cutout, both sides are taken, so you see that only for the first five seconds.
 The bars dim while you work and brighten when you move the pointer over either one.
 The bars update with each picture, or on their own once the picture has stood still for a second.
 A slow connection gets the same warning as in **Metrics**.
@@ -91,7 +92,7 @@ Choose **Settings → Window → Full screen bars** in the side window, or set `
 | `"widget"` | A card with latency and frames per second |
 | `"path"` | How long encoding, the network and decoding take |
 | `"terminal"` | The numbers in green, including packet loss |
-| `"off"` | Black bars |
+| `"off"` | Black bars, also without how to leave full screen |
 
 ## The side window
 
