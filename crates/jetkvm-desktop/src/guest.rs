@@ -594,8 +594,17 @@ impl Remote {
         Self { held, count: None }
     }
 
+    fn same_contents(&self, other: &Self) -> bool {
+        // A text-only reply reports pictures and files alike.
+        match (&self.held, &other.held) {
+            (Held::Other, Held::Picture) => self.count.is_none(),
+            (Held::Picture, Held::Other) => other.count.is_none(),
+            (here, there) => here == there,
+        }
+    }
+
     fn same_copy(&self, other: &Self) -> bool {
-        self.held == other.held
+        self.same_contents(other)
             && self
                 .count
                 .zip(other.count)
@@ -811,9 +820,7 @@ impl<T: Clipboard + Clone + PartialEq + Send + Sync + 'static> Exchange<T> {
             && shortcut == PasteShortcut::ShiftInsert
             && target.allows.os != GuestOs::Windows
         {
-            if matches!(copy.held, Held::Picture | Held::ReceivedPicture)
-                && target.session.shares_pictures()
-            {
+            if matches!(copy.held, Held::Picture | Held::ReceivedPicture) {
                 let _ = self.begin(copy, local, target, moot, false).await;
                 return Err(Message::NOT_PASTED_PRIMARY);
             }
@@ -977,12 +984,10 @@ impl<T: Clipboard + Clone + PartialEq + Send + Sync + 'static> Exchange<T> {
             self.problem = None;
             self.last = Some(target.session.clone());
             self.picture = Some(PictureUpload::Sending(Box::pin(async move {
-                let Some(before) = remote.read().await else {
-                    return Err(previous);
-                };
+                let before = remote.read().await.ok_or(None)?;
                 if !copied && before.held != Held::Nothing {
-                    // Reconnecting alone cannot make a failed upload safe to paste.
-                    if ready || previous.is_some_and(|old| !before.same_copy(&old)) {
+                    // The clipboard can outlive the watcher that counted its changes.
+                    if ready || previous.is_some_and(|old| !before.same_contents(&old)) {
                         return Ok(before);
                     }
                     return Err(Some(before));
@@ -1003,7 +1008,7 @@ impl<T: Clipboard + Clone + PartialEq + Send + Sync + 'static> Exchange<T> {
         match self.picture {
             Some(PictureUpload::Sending(_)) => Err(Message::NOT_PASTED_PICTURE),
             Some(PictureUpload::Failed) if requested => {
-                if self.refused.is_some() && self.before.is_some() {
+                if self.refused.is_some() {
                     self.remember_target(target, false, true, true, || false)
                         .await?;
                 }
@@ -1589,7 +1594,7 @@ mod tests {
             self.get().map(|text| {
                 let held = if self.png.lock().is_some() && self.secret.load(Ordering::Relaxed) {
                     Held::Withheld
-                } else if self.png.lock().is_some() {
+                } else if self.direct && self.png.lock().is_some() {
                     Held::Picture
                 } else if is_empty {
                     Held::Nothing
@@ -2035,8 +2040,17 @@ mod tests {
             held: Held::Picture,
         };
         // A reconnect alone cannot make the old text safe to paste.
-        for session in [0, 1] {
-            target.session.session = session;
+        // Restarting the Linux watcher also resets its count.
+        // The last session can read the target only on the paste itself.
+        for (changes, first) in [
+            (2, Some("old")),
+            (2, Some("old")),
+            (0, Some("old")),
+            (1, None),
+        ] {
+            target.session.session += 1;
+            target.session.copies.store(changes, Ordering::Relaxed);
+            *target.session.content.lock() = first.map(str::to_owned);
             assert_eq!(
                 exchange
                     .begin(copy(), &local.share, &mut target, || false, false)
@@ -2045,6 +2059,7 @@ mod tests {
             );
             let result = exchange.picture_result().await;
             exchange.picture_finished(result);
+            *target.session.content.lock() = Some("old".into());
             assert_eq!(
                 exchange
                     .begin(copy(), &local.share, &mut target, || false, true)
@@ -2060,6 +2075,24 @@ mod tests {
                 .await,
             Ok(())
         );
+    }
+
+    #[tokio::test]
+    async fn a_jetkvm_cannot_confirm_that_an_old_picture_changed() {
+        let mut shared = Shared::new("", "");
+        shared.target.direct = true;
+        shared.target.limit = 3;
+        shared.target.copy_image(b"old", false);
+        shared.local.copy_image(b"oversized", false);
+        shared.set(true, true).await;
+        tokio::time::timeout(PASTE_PATIENCE, shared.target.transferring.notified())
+            .await
+            .unwrap();
+
+        shared.target.session += 1;
+        shared.target.direct = false;
+        shared.set(true, true).await;
+        assert_eq!(shared.paste().await, Some(Message::NOT_PASTED_FAILED));
     }
 
     #[tokio::test]
@@ -2080,6 +2113,10 @@ mod tests {
         shared.target.session += 1;
         shared.target.direct = false;
         shared.set(true, true).await;
+        assert_eq!(
+            shared.press(PasteShortcut::ShiftInsert).await.err(),
+            Some(Message::NOT_PASTED_PRIMARY)
+        );
         shared.target.session += 1;
         shared.target.direct = true;
         shared.set(true, true).await;
