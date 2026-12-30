@@ -74,6 +74,7 @@ Not for:
   make changes, and input to programs that run as an administrator.
   [The guide for Windows](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/windows/#what-does-not-work)
   has the details.
+- **Sending your microphone directly to Windows.**
 - **Music through a JetKVM**, whose sound has speech quality.
   The direct way carries stereo audio at full quality.
 - **Several viewers at once.**
@@ -269,7 +270,7 @@ Nobody has tried these on the real thing yet:
   The tests run on Windows without one.
 - **An ARM computer with Linux or Windows.**
   The tests run on x86-64 there.
-- **The viewer's sound on macOS and Windows**, and your microphone there.
+- **Sound and microphone in the viewer on macOS and Windows.**
 - **Your microphone through a real JetKVM.**
   Directly to Linux, it was tried in virtual machines only.
 - **The viewer's own picture on a TV**, and AirPlay and Google Cast.
