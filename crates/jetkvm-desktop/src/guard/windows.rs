@@ -12,18 +12,26 @@ use std::thread::JoinHandle;
 use jetkvm_desktop_client::hid::MouseButtons;
 use jetkvm_desktop_client::state::GuestOs;
 use parking_lot::Mutex;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VIRTUAL_KEY, VK_CONTROL, VK_INSERT, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU,
     VK_RBUTTON, VK_RWIN, VK_SHIFT, VK_XBUTTON1, VK_XBUTTON2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetForegroundWindow, GetMessageTime, GetMessageW, GetQueueStatus,
-    GetSystemMetrics, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, MSG, PM_NOREMOVE,
-    PeekMessageW, PostThreadMessageW, QS_INPUT, SM_SWAPBUTTON, SetWindowsHookExW,
+    ASFW_ANY, AllowSetForegroundWindow, CallNextHookEx, GetForegroundWindow, GetMessageTime,
+    GetMessageW, GetQueueStatus, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId,
+    HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, MSG, PM_NOREMOVE, PeekMessageW,
+    PostThreadMessageW, QS_INPUT, SM_SWAPBUTTON, SetForegroundWindow, SetWindowsHookExW,
     UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_QUIT,
 };
+use windows::core::{Owned, PWSTR};
 use winit::event::{ElementState, WindowEvent};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::platform::scancode::PhysicalKeyExtScancode as _;
@@ -151,6 +159,87 @@ impl Drop for Guard {
     fn drop(&mut self) {
         self.end();
     }
+}
+
+/// Gives away the right to take foreground focus as the pointer leaves this full-screen viewer.
+pub fn yield_focus(_guard: &mut Guard) {
+    // SAFETY: `ASFW_ANY` is a constant sentinel and passes no pointers.
+    if let Err(err) = unsafe { AllowSetForegroundWindow(ASFW_ANY) } {
+        tracing::debug!(%err, "could not allow foreground focus");
+    }
+}
+
+/// Moves foreground focus to this window when another full-screen viewer holds it.
+pub fn take_focus(guard: &Guard) -> bool {
+    if guard.window == 0 {
+        return false;
+    }
+    let own = HWND(guard.window as *mut _);
+    if is_other_fullscreen_viewer(own) != Some(true) {
+        return false;
+    }
+    // SAFETY: `own` is the live HWND owned by this viewer window.
+    if unsafe { SetForegroundWindow(own) }.as_bool() {
+        return false;
+    }
+    tracing::debug!("SetForegroundWindow did not move focus");
+    true
+}
+
+pub fn revoke_focus(_guard: &mut Guard) {}
+
+fn process_image(process: HANDLE) -> Option<Vec<u16>> {
+    let mut buffer = vec![0u16; 1024];
+    let mut len = u32::try_from(buffer.len()).ok()?;
+    // SAFETY: `buffer` is writable for `len` code units and `len` receives the count written.
+    unsafe {
+        QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &raw mut len,
+        )
+    }
+    .ok()?;
+    buffer.truncate(usize::try_from(len).ok()?);
+    (!buffer.is_empty()).then_some(buffer)
+}
+
+fn is_other_fullscreen_viewer(own: HWND) -> Option<bool> {
+    // SAFETY: this only queries which window currently has foreground focus.
+    let foreground = unsafe { GetForegroundWindow() };
+    if foreground.is_invalid() || foreground == own {
+        return None;
+    }
+    let mut pid = 0u32;
+    // SAFETY: `foreground` is a window handle and `pid` is a valid out-pointer.
+    let thread = unsafe { GetWindowThreadProcessId(foreground, Some(&raw mut pid)) };
+    // SAFETY: this only reads the current process identifier.
+    if thread == 0 || pid == 0 || pid == unsafe { GetCurrentProcessId() } {
+        return None;
+    }
+    // SAFETY: `OpenProcess` queries process metadata and returns a handle closed by `Owned`.
+    let other = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    // SAFETY: `other` is the owned handle just returned by `OpenProcess`.
+    let other = unsafe { Owned::new(other) };
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle valid for the life of the process.
+    if process_image(*other)? != process_image(unsafe { GetCurrentProcess() })? {
+        return None;
+    }
+    let mut rect = RECT::default();
+    // SAFETY: `rect` is a valid out-pointer for the window's bounding rectangle.
+    unsafe { GetWindowRect(foreground, &raw mut rect) }.ok()?;
+    // SAFETY: `MonitorFromWindow` returns an invalid handle if `foreground` has no monitor.
+    let monitor = unsafe { MonitorFromWindow(foreground, MONITOR_DEFAULTTONULL) };
+    if monitor.is_invalid() {
+        return None;
+    }
+    let mut info = MONITORINFO {
+        cbSize: u32::try_from(size_of::<MONITORINFO>()).ok()?,
+        ..MONITORINFO::default()
+    };
+    // SAFETY: `monitor` is valid and `info.cbSize` matches `MONITORINFO`.
+    Some(unsafe { GetMonitorInfoW(monitor, &raw mut info) }.as_bool() && rect == info.rcMonitor)
 }
 
 thread_local! {

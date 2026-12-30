@@ -223,18 +223,24 @@ pub struct App {
     microphone: Microphone,
 }
 
-/// Tracks when a pointer move onto an unfocused full-screen picture asks for focus.
+/// Tracks when the pointer entering or moving onto an unfocused full-screen viewer takes focus.
 #[derive(Default)]
 struct FocusFollow {
     on_picture: bool,
     moved: bool,
+    entered: bool,
     touched: bool,
+    retry_at: Option<Instant>,
+    retry_until: Option<Instant>,
 }
 
 impl FocusFollow {
     fn reset(&mut self) {
         self.on_picture = false;
         self.moved = false;
+        self.entered = false;
+        self.retry_at = None;
+        self.retry_until = None;
     }
 }
 
@@ -1495,10 +1501,13 @@ impl App {
     }
 
     fn on_focus(&mut self, focused: bool, pointed_at: bool) {
+        self.focus_follow.reset();
         if focused {
             self.keys.begin();
         } else {
-            self.focus_follow.reset();
+            if let Some(view) = &mut self.view {
+                guard::revoke_focus(&mut view.guard);
+            }
             self.release_all();
             self.keys = Keys::default();
         }
@@ -1531,13 +1540,40 @@ impl App {
 
     fn follow_focus(&mut self, is_full: bool) {
         let moved = std::mem::take(&mut self.focus_follow.moved);
+        let entered = std::mem::take(&mut self.focus_follow.entered);
         let touched = std::mem::take(&mut self.focus_follow.touched);
-        if !moved || touched || self.touches.owns_pointer() {
+        if touched || self.touches.owns_pointer() {
+            self.focus_follow.retry_at = None;
+            return;
+        }
+        if let Some(view) = self
+            .view
+            .as_mut()
+            .filter(|view| guard::focus_on_enter(&view.guard))
+        {
+            let now = Instant::now();
+            if !self.follow_mouse || !is_full || view.facts.is_focused {
+                self.focus_follow.retry_at = None;
+                if entered && view.facts.is_focused {
+                    guard::revoke_focus(&mut view.guard);
+                }
+            } else if entered || self.focus_follow.retry_at.is_some_and(|at| now >= at) {
+                let until = entered
+                    .then_some(now + Duration::from_millis(250))
+                    .or_else(|| self.focus_follow.retry_until.filter(|&until| now < until));
+                self.focus_follow.retry_until = until;
+                self.focus_follow.retry_at = guard::take_focus(&view.guard)
+                    .then(|| until.map(|until| (now + Duration::from_millis(10)).min(until)))
+                    .flatten();
+            }
             return;
         }
         let Some(view) = &self.view else {
             return;
         };
+        if !moved {
+            return;
+        }
         let on_picture = !self.drag.is_over_panel(&view.egui, view.facts.pointer)
             && self.picture_at_pointer().is_some();
         if self.follow_mouse
@@ -1549,6 +1585,15 @@ impl App {
             guard::take_focus(&view.guard);
         }
         self.focus_follow.on_picture = on_picture;
+    }
+
+    fn on_cursor_left(&mut self, is_full: bool) {
+        self.focus_follow.reset();
+        self.scroll.reset();
+        let eligible = self.follow_mouse && is_full && self.drag.buttons().bits() == 0;
+        if eligible && let Some(view) = self.view.as_mut().filter(|view| view.facts.is_focused) {
+            guard::yield_focus(&mut view.guard);
+        }
     }
 
     fn wake_pointer(&mut self, source: PointerSource, position: PhysicalPosition<f64>) {
@@ -1694,6 +1739,9 @@ impl App {
         }
         view.hint_until = None;
         self.focus_follow.reset();
+        if !is_full {
+            guard::revoke_focus(&mut view.guard);
+        }
         self.release_buttons();
         self.offers_buttons = false;
         if is_full {
@@ -3063,6 +3111,7 @@ impl App {
             confirm_at,
             control_at,
             self.touches.due(),
+            self.focus_follow.retry_at,
             self.view.as_ref().and_then(|view| view.bars.wake_at()),
             self.view.as_ref().and_then(|view| view.hint_until),
             self.view
@@ -3375,6 +3424,9 @@ impl App {
                     FileDrop::new(self.session.as_ref(), &self.video_state, asking)
                 });
             }
+            WindowEvent::CursorEntered { .. } if !touch_owns_pointer => {
+                self.focus_follow.entered = true;
+            }
             WindowEvent::CursorMoved { .. } if !touch_owns_pointer => {
                 self.cursor.on_move();
                 self.focus_follow.moved = true;
@@ -3382,10 +3434,7 @@ impl App {
                     self.on_pointer_move();
                 }
             }
-            WindowEvent::CursorLeft { .. } if !touch_owns_pointer => {
-                self.focus_follow.reset();
-                self.scroll.reset();
-            }
+            WindowEvent::CursorLeft { .. } if !touch_owns_pointer => self.on_cursor_left(is_full),
             WindowEvent::MouseInput { state, button, .. } if !touch_owns_pointer => {
                 let local_pointer = self.shown().is_some_and(|picture| picture.local_pointer);
                 if state == ElementState::Released

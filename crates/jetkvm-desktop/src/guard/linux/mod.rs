@@ -46,12 +46,6 @@ impl Guard {
         }
     }
 
-    pub fn take_focus(&self) {
-        if let Self::X11(guard) = self {
-            guard.take_focus();
-        }
-    }
-
     /// Returns when the keyboard should be grabbed again after handing over a shortcut.
     pub fn wake_at(&self) -> Option<Instant> {
         match self {
@@ -77,4 +71,25 @@ impl Guard {
             Self::Missing => {}
         }
     }
+}
+
+pub fn yield_focus(guard: &mut Guard) {
+    if let Guard::Wayland(guard) = guard {
+        guard.yield_focus();
+    }
+}
+
+pub fn revoke_focus(guard: &mut Guard) {
+    if let Guard::Wayland(guard) = guard {
+        guard.revoke_focus();
+    }
+}
+
+pub fn take_focus(guard: &Guard) -> bool {
+    match guard {
+        Guard::X11(guard) => guard.take_focus(),
+        Guard::Wayland(guard) => return guard.take_focus(),
+        Guard::Missing => {}
+    }
+    false
 }

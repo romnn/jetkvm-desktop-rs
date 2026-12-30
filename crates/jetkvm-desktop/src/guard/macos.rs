@@ -11,9 +11,10 @@ use block2::RcBlock;
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
+use objc2::{runtime::NSObjectProtocol as _, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationPresentationOptions as Options, NSEvent, NSEventMask,
-    NSEventModifierFlags as Flags,
+    NSEventModifierFlags as Flags, NSRunningApplication, NSWorkspace,
 };
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::platform::scancode::PhysicalKeyExtScancode as _;
@@ -107,6 +108,56 @@ impl Drop for Guard {
         self.end_monitor();
     }
 }
+
+fn cooperative_app() -> Option<Retained<NSApplication>> {
+    let app = NSApplication::sharedApplication(MainThreadMarker::new()?);
+    app.respondsToSelector(sel!(yieldActivationToApplication:))
+        .then_some(app)
+}
+
+fn is_other_viewer(other: &NSRunningApplication) -> bool {
+    let current = NSRunningApplication::currentApplication();
+    current.executableURL().is_some_and(|executable| {
+        *other != *current && other.executableURL().as_ref() == Some(&executable)
+    })
+}
+
+/// Yields activation to every other running viewer with the same executable on macOS 14 and newer.
+pub fn yield_focus(_guard: &mut Guard) {
+    if let Some(app) = cooperative_app() {
+        for other in NSWorkspace::sharedWorkspace().runningApplications() {
+            if is_other_viewer(&other) {
+                app.yieldActivationToApplication(&other);
+            }
+        }
+    }
+}
+
+/// Activates this viewer window on macOS 14 and newer while another viewer is frontmost.
+pub fn take_focus(guard: &Guard) -> bool {
+    let Some(app) = cooperative_app() else {
+        return false;
+    };
+    let Some(frontmost) = NSWorkspace::sharedWorkspace().frontmostApplication() else {
+        return false;
+    };
+    if !is_other_viewer(&frontmost) {
+        return false;
+    }
+    app.activate();
+    if let Some(address) = guard.view
+        && let Some(window) = app.windows().into_iter().find(|window| {
+            window
+                .contentView()
+                .is_some_and(|view| Retained::as_ptr(&view).addr() == address)
+        })
+    {
+        window.makeKeyAndOrderFront(None);
+    }
+    true
+}
+
+pub fn revoke_focus(_guard: &mut Guard) {}
 
 /// Has macOS leave the shortcuts between apps to this one, or take them again.
 fn present(on: bool) {
