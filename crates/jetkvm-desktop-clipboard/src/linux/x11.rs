@@ -11,19 +11,19 @@ use x11rb::errors::ReplyOrIdError;
 use x11rb::protocol::Event;
 use x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEventMask};
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, Window, WindowClass,
+    Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, Property, Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 use x11rb::{COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, CURRENT_TIME, NONE};
 
-use super::{MARK, PATIENCE, Watch, desktop};
-use crate::{Error, Held, classify, if_there};
+use super::{FILES, MARK, PATIENCE, PNG, Watch, desktop};
+use crate::{Error, Held, LARGEST_PNG, Reading, classify, if_there};
 
 pub fn read(
     clipboard: &mut arboard::Clipboard,
     kind: ClipboardType,
-    secrets: bool,
+    read: Reading<'_>,
 ) -> Result<Held, Error> {
     let owner = Owner::connect(kind)?;
     let selection = owner.selection;
@@ -34,7 +34,7 @@ pub fn read(
     }
     let types = owner.types()?;
     let is_marked = types.contains(&owner.atom(MARK)?);
-    if is_marked && !secrets {
+    if is_marked && !read.secrets() {
         return Ok(Held::Secret(None));
     }
     let selection = match kind {
@@ -42,8 +42,15 @@ pub fn read(
         ClipboardType::Primary => LinuxClipboardKind::Primary,
     };
     let plain = if_there(clipboard.get().clipboard(selection).text())?;
+    let mut held = classify(plain, is_marked);
+    if held == Held::Other {
+        let target = owner.atom(PNG)?;
+        if types.contains(&target) && !types.contains(&owner.atom(FILES)?) {
+            held = read.picture(|| owner.read_bytes(target, LARGEST_PNG))?;
+        }
+    }
     owner.check_unchanged()?;
-    Ok(classify(plain, is_marked))
+    Ok(held)
 }
 
 pub fn watch(tell: impl Fn() + Send + 'static) -> Result<Watch, Error> {
@@ -79,7 +86,7 @@ impl Owner {
                 ClipboardType::Primary => AtomEnum::PRIMARY.into(),
             };
             let window = connection.generate_id()?;
-            let look = CreateWindowAux::new();
+            let look = CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE);
             connection
                 .create_window(
                     COPY_DEPTH_FROM_PARENT,
@@ -96,7 +103,9 @@ impl Owner {
                 )?
                 .check()?;
             connection.xfixes_query_version(5, 0)?.reply()?;
-            let new_owner = SelectionEventMask::SET_SELECTION_OWNER;
+            let new_owner = SelectionEventMask::SET_SELECTION_OWNER
+                | SelectionEventMask::SELECTION_WINDOW_DESTROY
+                | SelectionEventMask::SELECTION_CLIENT_CLOSE;
             connection
                 .xfixes_select_selection_input(window, selection, new_owner)?
                 .check()?;
@@ -128,7 +137,9 @@ impl Owner {
             .map_err(desktop)?
             .check()
             .map_err(desktop)?;
-        self.wait_for_answer()?;
+        self.wait_for(Instant::now() + PATIENCE, |event| {
+            matches!(event, Event::SelectionNotify(answer) if answer.target == targets && answer.property == targets)
+        })?;
         let list = connection
             .get_property(true, *window, targets, AtomEnum::ATOM, 0, 4096)
             .map_err(desktop)?
@@ -141,20 +152,62 @@ impl Owner {
         Ok(list.value32().ok_or(Error::Unmarked)?.collect())
     }
 
-    fn wait_for_answer(&self) -> Result<(), Error> {
-        let deadline = Instant::now() + PATIENCE;
+    fn wait_for(&self, deadline: Instant, wanted: impl Fn(&Event) -> bool) -> Result<(), Error> {
         while Instant::now() < deadline {
             match self.connection.poll_for_event().map_err(desktop)? {
                 Some(Event::SelectionNotify(answer)) if answer.property == NONE => {
                     return Err(Error::Unmarked);
                 }
-                Some(Event::SelectionNotify(_)) => return Ok(()),
                 Some(Event::XfixesSelectionNotify(_)) => return Err(Error::Changed),
+                Some(event) if wanted(&event) => return Ok(()),
                 Some(_) => {}
                 None => thread::sleep(Duration::from_millis(1)),
             }
         }
         Err(Error::Silent)
+    }
+
+    fn read_bytes(&self, target: Atom, limit: usize) -> Result<Vec<u8>, Error> {
+        let Self {
+            connection,
+            window,
+            selection,
+        } = self;
+        let incr = self.atom("INCR")?;
+        let deadline = Instant::now() + PATIENCE;
+        connection
+            .convert_selection(*window, *selection, target, target, CURRENT_TIME)
+            .map_err(desktop)?
+            .check()
+            .map_err(desktop)?;
+        self.wait_for(deadline, |event| matches!(event, Event::SelectionNotify(answer) if answer.target == target && answer.property == target))?;
+        let property = |remaining: usize| {
+            let words = u32::try_from(remaining.div_ceil(4)).map_err(desktop)?;
+            connection
+                .get_property(true, *window, target, AtomEnum::ANY, 0, words)
+                .map_err(desktop)?
+                .reply()
+                .map_err(desktop)
+        };
+        let mut reply = property(limit)?;
+        let incremental = reply.type_ == incr;
+        let mut bytes = Vec::new();
+        loop {
+            if reply.bytes_after != 0 || reply.value.len() > limit - bytes.len() {
+                return Err(Error::PictureTooLarge);
+            }
+            if reply.type_ != incr {
+                if reply.type_ != target || reply.format != 8 {
+                    return Err(Error::Damaged);
+                }
+                if !incremental || reply.value.is_empty() {
+                    return Ok(if incremental { bytes } else { reply.value });
+                }
+                bytes.extend(reply.value);
+            }
+            self.wait_for(deadline, |event| matches!(event, Event::PropertyNotify(event) if event.window == *window && event.atom == target && event.state == Property::NEW_VALUE))?;
+            reply = property(limit - bytes.len())?;
+        }
     }
 
     /// Checks that nobody else copied anything up to now.

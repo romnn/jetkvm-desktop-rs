@@ -1,6 +1,9 @@
 //! Both programs check the marks of a secret on the same copy they read.
 //! Clipboard calls can wait for the owner, so they run away from the window and network threads.
 
+mod picture;
+use picture::Reading;
+
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
@@ -19,13 +22,20 @@ use windows as platform;
 /// Keep one message worth of text so OS Services can cut a long reply at a character boundary.
 const LARGEST_TEXT: usize = 64 << 10;
 
+/// The largest PNG that can cross the connection, in bytes.
+///
+/// X11 takes a copied picture in one request of just under 16 MiB, and encoding it again there can make it larger.
+pub const LARGEST_PNG: usize = 12 << 20;
+
 /// What a clipboard holds.
 #[derive(PartialEq, Eq)]
 pub enum Held {
     /// Nothing at all, as after the computer started.
     Nothing,
-    /// Something without plain text, such as a picture.
+    /// Something without plain text or a shareable picture.
     Other,
+    /// An unmarked picture, whose bytes are only read on request.
+    Picture,
     /// Plain text without a secret mark.
     Text(String),
     /// A marked copy, with its text only if requested.
@@ -58,6 +68,9 @@ pub enum Error {
     /// What it holds is not what it says.
     #[error("the content is damaged")]
     Damaged,
+    /// A picture exceeds the byte or pixel limit.
+    #[error("the picture is too large")]
+    PictureTooLarge,
     /// The connection to the desktop failed.
     #[error("the connection to the desktop failed")]
     Desktop(#[source] Box<dyn std::error::Error + Send + Sync>),
@@ -89,7 +102,41 @@ impl Clipboard {
     ///
     /// Returns [`Error`] when it cannot be read, or nothing tells whether it holds a secret.
     pub fn read(&mut self, secrets: bool) -> Result<Held, Error> {
-        self.reader.read(&mut self.writer, secrets)
+        self.reader
+            .read(&mut self.writer, Reading::Held { secrets })
+    }
+
+    /// Reads the unmarked picture at `expected`, using the change count from [`Self::watch`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] if the copy changed or the clipboard, its marks or its picture cannot be read.
+    pub fn read_picture(
+        &mut self,
+        changes: &Changes,
+        expected: u64,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        if changes.count() != expected {
+            return Err(Error::Changed);
+        }
+        let mut png = Vec::new();
+        let held = self
+            .reader
+            .read(&mut self.writer, Reading::Picture(&mut png));
+        if changes.count() != expected {
+            return Err(Error::Changed);
+        }
+        Ok((held? == Held::Picture).then_some(png))
+    }
+
+    /// Puts a PNG picture on the regular clipboard.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] if the PNG is damaged, exceeds the limits or the write fails.
+    pub fn copy_picture(&mut self, png: &[u8]) -> Result<(), Error> {
+        self.writer.set_image(picture::decode_png(png)?)?;
+        Ok(())
     }
 
     /// Puts plain text on the clipboard.
