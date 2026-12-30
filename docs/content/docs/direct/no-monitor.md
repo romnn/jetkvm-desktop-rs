@@ -51,3 +51,5 @@ A disk that asks for a password when the computer starts still needs someone the
 
 A computer that sleeps cannot be reached.
 In GNOME, turn off **Settings → Power → Automatic Suspend**.
+
+While a viewer is connected directly, OS Services [keeps the computer awake]({{< ref "/docs/settings/os-services.md#keep-awake" >}}).

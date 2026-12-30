@@ -166,6 +166,7 @@ If it did not start, see [what it needs]({{< ref "/docs/getting-started/other-co
 
 **While you are connected directly to the desktop,** OS Services newer than 1.0.0 asks Linux to keep the screen on and the computer awake.
 You can still lock it or put it to sleep yourself.
+[`keep-awake = false`]({{< ref "/docs/settings/os-services.md#keep-awake" >}}) turns that off.
 
 **When the screen sleeps,** as after a time without input or when you lock it, the viewer stays connected and says that there is no picture.
 A key or a mouse move wakes the screen, as at the computer itself.
