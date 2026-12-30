@@ -28,11 +28,12 @@ use jetkvm_desktop_client::session::{
 };
 use jetkvm_desktop_client::state::DeviceState;
 use jetkvm_desktop_client::system_state::{self, Broker, Feed};
-use jetkvm_desktop_client::video::{self, DirectVideo};
+use jetkvm_desktop_client::video;
 use jetkvm_desktop_video::VideoContext;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::audio::{AudioWorker, DeviceSettings, Sound};
+use crate::config::VideoChoices;
 use crate::displays::{Displays, Remembered, Requests};
 use crate::pairing::{Before, Failure, Keyring, KnownKey, Partner};
 use crate::password_file::PasswordFile;
@@ -206,8 +207,8 @@ pub struct Options {
     pub route: Route,
     /// Which of the two the user wants, until they leave the computer, which drops the sender.
     pub preference: watch::Receiver<Preference>,
-    /// The video limits requested for a direct connection.
-    pub direct_video: watch::Receiver<DirectVideo>,
+    /// The video settings requested on either way.
+    pub video: watch::Receiver<VideoChoices>,
     /// The weakest encryption that a session takes.
     pub cipher: Cipher,
     /// Where the JetKVM's own state comes from.
@@ -226,7 +227,7 @@ pub async fn run(options: Options, video_context: VideoContext, window: WindowPr
     let Options {
         route,
         preference,
-        direct_video,
+        video,
         cipher,
         broker,
         audio,
@@ -279,7 +280,7 @@ pub async fn run(options: Options, video_context: VideoContext, window: WindowPr
         outlet: tv.outlet,
         reports,
         in_use: in_use.subscribe(),
-        direct_video,
+        video,
         keyring,
     };
     let link = |way, goal, password_file, decoder| Link {
@@ -324,8 +325,8 @@ struct Shared {
     reports: mpsc::UnboundedSender<News>,
     /// The way in use, as the [`Switch`] says.
     in_use: watch::Receiver<Option<Way>>,
-    /// The video limits requested for a direct connection.
-    direct_video: watch::Receiver<DirectVideo>,
+    /// The video settings requested on either way.
+    video: watch::Receiver<VideoChoices>,
     keyring: Keyring,
 }
 
@@ -1097,21 +1098,22 @@ async fn set_direct_video(shared: &Shared, session: &Session) {
     if session.kind() != Kind::Computer {
         return;
     }
-    let mut wanted = shared.direct_video.clone();
+    let mut wanted = shared.video.clone();
     loop {
-        let video = *wanted.borrow_and_update();
+        let video = wanted.borrow_and_update().direct();
+        let different = |next: &VideoChoices| next.direct() != video;
         let changed = tokio::select! {
-            changed = wanted.changed() => changed,
+            changed = async { wanted.wait_for(different).await.is_ok() } => changed,
             result = video::set(session, video) => match result {
                 Ok(false) => {
                     tracing::debug!("the computer does not take direct video limits");
                     return;
                 }
                 Err(CallError::SessionClosed) => return,
-                Ok(true) => wanted.changed().await,
+                Ok(true) => wanted.wait_for(different).await.is_ok(),
                 Err(CallError::Rpc(err)) => {
                     tracing::warn!(%err, "the computer refused direct video limits");
-                    wanted.changed().await
+                    wanted.wait_for(different).await.is_ok()
                 }
                 Err(err) => {
                     tracing::warn!(%err, "the computer did not take direct video limits");
@@ -1120,7 +1122,7 @@ async fn set_direct_video(shared: &Shared, session: &Session) {
                 }
             }
         };
-        if changed.is_err() {
+        if !changed {
             return;
         }
     }
@@ -1211,10 +1213,42 @@ async fn serve_jetkvm(shared: &Shared, session: &Session) {
         device: device.subscribe(),
     })));
     tokio::join!(
-        read_settings(session, &shared.window),
+        read_power(session, &shared.window),
+        set_jetkvm_video(session, shared.video.clone()),
         system_state::follow(session, shared.broker.clone(), &device),
         rest_beside_direct(session, shared.in_use.clone())
     );
+}
+
+async fn set_jetkvm_video(session: &Session, mut wanted: watch::Receiver<VideoChoices>) {
+    let mut initial = Some(guest::read_video_rate(session).await.inspect_err(|err| {
+        tracing::debug!(reason = %error_chain(err), "reading the rate of the computer's video failed");
+    }));
+    loop {
+        let video = wanted.borrow_and_update().jetkvm();
+        let first = initial.take();
+        let current = async {
+            match first {
+                Some(rate) => rate,
+                None => guest::read_video_rate(session).await,
+            }
+        };
+        match guest::set_video_rate(session, video, current).await {
+            Ok(true) => {}
+            Ok(false) => tracing::warn!("the JetKVM's video rate setting could not be inherited"),
+            Err(CallError::SessionClosed) => return,
+            Err(err) => {
+                tracing::warn!(reason = %error_chain(&err), "setting the JetKVM's video rates failed");
+            }
+        }
+        if wanted
+            .wait_for(|next| next.jetkvm() != video)
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
 }
 
 /// Returns `standby` once a picture of what OS Services shows has been decoded and it takes input.
@@ -1355,20 +1389,6 @@ async fn read_power(session: &Session, window: &WindowProxy) {
     }
 }
 
-/// Reads the power controls and the rate of the target's video for the window, side by side.
-async fn read_settings(session: &Session, window: &WindowProxy) {
-    let video_rate = async {
-        // A device without OS Services has none, and the settings then offer no choice.
-        if let Err(err) = guest::read_video_rate(session).await {
-            tracing::debug!(
-                reason = %error_chain(&err),
-                "reading the rate of the computer's video failed"
-            );
-        }
-    };
-    tokio::join!(read_power(session, window), video_rate);
-}
-
 /// Reads the device's audio settings and hands them to the player.
 ///
 /// A device that cannot answer leaves a setting unknown, which never fails the session.
@@ -1428,6 +1448,7 @@ mod tests {
     use jetkvm_desktop_client::pairing::{Code, KeyPair};
     use jetkvm_desktop_client::power::Offer;
     use jetkvm_desktop_client::session::Destination;
+    use jetkvm_desktop_client::video::{Bitrate, Rates, Resolution};
     use jetkvm_desktop_device::{
         Call, Computer, Device, DeviceOptions, Event, HidInput, VideoFrame, Viewer,
     };
@@ -1623,7 +1644,7 @@ mod tests {
         /// Which display that session shows.
         displays: Displays,
         preference: watch::Sender<Preference>,
-        direct_video: watch::Sender<DirectVideo>,
+        video: watch::Sender<VideoChoices>,
         /// What the TV wishes, until this is dropped.
         needs_h264: watch::Sender<bool>,
         /// Has the decoder thread panic as it hands over its next picture.
@@ -1682,13 +1703,13 @@ mod tests {
         fn follow(route: Route, data: TempDir) -> Self {
             let (sender, events) = unbounded_channel();
             let preference = watch::Sender::default();
-            let direct_video = watch::Sender::default();
+            let video = watch::Sender::default();
             let needs_h264 = watch::Sender::new(false);
             let outlet = Arc::<Outlet>::default();
             let options = Options {
                 route,
                 preference: preference.subscribe(),
-                direct_video: direct_video.subscribe(),
+                video: video.subscribe(),
                 cipher: Cipher::default(),
                 broker: Broker::Device,
                 audio: None,
@@ -1718,7 +1739,7 @@ mod tests {
                 outlet,
                 displays: Displays::default(),
                 preference,
-                direct_video,
+                video,
                 needs_h264,
                 decoder_panics,
                 connections,
@@ -3663,8 +3684,6 @@ mod tests {
     #[gtest]
     #[tokio::test]
     async fn direct_video_limits_are_sent_on_open_and_change() -> googletest::Result<()> {
-        use jetkvm_desktop_client::video::Resolution;
-
         let mut computer = Device::start(DeviceOptions {
             computer: Some(os_services()),
             ..DeviceOptions::default()
@@ -3687,18 +3706,97 @@ mod tests {
         let first = next(&mut viewer).await?;
         expect_that!(*first.params(), eq(&json!({})));
         first.succeed(&json!(null));
-        app.direct_video.send_replace(DirectVideo {
-            resolution: Some(Resolution {
+        app.video.send_modify(|video| {
+            video.chosen.resolution = Some(Resolution {
                 width: 2560,
                 height: 1440,
-            }),
-            frame_rate: Some(120),
-            bitrate: Some(100),
+            });
+            video.chosen.rates.direct = Rates {
+                frame_rate: Some(120),
+                bitrate: Some(Bitrate::from_kbps(100_000)),
+            };
         });
         let updated = next(&mut viewer).await?;
         let expected = json!({"width": 2560, "height": 1440, "fps": 120, "kbps": 100_000});
         expect_that!(*updated.params(), eq(&expected));
         updated.succeed(&json!(null));
+        Ok(())
+    }
+
+    /// With no viewer preference the JetKVM keeps its rates, and a partial preference preserves the device's other rate.
+    #[gtest]
+    #[tokio::test]
+    async fn jetkvm_video_only_writes_requested_rates() -> googletest::Result<()> {
+        async fn rate_call(viewer: &mut Viewer) -> googletest::Result<Call> {
+            loop {
+                if let Event::Call(call) = viewer.next().await.or_fail()? {
+                    assert_ne!(call.method(), "guestVideoSet");
+                    if matches!(
+                        call.method(),
+                        "getOsServicesSettings" | "setOsServicesSettings"
+                    ) {
+                        return Ok(call);
+                    }
+                }
+            }
+        }
+
+        let mut device = Device::start(DeviceOptions::default()).await?;
+        let app = App::connect(device.address(), None)?;
+        let mut viewer = within(device.accept()).await?.or_fail()?;
+        let initial = within(rate_call(&mut viewer)).await??;
+        assert_eq!(initial.method(), "getOsServicesSettings");
+        initial.succeed(&json!({"adaptation": "fixed:5000:60"}));
+        let unexpected =
+            tokio::time::timeout(Duration::from_millis(250), rate_call(&mut viewer)).await;
+        assert!(
+            unexpected.is_err(),
+            "expected the session to remain open without a write"
+        );
+
+        app.video.send_modify(|video| {
+            video.chosen.rates.jetkvm = Rates {
+                frame_rate: None,
+                bitrate: Some(Bitrate::from_kbps(2500)),
+            };
+        });
+        let fresh = within(rate_call(&mut viewer)).await??;
+        assert_eq!(fresh.method(), "getOsServicesSettings");
+        fresh.succeed(&json!({"adaptation": "fixed:5000:60"}));
+        let updated = within(rate_call(&mut viewer)).await??;
+        assert_eq!(updated.method(), "setOsServicesSettings");
+        expect_that!(
+            *updated.params(),
+            eq(&json!({"settings": {"adaptation": "fixed:2500:60"}}))
+        );
+        updated.succeed(&json!(null));
+
+        viewer.fail("restarting");
+        let mut viewer = within(device.accept()).await?.or_fail()?;
+        let initial = within(rate_call(&mut viewer)).await??;
+        assert_eq!(initial.method(), "getOsServicesSettings");
+        initial.succeed(&json!({"adaptation": "fixed:5000:60"}));
+        let updated = within(rate_call(&mut viewer)).await??;
+        assert_eq!(updated.method(), "setOsServicesSettings");
+        expect_that!(
+            *updated.params(),
+            eq(&json!({"settings": {"adaptation": "fixed:2500:60"}}))
+        );
+        updated.succeed(&json!(null));
+
+        app.video.send_modify(|video| {
+            video.chosen.rates.jetkvm = Rates {
+                frame_rate: Some(0),
+                bitrate: Some(Bitrate::from_kbps(0)),
+            };
+        });
+        let automatic = within(rate_call(&mut viewer)).await??;
+        assert_eq!(automatic.method(), "setOsServicesSettings");
+        expect_that!(
+            *automatic.params(),
+            eq(&json!({"settings": {"adaptation": "auto"}}))
+        );
+        automatic.succeed(&json!(null));
         Ok(())
     }
 }

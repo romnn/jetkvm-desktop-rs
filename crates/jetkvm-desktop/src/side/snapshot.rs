@@ -10,13 +10,14 @@ use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_client::session::VideoCodec;
 use jetkvm_desktop_client::state::VideoState;
 use jetkvm_desktop_client::system_state::Feed;
-use jetkvm_desktop_client::video::{DirectVideo, Resolution};
+use jetkvm_desktop_client::video::{Bitrate, Resolution};
 use jetkvm_desktop_video::{FrameSize, Scaling, TooLarge};
 
 use super::history::History;
 use super::path::{Cable, Jetkvm, Path};
 use crate::audio::controls;
 use crate::computers::{Computers, Go};
+use crate::config::VideoChoices;
 use crate::connection::{Setback, Status, Why};
 use crate::guest::{Services, Transfer};
 use crate::machine::{Controls, Offer, QuestionId};
@@ -48,10 +49,9 @@ pub struct Snapshot {
     pub paste: Option<Transfer>,
     /// The rate the device asks OS Services for, where the device has that setting.
     pub video_rate: Option<VideoRate>,
-    /// The limits requested for a direct connection, when this target has one.
-    pub direct_video: Option<DirectVideo>,
-    /// Global direct video limits inherited by a saved connection.
-    pub inherited_direct_video: DirectVideo,
+    /// The video settings this viewer requests on either way.
+    pub video: VideoChoices,
+    pub has_direct_video: bool,
     /// The displays that the computer can show, where this viewer can choose one.
     pub displays: Vec<GuestDisplay>,
     /// The name of the display that the user chose, while the computer has not got it.
@@ -187,8 +187,8 @@ pub enum Setting {
     MqttBroker(String),
     Tv(bool),
     DirectResolution(Option<Resolution>),
-    DirectFrameRate(Option<u32>),
-    DirectBitrate(Option<u32>),
+    VideoFrameRate(Way, Option<u32>),
+    VideoBitrate(Way, Option<Bitrate>),
 }
 
 /// What the user did in the side window.
@@ -200,7 +200,6 @@ pub enum Action {
     Paste(u64),
     StopPaste(u64),
     Change(Setting),
-    SetVideoRate(VideoRate),
     ShowDisplay(ChosenDisplay),
     Audio(controls::Change),
     /// Fills the screen with the viewer, or gives it back its window.

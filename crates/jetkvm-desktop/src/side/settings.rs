@@ -4,9 +4,9 @@ use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Ui, pos2, vec2};
 use jetkvm_desktop_cast::{Failure, PinRequest, Playing, Stage, Status};
 use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::display::GuestDisplay;
-use jetkvm_desktop_client::guest::{Progress, VideoRate};
+use jetkvm_desktop_client::guest::Progress;
 use jetkvm_desktop_client::system_state::Broker;
-use jetkvm_desktop_client::video::Resolution;
+use jetkvm_desktop_client::video::{Bitrate, Rates, Resolution};
 use jetkvm_desktop_video::Scaling;
 use strum::VariantArray as _;
 
@@ -15,7 +15,7 @@ use super::theme::{self, Face, Palette, mix};
 use super::view::{INSET, TEXT, list, menu, read, write, write_short};
 use crate::NAME;
 use crate::audio::controls::{Change, Control};
-use crate::guest::{Delivery, LOW_VIDEO_RATE, Services, video_rate_name};
+use crate::guest::{Delivery, Services, video_rate_name};
 use crate::pairing::ChosenDisplay;
 use crate::tv;
 use crate::ways::{Preference, Way};
@@ -97,14 +97,6 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
             value: Value::Text(fingerprint),
         });
     }
-    if snapshot.services != Some(Services::Off)
-        && let Some(current) = &snapshot.video_rate
-    {
-        stream.push(Row {
-            name: "Computer video",
-            value: video_rate(current),
-        });
-    }
     stream.extend(audio_switch("Audio", snapshot.audio.sound));
     stream.extend(audio_switch("Microphone", snapshot.audio.microphone));
     stream.push(Row {
@@ -137,7 +129,6 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
         );
     }
     problems(ui, snapshot, palette);
-    direct_video(ui, snapshot, palette, actions);
     let shortcuts: Vec<_> = snapshot
         .shortcuts
         .presses()
@@ -153,6 +144,7 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
     if !shortcuts.is_empty() {
         group(ui, "Keyboard", shortcuts, palette, actions);
     }
+    video(ui, snapshot, palette, actions);
     files(ui, snapshot, palette, actions);
     television(ui, snapshot, palette, actions);
 
@@ -478,79 +470,121 @@ fn hint(status: &Status) -> Option<String> {
     })
 }
 
-/// The rates on offer for the target's video: the automatic one, the low one for slow paths,
-/// and the current one where it is neither.
-fn video_rate(current: &VideoRate) -> Value<'static> {
-    let mut rates = vec![VideoRate::Automatic, LOW_VIDEO_RATE];
-    if !rates.contains(current) {
-        rates.push(current.clone());
-    }
-    Value::Choice(
-        rates
-            .into_iter()
-            .map(|rate| Choice {
-                name: capitalized(&video_rate_name(&rate)),
-                current: rate == *current,
-                action: Action::SetVideoRate(rate),
-            })
-            .collect(),
-    )
-}
-
-/// Shows the viewer's resolution, frame rate and bitrate wishes for a direct connection.
-fn direct_video(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut Vec<Action>) {
-    fn row<T: Copy + PartialEq>(
-        name: &'static str,
-        (current, inherited): (Option<T>, Option<T>),
-        presets: &[T],
-        label: impl Fn(T) -> String,
-        setting: fn(Option<T>) -> Setting,
-    ) -> Row<'static> {
-        let mut values: Vec<_> = inherited.is_none().then_some(None).into_iter().collect();
-        values.extend(presets.iter().copied().map(Some));
-        for extra in [inherited, current].into_iter().flatten() {
-            if !values.contains(&Some(extra)) {
-                values.push(Some(extra));
+fn video(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut Vec<Action>) {
+    let video = snapshot.video;
+    let unset = |way| {
+        if video.inherited.is_some() {
+            "Use global setting"
+        } else {
+            match way {
+                Way::Direct => "Automatic",
+                Way::JetKvm => "Use device setting",
             }
         }
-        let choices = values.into_iter().map(|value| Choice {
-            name: value.map_or_else(|| "Automatic".into(), &label),
-            current: value == current,
-            action: Action::Change(setting(value)),
-        });
-        Row {
-            name,
-            value: Value::Choice(choices.collect()),
+    };
+    if snapshot.has_direct_video {
+        let sizes = [(3840, 2160), (2560, 1440), (1920, 1080)]
+            .map(|(width, height)| Resolution { width, height });
+        let size = |r: Resolution| match (r.width, r.height) {
+            (3840, 2160) => "4K".into(),
+            (2560, 1440) => "1440p".into(),
+            (1920, 1080) => "1080p".into(),
+            _ => r.to_string(),
+        };
+        let mut rows = vec![video_choice(
+            "Resolution",
+            unset(Way::Direct),
+            (
+                video.chosen.resolution,
+                video.inherited.and_then(|base| base.resolution),
+            ),
+            &sizes,
+            size,
+            Setting::DirectResolution,
+        )];
+        rows.extend(rate_rows(snapshot, Way::Direct, unset(Way::Direct)));
+        group(ui, "Direct connection", rows, palette, actions);
+    }
+    if snapshot.has_jetkvm {
+        let mut rows = Vec::from(rate_rows(snapshot, Way::JetKvm, unset(Way::JetKvm)));
+        let reported = snapshot.video_rate.as_ref().map(video_rate_name);
+        if let Some(rate) = &reported {
+            rows.push(Row {
+                name: "Device setting",
+                value: Value::Text(rate),
+            });
+        }
+        group(ui, "JetKVM", rows, palette, actions);
+        note(
+            ui,
+            "A JetKVM shows the picture at the size the computer sends.",
+            palette,
+        );
+    }
+}
+
+fn rate_rows(snapshot: &Snapshot, way: Way, unset: &str) -> [Row<'static>; 2] {
+    let Rates {
+        frame_rate,
+        bitrate,
+    } = *snapshot.video.chosen.rates.of(way);
+    let inherited = snapshot.video.inherited.unwrap_or_default();
+    let base = inherited.rates.of(way);
+    let (rates, bits): (&[u32], &[u32]) = match way {
+        Way::Direct => (&[120, 60, 30], &[100_000, 50_000, 20_000, 5_000]),
+        Way::JetKvm => (&[0, 60, 30, 15], &[0, 10_000, 5_000, 2_500, 1_000]),
+    };
+    let bits: Vec<_> = bits.iter().copied().map(Bitrate::from_kbps).collect();
+    [
+        video_choice(
+            "Frame rate",
+            unset,
+            (frame_rate, base.frame_rate),
+            rates,
+            |rate| match rate {
+                0 => "Automatic".into(),
+                _ => format!("{rate} fps"),
+            },
+            |value| Setting::VideoFrameRate(way, value),
+        ),
+        video_choice(
+            "Bitrate",
+            unset,
+            (bitrate, base.bitrate),
+            &bits,
+            |rate| match rate.kbps() {
+                0 => "Automatic".into(),
+                _ => format!("{} Mbit/s", rate.mbps()),
+            },
+            |value| Setting::VideoBitrate(way, value),
+        ),
+    ]
+}
+
+fn video_choice<T: Copy + PartialEq>(
+    name: &'static str,
+    unset: &str,
+    (current, inherited): (Option<T>, Option<T>),
+    presets: &[T],
+    label: impl Fn(T) -> String,
+    setting: impl Fn(Option<T>) -> Setting,
+) -> Row<'static> {
+    let mut values = vec![None];
+    values.extend(presets.iter().copied().map(Some));
+    for extra in [inherited, current].into_iter().flatten() {
+        if !values.contains(&Some(extra)) {
+            values.push(Some(extra));
         }
     }
-
-    use Setting::{DirectBitrate, DirectFrameRate, DirectResolution};
-    let Some(video) = snapshot.direct_video else {
-        return;
-    };
-    let base = snapshot.inherited_direct_video;
-    let sizes = [(3840, 2160), (2560, 1440), (1920, 1080)]
-        .map(|(width, height)| Resolution { width, height });
-    let size = |r: Resolution| match (r.width, r.height) {
-        (3840, 2160) => "4K".into(),
-        (2560, 1440) => "1440p".into(),
-        (1920, 1080) => "1080p".into(),
-        _ => r.to_string(),
-    };
-    let (res, fps, mbps) = (
-        (video.resolution, base.resolution),
-        (video.frame_rate, base.frame_rate),
-        (video.bitrate, base.bitrate),
-    );
-    let (rates, bits) = (&[120, 60, 30], &[100, 50, 20, 5]);
-    let fmt_fps = |rate| format!("{rate} fps");
-    let fmt_mbps = |rate| format!("{rate} Mbit/s");
-    let rows = vec![
-        row("Resolution", res, &sizes, size, DirectResolution),
-        row("Frame rate", fps, rates, fmt_fps, DirectFrameRate),
-        row("Bitrate", mbps, bits, fmt_mbps, DirectBitrate),
-    ];
-    group(ui, "Direct connection", rows, palette, actions);
+    let choices = values.into_iter().map(|value| Choice {
+        name: value.map_or_else(|| unset.into(), &label),
+        current: value == current,
+        action: Action::Change(setting(value)),
+    });
+    Row {
+        name,
+        value: Value::Choice(choices.collect()),
+    }
 }
 
 /// The user can keep the only remaining display when the chosen one is missing.
@@ -636,7 +670,15 @@ fn group(
                 actions.extend(switch(ui, row, id, name, on, action, palette));
             }
             Value::Choice(choices) => {
-                choose(ui, row, name, label.right(), choices, palette, actions);
+                choose(
+                    ui,
+                    row,
+                    (title, name),
+                    label.right(),
+                    choices,
+                    palette,
+                    actions,
+                );
             }
             Value::Button { id, label, action } => {
                 let response = button(ui, row, id, label, palette);
@@ -865,13 +907,13 @@ fn switch(
 fn choose(
     ui: &Ui,
     row: Rect,
-    name: &str,
+    (title, name): (&str, &str),
     label_end: f32,
     choices: Vec<Choice>,
     palette: &Palette,
     actions: &mut Vec<Action>,
 ) {
-    let response = ui.interact(row, Id::unique(("choice", name)), Sense::click());
+    let response = ui.interact(row, Id::unique(("choice", title, name)), Sense::click());
     let current = choices.iter().find(|choice| choice.current);
     ui.ctx().accesskit_node_builder(response.id, |node| {
         node.set_role(egui::Role::ComboBox);
@@ -1004,6 +1046,32 @@ mod tests {
         let context = egui::Context::default();
         theme::dress(&context);
         context
+    }
+
+    #[gtest]
+    fn a_rate_matching_the_global_value_is_an_explicit_choice() -> googletest::Result<()> {
+        let row = video_choice(
+            "Frame rate",
+            "Use global setting",
+            (None, Some(60)),
+            &[120, 60, 30],
+            |fps| format!("{fps} fps"),
+            |fps| Setting::VideoFrameRate(Way::Direct, fps),
+        );
+        let Value::Choice(choices) = row.value else {
+            return googletest::fail!("expected a menu for frame rate");
+        };
+        let inherited = choices.iter().find(|choice| choice.current).or_fail()?;
+        assert_eq!(inherited.name, "Use global setting");
+        let fixed = choices
+            .iter()
+            .find(|choice| choice.name == "60 fps")
+            .or_fail()?;
+        assert!(matches!(
+            fixed.action,
+            Action::Change(Setting::VideoFrameRate(Way::Direct, Some(60)))
+        ));
+        Ok(())
     }
 
     #[gtest]

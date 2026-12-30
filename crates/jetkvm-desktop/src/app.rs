@@ -13,7 +13,6 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use jetkvm_desktop_client::discovery::Kind;
-use jetkvm_desktop_client::guest::VideoRate;
 use jetkvm_desktop_client::hid::{AbsoluteCoordinate, ClientMessage, MouseButtons};
 use jetkvm_desktop_client::numbers::Load;
 use jetkvm_desktop_client::pairing::PublicKey;
@@ -23,7 +22,6 @@ use jetkvm_desktop_client::reach::Reach;
 use jetkvm_desktop_client::session::{Cipher, Session, Statistics};
 use jetkvm_desktop_client::state::{DeviceState, GuestInput, GuestOs, VideoState};
 use jetkvm_desktop_client::system_state::{self, Broker, Feed, SystemState};
-use jetkvm_desktop_client::video::DirectVideo;
 use jetkvm_desktop_video::{GraphicsDevice, Scaling, TooLarge, VideoRenderer, Viewport};
 use tokio::sync::watch;
 use winit::dpi::{LogicalPosition, PhysicalPosition, PhysicalSize};
@@ -41,7 +39,7 @@ use crate::audio::microphone::{Light, Microphone};
 use crate::bars;
 use crate::clipboard::{Asked, Fields, LocalClipboard};
 use crate::computers::{Computers, Go};
-use crate::config::{Config, Edits, Identity, Reader, Saving, Target, Writer};
+use crate::config::{Config, Edits, Identity, Reader, Saving, Target, VideoChoices, Writer};
 use crate::connection::{self, Answer, Decision, Pending, Status, Why};
 use crate::cursor::Cursor;
 use crate::displays::Displays;
@@ -111,8 +109,8 @@ pub struct App {
     reader: Reader,
     /// Which of the two the user wants, for as long as they want either.
     preference: watch::Sender<Preference>,
-    /// The video limits requested on a direct connection.
-    direct_video: watch::Sender<DirectVideo>,
+    /// The video settings requested on either way.
+    video: watch::Sender<VideoChoices>,
     /// How the connection on each way is doing.
     statuses: ByWay<Status>,
     /// The way in use.
@@ -147,7 +145,6 @@ pub struct App {
     /// What the device last reported of its video, as the window took it from there.
     video_state: VideoState,
     /// The rate of the target's video, as the device last reported it.
-    video_rate: Option<VideoRate>,
     stats: Stats,
     /// The picture on screen, or that the newest one is too large to be drawn; none while the
     /// window says for another reason why it shows none.
@@ -618,10 +615,10 @@ impl App {
             has_jetkvm: target.route.direct.is_some() || target.route.main.whom == Whom::JetKvm,
             computers: Arc::new(Computers::of(&config.connections().targets, Some(&target))),
             reader: Reader::default(),
+            video: watch::Sender::new(config.video_choices(&target)),
             config,
             #[cfg(target_os = "macos")]
             menu_bar_icon: target.settings.show_menu_bar_icon(),
-            direct_video: watch::Sender::new(target.settings.video.direct),
             target,
             preference: watch::Sender::default(),
             statuses: ByWay {
@@ -644,7 +641,6 @@ impl App {
             cursor: Cursor::default(),
             statistics: None,
             video_state: VideoState::default(),
-            video_rate: None,
             stats: Stats::default(),
             picture: None,
             meter: Meter::begin(Instant::now()),
@@ -697,7 +693,6 @@ impl App {
         self.device_state = None;
         self.statistics = None;
         self.set_video_state(VideoState::default());
-        self.video_rate = None;
         self.picture = None;
         self.notices.end_session();
         self.measure_anew();
@@ -790,10 +785,7 @@ impl App {
         let powering = self.hardware.as_mut();
         let powering = powering.and_then(|hardware| newest(&mut hardware.state));
         let any = shown.is_some() || powering.is_some();
-        if let Some(DeviceState {
-            video, video_rate, ..
-        }) = shown
-        {
+        if let Some(DeviceState { video, .. }) = shown {
             let is_shown = self.shown().is_some();
             self.notices
                 .use_video(is_shown, &self.video_state, &video, Instant::now());
@@ -814,7 +806,6 @@ impl App {
                 self.machine.set_direct(direct);
             }
             self.set_video_state(video);
-            self.video_rate = video_rate;
             self.say_input_problem();
         }
         if let Some(reading) = powering.and_then(|state| state.power) {
@@ -1067,15 +1058,17 @@ impl App {
             shortcuts: self.shortcuts(),
             paste_offer: self.paste_offer(),
             transfers: self.transfers.clone(),
-            video_rate: self.video_rate.clone(),
-            direct_video: (self.target.route.direct.is_some()
+            video_rate: self
+                .hardware
+                .as_ref()
+                .and_then(|hardware| hardware.state.borrow().video_rate.clone()),
+            video: *self.video.borrow(),
+            has_direct_video: self.target.route.direct.is_some()
                 || matches!(self.target.route.main.whom, Whom::Computer(_))
                 || self
                     .session
                     .as_ref()
-                    .is_some_and(|session| session.kind() == Kind::Computer))
-            .then(|| *self.direct_video.borrow()),
-            inherited_direct_video: self.config.inherited_direct_video(&self.target),
+                    .is_some_and(|session| session.kind() == Kind::Computer),
             displays: self.video_state.guest_displays.clone(),
             missing_display: self.displays.missing(&self.video_state.guest_displays),
             audio: self.audio_controls(),
@@ -1253,7 +1246,12 @@ impl App {
         } else if !matches!(self.target.identity, Identity::Address(_)) {
             return;
         }
+        let place = self.target.place.clone();
         self.config.proved(&mut self.target, key);
+        if self.target.place != place {
+            self.video
+                .send_replace(self.config.video_choices(&self.target));
+        }
         self.list_computers();
         self.reader
             .begin(&self.config, &mut self.tasks, &self.proxy);
@@ -1274,6 +1272,9 @@ impl App {
         if let Some(known) = self.target.route.to_computer().whom.key()
             && let Some(target) = self.config.recognize(&self.target, &known.key)
         {
+            if target.place != self.target.place {
+                self.video.send_replace(self.config.video_choices(&target));
+            }
             self.target = target;
         }
         self.list_computers();
@@ -2355,7 +2356,6 @@ impl App {
         None
     }
 
-    /// The decoder and connections keep running with the settings they started with.
     fn change(&mut self, setting: Setting) {
         let mut edits = Edits::default();
         let settings = &mut edits.settings;
@@ -2406,26 +2406,34 @@ impl App {
                 };
                 settings.mqtt_broker = Some(broker);
             }
-            Setting::DirectResolution(v) => {
-                let b = self.config.inherited_direct_video(&self.target).resolution;
-                self.direct_video.send_modify(|d| d.resolution = v.or(b));
-                edits
-                    .direct_video
-                    .insert("resolution", v.map(|r| r.to_string().into()));
+            Setting::DirectResolution(resolution) => {
+                self.video
+                    .send_modify(|video| video.chosen.resolution = resolution);
+                edits.video.insert(
+                    (Way::Direct, "resolution"),
+                    resolution.map(|size| size.to_string().into()),
+                );
             }
-            Setting::DirectFrameRate(v) => {
-                let b = self.config.inherited_direct_video(&self.target).frame_rate;
-                self.direct_video.send_modify(|d| d.frame_rate = v.or(b));
+            Setting::VideoFrameRate(way, rate) => {
+                self.video
+                    .send_modify(|video| video.chosen.rates.of_mut(way).frame_rate = rate);
                 edits
-                    .direct_video
-                    .insert("frame-rate", v.map(|f| i64::from(f).into()));
+                    .video
+                    .insert((way, "frame-rate"), rate.map(|fps| i64::from(fps).into()));
             }
-            Setting::DirectBitrate(v) => {
-                let b = self.config.inherited_direct_video(&self.target).bitrate;
-                self.direct_video.send_modify(|d| d.bitrate = v.or(b));
-                edits
-                    .direct_video
-                    .insert("bitrate", v.map(|m| i64::from(m).into()));
+            Setting::VideoBitrate(way, bitrate) => {
+                self.video
+                    .send_modify(|video| video.chosen.rates.of_mut(way).bitrate = bitrate);
+                edits.video.insert(
+                    (way, "bitrate"),
+                    bitrate.map(|rate| {
+                        if rate.kbps().is_multiple_of(1_000) {
+                            i64::from(rate.kbps() / 1_000).into()
+                        } else {
+                            rate.mbps().into()
+                        }
+                    }),
+                );
             }
         }
         self.save(edits);
@@ -2524,11 +2532,6 @@ impl App {
             }
             Action::StopPaste(id) => self.paste.stop(id),
             Action::Change(setting) => self.change(setting),
-            Action::SetVideoRate(rate) => {
-                if let Some(session) = &self.session {
-                    guest::set_video_rate(rate, session, &mut self.tasks);
-                }
-            }
             Action::ShowDisplay(display) => {
                 if let Some(computer) = self.session.as_ref().and_then(Session::computer) {
                     self.release_buttons();
@@ -3279,7 +3282,7 @@ impl App {
             let options = connection::Options {
                 route: self.target.route.clone(),
                 preference: self.preference.subscribe(),
-                direct_video: self.direct_video.subscribe(),
+                video: self.video.subscribe(),
                 cipher: self.cipher,
                 broker,
                 audio: self.playback.allow_sound.then(|| Arc::clone(&self.muted)),
