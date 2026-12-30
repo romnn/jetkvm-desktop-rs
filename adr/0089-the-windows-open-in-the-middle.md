@@ -17,14 +17,14 @@ corner.
 - **It is smaller where the two windows would take more than four fifths of the screen's width or height.**
   So the desktop stays visible around them.
   The side window gets lower for the same reason.
-  Where the viewer would be narrower than the side window, as on a screen turned upright, it takes the width of both.
+  Where less than 640 points would be left for the viewer, as on a screen turned upright, it takes the width of both.
 - **The viewer and the side window are in the middle of the main screen as a pair,** and the list of computers is
   in the middle too.
 - **A window that is open keeps its size and place** when the user goes to another computer.
   The height still follows the shape of the picture.
 - **Everything is reckoned in points.**
   Two screens can differ in how many pixels one has, and a window is created before it is on its screen.
-- **On Wayland, the viewer opens at 1280 by 720 points, and the desktop decides where.**
+- **On Wayland, the viewer opens at 1024 by 576 points, and the desktop decides where.**
   A program cannot place a window there, and does not learn which screen it will be on.
   The scale that it is told is rounded up, so at 125 % the screen would seem much smaller than it is.
 
