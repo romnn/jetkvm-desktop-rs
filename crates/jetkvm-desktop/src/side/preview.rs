@@ -365,6 +365,7 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
             last: None,
         },
         services: connected.then_some(Services::Connected),
+        services_version: connected.then(|| "1.1.0".into()),
         clipboard_problem: None,
         input_problem: None,
         transfers: Vec::new(),
@@ -720,7 +721,7 @@ fn draw_the_side_window() -> eyre::Result<()> {
         }
         write("computer-load", &[below_header(106.0, 474.0)], &normal)?;
         write("power", &[power], &normal)?;
-        write_at([312, 1180 + HEADER], "settings", &[settings], &normal)?;
+        write_at([312, 1660 + HEADER], "settings", &[settings], &normal)?;
         write(
             "settings-keyboard",
             &[settings],

@@ -80,6 +80,9 @@ use crate::ways::Way;
 /// The name of the app in the windows, the menu bar and the list of a TV.
 pub const NAME: &str = env!("CARGO_PKG_NAME");
 
+/// The version of this viewer.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// How long quitting waits for work that has not ended.
 const QUIT_PATIENCE: Duration = Duration::from_millis(200);
 

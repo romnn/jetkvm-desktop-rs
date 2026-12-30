@@ -13,12 +13,12 @@ use strum::VariantArray as _;
 use super::snapshot::{Action, Setting, Snapshot, Stream};
 use super::theme::{self, Face, Palette, mix};
 use super::view::{INSET, TEXT, list, menu, read, write, write_short};
-use crate::NAME;
 use crate::audio::controls::{Change, Control};
 use crate::guest::{Delivery, Services, video_rate_name};
 use crate::pairing::ChosenDisplay;
 use crate::tv;
 use crate::ways::{Preference, Way};
+use crate::{NAME, VERSION};
 
 const CHOICE_MIN_WIDTH: f32 = 84.0;
 /// The field for a TV's PIN, and how many digits that has.
@@ -150,6 +150,18 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
 
     window(ui, snapshot, palette, actions);
     connection(ui, snapshot, palette, actions);
+    let versions = [
+        ("Viewer", VERSION),
+        (
+            "OS Services",
+            snapshot.services_version.as_deref().unwrap_or("–"),
+        ),
+    ];
+    let versions = versions.map(|(name, version)| Row {
+        name,
+        value: Value::Text(version),
+    });
+    group(ui, "Versions", versions.into(), palette, actions);
     ui.add_space(INSET);
 }
 

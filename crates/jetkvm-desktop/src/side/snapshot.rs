@@ -38,6 +38,8 @@ pub struct Snapshot {
     pub machine: Controls,
     /// `None` without a session.
     pub services: Option<Services>,
+    /// The version of OS Services, once it is connected and names one.
+    pub services_version: Option<String>,
     /// Why the text copied last was not shared with the target, if it was not.
     pub clipboard_problem: Option<&'static str>,
     /// What is wrong with the keyboard and mouse on the target, if anything is.

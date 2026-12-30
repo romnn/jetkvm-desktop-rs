@@ -597,6 +597,28 @@ async fn the_state_of_the_video_is_followed() -> googletest::Result<()> {
     Ok(())
 }
 
+/// A JetKVM tells the version of OS Services, which counts only while that is connected.
+#[gtest]
+#[tokio::test]
+async fn a_jetkvm_tells_the_version_of_os_services() -> googletest::Result<()> {
+    let mut device = Device::start(DeviceOptions::default()).await?;
+    let (client, viewer) = session(&mut device).await?;
+    expect_that!(client.session.os_services_version(), none());
+    let mut state = client.session.device_state();
+    for (connected, version) in [(true, Some("0.4.6")), (false, None)] {
+        let services = json!({"connected": connected, "sender": {"version": "0.4.6"}});
+        viewer.notify("videoInputState", &json!({"osServices": services}));
+        within(state.wait_for(|state| {
+            let services = state.video.os_services.as_ref();
+            services.is_some_and(|services| services.connected == connected)
+        }))
+        .await??;
+        let told = client.session.os_services_version();
+        expect_that!(told.as_deref(), eq(version));
+    }
+    Ok(())
+}
+
 /// Direct video limits send only the set values and ignore older services that refuse the call.
 #[gtest]
 #[tokio::test]

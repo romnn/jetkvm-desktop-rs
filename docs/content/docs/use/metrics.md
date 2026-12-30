@@ -220,7 +220,7 @@ jetkvm-desktop --mqtt-broker broker.example.com:1883 office
 
 ## The numbers over the picture
 
-This writes the stream's rates, latency and losses into a corner of the picture, with more of them than the side window has:
+This writes the stream's rates, latency and losses into a corner of the picture, with more of them than the side window has, and the versions of the viewer and of OS Services:
 
 ```sh
 jetkvm-desktop --hud office

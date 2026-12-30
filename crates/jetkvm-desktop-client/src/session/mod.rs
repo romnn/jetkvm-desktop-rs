@@ -551,7 +551,7 @@ enum Command {
 /// Cloning the handle does not clone the session; every clone talks to the same task.
 #[derive(Debug, Clone)]
 pub struct Session {
-    computer: Option<PublicKey>,
+    computer: Option<ConnectedComputer>,
     is_this_computer: bool,
     pub(crate) local_ip: IpAddr,
     passed_over: Vec<DeviceAddress>,
@@ -568,6 +568,14 @@ pub struct Session {
     device_state: watch::Sender<DeviceState>,
     pointer: watch::Sender<pointer::Look>,
     load: watch::Sender<Option<Load>>,
+}
+
+/// The computer of a direct session.
+#[derive(Debug, Clone)]
+struct ConnectedComputer {
+    key: PublicKey,
+    /// The version of OS Services there.
+    version: Version,
 }
 
 /// Two handles are equal when they are of the same session.
@@ -756,7 +764,21 @@ impl Session {
     /// Returns the key that a computer proved to have.
     #[must_use]
     pub fn computer(&self) -> Option<PublicKey> {
-        self.computer
+        self.computer.as_ref().map(|computer| computer.key)
+    }
+
+    /// Returns the version of OS Services that the session is with, directly or through a JetKVM.
+    ///
+    /// Through a JetKVM it is `None` until OS Services is connected there, and it can change in a session.
+    #[must_use]
+    pub fn os_services_version(&self) -> Option<String> {
+        if let Some(computer) = &self.computer {
+            return Some(computer.version.to_string());
+        }
+        let state = self.device_state.borrow();
+        let services = state.video.os_services.as_ref()?;
+        let sender = services.sender.as_ref().filter(|_| services.connected)?;
+        (!sender.version.is_empty()).then(|| sender.version.clone())
     }
 
     /// Returns the addresses of the [`Destination`] where something else answered before this device did.
@@ -2196,7 +2218,7 @@ struct Joined {
     socket: WebSocket,
     setup: Setup,
     kind: Kind,
-    computer: Option<PublicKey>,
+    computer: Option<ConnectedComputer>,
     is_this_computer: bool,
     rtc: Rtc,
     udp: UdpSocket,
@@ -2221,7 +2243,10 @@ async fn join(
         mut setup,
         ..
     } = opened;
-    let computer = known.as_ref().map(|known| known.key);
+    let computer = known.as_ref().map(|known| ConnectedComputer {
+        key: known.key,
+        version: known.version.clone(),
+    });
 
     // Offer, with the one host candidate inside it
     // Media goes the way signaling works, whichever address the name lists first.
@@ -2409,7 +2434,10 @@ mod tests {
             });
         });
         assert!(!crate::download::offered(&session));
-        session.computer = Some(KeyPair::generate().public());
+        session.computer = Some(ConnectedComputer {
+            key: KeyPair::generate().public(),
+            version: own_version(),
+        });
         assert!(crate::download::offered(&session));
         session.device_state.send_replace(DeviceState::default());
         assert!(!crate::download::offered(&session));

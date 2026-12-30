@@ -131,6 +131,8 @@ async fn a_code_pairs_once() -> googletest::Result<()> {
         };
         let (session, _events) = connect(options(destination, &viewer)).await?;
         expect_that!(session.computer(), some(eq(paired.key())));
+        let version = session.os_services_version();
+        expect_that!(version, some(eq(env!("CARGO_PKG_VERSION"))));
     }
 
     // The code is used.

@@ -886,6 +886,7 @@ impl App {
                 &measurement,
                 shown.as_ref(),
                 &self.video_state,
+                self.session.as_ref().and_then(Session::os_services_version),
                 feed.as_ref(),
             );
         }
@@ -1048,6 +1049,7 @@ impl App {
                 .session
                 .as_ref()
                 .map(|_| Services::of(&self.video_state)),
+            services_version: self.session.as_ref().and_then(Session::os_services_version),
             clipboard_problem: self
                 .clipboard_problem
                 .as_ref()
