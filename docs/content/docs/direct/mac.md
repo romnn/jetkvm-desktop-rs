@@ -10,7 +10,8 @@ weight: 5
 This page sets up OS Services, the service, on a Mac with macOS 12.3 or later, so that you see and control it from this computer.
 **The Mac** is the computer that you want to see, and **this computer** is the one that you sit at.
 
-The service starts when you sign in at the Mac, so nobody can connect before that.
+The service starts when you sign in at the Mac.
+[Before you sign in](#before-you-sign-in) says how to connect earlier.
 The Mac has to be awake and needs a display for the picture.
 
 ## Before you start
@@ -106,6 +107,50 @@ ipkvm-os-services --pair
 - **From 27.3 on,** it is **System & App Protection Override**.
   If the app is not in that list, add it.
   Then click **Bypass System Protections**, so that the viewer can control the whole desktop.
+
+## Before you sign in
+
+An administrator can let your viewers reach the Mac's login window, so that you can sign in from this computer.
+This needs OS Services newer than 1.1.0.
+
+> [!WARNING]
+> **Every viewer that your account knows can then see the login window and try passwords there.**
+
+1. [Set it up](#set-it-up) first, and connect from this computer once.
+
+2. On the Mac, run this with the short name of your account, which `whoami` shows:
+
+   ```sh
+   sudo "$(command -v ipkvm-os-services)" --install-mac-sign-in "$(whoami)"
+   ```
+
+   This copies the app to a folder that only the system can change, and starts that copy at the login window.
+   **Run the command again after each update of OS Services.**
+
+3. Sign out, and connect from this computer.
+
+4. The first time, macOS asks over the login window whether the app may record the screen.
+   Click **Allow** in the viewer.
+   Until then, the viewer may show no picture for a few seconds.
+
+Type your name and password as at the Mac.
+The viewer then reconnects to your desktop by itself.
+
+- **With FileVault,** someone has to unlock the disk at the Mac after a restart.
+  Until then, no program runs, and no viewer can connect.
+- **Tailscale's app for the Mac connects only after someone signs in.**
+  Before that, connect [from the local network]({{< ref "/docs/direct/local-network.md" >}}), or run Tailscale's [`tailscaled`](https://github.com/tailscale/tailscale/wiki/Tailscaled-on-macOS) instead of the app.
+- **Only the picture, the keyboard and the mouse work there.**
+  Pairing, the clipboard, files, sound and the terminal come with your desktop.
+- **If you stay signed in** and only switch to the login window, the viewer has no picture.
+
+It was tried on macOS 26 in a virtual machine, and [not yet on a real Mac]({{< ref "/docs/help/not-tried.md" >}}).
+
+To turn it off again:
+
+```sh
+sudo "$(command -v ipkvm-os-services)" --uninstall-mac-sign-in
+```
 
 ## What to know on a Mac
 

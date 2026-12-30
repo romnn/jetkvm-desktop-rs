@@ -18,7 +18,7 @@ The other computer runs OS Services, a small program, and the viewer reaches it 
 - **The other computer** has Linux, macOS or Windows 11.
 - **You pair the two once,** with a code, and nobody else gets in.
 - **The service normally starts when you sign in.**
-  On Linux you can also [reach the sign-in screen]({{< ref "/docs/direct/sign-in-screen.md" >}}) after a restart.
+  [On Linux]({{< ref "/docs/direct/sign-in-screen.md" >}}) and [on a Mac]({{< ref "/docs/direct/mac.md#before-you-sign-in" >}}) you can also reach the sign-in screen after a restart.
   A direct connection cannot show the BIOS.
 
 [Install the viewer]({{< ref "/docs/getting-started/install.md" >}}), then set up the other computer:

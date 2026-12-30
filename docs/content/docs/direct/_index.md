@@ -29,7 +29,7 @@ These two do it in another way:
 
 - **For a picture it needs a display,** or [something that stands in for one]({{< ref "/docs/direct/no-monitor.md" >}}).
 - **Normally, someone has signed in there.**
-  On Linux you can also [connect at the sign-in screen]({{< ref "/docs/direct/sign-in-screen.md" >}}) after a restart.
+  [On Linux]({{< ref "/docs/direct/sign-in-screen.md" >}}) and [on a Mac]({{< ref "/docs/direct/mac.md#before-you-sign-in" >}}) you can also connect at the sign-in screen after a restart.
 - **It is awake.**
   A computer that sleeps cannot be reached.
 
