@@ -10,14 +10,14 @@ use wayland_client::{Connection, Dispatch, QueueHandle};
 use wl_clipboard_rs::paste::{ClipboardType, Seat};
 use wl_clipboard_rs::watch::{ClipboardEvent, Watcher};
 
-use super::{MARK, PATIENCE, Watch, desktop};
-use crate::{Error, Held, LARGEST_TEXT, classify};
+use super::{FILES, MARK, PATIENCE, PNG, Watch, desktop};
+use crate::{Error, Held, LARGEST_PNG, LARGEST_TEXT, Reading, classify};
 
 /// The types of a plain text, the best first.
 const PLAIN: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 
 /// Takes one offer, which has the types and gives the content, so nothing can change in between.
-pub fn read(selection: ClipboardType, secrets: bool) -> Result<Held, Error> {
+pub fn read(selection: ClipboardType, read: Reading<'_>) -> Result<Held, Error> {
     let mut watcher = watcher(selection)?;
     // Its first event is what the clipboard holds now, and there is no waiting for another.
     watcher.cancel_handle().cancel();
@@ -30,18 +30,18 @@ pub fn read(selection: ClipboardType, secrets: bool) -> Result<Held, Error> {
     else {
         return Ok(Held::Nothing);
     };
-    read_offer(&types, secrets, |format| {
+    read_offer(&types, read, |format| {
         offer.receive(format).map_err(desktop)
     })
 }
 
 fn read_offer<P: Read + AsFd>(
     types: &[String],
-    secrets: bool,
-    receive: impl FnOnce(&str) -> Result<P, Error>,
+    read: Reading<'_>,
+    mut receive: impl FnMut(&str) -> Result<P, Error>,
 ) -> Result<Held, Error> {
     let marked = types.iter().any(|offered| offered == MARK);
-    if marked && !secrets {
+    if marked && !read.secrets() {
         return Ok(Held::Secret(None));
     }
     let find = |wanted: &str| types.iter().find(|ty| ty.eq_ignore_ascii_case(wanted));
@@ -50,7 +50,14 @@ fn read_offer<P: Read + AsFd>(
         .find_map(find)
         .map(|format| receive(format).and_then(text))
         .transpose()?;
-    Ok(classify(plain, marked))
+    let held = classify(plain, marked);
+    if held == Held::Other
+        && find(FILES).is_none()
+        && let Some(format) = find(PNG)
+    {
+        return read.picture(|| read_from(&mut receive(format)?, LARGEST_PNG));
+    }
+    Ok(held)
 }
 
 pub fn watch(tell: impl Fn() + Send + 'static) -> Result<Watch, Error> {
@@ -96,6 +103,7 @@ fn read_from(pipe: &mut (impl Read + AsFd), most: usize) -> Result<Vec<u8>, Erro
         if ready == 0 {
             return Err(Error::Silent);
         }
+        part.truncate(most + 1 - bytes.len());
         let read = match pipe.read(&mut part) {
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             read => read.map_err(desktop)?,
@@ -105,7 +113,6 @@ fn read_from(pipe: &mut (impl Read + AsFd), most: usize) -> Result<Vec<u8>, Erro
         }
         bytes.extend(part.iter().take(read));
     }
-    bytes.truncate(most + 1);
     Ok(bytes)
 }
 
@@ -190,20 +197,28 @@ mod tests {
     fn only_a_requested_secret_opens_a_pipe() -> googletest::Result<()> {
         let types = ["text/plain", "text/plain;charset=UTF-8", MARK].map(str::to_owned);
         let no_pipe = |_: &str| Err::<std::io::PipeReader, _>(Error::Unmarked);
-        let hidden = read_offer(&types, false, no_pipe)?;
+        let hidden = read_offer(&types, Reading::Held { secrets: false }, no_pipe)?;
         expect_that!(hidden == Held::Secret(None), eq(true));
 
-        let other = read_offer(&["image/png".into()], false, no_pipe)?;
-        expect_that!(other == Held::Other, eq(true));
+        let picture = read_offer(&[PNG.into()], Reading::Held { secrets: false }, no_pipe)?;
+        expect_that!(picture == Held::Picture, eq(true));
+        let mut bytes = Vec::new();
+        let marked = read_offer(
+            &[PNG.into(), MARK.into()],
+            Reading::Picture(&mut bytes),
+            no_pipe,
+        )?;
+        expect_that!(marked == Held::Secret(None), eq(true));
 
         let reader = {
             let (reader, mut writer) = std::io::pipe()?;
             writer.write_all(b"private")?;
             reader
         };
-        let secret = read_offer(&types, true, |format| {
+        let mut reader = Some(reader);
+        let secret = read_offer(&types, Reading::Held { secrets: true }, |format| {
             expect_that!(format, eq("text/plain;charset=UTF-8"));
-            Ok(reader)
+            reader.take().ok_or(Error::Damaged)
         })?;
         expect_that!(secret == Held::Secret(Some("private".into())), eq(true));
         Ok(())
@@ -216,7 +231,12 @@ mod tests {
             writer.write_all(&[0xff])?;
             reader
         };
-        let result = read_offer(&["text/plain".into()], false, |_| Ok(reader));
+        let mut reader = Some(reader);
+        let result = read_offer(
+            &["text/plain".into()],
+            Reading::Held { secrets: false },
+            |_| reader.take().ok_or(Error::Damaged),
+        );
         expect_that!(matches!(result, Err(Error::Damaged)), eq(true));
         Ok(())
     }

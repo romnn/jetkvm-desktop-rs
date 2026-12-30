@@ -12,10 +12,12 @@ use arboard::{LinuxClipboardKind, SetExtLinux as _};
 use wl_clipboard_rs::paste::ClipboardType;
 use wl_clipboard_rs::utils::{PrimarySelectionCheckError, is_primary_selection_supported};
 
-use crate::{Clipboard, Error, Held};
+use crate::{Clipboard, Error, Held, Reading};
 
 /// The type that a password manager offers beside a secret, on both.
 const MARK: &str = "x-kde-passwordManagerHint";
+const PNG: &str = "image/png";
+const FILES: &str = "text/uri-list";
 
 /// How long the program that copied has to answer, as long as `arboard` gives it.
 const PATIENCE: Duration = Duration::from_secs(4);
@@ -41,10 +43,14 @@ impl Reader {
         Ok(Self::X11)
     }
 
-    pub fn read(&self, clipboard: &mut arboard::Clipboard, secrets: bool) -> Result<Held, Error> {
+    pub fn read(
+        &self,
+        clipboard: &mut arboard::Clipboard,
+        read: Reading<'_>,
+    ) -> Result<Held, Error> {
         match self {
-            Self::Wayland { .. } => wayland::read(ClipboardType::Regular, secrets),
-            Self::X11 => x11::read(clipboard, ClipboardType::Regular, secrets),
+            Self::Wayland { .. } => wayland::read(ClipboardType::Regular, read),
+            Self::X11 => x11::read(clipboard, ClipboardType::Regular, read),
         }
     }
 
@@ -84,9 +90,10 @@ impl Clipboard {
     ///
     /// Returns [`Error`] if the selection or its marks cannot be read.
     pub fn read_primary(&mut self) -> Result<Held, Error> {
+        let read = Reading::Held { secrets: false };
         match self.reader {
-            Reader::Wayland { .. } => wayland::read(ClipboardType::Primary, false),
-            Reader::X11 => x11::read(&mut self.writer, ClipboardType::Primary, false),
+            Reader::Wayland { .. } => wayland::read(ClipboardType::Primary, read),
+            Reader::X11 => x11::read(&mut self.writer, ClipboardType::Primary, read),
         }
     }
 

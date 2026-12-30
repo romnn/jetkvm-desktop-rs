@@ -343,7 +343,7 @@ impl System for Desktop {
             };
             return Ok(match held {
                 Read::Nothing => Held::Nothing,
-                Read::Other => Held::Other,
+                Read::Other | Read::Picture => Held::Other,
                 Read::Text(plain) => Held::Text(plain),
                 Read::Secret(Some(plain)) => Held::Secret(plain),
                 Read::Secret(None) => Held::Withheld,
