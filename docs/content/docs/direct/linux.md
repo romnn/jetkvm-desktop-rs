@@ -170,6 +170,9 @@ You can still lock it or put it to sleep yourself.
 **When the screen sleeps,** as after a time without input or when you lock it, the viewer stays connected and says that there is no picture.
 A key or a mouse move wakes the screen, as at the computer itself.
 
+**Under Wayland, the viewer draws the pointer itself** when OS Services finds it in the cursor theme of your desktop.
+A pointer of a program's own, or one that the desktop draws into its picture, stays in the picture and comes as late as that.
+
 **A viewer sees and controls only your own desktop.**
 With the usual desktop startup, this is what happens when another user takes the screen with **Switch User**.
 
