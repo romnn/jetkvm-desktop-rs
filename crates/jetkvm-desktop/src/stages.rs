@@ -49,7 +49,7 @@ pub fn run(
         let events = events.clone();
         move |envelope| {
             if events.send_event(envelope).is_err() {
-                tracing::debug!("the app has ended");
+                tracing::debug!("the viewer has ended");
             }
         }
     };
@@ -338,7 +338,7 @@ impl Stages<'_> {
             let left = depart(tasks, writer, config, shaders, destination).await;
             let left = Envelope::For(id, left);
             if events.send_event(left).is_err() {
-                tracing::debug!("the app has ended before the stage");
+                tracing::debug!("the viewer has ended before the stage");
             }
         });
         self.stage = Stage::Leaving(Box::new(Leaving {

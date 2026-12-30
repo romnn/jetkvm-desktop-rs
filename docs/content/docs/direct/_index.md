@@ -1,16 +1,16 @@
 ---
 title: Connect directly
-description: "Show and control another computer straight over Tailscale or your home network, without a device in between, and what to expect there."
+description: "Show and control another computer straight over Tailscale or your home network, without a JetKVM in between, and what to expect there."
 weight: 2
 ---
 
 # Connect directly
 
-The viewer shows and controls another computer straight over [Tailscale](https://tailscale.com) or your home network, and no device in between has to pass the picture on.
+The viewer shows and controls another computer straight over [Tailscale](https://tailscale.com) or your home network, and no JetKVM in between has to pass the picture on.
 For that, the other computer runs [this fork of OS Services](https://github.com/romnn/os-services), which these pages also call the service.
 The [original](https://github.com/jetkvm/os-services) takes no direct connections.
 
-**The other computer** is the one that you want to see, and **your computer** is the one that you sit at.
+**The other computer** is the one that you want to see, and **this computer** is the one that you sit at.
 
 ## Set up the other computer
 

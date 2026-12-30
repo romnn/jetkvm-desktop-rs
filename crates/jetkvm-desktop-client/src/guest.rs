@@ -421,10 +421,10 @@ pub enum FileDropError {
         path: std::path::PathBuf,
     },
     /// The device refused the drop or the session ended.
-    #[error("the device refused the file")]
+    #[error("the computer refused the file")]
     Call(#[from] CallError),
     /// The device answered with a number of transfers other than one for one file.
-    #[error("the device opened {0} transfers for one file")]
+    #[error("the computer opened {0} transfers for one file")]
     Transfers(usize),
     /// The data channel closed before the target reported an outcome.
     #[error("the transfer ended without an outcome")]

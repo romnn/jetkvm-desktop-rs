@@ -44,7 +44,7 @@ There are two ways to reach the other computer, and you need only one:
   Choose this for any other system, and for the BIOS.
   With a power extension or Wake-on-LAN, it also switches the computer on.
 
-The direct way is the fast one: no device in between has to pass the picture on.
+The direct way is the fast one: no JetKVM in between has to pass the picture on.
 The JetKVM is the one that always works, even when the system does not start.
 [With both](#use-both), the viewer uses the direct one and changes to the JetKVM by itself when that
 fails.
@@ -58,7 +58,7 @@ fails.
         />
         <img
             width="90%"
-            alt="Another computer's desktop in the viewer, and beside it the side window with the latency, the target, the JetKVM and the network"
+            alt="Another computer's desktop in the viewer, and beside it the side window with the latency, the computer, the JetKVM and the network"
             src="https://raw.githubusercontent.com/romnn/jetkvm-desktop-rs/main/docs/screenshots/hero.png"
         />
     </picture>
@@ -83,7 +83,7 @@ Not for:
 
 ## Install
 
-Install the viewer on your computer. Pick one:
+Install the viewer on this computer. Pick one:
 
 ```bash
 # With Homebrew, on Linux and macOS
@@ -93,7 +93,7 @@ brew install romnn/tap/jetkvm-desktop
 cargo install --locked --git https://github.com/romnn/jetkvm-desktop-rs jetkvm-desktop
 ```
 
-On Windows, or without Homebrew, download the archive for your computer from the
+On Windows, or without Homebrew, download the archive for this computer from the
 [latest release](https://github.com/romnn/jetkvm-desktop-rs/releases/latest), and extract it.
 Its name ends in:
 
@@ -104,7 +104,7 @@ Its name ends in:
   macOS opens it only after [one more command](https://romnn.github.io/jetkvm-desktop-rs/docs/getting-started/install/#macos).
 - **Windows** 10 or newer: `windows_amd64.zip`, or `windows_arm64.zip` for ARM.
 
-Start the program in it with `./jetkvm-desktop`, or `.\jetkvm-desktop.exe` on Windows, also where
+Start the viewer in it with `./jetkvm-desktop`, or `.\jetkvm-desktop.exe` on Windows, also where
 the steps below say `jetkvm-desktop`.
 
 [Install](https://romnn.github.io/jetkvm-desktop-rs/docs/getting-started/install/) has more: what each system needs, and
@@ -115,7 +115,7 @@ Nobody has used the viewer on [some of these systems](#not-tried-yet) yet.
 
 You pair the two computers once, with a code.
 After that, one click connects, and [nobody else can](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/who-can-connect/).
-A paired viewer can do nearly all that you can do at that computer, so pair only devices of people
+A paired viewer can do nearly all that you can do at that computer, so pair only viewers of people
 whom you would let sit at it.
 
 1. Install [Tailscale](https://tailscale.com/download) on both computers, and sign in to the same
@@ -174,7 +174,7 @@ whom you would let sit at it.
    On each system, the command shows a code, which is valid for two minutes, and how to get another
    one.
 
-4. On your computer, start the viewer:
+4. On this computer, start the viewer:
 
    ```bash
    jetkvm-desktop
@@ -192,7 +192,7 @@ If there is no picture, see
    [its guide](https://jetkvm.com/docs/getting-started/quick-start) says, until its web page shows
    the screen.
 
-2. On your computer, start the viewer:
+2. On this computer, start the viewer:
 
    ```bash
    jetkvm-desktop

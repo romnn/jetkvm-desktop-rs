@@ -9,7 +9,7 @@ description: "The computers and devices on which nobody has used the viewer or O
 Nobody has tried these on the real thing yet.
 If you do, say how it went, also when it works: in an issue [of the viewer](https://github.com/romnn/jetkvm-desktop-rs/issues) or [of OS Services](https://github.com/romnn/os-services/issues).
 
-## Your computer
+## This computer
 
 - **A Mac with an Intel processor**, or with macOS 11.
   The tests run on a virtual Intel Mac with macOS 26.

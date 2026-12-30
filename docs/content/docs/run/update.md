@@ -6,7 +6,7 @@ weight: 1
 
 # Update
 
-There are two programs: the viewer on your computer, and OS Services on the other one.
+There are two programs: the viewer on this computer, and OS Services on the other one.
 For a direct connection, their versions have to fit together.
 
 ## Versions
@@ -14,7 +14,7 @@ For a direct connection, their versions have to fit together.
 A direct connection needs the same major version of both programs, the first of the three numbers:
 
 ```sh
-# On your computer
+# On this computer
 jetkvm-desktop --version
 
 # On the other computer
@@ -24,7 +24,7 @@ ipkvm-os-services --version
 Otherwise the viewer says which of the two to update, such as:
 
 ```text
-OS Services on the target is version 2.1.0 and this viewer is 1.0.3. Update the viewer.
+OS Services on the computer is version 2.1.0 and this viewer is 1.0.3. Update the viewer.
 ```
 
 Then press <kbd>Reconnect</kbd>.

@@ -293,7 +293,7 @@ fn add_scrolls(last: &ClientMessage, next: &ClientMessage) -> Option<ClientMessa
 
 /// The queue overflowed: the device has stopped taking input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("the device stopped taking input: {QUEUE_LIMIT} reports wait")]
+#[error("input stalled with {QUEUE_LIMIT} reports waiting")]
 pub(super) struct Backlog;
 
 /// What the target holds after the reports SCTP has taken.
@@ -419,11 +419,11 @@ impl HidQueue {
                 let is_down = pressed_there.is_some() && waiting.reported.contains(&key);
                 let last_press = *pressed_there.unwrap_or(&pressed_here);
                 if !is_down && !is_paste_waiting && now.duration_since(last_press) >= REPEAT_DELAY {
-                    tracing::debug!(?key, "the target let go of a held key; pressing it again");
+                    tracing::debug!(?key, "the computer let go of a held key; pressing it again");
                     reports.push(ClientMessage::Keypress { key, pressed: true });
                 }
             } else if pressed_there.is_some() {
-                tracing::debug!(?key, "the app stands still; letting go of a key");
+                tracing::debug!(?key, "the viewer stands still; letting go of a key");
                 reports.push(ClientMessage::Keypress {
                     key,
                     pressed: false,

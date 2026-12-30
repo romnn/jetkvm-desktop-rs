@@ -6,7 +6,7 @@ description: "Where the settings file is, how to name your connections in it, wh
 
 # The settings file
 
-This is the file of the viewer, on your computer.
+This is the file of the viewer, on this computer.
 OS Services on the other computer has [one of its own]({{< ref "/docs/settings/os-services.md" >}}).
 
 The viewer works without one, and keeps the computers that you paired by itself.
@@ -60,8 +60,9 @@ So `office` is scaled with `bilinear`, and `laptop` and every other address with
 - **A computer that you paired** starts with the settings of its connection too, by its own name and by the address where you paired it.
   Its connection is the one with its `key`, or the one without a `key` that has its address in `direct`.
   The viewer also looks for it where you paired it, after the addresses in `direct`.
-- **What can mean two of them** starts neither, such as the address of one connection that is also the name of another computer.
-  The viewer then [says what starts each]({{< ref "/docs/help/troubleshooting.md#-names-more-than-one-machine" >}}).
+- **An ambiguous name or address** starts nothing.
+  For example, the address of one connection may also be the name of another computer.
+  The viewer then [says what starts each]({{< ref "/docs/help/troubleshooting.md#-is-ambiguous" >}}).
   The exact name of a connection always means that connection.
   A direct connection still needs a computer that the viewer can know: one that you paired, or its `key`.
 - **The `machine` commands,** for [power]({{< ref "/docs/jetkvm/power.md#from-a-terminal-or-a-script" >}}) and [a shell]({{< ref "/docs/use/terminal.md" >}}), take a name as well.

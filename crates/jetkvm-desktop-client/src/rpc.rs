@@ -64,7 +64,7 @@ pub enum IncomingError {
     #[error("malformed rpc message")]
     Json(#[from] serde_json::Error),
     /// A response whose id the client never sent, such as the device's parse-error reply.
-    #[error("rpc response without a request id of this client")]
+    #[error("rpc response without a request id of this viewer")]
     Unmatched {
         /// The error the response carried, if any.
         error: Option<RpcError>,

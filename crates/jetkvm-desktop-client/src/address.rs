@@ -244,7 +244,7 @@ pub enum AddressError {
     #[error("leave out {0}://")]
     Scheme(String),
     /// The URL carries a user name or password, which the device does not take there.
-    #[error("the device takes its password when the client logs in, not in the address")]
+    #[error("leave the username and password out of the address")]
     Login,
 }
 

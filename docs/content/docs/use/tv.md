@@ -70,7 +70,7 @@ What to know:
 
 - **If the TV calls a correct PIN wrong,** pair again.
   Moonlight for Linux refused about one in seventeen, and the next try has a new one.
-- **If the TV does not find the viewer,** the firewall of your computer may be in the way.
+- **If the TV does not find the viewer,** the firewall of this computer may be in the way.
   It has to let these ports in: TCP 47984, 47989 and 48010, and UDP 5353 and 47998 to 48000.
-- **[Sunshine](https://github.com/SunshineStream/Sunshine)** uses the same ports, so only one of the two can run on your computer.
+- **[Sunshine](https://github.com/SunshineStream/Sunshine)** uses the same ports, so only one of the two can run on this computer.
   The settings name a port that another program has.

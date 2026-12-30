@@ -278,7 +278,7 @@ impl Device {
         // Polling a lost device can panic before the event loop could handle a request to quit.
         // The JetKVM releases what the target holds once it misses the session.
         graphics.device.set_device_lost_callback(|_, message| {
-            tracing::error!(%message, "the graphics device is lost, which ends the app");
+            tracing::error!(%message, "the graphics device is lost, which ends the viewer");
             crate::end(true);
         });
         Ok(Self {

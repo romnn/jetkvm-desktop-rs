@@ -6,15 +6,15 @@ description: "Reach the other computer directly over the network, through a JetK
 
 # Which way is yours
 
-**The other computer** is the one that you want to see, and **your computer** is the one that you sit at.
-`jetkvm-desktop`, the viewer on your computer, reaches the other one in two ways, and you need only one.
+**The other computer** is the one that you want to see, and **this computer** is the one that you sit at.
+`jetkvm-desktop`, the viewer on this computer, reaches the other one in two ways, and you need only one.
 
 ## Directly
 
-You need no other device.
+You need no JetKVM.
 The other computer runs OS Services, a small program, and the viewer reaches it over [Tailscale](https://tailscale.com), or without that [in the same home network]({{< ref "/docs/direct/local-network.md" >}}).
 
-- **It is the fast way,** as no device in between has to pass the picture on.
+- **It is the fast way,** as no JetKVM in between has to pass the picture on.
 - **The other computer** has Linux, macOS or Windows 11.
 - **You pair the two once,** with a code, and nobody else gets in.
 - **The service normally starts when you sign in.**

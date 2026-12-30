@@ -312,7 +312,7 @@ fn draw_the_picker() -> eyre::Result<()> {
     let ambiguous = View {
         typed: "laptop".into(),
         problem: Some(
-            "\"laptop\" names more than one machine: start the connection `attic`, or start the paired \
+            "\"laptop\" is ambiguous: start the connection `attic`, or start the paired \
              computer `192.0.2.31`."
                 .into(),
         ),

@@ -245,7 +245,7 @@ impl Microphone {
                 self.note = Some(if silent {
                     format!("{name} gives nothing but silence. It may be muted.")
                 } else {
-                    format!("This computer records {name} and sends it to the target.")
+                    format!("This computer records {name} and sends it to the computer.")
                 });
                 // What was missing as the session began is there now.
                 if let Some(offer) = &mut self.offer {
@@ -388,7 +388,7 @@ async fn job<I: Input>(
             message,
             ..
         })) => Err(eyre::eyre!(message)),
-        Err(err) => Err(eyre::eyre!("the target adds none: {}", error_chain(&err))),
+        Err(err) => Err(eyre::eyre!("the computer adds none: {}", error_chain(&err))),
     };
     // Also after a failure, as the target may have added it all the same.
     match microphone::switch(session, false).await {
@@ -396,21 +396,21 @@ async fn job<I: Input>(
         Ok(()) | Err(CallError::SessionClosed) => {}
         Err(err) => {
             let reason = error_chain(&err);
-            tracing::warn!(%reason, "the target may still show a microphone");
+            tracing::warn!(%reason, "the computer may still show a microphone");
         }
     }
     recorded
 }
 
-/// Asks the JetKVM of `session` whether the target has its USB microphone now.
+/// Asks the JetKVM of `session` whether the computer has its USB microphone now.
 async fn check_jetkvm(session: &Session) -> eyre::Result<()> {
     let offer = microphone::offer(session)
         .await
-        .wrap_err("the JetKVM does not say whether the target has its USB microphone")?;
+        .wrap_err("the JetKVM does not say whether the computer has its USB microphone")?;
     match offer {
         microphone::Offer::Takes => Ok(()),
         microphone::Offer::Inactive => eyre::bail!(
-            "the JetKVM's USB microphone is on in its settings, but the target does not have it"
+            "the JetKVM's USB microphone is on in its settings, but the computer does not have it"
         ),
         microphone::Offer::Needs(_) | microphone::Offer::Off | microphone::Offer::Nothing => {
             eyre::bail!("the JetKVM's USB microphone is off in its settings");

@@ -20,9 +20,9 @@ use crate::config::{Config, Target};
 use crate::pairing::{Failure, Keyring, PairOptions};
 use crate::password_file::PasswordFile;
 
-/// Powers the machine behind a JetKVM, or opens the shell of a target.
+/// Powers the computer behind a JetKVM, or opens the computer's shell.
 ///
-/// Connecting takes over from a window connected to the same device, even when a power
+/// Connecting takes over from a viewer connected to the same JetKVM, even when a power
 /// action is then cancelled.
 #[derive(Debug, clap::Args)]
 pub struct MachineOptions {
@@ -32,10 +32,10 @@ pub struct MachineOptions {
 
 #[derive(Debug, clap::Subcommand)]
 enum MachineCommand {
-    /// Presses the ATX extension's power button briefly, which starts the machine, puts it to
+    /// Presses the ATX extension's power button briefly, which starts the computer, puts it to
     /// sleep or shuts it down.
     PowerButton(ActionOptions),
-    /// Holds the ATX extension's power button for 5 seconds, which cuts the machine's power.
+    /// Holds the ATX extension's power button for 5 seconds, which cuts the computer's power.
     ForceOff(ActionOptions),
     /// Presses the ATX extension's reset button.
     Reset(ActionOptions),
@@ -43,18 +43,18 @@ enum MachineCommand {
     DcOn(ActionOptions),
     /// Switches the DC extension's supply off.
     DcOff(ActionOptions),
-    /// Sends a Wake-on-LAN packet to a machine in the device's settings.
+    /// Sends a Wake-on-LAN packet to a computer in the JetKVM's settings.
     Wake {
         #[command(flatten)]
         options: ActionOptions,
-        /// The machine to wake, by its name in the device's settings; needed with `--yes`, or
-        /// when the device has several.
-        #[arg(long)]
+        /// The computer to wake, by its name in the JetKVM's settings.
+        /// Needed with `--yes` or when the JetKVM has several.
+        #[arg(long, value_name = "COMPUTER")]
         device: Option<String>,
     },
-    /// Opens the target's shell in this terminal, which needs OS Services on the target.
+    /// Opens the computer's shell in this terminal, which needs OS Services on the computer.
     Terminal {
-        /// The name of a connection in the settings file, or the address of a JetKVM or of a target
+        /// The name of a connection in the settings file, or the address of a JetKVM or of a computer
         /// that runs OS Services itself, such as `jetkvm.local` or `office`.
         address: String,
         /// Connects to a computer in the place of whoever is connected there.
@@ -76,7 +76,7 @@ enum MachineCommand {
 
 #[derive(Debug, clap::Args)]
 struct ActionOptions {
-    /// The name of a connection in the settings file, or the device's address, such as
+    /// The name of a connection in the settings file, or the JetKVM's address, such as
     /// `jetkvm.local` or the URL of its web page, `http://jetkvm.local/`.
     address: String,
     /// Sends without asking, which is required without a terminal.
@@ -190,18 +190,11 @@ fn act(
     }
     // Unattended, the machine to wake is named, never taken from the device's settings.
     if yes && action == MachineAction::Wake && device.is_none() {
-        eyre::bail!("wake with --yes needs --device to name the machine");
+        eyre::bail!("wake with --yes needs --device to name the computer");
     }
     let session = open(target, interactive, false, runtime)
         .wrap_err_with(|| format!("connecting to {} failed", target.route.name))?;
-    let result = confirm_and_send(
-        action,
-        &target.route.address(),
-        yes,
-        device,
-        &session,
-        runtime,
-    );
+    let result = confirm_and_send(action, target, yes, device, &session, runtime);
     session.close();
     runtime.block_on(session.closed());
     result
@@ -362,18 +355,18 @@ fn log_in(
     }
     if !interactive {
         eyre::bail!(
-            "the device requires a password, which this command takes from the `password-file` of a \
+            "the JetKVM requires a password, which this command takes from the `password-file` of a \
              connection, or asks for on a terminal"
         );
     }
-    let password = rpassword::prompt_password(format!("Password for {device}: "))
+    let password = rpassword::prompt_password(format!("Password for the JetKVM at {device}: "))
         .wrap_err("reading the password failed")?;
     log_in(password).wrap_err("logging in failed")
 }
 
 fn confirm_and_send(
     action: MachineAction,
-    address: &str,
+    target: &Target,
     yes: bool,
     device: Option<&str>,
     session: &Session,
@@ -381,14 +374,19 @@ fn confirm_and_send(
 ) -> eyre::Result<()> {
     let power = runtime
         .block_on(Power::fetch(session))
-        .wrap_err("reading the device's power controls failed")?;
+        .wrap_err("reading the power controls failed. This command requires a JetKVM")?;
     let offer = choose(&power.offers(), action, device)?;
-    let (title, text) = question(&offer, address);
+    let name = if target.route.names_computer() {
+        &target.route.name
+    } else {
+        "the computer"
+    };
+    let (title, text) = question(&offer, name, &target.route.address());
     if !yes && !confirmed(&format!("{title} {text}"))? {
         eyre::bail!("cancelled, nothing was sent");
     }
     runtime.block_on(offer.take(session)).wrap_err(
-        "the outcome is unknown: the action may have been taken, check the machine before \
+        "the outcome is unknown: the action may have been taken, check the computer before \
          trying again",
     )?;
     println!("sent");
@@ -409,19 +407,19 @@ fn choose(offers: &[Offer], action: MachineAction, device: Option<&str>) -> eyre
     match (matching.as_slice(), device) {
         ([offer], _) => Ok((*offer).clone()),
         ([], None) => eyre::bail!(
-            "the device does not offer {}, only: {}",
+            "the JetKVM does not offer {}, only: {}",
             action.name(),
             offered(offers)
         ),
         ([], Some(name)) => eyre::bail!(
-            "no machine to wake is named {name}, only: {}",
+            "no computer to wake is named {name}, only: {}",
             wake_names(offers)
         ),
         (_, None) => eyre::bail!(
-            "the device wakes several machines, name one with --device: {}",
+            "the JetKVM wakes several computers, name one with --device: {}",
             wake_names(offers)
         ),
-        (_, Some(name)) => eyre::bail!("several machines to wake are named {name}"),
+        (_, Some(name)) => eyre::bail!("several computers to wake are named {name}"),
     }
 }
 
@@ -535,7 +533,7 @@ mod tests {
         assert_that!(
             choose(&atx, MachineAction::DcOff, None),
             err(displays_as(eq(
-                "the device does not offer dc-off, only: power-button, force-off, reset"
+                "the JetKVM does not offer dc-off, only: power-button, force-off, reset"
             )))
         );
         assert_that!(
@@ -547,7 +545,7 @@ mod tests {
         assert_that!(
             choose(&offers(None, &[]), MachineAction::Reset, None),
             err(displays_as(eq(
-                "the device does not offer reset, only: nothing"
+                "the JetKVM does not offer reset, only: nothing"
             )))
         );
     }
@@ -600,7 +598,7 @@ mod tests {
         assert_that!(
             choose(&several, MachineAction::Wake, None),
             err(displays_as(eq(
-                "the device wakes several machines, name one with --device: nas, desk, lab, lab"
+                "the JetKVM wakes several computers, name one with --device: nas, desk, lab, lab"
             )))
         );
         assert_that!(
@@ -610,12 +608,12 @@ mod tests {
         assert_that!(
             choose(&several, MachineAction::Wake, Some("printer")),
             err(displays_as(eq(
-                "no machine to wake is named printer, only: nas, desk, lab, lab"
+                "no computer to wake is named printer, only: nas, desk, lab, lab"
             )))
         );
         assert_that!(
             choose(&several, MachineAction::Wake, Some("lab")),
-            err(displays_as(eq("several machines to wake are named lab")))
+            err(displays_as(eq("several computers to wake are named lab")))
         );
     }
 }

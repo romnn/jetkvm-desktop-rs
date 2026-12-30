@@ -714,7 +714,7 @@ mod tests {
         let details = failure
             .nodes
             .iter()
-            .find(|(_, node)| node.value() == Some("Another client took over the device."));
+            .find(|(_, node)| node.value() == Some("Another viewer took over."));
         expect_that!(details, some(anything()));
         Ok(())
     }

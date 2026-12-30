@@ -14,7 +14,7 @@ It works with any system, before you sign in and in the BIOS too.
 
 1. Plug the JetKVM into the other computer, and set it up in a browser, as [its guide](https://jetkvm.com/docs/getting-started/quick-start) says, until its web page shows the screen.
 
-2. On your computer, start the viewer:
+2. On this computer, start the viewer:
 
    ```sh
    jetkvm-desktop

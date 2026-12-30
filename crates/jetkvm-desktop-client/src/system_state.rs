@@ -93,10 +93,10 @@ pub enum Feed {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Problem {
     /// The device did not say how it publishes: its MQTT settings or its ID.
-    #[error("the device's MQTT settings could not be read")]
+    #[error("the JetKVM's MQTT settings could not be read")]
     Settings,
     /// The device's topic has a wildcard or a space, so it publishes nothing.
-    #[error("the device's MQTT topic is not valid")]
+    #[error("the JetKVM's MQTT topic is not valid")]
     Topic,
     /// The broker could not be reached, or the connection to it broke.
     #[error("the broker is unreachable")]

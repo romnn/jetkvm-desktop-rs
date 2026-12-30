@@ -79,7 +79,7 @@ impl Cursor {
         self.fitted = None;
         self.image = shape.and_then(|shape| {
             Image::read(shape)
-                .inspect_err(|err| tracing::warn!(%err, "the target's pointer has no image"))
+                .inspect_err(|err| tracing::warn!(%err, "the computer's pointer has no image"))
                 .ok()
         });
     }
@@ -254,7 +254,7 @@ impl Image {
         let [width, height, x, y] =
             [width, height, x, y].map(|pixels| u16::try_from(pixels).unwrap_or(u16::MAX));
         CustomCursor::from_rgba(self.pixels.into_raw(), width, height, x, y)
-            .inspect_err(|err| tracing::warn!(%err, "the target's pointer does not fit"))
+            .inspect_err(|err| tracing::warn!(%err, "the computer's pointer does not fit"))
             .ok()
     }
 }

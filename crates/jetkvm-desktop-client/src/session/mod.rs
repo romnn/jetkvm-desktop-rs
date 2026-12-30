@@ -335,7 +335,7 @@ pub enum CloseReason {
     #[error("this side closed the connection")]
     Closed,
     /// Another client connected to the device, which serves one session at a time.
-    #[error("{} took over", .by.as_ref().map_or("another client", Name::as_str))]
+    #[error("{} took over", .by.as_ref().map_or("another viewer", Name::as_str))]
     TakenOver {
         /// Its name, which only a computer says.
         by: Option<Name>,
@@ -354,7 +354,7 @@ pub enum CloseReason {
     Failed(String),
     /// The device ended the login, for the time that passed or for another one.
     /// It says which of the two to the next connection with that login.
-    #[error("the device ended the login")]
+    #[error("the JetKVM ended the login")]
     SessionExpired,
 }
 
@@ -410,26 +410,26 @@ pub enum ConnectError {
     /// The device requires a password, as there is no login to it or that one has timed out.
     ///
     /// Where another login has replaced it, [`ConnectError::Ended`] says so.
-    #[error("the device requires a password")]
+    #[error("the JetKVM requires a password")]
     PasswordRequired {
         /// The device that asked, for which [`login`](crate::auth::login) is.
         device: Endpoint,
     },
     /// Nothing answers at the device's address.
-    #[error("failed to reach the device")]
+    #[error("failed to connect")]
     Connect(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// The device refused a login, and did not say why.
-    #[error("the device refused the login and did not say why")]
+    #[error("the JetKVM refused the login and did not say why")]
     Login(#[from] LoginError),
     /// What answers there did not open the signaling WebSocket.
-    #[error("the device did not accept the connection")]
+    #[error("the connection was refused")]
     Signaling(#[from] tungstenite::Error),
     /// A signaling message was malformed.
     #[error("malformed signaling message")]
     Signal(#[from] signaling::SignalError),
     /// OS Services has another major version than this viewer, and so another direct protocol.
     #[error(
-        "OS Services on the target is version {service} and this viewer is {viewer}. \
+        "OS Services on the computer is version {service} and this viewer is {viewer}. \
          Update {outdated}"
     )]
     OtherProtocol {
@@ -496,17 +496,17 @@ pub enum ConnectError {
 #[derive(Debug, thiserror::Error)]
 pub enum CallError {
     /// The device answered with an error.
-    #[error("the device rejected the call")]
+    #[error("the call was rejected")]
     Rpc(#[from] RpcError),
     /// The session ended before the answer.
-    #[error("the session ended before the device answered")]
+    #[error("the session ended before the answer arrived")]
     SessionClosed,
     /// The device did not answer in time; a request not yet sent by then never is.
-    #[error("the device did not answer within {RPC_TIMEOUT:?}")]
+    #[error("no answer arrived within {RPC_TIMEOUT:?}")]
     Timeout,
     /// The session's calls and channels are all in use, because the device is not keeping up;
     /// the request was not sent.
-    #[error("{MAX_REQUESTS} calls and channels are already waiting for the device")]
+    #[error("{MAX_REQUESTS} calls and channels are already waiting for an answer")]
     Busy,
     /// The request does not fit one data channel message.
     #[error("the request of {bytes} bytes exceeds the {MAX_MESSAGE_BYTES} bytes of one message")]
@@ -515,7 +515,7 @@ pub enum CallError {
         bytes: usize,
     },
     /// The device's result does not have the expected shape.
-    #[error("the device's answer was not understood")]
+    #[error("the answer was not understood")]
     Answer(#[source] serde_json::Error),
 }
 
@@ -1788,7 +1788,7 @@ impl Peer {
             matches!(applied, Ok(true))
         });
         if let Err(err) = applied {
-            tracing::warn!(%err, %method, "unexpected device notification");
+            tracing::warn!(%err, %method, "unexpected notification");
         }
     }
 
@@ -2166,7 +2166,7 @@ impl<'a> Candidates<'a> {
                     {
                         tracing::warn!(%address, %reason, "looking up the name failed");
                     }
-                    tracing::debug!(%address, %err, "the device cannot be reached there");
+                    tracing::debug!(%address, %err, "no connection at this address");
                     self.unreachable.get_or_insert(err);
                 }
                 Ok(Opened {

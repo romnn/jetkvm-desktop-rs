@@ -32,7 +32,7 @@ pub enum ExchangeError {
     #[error(transparent)]
     Resolve(#[from] ResolveError),
     /// The device could not be reached.
-    #[error("failed to reach the device")]
+    #[error("failed to connect")]
     Connect(#[source] Box<dyn Error + Send + Sync>),
     /// The exchange broke off.
     #[error("the exchange failed")]

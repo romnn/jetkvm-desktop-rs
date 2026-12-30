@@ -6,16 +6,16 @@ description: "Install the viewer with Homebrew, from an archive or from source, 
 
 # Install the viewer
 
-The viewer goes on your computer, the one that you sit at.
+The viewer goes on this computer, the one that you sit at.
 On Linux and macOS, [Homebrew](https://brew.sh) installs it:
 
 ```sh
 brew install romnn/tap/jetkvm-desktop
 ```
 
-On Windows, or without Homebrew, download the archive for your computer from the [latest release](https://github.com/romnn/jetkvm-desktop-rs/releases/latest), and extract it:
+On Windows, or without Homebrew, download the archive for this computer from the [latest release](https://github.com/romnn/jetkvm-desktop-rs/releases/latest), and extract it:
 
-| Your computer | The name ends in |
+| This computer | The name ends in |
 |---|---|
 | Linux | `linux_amd64.tar.gz` |
 | Linux on ARM | `linux_arm64.tar.gz` |

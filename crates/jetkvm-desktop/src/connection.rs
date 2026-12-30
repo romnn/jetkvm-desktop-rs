@@ -1108,10 +1108,10 @@ async fn draw_pointer(shared: &Shared, session: &Session) {
         let drawn = !is_watched;
         match pointer::draw(session, drawn).await {
             Ok(true) => {}
-            Ok(false) => return tracing::debug!("the target's pointer stays in the picture"),
+            Ok(false) => return tracing::debug!("the computer's pointer stays in the picture"),
             Err(CallError::SessionClosed) => return,
             Err(err) => {
-                tracing::warn!(%err, drawn, "the target did not say that its pointer changed");
+                tracing::warn!(%err, drawn, "the computer did not say that its pointer changed");
                 tokio::time::sleep(FIRST_RETRY).await;
                 continue;
             }
@@ -1275,7 +1275,7 @@ async fn rest_beside_direct(session: &Session, mut in_use: watch::Receiver<Optio
     tokio::select! {
         // The device cannot do that, so its video goes on.
         Err(CallError::Rpc(err)) = guest::set_video_paused(session, true) => {
-            tracing::debug!(%err, "the device does not pause the video");
+            tracing::debug!(%err, "the JetKVM does not pause the video");
             return;
         }
         needed = in_use.wait_for(|in_use| !direct(in_use)) => if needed.is_err() {
@@ -1320,7 +1320,7 @@ async fn read_settings(session: &Session, window: &WindowProxy) {
         if let Err(err) = guest::read_video_rate(session).await {
             tracing::debug!(
                 reason = %error_chain(&err),
-                "reading the rate of the target's video failed"
+                "reading the rate of the computer's video failed"
             );
         }
     };
@@ -2171,7 +2171,7 @@ mod tests {
 
         let (reason, _reconnect) = app.fallback().await?;
         let expected = concat!(
-            "OS Services on the target is version 999.0.0 and this viewer is ",
+            "OS Services on the computer is version 999.0.0 and this viewer is ",
             env!("CARGO_PKG_VERSION"),
             ". Update the viewer"
         );

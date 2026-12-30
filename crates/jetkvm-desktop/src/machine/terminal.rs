@@ -44,7 +44,7 @@ pub fn run(
     runtime: &tokio::runtime::Runtime,
 ) -> eyre::Result<()> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        eyre::bail!("the target's shell needs a terminal on stdin and stdout");
+        eyre::bail!("A terminal is required on stdin and stdout.");
     }
     let session = command::open(target, true, take_over, runtime)
         .wrap_err_with(|| format!("connecting to {} failed", target.route.name))?;
@@ -65,12 +65,12 @@ async fn attach(session: &Session) -> eyre::Result<String> {
     // Nobody watches a JetKVM's video in this session, which may last for hours.
     let has_jetkvm = session.device_state().borrow().video.guest_terminal;
     if has_jetkvm && let Err(err) = set_video_paused(session, true).await {
-        tracing::debug!(%err, "the device keeps encoding video beside the terminal");
+        tracing::debug!(%err, "the JetKVM keeps encoding video beside the terminal");
     }
     let size = Size::of_terminal()?;
     let mut terminal = Terminal::open(session, size.rows, size.columns)
         .await
-        .wrap_err("opening the target's shell failed")?;
+        .wrap_err("opening the computer's shell failed")?;
     let mut ending = Ending::listen().wrap_err("listening for signals failed")?;
     // From here on the shell reads every key, and the local terminal is restored however this
     // ends.
@@ -94,7 +94,7 @@ async fn wait_for_offer(session: &Session) -> eyre::Result<()> {
     let mut states = session.device_state();
     let reported = tokio::time::timeout(OFFER_TIMEOUT, states.wait_for(is_final));
     if reported.await.is_err() {
-        tracing::debug!("the target offers no terminal in time");
+        tracing::debug!("the computer offers no terminal in time");
     }
     let video = states.borrow().video.clone();
     if video.offers_terminal() {
@@ -104,12 +104,12 @@ async fn wait_for_offer(session: &Session) -> eyre::Result<()> {
     eyre::bail!(problem.unwrap_or_else(|| {
         match session.kind() {
             Kind::Computer => {
-                "OS Services on the target offers no terminal: its settings have to say \
+                "OS Services on the computer offers no terminal: its settings have to say \
                  allow-terminal = true"
             }
             // It does not say which of the two allows none.
             Kind::JetKvm => {
-                "OS Services on the target offers no terminal: look whether the JetKVM's settings \
+                "OS Services on the computer offers no terminal: look whether the JetKVM's settings \
                  allow it, and whether those of OS Services say allow-terminal = true"
             }
         }

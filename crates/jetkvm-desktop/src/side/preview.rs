@@ -243,7 +243,7 @@ pub(super) fn paths(start: Instant) -> Vec<(&'static str, Snapshot)> {
     let missing = connected(Some(Road::Internet), Flow::Missing);
     let waiting = connected(Some(Road::Internet), Flow::Waiting);
     let connecting = ("Connecting", "Waiting for an answer.");
-    let ended = ("Disconnected", "Another client took over the device.");
+    let ended = ("Disconnected", "Another viewer took over.");
     let absent = [
         ("connecting", None, Link::Connecting, connecting),
         ("connecting-jetkvm", UNKNOWN, Link::Connecting, connecting),
@@ -313,7 +313,7 @@ fn stream(state: State) -> Stream {
     if state == State::Disconnected {
         Stream::Absent(Absence {
             headline: "Disconnected",
-            text: "Another client took over the device.".into(),
+            text: "Another viewer took over.".into(),
         })
     } else {
         Stream::Picture(Picture {
@@ -621,7 +621,8 @@ fn draw_audio(
     settings: Pos2,
     write: impl Fn(&str, &[Pos2], &Snapshot) -> eyre::Result<()>,
 ) -> eyre::Result<()> {
-    let records = "This computer records Built-in Audio Analog Stereo and sends it to the target.";
+    let records =
+        "This computer records Built-in Audio Analog Stereo and sends it to the computer.";
     let records = without_tv(normal, Light::On, Some(records));
     let ending = without_tv(normal, Light::Stopping, None);
     let mut muted = normal.clone();
@@ -720,7 +721,7 @@ fn draw_the_side_window() -> eyre::Result<()> {
             &snapshot(State::ThroughJetkvm, start),
         )?;
         write("settings-launch", &[settings], &next_launch(&normal))?;
-        let taken = without_direct(&normal, "Another client took over the device.");
+        let taken = without_direct(&normal, "Another viewer took over.");
         write("settings-ways", &[settings], &taken)?;
         let occupied = without_direct(&normal, "laptop is connected.");
         write("settings-ways-occupied", &[settings], &occupied)?;

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The viewer, command-line help and documentation use the same names for the computer, this computer, the JetKVM and the viewer. ([#318](https://github.com/romnn/jetkvm-desktop-rs/pull/318))
 - **Keys that stay here work here.** In full screen under X11, a key in `keep-shortcuts`, such as `"VolumeUp"`, now does its work on this computer and still never reaches the other one. ([#311](https://github.com/romnn/jetkvm-desktop-rs/pull/311))
 - **The direct connection always comes back by itself.** The JetKVM only stands in while a program of an administrator is in front on Windows or another viewer has the place, and you no longer press **Reconnect** afterwards. After another viewer, that needs OS Services newer than 1.0.0. ([#310](https://github.com/romnn/jetkvm-desktop-rs/pull/310))
 - **An older version can read the settings of a newer one.** It ignores the keys that it does not know and names them in its log, instead of not starting. ([#312](https://github.com/romnn/jetkvm-desktop-rs/pull/312))
@@ -13,9 +14,9 @@
   A computer needs a newer OS Services than 1.0.0 for it, and the viewer reminds you of that when a direct
   connection ends while the encryption is set up.
   `--cipher` now works with the `machine` commands as well. ([#203](https://github.com/romnn/jetkvm-desktop-rs/pull/203))
-- **Breaking: a name or an address that can mean two machines starts neither.**
-  The viewer says what starts each of them, where it took the first one without a word, which could be another
-  computer or other settings than you meant.
+- **Breaking: an ambiguous name or address starts nothing.**
+  The viewer says how to start each match. Previously it used the first match, which could lead to a different
+  computer or use different settings.
   The exact name of a connection always means that connection.
   A computer now starts with the settings of its connection however you name it: by the address in `direct`
   beside a JetKVM, by the name under which you paired it, or by the address where you paired it.
@@ -76,7 +77,7 @@
 - **One clipboard for both computers.** A paste waits for the last text you copied. Ordinary copies are silent. Sending a marked password requires your permission and a paste shortcut for a known operating system. ([#264](https://github.com/romnn/jetkvm-desktop-rs/pull/264))
 - The viewer warns you once if you drop files before the new computer appears. On Linux, it lists unreadable items under **Settings → Files** and warns you if the list fails to arrive within five seconds or you switch computers first. ([#277](https://github.com/romnn/jetkvm-desktop-rs/pull/277))
 - **Bring back files and folders** over a direct connection with **Paste here** under **Settings → Files** after copying them on the other computer. It needs `allow-file-copy = true` in OS Services newer than 1.0.0. ([#262](https://github.com/romnn/jetkvm-desktop-rs/pull/262))
-- **Power** lets you restart, put to sleep or shut down a directly connected Linux computer with `allow-terminal` enabled, and wake it on the local network. JetKVM controls and confirmations show the device address. ([#263](https://github.com/romnn/jetkvm-desktop-rs/pull/263))
+- **Power** lets you restart, put to sleep or shut down a directly connected Linux computer with `allow-terminal` enabled, and wake it on the local network. JetKVM controls and confirmations show the JetKVM address. Confirmations name the computer when known. ([#263](https://github.com/romnn/jetkvm-desktop-rs/pull/263))
 - On macOS, the menu bar icon shows the viewer's latency and opens a menu with the computer's name and power actions. Turn it off in **Settings → Window** or with `menu-bar-icon = false`. ([#291](https://github.com/romnn/jetkvm-desktop-rs/pull/291))
 - [Sign in after a Linux restart](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/sign-in-screen/) explains how to let a paired viewer reach the sign-in screen with OS Services newer than 1.0.0. ([#267](https://github.com/romnn/jetkvm-desktop-rs/pull/267))
 - **Screen readers** can use the list of computers and the **Controls** window, including the menus and latency readings. The viewer masks pairing codes and TV PINs and keeps addresses out of automatic announcements. ([#270](https://github.com/romnn/jetkvm-desktop-rs/pull/270))

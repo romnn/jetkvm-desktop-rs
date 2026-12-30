@@ -623,7 +623,7 @@ mod tests {
             let mut snapshot = preview::snapshot(preview::State::Normal, Instant::now());
             snapshot.machine.question = Some(Question {
                 id: QuestionId(id),
-                title: "Force off the machine?".into(),
+                title: "Force off the computer?".into(),
                 text: "Unsaved work on it is lost.".into(),
                 verb: "Force Off".into(),
             });
