@@ -33,7 +33,7 @@ use winit::event::{
 };
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::KeyCode;
-use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
+use winit::window::{CursorGrabMode, CursorIcon, Fullscreen, Window, WindowId};
 
 use crate::audio::SessionAudio;
 use crate::audio::controls::{self, Change};
@@ -50,7 +50,7 @@ use crate::graphics::{Canvas, Device, Devices};
 use crate::guard::{self, Guard};
 use crate::guest::{self, ClipboardSync, FileDrop, Problem, Services, Transfer};
 use crate::hud::Hud;
-use crate::input::{Keys, Scroll, Stroke, mouse_button};
+use crate::input::{Hold, Keys, Scroll, Stroke, mouse_button};
 use crate::keymap;
 use crate::machine::{Direct, Machine, Offer};
 use crate::measure::{self, Counts, Meter, Timing, milliseconds};
@@ -167,6 +167,7 @@ pub struct App {
     touches: Touches,
     pointer_source: PointerSource,
     scroll: Scroll,
+    pub(crate) hold: Hold,
     keys: Keys,
     send_all_keys: bool,
     follow_mouse: bool,
@@ -248,6 +249,7 @@ impl FocusFollow {
 struct View {
     guard: Guard,
     window: Arc<Window>,
+    grab: CursorGrabMode,
     shape: Shape,
     /// Creates the surface again when it is lost.
     instance: wgpu::Instance,
@@ -656,6 +658,7 @@ impl App {
             touches: Touches::default(),
             pointer_source: PointerSource::Mouse,
             scroll: Scroll::default(),
+            hold: Hold::default(),
             pending_drops: HashMap::new(),
             dropped: None,
             transfers: Vec::new(),
@@ -690,6 +693,7 @@ impl App {
         self.focus_follow.reset();
         self.pointer_source = PointerSource::Mouse;
         self.scroll.reset();
+        self.hold.reset();
         self.device_state = None;
         self.statistics = None;
         self.set_video_state(VideoState::default());
@@ -1112,6 +1116,7 @@ impl App {
                 .map(|_| self.side_on_top),
             is_full: self.is_full(),
             send_all_keys: self.send_all_keys,
+            hold_mouse: self.can_move_relatively().then_some(self.hold.manual),
             tv_on: self.tv.is_switched_on(),
             tv: self.tv.state().clone(),
             tvs_unforgotten: self.tv.unforgotten().map(ToOwned::to_owned),
@@ -1498,6 +1503,45 @@ impl App {
         if let Some(release) = self.drag.release() {
             self.send(release);
         }
+        if let Some(release) = self.hold.release() {
+            self.send(release);
+        }
+    }
+
+    fn can_move_relatively(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.kind() == Kind::Computer)
+            && self.guest_input().is_some_and(|i| i.mouse)
+    }
+
+    fn send_move(&mut self, report: ClientMessage) {
+        let moved = !matches!(report, ClientMessage::Move { x: 0, y: 0, .. });
+        if self.send(report)
+            && moved
+            && let Some(view) = &self.view
+        {
+            view.recenter();
+        }
+    }
+
+    fn can_hold(&self) -> bool {
+        self.can_move_relatively()
+            && self.takes_input()
+            && self.is_focused()
+            && self.shown().is_some()
+    }
+
+    fn sync_hold(&mut self) {
+        if self.hold.sync(self.can_hold()) {
+            self.release_buttons();
+            self.offers_buttons &= !self.hold.held;
+            if let Some(view) = &mut self.view {
+                view.set_grab(self.hold.held);
+                view.passes.on_input(Instant::now());
+            }
+            self.update_side();
+        }
     }
 
     fn on_focus(&mut self, focused: bool, pointed_at: bool) {
@@ -1508,12 +1552,15 @@ impl App {
             if let Some(view) = &mut self.view {
                 guard::revoke_focus(&mut view.guard);
             }
+            self.hold.active &= self.hold.remote;
             self.release_all();
             self.keys = Keys::default();
         }
+        self.sync_hold();
         // The pointer may have moved meanwhile, and neither the wheel nor a key says where.
         if focused
             && pointed_at
+            && !self.hold.held
             && !self.touches.owns_pointer()
             && let Some(viewport) = self.picture_at_pointer()
         {
@@ -1796,12 +1843,17 @@ impl App {
         if !self.keys.take(key, stroke.state, repeat) {
             return false;
         }
-        if is_full && let Some(releases) = self.keys.take_exit(stroke, repeat, &self.keep_shortcuts)
+        let can_exit = is_full || self.hold.held;
+        if can_exit
+            && let Some(releases) = self.keys.take_exit(stroke, repeat, &self.keep_shortcuts)
         {
             for release in releases {
                 self.send(release);
             }
-            if let Some(view) = &self.view {
+            self.hold.escape();
+            self.cursor.on_move();
+            self.sync_hold();
+            if is_full && let Some(view) = &self.view {
                 self.fill_screen(false, &view.window);
             }
             return false;
@@ -1814,7 +1866,7 @@ impl App {
             target_os = "linux" => self.view.as_mut().is_some_and(|view| view.guard.captures()),
             _ => false,
         };
-        let defer_control = is_full && keymap::COMMAND_IS_CONTROL;
+        let defer_control = can_exit && keymap::COMMAND_IS_CONTROL;
         let reports = self.keys.route(
             stroke,
             &self.keep_shortcuts,
@@ -1849,6 +1901,40 @@ impl App {
             let key = keymap::usage(KeyCode::CapsLock);
             for (key, pressed) in key.into_iter().flat_map(|key| [(key, true), (key, false)]) {
                 self.send(ClientMessage::Keypress { key, pressed });
+            }
+        }
+    }
+
+    fn on_mouse_input(
+        &mut self,
+        state: ElementState,
+        button: MouseButton,
+        over_panel: bool,
+        facts: Facts,
+    ) {
+        if self.hold.held {
+            if let Some(view) = &mut self.view
+                && view.grab == CursorGrabMode::None
+            {
+                view.set_grab(true);
+            }
+            if let Some(report) = mouse_button(button)
+                .and_then(|bit| self.hold.report(Some((bit, state.is_pressed()))))
+            {
+                self.send_move(report);
+            }
+        } else if state.is_pressed()
+            && mouse_button(button).is_some()
+            && !over_panel
+            && self.can_hold()
+            && self.picture_at_pointer().is_some()
+            && self.hold.click()
+        {
+            self.sync_hold();
+        } else {
+            let local_pointer = self.shown().is_some_and(|picture| picture.local_pointer);
+            if !state.is_pressed() || (!over_panel && facts.can_press(local_pointer)) {
+                self.on_mouse_button(state, button);
             }
         }
     }
@@ -2202,7 +2288,9 @@ impl App {
             && look.has_changed().unwrap_or(false)
             && let Some(view) = &mut self.view
         {
-            self.cursor.take(&look.borrow_and_update());
+            let look = look.borrow_and_update();
+            self.cursor.take(&look);
+            self.hold.set_remote(*look == pointer::Look::Caught);
             view.passes.on_input(Instant::now());
         }
     }
@@ -2225,9 +2313,9 @@ impl App {
                 let scale = f64::from(viewport.width) / f64::from(picture.size.width);
                 Some(self.cursor.over_picture(picture.local_pointer, scale))
             });
-        let is_here = view.fields.input.is_pointer_in_window();
+        let icon = view.fields.input.is_pointer_in_window().then_some(icon);
         self.cursor
-            .show(&view.window, event_loop, is_here.then_some(icon), pointer);
+            .show(&view.window, event_loop, icon, pointer, self.hold.held);
     }
 
     /// Does what the user chose in a pass, if anything, and shows what comes of it; returns where they want
@@ -2458,6 +2546,10 @@ impl App {
                     self.fill_screen(fills, side.window());
                 }
             }
+            Action::HoldMouse(on) => {
+                self.hold.manual = on;
+                self.hold.active &= on || self.hold.remote;
+            }
             Action::EnterPin { request, pin } => self.tv.enter_pin(request, pin),
             Action::PlayOnTv(tv) => self.tv.play(tv),
             Action::StopTv => self.tv.stop(),
@@ -2586,7 +2678,7 @@ impl App {
             view.bars.show(context, display);
         }
         // On macOS, the menu bar comes at the edge, also in full screen.
-        if !cfg!(target_os = "macos") {
+        if !cfg!(target_os = "macos") && !self.hold.held {
             let has_side = self.side.is_some();
             let offered = &mut self.offers_buttons;
             let clicked = prompts::top_buttons(context, offered, has_side, is_full);
@@ -2711,6 +2803,7 @@ impl View {
         Self {
             needs_frame_callbacks: graphics::needs_frame_callbacks(&adapter, &window),
             window,
+            grab: CursorGrabMode::None,
             shape,
             instance,
             facts,
@@ -2734,7 +2827,8 @@ impl View {
     }
 
     /// Keeps the surface alive until the shader thread has finished.
-    fn into_still(self) -> (Still, Option<JoinHandle<()>>) {
+    fn into_still(mut self) -> (Still, Option<JoinHandle<()>>) {
+        self.set_grab(false);
         let Self {
             window,
             shape,
@@ -2981,6 +3075,27 @@ impl View {
             self.needs(SurfaceRepair::Resized);
         }
     }
+
+    fn set_grab(&mut self, held: bool) {
+        if held {
+            self.grab = [CursorGrabMode::Locked, CursorGrabMode::Confined]
+                .into_iter()
+                .find(|&mode| self.window.set_cursor_grab(mode).is_ok())
+                .unwrap_or(CursorGrabMode::None);
+            self.recenter();
+        } else if self.grab != CursorGrabMode::None {
+            let _ = self.window.set_cursor_grab(CursorGrabMode::None);
+            self.grab = CursorGrabMode::None;
+        }
+    }
+
+    fn recenter(&self) {
+        let PhysicalSize { width, height } = self.window.inner_size();
+        if self.grab == CursorGrabMode::Confined && width > 0 && height > 0 {
+            let at = PhysicalPosition::new(f64::from(width) / 2.0, f64::from(height) / 2.0);
+            let _ = self.window.set_cursor_position(at);
+        }
+    }
 }
 
 /// Whether the user means this non-keyboard event for what the window shows.
@@ -3058,18 +3173,24 @@ impl App {
                 self.click_at(picture.viewport, at, MouseButtons::SECONDARY);
             }
         }
+        self.sync_hold();
+        if let Some(report) = self.hold.report(None) {
+            self.send_move(report);
+        }
         let on = self.wants_shortcuts(is_full);
+        #[cfg(any(windows, target_os = "macos"))]
+        let can_exit = (is_full || self.hold.held) && self.takes_input() && self.is_focused();
         if let Some(view) = &mut self.view {
             #[cfg(target_os = "linux")]
             view.guard.set(on, view.facts.is_pointed_at);
             #[cfg(target_os = "macos")]
             {
-                view.guard.set(on, is_full);
+                view.guard.set(on, can_exit);
                 let uses_bars = is_full && self.full_screen_bars != bars::Theme::Off;
                 view.bars.camera.follow(uses_bars.then_some(&*view.window));
             }
             #[cfg(windows)]
-            view.guard.set(on, is_full, &self.keys);
+            view.guard.set(on, can_exit, &self.keys);
             view.hint_until.take_if(|until| *until <= self.round);
         }
         let display = self.visible_bars(is_full);
@@ -3234,6 +3355,7 @@ impl App {
                 displays,
             } => {
                 self.way = Some(way);
+                self.hold.reset();
                 self.keys.end_session();
                 self.notices.use_way(way, Instant::now());
                 self.say_not_paired();
@@ -3390,16 +3512,18 @@ impl App {
         if !self.is_active() && is_input(&event) {
             return None;
         }
+        let held = self.hold.held;
         if let WindowEvent::Touch(touch) = &event
-            && self.on_touch(*touch)
+            && (held || self.on_touch(*touch))
         {
             return None;
         }
         let view = self.view.as_mut()?;
         // X11 also reports motion of the first finger as mouse motion.
         let touch_owns_pointer = self.touches.owns_pointer();
-        let over_panel = self.drag.is_over_panel(&view.egui, view.facts.pointer);
-        if is_for_egui(&event, over_panel)
+        let over_panel = !held && self.drag.is_over_panel(&view.egui, view.facts.pointer);
+        if !(held && is_pointer(&event))
+            && is_for_egui(&event, over_panel)
             && view
                 .fields
                 .on_event(&self.local_clipboard, &view.window, &event, &self.proxy)
@@ -3413,6 +3537,9 @@ impl App {
             WindowEvent::Resized(size) => {
                 view.resize(size);
                 view.request_redraw();
+                if held && view.grab != CursorGrabMode::Locked {
+                    view.set_grab(true);
+                }
             }
             WindowEvent::Focused(focused) => {
                 self.on_focus(focused, facts.is_pointed_at && !over_panel);
@@ -3427,26 +3554,22 @@ impl App {
             WindowEvent::CursorEntered { .. } if !touch_owns_pointer => {
                 self.focus_follow.entered = true;
             }
-            WindowEvent::CursorMoved { .. } if !touch_owns_pointer => {
+            WindowEvent::CursorMoved { .. } if !touch_owns_pointer && !held => {
                 self.cursor.on_move();
                 self.focus_follow.moved = true;
                 if !over_panel && facts.is_focused {
                     self.on_pointer_move();
                 }
             }
-            WindowEvent::CursorLeft { .. } if !touch_owns_pointer => self.on_cursor_left(is_full),
+            WindowEvent::CursorLeft { .. } if !touch_owns_pointer && !held => {
+                self.on_cursor_left(is_full);
+            }
             WindowEvent::MouseInput { state, button, .. } if !touch_owns_pointer => {
-                let local_pointer = self.shown().is_some_and(|picture| picture.local_pointer);
-                if state == ElementState::Released
-                    || (!over_panel && facts.can_press(local_pointer))
-                {
-                    self.on_mouse_button(state, button);
-                }
+                self.on_mouse_input(state, button, over_panel, facts);
             }
             WindowEvent::MouseWheel { delta, .. } if !over_panel && facts.is_focused => {
                 let scale_factor = view.window.scale_factor();
-                let position = facts
-                    .is_pointed_at
+                let position = (!held && facts.is_pointed_at)
                     .then(|| self.picture_at_pointer().zip(facts.pointer))
                     .flatten();
                 self.on_wheel(PointerSource::Mouse, position, delta, scale_factor);
@@ -3455,6 +3578,18 @@ impl App {
         }
         None
     }
+}
+
+fn is_pointer(event: &WindowEvent) -> bool {
+    use WindowEvent::{CursorEntered, CursorLeft, CursorMoved, MouseInput, MouseWheel};
+    matches!(
+        event,
+        CursorMoved { .. }
+            | CursorEntered { .. }
+            | CursorLeft { .. }
+            | MouseInput { .. }
+            | MouseWheel { .. }
+    )
 }
 
 #[cfg(test)]

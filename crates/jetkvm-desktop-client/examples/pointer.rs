@@ -69,6 +69,7 @@ async fn main() -> eyre::Result<()> {
             Ok(()) = looks.changed() => match &*looks.borrow_and_update() {
                 Look::Unknown => println!("unknown"),
                 Look::Hidden => println!("hidden"),
+                Look::Caught => println!("caught"),
                 Look::Shape(shape) => {
                     std::fs::write(&image, &shape.png)?;
                     let (x, y) = shape.hot_spot;

@@ -21,6 +21,7 @@ const TYPE_TYPE_TEXT: u8 = 0x0A;
 /// Only OS Services itself takes it, once it said so.
 const TYPE_SCROLL_REPORT: u8 = 0x80;
 const TYPE_MEDIA_KEY: u8 = 0x81;
+const TYPE_MOVE_REPORT: u8 = 0x82;
 const TYPE_KEYBOARD_LED_STATE: u8 = 0x32;
 const TYPE_KEYDOWN_STATE: u8 = 0x33;
 const TYPE_KEYBOARD_MACRO_STATE: u8 = 0x34;
@@ -174,6 +175,15 @@ pub enum ClientMessage {
         /// The buttons held.
         buttons: MouseButtons,
     },
+    /// Moves the pointer relatively and sets the buttons on a direct connection.
+    Move {
+        /// Horizontal counts; positive moves right.
+        x: i16,
+        /// Vertical counts; positive moves down.
+        y: i16,
+        /// The buttons held.
+        buttons: MouseButtons,
+    },
     /// Turns the wheel by whole notches.
     Wheel {
         /// Vertical notches; positive scrolls up, as in a HID wheel report.
@@ -230,6 +240,10 @@ impl ClientMessage {
                 bytes.extend_from_slice(&u32::from(y.value()).to_be_bytes());
                 bytes.push(buttons.bits());
                 bytes
+            }
+            Self::Move { x, y, buttons } => {
+                let ([x0, x1], [y0, y1]) = (x.to_be_bytes(), y.to_be_bytes());
+                vec![TYPE_MOVE_REPORT, x0, x1, y0, y1, buttons.bits()]
             }
             Self::Wheel {
                 vertical,
@@ -415,6 +429,16 @@ mod tests {
             }
             .encode(),
             eq(&[0x03, 0, 0, 0x7f, 0xff, 0, 0, 0x7f, 0xff, 0x01])
+        );
+
+        assert_that!(
+            ClientMessage::Move {
+                x: 12,
+                y: -5,
+                buttons: MouseButtons::PRIMARY
+            }
+            .encode(),
+            eq(&[0x82, 0, 12, 0xff, 0xfb, 0x01])
         );
 
         // One notch down and one notch left, as two's complement bytes

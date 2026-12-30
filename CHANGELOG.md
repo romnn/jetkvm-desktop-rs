@@ -37,6 +37,7 @@
 - The viewer no longer shows a second pointer when you connect or when a TV starts or stops playing. ([#275](https://github.com/romnn/jetkvm-desktop-rs/pull/275))
 - When the pointer is in the picture, clicking back into the viewer only moves it. After a keyboard switch, the first click goes through. ([#275](https://github.com/romnn/jetkvm-desktop-rs/pull/275))
 - On a Retina display, the pointer over the picture is as sharp as elsewhere. ([#249](https://github.com/romnn/jetkvm-desktop-rs/pull/249))
+- **3D programs and games** receive raw mouse movements while they hold the pointer over a direct connection. Linux with X11 and Windows switch on their own; elsewhere, **Settings → Window → Hold the mouse** holds the pointer at the next click. Press <kbd>Ctrl</kbd>+<kbd>Escape</kbd> to get the mouse back. ([#321](https://github.com/romnn/jetkvm-desktop-rs/pull/321))
 - **Scrolling glides on a computer that is connected directly,** with a touchpad and with a wheel that turns
   in fine steps, also under Wayland, and the momentum that your system gives a touchpad comes along.
   It takes a newer OS Services than 1.0.0 there; an older one, a JetKVM, and a Linux desktop on X11 scroll in
