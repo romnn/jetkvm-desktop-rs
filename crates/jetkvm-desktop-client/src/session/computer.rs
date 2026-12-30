@@ -238,6 +238,8 @@ impl From<ConnectError> for PairError {
 pub(super) struct Known<'a> {
     computer: Computer,
     pub(super) key: PublicKey,
+    /// The version of OS Services there.
+    pub(super) version: Version,
     own: &'a KeyPair,
     /// Whether it gets the place only if nobody is there.
     if_free: bool,
@@ -268,17 +270,18 @@ impl<'a> Known<'a> {
                 key
             }
         };
-        let is_first_release = *introduction.version() == Version::new(1, 0, 0);
+        let version = introduction.version().clone();
         let recognized = introduction.recognize(&key);
         let computer = recognized.map_err(|_| ConnectError::AnotherKey)?;
         let own = own.as_deref().ok_or(ConnectError::NoKey)?;
         // This version would give away the place of another viewer with the same key.
-        if *if_free && is_first_release {
+        if *if_free && version == Version::new(1, 0, 0) {
             return Err(ConnectError::CannotAskIfFree);
         }
         Ok(Self {
             computer,
             key,
+            version,
             own,
             if_free: *if_free,
         })

@@ -18,6 +18,7 @@ use jetkvm_desktop_client::state::VideoState;
 use jetkvm_desktop_client::system_state::{self, Feed, SystemState};
 use jetkvm_desktop_video::Scaling;
 
+use crate::VERSION;
 use crate::measure::{Measurement, milliseconds};
 use crate::pipeline::PictureReport;
 
@@ -73,15 +74,18 @@ impl Hud {
     }
 
     /// Formats the new `measurement` with the `picture` the renderer installed last, the
-    /// `source` the device reports, and its own state in `device`, if it is followed.
+    /// `source` the device reports, the version of OS Services in `service`, if it is known, and the
+    /// device's own state in `device`, if it is followed.
     pub fn sample(
         &mut self,
         measurement: &Measurement,
         picture: Option<&PictureReport>,
         source: &VideoState,
+        service: Option<String>,
         device: Option<&Feed>,
     ) {
         let mut rows = render(measurement, picture, source);
+        rows.push(versions(service));
         rows.extend(device_rows(device, measurement.taken));
         if self.login_ignored {
             rows.push("mqtt       the login needs JETKVM_MQTT_BROKER".to_owned());
@@ -215,6 +219,13 @@ fn render(
     ]
 }
 
+/// Writes the version of this viewer and that of OS Services in `service`.
+fn versions(service: Option<String>) -> String {
+    let viewer = cell_text(Some(VERSION.to_owned()), "viewer");
+    let service = cell_text(service, "OS Services");
+    format!("version    {viewer}{service}")
+}
+
 /// Writes the device's rows as of `now`: its state while the newest report is fresh,
 /// otherwise why there is none.
 fn device_rows(feed: Option<&Feed>, now: Instant) -> Vec<String> {
@@ -306,7 +317,7 @@ mod tests {
             },
             Counts::default(),
         );
-        hud.sample(&measurement, None, &VideoState::default(), None);
+        hud.sample(&measurement, None, &VideoState::default(), None, None);
         let text = hud.shown(Scaling::Lanczos).map(|job| job.text.clone());
         assert_that!(text, some(contains_substring("received        – fps")));
         assert_that!(
@@ -316,6 +327,8 @@ mod tests {
             ))
         );
         assert_that!(text, some(contains_substring("RR loss         – %")));
+        let versions = format!("version    {VERSION:>6} viewer           – OS Services");
+        assert_that!(text, some(contains_substring(versions)));
         assert_that!(text, some(contains_substring("scaling    lanczos")));
         assert_that!(
             hud.shown(Scaling::Area).map(|job| job.text.clone()),

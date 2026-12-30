@@ -11,7 +11,10 @@ For a direct connection, their versions have to fit together.
 
 ## Versions
 
-A direct connection needs the same major version of both programs, the first of the three numbers:
+A direct connection needs the same major version of both programs, the first of the three numbers.
+
+While you are connected, [the side window]({{< ref "/docs/use/keyboard-and-mouse.md#the-side-window" >}}) shows both under **Settings → Versions**.
+Without a connection, ask each program:
 
 ```sh
 # On this computer
