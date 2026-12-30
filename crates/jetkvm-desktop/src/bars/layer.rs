@@ -407,20 +407,22 @@ mod tests {
         Ok(())
     }
 
-    /// The way out of full screen stays in the bar that the theme leaves free.
+    /// The way out of full screen stays in the bar that the theme leaves free, also before the first
+    /// measurement.
     #[gtest]
     fn the_other_bar_says_how_to_leave_full_screen() -> googletest::Result<()> {
         for theme in themes() {
             for free in [Free::Below(28.0), Free::Below(138.0), Free::Beside(96.0)] {
                 let display = display(theme, free);
-                let facts = Some(State::Well.facts());
-                let ready = Box::new(Artist::new()).draw(display, facts, Instant::now());
-                let [_, Some(Drawing { rect, pixels })] = ready.update.or_fail()?.images else {
-                    return fail!("no way out beside {theme:?} {free:?}");
-                };
                 let [_, other] = region(theme, &display.place).or_fail()?.clips();
-                expect_true!(other.contains_rect(rect), "{theme:?} {free:?}");
-                expect_true!(pixels.pixels().iter().any(|pixel| pixel.r() > 60));
+                for facts in [None, Some(State::Well.facts())] {
+                    let ready = Box::new(Artist::new()).draw(display, facts, Instant::now());
+                    let [_, Some(Drawing { rect, pixels })] = ready.update.or_fail()?.images else {
+                        return fail!("no way out beside {theme:?} {free:?}");
+                    };
+                    expect_true!(other.contains_rect(rect), "{theme:?} {free:?}");
+                    expect_true!(pixels.pixels().iter().any(|pixel| pixel.r() > 60));
+                }
             }
         }
         Ok(())

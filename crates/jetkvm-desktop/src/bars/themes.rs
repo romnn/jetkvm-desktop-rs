@@ -47,16 +47,11 @@ pub struct Scene<'a> {
 }
 
 /// Shows the way out of full screen in the bar on the other side of the picture.
-pub fn hint(painter: &Painter, area: Rect, shape: Shape, theme: Theme) -> Vec<Mark> {
+pub fn hint(painter: &Painter, area: Rect, shape: Shape) -> Vec<Mark> {
     let pen = Pen::new(painter, Face::Tabular, table::SLIM);
     if shape.lies() {
         let area = area.shrink2(vec2(table::SIDE, 0.0));
-        let across = if matches!(theme, Theme::Widget | Theme::Path) {
-            Align::End
-        } else {
-            Align::Start
-        };
-        return hint_in_a_row(pen).placed(area, across, Align::Middle);
+        return hint_in_a_row(pen).placed(area, Align::Start, Align::Middle);
     }
     let (words_pen, side) = if shape == Shape::Slim {
         (pen, table::SIDE_SLIM)
