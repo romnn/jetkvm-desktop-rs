@@ -146,10 +146,7 @@ impl Layer {
         if self.busy {
             return false;
         }
-        if self.display == Some(display)
-            && !self.changed
-            && self.next.is_none_or(|due| due > now)
-        {
+        if self.display == Some(display) && !self.changed && self.next.is_none_or(|due| due > now) {
             return false;
         }
         let returning = self.display.replace(display).is_none();
