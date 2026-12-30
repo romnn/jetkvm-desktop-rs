@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Both versions at a glance.** **Settings** in the side window and the HUD (`--hud`) show the version of the viewer and that of OS Services on the other computer, directly and through a JetKVM.
+- **Both versions at a glance.** **Settings** in the side window and the HUD (`--hud`) show the version of the viewer and that of OS Services on the other computer, directly and through a JetKVM. ([#334](https://github.com/romnn/jetkvm-desktop-rs/pull/334))
 
 ## v1.1.0
 
