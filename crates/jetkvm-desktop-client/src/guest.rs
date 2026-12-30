@@ -4,7 +4,7 @@
 //! They need IP-KVM OS Services running on the target; the `videoInputState` event says
 //! which of them it offers.
 
-use std::num::NonZeroU32;
+use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
 
@@ -117,18 +117,17 @@ pub enum VideoRate {
     Automatic,
     /// A target, which full-screen motion can exceed.
     Fixed {
-        /// The bitrate in kbit/s.
-        kilobits_per_second: NonZeroU32,
-        /// The most frames a second.
-        frames_per_second: NonZeroU32,
+        /// The bitrate in kbit/s, or zero to let the device choose.
+        kilobits_per_second: u32,
+        /// The most frames a second, or zero to let the device choose.
+        frames_per_second: u32,
     },
     /// Another value of the setting, as the device spells it.
     Other(String),
 }
 
 impl VideoRate {
-    /// Reads the device's `adaptation` setting, as firmware 0.5.12 spells it in
-    /// `os_services_settings.go`.
+    /// Reads the device's `adaptation` setting.
     fn from_setting(setting: String) -> Self {
         if matches!(setting.as_str(), "" | "off" | "auto") {
             return Self::Automatic;
@@ -177,26 +176,56 @@ impl VideoRate {
 /// # Errors
 ///
 /// Returns [`CallError`] when the device has no OS Services or the session ends.
-pub async fn read_video_rate(session: &Session) -> Result<(), CallError> {
+pub async fn read_video_rate(session: &Session) -> Result<VideoRate, CallError> {
     let settings = session.call("getOsServicesSettings", json!({})).await?;
     let rate = VideoRate::from_settings(settings).map_err(CallError::Answer)?;
-    session.set_first_video_rate(rate);
-    Ok(())
+    session.set_first_video_rate(rate.clone());
+    Ok(rate)
 }
 
-/// Asks the device to set the rate of the target's video, and to leave its other settings alone.
+/// Updates the JetKVM's video rates, keeping each rate the viewer leaves unset.
 ///
-/// The device reports the new rate as part of its [`DeviceState`](crate::state::DeviceState).
+/// With no requested rates this sends nothing.
+/// Only a partial request waits for the `current` device setting.
+/// Returns `false` if an unspecified rate cannot be read from the device's setting.
 ///
 /// # Errors
 ///
 /// Returns [`CallError`] when the device refuses the rate, does not answer in time, or the
 /// session ends; without an answer, the device may still set it.
-pub async fn set_video_rate(session: &Session, rate: &VideoRate) -> Result<(), CallError> {
+pub async fn set_video_rate(
+    session: &Session,
+    video: crate::video::Rates,
+    current: impl Future<Output = Result<VideoRate, CallError>>,
+) -> Result<bool, CallError> {
+    let bitrate = video.bitrate.map(crate::video::Bitrate::kbps);
+    let fps = video.frame_rate;
+    let (kbps, fps) = match (bitrate, fps) {
+        (None, None) => return Ok(true),
+        (Some(kbps), Some(fps)) => (kbps, fps),
+        _ => match current.await? {
+            VideoRate::Automatic => (bitrate.unwrap_or(0), fps.unwrap_or(0)),
+            VideoRate::Fixed {
+                kilobits_per_second,
+                frames_per_second,
+            } => (
+                bitrate.unwrap_or(kilobits_per_second),
+                fps.unwrap_or(frames_per_second),
+            ),
+            VideoRate::Other(_) => return Ok(false),
+        },
+    };
+    let rate = match (kbps, fps) {
+        (0, 0) => VideoRate::Automatic,
+        _ => VideoRate::Fixed {
+            kilobits_per_second: kbps,
+            frames_per_second: fps,
+        },
+    };
     // The device keeps every setting the request leaves out.
     let settings = json!({"settings": {"adaptation": rate.setting()}});
     session.call("setOsServicesSettings", settings).await?;
-    Ok(())
+    Ok(true)
 }
 
 /// Asks the device to stop capturing and encoding video while the session shows none, or to go on
@@ -638,8 +667,8 @@ mod tests {
     #[test]
     fn video_rates_match_the_device_setting() -> googletest::Result<()> {
         let fixed = VideoRate::Fixed {
-            kilobits_per_second: 2500.try_into()?,
-            frames_per_second: 30.try_into()?,
+            kilobits_per_second: 2500,
+            frames_per_second: 30,
         };
         assert_that!(fixed.setting(), eq("fixed:2500:30"));
         assert_that!(VideoRate::from_setting("fixed:2500:30".into()), eq(&fixed));
@@ -654,9 +683,15 @@ mod tests {
             eq(&VideoRate::Automatic)
         );
 
-        // A zero leaves that half to the device, which `VideoRate::Fixed` cannot name.
+        // A zero leaves that half to the device.
         let partial = VideoRate::from_setting("fixed:2500:0".into());
-        assert_that!(partial, eq(&VideoRate::Other("fixed:2500:0".into())));
+        assert_that!(
+            partial,
+            eq(&VideoRate::Fixed {
+                kilobits_per_second: 2500,
+                frames_per_second: 0,
+            })
+        );
         assert_that!(partial.setting(), eq("fixed:2500:0"));
         Ok(())
     }

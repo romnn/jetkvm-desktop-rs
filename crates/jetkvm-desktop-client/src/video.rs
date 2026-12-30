@@ -1,4 +1,4 @@
-//! Direct video limits requested from OS Services.
+//! Video settings requested from OS Services or a JetKVM.
 
 use std::fmt;
 
@@ -46,16 +46,100 @@ pub struct DirectVideo {
     /// Largest picture size; `None` uses 3840x2160.
     pub resolution: Option<Resolution>,
     /// Highest frame rate in pictures a second; `None` uses 60.
-    #[serde(default, deserialize_with = "rate")]
+    #[serde(default, deserialize_with = "direct_frame_rate")]
     pub frame_rate: Option<u32>,
     /// Highest bitrate in Mbit/s; `None` uses 50.
-    #[serde(default, deserialize_with = "rate")]
-    pub bitrate: Option<u32>,
+    pub bitrate: Option<Bitrate>,
 }
 
-fn rate<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+/// Optional frame rate and bitrate, with zero meaning automatic on a JetKVM.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Rates {
+    /// Frame rate in pictures a second.
+    #[serde(default, deserialize_with = "jetkvm_frame_rate")]
+    pub frame_rate: Option<u32>,
+    /// Bitrate in kbit/s.
+    #[serde(default, deserialize_with = "jetkvm_bitrate")]
+    pub bitrate: Option<Bitrate>,
+}
+
+impl Rates {
+    /// Fills omitted rates from `base`.
+    #[must_use]
+    pub fn or(self, base: Self) -> Self {
+        Self {
+            frame_rate: self.frame_rate.or(base.frame_rate),
+            bitrate: self.bitrate.or(base.bitrate),
+        }
+    }
+}
+
+/// A bitrate measured in kbit/s and written in settings in Mbit/s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub struct Bitrate(u32);
+
+impl Bitrate {
+    /// Makes a bitrate from a number of kilobits per second.
+    pub const fn from_kbps(kbps: u32) -> Self {
+        Self(kbps)
+    }
+
+    /// The number of kilobits per second.
+    #[must_use]
+    pub const fn kbps(self) -> u32 {
+        self.0
+    }
+
+    /// The number of megabits per second, as it appears in settings.
+    #[must_use]
+    pub fn mbps(self) -> f64 {
+        f64::from(self.0) / 1_000.0
+    }
+}
+
+impl<'de> Deserialize<'de> for Bitrate {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        parse_bitrate(f64::deserialize(d)?)
+    }
+}
+
+fn parse_bitrate<E: serde::de::Error>(value: f64) -> Result<Bitrate, E> {
+    if !(0.001..=1_000.0).contains(&value) {
+        return Err(E::custom("expected 0.001..=1000 Mbit/s"));
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the rounded kilobits are within 1..=1_000_000"
+    )]
+    let kbps = (value * 1_000.0).round() as u32;
+    Ok(Bitrate(kbps))
+}
+
+fn jetkvm_bitrate<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Bitrate>, D::Error> {
+    let value = f64::deserialize(d)?;
+    if value == 0.0 {
+        Ok(Some(Bitrate::from_kbps(0)))
+    } else {
+        parse_bitrate(value).map(Some)
+    }
+}
+
+fn direct_frame_rate<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    frame_rate::<1, D>(d)
+}
+
+fn jetkvm_frame_rate<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    frame_rate::<0, D>(d)
+}
+
+fn frame_rate<'de, const MIN: u32, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
     match Option::<u32>::deserialize(d)? {
-        Some(n) if !(1..=1_000).contains(&n) => Err(D::Error::custom("expected 1..=1000")),
+        Some(n) if !(MIN..=1_000).contains(&n) => {
+            Err(D::Error::custom(format_args!("expected {MIN}..=1000")))
+        }
         value => Ok(value),
     }
 }
@@ -74,8 +158,8 @@ pub async fn set(session: &Session, video: DirectVideo) -> Result<bool, CallErro
     if let Some(fps) = video.frame_rate {
         params.insert("fps".into(), fps.into());
     }
-    if let Some(mbps) = video.bitrate {
-        params.insert("kbps".into(), (mbps * 1_000).into());
+    if let Some(bitrate) = video.bitrate {
+        params.insert("kbps".into(), bitrate.kbps().into());
     }
     match session.call("guestVideoSet", Value::Object(params)).await {
         Ok(_) => Ok(true),

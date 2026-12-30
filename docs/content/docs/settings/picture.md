@@ -89,16 +89,21 @@ They come from the other computer, and **Video** in the settings says what arriv
 Under **Settings → Direct connection**, you can ask OS Services for a largest **Resolution** (**Automatic**, **4K**, **1440p**, **1080p**), **Frame rate** (**Automatic**, **120**, **60**, **30** pictures a second) and **Bitrate** (**Automatic**, **100**, **50**, **20**, **5** Mbit/s).
 Each choice is saved in `[video.direct]` (or `[connections.NAME.video.direct]`) in [the settings file]({{< ref "/docs/settings/reference.md" >}}), where you can also write other values.
 
+For a saved connection, **Use global setting** removes that connection's choice.
 Without any choice (**Automatic**), OS Services sends up to 3840x2160, up to 60 pictures a second and up to 50 Mbit/s as the network allows.
 Asking for more than 60 pictures a second or more than 50 Mbit/s requires setting it in the viewer, and OS Services allows it by default unless `[video.direct]` in [its own settings]({{< ref "/docs/settings/os-services.md" >}}) sets a lower cap.
 OS Services sends at most what the viewer asks for, what its own settings allow, and what its display, its encoder and the network can do.
 A smaller resolution keeps the picture's shape and never enlarges a smaller display.
 The [pictures a second in Metrics]({{< ref "/docs/use/metrics.md#to-the-right-of-the-latency" >}}) show what your viewer actually drew.
 
-### A lower rate for a slow path
+### Through a JetKVM
 
-This is for a JetKVM with OS Services behind it.
-**Computer video** in the settings of the side window sets the rate of the picture from OS Services: **Automatic**, or 2.5 Mbit/s at 30 pictures a second.
+Under **Settings → JetKVM**, choose the **Frame rate** and **Bitrate** to ask for when OS Services sends video through a JetKVM.
+The viewer saves each choice in `[video.jetkvm]` or `[connections.NAME.video.jetkvm]` in [the settings file]({{< ref "/docs/settings/reference.md#in-the-settings-file" >}}).
+**Use global setting** removes the connection's choice, and **Use device setting** removes a global choice.
+**Automatic** lets the JetKVM choose the rate. Selecting it for both rates restores automatic adaptation on the device.
+A JetKVM shows the picture at the size the computer sends.
 
-The lower one can keep the picture and your input from falling behind on a slow path, such as the JetKVM's own Tailscale.
-This is a setting of the JetKVM, so it stays until you change it, for its web page too.
+On a slow path, **30 fps** and **2.5 Mbit/s** can keep the picture and your input from falling behind.
+The viewer sends the chosen rates when it connects to the JetKVM and when they change.
+The JetKVM keeps those rates for everyone who uses it, including its web page.

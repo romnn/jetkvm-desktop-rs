@@ -16,7 +16,7 @@ use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::pairing::PublicKey;
 use jetkvm_desktop_client::session::Cipher;
 use jetkvm_desktop_client::system_state::Broker;
-use jetkvm_desktop_client::video::DirectVideo;
+use jetkvm_desktop_client::video::{DirectVideo, Rates, Resolution};
 use jetkvm_desktop_video::Scaling;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -34,6 +34,7 @@ use crate::password_file::PasswordFile;
 use crate::route::{Goal, Route, Whom};
 use crate::shortcut::Shortcut;
 use crate::tasks::Tasks;
+use crate::ways::{ByWay, Way};
 use crate::{UserEvent, WindowProxy};
 
 /// The file in the working directory.
@@ -88,10 +89,80 @@ pub struct Settings {
 
 /// Settings under `[video]`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(from = "VideoTables")]
 pub struct VideoSettings {
-    /// Limits requested from OS Services on direct connections.
-    pub direct: DirectVideo,
+    pub resolution: Option<Resolution>,
+    pub rates: ByWay<Rates>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+struct VideoTables {
+    direct: DirectVideo,
+    jetkvm: Rates,
+}
+
+impl From<VideoTables> for VideoSettings {
+    fn from(tables: VideoTables) -> Self {
+        let DirectVideo {
+            resolution,
+            frame_rate,
+            bitrate,
+        } = tables.direct;
+        Self {
+            resolution,
+            rates: ByWay {
+                direct: Rates {
+                    frame_rate,
+                    bitrate,
+                },
+                jetkvm: tables.jetkvm,
+            },
+        }
+    }
+}
+
+impl VideoSettings {
+    fn or(self, base: Self) -> Self {
+        Self {
+            resolution: self.resolution.or(base.resolution),
+            rates: ByWay {
+                direct: self.rates.direct.or(base.rates.direct),
+                jetkvm: self.rates.jetkvm.or(base.rates.jetkvm),
+            },
+        }
+    }
+}
+
+/// Video choices at the place the viewer edits and the defaults they inherit.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VideoChoices {
+    pub chosen: VideoSettings,
+    pub inherited: Option<VideoSettings>,
+}
+
+impl VideoChoices {
+    pub fn direct(self) -> DirectVideo {
+        let video = self.resolved();
+        let Rates {
+            frame_rate,
+            bitrate,
+        } = video.rates.direct;
+        DirectVideo {
+            resolution: video.resolution,
+            frame_rate,
+            bitrate,
+        }
+    }
+
+    pub fn jetkvm(self) -> Rates {
+        self.resolved().rates.jetkvm
+    }
+
+    fn resolved(self) -> VideoSettings {
+        self.inherited
+            .map_or(self.chosen, |base| self.chosen.or(base))
+    }
 }
 
 impl Settings {
@@ -118,7 +189,6 @@ impl Settings {
 
     /// Fills what is not set here from `other`.
     pub fn or(self, other: Self) -> Self {
-        let (own, base) = (self.video.direct, other.video.direct);
         Self {
             scaling: self.scaling.or(other.scaling),
             full_screen_bars: self.full_screen_bars.or(other.full_screen_bars),
@@ -139,13 +209,7 @@ impl Settings {
             share_clipboard_passwords: self
                 .share_clipboard_passwords
                 .or(other.share_clipboard_passwords),
-            video: VideoSettings {
-                direct: DirectVideo {
-                    resolution: own.resolution.or(base.resolution),
-                    frame_rate: own.frame_rate.or(base.frame_rate),
-                    bitrate: own.bitrate.or(base.bitrate),
-                },
-            },
+            video: self.video.or(other.video),
         }
     }
 }
@@ -696,11 +760,22 @@ impl Config {
         self.contents.settings.mqtt_broker.clone()
     }
 
-    /// Clearing a connection's direct video limit restores the one for every connection.
-    pub fn inherited_direct_video(&self, target: &Target) -> DirectVideo {
-        target.connection().map_or(DirectVideo::default(), |_| {
-            self.contents.settings.video.direct
-        })
+    /// Returns the video choices where edits are made, before applying inheritance.
+    pub fn video_choices(&self, target: &Target) -> VideoChoices {
+        let connection = target.place.connection.as_ref();
+        let global = self.contents.settings.video;
+        let local = connection.and_then(|entry| entry.among(&self.contents.connections));
+        if let Some(local) = local {
+            VideoChoices {
+                chosen: local.settings.video,
+                inherited: Some(global),
+            }
+        } else {
+            VideoChoices {
+                chosen: global,
+                ..VideoChoices::default()
+            }
+        }
     }
 
     /// Reads the file `named`, or else the one in the working directory, or else the user's own,
@@ -1353,14 +1428,14 @@ pub struct Writer {
 pub struct Edits {
     pub settings: Settings,
     pub address: Option<DeviceAddress>,
-    /// Keys to set or clear (`None`) under `[video.direct]`.
-    pub direct_video: BTreeMap<&'static str, Option<toml_edit::Value>>,
+    /// Keys to set or clear (`None`) in each video settings table.
+    pub video: BTreeMap<(Way, &'static str), Option<toml_edit::Value>>,
 }
 
 enum Change {
     Settings {
         place: Place,
-        edits: Edits,
+        edits: Box<Edits>,
         window: WindowProxy,
     },
     Display {
@@ -1390,7 +1465,7 @@ impl Writer {
     pub fn save(&self, place: &Place, edits: Edits, window: &WindowProxy) -> Result<(), String> {
         let change = Change::Settings {
             place: place.clone(),
-            edits,
+            edits: Box::new(edits),
             window: window.clone(),
         };
         self.changes
@@ -1429,7 +1504,7 @@ impl Writer {
                     place,
                     edits,
                     window,
-                } => (place, edits, window),
+                } => (place, *edits, window),
                 Change::Display {
                     keyring,
                     computer,
@@ -1451,8 +1526,8 @@ impl Writer {
                 let previous = unsaved.swap_remove(at).edits;
                 edits.settings = edits.settings.or(previous.settings);
                 edits.address = edits.address.or(previous.address);
-                for (key, value) in previous.direct_video {
-                    edits.direct_video.entry(key).or_insert(value);
+                for (key, value) in previous.video {
+                    edits.video.entry(key).or_insert(value);
                 }
             }
             let mut destination = place.clone();
@@ -1538,7 +1613,8 @@ impl Place {
             changes.remove("mqtt-broker");
             remove_key(destination, "mqtt-broker");
         }
-        apply_direct_video(destination, &edits.direct_video);
+        apply_video(destination, Way::Direct, &edits.video);
+        apply_video(destination, Way::JetKvm, &edits.video);
         let table = destination
             .as_table_like_mut()
             .ok_or_eyre("expected a table of settings")?;
@@ -1584,14 +1660,26 @@ impl Place {
     }
 }
 
-/// Applies changes to `[video.direct]`, preserving comments on updated or removed keys.
-fn apply_direct_video(destination: &mut Item, edits: &BTreeMap<&str, Option<toml_edit::Value>>) {
-    if edits.is_empty() {
+/// Preserves comments on updated or removed keys in a video settings table.
+fn apply_video(
+    destination: &mut Item,
+    way: Way,
+    edits: &BTreeMap<(Way, &str), Option<toml_edit::Value>>,
+) {
+    let mut edits = edits
+        .iter()
+        .filter_map(|(&(edited_way, key), value)| (edited_way == way).then_some((key, value)))
+        .peekable();
+    if edits.peek().is_none() {
         return;
     }
-    let create = edits.values().any(Option::is_some);
+    let create = edits.clone().any(|(_, value)| value.is_some());
+    let name = match way {
+        Way::Direct => "direct",
+        Way::JetKvm => "jetkvm",
+    };
     let mut cursor = &mut *destination;
-    for (key, implicit) in [("video", true), ("direct", false)] {
+    for (key, implicit) in [("video", true), (name, false)] {
         let inline = cursor.is_inline_table();
         let Some(table) = cursor.as_table_like_mut() else {
             return;
@@ -1611,7 +1699,7 @@ fn apply_direct_video(destination: &mut Item, edits: &BTreeMap<&str, Option<toml
         };
         cursor = next;
     }
-    for (&key, value) in edits {
+    for (key, value) in edits {
         match (value, cursor.as_table_like_mut()) {
             (Some(val), Some(table)) => {
                 let mut val = val.clone();
@@ -1629,8 +1717,8 @@ fn apply_direct_video(destination: &mut Item, edits: &BTreeMap<&str, Option<toml
             .is_some_and(toml_edit::TableLike::is_empty)
     };
     if let Some(video) = destination.get_mut("video") {
-        if video.get("direct").is_some_and(empty) {
-            remove_key(video, "direct");
+        if video.get(name).is_some_and(empty) {
+            remove_key(video, name);
         }
         if empty(video) {
             remove_key(destination, "video");
@@ -3557,7 +3645,7 @@ mod tests {
     /// `[video.direct]` inherits value by value, rejects invalid values, and preserves comments.
     #[gtest]
     fn direct_video_settings_inherit_validate_and_save() -> eyre::Result<()> {
-        use jetkvm_desktop_client::video::Resolution;
+        use jetkvm_desktop_client::video::Bitrate;
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("config.toml");
         let text = indoc! {r#"
@@ -3575,10 +3663,10 @@ mod tests {
         let cfg = Config::read(Some(path.clone()), data, Settings::default())?;
         let office = cfg.find("office")?;
         let r = |width, height| Some(Resolution { width, height });
-        let got = office.settings.video.direct;
+        let got = cfg.video_choices(&office).direct();
         assert_eq!(got.resolution, r(3840, 2160));
-        assert_eq!((got.frame_rate, got.bitrate), (Some(120), Some(100)));
-        assert_eq!(cfg.inherited_direct_video(&office).frame_rate, None);
+        let bitrate = Some(Bitrate::from_kbps(100_000));
+        assert_eq!((got.frame_rate, got.bitrate), (Some(120), bitrate));
         let bad = [
             r#"resolution = "4K""#,
             "frame-rate = 0",
@@ -3591,21 +3679,82 @@ mod tests {
         );
         let mut edits = Edits::default();
         edits
-            .direct_video
-            .insert("resolution", Some("1920x1080".into()));
-        edits.direct_video.insert("frame-rate", None);
+            .video
+            .insert((Way::Direct, "resolution"), Some("1920x1080".into()));
+        edits.video.insert((Way::Direct, "frame-rate"), None);
         office.place.write(&edits)?;
         let saved = std::fs::read_to_string(&path)?;
         assert!(saved.contains(r#"resolution = "3840x2160" # global"#) && saved.contains("# fast"));
-        let got = cfg.read_again()?.find("office")?.settings.video.direct;
+        let reread = cfg.read_again()?;
+        let got = reread.video_choices(&reread.find("office")?).direct();
         assert_eq!(got.resolution, r(1920, 1080));
-        assert_eq!((got.frame_rate, got.bitrate), (None, Some(100)));
-        edits.direct_video = [("resolution", None)].into();
+        assert_eq!((got.frame_rate, got.bitrate), (None, bitrate));
+        edits.video = [((Way::Direct, "resolution"), None)].into();
         office.place.write(&edits)?;
         let cleared = std::fs::read_to_string(&path)?;
         assert!(cleared.contains("# office video") && !cleared.contains("office.video.direct"));
-        let after = cfg.read_again()?.find("office")?.settings.video.direct;
-        assert_eq!(after, cfg.inherited_direct_video(&office));
+        let reread = cfg.read_again()?;
+        let after = reread.video_choices(&reread.find("office")?).direct();
+        assert_eq!(after.resolution, r(3840, 2160));
+        Ok(())
+    }
+
+    #[gtest]
+    fn jetkvm_video_settings_inherit_and_save_each_rate() -> eyre::Result<()> {
+        use jetkvm_desktop_client::video::Bitrate;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            indoc! {r#"
+                [video.jetkvm]
+                frame-rate = 60
+                bitrate = 2.5
+                [connections.office]
+                address = "jetkvm"
+                [connections.office.video.jetkvm]
+                frame-rate = 30 # keep
+                [connections.office.video.direct]
+                frame-rate = 120
+            "#},
+        )?;
+        let cfg = Config::read(
+            Some(path.clone()),
+            Folder::for_test(dir.path()),
+            Settings::default(),
+        )?;
+        let office = cfg.find("office")?;
+        assert_eq!(
+            cfg.video_choices(&office).jetkvm(),
+            Rates {
+                frame_rate: Some(30),
+                bitrate: Some(Bitrate::from_kbps(2500)),
+            }
+        );
+        assert!(Contents::parse(r#"video.jetkvm.resolution = "1920x1080""#).is_err());
+        let mut edits = Edits {
+            video: [
+                ((Way::JetKvm, "frame-rate"), Some(0_i64.into())),
+                ((Way::JetKvm, "bitrate"), Some(5_i64.into())),
+            ]
+            .into(),
+            ..Edits::default()
+        };
+        office.place.write(&edits)?;
+        assert!(std::fs::read_to_string(&path)?.contains("# keep"));
+        let saved = cfg.read_again()?.find("office")?.settings.video;
+        assert_eq!(saved.rates.jetkvm.frame_rate, Some(0));
+        assert_eq!(saved.rates.jetkvm.bitrate, Some(Bitrate::from_kbps(5000)));
+        edits.video = [
+            ((Way::JetKvm, "frame-rate"), None),
+            ((Way::JetKvm, "bitrate"), Some(0_i64.into())),
+        ]
+        .into();
+        office.place.write(&edits)?;
+        let saved = cfg.read_again()?.find("office")?.settings.video;
+        assert_eq!(saved.rates.jetkvm.frame_rate, Some(60));
+        assert_eq!(saved.rates.jetkvm.bitrate, Some(Bitrate::from_kbps(0)));
+        assert_eq!(saved.rates.direct.frame_rate, Some(120));
         Ok(())
     }
 }

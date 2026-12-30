@@ -4,7 +4,6 @@
 //! Files move only when the user drops them on the viewer or chooses Paste here.
 
 use std::collections::HashMap;
-use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -819,44 +818,25 @@ impl<T: Clipboard + Clone + PartialEq> Exchange<T> {
     }
 }
 
-/// The fixed rate the settings offer for the target's video, over a path too slow for the
-/// automatic one.
-///
-/// At 2.5 Mbit/s and 30 fps, a device sending 4K video over its own Tailscale kept up with the
-/// pointer, which it did not at its automatic rate.
-pub const LOW_VIDEO_RATE: VideoRate = VideoRate::Fixed {
-    kilobits_per_second: NonZeroU32::new(2500).unwrap(),
-    frames_per_second: NonZeroU32::new(30).unwrap(),
-};
-
-/// Names `rate` for the settings.
+/// Names the rate reported by the JetKVM.
 pub fn video_rate_name(rate: &VideoRate) -> String {
     match rate {
         VideoRate::Automatic => "automatic".into(),
         VideoRate::Fixed {
             kilobits_per_second,
             frames_per_second,
-        } => format!(
-            "{} Mbit/s, {frames_per_second} fps",
-            f64::from(kilobits_per_second.get()) / 1000.0
-        ),
-        VideoRate::Other(setting) => setting.clone(),
-    }
-}
-
-/// Asks the device for `rate`, which the settings show once the device reports it.
-pub fn set_video_rate(rate: VideoRate, session: &Session, tasks: &mut Tasks) {
-    tasks.spawn({
-        let session = session.clone();
-        async move {
-            if let Err(err) = guest::set_video_rate(&session, &rate).await {
-                tracing::warn!(
-                    reason = %crate::connection::error_chain(&err),
-                    "setting the rate of the computer's video failed"
-                );
+        } => {
+            let bitrate = (*kilobits_per_second != 0)
+                .then(|| format!("{} Mbit/s", f64::from(*kilobits_per_second) / 1_000.0));
+            let fps = (*frames_per_second != 0).then(|| format!("{frames_per_second} fps"));
+            match (bitrate, fps) {
+                (Some(bitrate), Some(fps)) => format!("{bitrate}, {fps}"),
+                (Some(rate), None) | (None, Some(rate)) => rate,
+                (None, None) => "automatic".into(),
             }
         }
-    });
+        VideoRate::Other(setting) => setting.clone(),
+    }
 }
 
 /// A closed channel can lose the answer after the file arrived.

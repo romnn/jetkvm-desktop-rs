@@ -179,7 +179,7 @@ Without a fresh reading the number disappears and the graph has a gap.
 - **Over Tailscale,** look at whether [the drawing](#the-way-of-the-picture) says **Tailscale · relay**, which is slower than a way straight to the other side.
 - **On a Mac, with a JetKVM in the same local network,** the video may go through a VPN although it need not.
   **Network** then says so, and [a permission]({{< ref "/docs/jetkvm/connect.md#local-network-on-macos" >}}) can help.
-- **Through a JetKVM that is far away,** a [lower rate]({{< ref "/docs/settings/picture.md#a-lower-rate-for-a-slow-path" >}}) can keep the picture and your input from falling behind.
+- **Through a JetKVM that is far away,** a [lower rate]({{< ref "/docs/settings/picture.md#through-a-jetkvm" >}}) can keep the picture and your input from falling behind.
 
 ## When this computer is slow
 

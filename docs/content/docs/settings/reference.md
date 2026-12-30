@@ -33,6 +33,7 @@ OS Services on the other computer has [a few of its own]({{< ref "/docs/settings
 | `cipher` | `"aes128-cm"` | the weakest [encryption](#encryption) that the viewer takes |
 | `mqtt-broker` | the JetKVM's | [`host[:port]` of the broker]({{< ref "/docs/use/metrics.md#numbers-of-the-jetkvm" >}}) |
 | `[video.direct]` | none | [largest resolution, frame rate and bitrate]({{< ref "/docs/settings/picture.md#on-a-direct-connection" >}}) to ask for on a direct connection (`resolution`, `frame-rate`, `bitrate`) |
+| `[video.jetkvm]` | the JetKVM's settings | [frame rate and bitrate]({{< ref "/docs/settings/picture.md#through-a-jetkvm" >}}) to ask for when OS Services sends video through a JetKVM (`frame-rate`, `bitrate`) |
 
 Each key in `[video.direct]` can be set for every connection or for one under `[connections.NAME.video.direct]`, value by value:
 
@@ -44,6 +45,19 @@ bitrate = 100 # Mbit/s
 ```
 
 Any omitted key keeps the default (up to 3840x2160, 60 pictures a second and 50 Mbit/s).
+
+Set `[video.jetkvm]` for every connection, or override either rate under `[connections.NAME.video.jetkvm]`.
+An omitted rate uses the global value when set and otherwise keeps the JetKVM's setting.
+Set a rate to `0` for **Automatic**. Set both to `0` to restore the JetKVM's automatic adaptation.
+
+```toml {title="~/.config/jetkvm-desktop/config.toml"}
+[video.jetkvm]
+frame-rate = 30
+bitrate = 2.5 # Mbit/s
+
+[connections.office.video.jetkvm]
+bitrate = 5 # Mbit/s, with the global frame rate
+```
 
 A connection, `[connections.NAME]`, also has:
 

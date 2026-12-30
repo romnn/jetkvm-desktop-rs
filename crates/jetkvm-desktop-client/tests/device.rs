@@ -601,7 +601,7 @@ async fn the_state_of_the_video_is_followed() -> googletest::Result<()> {
 #[gtest]
 #[tokio::test]
 async fn direct_video_limits_send_set_fields_and_ignore_older_services() -> googletest::Result<()> {
-    use jetkvm_desktop_client::video::{self, DirectVideo, Resolution};
+    use jetkvm_desktop_client::video::{self, Bitrate, DirectVideo, Resolution};
 
     let mut device = Device::start(computer()).await?;
     let (client, mut viewer) = session(&mut device).await?;
@@ -611,7 +611,7 @@ async fn direct_video_limits_send_set_fields_and_ignore_older_services() -> goog
             height: 2160,
         }),
         frame_rate: None,
-        bitrate: Some(100),
+        bitrate: Some(Bitrate::from_kbps(100_000)),
     };
     for (wish, expected, supported) in [
         (

@@ -23,7 +23,7 @@ use crate::{UserEvent, WindowProxy};
 const PATIENCE: Duration = Duration::from_secs(2);
 
 /// A way to the target.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Way {
     /// To OS Services on the target, beside its JetKVM.
     Direct,
@@ -51,7 +51,7 @@ pub enum Preference {
 }
 
 /// Something of each way.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ByWay<T> {
     pub direct: T,
     pub jetkvm: T,
