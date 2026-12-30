@@ -6,10 +6,10 @@ use std::time::Instant;
 cfg_select! {
     target_os = "linux" => {
         mod linux;
-        pub use linux::Guard;
+        use linux as platform;
 
-        pub fn take_focus(guard: &Guard) {
-            guard.take_focus();
+        pub fn focus_on_enter(guard: &Guard) -> bool {
+            !matches!(guard, Guard::X11(_))
         }
 
         pub fn wake_at(guard: &Guard) -> Option<Instant> {
@@ -19,9 +19,11 @@ cfg_select! {
     target_os = "macos" => {
         #[expect(unsafe_code, reason = "AppKit hands events over as pointers")]
         mod macos;
-        pub use macos::Guard;
+        use macos as platform;
 
-        pub fn take_focus(_guard: &Guard) {}
+        pub const fn focus_on_enter(_guard: &Guard) -> bool {
+            true
+        }
 
         pub fn wake_at(_guard: &Guard) -> Option<Instant> {
             None
@@ -30,15 +32,19 @@ cfg_select! {
     windows => {
         #[expect(unsafe_code, reason = "the hook of the keyboard is a C interface")]
         mod windows;
-        pub use windows::Guard;
+        use windows as platform;
 
-        pub fn take_focus(_guard: &Guard) {}
+        pub const fn focus_on_enter(_guard: &Guard) -> bool {
+            true
+        }
 
         pub fn wake_at(_guard: &Guard) -> Option<Instant> {
             None
         }
     }
 }
+
+pub use platform::{Guard, revoke_focus, take_focus, yield_focus};
 
 #[cfg(any(windows, test))]
 mod capture;

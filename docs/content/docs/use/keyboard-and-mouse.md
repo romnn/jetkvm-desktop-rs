@@ -64,11 +64,12 @@ On Sway, leave full screen to reach [the side window](#the-side-window).
 ### Two full-screen viewers
 
 With two monitors, two viewers can each fill one, and the mouse moves from one to the other.
-On X11, moving the pointer onto the other viewer's picture moves focus there, so the keyboard and clipboard follow without a click.
+Moving the pointer onto the other viewer moves focus there, so the keyboard and clipboard follow without a click.
+This works on Linux (X11, and Wayland desktops with `xdg-activation-v1` such as GNOME, KDE or Sway), macOS 14 and newer, and Windows (macOS and Windows have not been tried yet).
+On older macOS or a Wayland desktop without `xdg-activation-v1`, a click moves focus as before.
 To every other window a click decides as always, a drag stays where it began, and a touch moves nothing.
 A key held while the mouse crosses over is released on the first computer.
 Set `follow-mouse = false` in [the settings file]({{< ref "/docs/settings/file.md" >}}) to require a click again.
-On macOS, Wayland and Windows, a click moves focus between viewers as before.
 
 ### The bars beside the picture
 
