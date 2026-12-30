@@ -23,7 +23,6 @@ use jetkvm_desktop_client::reach::Reach;
 use jetkvm_desktop_client::session::{Cipher, Session, Statistics};
 use jetkvm_desktop_client::state::{DeviceState, GuestInput, GuestOs, VideoState};
 use jetkvm_desktop_client::system_state::{self, Broker, Feed, SystemState};
-use jetkvm_desktop_client::video::DEFAULT_RESOLUTION;
 use jetkvm_desktop_video::{GraphicsDevice, Scaling, TooLarge, VideoRenderer, Viewport};
 use tokio::sync::watch;
 use winit::dpi::{LogicalPosition, PhysicalPosition, PhysicalSize};
@@ -63,6 +62,7 @@ use crate::press::{KeyboardId, Press, Shortcuts};
 use crate::prompts::AtTop;
 use crate::question::{Dialog, Gate, Outcome, Password, Question, Work};
 use crate::reach::Drag;
+use crate::resolution;
 use crate::route::Whom;
 use crate::shape::Shape;
 use crate::shortcut::Shortcut;
@@ -89,9 +89,6 @@ const GPU_POLL_INTERVAL: Duration = Duration::from_millis(1);
 /// How long a redraw that could not create the lost surface again lets pass before it
 /// tries again.
 const SURFACE_RETRY_INTERVAL: Duration = Duration::from_millis(100);
-
-/// How long the side window waits for pictures of the resolution that the user chose.
-const RESOLUTION_PATIENCE: Duration = Duration::from_secs(5);
 
 /// The resources shared by successive viewers.
 #[derive(Clone)]
@@ -162,8 +159,7 @@ pub struct App {
     side: Option<Box<SideWindow>>,
     /// The next launch can use a new address while power controls still name this JetKVM.
     next_address: Option<String>,
-    /// When the user chose the resolution that a direct connection asks for.
-    resolution_chosen: Option<Instant>,
+    resolution_change: Option<resolution::Change>,
     /// Whether the side window stays above other windows.
     side_on_top: bool,
     /// Whether the buttons at the top edge show.
@@ -656,7 +652,7 @@ impl App {
             history: History::default(),
             side: None,
             next_address: None,
-            resolution_chosen: None,
+            resolution_change: None,
             side_on_top: always_on_top,
             offers_buttons: false,
             tv: streaming,
@@ -711,6 +707,7 @@ impl App {
         self.output = Arc::default();
         self.audio = Arc::default();
         self.displays = Displays::default();
+        self.resolution_change = None;
         self.microphone.withdraw();
         if let Some(hud) = &mut self.hud {
             hud.reset();
@@ -875,22 +872,6 @@ impl App {
     /// Returns what the picture on screen is, while there is one.
     fn shown(&self) -> Option<PictureReport> {
         self.picture?.ok()
-    }
-
-    /// Whether the pictures do not have the size yet that the chosen resolution gives them.
-    ///
-    /// The computer can have a lower limit of its own, so this ends after a while either way.
-    fn is_resolution_pending(&self) -> bool {
-        let display = display::shown_size(&self.video_state.guest_displays);
-        let waits = self
-            .resolution_chosen
-            .is_some_and(|chosen| chosen.elapsed() < RESOLUTION_PATIENCE);
-        waits
-            && display.zip(self.shown()).is_some_and(|(display, picture)| {
-                let limit = self.video.borrow().direct().resolution;
-                let wanted = display.within(limit.unwrap_or(DEFAULT_RESOLUTION));
-                (picture.size.width, picture.size.height) != (wanted.width, wanted.height)
-            })
     }
 
     /// Measures the session as of its new `statistics`, for the HUD and the side window.
@@ -1097,7 +1078,9 @@ impl App {
                     .session
                     .as_ref()
                     .is_some_and(|session| session.kind() == Kind::Computer),
-            resolution_pending: self.is_resolution_pending(),
+            resolution_pending: self.resolution_change.as_ref().is_some_and(|change| {
+                change.is_pending(self.shown().map(|picture| picture.size), Instant::now())
+            }),
             displays: self.video_state.guest_displays.clone(),
             missing_display: self.displays.missing(&self.video_state.guest_displays),
             audio: self.audio_controls(),
@@ -2436,9 +2419,15 @@ impl App {
                 settings.mqtt_broker = Some(broker);
             }
             Setting::DirectResolution(resolution) => {
+                let from = self.video.borrow().direct().resolution;
                 self.video
                     .send_modify(|video| video.chosen.resolution = resolution);
-                self.resolution_chosen = Some(Instant::now());
+                let to = self.video.borrow().direct().resolution;
+                self.resolution_change = display::shown_size(&self.video_state.guest_displays)
+                    .zip(self.shown())
+                    .and_then(|(display, picture)| {
+                        resolution::Change::new(display, picture.size, (from, to), Instant::now())
+                    });
                 edits.video.insert(
                     (Way::Direct, "resolution"),
                     resolution.map(|size| size.to_string().into()),

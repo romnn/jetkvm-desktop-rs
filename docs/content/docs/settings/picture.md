@@ -94,8 +94,9 @@ Without any choice (**Automatic**), OS Services sends up to 3840x2160, up to 60 
 Asking for more than 60 pictures a second or more than 50 Mbit/s requires setting it in the viewer, and OS Services allows it by default unless `[video.direct]` in [its own settings]({{< ref "/docs/settings/os-services.md" >}}) sets a lower cap.
 OS Services sends at most what the viewer asks for, what its own settings allow, and what its display, its encoder and the network can do.
 A smaller resolution keeps the picture's shape and never enlarges a smaller display.
-The menu greys out a resolution that would look the same, as **4K** does on a 1080p display.
-While a new resolution takes effect, a small circle turns beside it.
+The menu greys out **4K**, **1440p** or **1080p** where it would look the same as a smaller one, as 4K does on a 1080p display.
+This needs OS Services 1.1.0 or newer.
+After a change, a small circle turns until the picture has another size, for five seconds at most.
 The [pictures a second in Metrics]({{< ref "/docs/use/metrics.md#to-the-right-of-the-latency" >}}) show what your viewer actually drew.
 
 ### Through a JetKVM

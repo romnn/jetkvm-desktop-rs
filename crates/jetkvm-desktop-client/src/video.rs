@@ -19,26 +19,24 @@ pub struct Resolution {
 }
 
 impl Resolution {
-    /// Whether a picture of `size` fits without being made smaller.
-    #[must_use]
-    pub const fn holds(self, size: Self) -> bool {
-        size.width <= self.width && size.height <= self.height
-    }
-
-    /// The size of the pictures that OS Services sends of a display of this size within `limit`.
+    /// The size that a display of this size has in the pictures under a viewer's `limit`.
     ///
-    /// It keeps the shape, never enlarges, and has even sides, as the video codecs need.
+    /// As in OS Services, it keeps the shape, is never larger, and has even sides.
     #[must_use]
     pub fn within(self, limit: Self) -> Self {
-        // Sides have five digits at most, so only nonsense from a computer reaches the bounds.
-        let scaled = |side: u32, limit: u32, by: u32| side.saturating_mul(limit) / by.max(1);
-        let by_width = scaled(self.height, limit.width, self.width);
-        let (width, height) = if limit.holds(self) {
-            (self.width, self.height)
-        } else if by_width <= limit.height {
-            (limit.width, by_width)
+        let Self { width, height } = self;
+        let (width, height) = if width <= limit.width && height <= limit.height {
+            (width, height)
+        } else if limit.width.saturating_mul(height) <= limit.height.saturating_mul(width) {
+            (
+                limit.width,
+                height.saturating_mul(limit.width) / width.max(1),
+            )
         } else {
-            (scaled(self.width, limit.height, self.height), limit.height)
+            (
+                width.saturating_mul(limit.height) / height.max(1),
+                limit.height,
+            )
         };
         Self {
             width: (width & !1).max(2),
@@ -219,6 +217,7 @@ mod tests {
             (size(5120, 1440), DEFAULT_RESOLUTION, size(3840, 1080)),
             (size(1080, 1920), size(1920, 1080), size(606, 1080)),
             (size(1367, 769), DEFAULT_RESOLUTION, size(1366, 768)),
+            (size(2560, 1441), size(1920, 1080), size(1918, 1080)),
         ] {
             expect_that!(display.within(limit), eq(picture));
         }

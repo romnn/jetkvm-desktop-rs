@@ -37,6 +37,7 @@ mod press;
 mod prompts;
 mod question;
 mod reach;
+mod resolution;
 mod route;
 mod shape;
 mod shortcut;
