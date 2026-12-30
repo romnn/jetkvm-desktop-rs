@@ -72,32 +72,8 @@ This keeps a terminal from running an older command.
   It replaces whatever was on the other clipboard with plain text.
 - After a restart, a direct connection can put the shared text back if the other clipboard is entirely empty.
   Through a JetKVM, copy the text again.
-
-### GNOME without Xwayland
-
-**On the computer running the viewer**, give the viewer the keyboard focus to share text.
-You can also paste into the viewer's own fields, including pairing codes and the address and MQTT broker under **Controls → Settings**.
-If you press <kbd>Enter</kbd> right after pasting, the viewer waits for the text before submitting it.
-Switching to another field cancels a pending paste.
-
-When you leave the viewer, it offers the text you copied on the other computer.
-GNOME can ignore the offer once another app has focus.
-If the old text comes out, copy again and switch to **Controls** first, then to the app where you want to paste.
-The viewer cannot see copies made in other apps until one of its windows gets focus again.
-If you copy something locally before switching to **Controls**, a late reply from the other computer leaves that copy alone.
-With password sharing enabled, press the paste shortcut for each marked copy, for example once for a password and again for a one-time code.
-
-**On the computer running OS Services**, GNOME still needs Xwayland for sharing.
-Install `xwayland` or `xorg-x11-server-Xwayland` there and sign in again.
-OS Services has no window to receive the clipboard.
-
-The [clipboard portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Clipboard.html) would need a separate [remote desktop session](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.RemoteDesktop.html) alongside the existing screen capture.
-Starting it normally asks someone at that computer for permission.
-Permission lasts for that session unless the desktop allows the app to restore it while running or until revoked.
-
-OS Services does not start that session.
-The portal reports password marks separately from the text and gives the reader no way to request the exact copy it checked.
-A password copied in between could be shared as plain text.
+- GNOME needs Xwayland for clipboard sharing and for copying or pasting in the viewer's own fields.
+  If **Settings** reports that it is missing, install `xwayland` or `xorg-x11-server-Xwayland` on that computer and sign in again.
 
 ## Files
 

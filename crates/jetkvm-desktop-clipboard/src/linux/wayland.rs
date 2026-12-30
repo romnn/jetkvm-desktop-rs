@@ -1,4 +1,4 @@
-//! Wayland's `data-control` and the offer checks it shares with the focused window.
+//! Wayland's `data-control`, which lets a program without a window at the clipboard.
 
 use std::io::{ErrorKind, Read};
 use std::os::fd::AsFd;
@@ -14,7 +14,7 @@ use super::{MARK, PATIENCE, Watch, desktop};
 use crate::{Error, Held, LARGEST_TEXT, classify};
 
 /// The types of a plain text, the best first.
-pub(super) const PLAIN: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
+const PLAIN: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 
 /// Takes one offer, which has the types and gives the content, so nothing can change in between.
 pub fn read(selection: ClipboardType, secrets: bool) -> Result<Held, Error> {
@@ -30,40 +30,27 @@ pub fn read(selection: ClipboardType, secrets: bool) -> Result<Held, Error> {
     else {
         return Ok(Held::Nothing);
     };
-    offered(&types, secrets, |format| {
+    read_offer(&types, secrets, |format| {
         offer.receive(format).map_err(desktop)
-    })?
-    .finish()
+    })
 }
 
-/// Both Wayland protocols must check the mark before asking the same offer for its text.
-pub(super) fn offered<P>(
+fn read_offer<P: Read + AsFd>(
     types: &[String],
     secrets: bool,
     receive: impl FnOnce(&str) -> Result<P, Error>,
-) -> Result<Transfer<P>, Error> {
+) -> Result<Held, Error> {
     let marked = types.iter().any(|offered| offered == MARK);
-    let mut pipe = None;
-    if secrets || !marked {
-        let find = |wanted: &str| types.iter().find(|ty| ty.eq_ignore_ascii_case(wanted));
-        if let Some(format) = PLAIN.into_iter().find_map(find) {
-            pipe = Some(receive(format)?);
-        }
+    if marked && !secrets {
+        return Ok(Held::Secret(None));
     }
-    Ok(Transfer { marked, pipe })
-}
-
-/// The owner can take seconds to write, so only the reader waits for the pipe.
-pub(super) struct Transfer<P> {
-    marked: bool,
-    pipe: Option<P>,
-}
-
-impl<P: Read + AsFd> Transfer<P> {
-    pub(super) fn finish(self) -> Result<Held, Error> {
-        let plain = self.pipe.map(text).transpose()?;
-        Ok(classify(plain, self.marked))
-    }
+    let find = |wanted: &str| types.iter().find(|ty| ty.eq_ignore_ascii_case(wanted));
+    let plain = PLAIN
+        .into_iter()
+        .find_map(find)
+        .map(|format| receive(format).and_then(text))
+        .transpose()?;
+    Ok(classify(plain, marked))
 }
 
 pub fn watch(tell: impl Fn() + Send + 'static) -> Result<Watch, Error> {
@@ -203,25 +190,22 @@ mod tests {
     fn only_a_requested_secret_opens_a_pipe() -> googletest::Result<()> {
         let types = ["text/plain", "text/plain;charset=UTF-8", MARK].map(str::to_owned);
         let no_pipe = |_: &str| Err::<std::io::PipeReader, _>(Error::Unmarked);
-        let hidden = offered(&types, false, no_pipe)?.finish()?;
+        let hidden = read_offer(&types, false, no_pipe)?;
         expect_that!(hidden == Held::Secret(None), eq(true));
 
-        let copy = {
+        let other = read_offer(&["image/png".into()], false, no_pipe)?;
+        expect_that!(other == Held::Other, eq(true));
+
+        let reader = {
             let (reader, mut writer) = std::io::pipe()?;
-            let copy = offered(&types, true, |format| {
-                expect_that!(format, eq("text/plain;charset=UTF-8"));
-                Ok(reader)
-            })?;
-            // A later offer cannot change the pending read or remove its mark.
-            let other = offered(&["image/png".into()], false, no_pipe)?.finish()?;
-            expect_that!(other == Held::Other, eq(true));
             writer.write_all(b"private")?;
-            copy
+            reader
         };
-        expect_that!(
-            copy.finish()? == Held::Secret(Some("private".into())),
-            eq(true)
-        );
+        let secret = read_offer(&types, true, |format| {
+            expect_that!(format, eq("text/plain;charset=UTF-8"));
+            Ok(reader)
+        })?;
+        expect_that!(secret == Held::Secret(Some("private".into())), eq(true));
         Ok(())
     }
 
@@ -232,8 +216,8 @@ mod tests {
             writer.write_all(&[0xff])?;
             reader
         };
-        let copy = offered(&["text/plain".into()], false, |_| Ok(reader))?;
-        expect_that!(matches!(copy.finish(), Err(Error::Damaged)), eq(true));
+        let result = read_offer(&["text/plain".into()], false, |_| Ok(reader));
+        expect_that!(matches!(result, Err(Error::Damaged)), eq(true));
         Ok(())
     }
 

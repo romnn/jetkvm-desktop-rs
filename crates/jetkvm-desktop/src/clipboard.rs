@@ -3,9 +3,7 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-#[cfg(target_os = "linux")]
-use jetkvm_desktop_clipboard::window;
-use jetkvm_desktop_clipboard::{Changes, Clipboard, Error, Held as Read, Version};
+use jetkvm_desktop_clipboard::{Changes, Clipboard, Error, Held as Read};
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex, oneshot, watch};
 use tokio::task::block_in_place;
@@ -32,8 +30,8 @@ pub enum Held {
     Kept,
     /// The copy is too large to share.
     TooLarge,
-    /// A password, with a fingerprint when the viewer could read it.
-    Withheld(Option<u64>),
+    /// A password, which it keeps to itself.
+    Withheld,
     /// What could not be read, and may be a password.
     Unknown,
     /// The desktop has no clipboard for this app.
@@ -42,23 +40,23 @@ pub enum Held {
 
 /// The clipboard as the system has it.
 pub trait System: Send + 'static {
-    /// The shortcut needs the version even while a read waits for the owner.
-    fn counter(&self) -> Arc<dyn Fn() -> Version + Send + Sync>;
+    /// The shortcut needs the change count even while a read waits for the owner.
+    fn counter(&self) -> Arc<dyn Fn() -> u64 + Send + Sync>;
 
     /// Returns what it holds, of a secret only that there is one unless `secrets` are wanted too.
     fn read(&mut self, secrets: bool) -> impl Future<Output = Result<Held, Error>> + Send;
 
-    /// Replaces the copy at `version` and returns the new version if the system confirms it.
-    fn put(&mut self, content: &str, version: Version) -> Result<Option<Version>, Error>;
+    /// Puts `content` there.
+    fn put(&mut self, content: &str) -> Result<(), Error>;
 }
 
 /// The owner of this computer's clipboard, whichever computer the viewer is for.
 ///
 /// Text copied for a viewer prompt stays here across switches until the next copy.
 /// It waits for the program that the content is from, for seconds if that hangs, so only tasks use it.
-pub struct LocalClipboard<S = Backend> {
+pub struct LocalClipboard<S = Desktop> {
     kept: Arc<Mutex<Kept<S>>>,
-    version: Arc<dyn Fn() -> Version + Send + Sync>,
+    count: Arc<dyn Fn() -> u64 + Send + Sync>,
     notes: watch::Sender<Notes>,
     runtime: Handle,
 }
@@ -97,24 +95,13 @@ impl Notes {
 }
 
 impl LocalClipboard {
-    pub fn new(
-        runtime: Handle,
-        #[cfg(target_os = "linux")] window: Option<window::Clipboard>,
-    ) -> Self {
-        #[cfg(target_os = "linux")]
-        if let Some(window) = window {
-            return Self::with(Backend::Window(window), runtime);
-        }
-        Self::with(Backend::Desktop(Desktop::default()), runtime)
+    pub fn new(runtime: Handle) -> Self {
+        Self::with(Desktop::default(), runtime)
     }
 
     /// Lets go of it as the app ends, for the system to keep a text that came from a computer.
     pub async fn close(&self) {
-        match &mut self.kept.lock().await.system {
-            Backend::Desktop(desktop) => desktop.opened = None,
-            #[cfg(target_os = "linux")]
-            Backend::Window(_) => {}
-        }
+        self.kept.lock().await.system.opened = None;
     }
 }
 
@@ -122,7 +109,7 @@ impl<S> Clone for LocalClipboard<S> {
     fn clone(&self) -> Self {
         Self {
             kept: Arc::clone(&self.kept),
-            version: Arc::clone(&self.version),
+            count: Arc::clone(&self.count),
             notes: self.notes.clone(),
             runtime: self.runtime.clone(),
         }
@@ -136,7 +123,7 @@ impl<S: System> LocalClipboard<S> {
             content: None,
         };
         Self {
-            version: kept.system.counter(),
+            count: kept.system.counter(),
             kept: Arc::new(Mutex::new(kept)),
             notes: watch::Sender::default(),
             runtime,
@@ -172,9 +159,9 @@ impl<S: System> LocalClipboard<S> {
 
     async fn read(&self, secrets: bool) -> Snapshot {
         let mut kept = self.kept.lock().await;
-        let version = (self.version)();
+        let count = (self.count)();
         let held = self.read_held(&mut kept, secrets).await;
-        Snapshot { version, held }
+        Snapshot { count, held }
     }
 
     async fn read_held(&self, kept: &mut Kept<S>, secrets: bool) -> Held {
@@ -194,7 +181,7 @@ impl<S: System> LocalClipboard<S> {
             // The next look decides what stays here.
             Held::Unknown | Held::Missing => return held,
             Held::Text(content) | Held::Secret(content) => Some(content),
-            Held::Nothing | Held::Other | Held::Kept | Held::TooLarge | Held::Withheld(_) => None,
+            Held::Nothing | Held::Other | Held::Kept | Held::TooLarge | Held::Withheld => None,
         };
         let stays = match keeps {
             Keeps::Everything => true,
@@ -211,14 +198,14 @@ impl<S: System> LocalClipboard<S> {
         match held {
             Held::Text(_) | Held::Secret(_) if stays => Held::Kept,
             Held::Secret(_) if secrets => held,
-            Held::Secret(_) => Held::Withheld(None),
+            Held::Secret(_) => Held::Withheld,
             held => held,
         }
     }
 }
 
 /// A question that stands in the viewer, for whose answer the user may copy something.
-pub struct Asked<S: System = Backend>(LocalClipboard<S>);
+pub struct Asked<S: System = Desktop>(LocalClipboard<S>);
 
 impl<S: System> Drop for Asked<S> {
     fn drop(&mut self) {
@@ -231,14 +218,14 @@ impl<S: System> Drop for Asked<S> {
     }
 }
 
-/// The version belongs to the start of the read so a later copy still gets noticed.
+/// The change count belongs to the start of the read so a later copy still gets noticed.
 pub struct Snapshot {
-    pub version: Version,
+    pub count: u64,
     pub held: Held,
 }
 
 /// The clipboard as it is shared with one computer.
-pub struct Share<S = Backend> {
+pub struct Share<S = Desktop> {
     clipboard: LocalClipboard<S>,
     notes: watch::Receiver<Notes>,
     secrets: bool,
@@ -253,36 +240,36 @@ impl<S: System> Share<S> {
     /// Pin the copy at the key press and read it independently of outstanding transfers.
     pub fn capture(&self, deadline: Instant) -> oneshot::Receiver<Snapshot> {
         let (send, receive) = oneshot::channel();
-        let version = self.version();
+        let count = self.count();
         let clipboard = self.clipboard.clone();
         let secrets = self.secrets;
         self.clipboard.runtime.spawn(async move {
             let Ok(mut kept) = timeout_at(deadline, clipboard.kept.lock()).await else {
                 return;
             };
-            if send.is_closed() || (clipboard.version)() != version {
+            if send.is_closed() || (clipboard.count)() != count {
                 return;
             }
             let held = clipboard.read_held(&mut kept, secrets).await;
-            if (clipboard.version)() == version {
-                let _ = send.send(Snapshot { version, held });
+            if (clipboard.count)() == count {
+                let _ = send.send(Snapshot { count, held });
             }
         });
         receive
     }
 
     /// A remote read can take long enough for the user to copy another text here.
-    pub async fn put(&self, content: &str, version: Version) -> Result<Option<Version>, Error> {
-        self.clipboard
-            .kept
-            .lock()
-            .await
-            .system
-            .put(content, version)
+    pub async fn put(&self, content: &str, count: u64) -> Result<Option<u64>, Error> {
+        let mut kept = self.clipboard.kept.lock().await;
+        if self.count() != count {
+            return Ok(None);
+        }
+        kept.system.put(content)?;
+        Ok(Some(self.count()))
     }
 
-    pub fn version(&self) -> Version {
-        (self.clipboard.version)()
+    pub fn count(&self) -> u64 {
+        (self.clipboard.count)()
     }
 
     /// Returns what tells of each question that the viewer begins or ends to ask.
@@ -317,12 +304,6 @@ impl Questions {
     }
 }
 
-pub enum Backend {
-    Desktop(Desktop),
-    #[cfg(target_os = "linux")]
-    Window(window::Clipboard),
-}
-
 /// The clipboard of the desktop, opened the first time that it is used.
 #[derive(Default)]
 pub struct Desktop {
@@ -339,6 +320,13 @@ impl Desktop {
         let _ = self.changes.set(clipboard.watch()?);
         Ok(self.opened.insert(clipboard))
     }
+}
+
+impl System for Desktop {
+    fn counter(&self) -> Arc<dyn Fn() -> u64 + Send + Sync> {
+        let changes = Arc::clone(&self.changes);
+        Arc::new(move || changes.get().map_or(0, Changes::count))
+    }
 
     async fn read(&mut self, secrets: bool) -> Result<Held, Error> {
         let mut retries = 0..RETRIES;
@@ -353,63 +341,19 @@ impl Desktop {
                 }
                 held => held?,
             };
-            return Ok(held.into());
-        }
-    }
-}
-
-impl System for Backend {
-    fn counter(&self) -> Arc<dyn Fn() -> Version + Send + Sync> {
-        match self {
-            Self::Desktop(desktop) => {
-                let changes = Arc::clone(&desktop.changes);
-                Arc::new(move || changes.get().map_or(0, Changes::count).into())
-            }
-            #[cfg(target_os = "linux")]
-            Self::Window(window) => {
-                let window = window.clone();
-                Arc::new(move || window.version())
-            }
+            return Ok(match held {
+                Read::Nothing => Held::Nothing,
+                Read::Other => Held::Other,
+                Read::Text(plain) => Held::Text(plain),
+                Read::Secret(Some(plain)) => Held::Secret(plain),
+                Read::Secret(None) => Held::Withheld,
+                Read::TooLarge(_) => Held::TooLarge,
+            });
         }
     }
 
-    async fn read(&mut self, secrets: bool) -> Result<Held, Error> {
-        match self {
-            Self::Desktop(desktop) => desktop.read(secrets).await,
-            #[cfg(target_os = "linux")]
-            Self::Window(window) => block_in_place(|| window.read(secrets)).map(Held::from),
-        }
-    }
-
-    fn put(&mut self, content: &str, version: Version) -> Result<Option<Version>, Error> {
-        block_in_place(|| match self {
-            Self::Desktop(desktop) => {
-                if desktop.changes.get().map_or(0, Changes::count) != version.copies {
-                    return Ok(None);
-                }
-                desktop.open()?.copy(content)?;
-                Ok(desktop.changes.get().map(|changes| changes.count().into()))
-            }
-            #[cfg(target_os = "linux")]
-            Self::Window(window) => {
-                window.copy(content, version)?;
-                // Only the offer on return tells whether the compositor accepted a background copy.
-                Ok(None)
-            }
-        })
-    }
-}
-
-impl From<Read> for Held {
-    fn from(held: Read) -> Self {
-        match held {
-            Read::Nothing => Held::Nothing,
-            Read::Other => Held::Other,
-            Read::Text(plain) => Held::Text(plain),
-            Read::Secret(Some(plain)) => Held::Secret(plain),
-            Read::Secret(None) => Held::Withheld(None),
-            Read::TooLarge(_) => Held::TooLarge,
-        }
+    fn put(&mut self, content: &str) -> Result<(), Error> {
+        block_in_place(|| self.open()?.copy(content))
     }
 }
 
@@ -646,8 +590,7 @@ mod fields {
                 let text = text.clone();
                 self.runtime.spawn(async move {
                     let mut kept = clipboard.kept.lock().await;
-                    let version = (clipboard.version)();
-                    if let Err(err) = kept.system.put(&text, version) {
+                    if let Err(err) = kept.system.put(&text) {
                         tracing::debug!(%err, "copying from a field failed");
                     }
                 });
