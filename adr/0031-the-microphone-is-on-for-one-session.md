@@ -23,10 +23,9 @@ a call on it.
   [`getMicrophoneState`](https://github.com/jetkvm/kvm/blob/9d44c276b8c5ac418a1dec1be5cdd56b2c231a6b/microphone.go)
   answers with `enabled`, which is the setting, and `active`, which is whether the target has the
   microphone.
-- **OS Services on Linux** has to add a microphone to PipeWire or PulseAudio without root, and it must be
-  gone with the viewer, even when the service is killed.
-  A module loaded into either server, such as a null sink or a pipe, outlives the program that loaded
-  it.
+- **OS Services on Linux** has to add a microphone without root, and it must be gone with the viewer, even
+  when the service is killed.
+  A module loaded into PulseAudio, such as a null sink or a pipe, outlives the program that loaded it.
 - **macOS** lets only an installed driver add a microphone.
 - A microphone that is on without the user knowing is worse than one that is off when it should not be.
 
@@ -93,15 +92,12 @@ a call on it.
   that nothing records for a target that does not have it.
   What the window says after that is only that this computer records and sends.
 - **On Linux with PipeWire, the microphone is the one of [ADR 50](0050-sound-and-microphone-belong-to-whoever-uses-the-computer.md).**
-- **With PulseAudio, the sound server makes the microphone and records it from OS Services**, with
-  `module-tunnel-source`, which both servers have for the microphone of another computer.
-  OS Services speaks the few requests of that protocol that being recorded takes.
-  The microphone lives as long as this connection.
+- **With PulseAudio alone, there is no microphone.**
 - **OS Services gives the sound server 10 ms of the voice every 10 ms, by the clock of the target.**
   [`neteq`](https://crates.io/crates/neteq), a port of WebRTC's jitter buffer, makes that of the packets:
   it follows the network and the viewer's clock by playing a little faster or slower, holds the voice back
   by about 20 ms for packets that come late, and drops what is more than 100 ms behind.
-  Neither sound server says how much of the voice programs have still ahead of them, so handing over what
+  PipeWire does not say how much of the voice programs have still ahead of them, so handing over what
   comes when it comes leaves programs behind for good after every break of the network.
 - **It records the first channel of the default microphone, pinned,** through the backends that play the
   sound already: the sound server's protocol on Linux, Core Audio on macOS, and cpal on Windows.
@@ -115,10 +111,8 @@ a call on it.
 
 ## Alternatives
 
-- **A null sink with a remap source**, which works on both servers, stays behind after a crash.
+- **A null sink with a remap source** stays behind after a crash.
 - **A pipe source** stays behind as well, and PipeWire's keeps 171 ms in reserve.
-- **A playback stream with the property `media.class=Audio/Source`** is a microphone on PipeWire and ends
-  with its connection, but PulseAudio has nothing like it.
 
 ## Consequences
 
@@ -131,13 +125,12 @@ a call on it.
   card beside it, the card stayed the default.
 - A program on the target that goes on recording once the microphone is gone can get another one, such as
   the target's own; the target's sound server decides that.
-- A sound at the user's microphone is in a recording on the target about 70 ms later with PipeWire and
-  50 ms with PulseAudio, at the median of a minute, and 116 and 83 ms at most.
+- A sound at the user's microphone is in a recording on the target about 70 ms later with PipeWire, at the
+  median of a minute, and 116 ms at most, measured with OS Services 1.0.0, which used a module of PipeWire.
   Both sides ran in one virtual machine, with a pipe for a microphone, so the network and the microphone's
   own hardware come on top.
   `neteq` and the packet itself take about 35 ms of that, and a buffer in PipeWire's module 30 ms.
-- PipeWire's module takes back a delay by a few milliseconds a second at most.
-  Where the clock of PipeWire itself falls behind, the voice comes later by as much for a while: up to
+- Where the clock of PipeWire itself falls behind, the voice comes later by as much for a while: up to
   200 ms in a virtual machine without a sound card, on a computer that was busy with other work.
 - PipeWire works in steps of at most 10 ms while a program records the microphone, whatever that program
   asked for.

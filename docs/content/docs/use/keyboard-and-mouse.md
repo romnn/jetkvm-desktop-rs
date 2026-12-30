@@ -350,8 +350,10 @@ Where the mouse goes then depends on the other computer:
 It has no picture, and the viewer says so.
 
 - **On Linux,** a key or a mouse move from the viewer wakes it, even while the viewer restores your display.
-- **On Windows and a Mac,** it turns on when a viewer connects directly, and stays on while it is there.
-  On Windows, a screen saver still starts.
+- **On Windows and a Mac,** it turns on when a viewer connects directly, and a key wakes it later.
+
+While you are connected directly, the screen does not go off by itself, unless you set [`keep-awake = false`]({{< ref "/docs/settings/os-services.md#keep-awake" >}}).
+On Windows, a screen saver still starts.
 
 A computer that sleeps as a whole cannot be reached directly.
 [Stay awake]({{< ref "/docs/direct/no-monitor.md#stay-awake" >}}) says how to prevent that.

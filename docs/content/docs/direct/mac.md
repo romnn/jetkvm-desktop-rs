@@ -161,7 +161,8 @@ sudo "$(command -v ipkvm-os-services)" --uninstall-mac-sign-in
 - **From macOS 15 on,** macOS asks again from time to time whether the app may go on recording the screen.
   Until someone allows that at the Mac, a viewer may get no picture.
 - **If the service does not start after you sign in,** turn the app on in **System Settings → General → Login Items & Extensions**.
-- **To keep the Mac awake,** look for **Prevent automatic sleeping** in its energy or battery settings.
+- **While you are connected directly,** the Mac stays awake and its display on, unless you set [`keep-awake = false`]({{< ref "/docs/settings/os-services.md#keep-awake" >}}).
+  So that you can reach it at any other time, look for **Prevent automatic sleeping** in its energy or battery settings.
 - **If the display sleeps or you unplug it,** OS Services newer than 1.0.0 keeps the connection open.
   You can still use the clipboard, transfer files and use an open terminal.
   The picture returns with the display.
