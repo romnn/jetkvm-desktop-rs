@@ -3,6 +3,7 @@
 
 mod picture;
 use picture::Reading;
+pub use picture::{CapturedPicture, DecodedPicture};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -111,31 +112,32 @@ impl Clipboard {
     /// # Errors
     ///
     /// Returns [`Error`] if the copy changed or the clipboard, its marks or its picture cannot be read.
-    pub fn read_picture(
+    pub fn capture_picture(
         &mut self,
         changes: &Changes,
         expected: u64,
-    ) -> Result<Option<Vec<u8>>, Error> {
+    ) -> Result<Option<CapturedPicture>, Error> {
         if changes.count() != expected {
             return Err(Error::Changed);
         }
-        let mut png = Vec::new();
+        let mut picture = None;
         let held = self
             .reader
-            .read(&mut self.writer, Reading::Picture(&mut png));
+            .read(&mut self.writer, Reading::Picture(&mut picture));
         if changes.count() != expected {
             return Err(Error::Changed);
         }
-        Ok((held? == Held::Picture).then_some(png))
+        held?;
+        Ok(picture)
     }
 
-    /// Puts a PNG picture on the regular clipboard.
+    /// Puts a decoded picture on the regular clipboard.
     ///
     /// # Errors
     ///
-    /// Returns [`Error`] if the PNG is damaged, exceeds the limits or the write fails.
-    pub fn copy_picture(&mut self, png: &[u8]) -> Result<(), Error> {
-        self.writer.set_image(picture::decode_png(png)?)?;
+    /// Returns [`Error`] when the desktop refuses the write.
+    pub fn copy_picture(&mut self, picture: DecodedPicture) -> Result<(), Error> {
+        self.writer.set_image(picture.0)?;
         Ok(())
     }
 

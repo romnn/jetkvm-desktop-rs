@@ -1,4 +1,4 @@
-//! A selection copied in the computer's file manager, over one ordered data channel.
+//! Copied files and pictures travel over ordered data channels on a direct connection.
 
 use std::fs::{self, File};
 use std::io::{self, Write as _};
@@ -11,11 +11,116 @@ use tempfile::TempDir;
 use tokio::time::timeout;
 
 use crate::discovery::Kind;
-use crate::guest::Progress;
+use crate::guest::{FILE_CHUNK_BYTES, Progress};
 use crate::session::{ChannelMessage, DataChannel, Session};
 
 const IDLE: Duration = Duration::from_secs(30);
-const WINDOW: u64 = 512 * 1024;
+const WINDOW: usize = 512 * 1024;
+
+const PICTURE: &str = "guest-clipboard-png";
+/// The wire limit is the clipboard crate's `LARGEST_PNG`.
+const LARGEST_PNG: usize = 12 << 20;
+
+/// Fetches the PNG at the target's clipboard change count.
+///
+/// # Errors
+///
+/// Fails if the copy changed, the transfer stalled or the target sent invalid data.
+pub async fn read_picture(session: &Session, count: u64) -> io::Result<Vec<u8>> {
+    let mut channel = session
+        .open_channel(PICTURE)
+        .await
+        .map_err(io::Error::other)?;
+    control_send(&channel, json!({"read": count})).await?;
+    let size = control_number(&control_value(&mut channel).await?, "size")
+        .filter(|size| (1..=LARGEST_PNG).contains(size))
+        .ok_or_else(|| io::Error::other("invalid picture size"))?;
+    let mut png = Vec::with_capacity(size);
+    while png.len() < size {
+        let mut credit = (size - png.len()).min(WINDOW);
+        grant(&channel, credit as u64).await?;
+        while credit > 0 {
+            let ChannelMessage::Binary(bytes) = next(&mut channel).await? else {
+                return Err(io::Error::other("picture transfer interrupted"));
+            };
+            let data = chunk(&bytes, 1)
+                .filter(|data| (1..=FILE_CHUNK_BYTES.min(credit)).contains(&data.len()))
+                .ok_or_else(|| io::Error::other("unexpected picture data"))?;
+            png.extend_from_slice(data);
+            credit -= data.len();
+        }
+    }
+    if control_value(&mut channel)
+        .await?
+        .get("done")
+        .and_then(serde_json::Value::as_bool)
+        != Some(true)
+    {
+        return Err(io::Error::other("picture transfer interrupted"));
+    }
+    Ok(png)
+}
+
+/// Sends a PNG at the given count and returns the new count, or `None` if the target refused it.
+///
+/// # Errors
+///
+/// Fails if the copy changed, the transfer stalled or the target did not confirm the write.
+pub async fn write_picture(session: &Session, count: u64, png: &[u8]) -> io::Result<Option<u64>> {
+    if !(1..=LARGEST_PNG).contains(&png.len()) {
+        return Err(io::Error::other("invalid picture size"));
+    }
+    let mut channel = session
+        .open_channel(PICTURE)
+        .await
+        .map_err(io::Error::other)?;
+    control_send(&channel, json!({"write": count, "size": png.len()})).await?;
+    let mut left = png;
+    while !left.is_empty() {
+        let reply = control_value(&mut channel).await?;
+        if reply
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .is_some()
+        {
+            return Ok(None);
+        }
+        let credit = control_number(&reply, "bytes")
+            .filter(|bytes| (1..=WINDOW.min(left.len())).contains(bytes))
+            .ok_or_else(|| io::Error::other("invalid picture credit"))?;
+        let (window, rest) = left.split_at(credit);
+        for data in window.chunks(FILE_CHUNK_BYTES) {
+            let mut message = 1u32.to_le_bytes().to_vec();
+            message.extend_from_slice(data);
+            timeout(IDLE, channel.send_binary(message))
+                .await?
+                .map_err(io::Error::other)?;
+        }
+        left = rest;
+    }
+    let reply = control_value(&mut channel).await?;
+    if reply
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .is_some()
+    {
+        return Ok(None);
+    }
+    reply
+        .get("count")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|written| *written != count)
+        .map(Some)
+        .ok_or_else(|| io::Error::other("the computer did not confirm the picture"))
+}
+
+fn control_number(value: &serde_json::Value, key: &str) -> Option<usize> {
+    usize::try_from(value.get(key)?.as_u64()?).ok()
+}
+
+async fn control_value(channel: &mut DataChannel) -> io::Result<serde_json::Value> {
+    Ok(serde_json::from_str(&control_text(channel).await?)?)
+}
 
 /// Whether the current direct connection offers files from its clipboard.
 #[must_use]
@@ -98,9 +203,9 @@ pub(crate) async fn receive(
     let mut credit = 0;
     for mut file in files {
         while file.left > 0 {
-            if credit <= WINDOW * 3 / 4 && size - progress.sent > credit {
-                grant(&channel, WINDOW - credit).await?;
-                credit = WINDOW;
+            if credit <= WINDOW as u64 * 3 / 4 && size - progress.sent > credit {
+                grant(&channel, WINDOW as u64 - credit).await?;
+                credit = WINDOW as u64;
             }
             let ChannelMessage::Binary(bytes) = next(&mut channel).await? else {
                 return Err(io::Error::other("file transfer interrupted"));
@@ -200,24 +305,29 @@ fn mark_download(_: &Path) {}
 
 impl Incoming {
     fn chunk(&mut self, bytes: &[u8], credit: u64) -> io::Result<u64> {
-        let Some((id, data)) = bytes.split_first_chunk() else {
-            return Err(io::Error::other("missing file number"));
-        };
+        let data = chunk(bytes, self.id)
+            .filter(|data| {
+                (1..=65524).contains(&data.len()) && data.len() as u64 <= self.left.min(credit)
+            })
+            .ok_or_else(|| io::Error::other("unexpected file data"))?;
         let length = data.len() as u64;
-        if u32::from_le_bytes(*id) != self.id
-            || !(1..=65524).contains(&length)
-            || length > self.left.min(credit)
-        {
-            return Err(io::Error::other("unexpected file data"));
-        }
         self.file.write_all(data)?;
         self.left -= length;
         Ok(length)
     }
 }
 
+fn chunk(bytes: &[u8], transfer: u32) -> Option<&[u8]> {
+    let (id, data) = bytes.split_first_chunk()?;
+    (u32::from_le_bytes(*id) == transfer).then_some(data)
+}
+
 async fn grant(channel: &DataChannel, bytes: u64) -> io::Result<()> {
-    timeout(IDLE, channel.send_text(json!({"bytes": bytes}).to_string()))
+    control_send(channel, json!({"bytes": bytes})).await
+}
+
+async fn control_send(channel: &DataChannel, value: serde_json::Value) -> io::Result<()> {
+    timeout(IDLE, channel.send_text(value.to_string()))
         .await?
         .map_err(io::Error::other)
 }
@@ -238,7 +348,7 @@ enum Control {
     Done(bool),
 }
 
-async fn control(channel: &mut DataChannel) -> io::Result<Control> {
+async fn control_text(channel: &mut DataChannel) -> io::Result<String> {
     let mut message = next(channel).await?;
     if message == ChannelMessage::Open {
         message = next(channel).await?;
@@ -246,7 +356,11 @@ async fn control(channel: &mut DataChannel) -> io::Result<Control> {
     let ChannelMessage::Text(text) = message else {
         return Err(io::Error::other("file transfer interrupted"));
     };
-    match serde_json::from_str(&text)? {
+    Ok(text)
+}
+
+async fn control(channel: &mut DataChannel) -> io::Result<Control> {
+    match serde_json::from_str(&control_text(channel).await?)? {
         Control::Error(reason) => Err(io::Error::other(reason)),
         message => Ok(message),
     }
@@ -302,12 +416,12 @@ mod tests {
         };
         let mut oversized = 1u32.to_le_bytes().to_vec();
         oversized.resize(65525 + 4, 0);
-        assert!(file.chunk(&oversized, WINDOW).is_err());
-        assert!(file.chunk(b"\x02\0\0\0a", WINDOW).is_err());
+        assert!(file.chunk(&oversized, WINDOW as u64).is_err());
+        assert!(file.chunk(b"\x02\0\0\0a", WINDOW as u64).is_err());
         assert!(file.chunk(b"\x01\0\0\0ab", 1).is_err());
-        assert!(file.chunk(b"\x01\0", WINDOW).is_err());
+        assert!(file.chunk(b"\x01\0", WINDOW as u64).is_err());
         file.left = 1;
-        assert!(file.chunk(b"\x01\0\0\0ab", WINDOW).is_err());
+        assert!(file.chunk(b"\x01\0\0\0ab", WINDOW as u64).is_err());
         assert_eq!(fs::metadata(path)?.len(), 0);
         Ok(())
     }
