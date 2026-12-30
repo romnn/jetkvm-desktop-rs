@@ -188,14 +188,14 @@ impl Bars {
             return Vec::new();
         };
         let keys;
-        let marks = if hint {
+        let marks = if hint && let Region::BesideCamera(areas) = region {
             self.layout = None;
             self.light.aim([1.0, 0.0], now, AT_ONCE);
             let painter = context.layer_painter(LayerId::background());
-            keys = themes::hint(&painter, region, self.theme);
+            keys = themes::hint_at_camera(&painter, areas, self.theme);
             &keys
         } else {
-            self.shine(place.is_looked_at, now);
+            self.shine(place.is_looked_at || hint, now);
             self.lay_out(context, region, now);
             let Some(layout) = &self.layout else {
                 return Vec::new();
@@ -260,7 +260,7 @@ impl Bars {
             area,
             right_of_camera: matches!(region, Region::BesideCamera(_)).then_some(right),
         };
-        let marks = match self.theme {
+        let mut marks = match self.theme {
             Theme::Quiet => scene.quiet(),
             Theme::Alert => scene.alert(),
             Theme::Sentence => scene.sentence(),
@@ -269,6 +269,9 @@ impl Bars {
             Theme::Terminal => scene.terminal(),
             Theme::Off => Vec::new(),
         };
+        if let Region::BesidePicture([_, other], shape) = region {
+            marks.extend(themes::hint(&painter, other, shape, self.theme));
+        }
         self.layout = Some(Layout {
             theme: self.theme,
             region,
@@ -328,7 +331,8 @@ impl Place {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Region {
-    BesidePicture(Rect, Shape),
+    /// The bar of the theme, and the one on the other side of the picture.
+    BesidePicture([Rect; 2], Shape),
     BesideCamera([Rect; 2]),
 }
 
@@ -342,8 +346,7 @@ impl Region {
 
     fn clips(self) -> [Rect; 2] {
         match self {
-            Self::BesidePicture(rect, _) => [rect, Rect::NOTHING],
-            Self::BesideCamera(areas) => areas,
+            Self::BesidePicture(areas, _) | Self::BesideCamera(areas) => areas,
         }
     }
 }
@@ -372,18 +375,24 @@ fn region(theme: Theme, place: &Place) -> Option<Region> {
     } = *place;
     let below = Rect::from_min_max(pos2(screen.left(), picture.bottom()), screen.max);
     let lies = below.height() > screen.right() - picture.right();
-    let (area, thickness, Room { least, thick }, shapes) = if lies {
-        (below, below.height(), LYING, [Shape::Low, Shape::Tall])
+    let (areas, thickness, Room { least, thick }, shapes) = if lies {
+        let above = Rect::from_min_max(screen.min, pos2(screen.right(), picture.top()));
+        (
+            [below, above],
+            below.height(),
+            LYING,
+            [Shape::Low, Shape::Tall],
+        )
     } else {
         let left = Rect::from_min_max(screen.min, pos2(picture.left(), screen.bottom()));
         let right = Rect::from_min_max(pos2(picture.right(), screen.top()), screen.max);
         // What has the most to say is out of the way of what the picture ends with.
-        let area = if theme == Theme::Terminal {
-            left
+        let areas = if theme == Theme::Terminal {
+            [left, right]
         } else {
-            right
+            [right, left]
         };
-        (area, area.width(), STANDING, [Shape::Slim, Shape::Wide])
+        (areas, right.width(), STANDING, [Shape::Slim, Shape::Wide])
     };
     let [thin_shape, thick_shape] = shapes;
     let shape = if thickness < thick {
@@ -391,7 +400,7 @@ fn region(theme: Theme, place: &Place) -> Option<Region> {
     } else {
         thick_shape
     };
-    (thickness >= least).then_some(Region::BesidePicture(area, shape))
+    (thickness >= least).then_some(Region::BesidePicture(areas, shape))
 }
 
 /// The color of everything at one moment.
@@ -516,7 +525,7 @@ mod tests {
             Self {
                 context,
                 bars: Bars::new(theme),
-                place: free.place(theme, egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0)),
+                place: free.place(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0)),
                 now: Instant::now(),
             }
         }
@@ -687,14 +696,13 @@ mod tests {
                             ..state.facts()
                         };
                         let said = screen.show(facts);
-                        let bar = screen.bars.layout.as_ref().map(|layout| {
-                            let [bar, _] = layout.region.clips();
-                            bar
-                        });
+                        let layout = screen.bars.layout.as_ref();
+                        let bars = layout.map(|layout| layout.region.clips());
                         for Said { text, place } in said {
-                            let has_room = bar.is_some_and(|bar| {
-                                bar.shrink2(egui::vec2(9.5, 4.0)).contains_rect(place)
-                            });
+                            let has_room = bars
+                                .iter()
+                                .flatten()
+                                .any(|bar| bar.shrink2(egui::vec2(9.5, 4.0)).contains_rect(place));
                             expect_true!(
                                 has_room,
                                 "{theme:?} {free:?} {state:?}: {text} {place:?}"
@@ -706,7 +714,7 @@ mod tests {
         }
     }
 
-    /// The black theme says nothing but what is bad, and that the microphone is on.
+    /// The black theme says nothing but what is bad, that the microphone is on, and the way out.
     #[gtest]
     fn alert_is_black_until_something_is_bad() {
         for free in FORMS {
@@ -720,8 +728,12 @@ mod tests {
             ] {
                 let mut screen = Screen::new(Theme::Alert, free);
                 screen.show(state.facts());
-                let marks = screen.bars.layout.as_ref().map(|layout| layout.marks.len());
-                expect_that!(marks.is_some_and(|marks| marks > 0), eq(says), "{state:?}");
+                let says_more = screen.bars.layout.as_ref().is_some_and(|layout| {
+                    let [bar, _] = layout.region.clips();
+                    let mut marks = layout.marks.iter();
+                    marks.any(|mark| bar.contains(mark.at.to_pos2()))
+                });
+                expect_that!(says_more, eq(says), "{state:?}");
             }
         }
     }

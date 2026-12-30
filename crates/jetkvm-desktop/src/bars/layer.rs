@@ -19,6 +19,7 @@ pub struct Display {
     pub place: Place,
     pub scale: f32,
     pub theme: Theme,
+    /// Whether full screen has just begun, when the way out has to be noticed.
     pub hint: bool,
 }
 
@@ -51,7 +52,7 @@ pub struct Layer {
     busy: bool,
     changed: bool,
     next: Option<Instant>,
-    image: Option<Image>,
+    images: [Option<Image>; 2],
     pub(super) pending: Option<Paint>,
     #[cfg(target_os = "macos")]
     pub camera: super::macos::Windows,
@@ -146,7 +147,7 @@ impl Layer {
             return false;
         }
         if self.display == Some(display)
-            && (display.hint || !self.changed)
+            && !self.changed
             && self.next.is_none_or(|due| due > now)
         {
             return false;
@@ -177,7 +178,7 @@ impl Layer {
         let Some(Paint { images, .. }) = &ready.update else {
             return false;
         };
-        let changed = self.image.is_some() || images.iter().any(Option::is_some);
+        let changed = self.images.iter().any(Option::is_some) || images.iter().any(Option::is_some);
         #[cfg(target_os = "macos")]
         let changed = changed || self.camera.is_showing();
         self.pending = ready.update;
@@ -192,27 +193,28 @@ impl Layer {
         else {
             return;
         };
-        let [first, _] = images;
-        let Some(Drawing { rect, pixels }) = first else {
-            self.image = None;
-            return;
-        };
         let options = TextureOptions::NEAREST;
-        let texture = if let Some(Image { mut texture, .. }) = self.image.take() {
-            if texture.resolution() == pixels.resolution() {
-                texture.set_partial([0, 0], pixels, options);
+        for (image, drawing) in self.images.iter_mut().zip(images) {
+            let last = image.take();
+            let Some(Drawing { rect, pixels }) = drawing else {
+                continue;
+            };
+            let texture = if let Some(Image { mut texture, .. }) = last {
+                if texture.resolution() == pixels.resolution() {
+                    texture.set_partial([0, 0], pixels, options);
+                } else {
+                    texture.set(pixels, options);
+                }
+                texture
             } else {
-                texture.set(pixels, options);
-            }
-            texture
-        } else {
-            context.load_texture("full screen bars", pixels, options)
-        };
-        self.image = Some(Image {
-            display,
-            texture,
-            rect,
-        });
+                context.load_texture("full screen bars", pixels, options)
+            };
+            *image = Some(Image {
+                display,
+                texture,
+                rect,
+            });
+        }
     }
 
     /// Takes the pending paint for the camera strip, if one is waiting.
@@ -231,24 +233,24 @@ impl Layer {
 
     /// A resize or another theme can put the old image over the picture.
     pub fn show(&self, context: &Context, display: Display) {
-        let Some(Region::BesidePicture(bar, _)) = region(display.theme, &display.place) else {
+        let Some(Region::BesidePicture(bars, _)) = region(display.theme, &display.place) else {
             return;
         };
         display.place.edge(context);
-        let Some(image) = &self.image else { return };
-        if image.display.theme != display.theme
-            || image.display.scale.to_bits() != display.scale.to_bits()
-        {
-            return;
-        }
-        if !bar.contains_rect(image.rect) {
-            return;
-        }
         let uv = Rect::from_min_size(Pos2::ZERO, Vec2::splat(1.0));
-        context
-            .layer_painter(LayerId::background())
-            .with_clip_rect(bar)
-            .image(image.texture.id(), image.rect, uv, Color32::WHITE);
+        for (image, bar) in self.images.iter().zip(bars) {
+            let Some(image) = image.as_ref().filter(|image| {
+                image.display.theme == display.theme
+                    && image.display.scale.to_bits() == display.scale.to_bits()
+                    && bar.contains_rect(image.rect)
+            }) else {
+                continue;
+            };
+            context
+                .layer_painter(LayerId::background())
+                .with_clip_rect(bar)
+                .image(image.texture.id(), image.rect, uv, Color32::WHITE);
+        }
     }
 }
 
@@ -332,7 +334,7 @@ mod tests {
 
     fn display(theme: Theme, free: Free) -> Display {
         Display {
-            place: free.place(theme, Pos2::ZERO, egui::vec2(1920.0, 1080.0)),
+            place: free.place(Pos2::ZERO, egui::vec2(1920.0, 1080.0)),
             scale: 1.5,
             theme,
             hint: false,
@@ -343,24 +345,26 @@ mod tests {
     #[gtest]
     fn only_a_draw_with_room_shows_the_image() -> googletest::Result<()> {
         let context = Context::default();
-        let image = |layer: &Layer, display: Display| {
+        let images = |layer: &Layer, display: Display| -> Vec<Rect> {
             let output = context.run_pass(RawInput::default(), |ctx| layer.show(ctx, display));
-            let clip = output.shapes.iter().find_map(|shape| {
-                matches!(shape.shape, egui::Shape::Mesh(_)).then_some(shape.clip_rect)
-            });
+            let shown = output
+                .shapes
+                .iter()
+                .filter(|shape| matches!(shape.shape, egui::Shape::Mesh(_)));
+            let clips = shown.map(|shape| shape.clip_rect).collect();
             output.drop_without_applying_deltas();
-            clip
+            clips
         };
         let tall = display(Theme::Widget, Free::Below(138.0));
         let ready = Box::new(Artist::new()).draw(tall, Some(State::Well.facts()), Instant::now());
         let mut layer = Layer::default();
         expect_true!(layer.take(ready));
-        expect_that!(image(&layer, tall), none());
+        expect_that!(images(&layer, tall), is_empty());
         layer.present(&context);
-        let [bar, _] = region(tall.theme, &tall.place).or_fail()?.clips();
-        expect_that!(image(&layer, tall), some(eq(bar)));
+        let bars = region(tall.theme, &tall.place).or_fail()?.clips();
+        expect_that!(images(&layer, tall), eq(&bars));
         let low = display(Theme::Widget, Free::Below(28.0));
-        expect_that!(image(&layer, low), none());
+        expect_that!(images(&layer, low), is_empty());
         Ok(())
     }
 
@@ -406,30 +410,46 @@ mod tests {
         Ok(())
     }
 
+    /// The way out of full screen stays in the bar that the theme leaves free.
     #[gtest]
-    fn the_hint_uses_the_corner_of_its_theme() -> googletest::Result<()> {
+    fn the_other_bar_says_how_to_leave_full_screen() -> googletest::Result<()> {
         for theme in themes() {
-            let mut display = display(theme, Free::Below(138.0));
-            display.hint = true;
-            let ready = Box::new(Artist::new()).draw(display, None, Instant::now());
-            let Some(Paint {
-                images: [Some(Drawing { rect, pixels }), _],
-                ..
-            }) = ready.update
-            else {
-                return fail!("no hint for {theme:?}");
+            for free in [Free::Below(28.0), Free::Below(138.0), Free::Beside(96.0)] {
+                let display = display(theme, free);
+                let facts = Some(State::Well.facts());
+                let ready = Box::new(Artist::new()).draw(display, facts, Instant::now());
+                let [_, Some(Drawing { rect, pixels })] = ready.update.or_fail()?.images else {
+                    return fail!("no way out beside {theme:?} {free:?}");
+                };
+                let [_, other] = region(theme, &display.place).or_fail()?.clips();
+                expect_true!(other.contains_rect(rect), "{theme:?} {free:?}");
+                expect_true!(pixels.pixels().iter().any(|pixel| pixel.r() > 60));
+            }
+        }
+        Ok(())
+    }
+
+    /// Beside the camera, the theme needs both areas, so the way out takes its place at first.
+    #[gtest]
+    fn the_hint_beside_the_camera_uses_the_side_of_its_theme() -> googletest::Result<()> {
+        let (screen, picture, auxiliary) = super::super::camera::preview_areas();
+        let areas = super::super::camera::areas(screen, picture, 37.0, auxiliary, 2.0).or_fail()?;
+        for theme in themes() {
+            let display = Display {
+                theme,
+                place: Place {
+                    screen,
+                    picture,
+                    camera: Some(areas),
+                    is_looked_at: false,
+                },
+                scale: 2.0,
+                hint: true,
             };
-            let [bar, _] = region(theme, &display.place).or_fail()?.clips();
-            expect_true!(bar.contains_rect(rect));
-            expect_true!(pixels.pixels().iter().any(|pixel| pixel.r() > 100));
+            let ready = Box::new(Artist::new()).draw(display, None, Instant::now());
+            let shown = ready.update.or_fail()?.images.map(|image| image.is_some());
             let right = matches!(theme, Theme::Widget | Theme::Path);
-            let bottom = matches!(theme, Theme::Quiet | Theme::Alert);
-            expect_that!(rect.center().x > bar.center().x, eq(right), "{theme:?}");
-            expect_that!(
-                rect.center().y > bar.center().y + 10.0,
-                eq(bottom),
-                "{theme:?}"
-            );
+            expect_that!(shown, eq([!right, right]), "{theme:?}");
         }
         Ok(())
     }
@@ -544,10 +564,14 @@ mod tests {
             hint: false,
         };
         let below = Rect::from_min_max(egui::pos2(0.0, picture.bottom()), viewer_screen.max);
+        let above = viewer_screen.with_max_y(picture.top());
         expect_false!(super::super::camera_fits(Theme::Terminal, areas));
         expect_that!(
             region(Theme::Terminal, &display.place),
-            some(eq(Region::BesidePicture(below, super::super::Shape::Low)))
+            some(eq(Region::BesidePicture(
+                [below, above],
+                super::super::Shape::Low
+            )))
         );
         // Painting and presenting through `Layer` shows Terminal in the bar below the picture.
         let ready = Box::new(Artist::new()).draw(
@@ -556,17 +580,18 @@ mod tests {
             Instant::now(),
         );
         let Some(Paint {
-            images: [Some(Drawing { rect, .. }), None],
+            images: [Some(Drawing { rect, .. }), _],
             ..
         }) = &ready.update
         else {
-            return fail!("expected a single bar image below the picture");
+            return fail!("expected a bar image below the picture");
         };
         expect_true!(below.contains_rect(*rect));
         let mut has_name = false;
         let mut has_decode = false;
         for (mark, _) in &ready.artist.marks {
-            expect_true!(below.contains_rect(pixels::bounds(mark)));
+            let bounds = pixels::bounds(mark);
+            expect_true!(below.contains_rect(bounds) || above.contains_rect(bounds));
             if let super::super::sheet::Form::Text(galley) = &mark.form {
                 has_name |= galley.text() == "workbench";
                 has_decode |= galley.text() == "decode";

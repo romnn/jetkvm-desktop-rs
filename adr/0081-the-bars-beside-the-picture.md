@@ -11,13 +11,15 @@ When the two screens have different shapes there is room to say how the connecti
 
 ## Decision
 
-- Use the space below the picture, or at its right, except that Terminal stands at the left.
-  Leave the top free for the camera and the desktop's controls.
-  A bar needs 28 points below the picture or 96 points beside it.
-  The viewer measures from the same rectangle that draws the video.
-- Show the way out there for five seconds, then the theme the user chose.
+- Put the theme that the user chose below the picture, or at its right, except that Terminal stands at the left.
   Quiet is the default.
-  In a bar at the side, Path uses three short strokes with the time beside each.
+- Always show the way out of full screen in the bar on the other side, so that nobody has to remember it.
+  Only while the theme takes both sides of a camera, it has the place of the theme for the first five seconds
+  ([ADR 86](0086-the-full-screen-bars-can-go-beside-the-camera.md)).
+- A bar needs 28 points below the picture or 96 points beside it.
+  The viewer measures from the same rectangle that draws the video.
+- Show everything bright for the first five seconds, and dimmed from then on.
+- In a bar at the side, Path uses three short strokes with the time beside each.
   Moving the pointer over either bar makes the words brighter, and dragging past the picture does nothing.
 - Take the numbers and the verdict from the same history as the side window.
   The bars work with that window closed too.
