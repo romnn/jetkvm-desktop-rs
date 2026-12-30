@@ -33,7 +33,7 @@ use crate::DeviceOptions;
 use crate::computer::{Gate, Refusal};
 use crate::hid::{HANDSHAKE, HidInput};
 use crate::login::Lock;
-use crate::viewer::{Command, Event, FILE_CHANNEL, VideoFrame, Viewer, VoicePacket};
+use crate::viewer::{Call, Command, Event, FILE_CHANNEL, VideoFrame, Viewer, VoicePacket};
 
 /// The WebSocket close code of a login that expired.
 const LOGIN_EXPIRED: u16 = 4003;
@@ -478,10 +478,10 @@ impl Session {
 
     fn on_message(&mut self, message: &ChannelData) {
         if self.rpc.id == Some(message.id) {
-            if let Some(event) = Event::from_rpc(&message.data, &self.link.answers) {
-                self.tell(event);
+            if let Some(call) = Call::decode(&message.data, &self.link.answers) {
+                self.tell(Event::Call(call));
             } else {
-                tracing::warn!("ignored an invalid RPC message");
+                tracing::warn!("a message on the rpc channel is no call");
             }
         } else if self.hid.id == Some(message.id) {
             self.tell(Event::Input(HidInput::decode(&message.data)));

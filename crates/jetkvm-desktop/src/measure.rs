@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use cpu_time::ProcessTime;
-use jetkvm_desktop_client::session::{FrameStats, Statistics, SubmittedFrames, VideoStatistics};
+use jetkvm_desktop_client::session::{Statistics, VideoStatistics};
 use jetkvm_desktop_client::state::VideoState;
 
 /// How long a frame took on its way, from the first packet of its access unit.
@@ -12,8 +12,6 @@ use jetkvm_desktop_client::state::VideoState;
 pub struct Timing {
     /// When that packet was read, which says whether the frame is of what a [`Meter`] measures.
     pub received: Instant,
-    /// The wrapping RTP timestamp of the submitted picture.
-    pub rtp_time: u32,
     /// Before it, from the target's screen to the target sending the picture, where that is known.
     pub encode: Option<Duration>,
     /// To its access unit being complete.
@@ -22,100 +20,6 @@ pub struct Timing {
     pub handed_out: Duration,
     /// To the renderer submitting the frame for presentation, which excludes scanout.
     pub submitted: Duration,
-}
-
-impl Timing {
-    fn work(self) -> Duration {
-        self.submitted.saturating_sub(self.complete)
-    }
-}
-
-const REPORT_INTERVAL: Duration = Duration::from_millis(100);
-
-/// Collects observations for the direct sender independently of the displayed metrics.
-#[derive(Default)]
-pub struct FrameReports {
-    interval: Option<ReportInterval>,
-}
-
-struct ReportInterval {
-    hz: u32,
-    due: Instant,
-    pictures: Option<Submissions>,
-}
-
-struct Submissions {
-    first_rtp: u32,
-    last_rtp: u32,
-    frames: u32,
-    work: Duration,
-}
-
-impl FrameReports {
-    pub fn due(&self) -> Option<Instant> {
-        self.interval.as_ref().map(|interval| interval.due)
-    }
-
-    /// Discards evidence of a capture that ended and makes its withdrawal due.
-    pub fn end_capture(&mut self, now: Instant) {
-        if let Some(interval) = &mut self.interval {
-            interval.pictures = None;
-            interval.due = now;
-        }
-    }
-
-    pub fn record(&mut self, timing: Timing) {
-        if let Some(interval) = self.interval.as_mut().filter(|interval| interval.hz > 60) {
-            let pictures = interval.pictures.get_or_insert(Submissions {
-                first_rtp: timing.rtp_time,
-                last_rtp: timing.rtp_time,
-                frames: 0,
-                work: Duration::ZERO,
-            });
-            pictures.last_rtp = timing.rtp_time;
-            pictures.frames += 1;
-            pictures.work += timing.work();
-        }
-    }
-
-    /// Reports at the end of an interval or as soon as either display stops supporting it.
-    pub fn sample(
-        &mut self,
-        now: Instant,
-        source_fast: bool,
-        hz: u32,
-        misses: u64,
-    ) -> Option<FrameStats> {
-        let before = self.interval.as_ref().map(|interval| interval.hz);
-        let current = source_fast.then_some(hz);
-        let changed = before != current;
-        if !changed && self.due().is_none_or(|due| now < due) {
-            return None;
-        }
-        let previous = self.interval.take();
-        self.interval = current.map(|hz| ReportInterval {
-            hz,
-            due: now + REPORT_INTERVAL,
-            pictures: None,
-        });
-        if ![before, current].into_iter().flatten().any(|hz| hz > 60) {
-            return None;
-        }
-        let submitted = previous
-            .filter(|_| !changed)
-            .and_then(|interval| interval.pictures)
-            .map(|pictures| SubmittedFrames {
-                first_rtp: pictures.first_rtp,
-                last_rtp: pictures.last_rtp,
-                frames: pictures.frames,
-                work_us: u64::try_from(pictures.work.as_micros()).unwrap_or(u64::MAX),
-            });
-        Some(FrameStats {
-            hz,
-            submitted,
-            misses,
-        })
-    }
 }
 
 /// The counts the window keeps itself, as of one measurement.
@@ -242,7 +146,7 @@ impl Sum {
             frames: sum.frames + 1,
             encode: encode.map(|(sum, encode)| sum + encode),
             arrival: sum.arrival + timing.complete,
-            display: sum.display + timing.work(),
+            display: sum.display + timing.submitted.saturating_sub(timing.complete),
         }
     }
 
@@ -315,13 +219,11 @@ impl Meter {
     /// Counts a frame that was shown, unless its first packet was read before these pictures began.
     ///
     /// Such a one is of the pictures before, and was still on its way to the screen.
-    pub fn record(&mut self, timing: Timing) -> bool {
-        if timing.received < self.began {
-            return false;
+    pub fn record(&mut self, timing: Timing) {
+        if timing.received >= self.began {
+            self.shown = Some(Sum::with(self.shown, &timing));
+            self.newest = Some(timing);
         }
-        self.shown = Some(Sum::with(self.shown, &timing));
-        self.newest = Some(timing);
-        true
     }
 
     /// Measures as of the session's new `statistics` and the window's `counts`.
@@ -524,7 +426,6 @@ mod tests {
     fn frame(received: Instant, encode: Option<u64>, complete: u64, submitted: u64) -> Timing {
         Timing {
             received,
-            rtp_time: 0,
             encode: encode.map(Duration::from_millis),
             complete: Duration::from_millis(complete),
             handed_out: Duration::from_millis(submitted),
@@ -534,93 +435,6 @@ mod tests {
 
     fn latency(meter: &mut Meter) -> Option<Latency> {
         meter.measure(STATISTICS, Counts::default()).latency
-    }
-
-    /// Reports each interval of new submissions, including across RTP wrap.
-    #[gtest]
-    fn frame_reports_sample_submissions_and_withdraw_when_idle() {
-        let start = Instant::now();
-        let mut reports = FrameReports::default();
-        assert_that!(reports.sample(start, true, 60, 0), none());
-        assert_that!(
-            reports.sample(start, true, 120, 0),
-            some(eq(FrameStats {
-                hz: 120,
-                ..FrameStats::default()
-            }))
-        );
-        reports.record(Timing {
-            rtp_time: u32::MAX,
-            ..frame(start, None, 2, 5)
-        });
-        reports.record(Timing {
-            rtp_time: 749,
-            ..frame(start, None, 3, 10)
-        });
-        let due = start + Duration::from_millis(100);
-        assert_that!(
-            reports.sample(start + Duration::from_millis(99), true, 120, 2),
-            none()
-        );
-        assert_that!(
-            reports.sample(due, true, 120, 2),
-            some(eq(FrameStats {
-                hz: 120,
-                submitted: Some(SubmittedFrames {
-                    first_rtp: u32::MAX,
-                    last_rtp: 749,
-                    frames: 2,
-                    work_us: 10_000,
-                }),
-                misses: 2,
-            }))
-        );
-        assert_that!(
-            reports.sample(due + REPORT_INTERVAL, true, 120, 2),
-            some(eq(FrameStats {
-                hz: 120,
-                submitted: None,
-                misses: 2,
-            }))
-        );
-    }
-
-    /// A monitor change or the end of a capture discards the old submissions immediately.
-    #[gtest]
-    fn frame_reports_withdraw_between_displays_and_captures() {
-        let now = Instant::now();
-        let mut reports = FrameReports::default();
-        let _ = reports.sample(now, true, 144, 0);
-        reports.record(frame(now, None, 2, 10));
-        assert_that!(
-            reports.sample(now, true, 120, 1),
-            some(eq(FrameStats {
-                hz: 120,
-                submitted: None,
-                misses: 1,
-            }))
-        );
-        reports.record(frame(now, None, 2, 10));
-        reports.end_capture(now);
-        assert_that!(
-            reports.sample(now, true, 120, 2),
-            some(eq(FrameStats {
-                hz: 120,
-                submitted: None,
-                misses: 2,
-            }))
-        );
-        reports.record(frame(now, None, 2, 10));
-        assert_that!(
-            reports.sample(now, true, 0, 3),
-            some(eq(FrameStats {
-                hz: 0,
-                submitted: None,
-                misses: 3,
-            }))
-        );
-        assert_that!(reports.sample(now, false, 120, 3), none());
-        assert_that!(reports.due(), none());
     }
 
     /// The parts of a latency are averages over the same frames, those since the measurement

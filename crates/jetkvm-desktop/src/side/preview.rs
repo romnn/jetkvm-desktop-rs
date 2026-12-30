@@ -374,6 +374,12 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         paste_offer: None,
         paste: None,
         video_rate: (state != State::WithoutJetkvm).then_some(VideoRate::Automatic),
+        direct_video: (!matches!(
+            state,
+            State::ThroughJetkvm | State::OlderService | State::Overheating | State::Disconnected
+        ))
+        .then(jetkvm_desktop_client::video::DirectVideo::default),
+        inherited_direct_video: jetkvm_desktop_client::video::DirectVideo::default(),
         audio: controls::Controls {
             sound: Control::On(Change::Mute(true)),
             microphone: Control::Off(Change::Record(MicrophoneId::default())),

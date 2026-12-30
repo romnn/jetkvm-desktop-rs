@@ -84,10 +84,15 @@ They come from the other computer, and **Video** in the settings says what arriv
 - **Directly,** OS Services captures [the display there]({{< ref "/docs/use/keyboard-and-mouse.md#several-monitors" >}}), and [its graphics card]({{< ref "/docs/getting-started/encoders.md" >}}) encodes the video.
 - **Through a JetKVM,** the picture is the one from HDMI, or [the one from OS Services]({{< ref "/docs/behind-jetkvm" >}}).
 
-### More than 60 pictures a second
+### On a direct connection
 
-On a direct connection, a current viewer and OS Services with high refresh rate support can go above 60 pictures a second when both displays have fixed refresh rates above 60 Hz.
-OS Services chooses the rate based on both displays and what capture, encoding, the network and the viewer can keep up with, up to 144 pictures a second.
+Under **Settings → Direct connection**, you can ask OS Services for a largest **Resolution** (**Automatic**, **4K**, **1440p**, **1080p**), **Frame rate** (**Automatic**, **120**, **60**, **30** pictures a second) and **Bitrate** (**Automatic**, **100**, **50**, **20**, **5** Mbit/s).
+Each choice is saved in `[video.direct]` (or `[connections.NAME.video.direct]`) in [the settings file]({{< ref "/docs/settings/reference.md" >}}), where you can also write other values.
+
+Without any choice (**Automatic**), OS Services sends up to 3840x2160, up to 60 pictures a second and up to 50 Mbit/s as the network allows.
+Asking for more than 60 pictures a second or more than 50 Mbit/s requires setting it in the viewer, and OS Services allows it by default unless `[video.direct]` in [its own settings]({{< ref "/docs/settings/os-services.md" >}}) sets a lower cap.
+OS Services sends at most what the viewer asks for, what its own settings allow, and what its display, its encoder and the network can do.
+A smaller resolution keeps the picture's shape and never enlarges a smaller display.
 The [pictures a second in Metrics]({{< ref "/docs/use/metrics.md#to-the-right-of-the-latency" >}}) show what your viewer actually drew.
 
 ### A lower rate for a slow path

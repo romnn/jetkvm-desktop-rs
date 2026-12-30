@@ -16,6 +16,7 @@ use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::pairing::PublicKey;
 use jetkvm_desktop_client::session::Cipher;
 use jetkvm_desktop_client::system_state::Broker;
+use jetkvm_desktop_client::video::DirectVideo;
 use jetkvm_desktop_video::Scaling;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -80,6 +81,17 @@ pub struct Settings {
     pub follow_mouse: Option<bool>,
     /// The shortcuts to keep on this computer in either window size.
     pub keep_shortcuts: Option<Vec<Shortcut>>,
+    /// Video limits, such as for direct connections.
+    #[serde(skip_serializing)]
+    pub video: VideoSettings,
+}
+
+/// Settings under `[video]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct VideoSettings {
+    /// Limits requested from OS Services on direct connections.
+    pub direct: DirectVideo,
 }
 
 impl Settings {
@@ -106,6 +118,7 @@ impl Settings {
 
     /// Fills what is not set here from `other`.
     pub fn or(self, other: Self) -> Self {
+        let (own, base) = (self.video.direct, other.video.direct);
         Self {
             scaling: self.scaling.or(other.scaling),
             full_screen_bars: self.full_screen_bars.or(other.full_screen_bars),
@@ -126,6 +139,13 @@ impl Settings {
             share_clipboard_passwords: self
                 .share_clipboard_passwords
                 .or(other.share_clipboard_passwords),
+            video: VideoSettings {
+                direct: DirectVideo {
+                    resolution: own.resolution.or(base.resolution),
+                    frame_rate: own.frame_rate.or(base.frame_rate),
+                    bitrate: own.bitrate.or(base.bitrate),
+                },
+            },
         }
     }
 }
@@ -674,6 +694,13 @@ impl Config {
     pub fn inherited_broker(&self, target: &Target) -> Option<String> {
         target.connection()?;
         self.contents.settings.mqtt_broker.clone()
+    }
+
+    /// Clearing a connection's direct video limit restores the one for every connection.
+    pub fn inherited_direct_video(&self, target: &Target) -> DirectVideo {
+        target.connection().map_or(DirectVideo::default(), |_| {
+            self.contents.settings.video.direct
+        })
     }
 
     /// Reads the file `named`, or else the one in the working directory, or else the user's own,
@@ -1326,6 +1353,8 @@ pub struct Writer {
 pub struct Edits {
     pub settings: Settings,
     pub address: Option<DeviceAddress>,
+    /// Keys to set or clear (`None`) under `[video.direct]`.
+    pub direct_video: BTreeMap<&'static str, Option<toml_edit::Value>>,
 }
 
 enum Change {
@@ -1422,6 +1451,9 @@ impl Writer {
                 let previous = unsaved.swap_remove(at).edits;
                 edits.settings = edits.settings.or(previous.settings);
                 edits.address = edits.address.or(previous.address);
+                for (key, value) in previous.direct_video {
+                    edits.direct_video.entry(key).or_insert(value);
+                }
             }
             let mut destination = place.clone();
             if let Some((original, address)) = &moved
@@ -1430,9 +1462,7 @@ impl Writer {
             {
                 saved.clone_from(address);
             }
-            if let Err(err) =
-                block_in_place(|| destination.save(&edits.settings, edits.address.as_ref()))
-            {
+            if let Err(err) = block_in_place(|| destination.write(&edits)) {
                 let path = place.path.display();
                 tracing::warn!(%path, "saving the settings failed: {err:#}");
                 let reason = format!("{path}: {err}");
@@ -1453,9 +1483,20 @@ impl Writer {
 }
 
 impl Place {
+    #[cfg(test)]
+    fn save(&self, change: &Settings, address: Option<&DeviceAddress>) -> eyre::Result<()> {
+        let edits = Edits {
+            settings: change.clone(),
+            address: address.cloned(),
+            ..Edits::default()
+        };
+        self.write(&edits)
+    }
+
     /// The user may have edited the file since we read it.
     /// Write only the changed values, after checking the connection still leads to the same machines.
-    fn save(&self, change: &Settings, address: Option<&DeviceAddress>) -> eyre::Result<()> {
+    fn write(&self, edits: &Edits) -> eyre::Result<()> {
+        let (change, address) = (&edits.settings, edits.address.as_ref());
         // Behind a link, this is the file it points to.
         let existing = match self.path.canonicalize() {
             Ok(path) => Some(path),
@@ -1495,8 +1536,9 @@ impl Place {
         }
         if change.mqtt_broker.as_deref() == Some("") {
             changes.remove("mqtt-broker");
-            clear_broker(destination);
+            remove_key(destination, "mqtt-broker");
         }
+        apply_direct_video(destination, &edits.direct_video);
         let table = destination
             .as_table_like_mut()
             .ok_or_eyre("expected a table of settings")?;
@@ -1542,8 +1584,62 @@ impl Place {
     }
 }
 
-/// The key owns the comments above it and the value owns the comment on its line.
-fn clear_broker(destination: &mut Item) {
+/// Applies changes to `[video.direct]`, preserving comments on updated or removed keys.
+fn apply_direct_video(destination: &mut Item, edits: &BTreeMap<&str, Option<toml_edit::Value>>) {
+    if edits.is_empty() {
+        return;
+    }
+    let create = edits.values().any(Option::is_some);
+    let mut cursor = &mut *destination;
+    for (key, implicit) in [("video", true), ("direct", false)] {
+        let inline = cursor.is_inline_table();
+        let Some(table) = cursor.as_table_like_mut() else {
+            return;
+        };
+        if create && !table.contains_key(key) {
+            let mut sub = Table::new();
+            sub.set_implicit(implicit);
+            let item = if inline {
+                toml_edit::InlineTable::new().into()
+            } else {
+                Item::Table(sub)
+            };
+            table.insert(key, item);
+        }
+        let Some(next) = table.get_mut(key) else {
+            return;
+        };
+        cursor = next;
+    }
+    for (&key, value) in edits {
+        match (value, cursor.as_table_like_mut()) {
+            (Some(val), Some(table)) => {
+                let mut val = val.clone();
+                if let Some(old) = table.get(key).and_then(Item::as_value) {
+                    *val.decor_mut() = old.decor().clone();
+                }
+                table.insert(key, Item::Value(val));
+            }
+            (None, _) => remove_key(cursor, key),
+            _ => {}
+        }
+    }
+    let empty = |item: &Item| {
+        item.as_table_like()
+            .is_some_and(toml_edit::TableLike::is_empty)
+    };
+    if let Some(video) = destination.get_mut("video") {
+        if video.get("direct").is_some_and(empty) {
+            remove_key(video, "direct");
+        }
+        if empty(video) {
+            remove_key(destination, "video");
+        }
+    }
+}
+
+/// The key owns the comments above it and the value or table owns the comment on its line.
+fn remove_key(destination: &mut Item, name: &str) {
     fn text(raw: Option<&RawString>) -> &str {
         raw.and_then(RawString::as_str).unwrap_or_default()
     }
@@ -1551,21 +1647,31 @@ fn clear_broker(destination: &mut Item) {
     let Some(table) = destination.as_table_like_mut() else {
         return;
     };
-    let Some((position, (key, broker))) = table
+    let Some((position, (key, item))) = table
         .iter_mut()
         .enumerate()
-        .find(|(_, (key, _))| key.get() == "mqtt-broker")
+        .find(|(_, (key, _))| key.get() == name)
     else {
         return;
     };
-    let prefix = text(key.leaf_decor().prefix());
-    let suffix = text(broker.as_value().and_then(|value| value.decor().suffix()));
+    let (prefix, suffix) = if let Some(sub) = item.as_table() {
+        let before = text(sub.decor().prefix());
+        (
+            if before.contains('#') { before } else { "" },
+            text(sub.decor().suffix()),
+        )
+    } else {
+        (
+            text(key.leaf_decor().prefix()),
+            text(item.as_value().and_then(|v| v.decor().suffix())),
+        )
+    };
     let mut comments = prefix.trim_end_matches([' ', '\t']).to_owned();
     if suffix.contains('#') {
         comments.push_str(suffix.trim_start().trim_end_matches(['\r', '\n']));
         comments.push('\n');
     }
-    table.remove("mqtt-broker");
+    table.remove(name);
 
     // Leave the comments before the next setting, or at the end of this table.
     if comments.is_empty() {
@@ -1595,8 +1701,8 @@ fn clear_broker(destination: &mut Item) {
             let lines = comments.strip_suffix('\n').unwrap_or(&comments);
             decor.set_suffix(format!("{after}\n{lines}"));
         } else {
-            // The broker was the only global setting.
-            table.decor_mut().set_prefix(comments);
+            let before = text(table.decor().prefix()).to_owned();
+            table.decor_mut().set_prefix(format!("{before}{comments}"));
         }
     }
 }
@@ -3215,7 +3321,7 @@ mod tests {
                 mqtt_broker: Some(String::new()),
                 ..Settings::default()
             },
-            address: None,
+            ..Edits::default()
         })?;
         writer.settled().await;
         for _ in 0..2 {
@@ -3320,7 +3426,7 @@ mod tests {
         let save = |settings| {
             let edits = Edits {
                 settings,
-                address: None,
+                ..Edits::default()
             };
             writer
                 .save(&place, edits, &window)
@@ -3381,7 +3487,7 @@ mod tests {
                     audio: Some(enabled),
                     ..Settings::default()
                 },
-                address: None,
+                ..Edits::default()
             };
             writer.save(place, edits, window).map_err(eyre::Report::msg)
         };
@@ -3445,6 +3551,61 @@ mod tests {
             None,
         )?;
         expect_that!(std::fs::read_to_string(&path)?, eq("audio = false\n"));
+        Ok(())
+    }
+
+    /// `[video.direct]` inherits value by value, rejects invalid values, and preserves comments.
+    #[gtest]
+    fn direct_video_settings_inherit_validate_and_save() -> eyre::Result<()> {
+        use jetkvm_desktop_client::video::Resolution;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        let text = indoc! {r#"
+            [video.direct]
+            resolution = "3840x2160" # global
+            bitrate = 100
+            [connections.office]
+            direct = "office.example"
+            # office video
+            [connections.office.video.direct]
+            frame-rate = 120 # fast
+        "#};
+        std::fs::write(&path, text)?;
+        let data = Folder::for_test(dir.path());
+        let cfg = Config::read(Some(path.clone()), data, Settings::default())?;
+        let office = cfg.find("office")?;
+        let r = |width, height| Some(Resolution { width, height });
+        let got = office.settings.video.direct;
+        assert_eq!(got.resolution, r(3840, 2160));
+        assert_eq!((got.frame_rate, got.bitrate), (Some(120), Some(100)));
+        assert_eq!(cfg.inherited_direct_video(&office).frame_rate, None);
+        let bad = [
+            r#"resolution = "4K""#,
+            "frame-rate = 0",
+            "bitrate = 0",
+            "x = 1",
+        ];
+        assert!(
+            bad.iter()
+                .all(|b| Contents::parse(&format!("video.direct.{b}")).is_err())
+        );
+        let mut edits = Edits::default();
+        edits
+            .direct_video
+            .insert("resolution", Some("1920x1080".into()));
+        edits.direct_video.insert("frame-rate", None);
+        office.place.write(&edits)?;
+        let saved = std::fs::read_to_string(&path)?;
+        assert!(saved.contains(r#"resolution = "3840x2160" # global"#) && saved.contains("# fast"));
+        let got = cfg.read_again()?.find("office")?.settings.video.direct;
+        assert_eq!(got.resolution, r(1920, 1080));
+        assert_eq!((got.frame_rate, got.bitrate), (None, Some(100)));
+        edits.direct_video = [("resolution", None)].into();
+        office.place.write(&edits)?;
+        let cleared = std::fs::read_to_string(&path)?;
+        assert!(cleared.contains("# office video") && !cleared.contains("office.video.direct"));
+        let after = cfg.read_again()?.find("office")?.settings.video.direct;
+        assert_eq!(after, cfg.inherited_direct_video(&office));
         Ok(())
     }
 }

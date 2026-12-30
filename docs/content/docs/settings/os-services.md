@@ -32,6 +32,12 @@ reachable-from-local-network = true
 speakers = "desk-output"
 microphone = "desk-input"
 
+# Largest resolution, frame rate and bitrate this computer sends directly
+[video.direct]
+resolution = "3840x2160"
+frame-rate = 60
+bitrate = 100 # Mbit/s
+
 # These viewers need no code
 [viewers]
 laptop = "pair_u7Xc…"
@@ -45,6 +51,7 @@ laptop = "pair_u7Xc…"
 | {{< def "allow-sound" >}}allow-sound{{< /def >}} | `true` | lets directly connected viewers hear what this computer plays |
 | {{< def "allow-microphone" >}}allow-microphone{{< /def >}} | `true` | lets programs on Linux and macOS hear a directly connected viewer's microphone when the viewer turns it on |
 | {{< def "audio" >}}[audio]{{< /def >}} | the defaults when you installed them | the speakers and the microphone behind [the two devices on Linux]({{< ref "/docs/use/sound-and-microphone.md#directly-to-linux" >}}), each by its `node.name` in `pw-dump` |
+| {{< def "video.direct" >}}[video.direct]{{< /def >}} | uncapped | caps `resolution` (`"WIDTHxHEIGHT"`), `frame-rate` (pictures a second) and `bitrate` (Mbit/s) on a direct connection; omit a key to leave it uncapped so viewers may ask above 60 pictures a second or 50 Mbit/s |
 | {{< def "viewers" >}}[viewers]{{< /def >}} | none | a name and [the public key]({{< ref "/docs/direct/without-codes.md" >}}) of each viewer that needs no code |
 
 On Linux, `allow-terminal` also allows [power requests over a direct connection]({{< ref "/docs/use/power.md" >}}).
@@ -53,7 +60,7 @@ It leaves file transfers unchanged.
 The [viewer settings]({{< ref "/docs/settings/file.md#sound-and-microphone" >}}) can also rule out sound or the microphone.
 Either computer can say no.
 
-Put the other settings above `[audio]` and `[viewers]`, and [restart the service]({{< ref "/docs/run/start.md#restart" >}}) after changing any of them.
+Put the other settings above `[audio]`, `[video.direct]` and `[viewers]`, and [restart the service]({{< ref "/docs/run/start.md#restart" >}}) after changing any of them.
 A viewer counts at once, and one that you delete is disconnected.
 For a JetKVM, `allow-terminal` counts from its next connection with the computer.
 

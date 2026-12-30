@@ -384,6 +384,7 @@ impl Options {
             send_all_keys,
             follow_mouse,
             keep_shortcuts,
+            video: _,
         } = settings;
         let share_clipboard_passwords = share_clipboard_passwords.unwrap_or(false);
         if share_clipboard_passwords && !trusted {

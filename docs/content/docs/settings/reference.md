@@ -32,6 +32,18 @@ OS Services on the other computer has [a few of its own]({{< ref "/docs/settings
 | `tearing` | `true` | `false` waits for the display, [without a tear in fast motion]({{< ref "/docs/settings/picture.md#a-tear-in-fast-motion" >}}) |
 | `cipher` | `"aes128-cm"` | the weakest [encryption](#encryption) that the viewer takes |
 | `mqtt-broker` | the JetKVM's | [`host[:port]` of the broker]({{< ref "/docs/use/metrics.md#numbers-of-the-jetkvm" >}}) |
+| `[video.direct]` | none | [largest resolution, frame rate and bitrate]({{< ref "/docs/settings/picture.md#on-a-direct-connection" >}}) to ask for on a direct connection (`resolution`, `frame-rate`, `bitrate`) |
+
+Each key in `[video.direct]` can be set for every connection or for one under `[connections.NAME.video.direct]`, value by value:
+
+```toml {title="~/.config/jetkvm-desktop/config.toml"}
+[video.direct]
+resolution = "3840x2160"
+frame-rate = 60
+bitrate = 100 # Mbit/s
+```
+
+Any omitted key keeps the default (up to 3840x2160, 60 pictures a second and 50 Mbit/s).
 
 A connection, `[connections.NAME]`, also has:
 
