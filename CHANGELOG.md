@@ -32,9 +32,10 @@
 - On Linux with PipeWire, OS Services creates both **jetkvm-desktop** devices at startup. Select them once in the other computer’s sound settings. ([#322](https://github.com/romnn/jetkvm-desktop-rs/pull/322))
 - **Direct sound and microphone** use the other computer's audio devices only while the direct connection is selected. **Settings** says when its speakers are still on. ([#288](https://github.com/romnn/jetkvm-desktop-rs/pull/288))
 - **Settings** says when sound is silent because the viewer could not set up audio conversion. ([#290](https://github.com/romnn/jetkvm-desktop-rs/pull/290))
-- **The pointer no longer lags behind the mouse** in a direct connection to a Mac: only your own one is left,
-  in the shape that it has on the Mac.
-  It takes a newer OS Services than 1.0.0 there; an older one works as before. ([#193](https://github.com/romnn/jetkvm-desktop-rs/pull/193))
+- **The pointer no longer lags behind the mouse** in a direct connection: only your own one is left, in the shape
+  that it has on the other computer. It takes a newer OS Services than 1.0.0 there; an older one works as before.
+  Under Wayland, a pointer that is not in the desktop's cursor theme stays in the picture.
+  ([#193](https://github.com/romnn/jetkvm-desktop-rs/pull/193), [#324](https://github.com/romnn/jetkvm-desktop-rs/pull/324))
 - The viewer no longer shows a second pointer when you connect or when a TV starts or stops playing. ([#275](https://github.com/romnn/jetkvm-desktop-rs/pull/275))
 - When the pointer is in the picture, clicking back into the viewer only moves it. After a keyboard switch, the first click goes through. ([#275](https://github.com/romnn/jetkvm-desktop-rs/pull/275))
 - On a Retina display, the pointer over the picture is as sharp as elsewhere. ([#249](https://github.com/romnn/jetkvm-desktop-rs/pull/249))
